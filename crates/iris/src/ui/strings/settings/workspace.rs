@@ -8,20 +8,10 @@ use iris_app::{
 use iris_core::keymap::{self, AffectedBinding, BindingSource};
 use iris_core::locale::UiLocale;
 
-use crate::ui::state::PluginsView;
-
 /// Bilingual filter tokens for plugin shortcut rows.
 pub(in crate::ui) const PLUGIN_SHORTCUT_KEYWORDS: &str = "plugin 插件";
 
 // ── Plugins tab ───────────────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn plugins_view_label(loc: UiLocale, view: PluginsView) -> &'static str {
-    match view {
-        PluginsView::Installed => loc.pick("已安装", "Installed"),
-        PluginsView::Discover => loc.pick("发现", "Discover"),
-        PluginsView::Permissions => loc.pick("权限", "Permissions"),
-    }
-}
 
 pub(in crate::ui) fn plugins_summary(
     loc: UiLocale,
@@ -634,6 +624,7 @@ l10n! {
     pub(in crate::ui), {
         reset_all_shortcuts_btn => ("全部恢复默认", "Reset All");
         shortcut_save_failed => ("快捷键未保存，请检查 keymap.json 的大小和写入权限", "Shortcuts were not saved. Check the size and permissions of keymap.json.");
+        shortcut_fn_unsupported => ("不支持将 Fn 用作修饰键，请按其他组合键", "Fn is unavailable as a modifier. Press another key combination.");
         shortcuts_already_default => ("快捷键已是默认设置", "Shortcuts already use their defaults");
         reset_all_shortcuts_toast => ("已将全部快捷键恢复为当前方案默认值", "Reset all shortcuts to scheme defaults");
         shortcuts_heading => ("快捷键方案与自定义录制", "Keymap Schemes & Custom Recording");

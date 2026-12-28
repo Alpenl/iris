@@ -3,10 +3,11 @@
 pub(crate) mod smoke;
 use super::{
     installation::{
-        Approval, InstallationEntry, Installed, Installer, PackageMetadata, RecoveryPins, Review,
+        Approval, BundledPackage, InstallationEntry, Installed, Installer, PackageMetadata,
+        RecoveryPins, Review,
     },
     json_error,
-    package::{OfficialPin, OfficialPins, Package, Provenance},
+    package::{OfficialPin, OfficialPins},
     services::Setup,
 };
 use iris_api::v2::ErrorCode;
@@ -216,36 +217,21 @@ impl Bootstrap {
         )?;
         let bytes = pin.bytes.as_ref();
         let (digest, meta, parsed_package) = if let Some((digest, meta)) = pin.verified.get() {
-            (
-                *digest,
-                PackageMetadata {
-                    manifest: meta.manifest.clone(),
-                    workbench: meta.workbench.clone(),
-                    assets: meta.assets.clone(),
-                },
-                None,
-            )
+            (*digest, meta.clone(), None)
         } else {
-            let package = Package::from_zip(bytes, Provenance::Bundled(&self.pins))?;
+            let verified = BundledPackage::open(bytes, &self.pins)?;
+            let package = verified.package();
             if package.manifest.id != id {
                 return Err(ErrorCode::Denied);
             }
             let digest = package.digest;
-            let assets = package.assets();
             let meta = PackageMetadata {
                 manifest: Arc::new(package.manifest.clone()),
                 workbench: package.workbench.clone(),
-                assets,
+                assets: package.assets(),
             };
-            let _ = pin.verified.set((
-                digest,
-                PackageMetadata {
-                    manifest: meta.manifest.clone(),
-                    workbench: meta.workbench.clone(),
-                    assets: meta.assets.clone(),
-                },
-            ));
-            (digest, meta, Some(package))
+            let _ = pin.verified.set((digest, meta.clone()));
+            (digest, meta, Some(verified))
         };
         let manifest = &meta.manifest;
         let manifest_subtitle_transfer =
@@ -327,10 +313,11 @@ impl Bootstrap {
                 .as_ref()
                 .map(|p| (p.installation_id.clone(), p.digest)),
         };
-        let install_now = |installer: &mut Installer, parsed: Option<Package>| match parsed {
-            Some(pkg) => installer.install_bundled_package(bytes, pkg, approval()),
-            None => installer.install_bundled(bytes, approval()),
-        };
+        let install_now =
+            |installer: &mut Installer, parsed: Option<BundledPackage<'_>>| match parsed {
+                Some(pkg) => installer.install_bundled_package(pkg, approval()),
+                None => installer.install_bundled(bytes, approval()),
+            };
         let installed = match previous.as_ref() {
             Some(record) if record.digest == digest => {
                 // Verify the persisted object too; a missing/tampered package is

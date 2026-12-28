@@ -39,6 +39,7 @@ mod info;
 mod kit;
 mod native_photo;
 mod nav;
+mod overlays;
 mod page;
 mod palette;
 mod photo_controls;
@@ -101,9 +102,10 @@ pub(crate) use window_manager::{WindowLaunchAction, WindowManager};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
+use overlays::OverlayState;
 use state::{
-    ActiveOverlayLayer, AutoLoadMoreKey, BrowsePage, InlinePluginForm, LiveImageSet,
-    OverlayStackSnapshot, OverlayState, ThumbCache, VideoPreviewUiState,
+    ActiveOverlayLayer, BrowsePage, InlinePluginForm, LiveImageSet, OverlayStackSnapshot,
+    ThumbCache, VideoPreviewUiState,
 };
 use viewport::Viewport;
 use views::model_listener;
@@ -188,13 +190,13 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
     pub(in crate::ui) gallery: photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
-    pub(in crate::ui) dir_focus_index: Option<usize>,
+    pub(in crate::ui) dir_focus: Option<nav::DirectoryFocus>,
     pub(in crate::ui) playlist_segment_menu: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) playlist_jump: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) playlist_selection: sidebar::playlist::PlaylistSelection,
     pub(in crate::ui) sidebar_kb_active: bool,
     pub(in crate::ui) source_tab_dropdown_open: bool,
-    pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
+    pub(in crate::ui) auto_load_more_key: Option<(u64, iris_app::CatalogPage)>,
     pub(in crate::ui) queue_scroll: UniformListScrollHandle,
     pub(in crate::ui) recent_history_collapsed: bool,
     /// Last 浏览 view the user picked; any catalog navigation since
@@ -293,6 +295,20 @@ pub(in crate::ui) struct WindowShell {
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
     _plugin_events: Task<()>,
+}
+
+/// Only the action displayed in this window may consume a pending confirmation.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum WorkbenchInput {
+    Prompt {
+        session: u64,
+        route: Option<usize>,
+        language: Option<&'static str>,
+    },
+    Entry {
+        session: u64,
+        selected: Option<usize>,
+    },
 }
 
 fn held_key(binding: gpui::Keystroke) -> iris_core::keymap::HeldKey {
@@ -445,7 +461,7 @@ impl WindowShell {
         let Some(pid) = self.app.exclusive_sidebar_plugin().map(str::to_owned) else {
             return;
         };
-        self.open_plugin_location(&pid, cx);
+        self.open_plugin_location(&pid, None, cx);
         // A browse that never starts must not retry on subsequent frames.
         self.catalog_ui.exclusive_pull = Some((pid, self.catalog().dir_generation()));
     }
@@ -473,10 +489,19 @@ impl WindowShell {
     fn handle_root_capture_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
-        rendered_guard: Option<&Arc<iris_app::PresetSwitchPrompt>>,
+        rendered_workbench: Option<WorkbenchInput>,
+        rendered_consent: Option<iris_api::v2::Id>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event.keystroke.key.as_str(), "enter" | "escape")
+            && (self.plugins().active_consent_id() != rendered_consent
+                || self.workbench_input() != rendered_workbench)
+        {
+            self.pending_key_action = None;
+            cx.stop_propagation();
+            return;
+        }
         if self.capture_document_prompt_key(event, window, cx) {
             self.pending_key_action = None;
             return;
@@ -532,15 +557,7 @@ impl WindowShell {
                 }
                 Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
                     if let Some(kind) = self.trusted_modals.top_kind() {
-                        // An expanded guard needs a fresh keypress after
-                        // the revised list has reached this window's frame.
-                        if kind != workbench_view::TrustedModalKind::PresetStreamGuard
-                            || (!event.is_held
-                                && rendered_guard
-                                    .is_some_and(|p| self.trusted_modals.shows_preset_guard(p)))
-                        {
-                            self.confirm_top_trusted_modal(kind, window, cx);
-                        }
+                        self.confirm_top_trusted_modal(kind, window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -677,24 +694,15 @@ impl WindowShell {
             && startup.settings().window_height.is_some();
         let opening_fullscreen = initial_window.mode == InitialWindowMode::Fullscreen;
         let opening_maximized = initial_window.mode == InitialWindowMode::Maximized;
-        let (mut app, mut rx, mut plugin_wake_rx) = match (launch_mode, plugin_updater) {
-            (iris_core::safe_mode::LaunchMode::SafeMode(reason), _) => {
-                AppModel::open_safe_mode_window(session, plugin_host, startup, reason, now)
-                    .expect("open safe mode window app model")
-            }
-            (iris_core::safe_mode::LaunchMode::Normal, Some(github_updater)) => {
-                AppModel::open_shared_window(session, plugin_host, github_updater, startup, now)
-                    .expect("open window app model")
-            }
-            (iris_core::safe_mode::LaunchMode::Normal, None) => AppModel::open_safe_mode_window(
-                session,
-                plugin_host,
-                startup,
-                iris_core::safe_mode::SafeModeReason::CliFlag,
-                now,
-            )
-            .expect("open fallback window app model"),
-        };
+        let (mut app, mut rx, mut plugin_wake_rx) = AppModel::open_shared_window(
+            session,
+            plugin_host,
+            plugin_updater,
+            startup,
+            launch_mode,
+            now,
+        )
+        .expect("open window app model");
         let ui_locale = app.set_system_locale_tag(platform::system_locale_tag());
         cx.set_global(ActiveLocale(ui_locale));
         let attach_slot = app
@@ -978,7 +986,7 @@ impl WindowShell {
                 }
                 let Ok(next) = this.update_in(cx, |this, window, cx| {
                     this.poll_plugins(window, cx);
-                    this.plugins().window().component_deadline()
+                    this.plugins().poll_deadline()
                 }) else {
                     break;
                 };
@@ -1667,7 +1675,7 @@ impl WindowShell {
                     entry_id,
                 } => {
                     let fid = folder_id.or(Some(entry_id));
-                    self.browse_plugin_source(&plugin_id, &source_id, fid, None, None, cx);
+                    self.browse_plugin_source(&plugin_id, &source_id, fid, cx);
                     self.set_sidebar_mode(SidebarMode::Browse, cx);
                 }
                 other => self.open_media_uri(&other, None, cx),
@@ -1699,10 +1707,13 @@ impl WindowShell {
     }
 
     /// Plugin sidebar panels on screen: only the owner's while an exclusive preset is active.
-    pub(in crate::ui) fn visible_sidebar_panels(&self) -> Vec<(&str, &iris_api::SidebarPanel)> {
-        let mut panels = self.plugins().window().sidebar_panels();
-        panels.retain(|(pid, _)| self.app.plugin_surface_visible(pid));
-        panels
+    pub(in crate::ui) fn visible_sidebar_panels(
+        &self,
+    ) -> impl Iterator<Item = (&str, &iris_api::SidebarPanel, u64)> {
+        self.plugins()
+            .window()
+            .sidebar_panel_sessions()
+            .filter(|(pid, _, _)| self.app.plugin_surface_visible(pid))
     }
 
     /// Plugin toolbar buttons on screen: only the owner's while an exclusive preset is
@@ -1736,9 +1747,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn always_on_top_target(&self) -> bool {
-        self.settings()
-            .always_on_top_mode
-            .should_pin(self.playback_view().is_actively_playing())
+        self.app.always_on_top_target()
     }
 
     pub(in crate::ui) fn sync_always_on_top_for_playback(
@@ -1969,7 +1978,7 @@ impl WindowShell {
         if self.overlays.recording_shortcut.is_some() {
             return;
         }
-        let cleared = self.text_inputs.clear_form_key_here(window);
+        let cleared = self.clear_form_key_here(window, cx);
         let was_form_focused = self.text_inputs.form_focus.is_focused(window);
         if was_form_focused {
             self.focus_surface(window, cx);
@@ -2423,16 +2432,6 @@ impl IrisWindow {
     pub(in crate::ui) fn shell_entity(&self) -> Entity<WindowShell> {
         self.model.clone()
     }
-
-    pub(crate) fn open_paths(
-        &mut self,
-        paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.model
-            .update(cx, |m, cx| m.open_paths_in(paths, Some(window), cx));
-    }
 }
 
 pub(in crate::ui) fn build_root_key_context(
@@ -2483,18 +2482,36 @@ pub(in crate::ui) fn drop_overlay_label(
     }
 }
 
-pub(super) use iris_app::contains_lowercased_needle;
+/// Match each word in any one field. Prepare case folding once per query and
+/// reuse its Unicode workspace across all rows.
+struct SearchQuery {
+    tokens: Vec<iris_app::CaseInsensitiveNeedle>,
+    scratch: String,
+}
 
-/// Returns whether every whitespace-separated lowercased token in `tokens` matches at least
-/// one string in `fields` (equivalent to searching space-joined fields, with zero per-item
-/// heap allocations).
-#[inline]
-pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> bool {
-    tokens.iter().all(|tok| {
-        fields
-            .iter()
-            .any(|field| contains_lowercased_needle(field, tok))
-    })
+impl SearchQuery {
+    fn new(raw: &str) -> Self {
+        Self {
+            tokens: raw
+                .split_whitespace()
+                .map(iris_app::CaseInsensitiveNeedle::new)
+                .collect(),
+            scratch: String::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    fn matches<'a>(&mut self, fields: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> bool {
+        let fields = fields.into_iter();
+        self.tokens.iter().all(|token| {
+            fields
+                .clone()
+                .any(|field| token.matches_with_scratch(field, &mut self.scratch))
+        })
+    }
 }
 
 pub(super) fn render_drop_target_overlay(
@@ -2729,13 +2746,8 @@ impl Render for IrisWindow {
             m.settings().single_window,
         );
 
-        let rendered_guard = match (m.top_overlay_layer(), m.trusted_modals.top()) {
-            (
-                Some(ActiveOverlayLayer::TrustedWorkbenchModal),
-                Some(workbench_view::TrustedModal::PresetStreamGuard(prompt)),
-            ) => Some(Arc::clone(prompt)),
-            _ => None,
-        };
+        let rendered_consent = m.plugins().active_consent_id();
+        let rendered_workbench = m.workbench_input();
         let root = div()
             .id("root")
             .relative()
@@ -2749,7 +2761,13 @@ impl Render for IrisWindow {
                     .track_focus(&m.text_inputs.overlay_focus),
             )
             .capture_key_down(model_listener(&self.model, move |this, ev, window, cx| {
-                this.handle_root_capture_key_down(ev, rendered_guard.as_ref(), window, cx)
+                this.handle_root_capture_key_down(
+                    ev,
+                    rendered_workbench,
+                    rendered_consent,
+                    window,
+                    cx,
+                )
             }))
             .on_key_down(model_listener(
                 &self.model,
@@ -2770,7 +2788,7 @@ impl Render for IrisWindow {
                         this.blur_modal_form_focus(window, cx);
                         return;
                     }
-                    if this.text_inputs.clear_form_key_here(window) {
+                    if this.clear_form_key_here(window, cx) {
                         this.notify_ui(cx);
                     }
                     // A GPUI focusable child prevents the default after taking focus.
@@ -3038,14 +3056,12 @@ impl Render for IrisWindow {
             .children(match top_overlay {
                 Some(ActiveOverlayLayer::HostConsent) => {
                     plugin_runtime::render_host_consent(&self.model, window, cx)
-                        .into_iter()
-                        .collect()
                 }
                 Some(
                     ActiveOverlayLayer::TrustedWorkbenchModal
                     | ActiveOverlayLayer::WorkbenchEntryMenu,
                 ) => workbench_view::render_trusted_workbench_modals(&self.model, window, cx),
-                _ => Vec::new(),
+                _ => None,
             })
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
             .children(chrome::render_top_pill(

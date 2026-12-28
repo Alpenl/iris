@@ -206,14 +206,11 @@ fn multi_window_supports_four_concurrent_windows_and_enforces_cap() {
     let mut f = Fixture::new();
     let record = f.install("test.windows");
     let hub = f.hub();
-    let (first, _) = hub.open_window(Generation::default(), None).unwrap();
-    let (second, _) = hub.open_window(Generation::default(), None).unwrap();
-    let (third, _) = hub.open_window(Generation::default(), None).unwrap();
-    let (fourth, _) = hub.open_window(Generation::default(), None).unwrap();
-    assert!(matches!(
-        hub.open_window(Generation::default(), None),
-        Err(ErrorCode::QuotaExceeded)
-    ));
+    let (first, _) = hub.open_window().unwrap();
+    let (second, _) = hub.open_window().unwrap();
+    let (third, _) = hub.open_window().unwrap();
+    let (fourth, _) = hub.open_window().unwrap();
+    assert!(matches!(hub.open_window(), Err(ErrorCode::QuotaExceeded)));
     activate(&first, "test.windows");
     activate(&second, "test.windows");
     wait(|| toast(&first));
@@ -235,7 +232,7 @@ fn multi_window_supports_four_concurrent_windows_and_enforces_cap() {
     first.shutdown();
     ping(&second, "test.windows");
     wait(|| toast(&second));
-    let (fifth, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (fifth, _) = hub.open_window().unwrap();
     activate(&fifth, "test.windows");
     wait(|| toast(&fifth));
     ping(&fifth, "test.windows");
@@ -268,7 +265,7 @@ fn saturated_window_revokes_the_offender_and_keeps_failure_visible() {
     let mut f = Fixture::new();
     f.install("test.flood");
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.flood");
     wait(|| toast(&client));
     let binding = client.catalog().plugins[0].binding.clone().unwrap();
@@ -298,7 +295,7 @@ fn review_approval_is_window_bound_and_installs_the_reviewed_bytes() {
     let bytes = package("test.review");
     std::fs::write(&path, &bytes).unwrap();
     let hub = f.hub();
-    let (first, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (first, _) = hub.open_window().unwrap();
     let stale_id = first.review(path.clone()).unwrap();
     wait(|| {
         first
@@ -312,7 +309,7 @@ fn review_approval_is_window_bound_and_installs_the_reviewed_bytes() {
         "review must not execute a module"
     );
     first.shutdown();
-    let (second, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (second, _) = hub.open_window().unwrap();
     second
         .approve(stale_id, BTreeSet::from([Capability::Notifications]), false)
         .unwrap();
@@ -360,17 +357,13 @@ fn stale_batches_cannot_cross_media_generations() {
     let mut f = Fixture::new();
     f.install("test.generation");
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.generation");
     wait(|| toast(&client));
     ping(&client, "test.generation");
     wait(|| !client_inbox(&client).lock().notices.is_empty());
     client
-        .advance(Generation {
-            media: Id(1),
-            seek: Id(0),
-            context: Id(0),
-        })
+        .advance(crate::scope::test_generation(1, 0, 0))
         .unwrap();
     assert!(!toast(&client));
     ping(&client, "test.generation");
@@ -390,7 +383,7 @@ fn origin_consent_cannot_be_approved_by_reopened_window_or_after_close() {
     );
     let record = f.install_bytes(&bytes);
     let hub = f.hub();
-    let (first, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (first, _) = hub.open_window().unwrap();
     activate(&first, "test.origin");
     let mut review = None;
     wait(|| {
@@ -409,7 +402,7 @@ fn origin_consent_cannot_be_approved_by_reopened_window_or_after_close() {
         .state_directory
         .join("origins")
         .join(format!("{}.json", record.installation_id));
-    let (sibling, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (sibling, _) = hub.open_window().unwrap();
     sibling.confirm_origin(review.id, true, false).unwrap();
     wait(|| {
         sibling.poll().iter().any(|n| {
@@ -430,7 +423,7 @@ fn origin_consent_cannot_be_approved_by_reopened_window_or_after_close() {
         first.confirm_origin(review.id, true, false),
         Err(ErrorCode::Cancelled)
     ));
-    let (second, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (second, _) = hub.open_window().unwrap();
     second.confirm_origin(review.id, true, false).unwrap();
     wait(|| {
         second.poll().iter().any(|n| {
@@ -459,7 +452,7 @@ fn presentation_slots_keep_accounting_and_only_dirty_changed_values() {
         false,
     ));
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     let mut ui = WindowSession::new(client, None);
     activate(ui.client(), "test.presentation");
     wait(|| {
@@ -491,11 +484,16 @@ fn presentation_slots_keep_accounting_and_only_dirty_changed_values() {
 }
 
 #[test]
-fn two_isolated_plugin_hosts_do_not_share_state_and_inbox_snapshot_is_consistent() {
+fn two_isolated_plugin_hosts_do_not_share_state_and_file_access_requires_read_state() {
     use crate::product::PluginHost;
     let mut f1 = Fixture::new();
     let mut f2 = Fixture::new();
-    f1.install("test.host_a");
+    f1.install_bytes(&package_with(
+        "test.host_a",
+        &[Capability::ReadState, Capability::Notifications],
+        r#"{"ok":[]}"#,
+        false,
+    ));
     f2.install("test.host_b");
     let host1 = PluginHost::from_parts(f1.resources.clone(), f1.hub());
     let host2 = PluginHost::from_parts(f2.resources.clone(), f2.hub());
@@ -510,17 +508,18 @@ fn two_isolated_plugin_hosts_do_not_share_state_and_inbox_snapshot_is_consistent
     });
     assert!(!m1.client().is_ready("test.host_b"));
     assert!(!m2.client().is_ready("test.host_a"));
+    assert_eq!(
+        m1.client().file_access("test.host_a").unwrap().1,
+        m1.client().access("test.host_a").unwrap().generation,
+    );
+    assert!(m2.client().file_access("test.host_b").is_none());
     m1.client()
-        .advance(Generation {
-            media: Id(7),
-            seek: Id(3),
-            context: Id(1),
-        })
+        .advance(crate::scope::test_generation(7, 3, 1))
         .unwrap();
-    let snap = client_inbox(m1.client()).snapshot();
-    assert_eq!(snap.generation.media, Id(7));
-    assert!(!snap.closed);
-    drop(snap);
+    let state = client_inbox(m1.client()).lock();
+    assert_eq!(state.generation.media, Id(7));
+    assert!(!state.closed);
+    drop(state);
     host1.shutdown();
     drop((m1, host1));
     wait(|| f1.resources.ledger.used(None, Resource::HostBytes) == 0);
@@ -550,7 +549,7 @@ fn media_lifecycle_coalesces_past_a_full_ordinary_queue() {
         _lease: lease,
     });
     let hub = Hub(Arc::new(Connection(shared.clone(), Default::default())));
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     shared.gate.lock().unwrap().commands.clear();
     for _ in 0..64 {
         client.update_snapshot(PlaybackSnapshot::default()).unwrap();
@@ -624,7 +623,7 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
     std::fs::write(&origin_file, b"{}").unwrap();
 
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.uninstall");
     wait(|| ready(&client, "test.uninstall"));
     let binding = client.catalog().plugins[0].binding.clone().unwrap();
@@ -877,7 +876,7 @@ fn uninstall_blocked_on_origins_preserves_state_and_retries_the_same_identity() 
     std::fs::write(&state, b"{}").unwrap();
     std::fs::write(&origins, b"{}").unwrap();
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, id);
     wait(|| ready(&client, id));
     let lock = iris_core::fs_util::lock_file(&origins.with_extension("lock")).unwrap();
@@ -931,8 +930,8 @@ fn uninstall_notice_cannot_clear_a_sibling_reinstallation() {
     let path = f.root.join("candidate.irisplugin");
     std::fs::write(&path, package(id)).unwrap();
     let hub = f.hub();
-    let (a, _) = hub.open_window(Generation::default(), None).unwrap();
-    let (b, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (a, _) = hub.open_window().unwrap();
+    let (b, _) = hub.open_window().unwrap();
     activate(&a, id);
     wait(|| ready(&a, id));
     a.uninstall(id, &original.installation_id, false).unwrap();
@@ -1012,7 +1011,7 @@ fn websocket_only_plugin_can_request_and_receive_ws_origin_consent() {
     );
     let record = f.install_bytes(&bytes);
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.ws_origin");
     let mut review = None;
     wait(|| {
@@ -1087,7 +1086,7 @@ fn overwrite_reinstall_without_keep_identity_scrubs_prior_data_and_object() {
     std::fs::write(&v2_path, &v2).unwrap();
 
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.overwrite");
     wait(|| ready(&client, "test.overwrite"));
     let review_id = client.review(v2_path).unwrap();
@@ -1122,7 +1121,7 @@ fn reload_with_snapshot_respects_updated_disabled_set() {
     let mut f = Fixture::new();
     f.install("test.toggle");
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     let mut ui = WindowSession::new(client, None);
     activate(ui.client(), "test.toggle");
     wait(|| {
@@ -1206,7 +1205,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
         disabled: BTreeSet::new(),
     })
     .unwrap();
-    let (c1, _) = hub1.open_window(Generation::default(), None).unwrap();
+    let (c1, _) = hub1.open_window().unwrap();
     activate(&c1, "iris.expand");
     wait(|| ready(&c1, "iris.expand"));
     let v1_id = i1.record("iris.expand").unwrap().unwrap().installation_id;
@@ -1232,7 +1231,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
         disabled: BTreeSet::new(),
     })
     .unwrap();
-    let (c2, _) = hub2.open_window(Generation::default(), None).unwrap();
+    let (c2, _) = hub2.open_window().unwrap();
     let mut review_id = None;
     wait(|| {
         for n in c2.poll() {
@@ -1275,7 +1274,7 @@ fn inbox_reserves_lifecycle_slots_and_tracks_overflow() {
     let mut f = Fixture::new();
     f.install("test.inbox");
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     activate(&client, "test.inbox");
     wait(|| ready(&client, "test.inbox"));
     // Ready is published before the fixture's Window callback can enqueue its
@@ -1351,7 +1350,7 @@ fn subtitle_window_state_syncs_directly_into_inbox_past_full_command_queue() {
         _lease: lease,
     });
     let hub = Hub(Arc::new(Connection(shared.clone(), Default::default())));
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
     shared.gate.lock().unwrap().commands.clear();
     for _ in 0..64 {
         client.update_snapshot(PlaybackSnapshot::default()).unwrap();
@@ -1386,7 +1385,7 @@ fn stopping_active_plugin_clears_binding_updates_manifest_and_releases_host_byte
     let v1_bytes = plugin_package_with_version("test.stop_clear", "1.0.0", "V1 Name");
     let v1 = f.install_bytes(&v1_bytes);
     let hub = f.hub();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let (client, _) = hub.open_window().unwrap();
 
     activate(&client, "test.stop_clear");
     wait(|| ready(&client, "test.stop_clear"));

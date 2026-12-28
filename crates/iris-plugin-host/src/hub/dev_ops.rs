@@ -248,7 +248,7 @@ impl Worker {
 mod tests {
     use super::super::*;
     use crate::{installation::Installer, runtime::Setup, services::Resources};
-    use iris_api::v2::{Capability, Generation};
+    use iris_api::v2::Capability;
     use iris_core::vault::CredentialVault;
     use std::{
         collections::BTreeSet,
@@ -302,7 +302,7 @@ mod tests {
     ) -> T {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            for notice in client.poll_bounded(32, 64) {
+            for notice in client.poll_bounded(32, 64).0 {
                 if let Some(found) = pred(notice) {
                     return found;
                 }
@@ -340,7 +340,7 @@ mod tests {
             disabled: BTreeSet::new(),
         })
         .unwrap();
-        let (client, _rx) = hub.open_window(Generation::default(), None).unwrap();
+        let (client, _rx) = hub.open_window().unwrap();
 
         // 1. First load goes through Host Permission Review.
         write_dev_dir(&dev_dir, "vendor.live", "0.1.0", &["notifications"], "v1");
@@ -506,7 +506,7 @@ mod tests {
             disabled: BTreeSet::new(),
         })
         .unwrap();
-        let (client, _rx) = hub.open_window(Generation::default(), None).unwrap();
+        let (client, _rx) = hub.open_window().unwrap();
 
         write_source_dev("0.1.0", "v1");
         let review_id = client.dev_review_path(dev_dir.clone()).unwrap();
@@ -541,7 +541,10 @@ mod tests {
         // Start a SourceBrowse that stays pending in the plugin.
         let (_view, req_id) = client
             .browse(
-                "vendor.src",
+                client
+                    .catalog()
+                    .active_plugin(&installed.plugin_id)
+                    .unwrap(),
                 BrowseTarget {
                     source: "src".into(),
                     folder: None,
@@ -559,7 +562,7 @@ mod tests {
         let mut saw_installed = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !(saw_cancelled && saw_installed) {
-            for notice in client.poll_bounded(32, 64) {
+            for notice in client.poll_bounded(32, 64).0 {
                 match notice {
                     Notice::Error {
                         plugin: Some(p),

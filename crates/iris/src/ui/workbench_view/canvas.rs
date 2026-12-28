@@ -31,6 +31,7 @@ use super::{
     resolve_decor_svg_uri, resolve_localized_text, resolve_view_color,
 };
 use crate::theme::ThemeTokens;
+use crate::ui::kit::text_label;
 
 /// Aspect-fit centered transform shared by vector painting and inverse-transform pointer hit-testing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -607,7 +608,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                 .unwrap_or_else(|| fallback_label.to_owned());
             let range_ctx = RangeOverlayCtx {
                 target: RangeTarget {
-                    pages: ctx.rctx.page_target(),
+                    pages: ctx.rctx.pages.clone(),
                     action: *action,
                     media: ctx.shell.plugins().generation().media,
                     key: ctx.rctx.scoped_node_id(id),
@@ -1295,7 +1296,7 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, node: &ViewNode) -> AnyEleme
     if let Some(uri) = icon_uri {
         btn = btn.child(svg().path(uri).size(px(22.)).text_color(fg));
     } else if !label_text.is_empty() {
-        btn = btn.child(div().text_size(t.text_sm).text_color(fg).child(label_text));
+        btn = btn.child(text_label(label_text, t.text_sm, fg));
     }
 
     btn.into_any_element()

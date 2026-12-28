@@ -960,11 +960,25 @@ pub(crate) enum MediaKey {
 }
 
 pub(crate) struct NowPlaying<'a> {
-    pub(crate) title: std::borrow::Cow<'a, str>,
+    pub(crate) title: String,
     pub(crate) is_video: bool,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) loaded: bool,
     pub(crate) state: &'a iris_core::player::PlaybackState,
+}
+
+impl<'a> NowPlaying<'a> {
+    pub(crate) fn new(
+        info: iris_app::NowPlayingSnapshot,
+        view: iris_app::PlaybackView<'a>,
+    ) -> Self {
+        Self {
+            title: info.title,
+            is_video: info.is_video,
+            loaded: view.is_loaded(),
+            state: view.state(),
+        }
+    }
 }
 
 /// Default folder for saved screenshots (`Desktop` on macOS, `Pictures`/`Desktop` on Windows).
@@ -1004,6 +1018,7 @@ pub(crate) fn default_screenshot_dir() -> PathBuf {
 pub(crate) fn decode_thumbnail_uri(
     uri: &iris_core::media_uri::MediaUri,
     max_dim: u32,
+    expected: Option<&iris_core::photo::FileVersion>,
 ) -> Option<Arc<RenderImage>> {
     match uri {
         iris_core::media_uri::MediaUri::Local(path) => decode_thumbnail(path, max_dim),
@@ -1012,6 +1027,7 @@ pub(crate) fn decode_thumbnail_uri(
                 archive,
                 entry,
                 iris_core::archive::MAX_PHOTO_ENTRY_BYTES,
+                expected,
             )
             .ok()?;
             decode_thumbnail_bytes(&bytes, max_dim)
@@ -1034,36 +1050,11 @@ pub(crate) fn decode_thumbnail_bytes(bytes: &[u8], max_dim: u32) -> Option<Arc<R
     if let Some(img) = windows::decode_thumbnail_wic_bytes(bytes, max_dim) {
         return Some(img);
     }
-    decode_thumbnail_bytes_fallback(bytes, max_dim)
-}
-
-fn decode_thumbnail_bytes_fallback(bytes: &[u8], max_dim: u32) -> Option<Arc<RenderImage>> {
-    const MAX_BYTES: u64 = 128 * 1024 * 1024;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_BYTES);
-    limits.max_image_width = Some(MAX_SOURCE_DIM);
-    limits.max_image_height = Some(MAX_SOURCE_DIM);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().ok()?;
-    let (width, height) = decoder.dimensions();
-    if !valid_thumbnail_source(width.into(), height.into()) {
-        return None;
-    }
-    limits.reserve(decoder.total_bytes()).ok()?;
-    decoder.set_limits(limits).ok()?;
-    let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let thumb = apply_exif_orientation(
-        img.thumbnail(max_dim, max_dim),
-        iris_core::photo::exif_orientation_bytes(bytes, None),
-    );
-    let mut rgba = thumb.into_rgba8();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // GPUI RenderImage expects straight BGRA.
-    }
-    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+    decode_thumbnail_fallback(
+        image::ImageReader::new(std::io::Cursor::new(bytes)),
+        max_dim,
+        || iris_core::photo::exif_orientation_bytes(bytes, None),
+    )
 }
 
 /// Decodes a compact straight-BGRA `RenderImage` thumbnail entirely in memory.
@@ -1080,7 +1071,9 @@ pub(crate) fn decode_thumbnail(path: &Path, max_dim: u32) -> Option<Arc<RenderIm
     if let Some(img) = windows::decode_thumbnail_wic(path, max_dim) {
         return Some(img);
     }
-    decode_thumbnail_fallback(path, max_dim)
+    decode_thumbnail_fallback(image::ImageReader::open(path).ok()?, max_dim, || {
+        iris_core::photo::exif_orientation(path)
+    })
 }
 
 const MAX_SOURCE_DIM: u32 = 16_384;
@@ -1090,14 +1083,16 @@ fn valid_thumbnail_source(width: u64, height: u64) -> bool {
     (1..=limit).contains(&width) && (1..=limit).contains(&height) && width * height <= 100_000_000
 }
 
-/// Bounded cross-platform thumbnail decoder fallback with EXIF orientation support.
-fn decode_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
-    const MAX_BYTES: u64 = 128 * 1024 * 1024;
-    let mut reader = image::ImageReader::open(path).ok()?;
+/// Bound the decoder's working memory after accounting for its output buffer.
+fn bounded_image_decoder<'a>(
+    mut reader: image::ImageReader<impl std::io::BufRead + std::io::Seek + 'a>,
+    max_dim: u32,
+    max_bytes: u64,
+) -> Option<impl image::ImageDecoder + 'a> {
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_BYTES);
-    limits.max_image_width = Some(MAX_SOURCE_DIM);
-    limits.max_image_height = Some(MAX_SOURCE_DIM);
+    limits.max_alloc = Some(max_bytes);
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
@@ -1106,16 +1101,22 @@ fn decode_thumbnail_fallback(path: &Path, max_dim: u32) -> Option<Arc<RenderImag
     }
     limits.reserve(decoder.total_bytes()).ok()?;
     decoder.set_limits(limits).ok()?;
+    Some(decoder)
+}
+
+fn decode_thumbnail_fallback(
+    reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
+    max_dim: u32,
+    orientation: impl FnOnce() -> u16,
+) -> Option<Arc<RenderImage>> {
+    let decoder = bounded_image_decoder(
+        reader.with_guessed_format().ok()?,
+        MAX_SOURCE_DIM,
+        128 << 20,
+    )?;
     let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let thumb = apply_exif_orientation(
-        img.thumbnail(max_dim, max_dim),
-        iris_core::photo::exif_orientation(path),
-    );
-    let mut rgba = thumb.into_rgba8();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // GPUI RenderImage expects straight BGRA.
-    }
-    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+    let thumb = apply_exif_orientation(img.thumbnail(max_dim, max_dim), orientation());
+    Some(render_image_from_rgba(thumb.into_rgba8()))
 }
 
 /// Hour, minute and second in the system time zone.
@@ -1146,11 +1147,21 @@ pub(crate) fn render_image_from_bgra(
     height: u32,
     bgra: Vec<u8>,
 ) -> Option<Arc<RenderImage>> {
-    if width == 0 || height == 0 {
+    let bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if bytes == 0 || bytes != bgra.len() {
         return None;
     }
     let buf = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
+fn render_image_from_rgba(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2); // GPUI expects straight BGRA.
+    }
+    Arc::new(RenderImage::new([image::Frame::new(rgba)]))
 }
 
 /// Decoded embedded cover art for a local audio file, ready for GPUI rendering
@@ -1209,13 +1220,8 @@ pub(crate) fn decode_audio_cover_bytes(bytes: &[u8]) -> Option<DecodedAudioCover
     };
     scaled.apply_orientation(orientation);
     let display_size = (scaled.width().max(1), scaled.height().max(1));
-    let mut rgba = scaled.into_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2); // GPUI RenderImage expects straight BGRA.
-    }
-    let image = Arc::new(RenderImage::new([image::Frame::new(rgba)]));
     Some(DecodedAudioCover {
-        image,
+        image: render_image_from_rgba(scaled.into_rgba8()),
         display_size,
     })
 }
@@ -1247,11 +1253,7 @@ pub(crate) fn decode_remote_thumbnail(
         decoded
     };
     thumb.apply_orientation(orientation);
-    let mut rgba = thumb.into_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+    Some(render_image_from_rgba(thumb.into_rgba8()))
 }
 
 #[derive(Default)]
@@ -1315,22 +1317,13 @@ fn decode_image_bytes(
     } else {
         None
     };
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(max_dim);
-    limits.max_image_height = Some(max_dim);
-    limits.max_alloc = Some(max_bytes);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().ok()?;
+    let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut decoder = bounded_image_decoder(reader, max_dim, max_bytes)?;
     let (w, h) = decoder.dimensions();
-    if !valid_thumbnail_source(w.into(), h.into()) || u64::from(w) * u64::from(h) * 4 > max_bytes {
+    let rgba_bytes = u64::from(w) * u64::from(h) * 4;
+    if rgba_bytes > max_bytes || !reserve(decoder.total_bytes().max(rgba_bytes)) {
         return None;
     }
-    limits.reserve(decoder.total_bytes()).ok()?;
-    if !reserve(decoder.total_bytes().max(u64::from(w) * u64::from(h) * 4)) {
-        return None;
-    }
-    decoder.set_limits(limits).ok()?;
     let orientation = if let Some(meta) = webp {
         let data = bytes.get(meta.exif)?;
         let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
@@ -1345,19 +1338,15 @@ fn decode_image_bytes(
 }
 
 pub(crate) fn apply_exif_orientation(
-    img: image::DynamicImage,
+    mut img: image::DynamicImage,
     orientation: u16,
 ) -> image::DynamicImage {
-    match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate270().fliph(),
-        8 => img.rotate270(),
-        _ => img,
+    if let Ok(value) = u8::try_from(orientation)
+        && let Some(transform) = image::metadata::Orientation::from_exif(value)
+    {
+        img.apply_orientation(transform);
     }
+    img
 }
 
 #[cfg(test)]
@@ -1678,9 +1667,30 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_fallback_trusts_the_header_and_rotates_straight_bgra() {
+        use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let pixels = RgbaImage::from_fn(2, 1, |x, _| Rgba([x as u8, 10, 20, 128]));
+        let mut png = Cursor::new(Vec::new());
+        pixels.write_to(&mut png, ImageFormat::Png).unwrap();
+        png.set_position(0);
+        let reader = ImageReader::with_format(png, ImageFormat::Jpeg);
+        let thumb = super::decode_thumbnail_fallback(reader, 2, || 6).unwrap();
+        let size = thumb.size(0);
+        assert_eq!((i32::from(size.width), i32::from(size.height)), (1, 2));
+        assert_eq!(
+            thumb.as_bytes(0).unwrap(),
+            &[20, 10, 0, 128, 20, 10, 1, 128]
+        );
+    }
+
+    #[test]
     fn render_image_from_bgra_preserves_channel_order_and_rejects_bad_buffers() {
         assert!(render_image_from_bgra(0, 1, vec![]).is_none());
         assert!(render_image_from_bgra(2, 2, vec![0; 12]).is_none());
+        assert!(render_image_from_bgra(1, 1, vec![0; 5]).is_none());
+        assert!(render_image_from_bgra(u32::MAX, u32::MAX, vec![]).is_none());
         let bgra = vec![
             10, 20, 240, 255, // red-dominant BGRA pixel
             240, 20, 10, 255, // blue-dominant BGRA pixel

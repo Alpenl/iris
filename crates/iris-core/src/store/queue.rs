@@ -4,7 +4,7 @@
 //! caps. If an existing `queue.json` cannot be read or fails validation, `write_blocked` is
 //! set so subsequent queue mutations never overwrite the corrupt file on disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::bounded_json::{self, BoundedJsonError};
 use crate::catalog::{PlayQueue, QueueItem, QueueOrder};
-use crate::fs_util;
+use crate::fs_util::{self, FileStamp};
 use crate::library::Kind;
 use crate::media_uri::{MediaUri, has_malformed_percent_escape, starts_with_known_scheme};
-use crate::photo::FileVersion;
-use crate::playlist::{is_clean_ascii_title, is_forbidden_export_char, sanitize_single_line_title};
+use crate::playlist::{is_clean_title, is_forbidden_export_char, sanitize_single_line_title};
+use crate::profile_restore::{StoreWriteLock, guard_store_write};
 use crate::write_guard::WriteGuard;
 
 /// Allow long, percent-encoded file URIs while bounding the entire snapshot.
@@ -81,26 +81,40 @@ struct PersistedQueue<T = Vec<PersistedQueueItem>> {
     items: T,
 }
 
-type SavedMetadata = HashMap<MediaUri, (String, Kind)>;
+#[derive(Clone, Debug)]
+enum SavedRow {
+    Removed,
+    Changed(String, Kind),
+}
+
+type SavedDifferences = HashMap<MediaUri, SavedRow>;
 
 /// Live queues stay independent. For a merged snapshot remember only the
-/// metadata that differed from this window's rows at its last successful save.
+/// differences from this window's rows at its last successful save.
 #[derive(Clone, Debug, Default)]
 enum DiskBaseline {
     #[default]
     Missing,
-    Local(Option<FileVersion>),
-    Merged(SavedMetadata),
+    Local(Option<FileStamp>),
+    Merged(SavedDifferences),
 }
 
 impl DiskBaseline {
-    fn row_unchanged(&self, local: &QueueItem, disk: &QueueItem) -> bool {
-        if let Self::Merged(rows) = self
-            && let Some((title, kind)) = rows.get(&disk.uri)
-        {
-            return disk.title == *title && disk.kind == *kind;
+    fn difference(&self, uri: &MediaUri) -> Option<&SavedRow> {
+        match self {
+            Self::Merged(rows) => rows.get(uri),
+            _ => None,
         }
-        disk == local
+    }
+
+    /// Seeing a deletion detaches the old occurrence immediately, even when
+    /// the pending edit cannot be published. No other edits are acknowledged.
+    fn observe_removal(&mut self, uri: &MediaUri) {
+        if let Self::Merged(rows) = self {
+            rows.insert(uri.clone(), SavedRow::Removed);
+        } else {
+            *self = Self::Merged(HashMap::from([(uri.clone(), SavedRow::Removed)]));
+        }
     }
 }
 
@@ -111,7 +125,6 @@ pub struct QueueStore {
     order: QueueOrder,
     backing_path: Option<PathBuf>,
     write_guard: WriteGuard,
-    warned_write_blocked: bool,
     disk: DiskBaseline,
 }
 
@@ -132,17 +145,16 @@ impl QueueStore {
 
     pub fn load_from(path: &Path) -> Self {
         match read_queue_file(path) {
-            Ok(Some((items, order, disk_version))) => Self {
+            Ok((items, order, disk_version)) => Self {
                 items,
                 order,
                 backing_path: Some(path.to_path_buf()),
                 write_guard: WriteGuard::default(),
-                warned_write_blocked: false,
-                disk: DiskBaseline::Local(disk_version),
-            },
-            Ok(None) => Self {
-                backing_path: Some(path.to_path_buf()),
-                ..Self::default()
+                disk: if disk_version.is_some() {
+                    DiskBaseline::Local(disk_version)
+                } else {
+                    DiskBaseline::Missing
+                },
             },
             Err(err) => {
                 log::warn!(
@@ -152,7 +164,6 @@ impl QueueStore {
                 Self {
                     backing_path: Some(path.to_path_buf()),
                     write_guard: WriteGuard::load_error(),
-                    warned_write_blocked: false,
                     ..Self::default()
                 }
             }
@@ -161,6 +172,13 @@ impl QueueStore {
 
     pub fn is_write_blocked(&self) -> bool {
         self.write_guard.is_blocked()
+    }
+
+    fn require_writable(&self) -> Result<(), QueueStoreError> {
+        if self.is_write_blocked() {
+            return Err(QueueStoreError::WriteBlocked);
+        }
+        Ok(())
     }
 
     pub fn backing_path(&self) -> Option<&Path> {
@@ -188,15 +206,23 @@ impl QueueStore {
     /// Returns `Ok(true)` if `queue.json` was written, `Ok(false)` if unchanged or in-memory,
     /// and `Err(QueueStoreError::WriteBlocked)` if writes are blocked due to prior load failure.
     pub fn sync_from_queue(&mut self, queue: &PlayQueue) -> Result<bool, QueueStoreError> {
+        self.require_writable()?;
         if queue.order() == self.order
             && queue.len() == self.items.len()
-            && self.items.iter().zip(queue.items()).all(|(saved, live)| {
-                saved == live && is_clean_ascii_title(&saved.title, MAX_TITLE_BYTES)
-            })
+            && self
+                .items
+                .iter()
+                .zip(queue.items())
+                .all(|(saved, live)| saved == live && is_clean_title(&saved.title, MAX_TITLE_BYTES))
         {
             return Ok(false);
         }
-        self.sync_items(filter_persistable_items(queue.items())?, queue.order())
+        self.sync_items(
+            filter_persistable_items(queue.items().iter())?,
+            queue.order(),
+            false,
+            write_persisted_queue,
+        )
     }
 
     /// A replacement is all-or-nothing: dropping even one private/invalid identity
@@ -206,12 +232,12 @@ impl QueueStore {
         queue: &PlayQueue,
         private: bool,
     ) -> Result<(), QueueStoreError> {
-        let items = complete_persistable_items(queue.items())?;
+        let items = complete_persistable_items(queue.items().iter())?;
         if !private {
-            if self.is_write_blocked() {
-                return Err(QueueStoreError::WriteBlocked);
-            }
-            self.sync_items(items, queue.order())?;
+            // The caller will discard live history on success. Even an identical
+            // replacement must check the current restart file under the lock.
+            self.require_writable()?;
+            self.sync_items(items, queue.order(), true, write_persisted_queue)?;
         }
         Ok(())
     }
@@ -220,16 +246,17 @@ impl QueueStore {
         &mut self,
         next_items: Vec<QueueItem>,
         next_order: QueueOrder,
+        verify_unchanged: bool,
+        publish: impl FnOnce(
+            &Path,
+            &[QueueItem],
+            QueueOrder,
+            Option<FileStamp>,
+        ) -> Result<(Option<FileStamp>, bool), QueueStoreError>,
     ) -> Result<bool, QueueStoreError> {
-        if self.items == next_items && self.order == next_order {
+        let changed = self.order != next_order || self.items != next_items;
+        if !changed && !verify_unchanged {
             return Ok(false);
-        }
-        if self.write_guard.is_blocked() {
-            if !self.warned_write_blocked {
-                log::warn!("refusing to overwrite unreadable or corrupt queue.json");
-                self.warned_write_blocked = true;
-            }
-            return Err(QueueStoreError::WriteBlocked);
         }
         let Some(path) = self.backing_path.as_deref() else {
             self.items = next_items;
@@ -238,73 +265,72 @@ impl QueueStore {
         };
         // Windows have independent live queues but one restart file. Apply only
         // this window's changes to the latest disk state under the writer lock.
-        let _lock =
-            fs_util::lock_file(&path.with_extension("lock")).map_err(|_| QueueStoreError::Io)?;
-        let disk_unchanged = match &self.disk {
-            DiskBaseline::Missing => std::fs::symlink_metadata(path)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-            DiskBaseline::Local(Some(known)) => FileVersion::read_any(path).as_ref() == Some(known),
-            _ => false,
-        };
-        let baseline = if disk_unchanged {
-            DiskBaseline::Local(write_persisted_queue(path, &next_items, next_order)?)
-        } else {
-            let (disk, disk_order) = match read_queue_file(path) {
-                Ok(Some((items, order, _))) => (items, order),
-                Ok(None) => (Vec::new(), QueueOrder::default()),
-                Err(err) => {
-                    self.write_guard.mark_load_error();
-                    return Err(err);
-                }
-            };
-            let order = if next_order == self.order {
-                disk_order
-            } else {
-                next_order
-            };
-            if order == next_order
-                && disk == self.items
-                && !matches!(self.disk, DiskBaseline::Merged(_))
-            {
-                DiskBaseline::Local(write_persisted_queue(path, &next_items, order)?)
-            } else {
-                let (merged, differences) =
-                    merge_window_edits(&self.items, &next_items, disk, &self.disk)?;
-                let version = write_persisted_queue(path, &merged, order)?;
-                if merged == next_items && order == next_order {
-                    DiskBaseline::Local(version)
-                } else {
-                    DiskBaseline::Merged(differences)
-                }
+        let _lock = lock_queue(path)?;
+        let (snapshot, original) = match &self.disk {
+            DiskBaseline::Missing if matches!(FileStamp::read(path), Ok(None)) => (None, None),
+            DiskBaseline::Local(Some(known)) if FileStamp::verify(path, Some(known)).is_ok() => {
+                (None, Some(*known))
             }
+            _ => {
+                let (rows, order, stamp) =
+                    read_queue_file(path).inspect_err(|_| self.write_guard.mark_load_error())?;
+                (Some((rows, order)), stamp)
+            }
+        };
+        let (baseline, written) = match snapshot {
+            Some((disk, disk_order))
+                if disk_order != self.order
+                    || disk != self.items
+                    || matches!(self.disk, DiskBaseline::Merged(_)) =>
+            {
+                // Verification alone must retain the titles and removals actually seen.
+                if !changed {
+                    self.disk =
+                        DiskBaseline::Merged(row_differences(&self.items, &disk, &self.disk));
+                    return Ok(false);
+                }
+                let order = if next_order == self.order {
+                    disk_order
+                } else {
+                    next_order
+                };
+                let (merged, differences) =
+                    merge_window_edits(&self.items, &next_items, disk, &mut self.disk)?;
+                let (version, written) = publish(path, &merged, order, original)?;
+                let baseline =
+                    if differences.is_empty() && order == next_order && merged == next_items {
+                        DiskBaseline::Local(version)
+                    } else {
+                        DiskBaseline::Merged(differences)
+                    };
+                (baseline, written)
+            }
+            _ if changed => {
+                let (version, written) = publish(path, &next_items, next_order, original)?;
+                (DiskBaseline::Local(version), written)
+            }
+            Some(_) => {
+                self.disk = DiskBaseline::Local(original);
+                return Ok(false);
+            }
+            None => return Ok(false),
         };
         // Keep the local baseline. Otherwise the next local edit would look like
         // an explicit deletion of everything added by a sibling.
         self.items = next_items;
         self.order = next_order;
         self.disk = baseline;
-        Ok(true)
+        Ok(written)
     }
 
     /// Explicitly writes `queue` to `path` unless this store is `write_blocked`.
     pub fn save_to(&self, path: &Path, queue: &PlayQueue) -> Result<(), QueueStoreError> {
-        if self.write_guard.is_blocked() {
-            return Err(QueueStoreError::WriteBlocked);
-        }
-        let items = filter_persistable_items(queue.items())?;
-        // Keep this explicit persistence entry point fail-closed as well.  A
-        // caller can pass a path that was never loaded by this store, so the
-        // store-local `write_blocked` bit does not protect a corrupt target.
-        // Validate the current snapshot while holding the same sibling lock
-        // used by `sync_from_queue`, then replace it atomically.  This avoids
-        // clobbering an unreadable queue (or a file with an unknown schema)
-        // merely because the caller requested a direct save.
-        let _lock =
-            fs_util::lock_file(&path.with_extension("lock")).map_err(|_| QueueStoreError::Io)?;
-        if read_queue_file(path).is_err() {
-            return Err(QueueStoreError::WriteBlocked);
-        }
-        write_persisted_queue(path, &items, queue.order()).map(|_| ())
+        self.require_writable()?;
+        let items = filter_persistable_items(queue.items().iter())?;
+        // The target may differ from the file we loaded. Always validate it under its lock.
+        let _lock = lock_queue(path)?;
+        let (_, _, original) = read_queue_file(path).map_err(|_| QueueStoreError::WriteBlocked)?;
+        write_persisted_queue(path, &items, queue.order(), original).map(|_| ())
     }
 }
 
@@ -315,30 +341,25 @@ impl super::Store {
     }
 }
 
-type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileVersion>);
+type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileStamp>);
 
 pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
     decode_queue(bytes).map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreError> {
-    let Some(file) = fs_util::open_regular_file(path).map_err(|_| QueueStoreError::Io)? else {
-        return Ok(None);
-    };
-    let meta = file.metadata().map_err(|_| QueueStoreError::Io)?;
-    if !meta.is_file() {
-        return Err(QueueStoreError::Io);
-    }
-    let version = FileVersion::from_file_any(&file, &meta);
-    let bytes = fs_util::read_file_bounded(&file, MAX_QUEUE_BYTES).map_err(|err| {
+fn read_queue_file(path: &Path) -> Result<ReadQueueSnapshot, QueueStoreError> {
+    let snapshot = fs_util::read_stamped_file_bounded(path, MAX_QUEUE_BYTES).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidData {
             QueueStoreError::TooLarge
         } else {
             QueueStoreError::Io
         }
     })?;
+    let Some((bytes, version)) = snapshot else {
+        return Ok(ReadQueueSnapshot::default());
+    };
     let (items, order) = decode_queue(&bytes)?;
-    Ok(Some((items, order, version)))
+    Ok((items, order, Some(version)))
 }
 
 fn decode_queue(bytes: &[u8]) -> Result<(Vec<QueueItem>, QueueOrder), QueueStoreError> {
@@ -380,27 +401,86 @@ fn merge_window_edits(
     base: &[QueueItem],
     local: &[QueueItem],
     disk: Vec<QueueItem>,
-    baseline: &DiskBaseline,
-) -> Result<(Vec<QueueItem>, SavedMetadata), QueueStoreError> {
-    let original: HashMap<_, _> = base.iter().map(|item| (&item.uri, item)).collect();
-    let present: HashSet<_> = disk.iter().map(|item| &item.uri).collect();
-    let selected: HashMap<_, _> = local.iter().map(|item| (&item.uri, item)).collect();
-    // Only items surviving in both windows can anchor insertions. A deletion
-    // on either side wins, even if the other window moved that item.
-    let ranks: HashMap<_, _> = base
-        .iter()
-        .filter(|item| present.contains(&item.uri) && selected.contains_key(&item.uri))
-        .enumerate()
-        .map(|(rank, item)| (&item.uri, rank))
-        .collect();
-    let order = |items: &[QueueItem]| {
-        items
-            .iter()
-            .filter_map(|item| ranks.get(&item.uri).copied())
-            .collect::<Vec<_>>()
+    baseline: &mut DiskBaseline,
+) -> Result<(Vec<QueueItem>, SavedDifferences), QueueStoreError> {
+    enum Place<'a> {
+        Added(&'a QueueItem),
+        Retained(usize),
+        Omitted,
+    }
+    // Index both windows once. The first writer owns simultaneous additions.
+    let mut positions = HashMap::with_capacity(local.len().max(disk.len()));
+    let mut mine: Vec<_> = local.iter().map(Place::Added).collect();
+    let mut theirs: Vec<_> = disk.iter().map(Place::Added).collect();
+    for (i, row) in local.iter().enumerate() {
+        positions.insert(&row.uri, (Some(i), None));
+    }
+    for (j, row) in disk.iter().enumerate() {
+        let (i, current) = positions.entry(&row.uri).or_default();
+        *current = Some(j);
+        if let Some(i) = *i {
+            mine[i] = Place::Omitted;
+        }
+    }
+    let mut retained = Vec::with_capacity(base.len().min(local.len()).min(disk.len()));
+    for before in base {
+        let uri = &before.uri;
+        let (local_index, disk_index) = positions.get(uri).copied().unwrap_or_default();
+        if let Some(i) = local_index {
+            mine[i] = Place::Omitted;
+        }
+        // A re-added occurrence stays independent of its detached predecessor.
+        let previous = baseline.difference(uri);
+        if matches!(previous, Some(SavedRow::Removed)) {
+            continue;
+        }
+        let Some(j) = disk_index else {
+            baseline.observe_removal(uri);
+            continue;
+        };
+        let Some(i) = local_index else {
+            theirs[j] = Place::Omitted;
+            continue;
+        };
+        let (next, existing) = (&local[i], &disk[j]);
+        let unchanged = match previous {
+            Some(SavedRow::Changed(title, kind)) => {
+                existing.title == *title && existing.kind == *kind
+            }
+            _ => existing == before,
+        };
+        mine[i] = Place::Retained(retained.len());
+        theirs[j] = Place::Retained(retained.len());
+        retained.push(if next != before && unchanged {
+            next
+        } else {
+            existing
+        });
+    }
+    drop(positions);
+
+    // New runs stay with their surviving predecessor, except for appends
+    // after the final survivor, which stay at the end even after a reorder.
+    let mut groups = vec![Vec::new(); retained.len() + 1];
+    let mut tail = Vec::new();
+    let mut split = |places: Vec<_>| {
+        let mut order = Vec::with_capacity(retained.len());
+        let mut group = 0;
+        for place in places {
+            match place {
+                Place::Retained(rank) => {
+                    order.push(rank);
+                    group = rank + 1;
+                }
+                Place::Added(item) if order.len() == retained.len() => tail.push(item),
+                Place::Added(item) => groups[group].push(item),
+                Place::Omitted => {}
+            }
+        }
+        order
     };
-    let mut merged_order = order(&disk);
-    let local_order = order(local);
+    let mut merged_order = split(theirs);
+    let local_order = split(mine);
     // A prefix is complete once neither permutation crosses its end.
     // Independent moves compose. On overlapping moves the current writer wins.
     let mut start = 0;
@@ -418,62 +498,77 @@ fn merge_window_edits(
         }
     }
 
-    // Keep each new run immediately after its surviving predecessor. Leading
-    // and trailing runs stay at the ends, including appends to an empty queue.
-    let mut groups = vec![Vec::new(); ranks.len() + 1];
-    let mut tail = Vec::new();
-    for (items, is_local) in [(disk.as_slice(), false), (local, true)] {
-        let mut group = 0;
-        let mut remaining = ranks.len();
-        for item in items {
-            if let Some(&rank) = ranks.get(&item.uri) {
-                remaining -= 1;
-                group = rank + 1;
-                if !is_local {
-                    // Compare each side to its own last save. A sibling's already
-                    // merged title must not veto a later, independent replacement.
-                    let before = original[&item.uri];
-                    let next = selected[&item.uri];
-                    let row = if next != before && baseline.row_unchanged(before, item) {
-                        next
-                    } else {
-                        item
-                    };
-                    groups[group].push(row.clone());
-                }
-                continue;
-            }
-            // Keep the first saved copy if both windows added the same URI.
-            if original.contains_key(&item.uri) || (is_local && present.contains(&item.uri)) {
-                continue;
-            }
-            if remaining == 0 {
-                tail.push(item.clone());
-            } else {
-                groups[group].push(item.clone());
-            }
-        }
-    }
-    let mut merged = std::mem::take(&mut groups[0]);
+    let mut merged = Vec::with_capacity(local.len().max(disk.len()));
+    merged.append(&mut groups[0]);
     for rank in merged_order {
+        merged.push(retained[rank]);
         merged.append(&mut groups[rank + 1]);
     }
     merged.append(&mut tail);
     // Bound derived titles and encoded URIs before tracking the exact values saved.
-    let merged = complete_persistable_items(&merged)?;
-    let differences = merged
-        .iter()
-        .filter(|row| selected.get(&row.uri).is_some_and(|local| local != row))
-        .map(|row| (row.uri.clone(), (row.title.clone(), row.kind)))
-        .collect();
+    let merged = complete_persistable_items(merged.into_iter())?;
+    let differences = row_differences(local, &merged, baseline);
     Ok((merged, differences))
+}
+
+fn row_differences(
+    local: &[QueueItem],
+    disk: &[QueueItem],
+    previous: &DiskBaseline,
+) -> SavedDifferences {
+    let mut changes = SavedDifferences::new();
+    if !matches!(previous, DiskBaseline::Merged(_)) && local == disk {
+        return changes;
+    }
+    let mut local: HashMap<_, _> = local.iter().map(|row| (&row.uri, row)).collect();
+    for row in disk {
+        // A re-add after an observed deletion belongs to the other window.
+        if matches!(previous.difference(&row.uri), Some(SavedRow::Removed)) {
+            continue;
+        }
+        if local.remove(&row.uri).is_some_and(|item| item != row) {
+            changes.insert(
+                row.uri.clone(),
+                SavedRow::Changed(row.title.clone(), row.kind),
+            );
+        }
+    }
+    changes.extend(
+        local
+            .into_keys()
+            .map(|uri| (uri.clone(), SavedRow::Removed)),
+    );
+    changes
+}
+
+fn lock_queue(path: &Path) -> Result<StoreWriteLock, QueueStoreError> {
+    let lock = fs_util::lock_file(&path.with_extension("lock"))
+        .map(StoreWriteLock)
+        .map_err(|_| QueueStoreError::Io)?;
+    guard_store_write(path).map_err(|_| QueueStoreError::WriteBlocked)?;
+    Ok(lock)
+}
+
+fn matches_snapshot(
+    path: &Path,
+    version: &FileStamp,
+    bytes: &[u8],
+) -> Result<bool, QueueStoreError> {
+    let (file, actual) = fs_util::open_stamped_file(path)
+        .map_err(|_| QueueStoreError::Io)?
+        .ok_or(QueueStoreError::Io)?;
+    if &actual != version {
+        return Err(QueueStoreError::Io);
+    }
+    fs_util::file_matches_bytes(file, bytes).map_err(|_| QueueStoreError::Io)
 }
 
 fn write_persisted_queue(
     path: &Path,
     items: &[QueueItem],
     order: QueueOrder,
-) -> Result<Option<FileVersion>, QueueStoreError> {
+    original: Option<FileStamp>,
+) -> Result<(Option<FileStamp>, bool), QueueStoreError> {
     let payload = PersistedQueue {
         version: QUEUE_SCHEMA_VERSION,
         order,
@@ -483,14 +578,25 @@ fn write_persisted_queue(
         BoundedJsonError::QuotaExceeded => QueueStoreError::QuotaExceeded,
         BoundedJsonError::Invalid => QueueStoreError::InvalidSchema,
     })?;
-    crate::profile_restore::guard_store_write(path).map_err(|_| QueueStoreError::WriteBlocked)?;
-    fs_util::atomic_write(path, &bytes).map_err(|_| QueueStoreError::Io)?;
-    Ok(FileVersion::read_any(path))
+    // Only the fully encoded snapshot may establish byte equality under the writer lock.
+    if let Some(version) = &original
+        && version.len() == bytes.len() as u64
+        && matches_snapshot(path, version, &bytes)?
+    {
+        FileStamp::verify(path, original.as_ref()).map_err(|_| QueueStoreError::Io)?;
+        return Ok((original, false));
+    }
+    let file = fs_util::atomic_write_at(path, &bytes, original.as_ref())
+        .map_err(|_| QueueStoreError::Io)?;
+    Ok((FileStamp::published(path, file).ok(), true))
 }
 
-fn complete_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
+fn complete_persistable_items<'a>(
+    items: impl ExactSizeIterator<Item = &'a QueueItem>,
+) -> Result<Vec<QueueItem>, QueueStoreError> {
+    let expected = items.len();
     let persisted = filter_persistable_items(items)?;
-    if persisted.len() != items.len() {
+    if persisted.len() != expected {
         return Err(QueueStoreError::InvalidSchema);
     }
     Ok(persisted)
@@ -505,7 +611,9 @@ fn has_forbidden_encoded_uri_char(s: &str) -> bool {
     }
 }
 
-fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, QueueStoreError> {
+fn filter_persistable_items<'a>(
+    items: impl ExactSizeIterator<Item = &'a QueueItem>,
+) -> Result<Vec<QueueItem>, QueueStoreError> {
     let mut out = Vec::with_capacity(items.len().min(MAX_QUEUE_ITEMS));
     // Both PlayQueue and the merged snapshot already have a unique row per URI.
     for item in items {
@@ -543,12 +651,51 @@ fn is_persistable_uri(uri: &MediaUri) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
+    use super::{FileStamp, MAX_QUEUE_BYTES, MAX_QUEUE_ITEMS, QueueStore, QueueStoreError};
     use crate::catalog::{PlayQueue, QueueItem, QueueOrder};
     use crate::library::Kind;
     use crate::media_uri::MediaUri;
     use crate::test_util::TestDir;
     use std::path::PathBuf;
+
+    fn item(name: &str) -> QueueItem {
+        QueueItem::new(
+            MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
+            name,
+            Kind::Video,
+        )
+    }
+
+    fn rows(names: &str) -> Vec<QueueItem> {
+        names.chars().map(|c| item(&c.to_string())).collect()
+    }
+
+    fn queue(names: &str) -> PlayQueue {
+        let mut queue = PlayQueue::new();
+        queue.extend(rows(names));
+        queue
+    }
+
+    #[test]
+    fn nul_path_replacement_cannot_poison_a_valid_restart_file() {
+        let dir = TestDir::new("queue-nul-path");
+        let path = dir.join("queue.json");
+        let mut store = QueueStore::load_from(&path);
+        store.sync_from_queue(&queue("A")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for uri in [
+            MediaUri::archive(dir.join("a\0b.zip"), "clip.mp4"),
+            MediaUri::Local(dir.join("a\0b.mp4")),
+        ] {
+            let mut edit = queue("A");
+            edit.push(QueueItem::new(uri, "Invalid", Kind::Video));
+            let result = store.sync_replacement(&edit, false);
+            assert!(!QueueStore::load_from(&path).is_write_blocked());
+            assert_eq!(result, Err(QueueStoreError::InvalidSchema));
+            assert_eq!(store.sync_from_queue(&edit), Ok(false));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
 
     #[test]
     fn relative_filenames_with_literal_percent_roundtrip_without_blocking_the_queue() {
@@ -647,11 +794,7 @@ mod tests {
         let path = dir.join("queue.json");
         let mut target_store = QueueStore::load_from(&target);
         let mut queue = PlayQueue::new();
-        queue.push(QueueItem::new(
-            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
-            "episode",
-            Kind::Video,
-        ));
+        queue.push(item("episode"));
         target_store.sync_from_queue(&queue).unwrap();
         let before = std::fs::read(&target).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
@@ -665,13 +808,6 @@ mod tests {
     fn sibling_edits_preserve_additions_deletions_and_order_and_recheck_corruption() {
         let dir = TestDir::new("queue-windows");
         let path = dir.join("queue.json");
-        let item = |title: &str| {
-            QueueItem::new(
-                MediaUri::HttpUrl(format!("https://example.com/{title}.mp4")),
-                title,
-                Kind::Video,
-            )
-        };
         let mut first = QueueStore::load_from(&path);
         let mut a = PlayQueue::new();
         a.push(item("old"));
@@ -708,6 +844,111 @@ mod tests {
         assert!(first.sync_from_queue(&a).is_err());
         assert!(first.is_write_blocked());
         assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn an_observed_removal_detaches_the_old_window_row_from_later_additions() {
+        let dir = TestDir::new("queue-readded");
+        let path = dir.join("verify-only.json");
+        let mut old = QueueStore::load_from(&path);
+        old.sync_from_queue(&queue("AB")).unwrap();
+        let mut other = QueueStore::load_from(&path);
+        other.sync_from_queue(&queue("B")).unwrap();
+        let saved = FileStamp::read(&path).unwrap().unwrap();
+        old.sync_replacement(&queue("AB"), false).unwrap();
+        assert_eq!(FileStamp::read(&path).unwrap(), Some(saved));
+        other.sync_from_queue(&queue("BA")).unwrap();
+        old.sync_from_queue(&queue("B")).unwrap();
+        assert_eq!(QueueStore::load_from(&path).items(), rows("BA"));
+
+        for intervening_save in [false, true] {
+            let path = dir.join(format!("queue-{intervening_save}.json"));
+            let mut old = QueueStore::load_from(&path);
+            old.sync_from_queue(&queue("AB")).unwrap();
+            let mut other = QueueStore::load_from(&path);
+            other.sync_from_queue(&queue("B")).unwrap();
+            old.sync_from_queue(&queue("ABC")).unwrap();
+            assert_eq!(QueueStore::load_from(&path).items(), rows("BC"));
+            other.sync_from_queue(&queue("BA")).unwrap();
+            assert_eq!(QueueStore::load_from(&path).items(), rows("BCA"));
+            if intervening_save {
+                // Even an unrelated edit that brings the snapshots into the same
+                // order cannot give the old occurrence ownership of the new one.
+                old.sync_from_queue(&queue("BCA")).unwrap();
+            }
+            old.sync_from_queue(&queue("BC")).unwrap();
+            assert_eq!(QueueStore::load_from(&path).items(), rows("BCA"));
+            assert_eq!(old.items(), rows("BC"));
+        }
+    }
+
+    fn retry_after_observed_removal(failure: QueueStoreError) {
+        let dir = TestDir::new("queue-retry-removed");
+        let path = dir.join("queue.json");
+        let mut old = QueueStore::load_from(&path);
+        old.sync_from_queue(&queue("AB")).unwrap();
+        let mut sibling = QueueStore::load_from(&path);
+        let mut saved = item("B");
+        saved.title = "Sibling title".into();
+        let mut other = PlayQueue::new();
+        other.push(saved.clone());
+        if failure == QueueStoreError::QuotaExceeded {
+            other.extend((1..MAX_QUEUE_ITEMS).map(|i| {
+                QueueItem::new(MediaUri::Local(format!("{i}.mp4").into()), "F", Kind::Video)
+            }));
+        }
+        sibling.sync_from_queue(&other).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        let mut edit = queue("ABC");
+        let mut local = item("B");
+        local.title = "Uncommitted title".into();
+        assert!(edit.replace_occurrence(&local));
+        edit.set_order(QueueOrder::RepeatAll);
+        let result = if failure == QueueStoreError::Io {
+            // Fail only the final publication, after reading and merging the locked snapshot.
+            old.sync_items(
+                edit.items().to_vec(),
+                edit.order(),
+                false,
+                |_, rows, order, _| {
+                    assert_eq!(rows, &[saved.clone(), item("C")]);
+                    assert_eq!(order, edit.order());
+                    Err(QueueStoreError::Io)
+                },
+            )
+        } else {
+            old.sync_from_queue(&edit)
+        };
+        assert_eq!(result, Err(failure));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(old.items(), rows("AB"));
+        assert_eq!(old.order(), QueueOrder::default());
+        assert!(!old.is_write_blocked());
+
+        // The failed attempt saw A disappear. Its old occurrence cannot delete
+        // a new A, nor can the pending B edit acquire ownership of a sibling's title.
+        let mut new_a = item("A");
+        new_a.title = "Re-added".into();
+        other.clear();
+        other.extend([saved.clone(), new_a.clone()]);
+        sibling.sync_from_queue(&other).unwrap();
+        assert!(edit.remove(&item("A").uri));
+        assert_eq!(old.sync_from_queue(&edit), Ok(true));
+        assert_eq!(old.items(), edit.items());
+        let reopened = QueueStore::load_from(&path);
+        assert_eq!(reopened.items(), &[saved, new_a, item("C")]);
+        assert_eq!(reopened.order(), edit.order());
+    }
+
+    #[test]
+    fn queue_retry_after_merge_quota_preserves_readded_rows() {
+        retry_after_observed_removal(QueueStoreError::QuotaExceeded);
+    }
+
+    #[test]
+    fn queue_retry_after_publish_failure_preserves_readded_rows() {
+        retry_after_observed_removal(QueueStoreError::Io);
     }
 
     #[test]
@@ -782,6 +1023,17 @@ mod tests {
             .sync_replacement(&queue("Other", Kind::Audio), false)
             .unwrap();
         assert_eq!(QueueStore::load_from(&path).items(), updated.items());
+
+        // Verification alone must not normalize a sibling's on-disk title
+        // in the comparison baseline before the next explicit replacement.
+        let raw = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("Clip", "新　标题");
+        std::fs::write(&path, &raw).unwrap();
+        second.sync_replacement(&updated, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        second.sync_replacement(&sibling, false).unwrap();
+        assert_eq!(QueueStore::load_from(&path).items(), sibling.items());
     }
 
     #[test]
@@ -797,11 +1049,7 @@ mod tests {
         };
         let mut store = QueueStore::load_from(&path);
         let mut queue = store.to_play_queue();
-        queue.push(QueueItem::new(
-            MediaUri::HttpUrl("https://example.com/local.mp4".into()),
-            "local",
-            Kind::Video,
-        ));
+        queue.push(item("local"));
 
         let oversized = snapshot(format!("iris-plugin://plugin/source/{}", "影".repeat(1000)));
         std::fs::write(&path, &oversized).unwrap();
@@ -890,14 +1138,7 @@ mod tests {
         let path = dir.join("queue.json");
         let mut store = QueueStore::load_from(&path);
         let mut q = PlayQueue::new();
-        let item = |name: String| {
-            QueueItem::new(
-                MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
-                name,
-                Kind::Video,
-            )
-        };
-        q.push(item("original".into()));
+        q.push(item("original"));
         store.sync_from_queue(&q).unwrap();
         let original = std::fs::read(&path).unwrap();
         for (count, prefix) in [
@@ -905,7 +1146,7 @@ mod tests {
             (1200, "a".repeat(7200)),
         ] {
             q.clear();
-            q.extend((0..count).map(|i| item(format!("{prefix}{i}"))));
+            q.extend((0..count).map(|i| item(&format!("{prefix}{i}"))));
             assert_eq!(
                 store.sync_from_queue(&q),
                 Err(QueueStoreError::QuotaExceeded)
@@ -915,11 +1156,11 @@ mod tests {
                 Err(QueueStoreError::QuotaExceeded)
             );
             assert_eq!(std::fs::read(&path).unwrap(), original);
-            assert_eq!(store.items(), &[item("original".into())]);
+            assert_eq!(store.items(), &[item("original")]);
             assert!(!store.is_write_blocked());
         }
         q.clear();
-        q.push(item("recovered".into()));
+        q.push(item("recovered"));
         assert_eq!(store.sync_from_queue(&q), Ok(true));
         assert_eq!(QueueStore::load_from(&path).items(), q.items());
     }
@@ -935,11 +1176,7 @@ mod tests {
         // therefore cannot tell save_to that the destination is unreadable.
         let store = QueueStore::load_from(&dir.join("other.json"));
         let mut queue = PlayQueue::new();
-        queue.push(QueueItem::new(
-            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
-            "episode",
-            Kind::Video,
-        ));
+        queue.push(item("episode"));
 
         assert_eq!(
             store.save_to(&path, &queue),
@@ -951,23 +1188,15 @@ mod tests {
     #[test]
     fn independent_play_next_edits_survive_both_save_orders() {
         let dir = TestDir::new("queue-play-next");
-        let item = |name: char| {
-            QueueItem::new(
-                MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
-                name.to_string(),
-                Kind::Video,
-            )
-        };
         for reverse in [false, true] {
             let path = dir.join(format!("queue-{reverse}.json"));
             let mut first = QueueStore::load_from(&path);
-            let mut a = PlayQueue::new();
-            a.extend("ABCD".chars().map(item));
+            let mut a = queue("ABCD");
             first.sync_from_queue(&a).unwrap();
             let mut second = QueueStore::load_from(&path);
             let mut b = second.to_play_queue();
-            a.insert_next(Some(&item('A').uri), item('X'));
-            b.insert_next(Some(&item('C').uri), item('Y'));
+            a.insert_next(Some(&item("A").uri), item("X"));
+            b.insert_next(Some(&item("C").uri), item("Y"));
             let mut saves = [(&mut first, &a), (&mut second, &b)];
             if reverse {
                 saves.reverse();
@@ -975,27 +1204,12 @@ mod tests {
             for (store, queue) in saves {
                 assert_eq!(store.sync_from_queue(queue), Ok(true));
             }
-            assert_eq!(
-                QueueStore::load_from(&path).items(),
-                "AXBCYD".chars().map(item).collect::<Vec<_>>()
-            );
+            assert_eq!(QueueStore::load_from(&path).items(), rows("AXBCYD"));
         }
     }
 
     #[test]
     fn window_edits_combine_independent_moves_insertions_and_deletions_by_uri() {
-        let queue = |names: &str| {
-            names
-                .chars()
-                .map(|name| {
-                    QueueItem::new(
-                        MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
-                        name.to_string(),
-                        Kind::Video,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
         for (a, b, expected) in [
             ("BACD", "ABDC", "BADC"),
             ("XABCD", "ABCDY", "XABCDY"),
@@ -1010,31 +1224,31 @@ mod tests {
             for (local, disk) in [(a, b), (b, a)] {
                 assert_eq!(
                     super::merge_window_edits(
-                        &queue("ABCD"),
-                        &queue(local),
-                        queue(disk),
-                        &super::DiskBaseline::Local(None)
+                        &rows("ABCD"),
+                        &rows(local),
+                        rows(disk),
+                        &mut super::DiskBaseline::Local(None)
                     )
                     .unwrap()
                     .0,
-                    queue(expected),
+                    rows(expected),
                     "local {local}, disk {disk}"
                 );
             }
         }
         // Both windows added the same URI at different positions. The saved copy wins.
-        let mut edited = queue("ABCXD");
+        let mut edited = rows("ABCXD");
         edited[3].title = "different title".into();
         assert_eq!(
             super::merge_window_edits(
-                &queue("ABCD"),
+                &rows("ABCD"),
                 &edited,
-                queue("AXBCD"),
-                &super::DiskBaseline::Local(None)
+                rows("AXBCD"),
+                &mut super::DiskBaseline::Local(None)
             )
             .unwrap()
             .0,
-            queue("AXBCD")
+            rows("AXBCD")
         );
     }
 
@@ -1142,7 +1356,7 @@ mod tests {
         };
         let unsafe_item = QueueItem::new(unsafe_uri, "unsafe", Kind::Video);
         assert!(
-            super::filter_persistable_items(&[unsafe_item])
+            super::filter_persistable_items(std::iter::once(&unsafe_item))
                 .unwrap()
                 .is_empty()
         );
@@ -1152,29 +1366,23 @@ mod tests {
     fn unchanged_disk_tracks_version_and_still_detects_empty_or_late_corrupt_files() {
         let dir = TestDir::new("queue-store-version-fastpath");
         let path = dir.join("queue.json");
-        let item = |name: &str| {
-            QueueItem::new(
-                MediaUri::HttpUrl(format!("https://example.com/{name}.mp4")),
-                name,
-                Kind::Video,
-            )
-        };
-
-        // Start from non-existent file; if a 0-byte file appears before first save,
-        // `FileVersion::read_any` returns None but symlink_metadata sees the file, so
-        // sync must fall back to read_queue_file and fail closed.
+        // An empty file appearing before first save is invalid, not absent.
         let mut empty_guard = QueueStore::load_from(&path);
         std::fs::write(&path, b"").unwrap();
         let mut q0 = PlayQueue::new();
         q0.push(item("a"));
         assert!(empty_guard.sync_from_queue(&q0).is_err());
         assert!(empty_guard.is_write_blocked());
+        assert_eq!(
+            empty_guard.sync_from_queue(&PlayQueue::new()),
+            Err(QueueStoreError::WriteBlocked)
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         std::fs::remove_file(&path).unwrap();
 
         // Normal clean saves advance the file version and stay in sync.
         let local_version = |store: &QueueStore| match &store.disk {
-            super::DiskBaseline::Local(Some(version)) => version.clone(),
+            super::DiskBaseline::Local(Some(version)) => *version,
             other => panic!("expected a versioned local queue, got {other:?}"),
         };
         let mut store = QueueStore::load_from(&path);
@@ -1182,17 +1390,153 @@ mod tests {
         q.push(item("one"));
         assert_eq!(store.sync_from_queue(&q), Ok(true));
         let v1 = local_version(&store);
+        store.sync_replacement(&q, false).unwrap();
+        assert_eq!(v1, local_version(&QueueStore::load_from(&path)));
 
         q.push(item("two"));
         assert_eq!(store.sync_from_queue(&q), Ok(true));
         assert_ne!(v1, local_version(&store));
         assert_eq!(QueueStore::load_from(&path).items(), q.items());
 
-        // Late external corruption invalidates FileVersion and fails closed.
+        // Late external corruption invalidates FileStamp and fails closed.
         std::fs::write(&path, b"{corrupt").unwrap();
+        let mut same = store.clone();
+        assert!(same.sync_replacement(&q, false).is_err());
+        assert!(same.is_write_blocked());
         q.push(item("three"));
         assert!(store.sync_from_queue(&q).is_err());
         assert!(store.is_write_blocked());
         assert_eq!(std::fs::read(&path).unwrap(), b"{corrupt");
+    }
+
+    #[test]
+    fn convergent_edits_do_not_republish_and_advance_the_local_baseline() {
+        let dir = TestDir::new("queue-convergent");
+        let path = dir.join("queue.json");
+        let mut a = QueueStore::load_from(&path);
+        a.sync_from_queue(&queue("A")).unwrap();
+        let mut b = QueueStore::load_from(&path);
+        a.sync_from_queue(&queue("AB")).unwrap();
+        let saved = FileStamp::read(&path).unwrap().unwrap();
+        assert_eq!(b.sync_from_queue(&queue("AB")), Ok(false));
+        assert_eq!(b.items(), rows("AB"));
+        assert_eq!(FileStamp::read(&path).unwrap(), Some(saved));
+        assert!(matches!(b.disk, super::DiskBaseline::Local(Some(ref v)) if *v == saved));
+        // B has acquired its own new baseline even when publication was unnecessary.
+        assert_eq!(b.sync_from_queue(&queue("A")), Ok(true));
+        assert_eq!(QueueStore::load_from(&path).items(), rows("A"));
+    }
+
+    #[test]
+    fn unchanged_merged_bytes_keep_readded_rows_detached() {
+        let dir = TestDir::new("queue-convergent-merged");
+        let path = dir.join("queue.json");
+        let mut a = QueueStore::load_from(&path);
+        a.sync_from_queue(&queue("AB")).unwrap();
+        let mut b = QueueStore::load_from(&path);
+        b.sync_from_queue(&queue("B")).unwrap();
+        a.sync_replacement(&queue("AB"), false).unwrap();
+        b.sync_from_queue(&queue("BA")).unwrap();
+        let saved = FileStamp::read(&path).unwrap().unwrap();
+        assert_eq!(a.sync_from_queue(&queue("BA")), Ok(false));
+        assert_eq!(a.items(), rows("BA"));
+        assert_eq!(a.sync_from_queue(&queue("B")), Ok(false));
+        assert_eq!(a.items(), rows("B"));
+        assert_eq!(FileStamp::read(&path).unwrap(), Some(saved));
+        assert_eq!(QueueStore::load_from(&path).items(), rows("BA"));
+    }
+
+    #[test]
+    fn identical_replacement_refreshes_only_a_validated_file_version() {
+        let dir = TestDir::new("queue-version-refresh");
+        let path = dir.join("queue.json");
+        let mut a = QueueStore::load_from(&path);
+        a.sync_from_queue(&queue("AB")).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw.push(b' ');
+        crate::fs_util::atomic_write(&path, &raw).unwrap();
+        let saved = FileStamp::read(&path).unwrap().unwrap();
+        a.sync_replacement(&queue("AB"), false).unwrap();
+        assert!(matches!(a.disk, super::DiskBaseline::Local(Some(ref v)) if *v == saved));
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        raw[0] = b'!';
+        crate::fs_util::atomic_write(&path, &raw).unwrap();
+        assert!(a.sync_replacement(&queue("AB"), false).is_err());
+        assert!(a.is_write_blocked());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn equality_of_decoded_rows_does_not_suppress_a_canonical_rewrite() {
+        let dir = TestDir::new("queue-convergent-raw");
+        let path = dir.join("queue.json");
+        let mut a = QueueStore::load_from(&path);
+        a.sync_from_queue(&queue("A")).unwrap();
+        let mut b = QueueStore::load_from(&path);
+        a.sync_from_queue(&queue("AB")).unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        let mut raw = expected.clone();
+        raw.push(b' ');
+        crate::fs_util::atomic_write(&path, &raw).unwrap();
+        assert_eq!(b.sync_from_queue(&queue("AB")), Ok(true));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn merged_write_compares_beyond_the_first_chunk_when_lengths_match() {
+        let dir = TestDir::new("queue-compare-tail");
+        let path = dir.join("queue.json");
+        let mut a = QueueStore::load_from(&path);
+        let mut local = PlayQueue::new();
+        local.extend((0..500).map(|i| item(&format!("clip-{i}"))));
+        a.sync_from_queue(&local).unwrap();
+        let mut b = QueueStore::load_from(&path);
+        let mut sibling = b.to_play_queue();
+        sibling.push(item("extra"));
+        b.sync_from_queue(&sibling).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(local.move_item(499, 498));
+        assert_eq!(a.sync_from_queue(&local), Ok(true));
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before[..16 * 1024], after[..16 * 1024]);
+        assert!(sibling.move_item(499, 498));
+        assert_eq!(QueueStore::load_from(&path).items(), sibling.items());
+    }
+
+    #[test]
+    fn comparison_rejects_another_replacement_after_the_locked_read() {
+        for (loaded, external) in [("", ""), ("A", "A"), ("A", "A "), ("A", "AB"), ("A", "AC")] {
+            let dir = TestDir::new("queue-compare-replaced");
+            let path = dir.join("queue.json");
+            let mut store = QueueStore::load_from(&path);
+            store.sync_from_queue(&queue(loaded)).unwrap();
+            if external.ends_with(' ') {
+                let mut raw = std::fs::read(&path).unwrap();
+                raw.push(b' ');
+                std::fs::write(&path, raw).unwrap();
+            } else if loaded != external {
+                QueueStore::load_from(&path)
+                    .sync_from_queue(&queue(external))
+                    .unwrap();
+            }
+            let mut corrupt = std::fs::read(&path).unwrap_or_else(|_| vec![0]);
+            corrupt[0] = b'!';
+            let result = store.sync_items(
+                rows("AB"),
+                QueueOrder::default(),
+                false,
+                |path, rows, order, version| {
+                    // Simulate a non-cooperating writer which ignores queue.lock.
+                    crate::fs_util::atomic_write(path, &corrupt).unwrap();
+                    super::write_persisted_queue(path, rows, order, version)
+                },
+            );
+            assert_eq!(result, Err(QueueStoreError::Io));
+            assert_eq!(store.items(), rows(loaded));
+            assert!(store.sync_from_queue(&queue("AB")).is_err());
+            assert!(store.is_write_blocked());
+            assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        }
     }
 }

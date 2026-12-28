@@ -1,16 +1,16 @@
 //! `Flow`, `Pages`, `Button`, and `Text` layout renderers for custom declarative workbenches.
 
 use gpui::{
-    AccessibleAction, AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, fill, point, prelude::FluentBuilder, px, svg,
+    AccessibleAction, AnyElement, Bounds, Context, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    fill, point, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{
     ButtonShape, Color, FlowDirection, ImageBindSpec, LayoutDirection, TextFormat, TextSpec,
     ViewAction, ViewNode,
 };
 
-use super::super::super::kit::{IconSize, ellipsis_text, hstack, icon as kit_icon};
+use super::super::super::kit::{IconSize, ellipsis_text, hstack, icon as kit_icon, text_label};
 use super::super::super::{IrisWindow, TitlebarState, WindowShell};
 use super::super::{
     ItemBindContext, WorkbenchButtonSpec, WorkbenchRenderCtx, bidi,
@@ -227,16 +227,10 @@ pub(super) fn render_flow(
     if let Some(color) = bg {
         let shell = ctx.model.read(cx);
         let has_video = !ctx.rctx.in_slot()
-            && shell.app.active_custom_workbench().is_some_and(|wb| {
-                children.iter().enumerate().any(|(index, child)| {
-                    super::super::active_subtree_contains(
-                        child,
-                        &iris_app::WorkbenchPages::child_path(ctx.path, index),
-                        &wb.pages,
-                        &|node| matches!(node, ViewNode::Viewport { .. }),
-                    )
-                })
-            });
+            && shell
+                .app
+                .active_custom_workbench()
+                .is_some_and(|wb| wb.pages.viewport_visible_in(ctx.path));
         if has_video {
             let probe = shell.active().probe.clone();
             container = container.relative().child(
@@ -275,13 +269,13 @@ pub(super) fn render_flow(
     // reachable without scrolling a native surface or a virtualized list.
     if !has_flex_child {
         container = container.max_h(px(ctx.allocated_h)).overflow_y_scroll();
-        if ctx.fill_parent && ctx.rctx.page_id.is_some() {
+        if ctx.fill_parent && ctx.rctx.pages.page_id.is_some() {
             let shell = ctx.model.read(cx);
             let visit = ctx
                 .rctx
-                .page_target()
-                .current(shell)
-                .and_then(|page| page.visit_id);
+                .pages
+                .current(shell, |page| page.visit_id)
+                .flatten();
             let (scroll, _) = shell.workbench_ui.collection_scroll(
                 ctx.rctx.element_id("page-flow", ctx.path),
                 visit,
@@ -318,8 +312,7 @@ pub(super) fn render_flow(
         }
     };
 
-    let mut child_rctx = ctx.rctx.clone();
-    child_rctx.layout_direction = style.dir;
+    let child_rctx = ctx.rctx.with_direction(style.dir);
     let rendered: Vec<AnyElement> = children
         .iter()
         .enumerate()
@@ -367,7 +360,7 @@ pub(super) fn render_pages(
     let t = ctx.rctx.tokens;
     let (active_page_id, can_back, can_fwd, loc, visit_tabs) = {
         let m = model.read(cx);
-        let target = ctx.rctx.page_target();
+        let target = &ctx.rctx.pages;
         let (active_id, wb_back, wb_fwd) = m
             .app
             .active_custom_workbench()
@@ -402,7 +395,7 @@ pub(super) fn render_pages(
     let host_bar_h = 34.0_f32;
     let dir = ctx.rctx.layout_direction;
     let (back_label, forward_label) = bidi::nav_cue_labels(loc, dir);
-    let back = ctx.rctx.page_target();
+    let back = ctx.rctx.pages.clone();
     let forward = back.clone();
     let pages_id = id.unwrap_or("pages");
     let mut nav_buttons: Vec<AnyElement> = vec![
@@ -480,7 +473,7 @@ pub(super) fn render_pages(
         let tab_els: Vec<AnyElement> = visit_tabs
             .into_iter()
             .map(|(vid, tab_label, active)| {
-                let click_pages = ctx.rctx.page_target();
+                let click_pages = ctx.rctx.pages.clone();
                 let a11y_pages = click_pages.clone();
                 let weak_tab = model.downgrade();
                 let weak_a11y = model.downgrade();
@@ -556,13 +549,13 @@ pub(super) fn render_pages(
 
     let page_h = (ctx.allocated_h - host_bar_h).max(1.0);
     let mut page_ctx = ctx.rctx.clone();
-    page_ctx.page_id = Some(active_page_id.clone());
+    page_ctx.pages.page_id = Some(SharedString::from(&active_page_id));
     let page_content = match page_node {
         Some(node) => render_view_node(
             &LayoutNodeCtx {
                 rctx: &page_ctx,
                 path: &iris_app::WorkbenchPages::page_path(ctx.path, &active_page_id),
-                ..ctx.with_item(None, true, ctx.allocated_w, page_h)
+                ..ctx.with_item(None, ctx.allocated_w, page_h)
             },
             node,
             window,
@@ -640,16 +633,19 @@ pub(super) fn render_flow_button(
     let t = rctx.tokens;
     let (label_text, icon_uri, disabled) = {
         let shell = model.read(cx);
+        // Only opening the menu needs an owned snapshot of all action labels.
+        let actions = || {
+            let (visit, row) = rctx.pages.row(shell, item)?;
+            shell.entry_action_digest(visit, row)?;
+            Some((visit.plugin_id.as_str(), row.entry.actions.as_slice()))
+        };
         let text = if spec.action == ViewAction::RunEntryAction {
-            let Some(label) = shell
-                .entry_menu(&rctx.page_target(), item)
-                .filter(|m| m.plugin_id == rctx.plugin_id)
-                .and_then(|m| {
-                    m.choices
-                        .into_iter()
-                        .find(|a| Some(a.id.as_str()) == spec.target)
+            let Some(label) = actions()
+                .filter(|(plugin, _)| *plugin == rctx.plugin_id)
+                .and_then(|(_, choices)| {
+                    choices.iter().find(|a| Some(a.id.as_str()) == spec.target)
                 })
-                .map(|a| a.label)
+                .map(|a| a.label.clone())
             else {
                 return div().into_any_element();
             };
@@ -665,9 +661,9 @@ pub(super) fn render_flow_button(
         let is_disabled = match spec.action {
             ViewAction::InvokeComponentCommand => spec
                 .target
-                .and_then(|target| rctx.page_target().component_input(shell, target))
+                .and_then(|target| rctx.pages.component_input(shell, target))
                 .is_none(),
-            ViewAction::EntryActions => shell.entry_menu(&rctx.page_target(), item).is_none(),
+            ViewAction::EntryActions => actions().is_none(),
             ViewAction::TranslateTrack => {
                 shell.plugins().window().subtitle_translators().is_empty()
                     || shell.playback().readable_subtitle_tracks().is_empty()
@@ -675,7 +671,7 @@ pub(super) fn render_flow_button(
             ViewAction::NavigateBack => !shell
                 .app
                 .active_custom_workbench()
-                .is_some_and(|wb| rctx.page_target().read(wb, |p| p.can_go_back()) == Some(true)),
+                .is_some_and(|wb| rctx.pages.read(wb, |p| p.can_go_back()) == Some(true)),
             _ => !shell.workbench_button_enabled(spec.action),
         };
         (text, ic, is_disabled)
@@ -702,20 +698,12 @@ pub(super) fn render_flow_button(
         resolve_view_color(spec.foreground, t.text, t)
     };
 
-    let item_key_suffix = item
-        .and_then(|it| it.entry_key.as_ref())
-        .map(|k| {
-            format!(
-                "-{}:{}:{}",
-                k.provider_installation_id, k.source_id, k.entry_id
-            )
-        })
-        .or_else(|| {
-            item.and_then(|it| it.source_id.as_deref())
-                .map(|sid| format!("-{sid}"))
-        })
-        .unwrap_or_default();
-    let elem_id = rctx.element_id("btn", &format!("{}{item_key_suffix}", spec.node_id));
+    // Lists and grids already scope their children by item. Standalone
+    // fixed sources need that identity directly on the button.
+    let elem_id = match fixed.as_ref() {
+        Some(it) => rctx.element_id("btn", &format!("{}:{}", spec.node_id, it.stable_key())),
+        None => rctx.element_id("btn", spec.node_id),
+    };
 
     let mut btn = div()
         .id(elem_id)
@@ -757,7 +745,7 @@ pub(super) fn render_flow_button(
         };
         let shell = model.read(cx);
         let cover = rctx
-            .page_target()
+            .pages
             .entry_target(shell, item)
             .map(|target| (target.visit_id, target.key));
         let progress = cover
@@ -887,13 +875,7 @@ pub(super) fn render_flow_button(
             );
         }
         if !label_text.is_empty() {
-            parts.push(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(fg)
-                    .child(label_text)
-                    .into_any_element(),
-            );
+            parts.push(text_label(label_text, t.text_sm, fg).into_any_element());
         }
         btn = btn
             .px(px(12.))
@@ -906,66 +888,36 @@ pub(super) fn render_flow_button(
     }
 
     if !disabled {
-        btn = attach_flow_button_handlers(btn, model, cx, rctx, spec, item);
+        btn = bind_workbench_button_interactions(
+            btn,
+            model,
+            cx,
+            rctx,
+            WorkbenchButtonSpec {
+                node_id: spec.node_id,
+                action: spec.action,
+                target: spec.target,
+                item,
+            },
+            |_| true,
+        )
+        .hover(|s| s.opacity(0.9));
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     {
-        let probes = model.read(cx).workbench_ui.probes.buttons.clone();
-        let plugin_id = rctx.plugin_id.clone();
-        let node_id = spec.node_id.to_owned();
-        let action = spec.action.as_str();
-        let in_slot = rctx.in_slot();
-        btn = btn.relative().child(
-            gpui::canvas(
-                move |rect, window, _| {
-                    let bounds = rect.intersect(&window.content_mask().bounds);
-                    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                        probes
-                            .borrow_mut()
-                            .push(super::super::WorkbenchButtonProbe {
-                                plugin_id,
-                                node_id,
-                                action,
-                                in_slot,
-                                disabled,
-                                bounds,
-                            });
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        );
+        btn = btn
+            .relative()
+            .child(model.read(cx).workbench_ui.probes.button(
+                &rctx.plugin_id,
+                spec.node_id.to_owned(),
+                spec.action.as_str(),
+                rctx.in_slot(),
+                disabled,
+            ));
     }
 
     btn.into_any_element()
-}
-
-fn attach_flow_button_handlers(
-    btn: gpui::Stateful<gpui::Div>,
-    model: &Entity<WindowShell>,
-    cx: &App,
-    rctx: &WorkbenchRenderCtx,
-    spec: &FlowButtonSpec<'_>,
-    item: Option<&ItemBindContext>,
-) -> gpui::Stateful<gpui::Div> {
-    bind_workbench_button_interactions(
-        btn,
-        model,
-        cx,
-        rctx,
-        WorkbenchButtonSpec {
-            node_id: spec.node_id,
-            action: spec.action,
-            target: spec.target,
-            item,
-        },
-        |_| true,
-    )
-    .hover(|s| s.opacity(0.9))
 }
 
 pub(super) fn render_resolved_text(

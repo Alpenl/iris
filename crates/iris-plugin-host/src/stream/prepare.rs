@@ -63,7 +63,7 @@ pub struct Playback {
     pub is_live: bool,
     pub photo: Option<Box<Photo>>,
     pub attachments: Vec<AttachmentView>,
-    pub chapters: Vec<iris_core::player::Chapter>,
+    pub chapters: Arc<[iris_core::player::Chapter]>,
     pub variants: Vec<iris_api::StreamVariant>,
     pub active_variant: Option<String>,
     pub(crate) notice_lease: Option<Reservation>,
@@ -536,9 +536,7 @@ impl Preparation {
         };
         let attachments =
             batch.finish(&factory, &session, !spec.audio_tracks.is_empty(), cancel)?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let url = session.root_url()?;
         let profile = session.profile();
         Ok(Playback {
@@ -552,7 +550,7 @@ impl Preparation {
             is_live: primary.is_live,
             photo: primary.photo,
             attachments,
-            chapters: Vec::new(),
+            chapters: Arc::default(),
             variants: spec.variants.clone(),
             active_variant: spec.active_variant.clone(),
             notice_lease: None,

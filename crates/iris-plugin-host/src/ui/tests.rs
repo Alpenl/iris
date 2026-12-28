@@ -49,6 +49,22 @@ impl TestDir {
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+
+    fn hub(&self, installer: Installer, resources: &Resources) -> Hub {
+        Hub::new(Config {
+            installer,
+            bootstrap: None,
+            disabled: BTreeSet::new(),
+            runtime: Setup {
+                resources: resources.clone(),
+                state_directory: self.0.join("state"),
+                temporary_directory: self.0.join("temp"),
+                vault: CredentialVault::in_memory(),
+                wake: Arc::new(|| {}),
+            },
+        })
+        .unwrap()
+    }
 }
 
 impl Drop for TestDir {
@@ -253,35 +269,10 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
         &[Capability::ControlPlayback],
         &single_reply_wat(&reply),
     );
-    let pkg = Package::from_zip(&zip_bytes, Provenance::User).unwrap();
-    installer
-        .install(
-            &zip_bytes,
-            Approval {
-                digest: pkg.digest,
-                grants: pkg.manifest.permissions.into_iter().collect(),
-                network: pkg.manifest.network,
-                local_files: vec![],
-                subtitle_transfer: None,
-                previous: None,
-            },
-        )
-        .unwrap();
+    install_approved(&mut installer, &zip_bytes);
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, mut wake_rx) = hub.open_window().unwrap();
     let mut session = WindowSession::new(client, None);
     activate_ws(&mut session, "test.burst");
 
@@ -352,35 +343,10 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
         &[Capability::MediaSource, Capability::MediaEnhance],
         &noop_wat,
     );
-    let pkg = Package::from_zip(&zip_bytes, Provenance::User).unwrap();
-    installer
-        .install(
-            &zip_bytes,
-            Approval {
-                digest: pkg.digest,
-                grants: pkg.manifest.permissions.into_iter().collect(),
-                network: pkg.manifest.network,
-                local_files: vec![],
-                subtitle_transfer: None,
-                previous: None,
-            },
-        )
-        .unwrap();
+    install_approved(&mut installer, &zip_bytes);
     let record = installer.record("test.stream").unwrap().unwrap();
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     activate_ws(&mut ws, "test.stream");
     let mut timeline_req = None;
@@ -452,7 +418,7 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
             is_live: false,
             photo: None,
             attachments: Vec::new(),
-            chapters: Vec::new(),
+            chapters: Arc::default(),
             variants: Vec::new(),
             active_variant: None,
             notice_lease: None,
@@ -463,19 +429,11 @@ fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop
     };
 
     // 1. Stale generation admission is rejected immediately.
-    let stale_pb = make_playback(Generation {
-        media: Id(99),
-        seek: Id(0),
-        context: Id(0),
-    });
+    let stale_pb = make_playback(crate::scope::test_generation(99, 0, 0));
     assert!(matches!(
         ws.admit_playback(
             "test.stream",
-            Generation {
-                media: Id(99),
-                seek: Id(0),
-                context: Id(0),
-            },
+            crate::scope::test_generation(99, 0, 0),
             stale_pb,
             |_| Ok::<_, &str>(())
         ),
@@ -883,7 +841,7 @@ fn monitor_lut_and_scoped_stream_ports_hold_ledger_until_consumer_releases_handl
             default: true,
             audio: false,
         }],
-        chapters: Vec::new(),
+        chapters: Arc::default(),
         variants: Vec::new(),
         active_variant: None,
         notice_lease: None,
@@ -1183,7 +1141,7 @@ fn rich_rejection_never_hides_a_forbidden_effect_or_invalid_control() {
     ws.shutdown();
 }
 
-fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
+fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) -> [u8; 32] {
     let pkg = Package::from_zip(zip_bytes, Provenance::User).unwrap();
     installer
         .install(
@@ -1198,6 +1156,7 @@ fn install_approved(installer: &mut Installer, zip_bytes: &[u8]) {
             },
         )
         .unwrap();
+    pkg.digest
 }
 
 #[test]
@@ -1267,20 +1226,8 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
         ),
     );
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, mut wake_rx) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, Some("test.theme-a".into()));
     for id in ["test.theme-a", "test.theme-b", "test.no-theme"] {
         activate_ws(&mut ws, id);
@@ -1509,20 +1456,8 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
         );
     }
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, Some("test.t1".into()));
     for id in [
         "test.tb-1",
@@ -1612,23 +1547,6 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
     let dir = TestDir::new("p2-statuses-overlays");
     let resources = Resources::new().unwrap();
     let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
-
-    let install_approved = |installer: &mut Installer, bytes: &[u8]| {
-        let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
-        installer
-            .install(
-                bytes,
-                Approval {
-                    digest: pkg.digest,
-                    grants: pkg.manifest.permissions.into_iter().collect(),
-                    network: pkg.manifest.network,
-                    local_files: vec![],
-                    subtitle_transfer: None,
-                    previous: None,
-                },
-            )
-            .unwrap();
-    };
 
     let multi_status = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetStatuses {
@@ -1720,20 +1638,8 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
         ),
     );
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     for id in [
         "test.multi_status",
@@ -1899,20 +1805,8 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
         ),
     );
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     for id in [
         "test.poly_cover",
@@ -2208,20 +2102,8 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
     }
     install_approved(&mut installer, &bili_zip);
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, mut wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, mut wake_rx) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     activate_ws(&mut ws, "test.bili-preset");
 
@@ -2244,14 +2126,14 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
             .is_empty()
     );
     // Broadcast events skip declarative-only and unsubscribed/ungranted plugins cleanly.
-    let broadcast_rep = ws.broadcast(&HostEvent::Tick {
+    let broadcast_rep = ws.broadcast(HostEvent::Tick {
         generation: ws.generation(),
         position: 1.0,
         duration: 10.0,
         paused: false,
     });
     assert!(broadcast_rep.notices.is_empty());
-    let broadcast_state = ws.broadcast(&HostEvent::StateChanged {
+    let broadcast_state = ws.broadcast(HostEvent::StateChanged {
         generation: ws.generation(),
         snapshot: iris_api::v2::source::PlaybackSnapshot::default(),
     });
@@ -2411,20 +2293,8 @@ fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
     );
     install_approved(&mut installer, &zip);
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _wake_rx) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     activate_ws(&mut ws, "test.ann-count");
 
@@ -2651,20 +2521,8 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
     }
     install_approved(&mut installer, &zip_bytes);
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _wake_rx) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _wake_rx) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     activate_ws(&mut ws, "test.api002");
     wait(|| {
@@ -2795,20 +2653,8 @@ fn overlay_revocation_survives_bank_lock_contention_during_same_id_reload() {
     let rec = installer.record("test.ov_reload").unwrap().unwrap();
     let owner = rec.installation_id.clone();
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     activate_ws(&mut ws, "test.ov_reload");
     wait(|| {
@@ -2952,20 +2798,8 @@ fn advance_seek_preserves_active_stream_syncs_overlay_generation_and_cleans_pend
             &single_reply_wat(empty_ok),
         ),
     );
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client, _rx) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client, _rx) = hub.open_window().unwrap();
     let mut ws = WindowSession::new(client, None);
     activate_ws(&mut ws, "test.seek_stream");
     wait(|| {
@@ -3096,36 +2930,11 @@ fn active_theme_with_identity_tracks_generations_and_drops_on_disable_or_uninsta
     zip.start_file("assets/mono.ttf", opts).unwrap();
     zip.write_all(&real_ttf).unwrap();
     let zip_bytes = zip.finish().unwrap().into_inner();
-    let pkg = Package::from_zip(&zip_bytes, Provenance::User).unwrap();
-    installer
-        .install(
-            &zip_bytes,
-            Approval {
-                local_files: Vec::new(),
-                digest: pkg.digest,
-                grants: pkg.manifest.permissions.into_iter().collect(),
-                network: pkg.manifest.network,
-                subtitle_transfer: None,
-                previous: None,
-            },
-        )
-        .unwrap();
+    let digest = install_approved(&mut installer, &zip_bytes);
 
-    let hub = Hub::new(Config {
-        installer,
-        bootstrap: None,
-        disabled: BTreeSet::new(),
-        runtime: Setup {
-            resources: resources.clone(),
-            state_directory: dir.0.join("state"),
-            temporary_directory: dir.0.join("temp"),
-            vault: CredentialVault::in_memory(),
-            wake: Arc::new(|| {}),
-        },
-    })
-    .unwrap();
-    let (client_a, _wake_a) = hub.open_window(Generation::default(), None).unwrap();
-    let (client_b, _wake_b) = hub.open_window(Generation::default(), None).unwrap();
+    let hub = dir.hub(installer, &resources);
+    let (client_a, _wake_a) = hub.open_window().unwrap();
+    let (client_b, _wake_b) = hub.open_window().unwrap();
     let mut ws_a = WindowSession::new(client_a, Some("test.font_theme".into()));
     let mut ws_b = WindowSession::new(client_b, None);
 
@@ -3138,7 +2947,7 @@ fn active_theme_with_identity_tracks_generations_and_drops_on_disable_or_uninsta
     // Window A resolves scoped identity; Window B (Graphite) never sees plugin theme/fonts.
     let first = ws_a.active_theme_with_identity().expect("active theme");
     assert_eq!(first.plugin_id, "test.font_theme");
-    assert_eq!(first.content_digest, pkg.digest);
+    assert_eq!(first.content_digest, digest);
     assert_eq!(first.spec.direction, Some(iris_api::LayoutDirection::Rtl));
     assert_eq!(
         first.spec.fonts.get("mono").map(String::as_str),
@@ -3240,6 +3049,7 @@ fn catalog_diff_ignores_ready_runtime_telemetry_churn_and_flags_real_surface_mut
         previous_good: None,
     };
     let base = PluginInfo {
+        activation: Default::default(),
         id: "community.feed".into(),
         enabled: true,
         status: PluginStatus::Ready,

@@ -134,6 +134,20 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         })
     }
 
+    /// Retain the OS playback controls while withholding session-only titles
+    /// and local filenames from the system's media panel.
+    pub(super) fn now_playing_title(&self) -> Option<String> {
+        let title = self
+            .current_title()
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| Some(self.current()?.file_name()?.to_string_lossy()))?;
+        Some(if self.privacy_mode || !self.may_share_current_identity() {
+            "Iris".into()
+        } else {
+            title.into_owned()
+        })
+    }
+
     /// Use the same loaded state as playlist_view. A pending title must not
     /// insert a standalone Now Playing section while the queue is switching.
     pub fn playlist_now_title(&self) -> Option<String> {
@@ -169,16 +183,12 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
     }
 
     pub fn tracks_of(&self, kind: TrackKind) -> Vec<&'a Track> {
-        self.session.tracks_of(kind)
+        self.session.tracks_of(kind).collect()
     }
 
     /// Chapter that contains `time` (same 50 ms tolerance as `Session::chapter_index_at`).
     pub fn chapter_index_at(&self, time: f64) -> Option<(usize, &'a Chapter)> {
-        self.state()
-            .chapters
-            .iter()
-            .enumerate()
-            .rfind(|(_, c)| c.time <= time + 0.05)
+        self.state().chapter_index_at(time)
     }
 
     pub fn selected_track(&self, kind: TrackKind) -> Option<&'a Track> {
@@ -200,15 +210,21 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.subtitle_revisions.get(&track_id).copied().unwrap_or(1)
     }
 
+    /// Revision sync only needs track IDs. Borrow the metadata because an
+    /// external path can contain an entire inline subtitle file.
+    pub(crate) fn readable_subtitles(self) -> impl Iterator<Item = (&'a Track, u64)> {
+        self.session
+            .tracks_of(TrackKind::Sub)
+            .filter(|track| track.is_readable_text_subtitle())
+            .map(move |track| (track, self.subtitle_track_revision(track.id)))
+    }
+
     /// Lists all text-based subtitle tracks whose cues can be read/translated as text
     /// (excluding audio tracks and bitmap codecs such as PGS/VobSub/DVD/DVB/XSUB).
     pub fn readable_subtitle_tracks(&self) -> Vec<ReadableSubtitleTrack> {
-        self.session
-            .tracks_of(TrackKind::Sub)
-            .into_iter()
-            .filter(|track| track.is_readable_text_subtitle())
-            .map(|track| ReadableSubtitleTrack {
-                content_revision: self.subtitle_track_revision(track.id),
+        self.readable_subtitles()
+            .map(|(track, content_revision)| ReadableSubtitleTrack {
+                content_revision,
                 track: track.clone(),
             })
             .collect()

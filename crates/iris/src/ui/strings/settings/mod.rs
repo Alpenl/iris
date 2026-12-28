@@ -16,8 +16,7 @@ use iris_core::settings::{
 };
 
 use crate::ui::state::{
-    AppearanceView, GeneralView, PlaybackView, PluginsView, SettingsSubView, SettingsTab,
-    TracksView,
+    AppearanceView, GeneralView, PlaybackView, PluginsView, SettingsTab, SettingsTarget, TracksView,
 };
 
 /// Bilingual title so users can always locate the language switcher even in an unfamiliar language.
@@ -30,65 +29,72 @@ l10n! {
     }
 }
 
-pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'static str {
-    match tab {
-        SettingsTab::General => loc.pick("常规", "General"),
-        SettingsTab::Appearance => loc.pick("外观", "Appearance"),
-        SettingsTab::Playback => loc.pick("播放", "Playback"),
-        SettingsTab::Tracks => loc.pick("字幕与音频", "Subtitles & Audio"),
-        SettingsTab::Shortcuts => loc.pick("快捷键", "Shortcuts"),
-        SettingsTab::Plugins => loc.pick("插件", "Plugins"),
-        SettingsTab::About => loc.pick("关于", "About"),
-    }
+// Each page has one pair of names. The tab strip and search results
+// choose from the same literals, including the complete breadcrumb.
+macro_rules! settings_pages {
+    ($($tab:ident ($view:ident, $label:ident) => ($zh:literal, $en:literal) {
+        $( $page:ident => ($pzh:literal, $pen:literal); )+
+    })+) => {
+        pub(in crate::ui) const fn tab_label(loc: UiLocale, tab: SettingsTab) -> &'static str {
+            match tab {
+                $( SettingsTab::$tab => loc.pick($zh, $en), )+
+                SettingsTab::Shortcuts => loc.pick("快捷键", "Shortcuts"),
+                SettingsTab::About => loc.pick("关于", "About"),
+            }
+        }
+
+        $(pub(in crate::ui) const fn $label(loc: UiLocale, view: $view) -> &'static str {
+            match view { $( $view::$page => loc.pick($pzh, $pen), )+ }
+        })+
+
+        pub(in crate::ui) const fn sub_view_label(loc: UiLocale, target: SettingsTarget) -> Option<&'static str> {
+            match target {
+                $( SettingsTarget::$tab(view) => Some($label(loc, view)), )+
+                SettingsTarget::Shortcuts | SettingsTarget::About => None,
+            }
+        }
+
+        pub(in crate::ui) const fn search_target_badge(loc: UiLocale, target: SettingsTarget) -> &'static str {
+            match target {
+                $($( SettingsTarget::$tab($view::$page) =>
+                    loc.pick(concat!($zh, " › ", $pzh), concat!($en, " › ", $pen)),
+                )+)+
+                SettingsTarget::Shortcuts | SettingsTarget::About => tab_label(loc, target.tab()),
+            }
+        }
+    };
 }
 
-pub(in crate::ui) const fn general_view_label(loc: UiLocale, view: GeneralView) -> &'static str {
-    match view {
-        GeneralView::Basic => loc.pick("基础设置", "Basic"),
-        GeneralView::Account => loc.pick("账号与诊断", "Account & diagnostics"),
-        GeneralView::DataBackup => loc.pick("数据与备份", "Data & Backup"),
+settings_pages! {
+    General(GeneralView, general_view_label) => ("常规", "General") {
+        Basic => ("基础设置", "Basic");
+        Account => ("账号与诊断", "Account & diagnostics");
+        DataBackup => ("数据与备份", "Data & Backup");
     }
-}
-
-pub(in crate::ui) const fn appearance_view_label(
-    loc: UiLocale,
-    view: AppearanceView,
-) -> &'static str {
-    match view {
-        AppearanceView::ThemeFonts => loc.pick("主题与字体", "Theme & Fonts"),
-        AppearanceView::LayoutOverlays => loc.pick("布局与悬浮层", "Layout & Overlays"),
-        AppearanceView::Presets => loc.pick("工作区预设", "Presets"),
+    Appearance(AppearanceView, appearance_view_label) => ("外观", "Appearance") {
+        ThemeFonts => ("主题与字体", "Theme & Fonts");
+        LayoutOverlays => ("布局与悬浮层", "Layout & Overlays");
+        Presets => ("工作区预设", "Presets");
     }
-}
-
-pub(in crate::ui) const fn sub_view_label(
-    loc: UiLocale,
-    sub_view: SettingsSubView,
-) -> &'static str {
-    match sub_view {
-        SettingsSubView::General(v) => general_view_label(loc, v),
-        SettingsSubView::Appearance(v) => appearance_view_label(loc, v),
-        SettingsSubView::Playback(v) => media::playback_view_label(loc, v),
-        SettingsSubView::Tracks(v) => media::tracks_view_label(loc, v),
-        SettingsSubView::Plugins(v) => workspace::plugins_view_label(loc, v),
+    Playback(PlaybackView, playback_view_label) => ("播放", "Playback") {
+        Video => ("视频播放", "Video");
+        Gestures => ("鼠标与手势", "Mouse & Gestures");
+        Photo => ("照片浏览", "Photo View");
     }
-}
-
-pub(in crate::ui) fn search_target_badge(
-    loc: UiLocale,
-    tab: SettingsTab,
-    sub_view: Option<SettingsSubView>,
-) -> String {
-    let tab_lbl = tab_label(loc, tab);
-    match sub_view {
-        Some(sv) => format!("{tab_lbl} › {}", sub_view_label(loc, sv)),
-        None => tab_lbl.to_owned(),
+    Tracks(TracksView, tracks_view_label) => ("字幕与音频", "Subtitles & Audio") {
+        Subtitles => ("字幕", "Subtitles");
+        Audio => ("音频", "Audio");
+    }
+    Plugins(PluginsView, plugins_view_label) => ("插件", "Plugins") {
+        Installed => ("已安装", "Installed");
+        Discover => ("发现", "Discover");
+        Permissions => ("权限", "Permissions");
     }
 }
 
 pub(in crate::ui) struct SettingsSearchEntry {
-    pub(in crate::ui) tab: SettingsTab,
-    pub(in crate::ui) sub_view: Option<SettingsSubView>,
+    pub(in crate::ui) id: &'static str,
+    pub(in crate::ui) target: SettingsTarget,
     pub(in crate::ui) title_zh: &'static str,
     pub(in crate::ui) title_en: &'static str,
     pub(in crate::ui) keywords: &'static str,
@@ -101,306 +107,153 @@ impl SettingsSearchEntry {
 }
 
 macro_rules! search_entries {
-    ($( ($tab:expr, $sv:expr, $zh:expr, $en:expr, $kw:expr) ),+ $(,)?) => {
-        &[
-            $(
-                SettingsSearchEntry {
-                    tab: $tab,
-                    sub_view: $sv,
-                    title_zh: $zh,
-                    title_en: $en,
-                    keywords: $kw,
-                },
-            )+
-        ]
+    ($($target:expr => { $(($zh:literal, $en:literal) => $kw:literal;)+ })+) => {
+        &[$($(
+            SettingsSearchEntry {
+                id: concat!("settings-search-hit:", stringify!($target), ":", $en),
+                target: $target,
+                title_zh: $zh,
+                title_en: $en,
+                keywords: $kw,
+            },
+        )+)+]
     };
 }
 
 pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = {
-    use SettingsSubView as Sv;
-    use SettingsTab::*;
-    search_entries![
-        (
-            General,
-            Some(Sv::General(GeneralView::Basic)),
-            "语言 / Language（界面显示语言）",
-            "Language / 语言 (Interface Language)",
-            "语言 界面 中文 英文 跟随系统 language locale chinese english system i18n"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::Basic)),
-            "启动窗口状态（继承上次状态 / 默认居中）",
-            "Startup Window State (Restore Last / Default Centered)",
-            "启动 窗口 尺寸 位置 居中 全屏 最大化 startup window size position centered fullscreen maximized remember"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::Basic)),
-            "隐私模式（不记录历史、隐藏记录与任务栏清理）",
-            "Privacy Mode (Pause History, Hide Lists & Clear Taskbar)",
-            "隐私 无痕 历史 最近 继续观看 任务栏 跳转列表 privacy incognito history recent taskbar jump list"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::Basic)),
-            "文件关联与默认播放器",
-            "File Associations & Default Player",
-            "文件关联 默认打开 默认播放器 关联 格式 association default app player"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::Basic)),
-            "系统视频缩略图",
-            "System Video Thumbnails",
-            "缩略图 视频 资源管理器 访达 explorer finder quick look thumbnails"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::Account)),
-            "登录、绑定账号与私有插件",
-            "Sign in, link accounts and install private plugins",
-            "登录 登陆 绑定 退出 账户 账号 私有 插件 google github login link sign out private plugins"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::Account)),
-            "遥测与错误摘要",
-            "Telemetry and error summaries",
-            "隐私 遥测 统计 使用 错误 日志 上传 诊断 privacy telemetry usage error logs diagnostics"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::DataBackup)),
-            "配置备份与还原（导入 / 导出）",
-            "Config Backup & Restore (Import / Export)",
-            "备份 还原 导出 导入 迁移 书签 backup restore export import bundle profile bookmarks"
-        ),
-        (
-            General,
-            Some(Sv::General(GeneralView::DataBackup)),
-            "配置目录、便携模式、日志与历史清理",
-            "Config Folder, Portable Mode, Logs & History Cleanup",
-            "配置 便携 便携版 便携模式 继承 导入 默认目录 portable_data u盘 日志 清除 清理 失效 最近 进度 portable usb import standard default data log recent progress history prune missing"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::ThemeFonts)),
-            "色彩与面板主题",
-            "Color & Panel Themes",
-            "主题 皮肤 深色 浅色 配色 theme graphite oled studio glacier daylight paper"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::ThemeFonts)),
-            "窗口（标准 / 无边框）与控制栏（贴底 / 悬浮胶囊）",
-            "Window (Standard / Frameless) & Controls (Bottom Bar / Floating)",
-            "窗口 边框 无边框 无框 标题栏 控制栏 贴底 悬浮 胶囊 window frame frameless borderless titlebar dock controls floating capsule"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::ThemeFonts)),
-            "控制栏精修工具（逐帧步进与 A-B 循环）",
-            "Dock Precision Controls (Frame-Step & A-B Loop)",
-            "逐帧 上一帧 下一帧 ab A-B 循环 精修 工作台 控制栏 frame step loop precision dock"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::ThemeFonts)),
-            "进度条显示（悬停 / 始终 / 隐藏）",
-            "Timeline Visibility (On Hover / Always / Never)",
-            "进度条 时间轴 显示 隐藏 悬停 常驻 timeline progress seekbar show hide hover always never"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::ThemeFonts)),
-            "界面大小与自定义字体",
-            "Interface Size & Custom Fonts",
-            "字号 缩放 字体 等宽 界面大小 大小 放大 缩小 size font scale mono ui"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "窗口贴合视频比例（去黑边与等比缩放）",
-            "Fit Window to Video Aspect Ratio",
-            "贴合 窗口 比例 黑边 缩放 fit window video aspect ratio lock resize letterbox borderless"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "打开视频时的窗口尺寸（默认 / 50% / 100% / 150% / 200% / 全屏）",
-            "Video Window Size on Open (Default / 50% / 100% / 150% / 200% / Fullscreen)",
-            "打开 视频 媒体 文件 画面 尺寸 窗口 初始 倍率 原始 像素 50% 100% 150% 200% 全屏 open video media file window size initial scale pixel 50 100 150 200 fullscreen"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "音乐模式贴合封面窗口（按封面比例铺满）",
-            "Fit Window to Album Cover in Music Mode",
-            "音乐 音频 封面 专辑 贴合 窗口 比例 music audio cover art album fit window aspect ratio"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "侧栏停靠位置与自适应宽度",
-            "Sidebar Dock Side & Responsive Width",
-            "侧栏 目录 左侧 右侧 宽度 自动 响应 自适应 sidebar dock side width auto responsive"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "窗口边缘悬停展开侧栏",
-            "Windowed Edge-Hover Sidebar",
-            "侧栏 播放列表 窗口 边缘 边框 悬停 自动 展开 收起 隐藏 sidebar playlist windowed edge border hover auto reveal hide"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "侧栏列表行高与封面视图（大封面 2× / 紧凑 1×）",
-            "Sidebar List Height & Cover View (Large Covers 2× / Compact 1×)",
-            "侧栏 列表 行高 密度 封面 缩略图 紧凑 大封面 2x sidebar list row height density cover thumbnail compact comfortable"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "全屏时钟",
-            "Fullscreen Clock",
-            "全屏 时间 系统 时钟 秒 小时 分钟 clock time fullscreen seconds minutes"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::LayoutOverlays)),
-            "OSD 提示位置与自动隐藏延迟",
-            "OSD Position & Auto-Hide Delay",
-            "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay"
-        ),
-        (
-            Appearance,
-            Some(Sv::Appearance(AppearanceView::Presets)),
-            "工作区预设与插件模式（保存 / 切换 / 管理）",
-            "Workspace Presets & Plugin Modes (Save / Switch / Manage)",
-            "预设 工作区 模式 场景 保存 切换 沉浸 精听 小窗 插件 preset workspace mode save switch cinema study compact plugin"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Video)),
-            "按文件夹跳过片头与片尾",
-            "Skip Intro and Outro by Folder",
-            "跳过片头 片尾 文件夹 秒数 片尾曲 片头曲 跳过开头 结尾 folder skip intro outro credits seconds"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Video)),
-            "播放模式、播完后行为、跳转步长与倍速步长",
-            "Playback Modes, End-of-File Behavior, Seek Step & Speed Step",
-            "播放模式 播完 结束 自动连播 下一项 列表循环 单曲循环 随机循环 快进 快退 步长 倍速 0.01 0.05 0.1 0.25 eof loop repeat shuffle next pause seek speed step"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Video)),
-            "长按快进键临时倍速与长按倍速倍率（2× / 2.5× / 3×）",
-            "Hold Seek Forward for Temporary Speed & Boost Rate (2× / 2.5× / 3×)",
-            "长按 方向键 右键 倍速 临时倍速 加速 2x 2.5x 3x hold right arrow temporary speed boost rate"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Gestures)),
-            "鼠标点击、滚轮与手势行为",
-            "Mouse Click, Wheel & Gesture Actions",
-            "单击 双击 中键 侧键 滚轮 缩放 音量 mouse wheel click gesture"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Video)),
-            "单窗口模式与多窗口同时播放",
-            "Single-Window Mode & Simultaneous Multi-Window Playback",
-            "单窗口 锁定 复用 当前窗口 多窗口 同时播放 单一窗口 独占 音视频 single window reuse lock simultaneous multi playback exclusive"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Video)),
-            "硬件解码、去隔行、续播与截图",
-            "Hardware Decoding, Deinterlace, Resume & Screenshots",
-            "硬解 软解 去隔行 进度 倍速 截图 格式 png jpeg jpg webp hwdec deinterlace resume speed screenshot format"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Video)),
-            "截图同时复制到剪贴板",
-            "Copy Screenshot to Clipboard",
-            "截图 复制 剪贴板 粘贴 图片 视频 照片 screenshot copy clipboard paste image video photo"
-        ),
-        (
-            Playback,
-            Some(Sv::Playback(PlaybackView::Photo)),
-            "照片默认视图、双击与缩略图条",
-            "Default Photo View, Double-Click & Filmstrip",
-            "照片 看图 1:1 适应窗口 缩略图 photo filmstrip zoom fit actual"
-        ),
-        (
-            Tracks,
-            Some(Sv::Tracks(TracksView::Subtitles)),
-            "字幕语言、字号、位置与样式",
-            "Subtitle Language, Scale, Position & Styling",
-            "字幕 主字幕 语言 简中 繁中 英文 字号 位置 字体 描边 阴影 背景 ass subtitle primary slang style font position"
-        ),
-        (
-            Tracks,
-            Some(Sv::Tracks(TracksView::Subtitles)),
-            "双字幕：副字幕垂直位置、副字幕紧跟主字幕与副字幕间距",
-            "Dual Subtitles: Secondary Position, Follow Primary & Secondary Gap",
-            "双字幕 副字幕 第二字幕 垂直位置 紧跟主字幕 紧贴 上下排列 间距 顶栏避让 ass dual secondary subtitle position follow primary stack gap"
-        ),
-        (
-            Tracks,
-            Some(Sv::Tracks(TracksView::Audio)),
-            "声道输出（5.1 / 7.1）、杜比 / DTS 透传、混音增益、音效均衡与输出设备",
-            "Audio Channels (5.1 / 7.1), Dolby / DTS Passthrough, Downmix & Gain, EQ & Output Device",
-            "音频 输出 设备 扬声器 耳机 声道 5.1 7.1 环绕 杜比 dts 透传 源码 混音 归一化 lfe 低音 中央 增益 均衡 音量 200 音调 audio device channels surround 5.1 7.1 dolby ac3 eac3 dts truehd passthrough spdif downmix normalize lfe center gain eq volume boost 200 pitch"
-        ),
-        (
-            Shortcuts,
-            None,
-            "快捷键方案、录制、冲突与导入导出",
-            "Keymap Schemes, Recording, Conflicts & JSON Import/Export",
-            "快捷键 键位 录制 冲突 解绑 导出 导入 iina mpv potplayer keymap shortcut"
-        ),
-        (
-            Plugins,
-            Some(Sv::Plugins(PluginsView::Installed)),
-            "已安装插件、详情、诊断日志与主题皮肤",
-            "Installed Plugins, Details, Diagnostics & Theme Packs",
-            "插件 已安装 详情 诊断 日志 配额 错误 扫描 数据源 删除 安全模式 工作台 故障 暂停 重试 生命周期 plugin installed wasm log quota safe mode workbench fault suspended retry telemetry"
-        ),
-        (
-            Plugins,
-            Some(Sv::Plugins(PluginsView::Discover)),
-            "发现社区插件与主题目录（GitHub / 本地安装）",
-            "Discover Community Plugins & Themes (GitHub / Local Install)",
-            "目录 市场 发现 社区 安装 github plugin directory registry discover community install"
-        ),
-        (
-            Plugins,
-            Some(Sv::Plugins(PluginsView::Permissions)),
-            "插件权限审计总览",
-            "Plugin Capability Audit",
-            "审计 权限 能力 安全 章节 字幕 翻译 audit capability permissions security chapters subtitle translate"
-        ),
-        (
-            About,
-            None,
-            "软件版本与自动更新",
-            "Software Version & Auto-Update",
-            "更新 版本 自动更新 检查更新 发布 update version auto check release"
-        ),
-        (
-            About,
-            None,
-            "关于 Iris、GitHub 仓库与插件组织链接",
-            "About Iris, GitHub Repository & Plugin Organization",
-            "关于 仓库 组织 源码 链接 反馈 问题 安全 about github repo repository org iris-plugins releases issues security"
-        ),
-    ]
+    use SettingsTarget::*;
+    search_entries! {
+        General(GeneralView::Basic) => {
+            ("语言 / Language（界面显示语言）", "Language / 语言 (Interface Language)") =>
+                "语言 界面 中文 英文 跟随系统 language locale chinese english system i18n";
+            ("启动窗口状态（继承上次状态 / 默认居中）",
+             "Startup Window State (Restore Last / Default Centered)") =>
+                "启动 窗口 尺寸 位置 居中 全屏 最大化 startup window size position centered fullscreen maximized remember";
+            ("隐私模式（不记录历史、隐藏记录与任务栏清理）",
+             "Privacy Mode (Pause History, Hide Lists & Clear Taskbar)") =>
+                "隐私 无痕 历史 最近 继续观看 任务栏 跳转列表 privacy incognito history recent taskbar jump list";
+            ("文件关联与默认播放器", "File Associations & Default Player") =>
+                "文件关联 默认打开 默认播放器 关联 格式 association default app player";
+            ("系统视频缩略图", "System Video Thumbnails") =>
+                "缩略图 视频 资源管理器 访达 explorer finder quick look thumbnails";
+        }
+        General(GeneralView::Account) => {
+            ("登录、绑定账号与私有插件", "Sign in, link accounts and install private plugins") =>
+                "登录 登陆 绑定 退出 账户 账号 私有 插件 google github login link sign out private plugins";
+            ("遥测与错误摘要", "Telemetry and error summaries") =>
+                "隐私 遥测 统计 使用 错误 日志 上传 诊断 privacy telemetry usage error logs diagnostics";
+        }
+        General(GeneralView::DataBackup) => {
+            ("配置备份与还原（导入 / 导出）", "Config Backup & Restore (Import / Export)") =>
+                "备份 还原 导出 导入 迁移 书签 backup restore export import bundle profile bookmarks";
+            ("配置目录、便携模式、日志与历史清理",
+             "Config Folder, Portable Mode, Logs & History Cleanup") =>
+                "配置 便携 便携版 便携模式 继承 导入 默认目录 portable_data u盘 日志 清除 清理 失效 最近 进度 portable usb import standard default data log recent progress history prune missing";
+        }
+        Appearance(AppearanceView::ThemeFonts) => {
+            ("色彩与面板主题", "Color & Panel Themes") =>
+                "主题 皮肤 深色 浅色 配色 theme graphite oled studio glacier daylight paper";
+            ("窗口（标准 / 无边框）与控制栏（贴底 / 悬浮胶囊）",
+             "Window (Standard / Frameless) & Controls (Bottom Bar / Floating)") =>
+                "窗口 边框 无边框 无框 标题栏 控制栏 贴底 悬浮 胶囊 window frame frameless borderless titlebar dock controls floating capsule";
+            ("控制栏精修工具（逐帧步进与 A-B 循环）",
+             "Dock Precision Controls (Frame-Step & A-B Loop)") =>
+                "逐帧 上一帧 下一帧 ab A-B 循环 精修 工作台 控制栏 frame step loop precision dock";
+            ("进度条显示（悬停 / 始终 / 隐藏）", "Timeline Visibility (On Hover / Always / Never)") =>
+                "进度条 时间轴 显示 隐藏 悬停 常驻 timeline progress seekbar show hide hover always never";
+            ("界面大小与自定义字体", "Interface Size & Custom Fonts") =>
+                "字号 缩放 字体 等宽 界面大小 大小 放大 缩小 size font scale mono ui";
+        }
+        Appearance(AppearanceView::LayoutOverlays) => {
+            ("窗口贴合视频比例（去黑边与等比缩放）", "Fit Window to Video Aspect Ratio") =>
+                "贴合 窗口 比例 黑边 缩放 fit window video aspect ratio lock resize letterbox borderless";
+            ("打开视频时的窗口尺寸（默认 / 50% / 100% / 150% / 200% / 全屏）",
+             "Video Window Size on Open (Default / 50% / 100% / 150% / 200% / Fullscreen)") =>
+                "打开 视频 媒体 文件 画面 尺寸 窗口 初始 倍率 原始 像素 50% 100% 150% 200% 全屏 open video media file window size initial scale pixel 50 100 150 200 fullscreen";
+            ("音乐模式贴合封面窗口（按封面比例铺满）", "Fit Window to Album Cover in Music Mode") =>
+                "音乐 音频 封面 专辑 贴合 窗口 比例 music audio cover art album fit window aspect ratio";
+            ("侧栏停靠位置与自适应宽度", "Sidebar Dock Side & Responsive Width") =>
+                "侧栏 目录 左侧 右侧 宽度 自动 响应 自适应 sidebar dock side width auto responsive";
+            ("窗口边缘悬停展开侧栏", "Windowed Edge-Hover Sidebar") =>
+                "侧栏 播放列表 窗口 边缘 边框 悬停 自动 展开 收起 隐藏 sidebar playlist windowed edge border hover auto reveal hide";
+            ("侧栏列表行高与封面视图（大封面 2× / 紧凑 1×）",
+             "Sidebar List Height & Cover View (Large Covers 2× / Compact 1×)") =>
+                "侧栏 列表 行高 密度 封面 缩略图 紧凑 大封面 2x sidebar list row height density cover thumbnail compact comfortable";
+            ("全屏时钟", "Fullscreen Clock") =>
+                "全屏 时间 系统 时钟 秒 小时 分钟 clock time fullscreen seconds minutes";
+            ("OSD 提示位置与自动隐藏延迟", "OSD Position & Auto-Hide Delay") =>
+                "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay";
+        }
+        Appearance(AppearanceView::Presets) => {
+            ("工作区预设与插件模式（保存 / 切换 / 管理）",
+             "Workspace Presets & Plugin Modes (Save / Switch / Manage)") =>
+                "预设 工作区 模式 场景 保存 切换 沉浸 精听 小窗 插件 preset workspace mode save switch cinema study compact plugin";
+        }
+        Playback(PlaybackView::Video) => {
+            ("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder") =>
+                "跳过片头 片尾 文件夹 秒数 片尾曲 片头曲 跳过开头 结尾 folder skip intro outro credits seconds";
+            ("播放模式、播完后行为、跳转步长与倍速步长",
+             "Playback Modes, End-of-File Behavior, Seek Step & Speed Step") =>
+                "播放模式 播完 结束 自动连播 下一项 列表循环 单曲循环 随机循环 快进 快退 步长 倍速 0.01 0.05 0.1 0.25 eof loop repeat shuffle next pause seek speed step";
+            ("长按快进键临时倍速与长按倍速倍率（2× / 2.5× / 3×）",
+             "Hold Seek Forward for Temporary Speed & Boost Rate (2× / 2.5× / 3×)") =>
+                "长按 方向键 右键 倍速 临时倍速 加速 2x 2.5x 3x hold right arrow temporary speed boost rate";
+        }
+        Playback(PlaybackView::Gestures) => {
+            ("鼠标点击、滚轮与手势行为", "Mouse Click, Wheel & Gesture Actions") =>
+                "单击 双击 中键 侧键 滚轮 缩放 音量 mouse wheel click gesture";
+        }
+        Playback(PlaybackView::Video) => {
+            ("单窗口模式与多窗口同时播放", "Single-Window Mode & Simultaneous Multi-Window Playback") =>
+                "单窗口 锁定 复用 当前窗口 多窗口 同时播放 单一窗口 独占 音视频 single window reuse lock simultaneous multi playback exclusive";
+            ("硬件解码、去隔行、续播与截图", "Hardware Decoding, Deinterlace, Resume & Screenshots") =>
+                "硬解 软解 去隔行 进度 倍速 截图 格式 png jpeg jpg webp hwdec deinterlace resume speed screenshot format";
+            ("截图同时复制到剪贴板", "Copy Screenshot to Clipboard") =>
+                "截图 复制 剪贴板 粘贴 图片 视频 照片 screenshot copy clipboard paste image video photo";
+        }
+        Playback(PlaybackView::Photo) => {
+            ("照片默认视图、双击与缩略图条", "Default Photo View, Double-Click & Filmstrip") =>
+                "照片 看图 1:1 适应窗口 缩略图 photo filmstrip zoom fit actual";
+        }
+        Tracks(TracksView::Subtitles) => {
+            ("字幕语言、字号、位置与样式", "Subtitle Language, Scale, Position & Styling") =>
+                "字幕 主字幕 语言 简中 繁中 英文 字号 位置 字体 描边 阴影 背景 ass subtitle primary slang style font position";
+            ("双字幕：副字幕垂直位置、副字幕紧跟主字幕与副字幕间距",
+             "Dual Subtitles: Secondary Position, Follow Primary & Secondary Gap") =>
+                "双字幕 副字幕 第二字幕 垂直位置 紧跟主字幕 紧贴 上下排列 间距 顶栏避让 ass dual secondary subtitle position follow primary stack gap";
+        }
+        Tracks(TracksView::Audio) => {
+            ("声道输出（5.1 / 7.1）、杜比 / DTS 透传、混音增益、音效均衡与输出设备",
+             "Audio Channels (5.1 / 7.1), Dolby / DTS Passthrough, Downmix & Gain, EQ & Output Device") =>
+                "音频 输出 设备 扬声器 耳机 声道 5.1 7.1 环绕 杜比 dts 透传 源码 混音 归一化 lfe 低音 中央 增益 均衡 音量 200 音调 audio device channels surround 5.1 7.1 dolby ac3 eac3 dts truehd passthrough spdif downmix normalize lfe center gain eq volume boost 200 pitch";
+        }
+        Shortcuts => {
+            ("快捷键方案、录制、冲突与导入导出",
+             "Keymap Schemes, Recording, Conflicts & JSON Import/Export") =>
+                "快捷键 键位 录制 冲突 解绑 导出 导入 iina mpv potplayer keymap shortcut";
+        }
+        Plugins(PluginsView::Installed) => {
+            ("已安装插件、详情、诊断日志与主题皮肤",
+             "Installed Plugins, Details, Diagnostics & Theme Packs") =>
+                "插件 已安装 详情 诊断 日志 配额 错误 扫描 数据源 删除 安全模式 工作台 故障 暂停 重试 生命周期 plugin installed wasm log quota safe mode workbench fault suspended retry telemetry";
+        }
+        Plugins(PluginsView::Discover) => {
+            ("发现社区插件与主题目录（GitHub / 本地安装）",
+             "Discover Community Plugins & Themes (GitHub / Local Install)") =>
+                "目录 市场 发现 社区 安装 github plugin directory registry discover community install";
+        }
+        Plugins(PluginsView::Permissions) => {
+            ("插件权限审计总览", "Plugin Capability Audit") =>
+                "审计 权限 能力 安全 章节 字幕 翻译 audit capability permissions security chapters subtitle translate";
+        }
+        About => {
+            ("软件版本与自动更新", "Software Version & Auto-Update") =>
+                "更新 版本 自动更新 检查更新 发布 update version auto check release";
+            ("关于 Iris、GitHub 仓库与插件组织链接",
+             "About Iris, GitHub Repository & Plugin Organization") =>
+                "关于 仓库 组织 源码 链接 反馈 问题 安全 about github repo repository org iris-plugins releases issues security";
+        }
+    }
 };
 
 // ── Shared action labels & modal chrome ───────────────────────────────────────
@@ -756,30 +609,12 @@ pub(in crate::ui) fn cleared_progress_toast(loc: UiLocale, count: usize) -> Stri
 #[cfg(test)]
 mod tests {
     use iris_app::DiagnosticSource;
-    use iris_core::locale::{AppLocale, UiLocale};
     use iris_core::settings::AutoUpdateMode;
 
-    use super::{
-        AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
-        appearance_view_label, auto_update_options, auto_update_policy_hint,
-        config_paths_section_label, dock_precision_controls_copy, dock_style_options,
-        fit_window_to_video_copy, fit_window_to_video_options, general_view_label,
-        history_cleanup_section_label, language_row_desc, locale_switched_toast, media,
-        music_fit_window_copy, open_window_size_copy, open_window_size_options, osd_anchor_options,
-        prune_missing_btn, pruned_missing_toast, search_target_badge, side_options,
-        sidebar_row_density_copy, sidebar_row_density_options, sidebar_width_auto_label,
-        sidebar_width_copy, sub_view_label, tab_label, timeline_curve_copy, timeline_style_options,
-        timeline_visibility_copy, timeline_visibility_options, update_idle_desc,
-        window_frame_options, window_startup_copy, window_startup_options,
-        windowed_edge_hover_sidebar_copy, workspace,
-    };
+    use super::*;
     use crate::ui::settings::SETTINGS_TABS;
-    use crate::ui::state::SettingsTab;
 
-    fn has_cjk(s: &str) -> bool {
-        s.chars()
-            .any(|c| matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'))
-    }
+    use super::super::{assert_bilingual, has_cjk};
 
     #[test]
     fn settings_tabs_and_search_index_are_bilingual_and_complete() {
@@ -788,10 +623,9 @@ mod tests {
         for tab in SETTINGS_TABS {
             let zh = tab_label(UiLocale::ZhHans, tab);
             let en = tab_label(UiLocale::En, tab);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(!has_cjk(en), "English tab label leaked CJK: {en}");
+            assert_bilingual(zh, en);
             assert!(
-                SETTINGS_SEARCH_INDEX.iter().any(|e| e.tab == tab),
+                SETTINGS_SEARCH_INDEX.iter().any(|e| e.target.tab() == tab),
                 "missing search entry for {tab:?}"
             );
         }
@@ -805,7 +639,13 @@ mod tests {
                 .iter()
                 .any(|e| { e.keywords.contains("frameless") && e.keywords.contains("无边框") })
         );
+        let mut ids = std::collections::HashSet::new();
         for entry in SETTINGS_SEARCH_INDEX {
+            assert!(
+                ids.insert(entry.id),
+                "repeated settings result {}",
+                entry.id
+            );
             assert!(!entry.title_zh.trim().is_empty());
             assert!(!entry.title_en.trim().is_empty());
             assert!(!entry.keywords.trim().is_empty());
@@ -820,96 +660,105 @@ mod tests {
                 "removed live toggle leaked into EN search index: {}",
                 entry.title_en
             );
-            let badge_en = search_target_badge(UiLocale::En, entry.tab, entry.sub_view);
-            assert!(!badge_en.is_empty() && !has_cjk(&badge_en));
-            if entry.sub_view.is_some() {
+            let badge_en = search_target_badge(UiLocale::En, entry.target);
+            assert!(!badge_en.is_empty() && !has_cjk(badge_en));
+            if !matches!(
+                entry.target,
+                SettingsTarget::Shortcuts | SettingsTarget::About
+            ) {
                 assert!(badge_en.contains(" › "));
             }
         }
-        for view in [
-            GeneralView::Basic,
-            GeneralView::Account,
-            GeneralView::DataBackup,
+        for target in [
+            SettingsTarget::General(GeneralView::Basic),
+            SettingsTarget::General(GeneralView::Account),
+            SettingsTarget::General(GeneralView::DataBackup),
+            SettingsTarget::Appearance(AppearanceView::ThemeFonts),
+            SettingsTarget::Appearance(AppearanceView::LayoutOverlays),
+            SettingsTarget::Appearance(AppearanceView::Presets),
+            SettingsTarget::Playback(super::PlaybackView::Video),
+            SettingsTarget::Playback(super::PlaybackView::Gestures),
+            SettingsTarget::Playback(super::PlaybackView::Photo),
+            SettingsTarget::Tracks(super::TracksView::Subtitles),
+            SettingsTarget::Tracks(super::TracksView::Audio),
+            SettingsTarget::Plugins(super::PluginsView::Installed),
+            SettingsTarget::Plugins(super::PluginsView::Discover),
+            SettingsTarget::Plugins(super::PluginsView::Permissions),
         ] {
-            let zh = general_view_label(UiLocale::ZhHans, view);
-            let en = general_view_label(UiLocale::En, view);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
+            let zh = sub_view_label(UiLocale::ZhHans, target).unwrap();
+            let en = sub_view_label(UiLocale::En, target).unwrap();
+            assert_bilingual(zh, en);
+            match target {
+                SettingsTarget::General(v) => assert_eq!(en, general_view_label(UiLocale::En, v)),
+                SettingsTarget::Appearance(v) => {
+                    assert_eq!(en, appearance_view_label(UiLocale::En, v))
+                }
+                _ => {}
+            }
+            assert!(
+                SETTINGS_SEARCH_INDEX.iter().any(|e| e.target == target),
+                "missing search target for {target:?}"
+            );
+        }
+        for target in [SettingsTarget::Shortcuts, SettingsTarget::About] {
             assert_eq!(
-                sub_view_label(UiLocale::En, SettingsSubView::General(view)),
-                en
-            );
-            assert!(
-                SETTINGS_SEARCH_INDEX
-                    .iter()
-                    .any(|e| e.sub_view == Some(SettingsSubView::General(view))),
-                "missing search target for {view:?}"
-            );
-        }
-        for view in [
-            AppearanceView::ThemeFonts,
-            AppearanceView::LayoutOverlays,
-            AppearanceView::Presets,
-        ] {
-            let zh = appearance_view_label(UiLocale::ZhHans, view);
-            let en = appearance_view_label(UiLocale::En, view);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
-            assert_eq!(
-                sub_view_label(UiLocale::En, SettingsSubView::Appearance(view)),
-                en
-            );
-            assert!(
-                SETTINGS_SEARCH_INDEX
-                    .iter()
-                    .any(|e| e.sub_view == Some(SettingsSubView::Appearance(view))),
-                "missing search target for {view:?}"
-            );
-        }
-        assert_eq!(
-            search_target_badge(UiLocale::En, SettingsTab::Shortcuts, None),
-            tab_label(UiLocale::En, SettingsTab::Shortcuts)
-        );
-        for view in [
-            super::PlaybackView::Video,
-            super::PlaybackView::Gestures,
-            super::PlaybackView::Photo,
-        ] {
-            let zh = media::playback_view_label(UiLocale::ZhHans, view);
-            let en = media::playback_view_label(UiLocale::En, view);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
-            assert!(
-                SETTINGS_SEARCH_INDEX
-                    .iter()
-                    .any(|e| e.sub_view == Some(super::SettingsSubView::Playback(view))),
-                "missing search target for {view:?}"
-            );
-        }
-        for view in [super::TracksView::Subtitles, super::TracksView::Audio] {
-            let zh = media::tracks_view_label(UiLocale::ZhHans, view);
-            let en = media::tracks_view_label(UiLocale::En, view);
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en && !has_cjk(en));
-            assert!(
-                SETTINGS_SEARCH_INDEX
-                    .iter()
-                    .any(|e| e.sub_view == Some(super::SettingsSubView::Tracks(view))),
-                "missing search target for {view:?}"
-            );
-        }
-        for view in [
-            super::PluginsView::Installed,
-            super::PluginsView::Discover,
-            super::PluginsView::Permissions,
-        ] {
-            assert!(
-                SETTINGS_SEARCH_INDEX
-                    .iter()
-                    .any(|e| e.sub_view == Some(super::SettingsSubView::Plugins(view))),
-                "missing search target for {view:?}"
+                search_target_badge(UiLocale::En, target),
+                tab_label(UiLocale::En, target.tab())
             );
         }
     }
 
     #[test]
-    fn settings_option_tables_and_helpers_have_bilingual_parity() {
+    fn localized_options_keep_the_same_values_in_the_same_order() {
+        fn check<T: std::fmt::Debug + PartialEq, const N: usize>(
+            choices: fn(UiLocale) -> [(&'static str, T); N],
+        ) {
+            let zh = choices(UiLocale::ZhHans);
+            let en = choices(UiLocale::En);
+            for ((zh, zh_value), (en, en_value)) in zh.into_iter().zip(en) {
+                assert_eq!(zh_value, en_value, "different values for {zh:?} and {en:?}");
+                if zh == en {
+                    // Percentages, clock patterns and audio channel names are shared.
+                    assert!(!en.trim().is_empty() && !has_cjk(en), "{en:?}");
+                } else {
+                    assert_bilingual(zh, en);
+                }
+            }
+        }
+        check(auto_update_options);
+        check(window_frame_options);
+        check(dock_style_options);
+        check(timeline_style_options);
+        check(timeline_visibility_options);
+        check(always_on_top_options);
+        check(side_options);
+        check(sidebar_row_density_options);
+        check(window_startup_options);
+        check(privacy_mode_options);
+        check(fit_window_to_video_options);
+        check(open_window_size_options);
+        check(fullscreen_clock_options);
+        check(osd_anchor_options);
+        check(media::mouse_action_options);
+        check(media::on_eof_options);
+        check(media::video_wheel_options);
+        check(media::ctrl_wheel_options);
+        check(media::shift_wheel_options);
+        check(media::side_buttons_options);
+        check(media::hwdec_options);
+        check(media::deinterlace_options);
+        check(media::ass_override_options);
+        check(media::audio_channels_options);
+        check(media::audio_passthrough_options);
+        check(media::audio_eq_options);
+        check(media::sub_lang_options);
+        check(media::secondary_sub_follow_options);
+        check(media::photo_default_options);
+        check(media::photo_dbl_options);
+    }
+
+    #[test]
+    fn settings_helpers_have_bilingual_parity() {
         for pref in AppLocale::ALL {
             assert!(!locale_switched_toast(UiLocale::ZhHans, pref).is_empty());
             assert!(!locale_switched_toast(UiLocale::En, pref).is_empty());
@@ -923,68 +772,6 @@ mod tests {
             assert!(!update_idle_desc(UiLocale::ZhHans, mode).is_empty());
             assert!(!en.is_empty() && !has_cjk(en));
         }
-        for lbl in auto_update_options(UiLocale::En)
-            .into_iter()
-            .map(|(l, _)| l)
-            .chain(
-                window_frame_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(dock_style_options(UiLocale::En).into_iter().map(|(l, _)| l))
-            .chain(
-                timeline_visibility_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                fit_window_to_video_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                open_window_size_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(side_options(UiLocale::En).into_iter().map(|(l, _)| l))
-            .chain(
-                sidebar_row_density_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(osd_anchor_options(UiLocale::En).into_iter().map(|(l, _)| l))
-            .chain(
-                window_startup_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                super::privacy_mode_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                media::mouse_action_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                media::ass_override_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-            .chain(
-                media::audio_eq_options(UiLocale::En)
-                    .into_iter()
-                    .map(|(l, _)| l),
-            )
-        {
-            assert!(!lbl.is_empty() && !has_cjk(lbl), "CJK in EN option: {lbl}");
-        }
-        let (startup_t, startup_h) = window_startup_copy(UiLocale::En);
-        assert!(!startup_t.is_empty() && !has_cjk(startup_t));
-        assert!(!startup_h.is_empty() && !has_cjk(startup_h));
         for is_macos in [true, false] {
             let ph = workspace::shortcut_filter_placeholder(UiLocale::En, is_macos);
             assert!(!ph.is_empty() && !has_cjk(ph));
@@ -1013,35 +800,6 @@ mod tests {
                 assert!(shot_en.contains("Pictures") && !shot_en.contains("Desktop"));
                 assert!(wheel_t.contains("Ctrl") && !wheel_t.contains('⌘'));
             }
-        }
-        for en in [
-            media::video_playback_section(UiLocale::En),
-            media::video_decoding_section(UiLocale::En),
-            media::video_screenshots_section(UiLocale::En),
-            config_paths_section_label(UiLocale::En),
-            history_cleanup_section_label(UiLocale::En),
-            prune_missing_btn(UiLocale::En),
-            sidebar_width_copy(UiLocale::En).1,
-            sidebar_width_auto_label(UiLocale::En),
-            sidebar_row_density_copy(UiLocale::En).0,
-            sidebar_row_density_copy(UiLocale::En).1,
-            windowed_edge_hover_sidebar_copy(UiLocale::En).0,
-            windowed_edge_hover_sidebar_copy(UiLocale::En).1,
-            fit_window_to_video_copy(UiLocale::En).1,
-            open_window_size_copy(UiLocale::En).0,
-            open_window_size_copy(UiLocale::En).1,
-            dock_precision_controls_copy(UiLocale::En).0,
-            dock_precision_controls_copy(UiLocale::En).1,
-            timeline_curve_copy(UiLocale::En).0,
-            timeline_curve_copy(UiLocale::En).1,
-            timeline_style_options(UiLocale::En)[0].0,
-            timeline_style_options(UiLocale::En)[1].0,
-            timeline_visibility_copy(UiLocale::En).0,
-            timeline_visibility_copy(UiLocale::En).1,
-            workspace::shortcut_filter_all(UiLocale::En),
-            workspace::plugin_dir_fetching_btn(UiLocale::En),
-        ] {
-            assert!(!en.is_empty() && !has_cjk(en), "CJK in EN label: {en}");
         }
         let (_, sub_scale_help) = media::sub_scale_copy(UiLocale::En);
         let (_, sub_pos_help) = media::sub_pos_copy(UiLocale::En);
@@ -1072,207 +830,6 @@ mod tests {
         ] {
             let en = workspace::diagnostic_source_label(UiLocale::En, src);
             assert!(!en.is_empty() && !has_cjk(en));
-        }
-
-        // Issue #269: Safe Mode, RuntimeState, FaultSuspended, Custom Workbench,
-        // Subtitle transfer consent, and Lifecycle telemetry bilingual parity.
-        let new_static_pairs: &[(&str, &str)] = &[
-            (
-                workspace::safe_mode_pill_label(UiLocale::ZhHans),
-                workspace::safe_mode_pill_label(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_manage_plugins_btn(UiLocale::ZhHans),
-                workspace::safe_mode_manage_plugins_btn(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_banner_title(UiLocale::ZhHans),
-                workspace::safe_mode_banner_title(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_banner_desc(UiLocale::ZhHans),
-                workspace::safe_mode_banner_desc(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_relaunch_normal_btn(UiLocale::ZhHans),
-                workspace::safe_mode_relaunch_normal_btn(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_inventory_heading(UiLocale::ZhHans),
-                workspace::safe_mode_inventory_heading(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_inventory_empty(UiLocale::ZhHans),
-                workspace::safe_mode_inventory_empty(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_corrupt_title(UiLocale::ZhHans),
-                workspace::safe_mode_corrupt_title(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_corrupt_desc(UiLocale::ZhHans),
-                workspace::safe_mode_corrupt_desc(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_skipped_badge(UiLocale::ZhHans),
-                workspace::safe_mode_skipped_badge(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_disabled_next_badge(UiLocale::ZhHans),
-                workspace::safe_mode_disabled_next_badge(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_disable_btn(UiLocale::ZhHans),
-                workspace::safe_mode_disable_btn(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_already_disabled_btn(UiLocale::ZhHans),
-                workspace::safe_mode_already_disabled_btn(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_uninstall_btn(UiLocale::ZhHans),
-                workspace::safe_mode_uninstall_btn(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_uninstall_confirm_btn(UiLocale::ZhHans),
-                workspace::safe_mode_uninstall_confirm_btn(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_pending_first_use_badge(UiLocale::ZhHans),
-                workspace::safe_mode_pending_first_use_badge(UiLocale::En),
-            ),
-            (
-                workspace::safe_mode_official_readonly_note(UiLocale::ZhHans),
-                workspace::safe_mode_official_readonly_note(UiLocale::En),
-            ),
-            (
-                workspace::plugin_fault_suspended_badge(UiLocale::ZhHans),
-                workspace::plugin_fault_suspended_badge(UiLocale::En),
-            ),
-            (
-                workspace::plugin_security_blocked_badge(UiLocale::ZhHans),
-                workspace::plugin_security_blocked_badge(UiLocale::En),
-            ),
-            (
-                workspace::plugin_auto_paused_badge(UiLocale::ZhHans),
-                workspace::plugin_auto_paused_badge(UiLocale::En),
-            ),
-            (
-                workspace::plugin_retry_version_btn(UiLocale::ZhHans),
-                workspace::plugin_retry_version_btn(UiLocale::En),
-            ),
-            (
-                workspace::plugin_auto_paused_title(UiLocale::ZhHans),
-                workspace::plugin_auto_paused_title(UiLocale::En),
-            ),
-            (
-                workspace::plugin_auto_paused_desc(UiLocale::ZhHans),
-                workspace::plugin_auto_paused_desc(UiLocale::En),
-            ),
-            (
-                workspace::plugin_workbench_kind_label(UiLocale::ZhHans),
-                workspace::plugin_workbench_kind_label(UiLocale::En),
-            ),
-            (
-                workspace::plugin_workbench_active_badge(UiLocale::ZhHans),
-                workspace::plugin_workbench_active_badge(UiLocale::En),
-            ),
-            (
-                workspace::plugin_workbench_switch_btn(UiLocale::ZhHans),
-                workspace::plugin_workbench_switch_btn(UiLocale::En),
-            ),
-            (
-                workspace::plugin_workbench_exit_btn(UiLocale::ZhHans),
-                workspace::plugin_workbench_exit_btn(UiLocale::En),
-            ),
-            (
-                workspace::workbench_consent_confirm_btn(UiLocale::ZhHans),
-                workspace::workbench_consent_confirm_btn(UiLocale::En),
-            ),
-            (
-                workspace::workbench_consent_cancel_btn(UiLocale::ZhHans),
-                workspace::workbench_consent_cancel_btn(UiLocale::En),
-            ),
-            (
-                workspace::subtitle_transfer_consent_title(UiLocale::ZhHans),
-                workspace::subtitle_transfer_consent_title(UiLocale::En),
-            ),
-            (
-                workspace::subtitle_transfer_confirm_btn(UiLocale::ZhHans),
-                workspace::subtitle_transfer_confirm_btn(UiLocale::En),
-            ),
-            (
-                workspace::subtitle_transfer_cancel_btn(UiLocale::ZhHans),
-                workspace::subtitle_transfer_cancel_btn(UiLocale::En),
-            ),
-            (
-                workspace::audit_extended_heading(UiLocale::ZhHans),
-                workspace::audit_extended_heading(UiLocale::En),
-            ),
-            (
-                workspace::audit_read_chapters_label(UiLocale::ZhHans),
-                workspace::audit_read_chapters_label(UiLocale::En),
-            ),
-            (
-                workspace::audit_subtitle_translate_label(UiLocale::ZhHans),
-                workspace::audit_subtitle_translate_label(UiLocale::En),
-            ),
-            (
-                media::screenshot_copy_clipboard_copy(UiLocale::ZhHans).0,
-                media::screenshot_copy_clipboard_copy(UiLocale::En).0,
-            ),
-            (
-                media::screenshot_copy_clipboard_copy(UiLocale::ZhHans).1,
-                media::screenshot_copy_clipboard_copy(UiLocale::En).1,
-            ),
-            (
-                workspace::diag_lifecycle_heading(UiLocale::ZhHans),
-                workspace::diag_lifecycle_heading(UiLocale::En),
-            ),
-            (
-                workspace::diag_lifecycle_safe_mode_badge(UiLocale::ZhHans, true),
-                workspace::diag_lifecycle_safe_mode_badge(UiLocale::En, true),
-            ),
-            (
-                workspace::diag_lifecycle_safe_mode_badge(UiLocale::ZhHans, false),
-                workspace::diag_lifecycle_safe_mode_badge(UiLocale::En, false),
-            ),
-            (
-                workspace::diag_metric_discovered(UiLocale::ZhHans),
-                workspace::diag_metric_discovered(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_manifest_reads(UiLocale::ZhHans),
-                workspace::diag_metric_manifest_reads(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_wasm_compiles(UiLocale::ZhHans),
-                workspace::diag_metric_wasm_compiles(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_cache_hits(UiLocale::ZhHans),
-                workspace::diag_metric_cache_hits(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_instantiations(UiLocale::ZhHans),
-                workspace::diag_metric_instantiations(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_guest_calls(UiLocale::ZhHans),
-                workspace::diag_metric_guest_calls(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_active_instances(UiLocale::ZhHans),
-                workspace::diag_metric_active_instances(UiLocale::En),
-            ),
-            (
-                workspace::diag_metric_standby_instances(UiLocale::ZhHans),
-                workspace::diag_metric_standby_instances(UiLocale::En),
-            ),
-        ];
-        for &(zh, en) in new_static_pairs {
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
         }
 
         for reason in [
@@ -1332,47 +889,11 @@ mod tests {
             assert!(!s.is_empty() && !has_cjk(&s), "CJK in EN string: {s}");
         }
 
-        // Verify bilingual parity for new music cover fit & audio processing copy.
-        for (zh, en) in [
-            (
-                music_fit_window_copy(UiLocale::ZhHans).0,
-                music_fit_window_copy(UiLocale::En).0,
-            ),
-            (
-                music_fit_window_copy(UiLocale::ZhHans).1,
-                music_fit_window_copy(UiLocale::En).1,
-            ),
-            (
-                media::reset_audio_processing_btn(UiLocale::ZhHans),
-                media::reset_audio_processing_btn(UiLocale::En),
-            ),
-            (
-                media::audio_passthrough_copy(UiLocale::ZhHans).0,
-                media::audio_passthrough_copy(UiLocale::En).0,
-            ),
-            (
-                media::audio_normalize_downmix_copy(UiLocale::ZhHans).0,
-                media::audio_normalize_downmix_copy(UiLocale::En).0,
-            ),
-            (
-                media::audio_lfe_downmix_copy(UiLocale::ZhHans).0,
-                media::audio_lfe_downmix_copy(UiLocale::En).0,
-            ),
-            (
-                media::audio_center_mix_copy(UiLocale::ZhHans).0,
-                media::audio_center_mix_copy(UiLocale::En).0,
-            ),
-            (
-                media::audio_surround_mix_copy(UiLocale::ZhHans).0,
-                media::audio_surround_mix_copy(UiLocale::En).0,
-            ),
-            (
-                media::audio_gain_copy(UiLocale::ZhHans).0,
-                media::audio_gain_copy(UiLocale::En).0,
-            ),
-        ] {
-            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
-            assert!(!has_cjk(en), "unexpected CJK in EN string: {en}");
+        for active in [false, true] {
+            assert_bilingual(
+                workspace::diag_lifecycle_safe_mode_badge(UiLocale::ZhHans, active),
+                workspace::diag_lifecycle_safe_mode_badge(UiLocale::En, active),
+            );
         }
         assert_eq!(media::audio_channels_options(UiLocale::En).len(), 5);
         assert_eq!(media::audio_passthrough_options(UiLocale::En).len(), 3);

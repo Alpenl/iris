@@ -42,18 +42,21 @@ pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
 }
 
 impl Preferences {
-    fn read(path: &Path) -> io::Result<Self> {
-        let Some(bytes) = fs_util::read_regular_file_bounded(path, LIMIT)? else {
-            return Ok(Self {
-                version: 1,
-                folders: BTreeMap::new(),
-            });
+    fn read(path: &Path) -> io::Result<(Self, Option<fs_util::FileStamp>)> {
+        let Some((bytes, original)) = fs_util::read_stamped_file_bounded(path, LIMIT)? else {
+            return Ok((
+                Self {
+                    version: 1,
+                    folders: BTreeMap::new(),
+                },
+                None,
+            ));
         };
         let prefs: Self = bounded_json::decode(&bytes, LIMIT).map_err(io::Error::other)?;
         if prefs.version != 1 || prefs.folders.keys().any(|k| key(Path::new(k)).is_err()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(prefs)
+        Ok((prefs, Some(original)))
     }
 
     fn get(&self, folder: &str) -> FolderSkip {
@@ -69,7 +72,8 @@ impl Store {
     }
 
     pub fn folder_skip(&self, folder: &Path) -> io::Result<FolderSkip> {
-        Ok(Preferences::read(&self.folder_skip_path()?)?.get(key(folder)?))
+        let (prefs, _) = Preferences::read(&self.folder_skip_path()?)?;
+        Ok(prefs.get(key(folder)?))
     }
 
     /// Merge a single edit under the profile lock. A stale window cannot replace a newer edit
@@ -86,12 +90,12 @@ impl Store {
         let folder = key(folder)?;
         let path = self.folder_skip_path()?;
         let _lock = fs_util::lock_file(&path.with_extension("lock"))?;
-        let mut prefs = Preferences::read(&path)?;
+        let (mut prefs, original) = Preferences::read(&path)?;
         if prefs.get(folder) != expected {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if next == expected {
-            return Ok(());
+            return fs_util::FileStamp::verify(&path, original.as_ref());
         }
         if next == FolderSkip::default() {
             prefs.folders.remove(folder);
@@ -100,7 +104,7 @@ impl Store {
         }
         let bytes = bounded_json::encode(&prefs, LIMIT).map_err(io::Error::other)?;
         crate::profile_restore::guard_store_write(&path)?;
-        fs_util::atomic_write_private(&path, bytes)
+        fs_util::atomic_write_private_at(&path, bytes, original.as_ref())
     }
 }
 

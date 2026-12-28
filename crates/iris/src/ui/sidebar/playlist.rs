@@ -29,7 +29,8 @@ use super::super::kit::list_row::{
     interactive_scrollbar, kind_glyph, row_action_icon, with_hover_actions,
 };
 use super::super::kit::{
-    Button, ellipsis_text, icon, progressive_gray_title, stable_element_id, tip,
+    Button, ellipsis_text, hstack, icon, progressive_gray_title, stable_element_id, text_label,
+    tip, vstack,
 };
 use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
@@ -718,6 +719,24 @@ impl WindowShell {
     }
 }
 
+fn playlist_heading<'a>(
+    view: &PlaylistView<'a>,
+    loc: UiLocale,
+) -> (&'a str, Option<(usize, usize)>) {
+    if view.is_playing_queue_item() {
+        let position = view
+            .current_queue_index()
+            .and_then(|index| view.queue_slot(index))
+            .map(|slot| (slot + 1, view.queue_len()));
+        (loc.pick("手动队列", "Play Queue"), position)
+    } else {
+        let title = view
+            .source_title()
+            .unwrap_or_else(|| loc.pick("播放列表", "Playlist"));
+        (title, view.position())
+    }
+}
+
 pub(super) fn render_playlist_page(
     model: &Entity<WindowShell>,
     scrollbar_right_inset: f32,
@@ -738,20 +757,9 @@ pub(super) fn render_playlist_page(
     let row_count = view.virtual_row_count(has_now_playing, expansion);
     let preview_card = render_selected_queue_preview(model, m, &view, compact_header, t);
 
-    let header_title = if view.current_queue_index().is_some() {
-        loc.pick("手动队列", "Play Queue").to_owned()
-    } else {
-        view.source_title()
-            .map(str::to_owned)
-            .unwrap_or_else(|| loc.pick("播放列表", "Playlist").to_owned())
-    };
+    let (header_title, position) = playlist_heading(&view, loc);
     let mode = mode_phrase(loc, m.app.effective_playback_mode());
-    let subtitle = match view
-        .current_queue_index()
-        .and_then(|i| view.queue_slot(i))
-        .map(|slot| (slot + 1, view.queue_len()))
-        .or_else(|| view.position())
-    {
+    let subtitle = match position {
         Some((n, total)) => match loc {
             UiLocale::ZhHans => format!("第 {n} / {total} · {mode}"),
             UiLocale::En => format!("{n} of {total} · {mode}"),
@@ -771,25 +779,17 @@ pub(super) fn render_playlist_page(
     let header_gap = if compact_header { 1. } else { 2. };
     let action_btn_h = if compact_header { 22. } else { 26. };
     let action_pt = if compact_header { 4. } else { 6. };
-    let header = div()
+    let header = vstack(header_gap)
         .w_full()
         .flex_none()
         .px(px(header_px))
         .pb(px(header_pb))
-        .flex()
-        .flex_col()
-        .gap(px(header_gap))
         .child(
-            ellipsis_text(header_title)
+            ellipsis_text(header_title.to_owned())
                 .text_size(if compact_header { t.text_sm } else { t.text_md })
                 .text_color(t.text),
         )
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(subtitle),
-        )
+        .child(text_label(subtitle, t.text_xs, t.text_dim))
         .when(view.episode_segments().len() > 1, |d| {
             use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
             let enter = Rc::new(
@@ -884,7 +884,6 @@ pub(super) fn render_playlist_page(
         .is_some_and(|d| d.target == ScrollbarTarget::Queue);
     let weak_scroll = model.downgrade();
     let scrollbar = interactive_scrollbar(
-        "playlist-vscroll",
         queue_scroll,
         dragging_scroll,
         scrollbar_right_inset,
@@ -914,17 +913,14 @@ pub(super) fn render_playlist_page(
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .children(scrollbar),
+                .child(scrollbar),
         )
         .children(preview_card)
         // Keep the rows and the clear button fixed when an edit fails.
         .when_some(queue_warning, |d, warning| {
             d.child(
-                div()
+                hstack(WARNING_GAP)
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(WARNING_GAP))
                     .px(px(header_px))
                     .py(px(WARNING_GAP))
                     .text_size(t.text_xs)
@@ -1164,6 +1160,7 @@ fn render_queue_row(
     else {
         return div().into_any_element();
     };
+    let key = Rc::new(key);
     let slot = ctx.view.queue_slot(qix).unwrap_or(qix);
     let guard = ctx.guard.cloned();
     let menu_key = key.clone();
@@ -1207,19 +1204,11 @@ fn render_queue_row(
             )
         });
     let row = if ctx.guard.is_none() {
-        super::queue::queue_row(
-            row,
-            ctx.model,
-            ctx.m,
-            item,
-            &key,
-            ctx.view.queue_key_at_slot(slot + 1),
-            t,
-        )
+        super::queue::queue_row(row, ctx.model, ctx.m, title.clone(), &key, t)
     } else {
         row
     };
-    let mut actions = div().flex().items_center().gap(px(TOOLS_GAP));
+    let mut actions = hstack(TOOLS_GAP);
     for (id, label, shortcut, glyph, action, enabled) in [
         (
             "pl-q-next",
@@ -1316,8 +1305,13 @@ fn render_queue_row(
                 .set_sidebar_mode(SidebarMode::Playlist);
             this.catalog_ui
                 .playlist_selection
-                .reset(Some(menu_key.clone()));
-            this.open_context_menu_at(ev.position, ContextTarget::Queue(menu_key.clone()), w, cx);
+                .reset(Some((*menu_key).clone()));
+            this.open_context_menu_at(
+                ev.position,
+                ContextTarget::Playlist((*menu_key).clone()),
+                w,
+                cx,
+            );
         }),
     )
     .on_click(model_listener(
@@ -1334,7 +1328,7 @@ fn render_queue_row(
             if ev.click_count() >= 2 && !(mods.shift || mods.control || mods.platform) {
                 this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
             } else {
-                this.select_playlist_with_modifiers(key.clone(), mods, cx);
+                this.select_playlist_with_modifiers((*key).clone(), mods, cx);
             }
         },
     ))
@@ -1366,7 +1360,7 @@ fn render_source_row(
     let t = ctx.t;
     let loc = ctx.m.ui_locale();
     let is_anchor = ctx.view.anchor() == Some(six);
-    let is_playing_here = is_anchor && ctx.view.current_queue_index().is_none();
+    let is_playing_here = ctx.view.current_source_index() == Some(six);
     let played = r.watched;
     let played_ratio =
         (!is_anchor && played).then(|| r.watched_ratio.unwrap_or(1.0).clamp(0.0, 1.0));
@@ -1477,23 +1471,11 @@ fn render_source_row(
         .on_mouse_down(
             MouseButton::Right,
             model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
-                let Some(PlaylistTarget::Catalog(item)) =
-                    this.app.playlist_view().source_target(&menu_key)
-                else {
-                    return;
-                };
-                this.open_context_menu_at(
-                    ev.position,
-                    ContextTarget::Media {
-                        uri: item.uri.clone(),
-                        catalog_row: Some(Box::new(item.row_uri().clone())),
-                        title: item.name.clone(),
-                        kind: item.media_kind(),
-                        folder_id: None,
-                    },
-                    w,
-                    cx,
-                );
+                if let Some(target) =
+                    ContextTarget::playlist_source(&this.app.playlist_view(), &menu_key)
+                {
+                    this.open_context_menu_at(ev.position, target, w, cx);
+                }
             }),
         )
     } else {
@@ -1689,7 +1671,7 @@ fn render_grid_cell(
 ) -> Option<gpui::Stateful<Div>> {
     let r = ctx.view.source_row(six)?;
     let t = ctx.t;
-    let current = ctx.view.anchor() == Some(six);
+    let current = ctx.view.current_source_index() == Some(six);
     let watched = r.watched;
     let partial_ratio = (!current)
         .then_some(r.watched_ratio)
@@ -2003,12 +1985,7 @@ fn render_selected_queue_preview(
                     .items_center()
                     .gap(px(SPACE_XS))
                     .child(icon(kind_glyph(item.kind), IconSize::Md, t.text_faint, t))
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(placeholder_text),
-                    ),
+                    .child(text_label(placeholder_text, t.text_xs, t.text_faint)),
             ),
         });
 
@@ -2027,11 +2004,8 @@ fn render_selected_queue_preview(
             .gap(px(if compact_header { 4. } else { 6. }))
             .child(frame_box)
             .child(
-                div()
+                hstack(SPACE_XS)
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
                     .child(
                         div()
                             .flex_1()
@@ -2050,11 +2024,8 @@ fn render_selected_queue_preview(
                             ),
                     )
                     .child(
-                        div()
+                        hstack(TOOLS_GAP)
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(TOOLS_GAP))
                             .child(
                                 Button::compact_icon("pl-preview-play", Icon::Play, t)
                                     .tooltip(tip(
@@ -2088,16 +2059,16 @@ fn render_selected_queue_preview(
     )
 }
 
+fn clear_queue_key(revision: u64) -> String {
+    format!("clear-queue:{revision}")
+}
+
 /// Add / import / export / clear tools on the 手动队列 section row.
 fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: ThemeTokens) -> Div {
     let loc = m.ui_locale();
-    let has_items = !m.catalog().queue().is_empty();
-    let confirm_clear = m.is_confirming("clear-queue");
-    div()
+    let queue = m.catalog().queue();
+    hstack(TOOLS_GAP)
         .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(TOOLS_GAP))
         .child(
             Button::compact_icon(("pl-q-add", ix), Icon::Plus, t)
                 .tooltip(tip(
@@ -2118,7 +2089,10 @@ fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: Theme
                     this.prompt_import_playlist(w, cx);
                 })),
         )
-        .when(has_items, |d| {
+        .when(!queue.is_empty(), |d| {
+            let revision = queue.revision();
+            let clear_key = clear_queue_key(revision);
+            let confirm_clear = m.is_confirming(&clear_key);
             d.child(
                 Button::compact_icon(("pl-q-export", ix), Icon::Link, t)
                     .tooltip(tip(
@@ -2130,7 +2104,7 @@ fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: Theme
                     })),
             )
             .child(
-                Button::compact_icon(("pl-q-clear", ix), Icon::Close, t)
+                Button::compact_icon(("pl-q-clear", revision), Icon::Close, t)
                     .selected(confirm_clear)
                     .tooltip(tip(
                         if confirm_clear {
@@ -2140,8 +2114,10 @@ fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: Theme
                         },
                         None,
                     ))
-                    .on_click(model_listener(model, |this, _, w, cx| {
-                        if this.confirm_destructive("clear-queue", cx) {
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        if this.catalog().queue().revision() == revision
+                            && this.confirm_destructive(clear_key.clone(), cx)
+                        {
                             let loc = this.ui_locale();
                             this.app.clear_queue();
                             this.clamp_playlist_focus();
@@ -2158,14 +2134,14 @@ fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: Theme
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use super::*;
     use iris_core::catalog::QueueItem;
 
-    struct TestPlaylistRig {
+    pub(in crate::ui) struct TestPlaylistRig {
         dir: std::path::PathBuf,
-        catalog: iris_app::CatalogController,
-        plugins: iris_app::PluginController,
+        pub(in crate::ui) catalog: iris_app::CatalogController,
+        pub(in crate::ui) plugins: iris_app::PluginController,
     }
 
     impl Drop for TestPlaylistRig {
@@ -2175,7 +2151,7 @@ mod tests {
     }
 
     impl TestPlaylistRig {
-        fn new(
+        pub(in crate::ui) fn new(
             tag: &str,
             source_titles: &[&str],
             anchor_idx: Option<usize>,
@@ -2251,7 +2227,7 @@ mod tests {
             )
         }
 
-        fn view(&self, current: Option<&MediaUri>) -> PlaylistView<'_> {
+        pub(in crate::ui) fn view(&self, current: Option<&MediaUri>) -> PlaylistView<'_> {
             PlaylistView::new(&self.catalog, &self.plugins, current)
         }
     }
@@ -2288,6 +2264,24 @@ mod tests {
     }
 
     #[test]
+    fn clear_queue_confirmation_expires_on_replacement_even_with_the_same_uri() {
+        use crate::ui::overlays::OverlayState;
+        use std::time::{Duration, Instant};
+        let (mut rig, _) = TestPlaylistRig::new("queue-clear", &[], None, &["a"]);
+        let mut pending = OverlayState::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(3);
+        let first = clear_queue_key(rig.catalog.queue().revision());
+        assert!(!pending.confirm_or_arm(&first, now, ttl));
+        let item = rig.catalog.remove_queue_at(0).unwrap();
+        assert!(rig.catalog.push_queue_item(item));
+        let next = clear_queue_key(rig.catalog.queue().revision());
+        assert!(!pending.is_confirming(&next, now));
+        assert!(!pending.confirm_or_arm(&next, now, ttl));
+        assert!(pending.confirm_or_arm(next, now, ttl));
+    }
+
+    #[test]
     fn queue_row_rejects_same_uri_after_reinsertion_or_round_trip_reorder() {
         let (mut rig, _) = TestPlaylistRig::new("row-revision", &[], None, &["a", "b"]);
         let first = PlaylistFocusTarget::Queue(0).key(&rig.view(None)).unwrap();
@@ -2298,6 +2292,37 @@ mod tests {
         let item = rig.catalog.remove_queue_at(1).unwrap();
         assert!(rig.catalog.push_queue_item(item));
         assert!(!rig.view(None).matches_row(&second));
+    }
+
+    #[test]
+    fn playlist_heading_uses_only_the_playing_section_and_confirmed_position() {
+        let (mut rig, cur) = TestPlaylistRig::new("heading", &["a", "b"], Some(1), &["q1", "q2"]);
+        let view = rig.view(cur.as_ref());
+        assert_eq!(
+            playlist_heading(&view, UiLocale::En),
+            (view.source_title().unwrap(), Some((2, 2)))
+        );
+        let queued = &rig.catalog.queue().items()[0].uri;
+        assert_eq!(
+            playlist_heading(&rig.view(Some(queued)), UiLocale::En),
+            ("Play Queue", Some((1, 2)))
+        );
+
+        let pending = MediaUri::Plugin {
+            plugin_id: "test".into(),
+            source_id: "list".into(),
+            entry_id: "unconfirmed".into(),
+        };
+        assert!(
+            rig.catalog
+                .push_queue_item(QueueItem::new(pending.clone(), "clip", Kind::Video))
+        );
+        let view = rig.view(Some(&pending));
+        assert_eq!(view.current_queue_index(), None);
+        assert_eq!(
+            playlist_heading(&view, UiLocale::ZhHans),
+            ("手动队列", None)
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! form/modal field store and input sessions (`TextInputBuffers`).
 
 pub(in crate::ui) mod markdown;
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -15,7 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) const MAX_UNDO_SNAPSHOTS: usize = 32;
 const HORIZONTAL_SCROLL_LOOKAHEAD: f32 = 16.0;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 struct UndoSnapshot {
     content: String,
     selected_range: Range<usize>,
@@ -68,6 +69,17 @@ pub(in crate::ui) struct AreaState {
     pub revision: u64,
     pub scroll: Rc<AreaScroll>,
 }
+
+impl AreaState {
+    pub(in crate::ui) fn version(&self) -> (u64, u64) {
+        (self.instance_id, self.revision)
+    }
+
+    pub(in crate::ui) fn clear_frame_selection(&mut self) {
+        self.crop = None;
+        self.scroll.image_rect.set(None);
+    }
+}
 // A revision is a local edit identity, including for undo and a recreated field.
 // It is never derived from the (potentially sensitive) text.
 fn fresh_revision() -> u64 {
@@ -107,34 +119,58 @@ impl Draft {
     }
 }
 
-fn multiline_text(text: &str, limit: usize) -> String {
+/// Single-line commits turn line breaks into spaces, preedits drop them, and
+/// multiline fields normalize CRLF and preserve tabs. Only allocate for changes.
+fn normalize_text(text: &str, limit: Option<usize>, marking: bool) -> Cow<'_, str> {
+    let multiline = limit.is_some();
+    let limit = limit.unwrap_or(usize::MAX);
+    let keep = |c: char| !c.is_control() || multiline && matches!(c, '\n' | '\t');
+    let start = if text.len() > limit {
+        0
+    } else if let Some(first) = text.find(|c| !keep(c)) {
+        first
+    } else {
+        return Cow::Borrowed(text);
+    };
     let mut output = String::with_capacity(text.len().min(limit));
-    let mut chars = text.chars().peekable();
+    output.push_str(&text[..start]);
+    if !multiline {
+        for c in text[start..].chars() {
+            if !c.is_control() {
+                output.push(c);
+            } else if !marking && matches!(c, '\r' | '\n') {
+                output.push(' ');
+            }
+        }
+        return Cow::Owned(output);
+    }
+    let mut chars = text[start..].chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
+            chars.next_if_eq(&'\n');
             output.push('\n');
-        } else if !ch.is_control() || ch == '\n' || ch == '\t' {
+        } else if keep(ch) {
             output.push(ch);
         }
         if output.len() > limit {
             break;
         }
     }
-    output
+    Cow::Owned(output)
 }
 
 fn first_non_ascii(s: &str) -> usize {
     s.bytes().position(|b| !b.is_ascii()).unwrap_or(s.len())
 }
 
+#[derive(Default)]
 pub(in crate::ui) struct TextInputState {
     projection: OnceCell<Rc<markdown::Projection>>,
     pub(in crate::ui) area: Option<AreaState>,
     content: String,
     ascii_prefix_len: usize,
+    // Increasing (UTF-8 bytes, UTF-16 units) pairs at known scalar boundaries.
+    utf16_index: RefCell<Vec<(usize, usize)>>,
     pub(in crate::ui) selected_range: Range<usize>,
     pub(in crate::ui) selection_reversed: bool,
     pub(in crate::ui) marked_range: Option<Range<usize>>,
@@ -147,31 +183,13 @@ pub(in crate::ui) struct TextInputState {
     pub(in crate::ui) draft: Option<Draft>,
 }
 
-impl Default for TextInputState {
-    fn default() -> Self {
-        Self {
-            projection: Default::default(),
-            content: String::new(),
-            ascii_prefix_len: 0,
-            selected_range: 0..0,
-            selection_reversed: false,
-            marked_range: None,
-            area: None,
-            secret: Cell::new(false),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            scroll_offset: Rc::new(Cell::new(0.0)),
-            draft: None,
-        }
-    }
-}
-
 impl Clone for TextInputState {
     fn clone(&self) -> Self {
         Self {
             projection: Default::default(),
             content: self.content.clone(),
             ascii_prefix_len: self.ascii_prefix_len,
+            utf16_index: RefCell::default(),
             selected_range: self.selected_range.clone(),
             selection_reversed: self.selection_reversed,
             marked_range: self.marked_range.clone(),
@@ -233,21 +251,13 @@ impl TextInputState {
         Self {
             content,
             ascii_prefix_len,
-            projection: Default::default(),
             selected_range: len..len,
-            selection_reversed: false,
-            marked_range: None,
-            area: None,
-            secret: Cell::new(false),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            scroll_offset: Rc::new(Cell::new(0.0)),
-            draft: None,
+            ..Self::default()
         }
     }
 
     pub(in crate::ui) fn multiline(initial: &str) -> Self {
-        let content = multiline_text(initial, MAX_DRAFT_BYTES);
+        let content = normalize_text(initial, Some(MAX_DRAFT_BYTES), false).into_owned();
         let len = content.len();
         let ascii_prefix_len = first_non_ascii(&content);
         Self {
@@ -260,6 +270,10 @@ impl TextInputState {
     }
 
     fn splice_content(&mut self, range: Range<usize>, new_text: &str) {
+        let points = self.utf16_index.get_mut();
+        if points.last().is_some_and(|p| p.0 > range.start) {
+            points.truncate(points.partition_point(|&(byte, _)| byte <= range.start));
+        }
         let old_prefix = self.ascii_prefix_len;
         self.content.replace_range(range.clone(), new_text);
         if old_prefix >= range.start {
@@ -271,6 +285,15 @@ impl TextInputState {
                 let resume = range.start + new_text.len();
                 self.ascii_prefix_len = resume + first_non_ascii(&self.content[resume..]);
             }
+        }
+    }
+
+    /// A shorter IME preedit must not lend the original text's quota to
+    /// another document before the user commits or cancels the edit.
+    pub(in crate::ui) fn reserved_bytes(&self) -> usize {
+        match (&self.marked_range, self.undo_stack.last()) {
+            (Some(_), Some(original)) => self.content.len().max(original.content.len()),
+            _ => self.content.len(),
         }
     }
 
@@ -287,19 +310,8 @@ impl TextInputState {
         true
     }
 
-    fn accept_edit(&mut self, range: Range<usize>, replacement: &str) -> bool {
-        if !self.permits(self.content.len() - range.len() + replacement.len()) {
-            return false;
-        }
-        if self.content[range] != *replacement {
-            self.draft_changed();
-        }
-        true
-    }
-
     fn draft_changed(&mut self) {
         if let Some(draft) = &mut self.draft {
-            draft.dirty = true;
             draft.revision = fresh_revision();
             draft.oversized = false;
             draft.moved();
@@ -334,17 +346,7 @@ impl TextInputState {
             ..Self::default()
         }
     }
-    /// Multi-line fields keep line breaks and tabs. A single-line paste turns
-    /// line breaks into spaces.
-    pub(in crate::ui) fn normalize(&self, text: &str) -> String {
-        if let Some(limit) = self.multiline_limit() {
-            return multiline_text(text, limit);
-        }
-        text.chars()
-            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
-            .filter(|c| !c.is_control())
-            .collect()
-    }
+
     fn multiline_limit(&self) -> Option<usize> {
         match (&self.area, &self.draft) {
             (Some(area), _) => Some(area.limit),
@@ -352,24 +354,36 @@ impl TextInputState {
             (None, None) => None,
         }
     }
-    fn document_changed(&mut self) {
+
+    fn committed_change(&mut self) {
+        // A preedit changes the draft identity immediately, but only a committed
+        // change (including undo or redo) makes the initial text unsaved.
+        if let Some(draft) = &mut self.draft {
+            draft.dirty = true;
+        }
         if let Some(area) = &mut self.area {
-            area.crop = None;
+            area.clear_frame_selection();
             area.slash_index = 0;
             area.revision = area.revision.saturating_add(1);
             area.scroll.reveal.set(true);
             self.trim_history(2 * 1024 * 1024);
         }
     }
+
     pub(in crate::ui) fn trim_history(&mut self, budget: usize) {
+        // The original of an uncommitted IME edit is still the live document.
+        // It must neither be evicted nor displace undo/redo before commit.
+        let provisional = usize::from(self.marked_range.is_some());
         let mut used = self
             .undo_stack
             .iter()
+            .rev()
+            .skip(provisional)
             .chain(&self.redo_stack)
             .map(|s| s.content.len())
             .sum::<usize>();
         while used > budget {
-            let stack = if self.undo_stack.len() > usize::from(self.marked_range.is_some()) {
+            let stack = if self.undo_stack.len() > provisional {
                 &mut self.undo_stack
             } else {
                 &mut self.redo_stack
@@ -380,16 +394,26 @@ impl TextInputState {
             used -= stack.remove(0).content.len();
         }
     }
-    pub(in crate::ui) fn finish_composition(&mut self) {
-        if self.marked_range.take().is_some()
-            && self
-                .undo_stack
-                .last()
-                .is_none_or(|original| original.content != self.content)
-        {
-            self.document_changed();
-        }
+
+    fn matches_snapshot(&self) -> bool {
+        self.undo_stack
+            .last()
+            .is_some_and(|s| s.content == self.content)
     }
+
+    /// Returns true only for the event that ended the active IME transaction.
+    pub(in crate::ui) fn finish_composition(&mut self) -> bool {
+        if self.marked_range.take().is_none() {
+            return false;
+        }
+        if self.matches_snapshot() {
+            self.undo_stack.pop();
+        } else {
+            self.commit_edit();
+        }
+        true
+    }
+
     pub(in crate::ui) fn apply_output(&mut self, range: Range<usize>, text: &str, follow: bool) {
         let start = range.start;
         let end = range.end;
@@ -435,61 +459,53 @@ impl TextInputState {
         }
     }
 
-    fn push_undo(&mut self) {
-        if self.secret.get() {
-            self.undo_stack.clear();
-            self.redo_stack.clear();
-            return;
-        }
-        let snap = self.snapshot();
-        if self.undo_stack.last() != Some(&snap) {
-            if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
-                self.undo_stack.remove(0);
-            }
-            self.undo_stack.push(snap);
+    fn commit_edit(&mut self) {
+        if self.undo_stack.len() > MAX_UNDO_SNAPSHOTS {
+            self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+        self.committed_change();
+    }
+
+    fn swap_snapshot(&mut self, mut entry: UndoSnapshot) -> UndoSnapshot {
+        self.projection.take();
+        self.utf16_index.get_mut().clear();
+        self.ascii_prefix_len = first_non_ascii(&entry.content);
+        std::mem::swap(&mut self.content, &mut entry.content);
+        std::mem::swap(&mut self.selected_range, &mut entry.selected_range);
+        std::mem::swap(&mut self.selection_reversed, &mut entry.selection_reversed);
+        self.marked_range = None;
+        entry
+    }
+
+    fn history(&mut self, undo: bool) -> &mut Vec<UndoSnapshot> {
+        if undo {
+            &mut self.undo_stack
+        } else {
+            &mut self.redo_stack
+        }
     }
 
     fn step_history(&mut self, undo: bool) -> bool {
-        if self.secret.get() {
+        if self.is_secret() {
             self.undo_stack.clear();
             self.redo_stack.clear();
             return false;
         }
-        let source = if undo {
-            &self.undo_stack
-        } else {
-            &self.redo_stack
-        };
-        if source.last().is_some_and(|s| {
-            self.area
-                .as_ref()
-                .is_some_and(|a| a.read_only || s.content.len() > a.limit)
-        }) {
+        if self.marked_range.is_some() {
             return false;
         }
-        let cur = self.snapshot();
-        let (source, dest) = if undo {
-            (&mut self.undo_stack, &mut self.redo_stack)
-        } else {
-            (&mut self.redo_stack, &mut self.undo_stack)
-        };
-        let Some(entry) = source.pop() else {
+        let Some(entry) = self.history(undo).pop() else {
             return false;
         };
-        if dest.len() >= MAX_UNDO_SNAPSHOTS {
-            dest.remove(0);
+        if !self.permits(entry.content.len()) {
+            self.history(undo).push(entry);
+            return false;
         }
-        dest.push(cur);
-        self.projection.take();
+        let current = self.swap_snapshot(entry);
+        self.history(!undo).push(current);
         self.draft_changed();
-        self.ascii_prefix_len = first_non_ascii(&entry.content);
-        self.content = entry.content;
-        self.document_changed();
-        self.selected_range = self.clamped_range(entry.selected_range);
-        self.selection_reversed = entry.selection_reversed;
-        self.marked_range = None;
+        self.committed_change();
         true
     }
 
@@ -504,7 +520,10 @@ impl TextInputState {
     fn unsaved_revision(&self) -> Option<u64> {
         self.draft
             .as_ref()
-            .filter(|d| d.dirty && !self.is_empty())
+            .filter(|d| {
+                !self.is_empty()
+                    && (d.dirty || self.marked_range.is_some() && !self.matches_snapshot())
+            })
             .map(|d| d.revision)
     }
 
@@ -517,51 +536,31 @@ impl TextInputState {
     }
 
     pub(in crate::ui) fn clear(&mut self) {
-        if !self.accept_edit(0..self.content.len(), "") {
-            return;
+        if self.edit(0..self.content.len(), "", false) {
+            self.scroll_offset.set(0.0);
         }
-        if !self.content.is_empty() {
-            self.push_undo();
-            self.document_changed();
-        }
-        self.projection.take();
-        self.content.clear();
-        self.ascii_prefix_len = 0;
-        self.selected_range = 0..0;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.scroll_offset.set(0.0);
     }
 
     pub(in crate::ui) fn select_all(&mut self) {
-        if let Some(draft) = &mut self.draft {
-            draft.moved();
-        }
-        self.finish_composition();
-        self.selected_range = 0..self.content.len();
-        self.selection_reversed = false;
+        self.select(0, self.content.len());
     }
 
-    pub(in crate::ui) fn select_word_at_display(&mut self, display_byte: usize) {
-        if let Some(draft) = &mut self.draft {
-            draft.moved();
-        }
-        self.finish_composition();
-        if self.content.is_empty() {
-            self.selected_range = 0..0;
-            self.selection_reversed = false;
-            return;
-        }
-        if self.secret.get() {
+    pub(in crate::ui) fn select_word_at_display(
+        &mut self,
+        display_byte: usize,
+        view: Option<&markdown::Projection>,
+    ) {
+        if self.secret.get() || self.content.is_empty() {
             self.select_all();
             return;
         }
-        if let Some(range) = self.token_at(display_byte) {
-            self.selected_range = range;
-            self.selection_reversed = false;
+        if let Some(range) = view.and_then(|v| v.token_at(display_byte))
+            && self.content.get(range.clone()).is_some()
+        {
+            self.select(range.start, range.end);
             return;
         }
-        let pos = self.content_offset_from_display(display_byte);
+        let pos = self.content_offset_from_display(display_byte, view);
         let len = self.content.len();
         let anchor = if pos >= len {
             self.prev_grapheme_boundary(len)
@@ -586,8 +585,7 @@ impl TextInputState {
             0
         };
         let Some(first) = self.content[anchor..].graphemes(true).next() else {
-            self.selected_range = 0..0;
-            self.selection_reversed = false;
+            self.select(0, 0);
             return;
         };
         let target = classify_grapheme(first);
@@ -605,8 +603,7 @@ impl TextInputState {
             }
             end = anchor + first.len() + rel_idx + g.len();
         }
-        self.selected_range = start..end;
-        self.selection_reversed = false;
+        self.select(start, end);
     }
 
     pub(in crate::ui) fn caret(&self) -> usize {
@@ -628,30 +625,30 @@ impl TextInputState {
     }
 
     fn move_to(&mut self, pos: usize, extend: bool) {
+        let pos = self.clamped_boundary(pos);
+        self.select(if extend { self.anchor() } else { pos }, pos);
+    }
+
+    fn select(&mut self, anchor: usize, pos: usize) {
         if let Some(draft) = &mut self.draft {
             draft.moved();
         }
-        let pos = self.clamped_boundary(pos);
-        let previous = self.caret();
-        if self.projection.get().is_some()
-            && self.content[previous.min(pos)..previous.max(pos)].contains('\n')
+        if self
+            .projection
+            .get()
+            .is_some_and(|p| !p.stable.contains(&pos))
         {
             self.projection.take();
         }
         self.finish_composition();
-        if extend {
-            let anchor = self.anchor();
-            if pos < anchor {
-                self.selected_range = pos..anchor;
-                self.selection_reversed = true;
-            } else {
-                self.selected_range = anchor..pos;
-                self.selection_reversed = false;
-            }
-        } else {
-            self.selected_range = pos..pos;
-            self.selection_reversed = false;
+        let selection = anchor.min(pos)..anchor.max(pos);
+        if selection != self.selected_range
+            && let Some(area) = &mut self.area
+        {
+            area.clear_frame_selection();
         }
+        self.selected_range = selection;
+        self.selection_reversed = pos < anchor;
     }
 
     /// Copy without a selection copies the whole field. Cut requires a selection.
@@ -729,96 +726,94 @@ impl TextInputState {
         self.move_to(next, extend);
     }
 
-    pub(in crate::ui) fn backspace(&mut self) {
-        if self.delete_pair() {
-            return;
+    fn delete_to(&mut self, boundary: fn(&Self, usize) -> usize) {
+        let mut range = self.selected_range.clone();
+        if range.is_empty() {
+            let pos = self.caret();
+            let other = boundary(self, pos);
+            range = pos.min(other)..pos.max(other);
         }
-        if self.selected_range == (0..0) {
-            return;
-        }
-        let r = if !self.selected_range.is_empty() {
-            self.clamped_range(self.selected_range.clone())
-        } else {
-            let pos = self.selected_range.start;
-            self.prev_grapheme_boundary(pos)..pos
-        };
-        self.replace_utf8(r, "");
-    }
-
-    pub(in crate::ui) fn delete_forward(&mut self) {
-        let r = if !self.selected_range.is_empty() {
-            self.clamped_range(self.selected_range.clone())
-        } else {
-            let pos = self.clamped_boundary(self.selected_range.end);
-            if pos >= self.content.len() {
-                return;
-            }
-            pos..self.next_grapheme_boundary(pos)
-        };
-        self.replace_utf8(r, "");
-    }
-
-    pub(in crate::ui) fn delete_word_back(&mut self) {
-        let r = if !self.selected_range.is_empty() {
-            self.clamped_range(self.selected_range.clone())
-        } else {
-            let pos = self.caret();
-            let start = self.prev_word_boundary(pos);
-            if start == pos {
-                return;
-            }
-            start..pos
-        };
-        self.replace_utf8(r, "");
-    }
-
-    pub(in crate::ui) fn delete_word_forward(&mut self) {
-        let r = if !self.selected_range.is_empty() {
-            self.clamped_range(self.selected_range.clone())
-        } else {
-            let pos = self.caret();
-            let end = self.next_word_boundary(pos);
-            if end == pos {
-                return;
-            }
-            pos..end
-        };
-        self.replace_utf8(r, "");
-    }
-
-    pub(in crate::ui) fn delete_to_start(&mut self) {
-        let range = if self.selected_range.is_empty() {
-            let pos = self.caret();
-            let start = self.content[..pos].rfind('\n').map_or(0, |index| index + 1);
-            start..pos
-        } else {
-            self.clamped_range(self.selected_range.clone())
-        };
         if !range.is_empty() {
             self.replace_utf8(range, "");
         }
     }
 
+    pub(in crate::ui) fn backspace(&mut self) {
+        if !self.delete_pair() {
+            self.delete_to(Self::prev_grapheme_boundary);
+        }
+    }
+
+    pub(in crate::ui) fn delete_forward(&mut self) {
+        self.delete_to(Self::next_grapheme_boundary);
+    }
+
+    pub(in crate::ui) fn delete_word_back(&mut self) {
+        self.delete_to(Self::prev_word_boundary);
+    }
+
+    pub(in crate::ui) fn delete_word_forward(&mut self) {
+        self.delete_to(Self::next_word_boundary);
+    }
+
+    pub(in crate::ui) fn delete_to_start(&mut self) {
+        self.delete_to(|field, pos| field.content[..pos].rfind('\n').map_or(0, |i| i + 1));
+    }
+
     pub(in crate::ui) fn insert_paste(&mut self, raw: &str) {
-        let clean = self.normalize(raw);
-        self.replace_utf8(self.clamped_range(self.selected_range.clone()), &clean);
+        let clean = normalize_text(raw, self.multiline_limit(), false);
+        self.replace_utf8(self.selected_range.clone(), &clean);
     }
 
     fn replace_utf8(&mut self, range: Range<usize>, new_text: &str) {
+        self.edit(range, new_text, false);
+    }
+
+    fn edit(&mut self, range: Range<usize>, text: &str, marking: bool) -> bool {
         let range = self.clamped_range(range);
-        if !self.accept_edit(range.clone(), new_text) {
-            return;
+        if !self.permits(self.content.len() - range.len() + text.len()) {
+            // Never save a phonetic preedit on blur after a rejected commit.
+            if !marking
+                && self.marked_range.is_some()
+                && let Some(original) = self.undo_stack.pop()
+            {
+                self.swap_snapshot(original);
+            }
+            return false;
         }
-        if self.content[range.clone()] != *new_text {
-            self.push_undo();
-            self.document_changed();
+        let changed = self.content[range.clone()] != *text;
+        if self.is_secret() {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        } else if self.marked_range.is_none() && (marking || changed) {
+            // Even an identical first preedit can become a reconversion. Keep
+            // one provisional snapshot until commit, without discarding redo.
+            self.undo_stack.push(self.snapshot());
         }
-        let pos = range.start + new_text.len();
+        let start = range.start;
+        let end = start + text.len();
         self.projection.take();
-        self.splice_content(range, new_text);
-        self.selected_range = pos..pos;
+        if changed {
+            self.splice_content(range, text);
+            self.draft_changed();
+        }
+        self.selected_range = end..end;
         self.selection_reversed = false;
-        self.marked_range = None;
+        // Edits that collapse the selection without a commit (including an
+        // identical paste) do not pass through committed_change.
+        if (marking || !changed)
+            && let Some(area) = &mut self.area
+        {
+            area.clear_frame_selection();
+        }
+        if marking {
+            self.marked_range = Some(start..end);
+        } else if self.marked_range.is_some() {
+            self.finish_composition();
+        } else if changed {
+            self.commit_edit();
+        }
+        true
     }
 
     /// Plain display text without any synthetic cursor glyph; the caret and selection
@@ -842,7 +837,11 @@ impl TextInputState {
         text.get(display_range.clone()).map(str::to_owned)
     }
 
-    pub(super) fn display_offset(&self, content_byte: usize) -> usize {
+    pub(super) fn display_offset(
+        &self,
+        content_byte: usize,
+        view: Option<&markdown::Projection>,
+    ) -> usize {
         let cursor = self.clamped_boundary(content_byte);
         if self.secret.get() {
             self.content
@@ -851,22 +850,30 @@ impl TextInputState {
                 .count()
                 * '•'.len_utf8()
         } else {
-            self.projection().map_or(cursor, |v| v.display(cursor))
+            view.map_or(cursor, |v| v.display(cursor))
         }
     }
 
-    pub(in crate::ui) fn display_range(&self, content_range: &Range<usize>) -> Range<usize> {
+    pub(in crate::ui) fn display_range(
+        &self,
+        content_range: &Range<usize>,
+        view: Option<&markdown::Projection>,
+    ) -> Range<usize> {
         let range = self.clamped_range(content_range.clone());
-        self.display_offset(range.start)..self.display_offset(range.end)
+        map_offsets(range, |offset| self.display_offset(offset, view))
     }
 
-    pub(in crate::ui) fn display_caret_index(&self) -> usize {
-        self.display_offset(self.caret())
+    pub(in crate::ui) fn display_caret_index(&self, view: Option<&markdown::Projection>) -> usize {
+        self.display_offset(self.caret(), view)
     }
 
     /// Maps a UTF-8 byte index in [`Self::display_text`] back to a grapheme boundary
     /// in `self.content`.
-    pub(in crate::ui) fn content_offset_from_display(&self, display_byte: usize) -> usize {
+    pub(in crate::ui) fn content_offset_from_display(
+        &self,
+        display_byte: usize,
+        view: Option<&markdown::Projection>,
+    ) -> usize {
         if self.secret.get() {
             let mask_len = '•'.len_utf8();
             let target_grapheme = display_byte.saturating_add(mask_len / 2) / mask_len;
@@ -875,10 +882,8 @@ impl TextInputState {
                 .nth(target_grapheme)
                 .map_or(self.content.len(), |(idx, _)| idx)
         } else {
-            let clamped = self.clamped_boundary(
-                self.projection()
-                    .map_or(display_byte, |v| v.source(display_byte)),
-            );
+            let clamped =
+                self.clamped_boundary(view.map_or(display_byte, |v| v.source(display_byte)));
             let len = self.content.len();
             if clamped == 0 || clamped == len {
                 return clamped;
@@ -887,100 +892,86 @@ impl TextInputState {
             if raw_prev == clamped {
                 return clamped;
             }
-            let prev = self.snap_boundary(raw_prev, false);
+            let prev = markdown::Projection::snap_boundary(view, raw_prev, false);
             let raw_next = self.content[raw_prev..]
                 .graphemes(true)
                 .next()
                 .map_or(len, |g| raw_prev + g.len());
-            let next = self.snap_boundary(raw_next, true);
-            if clamped.saturating_sub(prev) <= next.saturating_sub(clamped) {
+            let next = markdown::Projection::snap_boundary(view, raw_next, true);
+            let nearest = if clamped.saturating_sub(prev) <= next.saturating_sub(clamped) {
                 prev
             } else {
                 next
-            }
+            };
+            self.clamped_boundary(nearest)
         }
     }
 
-    pub(in crate::ui) fn set_cursor_from_display(&mut self, display_byte: usize, extend: bool) {
-        let pos = self.content_offset_from_display(display_byte);
+    pub(in crate::ui) fn set_cursor_from_display(
+        &mut self,
+        display_byte: usize,
+        view: Option<&markdown::Projection>,
+        extend: bool,
+    ) {
+        let pos = self.content_offset_from_display(display_byte, view);
         self.move_to(pos, extend);
     }
 
     pub(in crate::ui) fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
-        let target = utf8_offset.min(self.content.len());
-        if target <= self.ascii_prefix_len {
+        self.convert_offset(utf8_offset, false)
+    }
+
+    // Index only the text reached by native IME queries. Later lookups rescan at
+    // most one short span. Splitting a surrogate pair rounds to the scalar's end.
+    fn convert_offset(&self, offset: usize, from_utf16: bool) -> usize {
+        const STRIDE: usize = 256;
+        let target = offset.min(self.content.len());
+        let prefix = self.ascii_prefix_len;
+        if target <= prefix {
             return target;
         }
-        let mut u16_off = self.ascii_prefix_len;
-        let mut u8_cnt = self.ascii_prefix_len;
-        for ch in self.content[self.ascii_prefix_len..].chars() {
-            if u8_cnt >= target {
-                break;
-            }
-            u8_cnt += ch.len_utf8();
-            u16_off += ch.len_utf16();
+        let key = |(byte, units)| if from_utf16 { units } else { byte };
+        // Only four-byte UTF-8 scalars take two UTF-16 units. Count their
+        // lead bytes separately so complete spans need no scalar decoding.
+        let count_utf16 = |s: &str| s.chars().count() + s.bytes().filter(|&b| b >= 0xf0).count();
+        let mut points = self.utf16_index.borrow_mut();
+        let origin = (prefix, prefix);
+        let (mut byte, mut units) = points.last().copied().unwrap_or(origin);
+        while key((byte, units)) < target && byte + STRIDE <= self.content.len() {
+            let end = self.content.ceil_char_boundary(byte + STRIDE);
+            units += count_utf16(&self.content[byte..end]);
+            byte = end;
+            points.push((byte, units));
         }
-        u16_off
+        let count = points.partition_point(|&point| key(point) <= target);
+        let (byte, units) = points[..count].last().copied().unwrap_or(origin);
+        if from_utf16 {
+            byte + utf16_to_utf8_in(&self.content[byte..], target - units)
+        } else {
+            units + count_utf16(&self.content[byte..self.content.ceil_char_boundary(target)])
+        }
     }
 
     pub(in crate::ui) fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        let len = self.content.len();
-        let start_target = r.start.min(len);
-        let end_target = r.end.min(len);
-        if start_target.max(end_target) <= self.ascii_prefix_len {
-            return start_target..end_target;
+        if r.start.max(r.end) <= self.ascii_prefix_len {
+            return r.clone();
         }
-        if end_target < start_target {
-            return self.offset_to_utf16(r.start)..self.offset_to_utf16(r.end);
-        }
-        let base = start_target.min(self.ascii_prefix_len);
-        let mut u8_cnt = base;
-        let mut u16_off = base;
-        let mut chars = self.content[base..].chars();
-        while u8_cnt < start_target {
-            let Some(ch) = chars.next() else { break };
-            u8_cnt += ch.len_utf8();
-            u16_off += ch.len_utf16();
-        }
-        let u16_start = u16_off;
-        while u8_cnt < end_target {
-            let Some(ch) = chars.next() else { break };
-            u8_cnt += ch.len_utf8();
-            u16_off += ch.len_utf16();
-        }
-        u16_start..u16_off
+        map_offsets(r.clone(), |offset| self.offset_to_utf16(offset))
     }
 
     pub(in crate::ui) fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        let u16_start = r.start;
-        let u16_end = r.end.max(u16_start);
-        let len = self.content.len();
-        if self.ascii_prefix_len == len {
-            return u16_start.min(len)..u16_end.min(len);
+        let range = r.start..r.start.max(r.end);
+        if range.end <= self.ascii_prefix_len {
+            return range;
         }
-        if u16_end <= self.ascii_prefix_len {
-            return u16_start..u16_end;
-        }
-        let base = u16_start.min(self.ascii_prefix_len);
-        let mut utf8 = base;
-        let mut u16_acc = base;
-        let mut chars = self.content[base..].chars();
-        while u16_acc < u16_start {
-            let Some(ch) = chars.next() else {
-                return len..len;
-            };
-            u16_acc += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        let utf8_start = utf8;
-        while u16_acc < u16_end {
-            let Some(ch) = chars.next() else {
-                return utf8_start..len;
-            };
-            u16_acc += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8_start..utf8
+        map_offsets(range, |offset| self.convert_offset(offset, true))
+    }
+
+    fn replacement_range(&self, utf16: Option<Range<usize>>) -> Range<usize> {
+        utf16
+            .map(|r| self.range_from_utf16(&r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone())
     }
 
     pub(in crate::ui) fn replace_utf16(
@@ -988,44 +979,9 @@ impl TextInputState {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
     ) {
-        let was_marked = self.marked_range.is_some();
-        let range = self.clamped_range(
-            range_utf16
-                .map(|r| self.range_from_utf16(&r))
-                .or_else(|| self.marked_range.clone())
-                .unwrap_or_else(|| self.selected_range.clone()),
-        );
-        let clean = self.normalize(new_text);
-        let new_text = clean.as_str();
-        if !self.accept_edit(range.clone(), new_text) {
-            return;
-        }
-        let changed = !was_marked && self.content[range.clone()] != *new_text;
-        if changed {
-            self.push_undo();
-        }
-        let pos = range.start + new_text.len();
-        self.projection.take();
-        self.splice_content(range, new_text);
-        self.selected_range = pos..pos;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        if changed
-            || (was_marked
-                && self
-                    .undo_stack
-                    .last()
-                    .is_none_or(|s| s.content != self.content))
-        {
-            self.document_changed();
-        }
-        if was_marked
-            && self
-                .undo_stack
-                .last()
-                .is_some_and(|s| s.content == self.content)
-        {
-            self.undo_stack.pop();
+        let clean = normalize_text(new_text, self.multiline_limit(), false);
+        if range_utf16.is_some() || !self.smart_input(&clean) {
+            self.replace_utf8(self.replacement_range(range_utf16), &clean);
         }
     }
 
@@ -1035,61 +991,31 @@ impl TextInputState {
         new_text: &str,
         new_selected_utf16: Option<Range<usize>>,
     ) {
-        let was_marked = self.marked_range.is_some();
-        let range = self.clamped_range(
-            range_utf16
-                .map(|r| self.range_from_utf16(&r))
-                .or_else(|| self.marked_range.clone())
-                .unwrap_or_else(|| self.selected_range.clone()),
-        );
-        // IME selection offsets refer to the unfiltered UTF-16 composition string.
+        let range = self.replacement_range(range_utf16);
         let limit = self.multiline_limit();
-        let filter = |text: &str| -> String {
-            if let Some(limit) = limit {
-                multiline_text(text, limit)
-            } else {
-                text.chars().filter(|c| !c.is_control()).collect()
-            }
-        };
-        let filtered_offset =
-            |offset| filter(&new_text[..utf16_to_utf8_in(new_text, offset)]).len();
-        let clean = filter(new_text);
-        if !self.accept_edit(range.clone(), &clean) {
-            return;
-        }
-        let content_changed = !was_marked && self.content[range.clone()] != clean;
-        if content_changed {
-            self.push_undo();
-        }
-        let start = range.start;
-        let end = start + clean.len();
-        self.projection.take();
-        self.splice_content(range, &clean);
-        self.marked_range = (!clean.is_empty()).then_some(start..end);
-        self.selected_range = new_selected_utf16.map_or(end..end, |r| {
-            (start + filtered_offset(r.start))..(start + filtered_offset(r.end.max(r.start)))
-        });
-        self.selection_reversed = false;
-        if self.marked_range.is_none() {
-            if was_marked
-                && self
-                    .undo_stack
-                    .last()
-                    .is_some_and(|s| s.content == self.content)
-            {
-                self.undo_stack.pop();
-            } else if was_marked || content_changed {
-                self.document_changed();
-            }
+        let clean = normalize_text(new_text, limit, true);
+        if self.edit(range, &clean, !clean.is_empty())
+            && let Some(mark) = &self.marked_range
+            && let Some(r) = new_selected_utf16
+        {
+            // Offsets refer to the unfiltered composition. Only removed bytes
+            // change the mapping, including the LF in a CRLF pair.
+            self.selected_range = map_offsets(r.start..r.end.max(r.start), |offset| {
+                let byte = utf16_to_utf8_in(new_text, offset);
+                mark.start
+                    + if byte == new_text.len() {
+                        clean.len()
+                    } else if clean.len() == new_text.len() {
+                        byte
+                    } else {
+                        normalize_text(&new_text[..byte], limit, true).len()
+                    }
+            });
         }
     }
 
     fn clamped_boundary(&self, pos: usize) -> usize {
-        let mut p = pos.min(self.content.len());
-        while p > 0 && !self.content.is_char_boundary(p) {
-            p -= 1;
-        }
-        p
+        self.content.floor_char_boundary(pos)
     }
 
     fn clamped_range(&self, r: Range<usize>) -> Range<usize> {
@@ -1109,6 +1035,15 @@ impl TextInputState {
             .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i)
+    }
+
+    fn snap_boundary(&self, pos: usize, forward: bool) -> usize {
+        // Neither edge can be inside a Markdown token. Reaching an edge
+        // must not parse the whole document just to confirm a no-op.
+        if pos == 0 || pos == self.content.len() {
+            return pos;
+        }
+        markdown::Projection::snap_boundary(self.projection().map(Rc::as_ref), pos, forward)
     }
 
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
@@ -1254,10 +1189,7 @@ pub(in crate::ui) struct TextInputBuffers {
     form_window: Option<gpui::WindowId>,
     pub(in crate::ui) active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
     pub(in crate::ui) active_drag: Option<TextFieldDrag>,
-    active_modal_tag: Option<(String, String)>,
-    /// Monotonic counter bumped whenever the plugin modal closes or switches identity
-    /// so closing and reopening the same `(plugin_id, modal_id)` resets modal scroll.
-    modal_session_gen: u64,
+    active_modal_session: Option<u64>,
     // Last presented order lets a replacement field inherit the hidden input's
     // position even after the values controlling visibility have changed.
     modal_input_order: Vec<String>,
@@ -1297,6 +1229,11 @@ impl TextInputBuffers {
 
     pub(in crate::ui) fn active_form_mut(&mut self) -> Option<&mut TextInputState> {
         self.form_fields.get_mut(self.active_form_key.as_deref()?)
+    }
+
+    pub(in crate::ui) fn finish_document_composition(&mut self) -> bool {
+        self.active_form_mut()
+            .is_some_and(|field| field.area.is_some() && field.finish_composition())
     }
 
     pub(in crate::ui) fn form_belongs_to(&self, owner: gpui::WindowId) -> bool {
@@ -1404,7 +1341,7 @@ impl TextInputBuffers {
                 .filter_map(|(k, v)| {
                     v.draft
                         .as_ref()
-                        .filter(|d| !d.dirty || v.is_empty())
+                        .filter(|_| v.unsaved_revision().is_none())
                         .map(|d| (d.revision, k.clone()))
                 })
                 .min();
@@ -1438,10 +1375,6 @@ impl TextInputBuffers {
         false
     }
 
-    pub(in crate::ui) fn modal_session_gen(&self) -> u64 {
-        self.modal_session_gen
-    }
-
     pub(in crate::ui) fn is_focused_given(
         &self,
         search_focused: bool,
@@ -1463,8 +1396,7 @@ impl TextInputBuffers {
             v.finish_composition();
             v.draft.is_some()
         });
-        self.active_modal_tag = None;
-        self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
+        self.active_modal_session = None;
         self.modal_input_order.clear();
         if self
             .active_form_key
@@ -1526,11 +1458,11 @@ impl TextInputBuffers {
         }
     }
 
-    fn current_modal_field_values(
-        &self,
+    fn current_modal_field_values<'a>(
+        &'a self,
         pid: &str,
-        modal: &PluginModal,
-    ) -> BTreeMap<String, String> {
+        modal: &'a PluginModal,
+    ) -> ModalValues<'a> {
         let mut values = BTreeMap::new();
         visit_modal_widgets(&modal.widgets, 0, None, &mut |widget| {
             let (id, fallback) = match widget {
@@ -1538,21 +1470,27 @@ impl TextInputBuffers {
                     id,
                     content: iris_api::TextAreaContent::Form { value },
                     ..
-                } => (id, value.clone()),
-                Widget::Input { id, value, .. } => (id, value.clone()),
-                Widget::Toggle { id, checked, .. } => (id, checked.to_string()),
-                Widget::Select { id, selected, .. } => (id, selected.clone()),
+                }
+                | Widget::Input { id, value, .. }
+                | Widget::Select {
+                    id,
+                    selected: value,
+                    ..
+                } => (id, Cow::Borrowed(value.as_str())),
+                Widget::Toggle { id, checked, .. } => {
+                    (id, Cow::Borrowed(if *checked { "true" } else { "false" }))
+                }
                 Widget::Slider {
                     id, value, step, ..
-                } => (id, format_slider_value(*value, *step)),
+                } => (id, Cow::Owned(format_slider_value(*value, *step))),
                 _ => return,
             };
             let key = format!("modal:{pid}:{}:{id}", modal.id);
             let val = self
                 .form_fields
                 .get(&key)
-                .map_or(fallback, |s| s.text().to_string());
-            values.insert(id.clone(), val);
+                .map_or(fallback, |s| Cow::Borrowed(s.text()));
+            values.insert(id.as_str(), val);
         });
         values
     }
@@ -1567,17 +1505,7 @@ impl TextInputBuffers {
     }
 
     pub(in crate::ui) fn has_input(widgets: &[Widget], input_id: &str) -> bool {
-        let mut found = false;
-        visit_modal_widgets(widgets, 0, None, &mut |w| {
-            found |= match w {
-                Widget::Input { id, .. } | Widget::Document { id, .. } => id == input_id,
-                Widget::TextArea { id, draft_key, .. } => {
-                    input_id == format!("area:{id}:{draft_key}")
-                }
-                _ => false,
-            };
-        });
-        found
+        contains_input(widgets, input_id, None)
     }
 
     pub(in crate::ui) fn modal_has_visible_input_key(
@@ -1594,17 +1522,7 @@ impl TextInputBuffers {
             return false;
         };
         let values = self.current_modal_field_values(pid, modal);
-        let mut found = false;
-        visit_modal_widgets(&modal.widgets, 0, Some(&values), &mut |w| {
-            found |= match w {
-                Widget::Input { id, .. } | Widget::Document { id, .. } => id == input_id,
-                Widget::TextArea { id, draft_key, .. } => {
-                    input_id == format!("area:{id}:{draft_key}")
-                }
-                _ => false,
-            };
-        });
-        found
+        contains_input(&modal.widgets, input_id, Some(&values))
     }
 
     /// Returns `(form_key, top_level_scroll_child_ix)` in visual order for every visible
@@ -1655,24 +1573,22 @@ impl TextInputBuffers {
         targets
     }
 
-    pub(in crate::ui) fn is_current_modal(&self, pid: &str, modal: &PluginModal) -> bool {
-        self.active_modal_tag
-            .as_ref()
-            .is_some_and(|(p, m)| p == pid && m == &modal.id)
+    pub(in crate::ui) fn is_current_modal(&self, session: u64) -> bool {
+        self.active_modal_session == Some(session)
     }
 
     pub(in crate::ui) fn sync_plugin_modal(
         &mut self,
-        active: Option<(&str, &PluginModal)>,
+        active: Option<(&str, &PluginModal, u64)>,
     ) -> bool {
-        let Some((pid, modal)) = active else {
+        let Some((pid, modal, session)) = active else {
             self.clear_modal_fields();
             return false;
         };
-        let same = self.is_current_modal(pid, modal);
+        let same = self.is_current_modal(session);
         if !same {
             self.clear_modal_fields();
-            self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
+            self.active_modal_session = Some(session);
         }
         let modal_prefix = format!("modal:{pid}:{}:", modal.id);
         let was_empty = self.active_form_key.is_none()
@@ -1825,8 +1741,8 @@ impl TextInputBuffers {
                 | Widget::Slider { id, .. } => id,
                 _ => return,
             };
-            if let Some(val) = current.get(id) {
-                values.insert(id.clone(), val.clone());
+            if let Some(val) = current.get(id.as_str()) {
+                values.insert(id.clone(), val.to_string());
             }
         });
         values
@@ -1835,18 +1751,28 @@ impl TextInputBuffers {
 
 const MAX_MODAL_WIDGET_DEPTH: usize = 4;
 
-fn widget_is_visible(widget: &Widget, values: &BTreeMap<String, String>) -> bool {
+type ModalValues<'a> = BTreeMap<&'a str, Cow<'a, str>>;
+
+fn contains_input(widgets: &[Widget], input_id: &str, values: Option<&ModalValues<'_>>) -> bool {
+    let mut found = false;
+    visit_modal_widgets(widgets, 0, values, &mut |w| {
+        found |= match w {
+            Widget::Input { id, .. } | Widget::Document { id, .. } => id == input_id,
+            Widget::TextArea { id, draft_key, .. } => input_id == format!("area:{id}:{draft_key}"),
+            _ => false,
+        };
+    });
+    found
+}
+
+fn widget_is_visible(widget: &Widget, values: &ModalValues<'_>) -> bool {
     widget.visible_when().is_none_or(|cond| {
-        let current = values.get(&cond.field).map_or("", String::as_str);
+        let current = values.get(cond.field.as_str()).map_or("", Cow::as_ref);
         cond.matches(current)
     })
 }
 
-fn filter_widgets(
-    widgets: &[Widget],
-    depth: usize,
-    values: &BTreeMap<String, String>,
-) -> Vec<Widget> {
+fn filter_widgets(widgets: &[Widget], depth: usize, values: &ModalValues<'_>) -> Vec<Widget> {
     if depth > MAX_MODAL_WIDGET_DEPTH {
         return Vec::new();
     }
@@ -1902,7 +1828,7 @@ fn filter_widgets(
 fn visit_modal_widgets<'a>(
     widgets: &'a [Widget],
     depth: usize,
-    values: Option<&BTreeMap<String, String>>,
+    values: Option<&ModalValues<'_>>,
     visit: &mut impl FnMut(&'a Widget),
 ) {
     if depth > MAX_MODAL_WIDGET_DEPTH {
@@ -1924,6 +1850,16 @@ fn visit_modal_widgets<'a>(
     }
 }
 
+/// A collapsed selection has only one offset to convert.
+fn map_offsets(range: Range<usize>, offset: impl Fn(usize) -> usize) -> Range<usize> {
+    let start = offset(range.start);
+    start..if range.start == range.end {
+        start
+    } else {
+        offset(range.end)
+    }
+}
+
 fn utf16_to_utf8_in(s: &str, u16_off: usize) -> usize {
     let (mut utf8, mut u16_acc) = (0, 0);
     for ch in s.chars() {
@@ -1938,7 +1874,46 @@ fn utf16_to_utf8_in(s: &str, u16_off: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::TextInputState;
+    use super::{PluginModal, TextInputBuffers, TextInputState, Widget};
+
+    fn modal(id: &str, title: &str, widgets: Vec<Widget>) -> PluginModal {
+        PluginModal {
+            id: id.into(),
+            title: title.into(),
+            widgets,
+            subtitle: None,
+            submit_label: None,
+            cancel_label: None,
+            secondary_actions: Vec::new(),
+            status: None,
+            timer: None,
+            width: None,
+            max_height: None,
+            hide_footer: false,
+        }
+    }
+
+    #[test]
+    fn cancelled_preedit_does_not_turn_initial_text_into_an_unsaved_draft() {
+        let mut input = TextInputState::multiline("初稿🎬");
+        let revision = input.draft.as_ref().unwrap().revision;
+        input.replace_and_mark_utf16(None, "ni", Some(2..2));
+        assert!(input.unsaved_revision().is_some());
+        input.replace_and_mark_utf16(None, "", None);
+        assert_eq!(input.text(), "初稿🎬");
+        assert_eq!(input.unsaved_revision(), None);
+        assert_ne!(input.draft.as_ref().unwrap().revision, revision);
+
+        input.replace_and_mark_utf16(None, "ni", None);
+        input.replace_utf16(None, &"你".repeat(super::MAX_DRAFT_BYTES));
+        assert_eq!(input.text(), "初稿🎬");
+        assert_eq!(input.unsaved_revision(), None);
+
+        input.insert_paste("新");
+        input.replace_and_mark_utf16(None, "ni", None);
+        input.replace_and_mark_utf16(None, "", None);
+        assert!(input.unsaved_revision().is_some());
+    }
 
     #[test]
     fn multiline_normalizes_native_paste_and_ime_without_changing_single_line() {
@@ -1982,7 +1957,7 @@ mod tests {
 
     #[test]
     fn multiline_replies_are_bound_to_window_owner_target_and_revision() {
-        use super::{TextInputBuffers, text_area_key};
+        use super::text_area_key;
         let mut a = TextInputBuffers::default();
         let mut b = TextInputBuffers::default();
         let key = text_area_key("plugin", None, "body", "post-a");
@@ -2035,7 +2010,7 @@ mod tests {
 
     #[test]
     fn multiline_draft_capacity_never_evicts_dirty_or_revoked_text() {
-        use super::{MAX_DRAFT_FIELDS, TextInputBuffers, text_area_key};
+        use super::{MAX_DRAFT_FIELDS, text_area_key};
         let mut buffers = TextInputBuffers::default();
         buffers.bind_text_area_owner("plugin", "owner");
         for index in 0..MAX_DRAFT_FIELDS {
@@ -2056,37 +2031,30 @@ mod tests {
 
     #[test]
     fn multiline_modal_reopen_and_refresh_preserve_separate_explicit_submission() {
-        use super::{PluginModal, TextInputBuffers, Widget, text_area_key};
-        let modal = |initial: &str| PluginModal {
-            id: "dialog".into(),
-            title: "Test".into(),
-            subtitle: None,
-            widgets: vec![Widget::TextArea {
-                id: "body".into(),
-                draft_key: "post".into(),
-                initial: initial.into(),
-                placeholder: String::new(),
-                min_rows: 2,
-                max_rows: 4,
-                max_chars: 32,
-                submit_action: "send".into(),
-                submit_keys: iris_api::content::SubmitKeys::CommandEnter,
-                attachments: None,
-            }],
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            width: None,
-            max_height: None,
-            hide_footer: false,
+        use super::text_area_key;
+        let modal = |initial: &str| {
+            modal(
+                "dialog",
+                "Test",
+                vec![Widget::TextArea {
+                    id: "body".into(),
+                    draft_key: "post".into(),
+                    initial: initial.into(),
+                    placeholder: String::new(),
+                    min_rows: 2,
+                    max_rows: 4,
+                    max_chars: 32,
+                    submit_action: "send".into(),
+                    submit_keys: iris_api::content::SubmitKeys::CommandEnter,
+                    attachments: None,
+                }],
+            )
         };
         let mut buffers = TextInputBuffers::default();
         buffers.bind_text_area_owner("plugin", "owner");
         let key = text_area_key("plugin", Some("dialog"), "body", "post");
         let first = modal("seed");
-        assert!(buffers.sync_plugin_modal(Some(("plugin", &first))));
+        assert!(buffers.sync_plugin_modal(Some(("plugin", &first, 1))));
         assert_eq!(buffers.active_form_key.as_deref(), Some(key.as_str()));
         buffers
             .form_fields
@@ -2094,13 +2062,13 @@ mod tests {
             .unwrap()
             .insert_paste("\nnew");
         let second = modal("reset");
-        buffers.sync_plugin_modal(Some(("plugin", &second)));
+        buffers.sync_plugin_modal(Some(("plugin", &second, 1)));
         assert!(buffers.collect_modal_values("plugin", &second).is_empty());
         assert!(buffers.modal_has_visible_input_key("plugin", &second, &key));
         buffers.form_fields.get_mut(&key).unwrap().marked_range = Some(5..8);
         buffers.sync_plugin_modal(None);
         assert!(buffers.active_form_key.is_none());
-        assert!(buffers.sync_plugin_modal(Some(("plugin", &second))));
+        assert!(buffers.sync_plugin_modal(Some(("plugin", &second, 2))));
         assert!(buffers.form_fields[&key].marked_range.is_none());
         assert_eq!(buffers.form_fields[&key].text(), "seed\nnew");
         let revision = buffers.form_fields[&key].unsaved_revision().unwrap();
@@ -2119,11 +2087,11 @@ mod tests {
         input.move_left(false);
         input.move_left(false);
         assert_eq!(input.display_text(), "••••");
-        assert_eq!(input.display_caret_index(), 2 * '•'.len_utf8());
+        assert_eq!(input.display_caret_index(None), 2 * '•'.len_utf8());
         input.delete_forward();
         assert_eq!(input.text(), "你好a");
         assert_eq!(input.display_text(), "•••");
-        assert_eq!(input.display_caret_index(), 2 * '•'.len_utf8());
+        assert_eq!(input.display_caret_index(None), 2 * '•'.len_utf8());
     }
 
     #[test]
@@ -2149,6 +2117,14 @@ mod tests {
         input.delete_forward();
         assert_eq!(input.text(), "abc🎬");
         assert_eq!(input.selected_range, input.text().len()..input.text().len());
+
+        let mut doc = TextInputState::document("**文字**".into(), false, 128);
+        doc.area.as_mut().unwrap().markdown = true;
+        doc.delete_forward();
+        doc.move_home(false);
+        doc.backspace();
+        assert_eq!(doc.text(), "**文字**");
+        assert!(doc.projection.get().is_none());
     }
 
     #[test]
@@ -2156,30 +2132,30 @@ mod tests {
         let mut plain = TextInputState::with_text("a你b");
         assert_eq!(plain.display_text(), "a你b");
         // Clicking at display byte 1 lands right before '你'; Shift+Right extends over '你'.
-        plain.set_cursor_from_display(1, false);
+        plain.set_cursor_from_display(1, None, false);
         assert_eq!(plain.selected_range, 1..1);
         plain.move_right(true);
         assert_eq!(plain.selected_range, 1..4);
         assert!(!plain.selection_reversed);
-        assert_eq!(plain.display_range(&plain.selected_range), 1..4);
+        assert_eq!(plain.display_range(&plain.selected_range, None), 1..4);
         // Shift+Home reverses selection to start of buffer while anchoring at byte 1.
         plain.move_home(true);
         assert_eq!(plain.selected_range, 0..1);
         assert!(plain.selection_reversed);
         assert_eq!(plain.caret(), 0);
         // Clicking mid-grapheme snaps to a valid boundary.
-        plain.set_cursor_from_display(2, false);
+        plain.set_cursor_from_display(2, None, false);
         assert_eq!(plain.selected_range, 1..1);
 
         let mut secret = TextInputState::with_text("你🔑a");
         secret.mark_secret();
         assert_eq!(secret.display_text(), "•••");
-        secret.set_cursor_from_display('•'.len_utf8(), false);
+        secret.set_cursor_from_display('•'.len_utf8(), None, false);
         assert_eq!(secret.selected_range, 3..3);
-        secret.set_cursor_from_display(2 * '•'.len_utf8(), true);
+        secret.set_cursor_from_display(2 * '•'.len_utf8(), None, true);
         assert_eq!(secret.selected_range, 3..7);
         assert_eq!(
-            secret.display_range(&secret.selected_range),
+            secret.display_range(&secret.selected_range, None),
             '•'.len_utf8()..(2 * '•'.len_utf8())
         );
     }
@@ -2203,7 +2179,7 @@ mod tests {
         assert_eq!(input.native_text_for_range(marked, &mut actual), None);
         assert_eq!(input.clipboard_text(false), None);
         assert_eq!(input.display_text(), "••••");
-        assert_eq!(input.display_caret_index(), 3 * '•'.len_utf8());
+        assert_eq!(input.display_caret_index(None), 3 * '•'.len_utf8());
 
         input.replace_utf16(None, "鍵");
         assert_eq!(input.text(), "前鍵後");
@@ -2243,18 +2219,10 @@ mod tests {
 
     #[test]
     fn autofocused_password_stays_secret_across_modal_refresh() {
-        use super::{PluginModal, TextInputBuffers, Widget};
-
-        let mut modal = PluginModal {
-            id: "auth".into(),
-            title: String::new(),
-            subtitle: None,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            widgets: vec![Widget::Input {
+        let mut modal = modal(
+            "auth",
+            "",
+            vec![Widget::Input {
                 id: "password".into(),
                 label: None,
                 value: "seed".into(),
@@ -2263,12 +2231,10 @@ mod tests {
                 action_id: None,
                 visible_when: None,
             }],
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        };
+        );
         let mut buffers = TextInputBuffers::default();
-        assert!(buffers.sync_plugin_modal(Some(("plugin", &modal))));
+        buffers.bind_text_area_owner("plugin", "first");
+        assert!(buffers.sync_plugin_modal(Some(("plugin", &modal, 1))));
         let key = buffers.active_form_key.clone().unwrap();
         let input = buffers.form_fields.get_mut(&key).unwrap();
         assert_eq!(input.native_text_for_range(0..4, &mut None), None);
@@ -2278,7 +2244,7 @@ mod tests {
             unreachable!()
         };
         *secret = false;
-        buffers.sync_plugin_modal(Some(("plugin", &modal)));
+        buffers.sync_plugin_modal(Some(("plugin", &modal, 1)));
         let retained = &buffers.form_fields[&key];
         assert_eq!(retained.display_text(), "•••••");
         assert_eq!(retained.clipboard_text(true), None);
@@ -2288,29 +2254,24 @@ mod tests {
             "typed"
         );
 
+        // The next controller can use the same form and field IDs.
+        assert!(!buffers.is_current_modal(2));
+        buffers.bind_text_area_owner("plugin", "second");
+        buffers.sync_plugin_modal(Some(("plugin", &modal, 2)));
+        assert_eq!(
+            buffers.collect_modal_values("plugin", &modal)["password"],
+            "seed"
+        );
+
         buffers.clear_modal_fields();
-        buffers.sync_plugin_modal(Some(("plugin", &modal)));
+        assert!(!buffers.is_current_modal(2));
+        buffers.sync_plugin_modal(Some(("plugin", &modal, 3)));
         assert_eq!(buffers.form_fields[&key].clipboard_text(true), Some("seed"));
     }
 
     #[test]
     fn in_place_modal_refresh_reassigns_or_clears_removed_input_focus() {
-        use super::{PluginModal, TextInputBuffers, Widget};
-
-        let make_modal = |widgets: Vec<Widget>| PluginModal {
-            id: "wizard".into(),
-            title: "登录向导".into(),
-            subtitle: None,
-            widgets,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        };
+        let make_modal = |widgets: Vec<Widget>| modal("wizard", "登录向导", widgets);
         let input = |id: &str| Widget::Input {
             id: id.into(),
             label: None,
@@ -2323,7 +2284,7 @@ mod tests {
 
         let mut buffers = TextInputBuffers::default();
         let step1 = make_modal(vec![input("phone")]);
-        assert!(buffers.sync_plugin_modal(Some(("demo", &step1))));
+        assert!(buffers.sync_plugin_modal(Some(("demo", &step1, 1))));
         assert_eq!(
             buffers.active_form_key.as_deref(),
             Some("modal:demo:wizard:phone")
@@ -2333,7 +2294,7 @@ mod tests {
         // Replacing the input ID within the same modal.id switches focus to the new live input.
         let step2 = make_modal(vec![input("otp")]);
         assert!(!buffers.modal_has_visible_input_key("demo", &step2, "modal:demo:wizard:phone"));
-        assert!(buffers.sync_plugin_modal(Some(("demo", &step2))));
+        assert!(buffers.sync_plugin_modal(Some(("demo", &step2, 1))));
         assert_eq!(
             buffers.active_form_key.as_deref(),
             Some("modal:demo:wizard:otp")
@@ -2349,12 +2310,12 @@ mod tests {
             bold: false,
             visible_when: None,
         }]);
-        assert!(!buffers.sync_plugin_modal(Some(("demo", &step3))));
+        assert!(!buffers.sync_plugin_modal(Some(("demo", &step3, 1))));
         assert_eq!(buffers.active_form_key, None);
         assert!(!buffers.is_focused_given(false, false, true));
 
         // Transitioning back to an input re-focuses it cleanly.
-        assert!(buffers.sync_plugin_modal(Some(("demo", &step1))));
+        assert!(buffers.sync_plugin_modal(Some(("demo", &step1, 1))));
         assert_eq!(
             buffers.active_form_key.as_deref(),
             Some("modal:demo:wizard:phone")
@@ -2364,7 +2325,7 @@ mod tests {
         assert!(!buffers.sync_plugin_modal(None));
         let field = "dock:7:query";
         buffers.select_form(field.into(), None);
-        assert!(!buffers.sync_plugin_modal(Some(("demo", &step3))));
+        assert!(!buffers.sync_plugin_modal(Some(("demo", &step3, 2))));
         assert_eq!(buffers.active_form_key.as_deref(), Some(field));
     }
 
@@ -2480,22 +2441,22 @@ mod tests {
     #[test]
     fn double_click_word_selection_handles_urls_cjk_whitespace_and_secret() {
         let mut url = TextInputState::with_text("https://dav.example.com/ep_01");
-        url.select_word_at_display(13); // inside "example"
+        url.select_word_at_display(13, None); // inside "example"
         assert_eq!(&url.text()[url.selected_range.clone()], "example");
-        url.select_word_at_display(6); // inside "://"
+        url.select_word_at_display(6, None); // inside "://"
         assert_eq!(&url.text()[url.selected_range.clone()], "://");
-        url.select_word_at_display(url.text().len()); // trailing end selects last word
+        url.select_word_at_display(url.text().len(), None); // trailing end selects last word
         assert_eq!(&url.text()[url.selected_range.clone()], "ep_01");
 
         let mut cjk = TextInputState::with_text("你好 世界");
-        cjk.select_word_at_display(3); // on '好'
+        cjk.select_word_at_display(3, None); // on '好'
         assert_eq!(&cjk.text()[cjk.selected_range.clone()], "你好");
-        cjk.select_word_at_display(6); // boundary right after '好' before space
+        cjk.select_word_at_display(6, None); // boundary right after '好' before space
         assert_eq!(&cjk.text()[cjk.selected_range.clone()], "你好");
 
         let mut secret = TextInputState::with_text("alpha beta");
         secret.mark_secret();
-        secret.select_word_at_display('•'.len_utf8());
+        secret.select_word_at_display('•'.len_utf8(), None);
         assert_eq!(secret.selected_range, 0..10);
     }
 
@@ -2522,22 +2483,7 @@ mod tests {
 
     #[test]
     fn sync_plugin_modal_prunes_removed_keys_without_clobbering_live_inputs() {
-        use super::{PluginModal, TextInputBuffers, Widget};
-
-        let make_modal = |widgets: Vec<Widget>| PluginModal {
-            id: "cfg".into(),
-            title: "Config".into(),
-            subtitle: None,
-            widgets,
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        };
+        let make_modal = |widgets: Vec<Widget>| modal("cfg", "Config", widgets);
         let mut buffers = TextInputBuffers::default();
         let initial = make_modal(vec![
             Widget::Input {
@@ -2557,7 +2503,7 @@ mod tests {
                 visible_when: None,
             },
         ]);
-        assert!(buffers.sync_plugin_modal(Some(("p", &initial))));
+        assert!(buffers.sync_plugin_modal(Some(("p", &initial, 1))));
         buffers
             .form_fields
             .get_mut("modal:p:cfg:host")
@@ -2575,7 +2521,7 @@ mod tests {
             action_id: None,
             visible_when: None,
         }]);
-        buffers.sync_plugin_modal(Some(("p", &refreshed)));
+        buffers.sync_plugin_modal(Some(("p", &refreshed, 1)));
         assert_eq!(
             buffers.form_fields["modal:p:cfg:host"].text(),
             "https://a.example/dav"
@@ -2585,7 +2531,6 @@ mod tests {
 
     #[test]
     fn nested_container_widgets_sync_focus_tab_and_collect_values_up_to_depth_four() {
-        use super::{PluginModal, TextInputBuffers, Widget};
         use iris_api::SelectOption;
 
         let wrap_col = |child: Widget| Widget::Column {
@@ -2604,90 +2549,85 @@ mod tests {
         })))));
 
         let modal = PluginModal {
-            id: "conn".into(),
-            title: "Connect".into(),
             subtitle: Some("Server credentials".into()),
-            widgets: vec![
-                Widget::Card {
-                    title: Some("Endpoint".into()),
-                    children: vec![Widget::Row {
+            width: Some(640.),
+            ..modal(
+                "conn",
+                "Connect",
+                vec![
+                    Widget::Card {
+                        title: Some("Endpoint".into()),
+                        children: vec![Widget::Row {
+                            children: vec![
+                                Widget::Input {
+                                    id: "host".into(),
+                                    label: None,
+                                    value: "dav.example".into(),
+                                    placeholder: String::new(),
+                                    secret: false,
+                                    action_id: None,
+                                    visible_when: None,
+                                },
+                                Widget::Input {
+                                    id: "token".into(),
+                                    label: None,
+                                    value: "s3cr3t".into(),
+                                    placeholder: String::new(),
+                                    secret: true,
+                                    action_id: None,
+                                    visible_when: None,
+                                },
+                            ],
+                            gap: Some(6.),
+                            wrap: false,
+                            visible_when: None,
+                        }],
+                        bg: None,
+                        border: None,
+                        accent: false,
+                        visible_when: None,
+                    },
+                    Widget::Column {
                         children: vec![
-                            Widget::Input {
-                                id: "host".into(),
-                                label: None,
-                                value: "dav.example".into(),
-                                placeholder: String::new(),
-                                secret: false,
+                            Widget::Toggle {
+                                id: "verify".into(),
+                                label: "Verify TLS".into(),
+                                checked: true,
                                 action_id: None,
                                 visible_when: None,
                             },
-                            Widget::Input {
-                                id: "token".into(),
+                            Widget::Select {
+                                id: "proto".into(),
                                 label: None,
-                                value: "s3cr3t".into(),
-                                placeholder: String::new(),
-                                secret: true,
+                                selected: "https".into(),
+                                options: vec![SelectOption {
+                                    value: "https".into(),
+                                    label: "HTTPS".into(),
+                                }],
                                 action_id: None,
                                 visible_when: None,
+                            },
+                            Widget::Slider {
+                                id: "retries".into(),
+                                label: "Retries".into(),
+                                value: 3.0,
+                                min: 0.0,
+                                max: 10.0,
+                                step: 1.0,
+                                unit: None,
+                                action_id: "retries".into(),
                             },
                         ],
-                        gap: Some(6.),
-                        wrap: false,
+                        gap: Some(4.),
                         visible_when: None,
-                    }],
-                    bg: None,
-                    border: None,
-                    accent: false,
-                    visible_when: None,
-                },
-                Widget::Column {
-                    children: vec![
-                        Widget::Toggle {
-                            id: "verify".into(),
-                            label: "Verify TLS".into(),
-                            checked: true,
-                            action_id: None,
-                            visible_when: None,
-                        },
-                        Widget::Select {
-                            id: "proto".into(),
-                            label: None,
-                            selected: "https".into(),
-                            options: vec![SelectOption {
-                                value: "https".into(),
-                                label: "HTTPS".into(),
-                            }],
-                            action_id: None,
-                            visible_when: None,
-                        },
-                        Widget::Slider {
-                            id: "retries".into(),
-                            label: "Retries".into(),
-                            value: 3.0,
-                            min: 0.0,
-                            max: 10.0,
-                            step: 1.0,
-                            unit: None,
-                            action_id: "retries".into(),
-                        },
-                    ],
-                    gap: Some(4.),
-                    visible_when: None,
-                },
-                depth_five_input,
-            ],
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            width: Some(640.),
-            max_height: None,
-            hide_footer: false,
+                    },
+                    depth_five_input,
+                ],
+            )
         };
 
         let mut buffers = TextInputBuffers::default();
-        assert!(buffers.sync_plugin_modal(Some(("p", &modal))));
+        assert!(buffers.sync_plugin_modal(Some(("p", &modal, 1))));
         assert_eq!(
             buffers.active_form_key.as_deref(),
             Some("modal:p:conn:host")
@@ -2722,7 +2662,6 @@ mod tests {
 
     #[test]
     fn replacing_a_conditional_input_keeps_focus_near_its_previous_position() {
-        use super::{PluginModal, TextInputBuffers, Widget};
         use iris_api::FieldCondition;
         let input = |id: &str, when: Option<&str>, secret| Widget::Input {
             id: id.into(),
@@ -2736,11 +2675,10 @@ mod tests {
                 equals_any: vec![value.into()],
             }),
         };
-        let modal = PluginModal {
-            id: "form".into(),
-            title: "Form".into(),
-            subtitle: None,
-            widgets: vec![
+        let modal = modal(
+            "form",
+            "Form",
+            vec![
                 input("name", None, false),
                 Widget::Toggle {
                     id: "custom".into(),
@@ -2754,18 +2692,10 @@ mod tests {
                 input("token", Some("true"), true),
                 input("folder", None, false),
             ],
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        };
+        );
         for field in ["user", "password"] {
             let mut buffers = TextInputBuffers::default();
-            buffers.sync_plugin_modal(Some(("demo", &modal)));
+            buffers.sync_plugin_modal(Some(("demo", &modal, 1)));
             buffers.select_form(format!("modal:demo:form:{field}"), None);
             buffers.form_fields.insert(
                 "modal:demo:form:custom".into(),
@@ -2780,7 +2710,7 @@ mod tests {
                 "modal:demo:form:custom".into(),
                 TextInputState::with_text("false"),
             );
-            assert!(buffers.sync_plugin_modal(Some(("demo", &modal))));
+            assert!(buffers.sync_plugin_modal(Some(("demo", &modal, 1))));
             assert_eq!(
                 buffers.active_form_key.as_deref(),
                 Some("modal:demo:form:user")
@@ -2790,7 +2720,6 @@ mod tests {
 
     #[test]
     fn visible_when_drives_filtering_focus_targets_and_submitted_values() {
-        use super::{PluginModal, TextInputBuffers, Widget};
         use iris_api::{FieldCondition, SelectOption};
 
         let cond = |field: &str, vals: &[&str]| {
@@ -2799,11 +2728,10 @@ mod tests {
                 equals_any: vals.iter().map(|s| (*s).to_owned()).collect(),
             })
         };
-        let modal = PluginModal {
-            id: "connect".into(),
-            title: "Connect".into(),
-            subtitle: None,
-            widgets: vec![
+        let modal = modal(
+            "connect",
+            "Connect",
+            vec![
                 Widget::Select {
                     id: "auth".into(),
                     label: Some("Auth".into()),
@@ -2862,18 +2790,10 @@ mod tests {
                     visible_when: cond("auth", &["basic", "token"]),
                 },
             ],
-            submit_label: None,
-            cancel_label: None,
-            secondary_actions: Vec::new(),
-            status: None,
-            timer: None,
-            width: None,
-            max_height: None,
-            hide_footer: false,
-        };
+        );
 
         let mut buffers = TextInputBuffers::default();
-        assert!(buffers.sync_plugin_modal(Some(("demo.src", &modal))));
+        assert!(buffers.sync_plugin_modal(Some(("demo.src", &modal, 1))));
         assert_eq!(
             buffers.active_form_key.as_deref(),
             Some("modal:demo.src:connect:username")
@@ -3000,6 +2920,88 @@ mod area_tests {
     }
 
     #[test]
+    fn reconversion_and_cancel_preserve_the_original_selection_and_redo() {
+        let mut doc = TextInputState::document("前🎬后".into(), false, 64);
+        doc.selected_range = 3..7;
+        doc.selection_reversed = true;
+        doc.replace_and_mark_utf16(None, "🎬", Some(2..2));
+        doc.replace_and_mark_utf16(None, "ni", None);
+        doc.replace_utf16(None, "你");
+        assert_eq!(doc.text(), "前你后");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "前🎬后");
+        assert_eq!(doc.selected_range, 3..7);
+        assert!(doc.selection_reversed);
+        doc.replace_and_mark_utf16(Some(4..4), "pin", None);
+        doc.trim_history("前你后".len());
+        doc.replace_and_mark_utf16(None, "", None);
+        assert_eq!(doc.area.as_ref().unwrap().revision, 2);
+        assert!(!doc.undo());
+        assert!(doc.redo());
+        assert_eq!(doc.text(), "前你后");
+    }
+
+    #[test]
+    fn rejected_commit_does_not_save_preedit_on_blur() {
+        let mut doc = TextInputState::document("甲乙".into(), false, 8);
+        doc.replace_and_mark_utf16(None, "pi", None);
+        doc.replace_utf16(None, "拼");
+        doc.finish_composition();
+        assert_eq!(doc.text(), "甲乙");
+        assert!(doc.area.as_ref().unwrap().overflow);
+        assert_eq!(doc.area.as_ref().unwrap().revision, 0);
+        assert!(!doc.undo());
+    }
+
+    #[test]
+    fn composition_keeps_space_for_rollback_until_focus_changes() {
+        let mut doc = TextInputState::document("甲乙".into(), false, 8);
+        doc.select_all();
+        doc.replace_and_mark_utf16(None, "pi", None);
+        assert_eq!(doc.text(), "pi");
+        assert_eq!(doc.reserved_bytes(), 6);
+        let mut other = TextInputState::document(String::new(), false, 8 - doc.reserved_bytes());
+        other.insert_paste("丙");
+        assert!(other.is_empty());
+        doc.replace_utf16(None, "一二三");
+        assert_eq!(doc.text(), "甲乙");
+        assert_eq!(doc.selected_range, 0..6);
+        doc.replace_and_mark_utf16(None, "pi", None);
+        assert!(doc.finish_composition());
+        assert!(!doc.finish_composition());
+        assert_eq!(doc.area.as_ref().unwrap().revision, 1);
+        assert_eq!(doc.reserved_bytes(), 2);
+        other.area.as_mut().unwrap().limit = 8 - doc.reserved_bytes();
+        other.insert_paste("丙");
+        assert_eq!(other.text(), "丙");
+    }
+
+    #[test]
+    fn native_offsets_follow_edits_across_unicode_spans() {
+        let mut doc = TextInputState::document("甲🎬a".repeat(500), false, 8192);
+        let check = |doc: &TextInputState| {
+            let mut units = 0;
+            for (byte, c) in doc.text().char_indices() {
+                let bytes = byte..byte + c.len_utf8();
+                let end = units + c.len_utf16();
+                assert_eq!(doc.range_to_utf16(&bytes), units..end);
+                assert_eq!(doc.range_from_utf16(&(units..units + 1)), bytes);
+                units = end;
+            }
+            assert_eq!(doc.offset_to_utf16(usize::MAX), units);
+        };
+        check(&doc);
+        doc.replace_utf16(Some(257..513), "abc🎬");
+        check(&doc);
+        assert!(doc.undo());
+        check(&doc);
+        assert!(doc.redo());
+        check(&doc);
+        doc.apply_output(0..3, "ASCII", false);
+        check(&doc);
+    }
+
+    #[test]
     fn o1_grapheme_and_utf16_parity_across_emoji_zwj_flags_cjk_crlf_and_256kb_notes() {
         let rich_corpus = "Hello\r\n世界👩🏽‍💻👨‍👩‍👧‍👦🇦🇺🇫🇷e\u{301}क्\u{94d}ष\r\nTail!";
         let buf = TextInputState::multiline(rich_corpus);
@@ -3064,7 +3066,7 @@ mod area_tests {
                 "next@{pos}"
             );
             assert_eq!(
-                buf.content_offset_from_display(pos),
+                buf.content_offset_from_display(pos, None),
                 ref_display(pos),
                 "disp@{pos}"
             );
@@ -3097,7 +3099,7 @@ mod area_tests {
         for _ in 0..5_000 {
             assert_eq!(doc.raw_prev_grapheme_boundary(tail), tail - 1);
             assert_eq!(doc.raw_next_grapheme_boundary(tail - 5), tail - 4);
-            assert_eq!(doc.content_offset_from_display(tail - 3), tail - 3);
+            assert_eq!(doc.content_offset_from_display(tail - 3, None), tail - 3);
             assert_eq!(doc.offset_to_utf16(tail - 7), tail - 7);
             assert_eq!(
                 doc.range_from_utf16(&(tail - 20..tail - 2)),

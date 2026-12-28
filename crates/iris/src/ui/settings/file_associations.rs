@@ -13,7 +13,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, section_label,
-    surface_card, tip, vstack,
+    surface_card, text_label, tip, vstack,
 };
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
@@ -140,12 +140,7 @@ fn render_windows_file_associations(
                 )
                 .child(badge_pill(badge_text, badge_accent, t, cx)),
         )
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(desc),
-        )
+        .child(text_label(desc, t.text_sm, t.text_faint))
         .when_some(other_path, |d, p| {
             let full_tip = p.clone();
             d.child(
@@ -187,20 +182,16 @@ fn render_macos_file_associations(
                 )
                 .child(badge_pill(s_str::file_assoc_macos_badge(loc), false, t, cx)),
         )
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(s_str::file_assoc_macos_desc(loc, ext_count)),
-        )
-        .child(
-            surface_card(4., t).child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_muted)
-                    .child(s_str::file_assoc_macos_guidance(loc)),
-            ),
-        )
+        .child(text_label(
+            s_str::file_assoc_macos_desc(loc, ext_count),
+            t.text_sm,
+            t.text_faint,
+        ))
+        .child(surface_card(4., t).child(text_label(
+            s_str::file_assoc_macos_guidance(loc),
+            t.text_sm,
+            t.text_muted,
+        )))
         .into_any_element()
 }
 
@@ -306,12 +297,7 @@ fn render_thumbnails(
                     cx,
                 )),
         )
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(desc),
-        )
+        .child(text_label(desc, t.text_sm, t.text_faint))
         .children(
             action
                 .into_iter()

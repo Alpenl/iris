@@ -3,7 +3,6 @@ use crate::actor::Executor;
 use crate::auth::BrowserOpen;
 use crate::enhancement::AttachmentRegistry;
 use crate::files::FileExecutor;
-use crate::json_error;
 use iris_api::v2::{ErrorCode, Generation, HostEvent, Id, source::PlaybackSnapshot};
 use iris_base::net::http_client::HttpCancel;
 use std::sync::{
@@ -52,11 +51,7 @@ impl Control {
         }
         let snapshot =
             snapshot.and_then(|snap| super::events::project_snapshot(snap, &self.installed.grants));
-        let event = iris_core::bounded_json::encode(
-            &HostEvent::<serde_json::Value>::WindowOpened { snapshot },
-            iris_api::v2::MESSAGE_LIMIT - 512,
-        )
-        .map_err(json_error)?;
+        let event = crate::encode_window_event(HostEvent::WindowOpened { snapshot })?;
         let files = self.services.open_window(window, generation, browser)?;
         if let Some(actor) = &self.actor
             && let Err(error) = actor.open_window_with_trusted_event(

@@ -10,6 +10,7 @@ use gpui::{
 use iris_app::{PhotoHistoryAction, WorkbenchDomainChanges};
 use iris_core::keymap::{self, Keymap};
 use iris_core::locale::UiLocale;
+use iris_core::player::SubtitleSlot;
 
 use super::WindowShell;
 use super::views::model_listener;
@@ -67,72 +68,72 @@ macro_rules! unit_keymap_actions {
 }
 
 unit_keymap_actions! {
-    "toggle_pause" => TogglePause: |this, w, cx| this.toggle_pause(&TogglePause, w, cx),
-    "seek_back" => SeekBackwardExact: |this, w, cx| this.seek_back(&SeekBackwardExact, w, cx),
-    "seek_back_large" => SeekBackwardLarge: |this, w, cx| this.seek_back_large(&SeekBackwardLarge, w, cx),
-    "seek_forward_large" => SeekForwardLarge: |this, w, cx| this.seek_forward_large(&SeekForwardLarge, w, cx),
-    "frame_back" => FrameBack: |this, w, cx| this.frame_back(&FrameBack, w, cx),
-    "frame_forward" => FrameForward: |this, w, cx| this.frame_forward(&FrameForward, w, cx),
-    "volume_up" => VolumeUp: |this, w, cx| this.volume_up(&VolumeUp, w, cx),
-    "volume_down" => VolumeDown: |this, w, cx| this.volume_down(&VolumeDown, w, cx),
-    "toggle_mute" => ToggleMute: |this, w, cx| this.toggle_mute(&ToggleMute, w, cx),
-    "reset_speed" => ResetSpeed: |this, w, cx| this.reset_speed(&ResetSpeed, w, cx),
-    "toggle_loop" => ToggleLoop: |this, w, cx| this.toggle_loop(&ToggleLoop, w, cx),
-    "cycle_playback_mode" => CyclePlaybackMode: |this, w, cx| this.cycle_playback_mode(&CyclePlaybackMode, w, cx),
-    "cycle_ab_loop" => CycleAbLoop: |this, w, cx| this.cycle_ab_loop(&CycleAbLoop, w, cx),
-    "clear_ab_loop" => ClearAbLoop: |this, w, cx| this.clear_ab_loop(&ClearAbLoop, w, cx),
-    "toggle_directory" => ToggleDirectory: |this, w, cx| this.toggle_directory(&ToggleDirectory, w, cx),
-    "toggle_search" => ToggleSearch: |this, w, cx| this.toggle_search(&ToggleSearch, w, cx),
-    "refresh_directory" => RefreshDirectory: |this, w, cx| this.refresh_directory(&RefreshDirectory, w, cx),
-    "toggle_fullscreen" => ToggleFullscreen: |this, w, cx| this.toggle_fullscreen(&ToggleFullscreen, w, cx),
-    "fullscreen_display_1" => FullscreenDisplay1: |this, w, cx| this.fullscreen_display_1(&FullscreenDisplay1, w, cx),
-    "fullscreen_display_2" => FullscreenDisplay2: |this, w, cx| this.fullscreen_display_2(&FullscreenDisplay2, w, cx),
+    "toggle_pause" => TogglePause: |this, _, cx| this.toggle_pause(cx),
+    "seek_back" => SeekBackwardExact: |this, _, cx| this.seek_relative_step(false, cx),
+    "seek_back_large" => SeekBackwardLarge: |this, _, cx| this.seek_relative_large(false, cx),
+    "seek_forward_large" => SeekForwardLarge: |this, _, cx| this.seek_relative_large(true, cx),
+    "frame_back" => FrameBack: |this, _, cx| this.frame_step(false, cx),
+    "frame_forward" => FrameForward: |this, _, cx| this.frame_step(true, cx),
+    "volume_up" => VolumeUp: |this, _, cx| this.adjust_volume_by(5., cx),
+    "volume_down" => VolumeDown: |this, _, cx| this.adjust_volume_by(-5., cx),
+    "toggle_mute" => ToggleMute: |this, _, cx| this.toggle_mute(cx),
+    "reset_speed" => ResetSpeed: |this, _, cx| this.reset_speed(cx),
+    "toggle_loop" => ToggleLoop: |this, w, cx| this.toggle_loop(w, cx),
+    "cycle_playback_mode" => CyclePlaybackMode: |this, w, cx| this.cycle_playback_mode(w, cx),
+    "cycle_ab_loop" => CycleAbLoop: |this, _, cx| this.cycle_ab_loop(cx),
+    "clear_ab_loop" => ClearAbLoop: |this, _, cx| this.clear_ab_loop(cx),
+    "toggle_directory" => ToggleDirectory: |this, w, cx| this.toggle_directory_with_kb(true, w, cx),
+    "toggle_search" => ToggleSearch: |this, w, cx| this.toggle_search(w, cx),
+    "refresh_directory" => RefreshDirectory: |this, _, cx| this.refresh_directory(cx),
+    "toggle_fullscreen" => ToggleFullscreen: |this, w, cx| this.toggle_fullscreen(w, cx),
+    "fullscreen_display_1" => FullscreenDisplay1: |this, w, cx| this.fullscreen_on_display(0, w, cx),
+    "fullscreen_display_2" => FullscreenDisplay2: |this, w, cx| this.fullscreen_on_display(1, w, cx),
     "cycle_window_size" => CycleWindowSize: |this, w, cx| this.perform_window_size_cycle(w, cx),
     "exit_fullscreen" => ExitFullscreen: |this, w, cx| this.handle_escape(w, cx),
-    "open_settings" => OpenSettings: |this, w, cx| this.open_settings(&OpenSettings, w, cx),
-    "open_palette" => OpenCommandPalette: |this, w, cx| this.open_command_palette(&OpenCommandPalette, w, cx),
-    "toggle_always_on_top" => ToggleAlwaysOnTop: |this, w, cx| this.toggle_always_on_top(&ToggleAlwaysOnTop, w, cx),
-    "toggle_window_frame" => ToggleWindowFrame: |this, w, cx| this.toggle_window_frame_action(&ToggleWindowFrame, w, cx),
-    "toggle_info" => ToggleInfo: |this, w, cx| this.toggle_info(&ToggleInfo, w, cx),
-    "toggle_stats_hud" => ToggleStatsHud: |this, w, cx| this.toggle_stats_hud(&ToggleStatsHud, w, cx),
-    "cycle_preset" => CyclePreset: |this, w, cx| this.cycle_preset_action(&CyclePreset, w, cx),
-    "toggle_privacy_mode" => TogglePrivacyMode: |this, w, cx| this.toggle_privacy_mode(&TogglePrivacyMode, w, cx),
-    "take_screenshot" => TakeScreenshot: |this, w, cx| this.take_screenshot(&TakeScreenshot, w, cx),
-    "cycle_aspect" => CycleAspect: |this, w, cx| this.cycle_aspect(&CycleAspect, w, cx),
-    "toggle_subs" => ToggleSubs: |this, w, cx| this.toggle_subs(&ToggleSubs, w, cx),
-    "cycle_sub" => CycleSub: |this, w, cx| this.cycle_sub(&CycleSub, w, cx),
-    "sub_seek_prev" => SubSeekPrev: |this, w, cx| this.sub_seek_prev(&SubSeekPrev, w, cx),
-    "sub_seek_next" => SubSeekNext: |this, w, cx| this.sub_seek_next(&SubSeekNext, w, cx),
-    "sub_delay_back" => SubDelayBack: |this, w, cx| this.sub_delay_back(&SubDelayBack, w, cx),
-    "sub_delay_forward" => SubDelayForward: |this, w, cx| this.sub_delay_forward(&SubDelayForward, w, cx),
-    "sub_delay_reset" => SubDelayReset: |this, w, cx| this.sub_delay_reset(&SubDelayReset, w, cx),
-    "cycle_audio" => CycleAudio: |this, w, cx| this.cycle_audio(&CycleAudio, w, cx),
-    "audio_delay_back" => AudioDelayBack: |this, w, cx| this.audio_delay_back(&AudioDelayBack, w, cx),
-    "audio_delay_forward" => AudioDelayForward: |this, w, cx| this.audio_delay_forward(&AudioDelayForward, w, cx),
-    "audio_delay_reset" => AudioDelayReset: |this, w, cx| this.audio_delay_reset(&AudioDelayReset, w, cx),
-    "load_subtitle" => LoadSubtitle: |this, w, cx| this.load_subtitle(&LoadSubtitle, w, cx),
-    "prev_chapter" => PrevChapter: |this, w, cx| this.prev_chapter(&PrevChapter, w, cx),
-    "next_chapter" => NextChapter: |this, w, cx| this.next_chapter(&NextChapter, w, cx),
+    "open_settings" => OpenSettings: |this, w, cx| this.open_settings(w, cx),
+    "open_palette" => OpenCommandPalette: |this, w, cx| this.open_command_palette(w, cx),
+    "toggle_always_on_top" => ToggleAlwaysOnTop: |this, w, cx| this.toggle_always_on_top(w, cx),
+    "toggle_window_frame" => ToggleWindowFrame: |this, w, cx| this.toggle_window_frame_action(w, cx),
+    "toggle_info" => ToggleInfo: |this, _, cx| this.toggle_info(cx),
+    "toggle_stats_hud" => ToggleStatsHud: |this, _, cx| this.toggle_stats_hud(cx),
+    "cycle_preset" => CyclePreset: |this, w, cx| this.cycle_preset_action(w, cx),
+    "toggle_privacy_mode" => TogglePrivacyMode: |this, w, cx| this.toggle_privacy_mode(w, cx),
+    "take_screenshot" => TakeScreenshot: |this, w, cx| this.capture_screenshot(true, w, cx),
+    "cycle_aspect" => CycleAspect: |this, _, cx| this.cycle_aspect(cx),
+    "toggle_subs" => ToggleSubs: |this, _, cx| this.toggle_subs(cx),
+    "cycle_sub" => CycleSub: |this, _, cx| this.cycle_sub(cx),
+    "sub_seek_prev" => SubSeekPrev: |this, _, cx| this.seek_subtitle_cue(false, cx),
+    "sub_seek_next" => SubSeekNext: |this, _, cx| this.seek_subtitle_cue(true, cx),
+    "sub_delay_back" => SubDelayBack: |this, _, cx| this.adjust_sub_delay(-0.1, cx),
+    "sub_delay_forward" => SubDelayForward: |this, _, cx| this.adjust_sub_delay(0.1, cx),
+    "sub_delay_reset" => SubDelayReset: |this, _, cx| this.sub_delay_reset(cx),
+    "cycle_audio" => CycleAudio: |this, _, cx| this.cycle_audio(cx),
+    "audio_delay_back" => AudioDelayBack: |this, _, cx| this.adjust_audio_delay(-0.05, cx),
+    "audio_delay_forward" => AudioDelayForward: |this, _, cx| this.adjust_audio_delay(0.05, cx),
+    "audio_delay_reset" => AudioDelayReset: |this, _, cx| this.audio_delay_reset(cx),
+    "load_subtitle" => LoadSubtitle: |this, _, cx| this.prompt_load_subtitles(SubtitleSlot::Primary, cx),
+    "prev_chapter" => PrevChapter: |this, _, cx| this.step_chapter(false, cx),
+    "next_chapter" => NextChapter: |this, _, cx| this.step_chapter(true, cx),
     "next_highlight" => NextHighlight: |this, _, cx| this.highlight_action(super::highlights::HighlightAction::Next,cx),
     "play_highlights" => PlayHighlights: |this, _, cx| this.highlight_action(super::highlights::HighlightAction::Play,cx),
     "note_highlight" => NoteHighlight: |this, _, cx| this.highlight_action(super::highlights::HighlightAction::Note,cx),
-    "jump_to_time" => JumpToTime: |this, w, cx| this.jump_to_time(&JumpToTime, w, cx),
-    "add_time_marker" => AddTimeMarker: |this, w, cx| this.add_time_marker(&AddTimeMarker, w, cx),
+    "jump_to_time" => JumpToTime: |this, w, cx| this.jump_to_time(w, cx),
+    "add_time_marker" => AddTimeMarker: |this, _, cx| this.add_time_marker(cx),
     "prev_time_marker" => PrevTimeMarker: |this, _, cx| this.step_time_marker(false, cx),
     "next_time_marker" => NextTimeMarker: |this, _, cx| this.step_time_marker(true, cx),
     "toggle_image_size" => ToggleImageSize: |this, w, cx| this.toggle_image_size_at(None, w, cx),
-    "photo_advance" => AdvancePhoto: |this, w, cx| this.advance_photo(&AdvancePhoto, w, cx),
-    "fit_image" => FitImage: |this, w, cx| this.fit_image(&FitImage, w, cx),
+    "photo_advance" => AdvancePhoto: |this, _, cx| this.advance_photo(cx),
+    "fit_image" => FitImage: |this, _, cx| this.fit_image(cx),
     "zoom_in" => ZoomIn: |this, w, cx| this.zoom_by_key(0.25, w, cx),
     "zoom_out" => ZoomOut: |this, w, cx| this.zoom_by_key(-0.25, w, cx),
     "rotate_cw" => RotateCw: |this, _, cx| this.rotate_media(true, cx),
     "rotate_ccw" => RotateCcw: |this, _, cx| this.rotate_media(false, cx),
     "toggle_hflip" => ToggleHFlip: |this, _, cx| this.flip_display_axis(true, cx),
     "toggle_vflip" => ToggleVFlip: |this, _, cx| this.flip_display_axis(false, cx),
-    "toggle_filmstrip" => ToggleFilmstrip: |this, w, cx| this.toggle_filmstrip(&ToggleFilmstrip, w, cx),
-    "toggle_slideshow" => ToggleSlideshow: |this, w, cx| this.toggle_slideshow(&ToggleSlideshow, w, cx),
-    "open_next" => OpenNextMedia: |this, w, cx| this.next_item(&OpenNextMedia, w, cx),
-    "open_prev" => OpenPreviousMedia: |this, w, cx| this.prev_item(&OpenPreviousMedia, w, cx),
+    "toggle_filmstrip" => ToggleFilmstrip: |this, _, cx| this.toggle_filmstrip(cx),
+    "toggle_slideshow" => ToggleSlideshow: |this, _, cx| this.toggle_slideshow(cx),
+    "open_next" => OpenNextMedia: |this, _, cx| this.next_item(cx),
+    "open_prev" => OpenPreviousMedia: |this, _, cx| this.prev_item(cx),
     "photo_next" => NextPhoto: |this, _, cx| this.step_photo(1, cx),
     "photo_prev" => PreviousPhoto: |this, _, cx| this.step_photo(-1, cx),
     "photo_compare" => ComparePhotos: |this, _, cx| this.toggle_photo_compare(cx),
@@ -142,15 +143,15 @@ unit_keymap_actions! {
     "photo_undo" => UndoPhotoMark: |this, _, cx| this.replay_photo_edit(PhotoHistoryAction::Undo, cx),
     "photo_redo" => RedoPhotoMark: |this, _, cx| this.replay_photo_edit(PhotoHistoryAction::Redo, cx),
     "photo_reject" => TogglePhotoRejection: |this, _, cx| this.toggle_photo_rejection(None, cx),
-    "new_window" => NewWindow: |this, w, cx| this.new_window(&NewWindow, w, cx),
-    "open_file" => OpenFile: |this, w, cx| this.open_file(&OpenFile, w, cx),
-    "open_folder" => OpenFolder: |this, w, cx| this.open_folder(&OpenFolder, w, cx),
-    "open_url" => OpenStreamUrl: |this, w, cx| this.open_stream_url_action(&OpenStreamUrl, w, cx),
+    "new_window" => NewWindow: |this, _, cx| this.new_window(cx),
+    "open_file" => OpenFile: |this, w, cx| this.open_file(w, cx),
+    "open_folder" => OpenFolder: |this, w, cx| this.open_folder(w, cx),
+    "open_url" => OpenStreamUrl: |this, w, cx| this.open_stream_url_action(w, cx),
     "reset_appearance" => ResetAppearance: |this, w, cx| this.reset_appearance(w, cx),
-    "ui_size_up" => UiSizeUp: |this, w, cx| this.ui_size_up(&UiSizeUp, w, cx),
-    "ui_size_down" => UiSizeDown: |this, w, cx| this.ui_size_down(&UiSizeDown, w, cx),
-    "ui_size_reset" => UiSizeReset: |this, w, cx| this.ui_size_reset(&UiSizeReset, w, cx),
-    "toggle_favorite" => ToggleFavorite: |this, w, cx| this.toggle_favorite(&ToggleFavorite, w, cx),
+    "ui_size_up" => UiSizeUp: |this, _, cx| this.step_ui_size(1, cx),
+    "ui_size_down" => UiSizeDown: |this, _, cx| this.step_ui_size(-1, cx),
+    "ui_size_reset" => UiSizeReset: |this, _, cx| this.ui_size_reset(cx),
+    "toggle_favorite" => ToggleFavorite: |this, _, cx| this.toggle_favorite(cx),
 }
 
 actions!(
@@ -222,6 +223,10 @@ impl MenuPluginCommand {
             command_id: command_id.into(),
             installation: installation.into(),
         }
+    }
+
+    pub(super) fn shortcut_id(&self) -> String {
+        format!("plugin:{}:{}", self.plugin_id, self.command_id)
     }
 
     fn matches_owner(&self, owner: Option<&str>) -> bool {
@@ -439,6 +444,7 @@ pub(crate) fn rebind_keys(cx: &mut App, keymap: &Keymap) {
 }
 
 pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
+    let keymap = keymap.bindings();
     let mut bindings = Vec::with_capacity(104);
 
     if platform::IS_MACOS {
@@ -476,18 +482,18 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     ));
     for entry in keymap::actions() {
         for key in keymap.effective_keys(entry.id) {
-            if keymap::reserved_shortcut(&key).is_some()
-                || keymap::os_reserved_window_shortcut(&key, platform::IS_MACOS).is_some()
+            if keymap::reserved_shortcut(key).is_some()
+                || keymap::os_reserved_window_shortcut(key, platform::IS_MACOS).is_some()
             {
                 continue;
             }
-            let Some(binding) = keymap::gpui_binding(&key) else {
+            let Some(binding) = keymap::gpui_binding(key) else {
                 continue;
             };
-            for &ctx in entry.gpui_contexts(&key) {
-                let guarded = with_navigation_firewall(ctx, &key);
-                if let Some(active) = keymap.binding_context(entry.id, &key, guarded) {
-                    push_action_binding(&mut bindings, entry.id, &key, &binding, &active, cx);
+            for &ctx in entry.gpui_contexts(key) {
+                let guarded = with_navigation_firewall(ctx, key);
+                if let Some(active) = keymap.binding_context(entry.id, key, guarded) {
+                    push_action_binding(&mut bindings, entry.id, key, &binding, &active, cx);
                 }
             }
         }
@@ -708,11 +714,9 @@ impl WindowShell {
         &self,
         plugin_id: &str,
         command_id: &str,
-    ) -> Option<(MenuPluginCommand, Option<SharedString>)> {
+    ) -> Option<MenuPluginCommand> {
         let installation = self.live_command_owner(plugin_id, command_id)?;
-        let command = MenuPluginCommand::new(plugin_id, command_id, installation);
-        let key = self.key_hint(&format!("plugin:{plugin_id}:{command_id}"));
-        Some((command, key))
+        Some(MenuPluginCommand::new(plugin_id, command_id, installation))
     }
 
     pub(super) fn invoke_menu_plugin_command(
@@ -733,30 +737,28 @@ impl WindowShell {
         )
     }
 
-    /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
+    pub(super) fn hint_target<'a>(&self, id: &'a str, scope: u8) -> Option<&'a str> {
+        if id == "toggle_pause" && scope == keymap::SCOPE_IMAGE {
+            return (self.photo_primary_action() == PhotoPrimaryAction::ToggleAnimation)
+                .then_some("photo_advance");
+        }
+        Some(id)
+    }
+
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
-        let action_id =
-            if action_id == "toggle_pause" && self.shortcut_scope() == keymap::SCOPE_IMAGE {
-                if self.photo_primary_action() != PhotoPrimaryAction::ToggleAnimation {
-                    return None;
-                }
-                "photo_advance"
-            } else {
-                action_id
-            };
+        let scope = self.shortcut_scope();
+        let id = self.hint_target(action_id, scope)?;
         self.live_keymap()
-            .key_hint_string(action_id, self.shortcut_scope(), platform::IS_MACOS)
+            .key_hint_string(id, scope, platform::IS_MACOS)
             .map(SharedString::from)
     }
 
-    fn advance_photo(&mut self, _: &AdvancePhoto, window: &mut Window, cx: &mut Context<Self>) {
+    fn advance_photo(&mut self, cx: &mut Context<Self>) {
         if self.shortcut_scope() != keymap::SCOPE_IMAGE {
             return;
         }
         match self.photo_primary_action() {
-            PhotoPrimaryAction::StopSlideshow => {
-                self.toggle_slideshow(&ToggleSlideshow, window, cx)
-            }
+            PhotoPrimaryAction::StopSlideshow => self.toggle_slideshow(cx),
             PhotoPrimaryAction::ToggleAnimation => self.toggle_photo_animation(cx),
             PhotoPrimaryAction::Next => {
                 self.step_photo(1, cx);
@@ -764,17 +766,12 @@ impl WindowShell {
         }
     }
 
-    fn ui_size_up(&mut self, _: &UiSizeUp, _: &mut Window, cx: &mut Context<Self>) {
-        let changes = self.app.workbench_mut().step_ui_size(1);
+    fn step_ui_size(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let changes = self.app.workbench_mut().step_ui_size(delta);
         self.finish_ui_size_change(changes, cx);
     }
 
-    fn ui_size_down(&mut self, _: &UiSizeDown, _: &mut Window, cx: &mut Context<Self>) {
-        let changes = self.app.workbench_mut().step_ui_size(-1);
-        self.finish_ui_size_change(changes, cx);
-    }
-
-    fn ui_size_reset(&mut self, _: &UiSizeReset, _: &mut Window, cx: &mut Context<Self>) {
+    fn ui_size_reset(&mut self, cx: &mut Context<Self>) {
         let changes = self.app.workbench_mut().reset_ui_size();
         self.finish_ui_size_change(changes, cx);
     }
@@ -805,7 +802,7 @@ impl WindowShell {
             return true;
         }
         match action_id {
-            "seek_forward" => self.seek_forward_immediate(cx),
+            "seek_forward" => self.seek_relative_step(true, cx),
             "speed_down" => self.step_speed_fine(-1, cx),
             "speed_up" => self.step_speed_fine(1, cx),
             "photo_trash" => self.trash_current_photo(window, cx),

@@ -5,10 +5,8 @@ use iris_core::locale::UiLocale;
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DeinterlaceMode,
     HoldSpeedBoostRate, Hwdec, MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode,
-    SubLang, VideoWheel, WheelAction,
+    SpeedStep, SubLang, VideoWheel, WheelAction,
 };
-
-use crate::ui::state::{PlaybackView, TracksView};
 
 pub(in crate::ui) fn hold_right_speed_boost_copy(loc: UiLocale, keys: &str) -> (String, String) {
     if keys.is_empty() {
@@ -37,21 +35,6 @@ pub(in crate::ui) fn hold_right_speed_boost_copy(loc: UiLocale, keys: &str) -> (
 }
 
 // ── Playback tab ──────────────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn playback_view_label(loc: UiLocale, view: PlaybackView) -> &'static str {
-    match view {
-        PlaybackView::Video => loc.pick("视频播放", "Video"),
-        PlaybackView::Gestures => loc.pick("鼠标与手势", "Mouse & Gestures"),
-        PlaybackView::Photo => loc.pick("照片浏览", "Photo View"),
-    }
-}
-
-pub(in crate::ui) const fn tracks_view_label(loc: UiLocale, view: TracksView) -> &'static str {
-    match view {
-        TracksView::Subtitles => loc.pick("字幕", "Subtitles"),
-        TracksView::Audio => loc.pick("音频", "Audio"),
-    }
-}
 
 l10n! {
     pub(in crate::ui), {
@@ -160,14 +143,8 @@ pub(in crate::ui) const fn effective_on_eof_label(
     }
 }
 
-pub(in crate::ui) const fn on_eof_options(loc: UiLocale) -> [(&'static str, OnEof); 5] {
-    [
-        (on_eof_label(loc, OnEof::Pause), OnEof::Pause),
-        (on_eof_label(loc, OnEof::Next), OnEof::Next),
-        (on_eof_label(loc, OnEof::RepeatAll), OnEof::RepeatAll),
-        (on_eof_label(loc, OnEof::Loop), OnEof::Loop),
-        (on_eof_label(loc, OnEof::Shuffle), OnEof::Shuffle),
-    ]
+pub(in crate::ui) fn on_eof_options(loc: UiLocale) -> [(&'static str, OnEof); 5] {
+    OnEof::ALL.map(|value| (on_eof_label(loc, value), value))
 }
 
 pub(in crate::ui) const fn video_wheel_options(loc: UiLocale) -> [(&'static str, VideoWheel); 4] {
@@ -215,10 +192,7 @@ pub(in crate::ui) const fn side_buttons_options(
 
 pub(in crate::ui) const fn hwdec_options(loc: UiLocale) -> [(&'static str, Hwdec); 2] {
     [
-        (
-            iris_app::audio_channels_label(loc, AudioChannelsMode::AutoSafe),
-            Hwdec::AutoSafe,
-        ),
+        (loc.pick("自动", "Auto"), Hwdec::AutoSafe),
         (loc.pick("软解", "Software"), Hwdec::Off),
     ]
 }
@@ -295,27 +269,12 @@ pub(in crate::ui) const fn ctrl_wheel_copy(
     }
 }
 
-pub(in crate::ui) const fn speed_step_options()
--> [(&'static str, iris_core::settings::SpeedStep); 4] {
-    use iris_core::settings::SpeedStep;
-    [
-        (SpeedStep::Cents1.label(), SpeedStep::Cents1),
-        (SpeedStep::Cents5.label(), SpeedStep::Cents5),
-        (SpeedStep::Cents10.label(), SpeedStep::Cents10),
-        (SpeedStep::Cents25.label(), SpeedStep::Cents25),
-    ]
+pub(in crate::ui) fn speed_step_options() -> [(&'static str, SpeedStep); 4] {
+    SpeedStep::ALL.map(|value| (value.label(), value))
 }
 
-pub(in crate::ui) const fn hold_speed_boost_rate_options() -> [(&'static str, HoldSpeedBoostRate); 3]
-{
-    [
-        (HoldSpeedBoostRate::Two.label(), HoldSpeedBoostRate::Two),
-        (
-            HoldSpeedBoostRate::TwoPointFive.label(),
-            HoldSpeedBoostRate::TwoPointFive,
-        ),
-        (HoldSpeedBoostRate::Three.label(), HoldSpeedBoostRate::Three),
-    ]
+pub(in crate::ui) fn hold_speed_boost_rate_options() -> [(&'static str, HoldSpeedBoostRate); 3] {
+    HoldSpeedBoostRate::ALL.map(|value| (value.label(), value))
 }
 
 pub(in crate::ui) const fn sub_font_placeholder(loc: UiLocale) -> &'static str {
@@ -341,72 +300,20 @@ pub(in crate::ui) const fn ass_override_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-pub(in crate::ui) const fn audio_channels_options(
+pub(in crate::ui) fn audio_channels_options(
     loc: UiLocale,
 ) -> [(&'static str, AudioChannelsMode); 5] {
-    [
-        (
-            iris_app::audio_channels_label(loc, AudioChannelsMode::AutoSafe),
-            AudioChannelsMode::AutoSafe,
-        ),
-        (
-            iris_app::audio_channels_label(loc, AudioChannelsMode::Stereo),
-            AudioChannelsMode::Stereo,
-        ),
-        (
-            iris_app::audio_channels_label(loc, AudioChannelsMode::Mono),
-            AudioChannelsMode::Mono,
-        ),
-        (
-            iris_app::audio_channels_label(loc, AudioChannelsMode::Surround51),
-            AudioChannelsMode::Surround51,
-        ),
-        (
-            iris_app::audio_channels_label(loc, AudioChannelsMode::Surround71),
-            AudioChannelsMode::Surround71,
-        ),
-    ]
+    AudioChannelsMode::ALL.map(|value| (iris_app::audio_channels_label(loc, value), value))
 }
 
-pub(in crate::ui) const fn audio_passthrough_options(
+pub(in crate::ui) fn audio_passthrough_options(
     loc: UiLocale,
 ) -> [(&'static str, AudioPassthroughMode); 3] {
-    [
-        (
-            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::Off),
-            AudioPassthroughMode::Off,
-        ),
-        (
-            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::Ac3Dts),
-            AudioPassthroughMode::Ac3Dts,
-        ),
-        (
-            iris_app::audio_passthrough_label(loc, AudioPassthroughMode::All),
-            AudioPassthroughMode::All,
-        ),
-    ]
+    AudioPassthroughMode::ALL.map(|value| (iris_app::audio_passthrough_label(loc, value), value))
 }
 
-pub(in crate::ui) const fn audio_eq_options(loc: UiLocale) -> [(&'static str, AudioEqPreset); 5] {
-    [
-        (
-            iris_app::audio_eq_preset_label(loc, AudioEqPreset::Flat),
-            AudioEqPreset::Flat,
-        ),
-        (
-            iris_app::audio_eq_preset_label(loc, AudioEqPreset::Voice),
-            AudioEqPreset::Voice,
-        ),
-        (
-            iris_app::audio_eq_preset_label(loc, AudioEqPreset::BassBoost),
-            AudioEqPreset::BassBoost,
-        ),
-        (
-            iris_app::audio_eq_preset_label(loc, AudioEqPreset::Cinema),
-            AudioEqPreset::Cinema,
-        ),
-        (loc.pick("夜间响度", "Late Night"), AudioEqPreset::LateNight),
-    ]
+pub(in crate::ui) fn audio_eq_options(loc: UiLocale) -> [(&'static str, AudioEqPreset); 5] {
+    AudioEqPreset::ALL.map(|value| (iris_app::audio_eq_preset_label(loc, value), value))
 }
 
 pub(in crate::ui) const fn sub_lang_options(loc: UiLocale) -> [(&'static str, SubLang); 4] {
@@ -664,4 +571,24 @@ l10n_copy! {
         "插件手势", "Plugin gestures";
         "允许当前视频来源在画面上使用双指滑动和双击。", "Allow the current video source to handle swipes and double-clicks."
     ),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_equalizer_choices_match_the_menu_and_playback_feedback() {
+        for (loc, expected) in [
+            (UiLocale::ZhHans, ["平直", "人声", "重低音", "影院", "夜间"]),
+            (
+                UiLocale::En,
+                ["Flat", "Voice", "Bass Boost", "Cinema", "Late Night"],
+            ),
+        ] {
+            let choices = audio_eq_options(loc);
+            assert_eq!(choices.map(|(name, _)| name), expected);
+            assert_eq!(choices.map(|(_, value)| value), AudioEqPreset::ALL);
+        }
+    }
 }

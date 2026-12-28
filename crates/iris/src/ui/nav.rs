@@ -3,8 +3,9 @@
 //! virtual scrollbar drag coordination.
 
 use gpui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollStrategy, Window};
+use iris_app::catalog::{CatalogItemKey, DirParent};
 use iris_app::sidebar_pages::PlaylistEdit;
-use iris_app::{ActiveSource, DirRow};
+use iris_app::{CatalogController, DirRow};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -16,11 +17,71 @@ use super::state::{
     ScrollbarTarget, settings_keys,
 };
 
-/// Shared keyboard navigation outcome across `ContextMenu`, `Popover`, and `AppMenu`.
+/// An entry follows the same file through reorder and rescan. Only the
+/// pagination control hands its old position to the first newly appended row.
+pub(in crate::ui) enum DirectoryFocus {
+    Up(DirParent),
+    Item(CatalogItemKey),
+    LoadMore(usize),
+}
+
+impl DirectoryFocus {
+    fn at(catalog: &CatalogController, index: usize) -> Option<Self> {
+        Some(match catalog.row_at(index)? {
+            DirRow::Up(parent) => Self::Up(parent.clone()),
+            DirRow::Item(item) => Self::Item(CatalogItemKey::new(item)),
+            DirRow::LoadMore(_) => Self::LoadMore(index),
+        })
+    }
+
+    fn index(&self, catalog: &CatalogController) -> Option<usize> {
+        match self {
+            Self::Up(parent) => (catalog.row_at(0) == Some(DirRow::Up(parent))).then_some(0),
+            Self::Item(key) => key.resolve(catalog).map(|(index, _)| index),
+            Self::LoadMore(index) => {
+                matches!(catalog.row_at(*index), Some(DirRow::LoadMore(_))).then_some(*index)
+            }
+        }
+    }
+}
+
+/// Parse first so unrelated shortcuts never rebuild a live menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) enum MenuKeyAction {
-    Move(usize),
-    Activate(usize),
+pub(in crate::ui) enum MenuKey {
+    Up,
+    Down,
+    Home,
+    End,
+    Activate,
+}
+
+impl MenuKey {
+    pub(in crate::ui) fn parse(key: &str, allow_space: bool) -> Option<Self> {
+        match key {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            "home" => Some(Self::Home),
+            "end" => Some(Self::End),
+            "enter" => Some(Self::Activate),
+            "space" if allow_space => Some(Self::Activate),
+            _ => None,
+        }
+    }
+
+    pub(in crate::ui) fn target(
+        self,
+        current: Option<usize>,
+        len: usize,
+        mut selectable: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        match self {
+            Self::Up => ListCursor::skip_non_selectable(current, -1, len, selectable),
+            Self::Down => ListCursor::skip_non_selectable(current, 1, len, selectable),
+            Self::Home => ListCursor::edge_selectable(false, len, selectable),
+            Self::End => ListCursor::edge_selectable(true, len, selectable),
+            Self::Activate => current.filter(|&i| i < len && selectable(i)),
+        }
+    }
 }
 
 /// Pure cursor stepping helpers for flat lists and divider/header-bearing menus.
@@ -132,37 +193,6 @@ impl ListCursor {
             (0..len).find(|&i| is_selectable(i))
         }
     }
-
-    /// Unified keyboard navigation (`up`, `down`, `home`, `end`, `enter`, optional `space`)
-    /// shared across `ContextMenu`, `Popover`, and `AppMenu`.
-    pub(in crate::ui) fn handle_menu_key<F>(
-        key: &str,
-        current: Option<usize>,
-        len: usize,
-        allow_space_activate: bool,
-        mut is_selectable: F,
-    ) -> Option<MenuKeyAction>
-    where
-        F: FnMut(usize) -> bool,
-    {
-        match key {
-            "up" | "down" => {
-                let delta = if key == "down" { 1 } else { -1 };
-                Self::skip_non_selectable(current, delta, len, is_selectable)
-                    .map(MenuKeyAction::Move)
-            }
-            "home" | "end" => {
-                Self::edge_selectable(key == "end", len, is_selectable).map(MenuKeyAction::Move)
-            }
-            "enter" => current
-                .filter(|&ix| ix < len && is_selectable(ix))
-                .map(MenuKeyAction::Activate),
-            "space" if allow_space_activate => current
-                .filter(|&ix| ix < len && is_selectable(ix))
-                .map(MenuKeyAction::Activate),
-            _ => None,
-        }
-    }
 }
 
 /// Top-most active surface owning `#root` keyboard navigation under the 5-Layer Priority Stack.
@@ -238,14 +268,6 @@ pub(in crate::ui) fn should_intercept_text_field_nav(
     !marked_range_active && !alt && !ctrl && !platform && matches!(key, "up" | "down" | "enter")
 }
 
-/// Outcome of pressing `Enter` in the `Files` sidebar search input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) enum DirSearchEnterAction {
-    OpenRow(usize),
-    RemoteSearch,
-    SubmitOnly,
-}
-
 /// Returns whether `mods` matches the OS-native Settings tab-switch modifier:
 /// `⌘1..6` (`platform`) on macOS, `Ctrl+1..6` or `Alt+1..6` on Windows.
 pub(in crate::ui) fn is_settings_tab_shortcut_modifier(
@@ -259,23 +281,17 @@ pub(in crate::ui) fn is_settings_tab_shortcut_modifier(
     }
 }
 
-/// Pure decision for `Enter` in `Files` sidebar search: respects explicit `Up`/`Down`
-/// focus first, then remote plugin search, then opening the first filtered local row.
-pub(in crate::ui) fn resolve_dir_search_enter(
+/// The focused row wins. Only local searches implicitly open the first result.
+/// Without a target the controller handles submission for the visible source.
+pub(in crate::ui) fn directory_search_target(
     focused_index: Option<usize>,
     row_count: usize,
     query: &str,
     supports_remote_search: bool,
-) -> DirSearchEnterAction {
-    if let Some(ix) = ListCursor::clamp(focused_index, row_count) {
-        DirSearchEnterAction::OpenRow(ix)
-    } else if supports_remote_search {
-        DirSearchEnterAction::RemoteSearch
-    } else if !query.trim().is_empty() && row_count > 0 {
-        DirSearchEnterAction::OpenRow(0)
-    } else {
-        DirSearchEnterAction::SubmitOnly
-    }
+) -> Option<usize> {
+    ListCursor::clamp(focused_index, row_count).or_else(|| {
+        (!supports_remote_search && row_count > 0 && !query.trim().is_empty()).then_some(0)
+    })
 }
 
 impl WindowShell {
@@ -479,17 +495,21 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn directory_focus_index(&self) -> Option<usize> {
+        self.catalog_ui.dir_focus.as_ref()?.index(self.catalog())
+    }
+
     pub(in crate::ui) fn move_directory_search_focus(
         &mut self,
         delta: isize,
         cx: &mut Context<Self>,
     ) {
-        let len = self.catalog().rows().len();
-        let Some(next) = ListCursor::move_by(self.catalog_ui.dir_focus_index, delta, len) else {
-            self.catalog_ui.dir_focus_index = None;
+        let len = self.catalog().row_count();
+        let Some(next) = ListCursor::move_by(self.directory_focus_index(), delta, len) else {
+            self.catalog_ui.dir_focus = None;
             return;
         };
-        self.catalog_ui.dir_focus_index = Some(next);
+        self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), next);
         self.catalog_ui
             .dir_scroll
             .scroll_to_item(next, ScrollStrategy::Nearest);
@@ -501,30 +521,25 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let supports_remote = matches!(
-            self.catalog().active_source(),
-            ActiveSource::Plugin(ps) if ps.supports_search
-        );
-        let row_count = self.catalog().rows().len();
         let query = if self.text_inputs.search_open {
             self.text_inputs.search_input.text()
         } else {
             ""
         };
-        match resolve_dir_search_enter(
-            self.catalog_ui.dir_focus_index,
-            row_count,
+        let focused = self.directory_focus_index();
+        if self.catalog_ui.dir_focus.is_some() && focused.is_none() {
+            return;
+        }
+        if let Some(ix) = directory_search_target(
+            focused,
+            self.catalog().row_count(),
             query,
-            supports_remote,
+            self.catalog().supports_remote_search(),
         ) {
-            DirSearchEnterAction::OpenRow(ix) => {
-                self.leave_directory_search(window, cx);
-                self.activate_dir_row(ix, cx);
-            }
-            DirSearchEnterAction::RemoteSearch | DirSearchEnterAction::SubmitOnly => {
-                self.catalog_ui.dir_focus_index = None;
-                self.submit_directory_search(cx);
-            }
+            self.leave_directory_search(window, cx);
+            self.activate_dir_row(ix, cx);
+        } else {
+            self.submit_directory_search(cx);
         }
     }
 
@@ -571,9 +586,9 @@ impl WindowShell {
     pub(in crate::ui) fn clamp_sidebar_kb_cursor(&mut self) {
         match self.catalog().sidebar_mode() {
             SidebarMode::Browse => {
-                let len = self.catalog().rows().len();
-                self.catalog_ui.dir_focus_index =
-                    ListCursor::clamp(self.catalog_ui.dir_focus_index, len);
+                if let Some(DirectoryFocus::LoadMore(index)) = self.catalog_ui.dir_focus {
+                    self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), index);
+                }
             }
             SidebarMode::Playlist => {
                 self.clamp_playlist_focus();
@@ -584,17 +599,17 @@ impl WindowShell {
     pub(in crate::ui) fn sync_sidebar_kb_cursor(&mut self, cx: &mut Context<Self>) {
         match self.catalog().sidebar_mode() {
             SidebarMode::Browse => {
-                let len = self.catalog().rows().len();
+                let len = self.catalog().row_count();
                 if len == 0 {
-                    self.catalog_ui.dir_focus_index = None;
+                    self.catalog_ui.dir_focus = None;
                 } else {
                     let cur = self.playback_view().current_media_uri();
                     let ix = self
                         .catalog()
                         .current_row_index(cur.as_ref())
-                        .or_else(|| ListCursor::clamp(self.catalog_ui.dir_focus_index, len))
+                        .or_else(|| self.directory_focus_index())
                         .unwrap_or(0);
-                    self.catalog_ui.dir_focus_index = Some(ix);
+                    self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), ix);
                     self.catalog_ui
                         .dir_scroll
                         .scroll_to_item(ix, ScrollStrategy::Center);
@@ -720,7 +735,7 @@ impl WindowShell {
 
         match self.catalog().sidebar_mode() {
             SidebarMode::Browse if self.effective_browse_page() == BrowsePage::Location => {
-                let len = self.catalog().rows().len();
+                let len = self.catalog().row_count();
                 match key {
                     "up" => {
                         self.move_directory_search_focus(-1, cx);
@@ -732,7 +747,7 @@ impl WindowShell {
                     }
                     "home" | "end" => {
                         if let Some(next) = ListCursor::edge(key == "end", len) {
-                            self.catalog_ui.dir_focus_index = Some(next);
+                            self.catalog_ui.dir_focus = DirectoryFocus::at(self.catalog(), next);
                             self.catalog_ui.dir_scroll.scroll_to_item(
                                 next,
                                 if key == "end" {
@@ -746,15 +761,18 @@ impl WindowShell {
                         true
                     }
                     "enter" => {
-                        if let Some(ix) = ListCursor::clamp(self.catalog_ui.dir_focus_index, len)
-                            .or_else(|| (len > 0).then_some(0))
-                        {
+                        // A removed entry must not turn Enter into an action on another file.
+                        let target = match &self.catalog_ui.dir_focus {
+                            Some(focus) => focus.index(self.catalog()),
+                            None => (len > 0).then_some(0),
+                        };
+                        if let Some(ix) = target {
                             self.activate_dir_row(ix, cx);
                         }
                         true
                     }
                     "backspace" => {
-                        if matches!(self.catalog().rows().first(), Some(DirRow::Up { .. })) {
+                        if matches!(self.catalog().row_at(0), Some(DirRow::Up(_))) {
                             self.activate_dir_row(0, cx);
                         }
                         true
@@ -816,47 +834,13 @@ impl WindowShell {
     }
 
     fn activate_dir_row(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.catalog().rows().get(ix).cloned() else {
+        let Some(row) = self.catalog().row_at(ix) else {
             return;
         };
         match row {
-            DirRow::Up {
-                parent_local,
-                parent_plugin,
-            } => {
-                self.catalog_ui.dir_focus_index = None;
-                if let Some(p) = parent_local {
-                    self.open_path(&p, cx);
-                } else if let Some((pid, sid, fid)) = parent_plugin {
-                    self.browse_plugin_source(&pid, &sid, fid, None, None, cx);
-                }
-            }
-            DirRow::LoadMore {
-                plugin_id,
-                source_id,
-                folder_id,
-                next_page,
-            } => {
-                self.browse_plugin_source(
-                    &plugin_id,
-                    &source_id,
-                    folder_id,
-                    Some(next_page),
-                    None,
-                    cx,
-                );
-            }
-            DirRow::Item(item) => {
-                let is_folder = item.is_folder();
-                if is_folder {
-                    self.catalog_ui.dir_focus_index = None;
-                }
-                self.open_catalog_item(item, cx);
-                // A drawer over the video gets out of the way once something starts playing.
-                if !is_folder {
-                    self.dismiss_floating_sidebar_if_open(cx);
-                }
-            }
+            DirRow::Up(parent) => self.open_directory_parent(&parent.clone(), cx),
+            DirRow::LoadMore(page) => self.load_catalog_page(&page.clone(), cx),
+            DirRow::Item(item) => self.activate_directory_item(item.clone(), cx),
         }
     }
 }
@@ -864,7 +848,7 @@ impl WindowShell {
 #[cfg(test)]
 mod tests {
     use super::{
-        ListCursor, MenuKeyAction, OverlayStackSnapshot, RootNavLayer, RootNavSnapshot,
+        MenuKey, OverlayStackSnapshot, RootNavLayer, RootNavSnapshot,
         is_settings_tab_shortcut_modifier, resolve_root_nav_layer,
     };
 
@@ -959,34 +943,23 @@ mod tests {
     #[test]
     fn list_cursor_menu_key_helper_steps_and_activates_selectables() {
         let items = [false, true, false, true];
+        let navigate = |key: &str, current, allow_space| {
+            let command = MenuKey::parse(key, allow_space)?;
+            Some((command, command.target(current, items.len(), |i| items[i])?))
+        };
+        assert_eq!(navigate("down", None, false), Some((MenuKey::Down, 1)));
+        assert_eq!(navigate("down", Some(1), false), Some((MenuKey::Down, 3)));
+        assert_eq!(navigate("home", Some(3), false), Some((MenuKey::Home, 1)));
         assert_eq!(
-            ListCursor::handle_menu_key("down", None, items.len(), false, |i| items[i]),
-            Some(MenuKeyAction::Move(1))
+            navigate("enter", Some(3), false),
+            Some((MenuKey::Activate, 3))
         );
+        assert_eq!(navigate("space", Some(3), false), None);
         assert_eq!(
-            ListCursor::handle_menu_key("down", Some(1), items.len(), false, |i| items[i]),
-            Some(MenuKeyAction::Move(3))
+            navigate("space", Some(3), true),
+            Some((MenuKey::Activate, 3))
         );
-        assert_eq!(
-            ListCursor::handle_menu_key("home", Some(3), items.len(), false, |i| items[i]),
-            Some(MenuKeyAction::Move(1))
-        );
-        assert_eq!(
-            ListCursor::handle_menu_key("enter", Some(3), items.len(), false, |i| items[i]),
-            Some(MenuKeyAction::Activate(3))
-        );
-        assert_eq!(
-            ListCursor::handle_menu_key("space", Some(3), items.len(), false, |i| items[i]),
-            None
-        );
-        assert_eq!(
-            ListCursor::handle_menu_key("space", Some(3), items.len(), true, |i| items[i]),
-            Some(MenuKeyAction::Activate(3))
-        );
-        assert_eq!(
-            ListCursor::handle_menu_key("enter", Some(0), items.len(), true, |i| items[i]),
-            None
-        );
+        assert_eq!(navigate("enter", Some(0), true), None);
     }
 
     #[test]

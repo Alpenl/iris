@@ -1,6 +1,7 @@
 //! Session event batching, adaptive 0/1/4Hz timeline pixel throttle, on-demand 5Hz
 //! plugin `Tick`, two-phase media opening, thumbnail pumping, and progress persistence.
 
+use crate::ui::strings::feedback;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::{self, SessionUpdate, SubtitleSlot};
 
 use super::WindowShell;
-use super::native_photo::LaunchDecode;
+use super::native_photo::{LaunchDecode, backing_version};
 use super::views::should_repaint_playback;
 use super::window_manager::{LaunchPaths, LocalOpen, WindowManager};
 use crate::platform;
@@ -288,13 +289,16 @@ impl WindowShell {
         }));
     }
 
-    pub(super) fn failed_photo_uri(&self) -> Option<MediaUri> {
+    pub(super) fn failed_photo_uri(&self) -> Option<Cow<'_, MediaUri>> {
+        if let Some(uri) = self.playback().failed_photo_uri() {
+            return Some(Cow::Borrowed(uri));
+        }
         let media = self.playback_view();
-        self.playback().failed_photo_uri().cloned().or_else(|| {
-            (media.kind() == Some(Kind::Photo) && media.is_failed())
-                .then(|| media.current_media_uri())
-                .flatten()
-        })
+        if media.kind() == Some(Kind::Photo) && media.is_failed() {
+            media.current_media_uri().map(Cow::Owned)
+        } else {
+            None
+        }
     }
 
     pub(super) fn photo_open_failed(&self) -> bool {
@@ -494,6 +498,7 @@ impl WindowShell {
                     self.flush_pending_subtitles(cx);
                     let closed_out = self.app.broadcast_plugin_media_closed(Instant::now());
                     self.apply_plugin_outcome(closed_out, None, cx);
+                    self.broadcast_workspace_changed_now(None, cx);
                 }
                 if let Some(count) = queued_count {
                     let q_out = self.app.broadcast_plugin_queue_changed(Instant::now());
@@ -517,8 +522,7 @@ impl WindowShell {
                 if self.playback().failed_photo_uri().is_none() {
                     self.stop_slideshow();
                 } else {
-                    let queue_active = self.app.photo_queue_active();
-                    self.catalog_ui.gallery.hide_on_failed_open(queue_active);
+                    self.catalog_ui.gallery.enter_viewing();
                     self.overlays.close_stats_overlays();
                 }
                 if let Some(snapshot) = now_playing {
@@ -623,13 +627,7 @@ impl WindowShell {
         match outcome {
             SubtitleFlushOutcome::Empty => {}
             SubtitleFlushOutcome::MediaNotReady => {
-                self.show_toast(
-                    loc.pick(
-                        "请先打开视频或音频，再加载字幕",
-                        "Open a video or audio file before loading subtitles",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::open_before_subtitles(loc), cx);
             }
             SubtitleFlushOutcome::Loaded { count } => {
                 let msg = match (loc, ignored > 0) {
@@ -797,13 +795,7 @@ impl WindowShell {
                     && this.playback_view().kind() == Some(Kind::Photo)
                     && this.playback_view().native_photo_rotation().is_none()
                 {
-                    this.show_toast(
-                        this.ui_locale().pick(
-                            "此照片不支持并排比较，已恢复单图",
-                            "Comparison unavailable for this photo",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::compare_reverted(this.ui_locale()), cx);
                 }
                 if this.playback_view().native_photo_rotation().is_some()
                     && !this.media_load_pending()
@@ -925,13 +917,7 @@ impl WindowShell {
                     && this.playback_view().kind() == Some(Kind::Photo)
                     && this.playback_view().native_photo_rotation().is_none()
                 {
-                    this.show_toast(
-                        this.ui_locale().pick(
-                            "此照片不支持并排比较，已恢复单图",
-                            "Comparison unavailable for this photo",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::compare_reverted(this.ui_locale()), cx);
                 }
                 if this.playback_view().native_photo_rotation().is_some()
                     && !this.media_load_pending()
@@ -1017,13 +1003,15 @@ impl WindowShell {
     pub(super) fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
         for (job_id, uri) in self.catalog_ui.thumbs.pop_next_batch() {
             let task = cx.background_executor().spawn(async move {
-                let decoded = platform::decode_thumbnail_uri(&uri, 160);
-                (uri, decoded)
+                let version = backing_version(&uri);
+                let decoded = platform::decode_thumbnail_uri(&uri, 160, version.as_ref())
+                    .filter(|_| version.is_none() || backing_version(&uri) == version);
+                (uri, version, decoded)
             });
             cx.spawn(async move |this, cx| {
-                let (uri, decoded) = task.await;
+                let (uri, version, decoded) = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let changed = this.catalog_ui.thumbs.finish(job_id, uri, decoded);
+                    let changed = this.catalog_ui.thumbs.finish(job_id, uri, version, decoded);
                     this.pump_thumbnail_queue(cx);
                     if changed
                         && (this.gallery_open()
@@ -1059,15 +1047,8 @@ impl WindowShell {
         let Some(bridge) = &mut self.media_keys else {
             return;
         };
-        let view = self.app.playback_view();
-        let loaded = view.is_loaded();
-        let state = view.state();
-        let media = snapshot.as_ref().map(|info| platform::NowPlaying {
-            title: Cow::Borrowed(info.title.as_str()),
-            is_video: info.is_video,
-            loaded,
-            state,
-        });
-        bridge.update_now_playing(media);
+        bridge.update_now_playing(
+            snapshot.map(|info| platform::NowPlaying::new(info, self.app.playback_view())),
+        );
     }
 }

@@ -1,19 +1,14 @@
-//! File format normalization for local legacy SSA/ASS subtitles that lack a
-//! `[Script Info]` section.
-//!
-//! FFmpeg's ASS probe only accepts text that starts with `[Script Info]`, so
-//! mpv's `sub-add` rejects those old SSA files before libass can read their
-//! events. Staging a repaired copy restores the missing header without
-//! modifying the user's file.
+//! Repairs local SSA/ASS copies without changing the source. FFmpeg needs
+//! [Script Info] at the start and case-sensitive Dialogue: records. Otherwise
+//! mpv can reject the track or select it without showing any text.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-const MAX_REPAIRABLE_SUBTITLE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REPAIRABLE_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
 const SCRIPT_INFO_LINE: &[u8] = b"[Script Info]\r\n";
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -25,9 +20,7 @@ pub(in crate::player) struct SubtitleRepairStaging {
 }
 
 impl SubtitleRepairStaging {
-    /// Returns the path to give mpv for `path`, staging a repaired copy when the
-    /// local SSA/ASS file is missing its `[Script Info]` section. `None` means
-    /// the original path is used unchanged.
+    /// Return the private copy for mpv, or None to use the original file.
     pub(in crate::player) fn prepare(&mut self, path: &Path) -> Option<PathBuf> {
         // A subtitle can be edited and reopened at the same path in this session.
         // Keep earlier generations immutable while mpv still references them.
@@ -39,8 +32,7 @@ impl SubtitleRepairStaging {
         }
         let index = self.staged.len();
         let staged_name = staged_file_name(index, path)?;
-        let directory = self.staging_dir()?.path().to_path_buf();
-        let destination = directory.join(staged_name);
+        let destination = self.staging_dir()?.path().join(staged_name);
         destination.to_str()?;
         fs::write(&destination, repaired).ok()?;
         self.staged.insert(key, destination.clone());
@@ -66,20 +58,9 @@ fn repaired_subtitle(path: &Path) -> Option<Vec<u8>> {
     ) {
         return None;
     }
-    let byte_len = fs::metadata(path).ok()?.len();
-    if byte_len == 0 || byte_len > MAX_REPAIRABLE_SUBTITLE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(byte_len as usize);
-    File::open(path)
-        .ok()?
-        .take(MAX_REPAIRABLE_SUBTITLE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_REPAIRABLE_SUBTITLE_BYTES {
-        return None;
-    }
-    add_script_info_header(&bytes)
+    let file = File::open(path).ok()?;
+    let bytes = crate::fs_util::read_file_bounded(&file, MAX_REPAIRABLE_SUBTITLE_BYTES).ok()?;
+    normalize_subtitle(bytes)
 }
 
 fn staged_file_name(index: usize, path: &Path) -> Option<String> {
@@ -88,65 +69,78 @@ fn staged_file_name(index: usize, path: &Path) -> Option<String> {
     if raw_name.len() <= 120 {
         return Some(format!("{index:03}-{raw_name}"));
     }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("sub");
+    let stem = path.file_stem()?.to_str()?;
     let truncated = &stem[..stem.floor_char_boundary(96)];
     Some(format!("{index:03}-{truncated}.{ext}"))
 }
 
-fn add_script_info_header(bytes: &[u8]) -> Option<Vec<u8>> {
-    // Preserve raw UTF-8 bytes (and optional UTF-8 BOM) verbatim when already valid UTF-8;
-    // otherwise decode UTF-16 LE/BE BOMs and legacy CJK encodings into clean UTF-8.
-    let (utf8_bom, decoded);
-    let (bom, body_bytes, text): (&[u8], &[u8], &str) = if bytes.starts_with(UTF8_BOM)
-        && let Ok(s) = std::str::from_utf8(&bytes[UTF8_BOM.len()..])
-    {
-        (UTF8_BOM, &bytes[UTF8_BOM.len()..], s)
-    } else if !bytes.starts_with(b"\xFF\xFE")
-        && !bytes.starts_with(b"\xFE\xFF")
-        && let Ok(s) = std::str::from_utf8(bytes)
-    {
-        (&[], bytes, s)
+fn normalize_subtitle(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    // Only UTF-16 needs decoding before finding the ASCII syntax. Keep mpv's
+    // choice of charset for every file that needs no structural repair.
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        bytes = crate::lyrics::decode_text_bytes(&bytes)?.into_bytes();
+    }
+    let mut changed = false;
+    let start = if bytes.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
     } else {
-        decoded = crate::lyrics::decode_text_bytes(bytes)?;
-        if decoded.contains('\0') {
-            return None;
-        }
-        utf8_bom = &[][..];
-        (utf8_bom, decoded.as_bytes(), decoded.as_str())
+        0
     };
-    let trimmed = text.trim_start();
-    if trimmed
-        .get(..13)
-        .is_some_and(|p| p.eq_ignore_ascii_case("[script info]"))
-    {
+    let body = &mut bytes[start..];
+    let header = SCRIPT_INFO_LINE.trim_ascii_end();
+    let missing = !body.starts_with(header);
+    let mut events = false;
+    let mut dialogue = false;
+    for line in body.split_mut(|b| matches!(b, b'\n' | b'\r')) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(b"Dialogue:") {
+            dialogue |= events;
+            continue;
+        }
+        let len = match std::str::from_utf8(line) {
+            Ok(text) => text.trim_start().len(),
+            Err(_) => line.trim_ascii_start().len(),
+        };
+        let (indent, line) = line.split_at_mut(line.len() - len);
+        if line.starts_with(b"[") {
+            let section = line.trim_ascii_end();
+            events = section.eq_ignore_ascii_case(b"[Events]");
+            if missing && section.eq_ignore_ascii_case(header) {
+                line[..header.len()].fill(b' ');
+            }
+        } else if events
+            && let Some(tag) = line.get_mut(..9)
+            && tag.eq_ignore_ascii_case(b"Dialogue:")
+        {
+            dialogue = true;
+            if tag != b"Dialogue:" {
+                tag.copy_from_slice(b"Dialogue:");
+                changed = true;
+            }
+        } else {
+            continue;
+        }
+        if !indent.is_ascii() {
+            indent.fill(b' ');
+            changed = true;
+        }
+    }
+    if !dialogue || !(missing || changed) || bytes.contains(&0) {
         return None;
     }
-    let mut lines = text.lines().map(str::trim);
-    if lines
-        .clone()
-        .any(|line| line.eq_ignore_ascii_case("[Script Info]"))
-    {
-        return None;
+    if missing {
+        bytes.splice(start..start, SCRIPT_INFO_LINE.iter().copied());
     }
-    if !lines
-        .clone()
-        .any(|line| line.eq_ignore_ascii_case("[Events]"))
-        || !lines.any(|line| {
-            line.get(..9)
-                .is_some_and(|p| p.eq_ignore_ascii_case("dialogue:"))
-        })
-    {
-        return None;
+    if std::str::from_utf8(&bytes).is_err() {
+        // The ASCII format and style lines skew character set detection.
+        let first = bytes.iter().position(|b| !b.is_ascii())?;
+        let text = crate::lyrics::decode_text_bytes(&bytes[first..])?;
+        bytes.truncate(first);
+        bytes.extend_from_slice(text.as_bytes());
     }
-    let mut repaired = Vec::with_capacity(bom.len() + SCRIPT_INFO_LINE.len() + body_bytes.len());
-    repaired.extend_from_slice(bom);
-    repaired.extend_from_slice(SCRIPT_INFO_LINE);
-    repaired.extend_from_slice(body_bytes);
-    Some(repaired)
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -230,8 +224,43 @@ mod tests {
 
         let mut staging = SubtitleRepairStaging::default();
         assert_eq!(staging.prepare(&valid), None);
+        for (encoding, text) in [
+            (
+                encoding_rs::WINDOWS_1252,
+                "Fermez la fenêtre, s’il vous plaît.",
+            ),
+            (encoding_rs::WINDOWS_1250, "Dziękuję za uwagę!"),
+            (encoding_rs::GBK, "字幕测试"),
+        ] {
+            let body = format!("[Script Info]\r\n[Events]\r\nDialogue: {text}");
+            let (bytes, _, errors) = encoding.encode(&body);
+            assert!(!errors);
+            assert!(normalize_subtitle(bytes.into_owned()).is_none());
+        }
         assert_eq!(staging.prepare(&text), None);
         assert_eq!(staging.prepare(&srt), None);
+    }
+
+    #[test]
+    fn misplaced_headers_and_mixed_cue_case_preserve_caption_text() {
+        let body = "; comment\r[script info]\r[Events]\rDialogue: first\r  DIALOGUE: dialogue: [Script Info]";
+        let input = [UTF8_BOM, body.as_bytes()].concat();
+        let fixed = String::from_utf8(normalize_subtitle(input).unwrap()).unwrap();
+        assert!(fixed.starts_with("\u{feff}[Script Info]\r\n; comment"));
+        assert!(!fixed.contains("[script info]"));
+        assert!(fixed.ends_with("Dialogue: first\r  Dialogue: dialogue: [Script Info]"));
+        assert!(normalize_subtitle(fixed.into_bytes()).is_none());
+        assert_eq!(
+            normalize_subtitle(
+                "[Script Info]\r\n[Events]\r　dialogue: 字幕"
+                    .as_bytes()
+                    .to_vec()
+            )
+            .unwrap(),
+            "[Script Info]\r\n[Events]\r   Dialogue: 字幕".as_bytes()
+        );
+        assert!(normalize_subtitle(b"[Events]\n; Dialogue: comment".to_vec()).is_none());
+        assert!(normalize_subtitle(b"[Events]\nDialogue: binary\0".to_vec()).is_none());
     }
 
     #[test]
@@ -252,6 +281,7 @@ mod tests {
         let staged_utf16_str = fs::read_to_string(&staged_utf16).unwrap();
         assert!(staged_utf16_str.starts_with("[Script Info]\r\n"));
         assert!(staged_utf16_str.contains("繁體與简体字幕"));
+        assert!(staged_utf16_str.contains("\r\nDialogue: Marked=0,"));
 
         // 2. Legacy GBK non-UTF-8 CJK ASS without `[Script Info]` -> staged as valid UTF-8.
         let gbk_text = "[V4 Styles]\r\nFormat: Name, Fontname, Fontsize\r\nStyle: Default,黑体,20\r\n[Events]\r\nDialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,老旧国语配音双语字幕测试内容\r\n";

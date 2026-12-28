@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::wat_bytes;
 use std::io::Write;
 
 use iris_api::v2::enhance::SubtitleFormat;
@@ -119,10 +120,10 @@ pub(super) fn make_workbench_zip(
 fn fixture_guest(marker: [u8; 4], reply: &[u8]) -> Vec<u8> {
     let marker = i32::from_le_bytes(marker);
     let reply_len = reply.len();
-    let escaped: String = reply.iter().map(|b| format!("\\{b:02x}")).collect();
+    let escaped = wat_bytes(reply);
     let empty_reply = br#"{"ok":[]}"#;
     let empty_len = empty_reply.len();
-    let empty_escaped: String = empty_reply.iter().map(|b| format!("\\{b:02x}")).collect();
+    let empty_escaped = wat_bytes(empty_reply);
     let wat_src = format!(
         r#"(module
           (memory (export "memory") 2)
@@ -167,6 +168,16 @@ fn make_dormant_wasm_zip(id: &str, command_id: &str, perms: &[&str]) -> Vec<u8> 
     )
 }
 
+fn wasm_package(manifest: &serde_json::Value, wasm: &[u8]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(manifest.to_string().as_bytes()).unwrap();
+    zip.start_file("plugin.wasm", opts).unwrap();
+    zip.write_all(wasm).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
 fn command_guest_zip(
     id: &str,
     version: &str,
@@ -191,24 +202,13 @@ fn command_guest_zip(
         ]
     });
     let wasm = fixture_guest(*b"ping", reply);
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default();
-        zip.start_file("plugin.json", opts).unwrap();
-        zip.write_all(manifest.to_string().as_bytes()).unwrap();
-        zip.start_file("plugin.wasm", opts).unwrap();
-        zip.write_all(&wasm).unwrap();
-        zip.finish().unwrap();
-    }
-    buf.into_inner()
+    wasm_package(&manifest, &wasm)
 }
 
 #[test]
 fn playback_view_current_sub_text_privacy_and_readable_subtitle_revisions() {
     let dir = TempAppDir::new("wave3-sub-view");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     app.playback.session_mut().loaded = true;
@@ -329,7 +329,7 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
         let pkg = dir.join("vendor.safe-target.irisplugin");
         std::fs::write(&pkg, zip).unwrap();
         let _ = ctrl.review_package_path(pkg);
-        let mut player = MockAppSession::new(photo_file.clone(), Rc::new(RefCell::new(Vec::new())));
+        let mut player = MockAppSession::new(photo_file.clone());
         let mut store = Store::load_from_dir(&store_dir);
         let settings = Settings::default();
         let mut active_source = crate::plugins::ActiveSource::Local;
@@ -376,15 +376,11 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     let safe_host = Arc::new(PluginHost::open_safe_mode(Some(data_dir.clone())));
     let (plugins, _wake) = PluginController::open_safe_mode_window(Arc::clone(&safe_host), now);
     let startup = StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone());
-    let catalog = CatalogController::with_stores(
+    let catalog = test_catalog(
         LocationStore::load_from(&locations_file),
         Store::load_from_dir(&store_dir),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
     );
-    let mut mock_session =
-        MockAppSession::new(photo_file.clone(), Rc::new(RefCell::new(Vec::new())));
+    let mut mock_session = MockAppSession::new(photo_file.clone());
     mock_session.kind = Some(Kind::Photo);
     mock_session.loaded = true;
     let playback = PlaybackOrchestrator::new(mock_session, now);
@@ -493,10 +489,20 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
 
     // Safe Mode uninstall removes third-party plugin on disk and blocks official iris.* plugins.
     assert!(
-        app.safe_mode_uninstall_plugin("iris.guides", false)
+        app.safe_mode_uninstall_plugin("iris.guides", "missing", false)
             .is_err()
     );
-    app.safe_mode_uninstall_plugin("vendor.safe-target", true)
+    let installation = inv
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "vendor.safe-target")
+        .and_then(|p| p.installation_id.as_deref())
+        .unwrap();
+    assert!(
+        app.safe_mode_uninstall_plugin("vendor.safe-target", "expired", true)
+            .is_err()
+    );
+    app.safe_mode_uninstall_plugin("vendor.safe-target", installation, true)
         .expect("safe mode uninstall succeeds");
     assert!(
         !app.plugins()
@@ -545,17 +551,11 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
             &wb.settings().theme_id,
             now,
         );
-        let catalog = CatalogController::with_stores(
+        let catalog = test_catalog(
             LocationStore::load_from(&locations_file),
             Store::load_from_dir(&store_dir),
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
         );
-        let playback = PlaybackOrchestrator::new(
-            MockAppSession::new(media.clone(), Rc::new(RefCell::new(Vec::new()))),
-            now,
-        );
+        let playback = PlaybackOrchestrator::new(MockAppSession::new(media.clone()), now);
         AppModel::from_parts(playback, catalog, plugins, wb)
     };
 
@@ -742,7 +742,7 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
 #[test]
 fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
     let dir = TempAppDir::new("failed-decoration");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::new(RefCell::new(Vec::new())));
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let id = "vendor.dial";
     // Fail only the optional marks request with an invalid guest response.
     let wasm = fixture_guest(*b"mark", b"{}");
@@ -754,8 +754,7 @@ fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
     let instance = app.active_custom_workbench().unwrap().workbench_instance_id;
     app.request_workbench_region(id, "marks", [240., 240.], 100., &[])
         .unwrap();
-    wait_until_app("decoration failed", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("decoration failed", |app| {
         app.plugins()
             .list()
             .iter()
@@ -794,7 +793,7 @@ fn enable_speed_persistence(app: &mut AppModel<MockAppSession>, settings_file: &
 #[test]
 fn shutdown_remembers_user_speed_after_another_media_automates_speed() {
     let dir = TempAppDir::new("user-speed-after-media-switch");
-    let (mut app, file, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, file, _, _) = build_test_app_model(&dir);
     enable_speed_persistence(&mut app, &file);
     assert!(app.set_speed(1.4).0.error.is_none());
     app.finish_media_open();
@@ -815,7 +814,7 @@ fn failed_manual_takeover_keeps_the_hold_and_never_saves_the_boost() {
     use iris_core::keymap::HeldKey;
     use iris_core::settings::HoldSpeedBoostRate;
     let dir = TempAppDir::new("held-baseline");
-    let (mut app, file, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, file, _, _) = build_test_app_model(&dir);
     enable_speed_persistence(&mut app, &file);
     app.playback.session_mut().state.speed = 1.;
     app.playback.session_mut().state.paused = false;
@@ -843,7 +842,7 @@ fn failed_manual_takeover_keeps_the_hold_and_never_saves_the_boost() {
 #[test]
 fn failed_speed_submission_after_cache_change_preserves_saved_speed() {
     let dir = TempAppDir::new("speed-submit-error");
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
     enable_speed_persistence(&mut app, &settings_file);
     app.playback.session_mut().state.speed = 1.0;
     app.playback.session_mut().fail_speed_submit = true;
@@ -861,8 +860,7 @@ fn failed_speed_submission_after_cache_change_preserves_saved_speed() {
 #[test]
 fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guard() {
     let dir = TempAppDir::new("wave3-ownership-guard");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     enable_speed_persistence(&mut app, &settings_file);
@@ -999,10 +997,7 @@ pub(super) fn preset_peer(
     shared_test_window(
         dir,
         app.clone_workbench_for_secondary_window().workbench,
-        PlaybackOrchestrator::new(
-            MockAppSession::new(dir.join("peer.mp4"), Rc::default()),
-            Instant::now(),
-        ),
+        PlaybackOrchestrator::new(MockAppSession::new(dir.join("peer.mp4")), Instant::now()),
         &app.plugins().shared_host(),
         app.plugins().github_updater_handle().unwrap(),
     )
@@ -1052,7 +1047,7 @@ fn expect_prompt(result: Result<Guard, String>) -> Arc<PresetSwitchPrompt> {
 #[test]
 fn preset_guard_rechecks_both_windows_and_same_plugin_source_changes() {
     let dir = TempAppDir::new("preset-recheck");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
     let target = save_stream_preset(&mut app, false);
     let mut peer = preset_peer(&dir, &app);
@@ -1108,7 +1103,7 @@ fn preset_guard_rechecks_both_windows_and_same_plugin_source_changes() {
 #[test]
 fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
     let dir = TempAppDir::new("preset-peer-stop");
-    let (mut app, _, _, media) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, media) = build_test_app_model(&dir);
     let pid = "vendor.b";
     install_automation_guest(
         &mut app,
@@ -1122,8 +1117,7 @@ fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
     let mut replaced = preset_peer(&dir, &app);
     let mut local = preset_peer(&dir, &app);
     for peer in [&mut paused, &mut replaced] {
-        wait_until_app("peer sees installation", || {
-            let _ = peer.poll_plugins(Instant::now());
+        peer.poll_plugins_until("peer sees installation", |peer| {
             peer.plugins().plugin_identity(pid).is_some()
         });
     }
@@ -1168,8 +1162,7 @@ fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
     let snapshot = app.export_workbench_sync_snapshot();
     for peer in [&mut paused, &mut replaced, &mut local] {
         peer.apply_workbench_sync_snapshot(&snapshot);
-        wait_until_app("shared provider disabled", || {
-            let _ = peer.poll_plugins(Instant::now());
+        peer.poll_plugins_until("shared provider disabled", |peer| {
             peer.plugins()
                 .list()
                 .iter()
@@ -1178,6 +1171,7 @@ fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
     }
     assert_eq!(paused.settings().window_width, Some(901.));
     assert!(paused.playback.session().state.paused);
+    assert!(paused.playback.session().is_loaded() && replaced.playback.session().is_loaded());
     let (stopped, out) = paused.apply_peer_preset_stops(&stops, now).unwrap();
     assert_eq!(stopped, pid);
     assert!(out.effects.contains(&PluginSideEffect::PlaybackStopped));
@@ -1214,7 +1208,7 @@ fn preset_guard_stops_only_confirmed_peer_loads_after_shared_disable() {
 fn preset_guard_rejects_replaced_and_removed_targets_even_when_the_stream_ends() {
     use iris_core::backup::BackupSelection;
     let dir = TempAppDir::new("preset-replacement");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
     let id = save_stream_preset(&mut app, false);
     let request = Request::Activate(id.clone());
@@ -1224,7 +1218,7 @@ fn preset_guard_rejects_replaced_and_removed_targets_even_when_the_stream_ends()
     let peers = BTreeSet::new();
     let prompt = expect_prompt(app.try_switch_preset_guarded(&request, None, &peers, now));
     let other_dir = TempAppDir::new("preset-import");
-    let (mut other, _, _, _) = build_test_app_model(&other_dir, Rc::default());
+    let (mut other, _, _, _) = build_test_app_model(&other_dir);
     assert_eq!(save_stream_preset(&mut other, true), id);
     let selection = BackupSelection {
         settings: false,
@@ -1268,7 +1262,7 @@ fn preset_guard_rejects_replaced_and_removed_targets_even_when_the_stream_ends()
 #[test]
 fn preset_guard_cancels_copy_save_reapply_and_active_delete_before_writes() {
     let dir = TempAppDir::new("preset-outgoing");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
     let peers = BTreeSet::new();
     app.workbench
@@ -1335,29 +1329,59 @@ fn preset_guard_cancels_copy_save_reapply_and_active_delete_before_writes() {
     app.shutdown_plugins();
 }
 
-#[test]
-fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation() {
-    let dir = TempAppDir::new("wave3-lazy-intent");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
-    let now = Instant::now();
-
-    let wasm_zip = make_dormant_wasm_zip("vendor.lazy-cmd", "ping", &["notifications"]);
-    let pkg = dir.join("vendor.lazy-cmd.irisplugin");
-    std::fs::write(&pkg, wasm_zip).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("review ready", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("dormant installed", || {
-        let _ = app.poll_plugins(Instant::now());
+fn install_dormant_guest(
+    app: &mut AppModel<MockAppSession>,
+    dir: &TempAppDir,
+    id: &str,
+    zip: Vec<u8>,
+) {
+    let pkg = dir.join(&format!("{id}.irisplugin"));
+    std::fs::write(&pkg, zip).unwrap();
+    review_and_approve(app, pkg, "dormant plugin review");
+    app.poll_plugins_until("dormant plugin installed", |app| {
         app.plugins()
             .list()
             .iter()
-            .any(|p| p.id == "vendor.lazy-cmd" && p.status == PluginStatus::Dormant)
+            .any(|p| p.id == id && p.status == PluginStatus::Dormant)
     });
+}
+
+#[test]
+fn waking_a_plugin_before_broadcast_sends_the_current_loop_mode() {
+    let dir = TempAppDir::new("wake-playback");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let id = "vendor.loop-reader";
+    let badge = r#"{"ok":[{"command":"set_statuses","badges":[{"id":"loop","text":"repeat"}]}]}"#;
+    let wat = build_routed_wat(&[(b"peat_all", badge)], r#"{"ok":[]}"#);
+    let zip = package_zip(
+        id,
+        &[Capability::ReadState, Capability::UiStatus],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    install_dormant_guest(&mut app, &dir, id, zip);
+    app.set_playback_mode(OnEof::RepeatAll);
+    app.activate_plugin(id).unwrap();
+    app.poll_plugins_until("WindowOpened includes Repeat All", |app| {
+        app.plugins
+            .window()
+            .status_badges()
+            .into_iter()
+            .any(|(pid, badge)| pid == id && badge.text == "repeat")
+    });
+    app.shutdown_plugins();
+}
+
+#[test]
+fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation() {
+    let dir = TempAppDir::new("wave3-lazy-intent");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let now = Instant::now();
+
+    let wasm_zip = make_dormant_wasm_zip("vendor.lazy-cmd", "ping", &["notifications"]);
+    install_dormant_guest(&mut app, &dir, "vendor.lazy-cmd", wasm_zip);
 
     // 1. Stale digest / TTL / media-change / cancel invalidation drops pending intents silently.
     let info = app
@@ -1457,7 +1481,7 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
     let _ = app.invoke_plugin_command("vendor.lazy-cmd", "ping", now);
     assert_eq!(app.plugins().pending_intents().len(), 1);
     let mut toast_count = 0usize;
-    wait_until_app("lazy command wakes plugin and delivers toast once", || {
+    wait_until("lazy command wakes plugin and delivers toast once", || {
         let (out, _) = app.poll_plugins(Instant::now());
         toast_count += out
             .effects
@@ -1487,8 +1511,7 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
         Instant::now(),
     );
     let primary = std::mem::replace(&mut app.plugins, other);
-    wait_until_app("shared catalog ready", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("shared catalog ready", |app| {
         app.plugins()
             .list()
             .iter()
@@ -1498,7 +1521,7 @@ fn lazy_activation_scoped_pending_intent_delivers_once_and_drops_on_invalidation
     let before = app.plugins().host().telemetry().wasm_instantiations;
     let _ = app.invoke_plugin_command("vendor.lazy-cmd", "ping", Instant::now());
     assert_eq!(app.plugins().pending_intents().len(), 1);
-    wait_until_app("second window receives its command", || {
+    wait_until("second window receives its command", || {
         let (out, _) = app.poll_plugins(Instant::now());
         out.effects.iter().any(|e| matches!(e, crate::plugins::PluginSideEffect::ShowToast {message, ..} if message == "ran"))
     });
@@ -1514,8 +1537,7 @@ fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlock
     use iris_core::preset::PresetOrigin;
 
     let dir = TempAppDir::new("wave3-dormant-preset-wake");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     // 1. Dynamic-only MediaSource plugin (`sources: []` in manifest, registers `dyn_feed` on Init).
@@ -1532,31 +1554,8 @@ fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlock
         "permissions": ["media_source"],
         "sources": []
     });
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default();
-        zip.start_file("plugin.json", opts).unwrap();
-        zip.write_all(dyn_manifest.to_string().as_bytes()).unwrap();
-        zip.start_file("plugin.wasm", opts).unwrap();
-        zip.write_all(&dyn_wasm).unwrap();
-        zip.finish().unwrap();
-    }
-    let pkg = dir.join("vendor.dynpreset.irisplugin");
-    std::fs::write(&pkg, buf.into_inner()).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("dynpreset review ready", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("dynpreset installed dormant", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins()
-            .list()
-            .iter()
-            .any(|p| p.id == "vendor.dynpreset" && p.status == PluginStatus::Dormant)
-    });
+    let buf = wasm_package(&dyn_manifest, &dyn_wasm);
+    install_dormant_guest(&mut app, &dir, "vendor.dynpreset", buf);
 
     let preset_id = app
         .workbench
@@ -1575,7 +1574,7 @@ fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlock
 
     // Switching to the preset must wake the Dormant plugin and open `dyn_feed` once Ready.
     let _ = app.switch_preset(&preset_id, None, now);
-    wait_until_app(
+    wait_until(
         "dormant open_source plugin activates and opens dyn_feed",
         || {
             let _ = app.poll_plugins(Instant::now());
@@ -1603,35 +1602,12 @@ fn dormant_preset_and_dynamic_open_source_trigger_activation_instead_of_deadlock
         "entry": "plugin.wasm",
         "permissions": []
     });
-    let mut buf2 = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf2);
-        let opts = zip::write::SimpleFileOptions::default();
-        zip.start_file("plugin.json", opts).unwrap();
-        zip.write_all(ps_manifest.to_string().as_bytes()).unwrap();
-        zip.start_file("plugin.wasm", opts).unwrap();
-        zip.write_all(&ps_wasm).unwrap();
-        zip.finish().unwrap();
-    }
-    let pkg2 = dir.join("vendor.dyn_ps.irisplugin");
-    std::fs::write(&pkg2, buf2.into_inner()).unwrap();
-    let _ = app.review_plugin_package(pkg2);
-    wait_until_app("dyn_ps review ready", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("dyn_ps installed dormant", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins()
-            .list()
-            .iter()
-            .any(|p| p.id == "vendor.dyn_ps" && p.status == PluginStatus::Dormant)
-    });
+    let buf2 = wasm_package(&ps_manifest, &ps_wasm);
+    install_dormant_guest(&mut app, &dir, "vendor.dyn_ps", buf2);
 
     app.workbench.pending_startup_preset = Some("plugin:vendor.dyn_ps".into());
     let _ = app.reconcile_plugin_presets(None, Instant::now());
-    wait_until_app(
+    wait_until(
         "pending_startup_preset wakes dormant plugin and applies preset",
         || {
             let _ = app.poll_plugins(Instant::now());
@@ -1650,26 +1626,11 @@ fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_
     use iris_core::backup::BackupSelection;
 
     let dir = TempAppDir::new("wave3-auto-release");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     let wasm_zip = make_dormant_wasm_zip("vendor.auto-rel", "ping", &["notifications"]);
-    let pkg = dir.join("vendor.auto-rel.irisplugin");
-    std::fs::write(&pkg, wasm_zip).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("auto-rel review ready", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("auto-rel installed", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins()
-            .list()
-            .iter()
-            .any(|p| p.id == "vendor.auto-rel" && p.enabled)
-    });
+    install_automation_guest(&mut app, &dir, "vendor.auto-rel", "0.0.1", wasm_zip);
 
     // 1. Disabling via backup import must release automation ownership.
     let (out_a, _, _) =
@@ -1701,8 +1662,7 @@ fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_
     // 2. Re-enable, re-acquire ownership, and verify `reconcile_plugin_outcome` releases
     //    when a status change marks the owner disabled or absent.
     let _ = app.toggle_plugin_enabled("vendor.auto-rel", true, now);
-    wait_until_app("auto-rel re-enabled", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("auto-rel re-enabled", |app| {
         app.plugins()
             .list()
             .iter()
@@ -1736,8 +1696,7 @@ fn subtitle_track_revisions_clear_removed_tracks_and_playback_stopped_in_plugin_
     use iris_core::player::{SessionEvent, Track, TrackKind};
 
     let dir = TempAppDir::new("wave3-sub-rev-clear");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     let make_sub = |id: i64, title: &str| Track {
@@ -1788,8 +1747,7 @@ fn subtitle_track_revisions_clear_removed_tracks_and_playback_stopped_in_plugin_
 #[test]
 fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     let dir = TempAppDir::new("wave3-wb-bar-drag-cancel");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     let zip = make_workbench_zip(
@@ -1802,14 +1760,8 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     );
     let pkg = dir.join("vendor.bar-cancel.irisplugin");
     std::fs::write(&pkg, zip).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("bar-cancel review ready", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("bar-cancel ready", || {
-        let _ = app.poll_plugins(Instant::now());
+    review_and_approve(&mut app, pkg, "bar-cancel review ready");
+    app.poll_plugins_until("bar-cancel ready", |app| {
         app.plugins().window().is_ready("vendor.bar-cancel")
     });
 
@@ -1872,8 +1824,7 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
 #[test]
 fn wasm_speed_release_restores_user_speed_before_shutdown() {
     let dir = TempAppDir::new("speed-release");
-    let trace = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, settings_file, _, _) = build_test_app_model(&dir, trace);
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir);
     let now = Instant::now();
 
     enable_speed_persistence(&mut app, &settings_file);
@@ -1890,26 +1841,11 @@ fn wasm_speed_release_restores_user_speed_before_shutdown() {
         ]),
         br#"{"ok":[{"command":"apply_auto_rule","rule_id":"podcast","value":{"command":"set_speed","speed":1.5}}]}"#,
     );
-    let pkg = dir.join("vendor.auto-rel.irisplugin");
-    std::fs::write(&pkg, wasm_zip).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("auto-rel review ready", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("auto-rel installed", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins()
-            .list()
-            .iter()
-            .any(|p| p.id == "vendor.auto-rel" && p.enabled)
-    });
+    install_automation_guest(&mut app, &dir, "vendor.auto-rel", "0.0.1", wasm_zip);
 
     app.playback.session_mut().state.speed = 1.0;
     let _ = app.invoke_plugin_command("vendor.auto-rel", "ping", Instant::now());
-    wait_until_app("plugin speed", || {
-        let _ = app.poll_plugins(Instant::now());
+    app.poll_plugins_until("plugin speed", |app| {
         app.playback.session().state().speed == 1.5
     });
 
@@ -1946,14 +1882,8 @@ fn install_automation_guest(
 ) {
     let pkg = dir.join(&format!("{id}.irisplugin"));
     std::fs::write(&pkg, zip).unwrap();
-    let _ = app.review_plugin_package(pkg);
-    wait_until_app("automation review", || {
-        let _ = app.poll_plugins(Instant::now());
-        app.plugins().review_summary().is_some()
-    });
-    let _ = app.approve_host_consent();
-    wait_until_app("automation install", || {
-        let _ = app.poll_plugins(Instant::now());
+    review_and_approve(app, pkg, "automation review");
+    app.poll_plugins_until("automation install", |app| {
         app.plugins().list().iter().any(|p| {
             p.id == id && p.enabled && p.manifest.as_ref().is_some_and(|m| m.version == version)
         })
@@ -1964,7 +1894,7 @@ fn install_automation_guest(
 fn plain_playback_commands_belong_to_the_plugin_even_with_overlapping_rules() {
     for api_version in ["0.0.3", "0.1.1", iris_api::PLUGIN_API_VERSION] {
         let dir = TempAppDir::new("plain-control");
-        let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+        let (mut app, _, _, _) = build_test_app_model(&dir);
         let id = "vendor.plain";
         let zip = command_guest_zip(
             id,
@@ -1981,8 +1911,7 @@ fn plain_playback_commands_belong_to_the_plugin_even_with_overlapping_rules() {
         install_automation_guest(&mut app, &dir, id, "0.0.1", zip);
         app.playback.session_mut().state.speed = 1.1;
         let _ = app.invoke_plugin_command(id, "ping", Instant::now());
-        wait_until_app("plain speed", || {
-            let _ = app.poll_plugins(Instant::now());
+        app.poll_plugins_until("plain speed", |app| {
             app.playback.session().state().speed == 1.25
         });
         let active = app
@@ -2002,7 +1931,7 @@ fn plain_playback_commands_belong_to_the_plugin_even_with_overlapping_rules() {
 #[test]
 fn wasm_conflict_commits_winner_and_package_replacement_revokes_old_authority() {
     let dir = TempAppDir::new("replace-rule");
-    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let (mut app, _, _, _) = build_test_app_model(&dir);
     let id = "vendor.speed";
     let key = ControlledStateKey::PlaybackSpeed;
     let zip = command_guest_zip(id, "0.0.1", "ping", &["control_playback"], iris_api::PLUGIN_API_VERSION,
@@ -2015,7 +1944,7 @@ fn wasm_conflict_commits_winner_and_package_replacement_revokes_old_authority() 
     app.playback.session_mut().state.speed = 1.1;
     let _ = app.invoke_plugin_command(id, "ping", Instant::now());
     let mut winner = None;
-    wait_until_app("conflicting rules", || {
+    wait_until("conflicting rules", || {
         let (batch, _) = app.poll_plugins(Instant::now());
         winner = batch.effects.into_iter().find_map(|e| match e {
             PluginSideEffect::AutomationConflict {

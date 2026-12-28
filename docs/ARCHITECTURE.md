@@ -427,6 +427,8 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 - **插件边界**：包、Guest 输出和网络输入均校验；凭据按安装身份分桶，网络和文件能力逐请求检查，取消中资源持续计账，插件日志经宿主限流与统一脱敏。
 - 任意 mpv 控制仅用于 debug／显式 `devtools` 构建，同用户访问，普通 release 不监听；不得把性能测试二进制当发行包。
 - 媒体和所在目录只读；设置（`settings.conf`）、快捷键（`keymap.json`）、常驻书签（`locations.json`）、持久化播放队列（`queue.json`）、媒体标注（`annotations.json`）、日志、收藏进度（`records.tsv`）、最近打开（`recent.tsv`）与外部插件（`plugins-v2/`）全部保存在系统应用数据目录，不往媒体目录写隐藏文件或缓存（缩略图底条仅驻留内存）。读盘或解析失败时锁定写回并保留磁盘原件。保存及恢复设置时，目标文件中的未知键随文件保留，不参与运行时配置。导入的备份若含无法识别的设置则拒绝恢复。
+- 设置、快捷键、预设、书签、队列、播放记录、最近记录、媒体标注和文件夹跳过配置在读盘时从同一文件句柄取得 `iris_base::fs_util::FileStamp`。缺失文件与零字节文件分开处理。临时文件同步后、每次重命名前检查目标的文件标识、大小、修改时间和状态变更时间。检测到外部改动即放弃本次提交并清理临时文件。队列从已发布的句柄获取新基线。图片与压缩包解码复用文件标识，媒体读取遵循链接，持久化目标拒绝末级链接。
+- 多窗口仍通过同目录的锁文件串行提交。版本检查和重命名是两次系统调用，忽略锁的外部写入者若恰好在两次调用之间修改文件，仍可能发生冲突。
 - 单条重置与批量清除播放进度都在持有 `records.lock` 时重读并提交。失败不排队重放清除操作。后台进度写入按本批次逐项确认，冲突项采用磁盘基线，另一窗口清除的进度不能被旧样本恢复。解析失败时保留原件并阻断写入，重新读取成功后才恢复。
 - 快捷键和书签先提交文件，再更新窗口状态和广播结果。快捷键导入与还原按最终格式化后的 UTF-8 字节数执行与启动读取相同的 256 KiB 限制。
 - 便携配置备份与还原（`crates/iris-core/src/backup.rs`、`crates/iris-app/src/workbench/backup.rs`）以有界 JSON（`<= 2 MiB`、`deny_unknown_fields`）打包四段配置：`settings`（`settings.conf`）、`keymap`（`keymap.json`）、`presets`（`presets.json` 自定义工作区预设）与可选 `locations`（`locations.json`），**严格排除** `CredentialVault`、插件凭据/Cookie、`records.tsv`、`recent.tsv`、`annotations.json` 与 `queue.json`，并在导出时抹除本机 `screenshot_dir`。导入前对所有目标存储执行全量 Fail-Closed `write_blocked` 检查，任一受保护即中止且零改动。

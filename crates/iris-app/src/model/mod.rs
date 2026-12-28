@@ -90,13 +90,14 @@ pub struct AppModel<S = Session> {
 }
 
 impl AppModel<Session> {
-    /// Opens a live window model sharing an app-level `Arc<PluginHost>` and singleton
-    /// `Arc<PluginUpdaterHandle>`. The window displays a snapshot of the process updater.
+    /// Safe Mode and missing updaters use a disconnected plugin window.
+    /// Keep the process launch reason when recovery was explicit.
     pub fn open_shared_window(
         session: Session,
         plugin_host: Arc<PluginHost>,
-        github_updater: Arc<PluginUpdaterHandle>,
+        github_updater: Option<Arc<PluginUpdaterHandle>>,
         startup: StartupWorkbench,
+        launch_mode: LaunchMode,
         now: Instant,
     ) -> anyhow::Result<(
         Self,
@@ -105,77 +106,33 @@ impl AppModel<Session> {
     )> {
         let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
         let (workbench, locations) = startup.into_parts();
-        let launch_mode = if plugin_host.is_safe_mode() {
-            LaunchMode::SafeMode(SafeModeReason::CliFlag)
-        } else {
-            LaunchMode::Normal
-        };
-        let (plugins, plugin_wake_rx) = if launch_mode.is_safe_mode() {
-            PluginController::open_safe_mode_window(plugin_host, now)
-        } else {
-            PluginController::open_shared_window(
+        let (plugins, plugin_wake_rx) = match (launch_mode, github_updater) {
+            (LaunchMode::Normal, Some(updater)) => PluginController::open_shared_window(
                 plugin_host,
-                github_updater,
+                updater,
                 &workbench.settings.disabled_plugins,
                 &workbench.settings.theme_id,
                 now,
-            )
+            ),
+            _ => PluginController::open_safe_mode_window(plugin_host, now),
         };
-        let preset_sidebar_mode = (!launch_mode.is_safe_mode())
-            .then(|| {
-                workbench
-                    .startup_preset_transition
-                    .as_ref()
-                    .and_then(|t| t.sidebar_mode)
-            })
-            .flatten();
         let mut catalog = CatalogController::with_stores(
-            locations,
-            Store::load(),
-            preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
-            workbench.settings.sort_by,
-            workbench.settings.sort_order,
-        );
-        if let Some(mode) = preset_sidebar_mode {
-            catalog.set_sidebar_mode(mode);
-        }
-        let mut model =
-            Self::from_parts_with_mode(playback, catalog, plugins, workbench, launch_mode);
-        model.apply_startup_session_settings();
-        Ok((model, session_rx, plugin_wake_rx))
-    }
-
-    /// Opens a Safe Mode window against a Safe Mode [`PluginHost`]: skips plugin themes,
-    /// plugin presets, plugin workbenches, and plugin auto-updater polling while keeping
-    /// local playback and native photo annotations operational.
-    pub fn open_safe_mode_window(
-        session: Session,
-        plugin_host: Arc<PluginHost>,
-        startup: StartupWorkbench,
-        reason: SafeModeReason,
-        now: Instant,
-    ) -> anyhow::Result<(
-        Self,
-        UnboundedReceiver<SessionUpdate>,
-        UnboundedReceiver<()>,
-    )> {
-        let (playback, session_rx) = PlaybackOrchestrator::open_window(session, now)?;
-        let (workbench, locations) = startup.into_parts();
-        let (plugins, plugin_wake_rx) = PluginController::open_safe_mode_window(plugin_host, now);
-        let catalog = CatalogController::with_stores(
             locations,
             Store::load(),
             SidebarMode::Browse,
             workbench.settings.sort_by,
             workbench.settings.sort_order,
         );
-        let mut model = Self::from_parts_with_mode(
-            playback,
-            catalog,
-            plugins,
-            workbench,
-            LaunchMode::SafeMode(reason),
-        );
+        if !plugins.is_safe_mode()
+            && let Some(mode) = workbench
+                .startup_preset_transition
+                .as_ref()
+                .and_then(|t| t.sidebar_mode)
+        {
+            catalog.set_sidebar_mode(mode);
+        }
+        let mut model =
+            Self::from_parts_with_mode(playback, catalog, plugins, workbench, launch_mode);
         model.apply_startup_session_settings();
         Ok((model, session_rx, plugin_wake_rx))
     }
@@ -190,12 +147,7 @@ impl<S: SessionPort> AppModel<S> {
         plugins: PluginController,
         workbench: WorkbenchController,
     ) -> Self {
-        let mode = if plugins.is_safe_mode() {
-            LaunchMode::SafeMode(SafeModeReason::CliFlag)
-        } else {
-            LaunchMode::Normal
-        };
-        Self::from_parts_with_mode(playback, catalog, plugins, workbench, mode)
+        Self::from_parts_with_mode(playback, catalog, plugins, workbench, LaunchMode::Normal)
     }
 
     /// Deterministic constructor with an explicit [`LaunchMode`] for Normal or Safe Mode testing.
@@ -206,6 +158,12 @@ impl<S: SessionPort> AppModel<S> {
         mut workbench: WorkbenchController,
         launch_mode: LaunchMode,
     ) -> Self {
+        let launch_mode = match launch_mode {
+            LaunchMode::Normal if plugins.is_safe_mode() => {
+                LaunchMode::SafeMode(SafeModeReason::CliFlag)
+            }
+            mode => mode,
+        };
         if launch_mode.is_safe_mode() {
             // Never activate deferred plugin presets or plugin source navigation in Safe Mode
             // without overwriting the user's persisted `settings.conf`.
@@ -266,10 +224,11 @@ impl<S> AppModel<S> {
     pub fn safe_mode_uninstall_plugin(
         &mut self,
         plugin_id: &str,
+        installation_id: &str,
         delete_data: bool,
     ) -> Result<(), String> {
         self.plugins
-            .safe_mode_uninstall(plugin_id, delete_data)
+            .safe_mode_uninstall(plugin_id, installation_id, delete_data)
             .map_err(|code| crate::i18n::error_code_label(self.active_locale, code).to_owned())
     }
 
@@ -287,9 +246,7 @@ impl<S> AppModel<S> {
     /// across every sub-controller.
     pub fn set_system_locale_tag(&mut self, system_tag: Option<String>) -> UiLocale {
         self.system_locale_tag = system_tag;
-        let loc = self.ui_locale(self.system_locale_tag.as_deref());
-        self.sync_resolved_locale(loc);
-        loc
+        self.sync_resolved_locale()
     }
 
     /// Updates persisted `settings.locale`, re-resolves the active [`UiLocale`], and propagates
@@ -299,12 +256,12 @@ impl<S> AppModel<S> {
         locale: AppLocale,
     ) -> Option<crate::workbench::WorkbenchDomainChanges> {
         let changes = self.workbench.set_locale(locale)?;
-        let loc = self.ui_locale(self.system_locale_tag.as_deref());
-        self.sync_resolved_locale(loc);
+        self.sync_resolved_locale();
         Some(changes)
     }
 
-    fn sync_resolved_locale(&mut self, locale: UiLocale) {
+    fn sync_resolved_locale(&mut self) -> UiLocale {
+        let locale = self.ui_locale(self.system_locale_tag.as_deref());
         self.active_locale = locale;
         iris_plugin_host::PluginRegistry::set_error_locale(locale);
         self.playback.set_locale(locale);
@@ -312,6 +269,7 @@ impl<S> AppModel<S> {
         self.plugins.set_locale(locale);
         self.workbench.set_resolved_locale(locale);
         self.refresh_custom_workbench_locale();
+        locale
     }
 
     pub fn updater_state(&self) -> &UpdaterState {
@@ -444,9 +402,7 @@ impl<S: SessionPort> AppModel<S> {
         if settings.muted {
             let _ = session.execute(Command::SetMute(true));
         }
-        if let Some(speed) = startup_tr.as_ref().and_then(|t| t.speed) {
-            let _ = session.execute(Command::SetSpeed(speed));
-        } else if let Some(speed) = settings.speed {
+        if let Some(speed) = startup_tr.as_ref().and_then(|t| t.speed).or(settings.speed) {
             let _ = session.execute(Command::SetSpeed(speed));
         }
         if !settings.sub_visible {
@@ -505,29 +461,32 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         snap: &WorkbenchSyncSnapshot,
     ) -> WorkbenchDomainChanges {
-        let previous_settings = self.workbench.settings.clone();
+        // Snapshot merging keeps geometry, pin and sidebar state local.
+        // None of those fields contributes to live mpv configuration.
+        let update_session = !self
+            .workbench
+            .settings
+            .live_session_config_eq(&snap.active_settings);
         let mut changes = self.workbench.apply_sync_snapshot(snap);
         changes.changed |= self.inherit_workbench_write_blocks(snap);
         self.sync_last_non_loop_on_eof();
         self.sync_privacy();
         if changes.locale_changed {
-            let loc = self.ui_locale(self.system_locale_tag.as_deref());
-            self.sync_resolved_locale(loc);
+            self.sync_resolved_locale();
         }
-        if changes.theme_changed && !self.is_safe_mode() {
-            let theme_id = self.workbench.settings.theme_id.clone();
-            if self.plugins.select_theme(&theme_id).is_err() {
-                let _ = self.plugins.select_theme("graphite");
-            }
+        if changes.theme_changed
+            && !self.is_safe_mode()
+            && self
+                .plugins
+                .select_theme(&self.workbench.settings.theme_id)
+                .is_err()
+        {
+            let _ = self.plugins.select_theme("graphite");
         }
         // Write guards, save retries, and remembered-baseline updates (`speed`, `volume`,
         // `muted`, `sub_visible`, photo preferences) propagate the shared baseline for
         // future windows and relaunches without replaying live mpv config on open siblings.
-        if !self
-            .workbench
-            .settings
-            .live_session_config_eq(&previous_settings)
-        {
+        if update_session {
             let session_settings = self.session_settings();
             self.playback
                 .session_mut()
@@ -609,6 +568,12 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
+    /// Desired pin state before platform-specific fullscreen restrictions.
+    pub fn always_on_top_target(&self) -> bool {
+        self.workbench
+            .always_on_top_for_playback(self.playback.is_actively_playing())
+    }
+
     pub(super) fn sync_plugin_workspace_fields(&mut self) {
         let locale = match self.active_locale {
             UiLocale::ZhHans => "zh-hans",
@@ -630,10 +595,9 @@ impl<S: SessionPort> AppModel<S> {
                     "dark"
                 }
             });
-        let always_on_top = self.workbench.settings.always_on_top_mode.should_pin(false);
+        let always_on_top = self.always_on_top_target();
         let sidebar_open = self.workbench.settings.directory_open;
         let sidebar_mode = self.catalog.sidebar_mode();
-        let effective_on_eof = self.effective_playback_mode();
         let meta = self.plugins.workspace_meta_mut();
         update_string_in_place(&mut meta.locale, locale);
         update_string_in_place(&mut meta.theme_mode, theme_mode);
@@ -641,25 +605,26 @@ impl<S: SessionPort> AppModel<S> {
         meta.always_on_top = always_on_top;
         meta.sidebar_open = sidebar_open;
         meta.sidebar_mode = sidebar_mode;
-        meta.on_eof = effective_on_eof;
     }
 
     pub(super) fn sync_plugin_queue_fields(&mut self) {
-        let queue_len = self.catalog.queue().len() as u32;
-        let queue_index = if queue_len == 0 {
-            None
+        let queue = self.catalog.queue();
+        let session = self.playback.session();
+        // A pending item can determine the loop policy. Only a loaded
+        // item has a confirmed row to expose in the plugin snapshot.
+        let (active, index) = if queue.is_empty() {
+            (false, None)
         } else {
             self.catalog
-                .queue_playback(self.loaded_media_uri().as_ref())
-                .1
-                .map(|ix| ix as u32)
+                .queue_playback(session.current_media_uri().as_ref())
         };
-        let queue_order = self.catalog.queue_order();
-        let revision = self.catalog.queue().revision();
+        let on_eof = self.playback_mode_for(|| active);
+        let revision = queue.revision();
         let meta = self.plugins.workspace_meta_mut();
-        meta.queue_len = queue_len;
-        meta.queue_index = queue_index;
-        meta.queue_order = queue_order;
+        meta.on_eof = on_eof;
+        meta.queue_len = queue.len() as u32;
+        meta.queue_index = index.filter(|_| session.is_loaded()).map(|ix| ix as u32);
+        meta.queue_order = queue.order();
         if meta.queue_revision != revision {
             meta.queue_revision = revision;
             self.plugins.window().set_queue_revision(revision);

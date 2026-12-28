@@ -72,7 +72,7 @@ impl<S: SessionPort> AppModel<S> {
             }
         }
         if out.domain.track_changed {
-            self.playback.bump_all_subtitle_track_revisions(false);
+            self.playback.bump_all_subtitle_track_revisions();
             self.sync_subtitle_track_revisions_to_plugins();
         }
         if (out.domain.workbench_region_changed
@@ -105,7 +105,9 @@ impl<S: SessionPort> AppModel<S> {
         self.activate_window_plugin(plugin_id)
     }
 
-    pub(super) fn activate_window_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+    pub(super) fn activate_window_plugin(&mut self, plugin_id: &str) -> Result<(), ErrorCode> {
+        // A dormant plugin can wake between a settings change and the next broadcast.
+        self.sync_plugin_context_meta();
         self.plugins
             .activate_plugin(plugin_id, self.playback.session(), self.catalog.store())
     }
@@ -343,12 +345,41 @@ impl<S: SessionPort> AppModel<S> {
             .collect();
         let mut out = PluginBatchOutcome::default();
         for id in ids {
-            if self.plugins.catalog_visits.prepare_refresh(id) {
+            if self.plugins.catalog_visits.retry_visit(id) {
                 out.merge(self.plugins.browse_visit(id, None, now));
             }
         }
         self.reconcile_plugin_outcome(&mut out);
         out
+    }
+
+    /// The active media supplies the target. Only a confirmed selection in
+    /// this source can distinguish two directory rows playing that target.
+    pub fn playing_visit_entry_index(&self, visit: &crate::CatalogVisit) -> Option<usize> {
+        use iris_core::media_uri::MediaUri;
+
+        let meta = self.plugins.active_stream_meta()?;
+        if !meta.matches_source(Some(&visit.plugin_id), Some(&visit.source_id)) {
+            return None;
+        }
+        let target = meta.entry_id.as_deref()?;
+        let row = match self.catalog.confirmed_source_row() {
+            Some((
+                MediaUri::Plugin {
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                },
+                MediaUri::Plugin { entry_id: row, .. },
+            )) if *plugin_id == visit.plugin_id
+                && *source_id == visit.source_id
+                && entry_id == target =>
+            {
+                Some(row.as_str())
+            }
+            _ => None,
+        };
+        visit.playing_index(target, row)
     }
 
     /// Validate and deduplicate before preempting another media load.
@@ -361,7 +392,7 @@ impl<S: SessionPort> AppModel<S> {
         let key = &target.key;
         let v = self.plugins.catalog_visits.visit(target.visit_id)?;
         if v.page_generation() != target.page_generation
-            || v.error().is_some()
+            || !v.can_use_entries()
             || self.plugins.resolving_visit_entry(target, start)
         {
             return None;
@@ -384,7 +415,7 @@ impl<S: SessionPort> AppModel<S> {
             entry_variants: item.variants,
             origin: crate::plugins::PlaybackOrigin::Selection {
                 visit: Some(Box::new(target.clone())),
-                row: key.distinct_row(&pid, &entry_id),
+                row: key.distinct_row(&pid),
                 details: item.details.map(Box::new),
             },
             ..Default::default()
@@ -916,10 +947,17 @@ impl<S: SessionPort> AppModel<S> {
         wb
     }
 
+    // A local disable can precede the catalog update. An uninstall keeps
+    // the preference intact until the host confirms removal.
+    pub(super) fn wants_plugin_enabled(&self, id: &str) -> bool {
+        !self.settings().disabled_plugins.iter().any(|d| d == id)
+    }
+
     pub fn reload_plugins(&mut self, now: Instant) -> (Vec<String>, PluginBatchOutcome) {
-        let disabled = self.workbench.settings.disabled_plugins.clone();
-        let (ids, mut out) =
-            self.with_plugin_ctx(|ctrl, ctx| ctrl.reload_plugins(ctx, &disabled, now));
+        let (ids, mut out) = self.with_plugin_ctx(|ctrl, ctx| {
+            let disabled = &ctx.settings.disabled_plugins;
+            ctrl.reload_plugins(ctx, disabled, now)
+        });
         self.reconcile_plugin_outcome(&mut out);
         (ids, out)
     }

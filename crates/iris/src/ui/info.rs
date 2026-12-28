@@ -1,5 +1,6 @@
 //! Media details card (`I` / `⌘I`) and transparent on-screen Stats HUD (`Shift+I` / `⇧I`).
 
+use crate::ui::strings::feedback;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -352,10 +353,7 @@ impl WindowShell {
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
                         let loc = this.ui_locale();
-                        this.show_error_toast(
-                            loc.pick("无法打开保存文件对话框", "Could not open save file dialog"),
-                            cx,
-                        );
+                        this.show_error_toast(feedback::open_save_dialog_failed(loc), cx);
                     });
                     return;
                 }
@@ -375,11 +373,7 @@ impl WindowShell {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
             {
                 let _ = this.update(cx, |this, cx| {
-                    this.show_error_toast(
-                        this.ui_locale()
-                            .pick("请使用 .txt 扩展名", "Use a .txt extension"),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::text_extension(this.ui_locale()), cx);
                 });
                 return;
             }
@@ -390,13 +384,8 @@ impl WindowShell {
             let _ = this.update(cx, |this, cx| {
                 let loc = this.ui_locale();
                 match result {
-                    Ok(()) => {
-                        this.show_toast(loc.pick("媒体详情已保存", "Media details saved"), cx)
-                    }
-                    Err(_) => this.show_error_toast(
-                        loc.pick("无法保存媒体详情", "Could not save media details"),
-                        cx,
-                    ),
+                    Ok(()) => this.show_toast(feedback::media_info_saved(loc), cx),
+                    Err(_) => this.show_error_toast(feedback::media_info_save_failed(loc), cx),
                 }
             });
         })

@@ -3,6 +3,7 @@ use super::*;
 use gpui::{RenderImage, ScrollDelta, StyledImage, TouchPhase};
 use iris_api::v2::ViewportGesture as Gesture;
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,6 +24,7 @@ pub(super) struct Swipe {
     delta: [f64; 2],
     axis: Option<usize>,
     last: Instant,
+    starting: bool,
     offset: f64,
     release: Option<Release>,
     cover: Option<Arc<RenderImage>>,
@@ -37,17 +39,28 @@ impl Swipe {
             delta: [0.; 2],
             axis: None,
             last: Instant::now(),
+            starting: true,
             offset: 0.,
             release: None,
             cover: None,
             title: String::new(),
         }
     }
-    fn sample(&mut self, delta: [f64; 2]) -> Option<Gesture> {
+
+    // AppKit maps both MayBegin and Began to Started. Keep the first delta
+    // without inheriting movement from a different source or an interrupted swipe.
+    fn continues(&self, generation: u64, owner: &str, phase: TouchPhase) -> bool {
+        self.generation == generation
+            && self.owner == owner
+            && (phase != TouchPhase::Started || self.starting)
+    }
+
+    fn sample(&mut self, phase: TouchPhase, delta: [f64; 2]) -> Option<Gesture> {
         if self.release.is_some() || !delta.into_iter().all(f64::is_finite) {
             return None;
         }
         self.last = Instant::now();
+        self.starting = phase == TouchPhase::Started;
         self.delta[0] += delta[0];
         self.delta[1] += delta[1];
         let [x, y] = self.delta.map(f64::abs);
@@ -69,22 +82,28 @@ impl Swipe {
 }
 
 impl WindowShell {
-    fn gestures_enabled(&self) -> bool {
+    fn gesture_bindings(&self) -> Option<(&str, &BTreeMap<Gesture, String>)> {
         let ctx = self.input_context();
-        self.settings().plugin_gestures
-            && ctx.media == Some(Kind::Video)
-            && !ctx.overlay
-            && !ctx.zoomed
-            && !self.active().is_hidden_for_workbench()
-            && self.playback_view().is_loaded()
-            && !self.media_load_pending()
+        if !self.settings().plugin_gestures
+            || ctx.media != Some(Kind::Video)
+            || ctx.overlay
+            || ctx.zoomed
+            || self.active().is_hidden_for_workbench()
+            || !self.playback_view().is_loaded()
+            || self.media_load_pending()
+        {
+            return None;
+        }
+        self.plugins().viewport_gestures()
+    }
+
+    fn swipe_bindings(&self) -> Option<(&str, &BTreeMap<Gesture, String>)> {
+        self.gesture_bindings()
+            .filter(|(_, b)| b.keys().any(|g| *g != Gesture::DoubleClick))
     }
 
     pub(super) fn gesture_command(&self, gesture: Gesture) -> Option<(String, String)> {
-        if !self.gestures_enabled() {
-            return None;
-        }
-        let (owner, bindings) = self.plugins().viewport_gestures()?;
+        let (owner, bindings) = self.gesture_bindings()?;
         Some((owner.to_owned(), bindings.get(&gesture)?.clone()))
     }
 
@@ -102,6 +121,13 @@ impl WindowShell {
         let _ = self.app.playback_mut().transform_view(image.zoom, pan);
     }
 
+    fn finish_swipe(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if generation == self.playback().load_generation() {
+            self.pan_swipe(0, 0.);
+        }
+        self.notify_ui(cx);
+    }
+
     pub(super) fn handle_swipe(
         &mut self,
         ev: &ScrollEvent,
@@ -111,88 +137,70 @@ impl WindowShell {
         let ScrollDelta::Pixels(delta) = ev.delta else {
             return false;
         };
+        let modified = ev.modifiers.modified();
         if self
             .active()
             .swipe
             .as_ref()
             .is_some_and(|s| s.release.is_some())
-            && !ev.modifiers.modified()
         {
-            return true;
+            return !modified;
         }
-        if ev.modifiers.modified() || !self.gestures_enabled() {
-            if self
-                .active()
-                .swipe
-                .as_ref()
-                .is_some_and(|s| s.release.is_none())
-            {
-                self.active_mut().swipe = None;
-                self.pan_swipe(0, 0.);
-                self.notify_ui(cx);
-            }
-            return false;
-        }
-        let Some((owner, bindings)) = self.plugins().viewport_gestures() else {
-            return false;
-        };
-        if !bindings.keys().any(|g| *g != Gesture::DoubleClick) {
-            return false;
-        }
-        let (phase, sign) = platform::trackpad_phase(ev.touch_phase);
+        let previous = self.active_mut().swipe.take();
         let generation = self.playback().load_generation();
-        let mut s = if phase == TouchPhase::Started {
-            // AppKit can emit both MayBegin and Began. Keep the first nonzero sample.
-            let s = Swipe::new(generation, owner.to_owned());
-            if self.active().swipe.is_none() {
-                self.swipe_frame(window, cx);
+        let Some((owner, bindings)) = self
+            .swipe_bindings()
+            .filter(|_| !modified && window.is_window_active())
+        else {
+            if let Some(s) = previous {
+                self.finish_swipe(s.generation, cx);
+                return !modified;
             }
-            s
-        } else {
-            let Some(s) = self.active_mut().swipe.take() else {
-                // AppKit sends an unphased Moved tail after Ended. It must not
-                // start a second page or adjust the new episode's volume.
-                return platform::UNPHASED_SCROLL_TAIL;
-            };
-            s
+            return false;
         };
-        if generation != s.generation
-            || self
-                .plugins()
-                .viewport_gestures()
-                .is_none_or(|(pid, _)| pid != s.owner)
-        {
-            if generation == s.generation {
-                self.pan_swipe(0, 0.);
+        let (phase, sign) = platform::trackpad_phase(ev.touch_phase);
+        let mut s = match previous {
+            Some(s) if s.continues(generation, owner, phase) => s,
+            _ if phase == TouchPhase::Started => Swipe::new(generation, owner.to_owned()),
+            Some(s) => {
+                self.finish_swipe(s.generation, cx);
+                return true;
             }
-            self.notify_ui(cx);
-            return true;
-        }
-        let gesture = s.sample([
-            f64::from(f32::from(delta.x)) * sign,
-            f64::from(f32::from(delta.y)) * sign,
-        ]);
+            // A macOS momentum tail must not change the next episode's volume.
+            None => return platform::UNPHASED_SCROLL_TAIL,
+        };
+        let gesture = s.sample(
+            phase,
+            [
+                f64::from(f32::from(delta.x)) * sign,
+                f64::from(f32::from(delta.y)) * sign,
+            ],
+        );
         let axis = s.axis.unwrap_or(1);
         let extent = self.image_geometry().0[axis].max(1.);
-        let command = gesture.and_then(|g| self.gesture_command(g));
-        if let Some((_, id)) = &command {
+        let command = gesture.and_then(|g| bindings.get(&g));
+        if let Some(id) = command {
             s.offset = s.delta[axis].clamp(-extent, extent);
             let neighbor = (axis == 1)
                 .then(|| self.plugins().gesture_neighbor(s.offset < 0.))
                 .flatten();
             s.cover = neighbor.and_then(|i| self.plugin_playback_cover(Some(i)));
-            s.title = neighbor
+            let title = neighbor
                 .and_then(|i| self.plugins().playlist().get(i))
-                .map(|row| row.title.clone())
+                .map(|row| &row.title)
                 .or_else(|| {
                     self.plugins()
                         .window()
                         .commands()
                         .into_iter()
                         .find(|(pid, _, c)| *pid == s.owner && c.id == *id)
-                        .map(|(_, _, c)| c.title.clone())
-                })
-                .unwrap_or_default();
+                        .map(|(_, _, c)| &c.title)
+                });
+            if let Some(title) = title {
+                s.title.clone_from(title);
+            } else {
+                s.title.clear();
+            }
         } else {
             s.offset = 0.;
         }
@@ -204,22 +212,29 @@ impl WindowShell {
                 commit,
                 ready: None,
             });
-            if commit && let Some((pid, id)) = command {
-                self.invoke_plugin_command(&pid, &id, window, cx);
+            if commit && let Some(id) = command.cloned() {
+                self.invoke_plugin_command(&s.owner, &id, window, cx);
             }
         }
         if generation == self.playback().load_generation() {
             self.pan_swipe(axis, s.offset);
         }
         self.active_mut().swipe = Some(s);
+        self.swipe_frame(window, cx);
         self.notify_ui(cx);
         true
     }
 
-    fn swipe_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn swipe_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Cancellation and a fresh gesture can share a queued frame. GPUI 0.3
+        // request_animation_frame requires an active render view, absent in scroll callbacks.
+        if std::mem::replace(&mut self.active_mut().swipe_frame_pending, true) {
+            return;
+        }
         let weak = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = weak.update(cx, |shell, cx| {
+                shell.active_mut().swipe_frame_pending = false;
                 let Some(mut s) = shell.active_mut().swipe.take() else {
                     return;
                 };
@@ -258,32 +273,29 @@ impl WindowShell {
                         || elapsed > 5.
                         || (!changed && elapsed > 0.65 && !shell.media_load_pending())
                         || view.is_failed();
-                    if !changed && elapsed < SNAP {
+                    if !done && !changed && elapsed < SNAP {
                         shell.pan_swipe(axis, s.offset);
                     }
                 } else {
                     done |= changed
-                        || !shell.gestures_enabled()
+                        || shell.swipe_bindings().is_none_or(|(pid, _)| pid != s.owner)
                         || s.last.elapsed() > Duration::from_millis(800);
                 }
                 if done {
-                    if !changed {
-                        shell.pan_swipe(axis, 0.);
-                    }
+                    shell.finish_swipe(s.generation, cx);
                 } else {
+                    if s.release.is_some() {
+                        shell.notify_ui(cx);
+                    }
                     shell.active_mut().swipe = Some(s);
                     shell.swipe_frame(window, cx);
                 }
-                shell.notify_ui(cx);
             });
         });
-        window.request_animation_frame();
     }
 
     pub(super) fn swipe_preview(&self, t: ThemeTokens) -> Option<Div> {
-        if self.gestures_enabled()
-            && let Some((_, bindings)) = self.plugins().viewport_gestures()
-        {
+        if let Some((_, bindings)) = self.swipe_bindings() {
             for (gesture, next) in [(Gesture::SwipeUp, true), (Gesture::SwipeDown, false)] {
                 if bindings.contains_key(&gesture)
                     && let Some(i) = self.plugins().gesture_neighbor(next)
@@ -342,23 +354,51 @@ impl WindowShell {
 mod tests {
     use super::*;
     #[test]
+    fn repeated_start_keeps_the_first_sample_only_for_the_same_contact() {
+        let mut s = Swipe::new(1, "a".into());
+        s.sample(TouchPhase::Started, [0., -25.]);
+        assert!(s.continues(1, "a", TouchPhase::Started));
+        assert!(!s.continues(2, "a", TouchPhase::Started));
+        assert!(!s.continues(1, "b", TouchPhase::Started));
+        s.sample(TouchPhase::Started, [0., -20.]);
+        s.sample(TouchPhase::Moved, [0., -30.]);
+        assert!(s.threshold(600.));
+        assert!(!s.continues(1, "a", TouchPhase::Started));
+    }
+
+    #[test]
     fn swipe_axis_threshold_reversal_and_inertia() {
         let mut s = Swipe::new(1, "test".into());
-        assert_eq!(s.sample([5., -5.]), None);
-        assert_eq!(s.sample([1., -20.]), Some(Gesture::SwipeUp));
+        assert_eq!(s.sample(TouchPhase::Moved, [5., -5.]), None);
+        assert_eq!(
+            s.sample(TouchPhase::Moved, [1., -20.]),
+            Some(Gesture::SwipeUp)
+        );
         assert!(!s.threshold(600.));
-        assert_eq!(s.sample([150., -80.]), Some(Gesture::SwipeUp));
+        assert_eq!(
+            s.sample(TouchPhase::Moved, [150., -80.]),
+            Some(Gesture::SwipeUp)
+        );
         assert!(s.threshold(600.));
-        assert_eq!(s.sample([0., 200.]), Some(Gesture::SwipeDown));
+        assert_eq!(
+            s.sample(TouchPhase::Moved, [0., 200.]),
+            Some(Gesture::SwipeDown)
+        );
         s.release = Some(Release {
             at: Instant::now(),
             from: 95.,
             commit: true,
             ready: None,
         });
-        assert_eq!(s.sample([0., 200.]), None);
+        assert_eq!(s.sample(TouchPhase::Moved, [0., 200.]), None);
         let mut h = Swipe::new(1, "test".into());
-        assert_eq!(h.sample([-60., 1.]), Some(Gesture::SwipeLeft));
-        assert_eq!(h.sample([150., 1.]), Some(Gesture::SwipeRight));
+        assert_eq!(
+            h.sample(TouchPhase::Moved, [-60., 1.]),
+            Some(Gesture::SwipeLeft)
+        );
+        assert_eq!(
+            h.sample(TouchPhase::Moved, [150., 1.]),
+            Some(Gesture::SwipeRight)
+        );
     }
 }

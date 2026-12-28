@@ -43,7 +43,7 @@ pub(in crate::ui) fn source_icon_for_name(name: Option<&str>) -> Icon {
 pub(in crate::ui) struct PluginUiState {
     pub(super) window_hidden: bool,
     pub(in crate::ui) content: super::plugin_ui::content::State,
-    pub(super) view_timers: BTreeMap<ViewTimerSlot, ((String, u32), gpui::Task<()>)>,
+    view_timers: BTreeMap<u64, (Rc<ViewTimerSlot>, gpui::Task<()>)>,
     pub(in crate::ui) browse_timeouts: BTreeMap<iris_api::v2::Id, gpui::Task<()>>,
     pub(in crate::ui) resolve_timeout: Option<gpui::Task<()>>,
     pub(in crate::ui) inline_form_timeout: Option<gpui::Task<()>>,
@@ -109,26 +109,20 @@ impl PluginUiState {
     }
 }
 
-pub(super) fn desired_view_timers_for_ui(
-    modal_timer: Option<(String, String, u32)>,
-    sidebar_timers: Vec<(String, String, u32)>,
+fn desired_view_timers_for_ui(
+    modal_timer: Option<ViewTimerSlot>,
+    sidebar_timers: Vec<ViewTimerSlot>,
     visible_provider: Option<&str>,
-) -> BTreeMap<ViewTimerSlot, (String, u32)> {
-    let mut out = BTreeMap::new();
-    if let Some((pid, action_id, interval_ms)) = modal_timer {
-        out.insert(ViewTimerSlot::Modal(pid), (action_id, interval_ms));
-    }
-    for (pid, action_id, interval_ms) in sidebar_timers {
-        if Some(pid.as_str()) == visible_provider {
-            out.insert(ViewTimerSlot::Sidebar(pid), (action_id, interval_ms));
-        }
-    }
-    out
-}
-
-#[inline]
-fn view_timer_spec_is_current(current: Option<&(String, u32)>, expected: &(String, u32)) -> bool {
-    current == Some(expected)
+) -> BTreeMap<u64, ViewTimerSlot> {
+    modal_timer
+        .into_iter()
+        .chain(
+            sidebar_timers
+                .into_iter()
+                .filter(|timer| Some(timer.plugin_id.as_str()) == visible_provider),
+        )
+        .map(|timer| (timer.session, timer))
+        .collect()
 }
 
 impl WindowShell {
@@ -149,11 +143,21 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(in crate::ui) fn is_plugin_section_collapsed(
+    /// Rendering and keyboard focus must agree on which sections are expanded.
+    pub(in crate::ui) fn plugin_section_toggle(
         &self,
-        section_key: &str,
-        default_collapsed: bool,
-    ) -> bool {
+        pid: &str,
+        index: usize,
+        section: &iris_api::SidebarSection,
+    ) -> Option<(String, bool)> {
+        section.collapsible.then(|| {
+            let key = format!("{}:{pid}:{index}:{}", pid.len(), section.heading);
+            let collapsed = self.is_plugin_section_collapsed(&key, section.collapsed);
+            (key, collapsed)
+        })
+    }
+
+    fn is_plugin_section_collapsed(&self, section_key: &str, default_collapsed: bool) -> bool {
         self.plugin_ui
             .section_collapsed
             .get(section_key)
@@ -233,7 +237,7 @@ impl WindowShell {
             .or_else(|| self.workbench_content_provider().map(str::to_owned))
     }
 
-    fn desired_view_timers(&self) -> BTreeMap<ViewTimerSlot, (String, u32)> {
+    fn desired_view_timers(&self) -> BTreeMap<u64, ViewTimerSlot> {
         let visible_provider = self.displayed_panel_provider();
         let modal_timer = self.plugins().active_modal_timer();
         let sidebar_timers = if visible_provider.is_some() {
@@ -248,44 +252,37 @@ impl WindowShell {
         let desired = self.desired_view_timers();
         self.plugin_ui
             .view_timers
-            .retain(|slot, (spec, _)| desired.get(slot) == Some(spec));
-        for (slot, (act, interval_ms)) in desired {
+            .retain(|slot, (timer, _)| desired.get(slot) == Some(timer.as_ref()));
+        for (slot, timer) in desired {
             if self.plugin_ui.view_timers.contains_key(&slot) {
                 continue;
             }
-            let pid = match &slot {
-                ViewTimerSlot::Modal(p) | ViewTimerSlot::Sidebar(p) => p.clone(),
-            };
-            let expected_slot = slot.clone();
-            let expected_spec = (act.clone(), interval_ms);
-            let interval = Duration::from_millis(u64::from(interval_ms));
+            let interval = Duration::from_millis(u64::from(timer.interval_ms));
+            let timer = Rc::new(timer);
+            let expected = Rc::clone(&timer);
             let task = cx.spawn(async move |this, cx| {
                 let executor = cx.background_executor().clone();
                 run_view_timer(
                     || executor.timer(interval),
                     || {
                         this.update(cx, |this, cx| {
-                            if this.desired_view_timers().get(&expected_slot)
-                                != Some(&expected_spec)
+                            // A queued callback cannot fire or remove a replacement task,
+                            // even when the new controller declares the same action and period.
+                            if this
+                                .plugin_ui
+                                .view_timers
+                                .get(&slot)
+                                .is_none_or(|(active, _)| !Rc::ptr_eq(active, &expected))
                             {
-                                // A dropped task may already have one callback queued. Only
-                                // remove the slot if it still owns this exact specification,
-                                // otherwise a newer timer installed in the same slot would be
-                                // deleted by the stale callback.
-                                let owns_slot =
-                                    this.plugin_ui.view_timers.get(&expected_slot).is_some_and(
-                                        |(spec, _)| {
-                                            view_timer_spec_is_current(Some(spec), &expected_spec)
-                                        },
-                                    );
-                                if owns_slot {
-                                    this.plugin_ui.view_timers.remove(&expected_slot);
-                                }
+                                return false;
+                            }
+                            if this.desired_view_timers().get(&slot) != Some(expected.as_ref()) {
+                                this.plugin_ui.view_timers.remove(&slot);
                                 return false;
                             }
                             let out = this.app.fire_view_timer_tick(
-                                &pid,
-                                &expected_spec.0,
+                                &expected.plugin_id,
+                                &expected.action_id,
                                 Instant::now(),
                             );
                             this.apply_plugin_outcome(out, None, cx);
@@ -296,51 +293,53 @@ impl WindowShell {
                 )
                 .await;
             });
-            self.plugin_ui
-                .view_timers
-                .insert(slot, ((act, interval_ms), task));
+            self.plugin_ui.view_timers.insert(slot, (timer, task));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PluginUiState, desired_view_timers_for_ui, section_key_owner, view_timer_spec_is_current,
-    };
+    use super::{PluginUiState, desired_view_timers_for_ui, section_key_owner};
     use iris_app::ViewTimerSlot;
+
+    fn timer(session: u64, plugin: &str, action: &str, interval_ms: u32) -> ViewTimerSlot {
+        ViewTimerSlot {
+            session,
+            plugin_id: plugin.into(),
+            action_id: action.into(),
+            interval_ms,
+        }
+    }
 
     #[test]
     fn only_the_displayed_provider_runs_a_panel_timer() {
-        let modal = Some(("plugin.a".to_owned(), "poll_qr".to_owned(), 250));
-        let panels = vec![
-            ("plugin.a".to_owned(), "tick_a".to_owned(), 2_000),
-            ("plugin.b".to_owned(), "tick_b".to_owned(), 250),
-        ];
-
-        let hidden = desired_view_timers_for_ui(modal.clone(), panels.clone(), None);
+        let modal = timer(1, "plugin.a", "poll_qr", 250);
+        let panel = timer(3, "plugin.b", "tick_b", 250);
+        let panels = vec![timer(2, "plugin.a", "tick_a", 2_000), panel.clone()];
+        let hidden = desired_view_timers_for_ui(Some(modal.clone()), panels.clone(), None);
         assert_eq!(hidden.len(), 1);
-        assert_eq!(
-            hidden.get(&ViewTimerSlot::Modal("plugin.a".into())),
-            Some(&("poll_qr".to_owned(), 250))
-        );
-
-        let visible = desired_view_timers_for_ui(modal, panels, Some("plugin.b"));
+        assert_eq!(hidden.get(&1), Some(&modal));
+        let visible = desired_view_timers_for_ui(Some(modal), panels, Some("plugin.b"));
         assert_eq!(visible.len(), 2);
-        assert!(!visible.contains_key(&ViewTimerSlot::Sidebar("plugin.a".into())));
-        assert_eq!(
-            visible.get(&ViewTimerSlot::Sidebar("plugin.b".into())),
-            Some(&("tick_b".to_owned(), 250))
-        );
+        assert!(!visible.contains_key(&2));
+        assert_eq!(visible.get(&3), Some(&panel));
     }
 
     #[test]
     fn stale_timer_callback_cannot_claim_a_replaced_slot() {
-        let old = ("tick-old".to_owned(), 250);
-        let new = ("tick-new".to_owned(), 500);
-        assert!(view_timer_spec_is_current(Some(&old), &old));
-        assert!(!view_timer_spec_is_current(Some(&new), &old));
-        assert!(!view_timer_spec_is_current(None, &old));
+        let old = timer(1, "plugin.a", "tick-old", 250);
+        let changed = timer(1, "plugin.a", "tick-new", 500);
+        let replacement = timer(2, "plugin.a", "tick-old", 250);
+        let accepts = |expected: &ViewTimerSlot, active| {
+            desired_view_timers_for_ui(active, vec![], None).get(&expected.session)
+                == Some(expected)
+        };
+        assert!(accepts(&old, Some(old.clone())));
+        assert!(!accepts(&old, Some(changed)));
+        assert!(!accepts(&old, Some(replacement.clone())));
+        assert!(accepts(&replacement, Some(replacement.clone())));
+        assert!(!accepts(&old, None));
     }
 
     #[test]

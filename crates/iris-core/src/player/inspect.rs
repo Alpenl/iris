@@ -1,7 +1,10 @@
 //! Media stats, pure playback snapshot queries, audio device enumeration, and JSON
 //! track/chapter parsers for [`Session`].
 
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::library::Kind;
 use crate::media_uri::MediaUri;
@@ -17,27 +20,188 @@ const MAX_MPV_JSON_BYTES: usize = 1 << 20;
 /// device cannot retain the entire JSON budget in UI state.
 const MAX_METADATA_FIELD_BYTES: usize = 4 * 1024;
 
-fn bounded_metadata_string(raw: &str) -> String {
-    if has_forbidden_metadata_char(raw) {
+fn bounded_metadata_string<'a>(value: impl Into<Cow<'a, str>>) -> String {
+    let raw = value.into();
+    if crate::text::has_control_or_bidi(&raw) {
         return String::new();
     }
     if raw.len() <= MAX_METADATA_FIELD_BYTES {
-        return raw.to_owned();
+        return raw.into_owned();
     }
     raw[..raw.floor_char_boundary(MAX_METADATA_FIELD_BYTES)].to_owned()
 }
 
-fn has_forbidden_metadata_char(raw: &str) -> bool {
-    crate::text::has_control_or_bidi(raw)
+// The mpv tables are flat. Keep only the scalar fields we consume and let
+// bounded_json validate skipped values without constructing their subtrees.
+#[derive(Default)]
+enum Field<T = IgnoredAny> {
+    #[default]
+    Missing,
+    // Nested objects in scalar fields deserialize to IgnoredAny.
+    Object(T),
+    Text(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
 }
 
-fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
-    if raw.len() > MAX_MPV_JSON_BYTES {
-        return None;
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Field<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self::Missing)
     }
-    let value: serde_json::Value =
-        crate::bounded_json::decode(raw.as_bytes(), MAX_MPV_JSON_BYTES).ok()?;
-    value.as_array().cloned()
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Field<T> {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("mpv field or row")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self, A::Error> {
+        T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Self::Object)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self, A::Error> {
+        IgnoredAny.visit_seq(seq).map(|_| Self::Missing)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Self, E> {
+        Ok(Self::Bool(v))
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(Self::Missing)
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self, E> {
+        Ok(Self::Text(v.to_owned()))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self, E> {
+        Ok(Self::Int(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self, E> {
+        // Larger unsigned values are valid times, never valid track ids.
+        Ok(i64::try_from(v).map_or(Self::Float(v as f64), Self::Int))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self, E> {
+        Ok(Self::Float(v))
+    }
+}
+
+impl Field {
+    fn number(self) -> Option<f64> {
+        match self {
+            Self::Int(value) => Some(value as f64),
+            Self::Float(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn into_string(self) -> String {
+        if let Self::Text(s) = self {
+            s
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[derive(Default)]
+struct MpvData<T>(T);
+
+impl<'de, T: Default + Visitor<'de, Value = T>> Deserialize<'de> for MpvData<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(T::default()).map(Self)
+    }
+}
+
+fn read_mpv<T: Default + for<'de> Visitor<'de, Value = T>>(raw: &str) -> T {
+    crate::bounded_json::decode::<MpvData<T>>(raw.as_bytes(), MAX_MPV_JSON_BYTES)
+        .unwrap_or_default()
+        .0
+}
+
+const MENU_ROWS: usize = 64;
+const NATIVE_TRACK_ROWS: usize = 1024;
+
+// The cap applies to raw slots, including invalid or non-object rows.
+fn read_rows<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
+    mut seq: A,
+    limit: usize,
+    mut push: impl FnMut(usize, T),
+) -> Result<usize, A::Error> {
+    for slot in 0..limit {
+        match seq.next_element::<Field<T>>()? {
+            Some(Field::Object(row)) => push(slot, row),
+            Some(_) => {}
+            None => return Ok(slot),
+        }
+    }
+    IgnoredAny.visit_seq(seq)?;
+    Ok(limit)
+}
+
+#[derive(Default)]
+struct FirstRows<T, const LIMIT: usize>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>, const LIMIT: usize> Visitor<'de> for FirstRows<T, LIMIT> {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("mpv array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, seq: A) -> Result<Self, A::Error> {
+        read_rows(seq, LIMIT, |_, row| self.0.push(row))?;
+        Ok(self)
+    }
+}
+
+#[derive(Default)]
+struct ChapterList {
+    chapters: Vec<Chapter>,
+    native_slots: Option<Vec<usize>>,
+}
+
+impl<'de> Visitor<'de> for ChapterList {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("mpv chapter list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self, A::Error> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Row {
+            time: Field,
+            title: Field,
+        }
+        for slot in 0.. {
+            let Some(item) = seq.next_element::<Field<Row>>()? else {
+                break;
+            };
+            if let Field::Object(row) = item
+                && let Some(time) = row.time.number()
+                && time.is_finite()
+                && time >= 0.
+                && self.chapters.last().is_none_or(|prev| time >= prev.time)
+            {
+                if let Some(slots) = &mut self.native_slots {
+                    slots.push(slot);
+                }
+                let title = row.title.into_string();
+                let title = if title.trim().len() == title.len() {
+                    bounded_metadata_string(title)
+                } else {
+                    bounded_metadata_string(title.trim())
+                };
+                self.chapters.push(Chapter { time, title });
+            } else {
+                // Before the first invalid row, visible and native slots coincide.
+                self.native_slots.get_or_insert_with(|| (0..slot).collect());
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// Pure-data query snapshot of [`Session`] state and raw identity metadata,
@@ -584,21 +748,17 @@ impl Session {
             .collect()
     }
 
+    /// Native choices for playback actions, including tracks beyond the menu cap.
+    pub fn available_tracks(&self, kind: TrackKind) -> impl Iterator<Item = &Track> {
+        self.machine.available_tracks(kind)
+    }
+
     pub fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
-        self.machine
-            .state
-            .tracks
-            .iter()
-            .find(|t| t.kind == kind && t.selected)
+        self.available_tracks(kind).find(|track| track.selected)
     }
 
     pub fn chapter_index_at(&self, time: f64) -> Option<(usize, &Chapter)> {
-        self.machine
-            .state
-            .chapters
-            .iter()
-            .enumerate()
-            .rfind(|(_, c)| c.time <= time + 0.05)
+        self.machine.state.chapter_index_at(time)
     }
 
     /// Queries a fixed read-only set of backend properties for headless verification.
@@ -673,60 +833,26 @@ impl Session {
                 ..Default::default()
             };
         }
-        let prop_str = |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
-        let prop_non_empty = |name: &str| {
-            self.mpv
-                .get_property_string(name)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        };
-        let prop_f64 = |name: &str| {
-            self.mpv
-                .get_property_f64(name)
-                .ok()
-                .filter(|v| v.is_finite())
-        };
-        let prop_pos_f64 = |name: &str| prop_f64(name).filter(|v| *v > 0.0);
-        let prop_i64 = |name: &str| {
-            self.mpv
-                .get_property_string(name)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-        };
-        let (w, h) = self.source_pixel_size();
-        MediaStats {
+        let mut stats = MediaStats {
             file_name,
             file_size,
-            file_format: prop_str("file-format"),
-            resolution: (w > 0 && h > 0).then_some((w, h)),
-            video_codec: prop_non_empty("video-format")
-                .or_else(|| prop_non_empty("video-codec"))
-                .unwrap_or_default(),
-            video_fps: prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps")),
-            video_stream_bitrate: prop_pos_f64("current-tracks/video/demux-bitrate"),
-            video_bitrate: prop_pos_f64("video-bitrate"),
-            pixel_format: prop_str("video-params/pixelformat"),
-            video_primaries: prop_str("video-params/primaries"),
-            video_gamma: prop_str("video-params/gamma"),
-            video_sig_peak: prop_f64("video-params/sig-peak"),
-            video_colormatrix: prop_str("video-params/colormatrix"),
-            hwdec: self.machine.state.hwdec.clone(),
-            dropped_frames: prop_i64("frame-drop-count"),
-            decoder_dropped_frames: prop_i64("decoder-frame-drop-count"),
-            audio_codec: prop_str("audio-codec-name"),
-            audio_channels: prop_str("audio-params/channels"),
-            audio_sample_rate: prop_i64("audio-params/samplerate"),
-            audio_bitrate: prop_pos_f64("audio-bitrate"),
             photo_colour: self.machine.state.photo_colour,
             photo_exif: self.machine.state.photo_exif.clone(),
-        }
+            ..Default::default()
+        };
+        self.read_metrics(&mut stats, true);
+        stats
     }
 
     /// Refreshes only the live-changing playback metrics on an existing `MediaStats` snapshot.
     pub fn refresh_dynamic_stats(&self, stats: &mut MediaStats) {
-        if self.is_native_photo() {
-            return;
+        if !self.is_native_photo() {
+            self.read_metrics(stats, false);
         }
+    }
+
+    fn read_metrics(&self, stats: &mut MediaStats, full: bool) {
+        let prop_str = |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
         let prop_f64 = |name: &str| {
             self.mpv
                 .get_property_f64(name)
@@ -743,38 +869,37 @@ impl Session {
         let (w, h) = self.source_pixel_size();
         stats.resolution = (w > 0 && h > 0).then_some((w, h));
         stats.hwdec.clone_from(&self.machine.state.hwdec);
-        match self.kind() {
-            Some(Kind::Video) => {
-                stats.video_fps =
-                    prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps"));
-                if stats.video_codec.is_empty() {
-                    stats.video_codec = self
-                        .mpv
-                        .get_property_string("video-format")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| self.mpv.get_property_string("video-codec").ok())
-                        .unwrap_or_default();
-                }
-                if stats.video_stream_bitrate.is_none() {
-                    stats.video_stream_bitrate = prop_pos_f64("current-tracks/video/demux-bitrate");
-                }
-                stats.video_bitrate = prop_pos_f64("video-bitrate");
-                stats.dropped_frames = prop_i64("frame-drop-count");
-                stats.decoder_dropped_frames = prop_i64("decoder-frame-drop-count");
-                if stats.video_primaries.is_empty() && stats.video_gamma.is_empty() {
-                    let prop_str =
-                        |name: &str| self.mpv.get_property_string(name).unwrap_or_default();
-                    stats.video_primaries = prop_str("video-params/primaries");
-                    stats.video_gamma = prop_str("video-params/gamma");
-                    stats.video_sig_peak = prop_f64("video-params/sig-peak");
-                    stats.video_colormatrix = prop_str("video-params/colormatrix");
-                }
+        if full {
+            stats.file_format = prop_str("file-format");
+            stats.pixel_format = prop_str("video-params/pixelformat");
+            stats.audio_codec = prop_str("audio-codec-name");
+            stats.audio_channels = prop_str("audio-params/channels");
+            stats.audio_sample_rate = prop_i64("audio-params/samplerate");
+        }
+        if full || self.kind() == Some(Kind::Audio) {
+            stats.audio_bitrate = prop_pos_f64("audio-bitrate");
+        }
+        if full || self.kind() == Some(Kind::Video) {
+            stats.video_fps = prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps"));
+            if stats.video_codec.is_empty() {
+                stats.video_codec = ["video-format", "video-codec"]
+                    .into_iter()
+                    .map(prop_str)
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or_default();
             }
-            Some(Kind::Audio) => {
-                stats.audio_bitrate = prop_pos_f64("audio-bitrate");
+            if stats.video_stream_bitrate.is_none() {
+                stats.video_stream_bitrate = prop_pos_f64("current-tracks/video/demux-bitrate");
             }
-            _ => {}
+            stats.video_bitrate = prop_pos_f64("video-bitrate");
+            stats.dropped_frames = prop_i64("frame-drop-count");
+            stats.decoder_dropped_frames = prop_i64("decoder-frame-drop-count");
+            if stats.video_primaries.is_empty() && stats.video_gamma.is_empty() {
+                stats.video_primaries = prop_str("video-params/primaries");
+                stats.video_gamma = prop_str("video-params/gamma");
+                stats.video_sig_peak = prop_f64("video-params/sig-peak");
+                stats.video_colormatrix = prop_str("video-params/colormatrix");
+            }
         }
     }
 
@@ -804,14 +929,17 @@ impl Session {
         if self.enhancements.timeline_owner.is_some() {
             return;
         }
-        self.machine.state.chapters = self
+        (
+            self.machine.state.chapters,
+            self.machine.native_chapter_slots,
+        ) = self
             .mpv
             .get_property_string("chapter-list")
             .map(|raw| parse_chapter_list_json(&raw))
             .unwrap_or_default();
         // Revoking a plugin timeline or losing a chapter event leaves no
         // further notification while paused. Restore the native index too.
-        self.machine.state.current_chapter = if self.machine.state.chapters.is_empty() {
+        let slot = if self.machine.state.chapters.is_empty() {
             -1
         } else {
             self.mpv
@@ -819,8 +947,8 @@ impl Session {
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(-1)
-                .max(-1)
         };
+        self.machine.observe_native_chapter(slot);
     }
 
     pub(super) fn refresh_tags(&mut self) {
@@ -832,11 +960,14 @@ impl Session {
     }
 
     pub(super) fn refresh_tracks(&mut self) {
-        let Ok(raw) = self.mpv.get_property_string("track-list") else {
-            self.machine.state.tracks.clear();
-            return;
-        };
-        self.machine.state.tracks = parse_track_list_json(&raw);
+        let list = self
+            .mpv
+            .get_property_string("track-list")
+            .map(|raw| read_mpv::<TrackList>(&raw))
+            .unwrap_or_default();
+        self.machine.state.tracks = list.tracks;
+        self.machine.extra_tracks = list.extra;
+        self.machine.tracks_complete = list.complete;
         let ops = self.machine.resolve_pending_external_subtitles();
         if !ops.is_empty()
             && let Err(err) = self.run_ops(ops)
@@ -910,79 +1041,137 @@ fn valid_external_filename(path: &str) -> bool {
     path.len() <= max_bytes
 }
 
-pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
-    let Some(items) = parse_mpv_json_array(raw) else {
-        return Vec::new();
-    };
-    let mut tracks = Vec::with_capacity(items.len().min(64));
-    for item in items.iter().take(64) {
-        let Some(obj) = item.as_object() else {
-            continue;
+// Attachment lookup needs only the id, kind and filename. Suppress
+// allocation of display metadata there without a second track schema.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct TrackRow<Details = Field> {
+    id: Field,
+    #[serde(rename = "type")]
+    kind: Field,
+    title: Details,
+    lang: Details,
+    codec: Details,
+    external: Details,
+    external_filename: Field,
+    selected: Details,
+    main_selection: Details,
+}
+
+impl<Details> TrackRow<Details> {
+    fn identity(&self) -> Option<(i64, TrackKind)> {
+        let (Field::Int(id @ 1..), Field::Text(kind)) = (&self.id, &self.kind) else {
+            return None;
         };
-        let kind = match obj.get("type").and_then(|v| v.as_str()) {
-            Some("audio") => TrackKind::Audio,
-            Some("sub") => TrackKind::Sub,
-            _ => continue,
+        let kind = match kind.as_str() {
+            "audio" => TrackKind::Audio,
+            "sub" => TrackKind::Sub,
+            _ => return None,
         };
-        let Some(id) = obj.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
-            // Track commands address mpv tracks by this id. Inventing an id for
-            // malformed metadata can target a different track after selection.
-            continue;
-        };
-        let str_field = |k: &str| {
-            obj.get(k)
-                .and_then(|v| v.as_str())
-                .map(bounded_metadata_string)
-                .unwrap_or_default()
-        };
-        let bool_field = |k: &str| obj.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-        let codec = str_field("codec");
-        let external = bool_field("external");
-        let external_path = obj
-            .get("external-filename")
-            .and_then(|v| v.as_str())
-            .filter(|s| valid_external_filename(s))
-            .map(str::to_owned);
-        let is_text_codec = kind == TrackKind::Sub
-            && is_text_subtitle_codec(&codec, external, external_path.as_deref());
-        // mpv reports `"selected": true` for both `sid` (`"main-selection": 0`)
-        // and `secondary-sid` (`"main-selection": 1`). `Track.selected` tracks
-        // only the primary slot; secondary selection lives in `state.secondary_sub`.
-        let is_primary_selection = obj
-            .get("main-selection")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            == 0;
-        tracks.push(Track {
-            id,
-            kind,
-            title: str_field("title"),
-            lang: str_field("lang"),
-            codec,
-            selected: bool_field("selected") && (kind != TrackKind::Sub || is_primary_selection),
-            external,
-            external_path,
-            is_text_codec,
-        });
+        Some((*id, kind))
     }
-    tracks
+}
+
+pub(super) fn native_track_ids(raw: &str) -> impl Iterator<Item = (String, bool, i64)> {
+    read_mpv::<FirstRows<TrackRow<IgnoredAny>, NATIVE_TRACK_ROWS>>(raw)
+        .0
+        .into_iter()
+        .filter_map(|row| {
+            let (id, kind) = row.identity()?;
+            let Field::Text(path) = row.external_filename else {
+                return None;
+            };
+            (!path.is_empty()
+                && path.len() <= MAX_EXTERNAL_TRACK_URL_BYTES
+                && !has_forbidden_external_track_url_char(&path))
+            .then_some((path, kind == TrackKind::Audio, id))
+        })
+}
+
+#[derive(Default)]
+struct TrackList {
+    tracks: Vec<Track>,
+    extra: Vec<Track>,
+    complete: bool,
+}
+
+impl<'de> Visitor<'de> for TrackList {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("mpv track list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, seq: A) -> Result<Self, A::Error> {
+        let slots = read_rows(seq, NATIVE_TRACK_ROWS, |slot, row: TrackRow| {
+            let Some((id, kind)) = row.identity() else {
+                return;
+            };
+            let destination = if slot < MENU_ROWS {
+                &mut self.tracks
+            } else {
+                &mut self.extra
+            };
+            let codec = bounded_metadata_string(row.codec.into_string());
+            let external = matches!(row.external, Field::Bool(true));
+            let external_path = match row.external_filename {
+                Field::Text(path) if valid_external_filename(&path) => Some(path),
+                _ => None,
+            };
+            let is_text_codec = kind == TrackKind::Sub
+                && is_text_subtitle_codec(&codec, external, external_path.as_deref());
+            // mpv sets selected for both sid and secondary-sid; only primary
+            // selection belongs here. Secondary lives in state.secondary_sub.
+            let secondary =
+                kind == TrackKind::Sub && matches!(row.main_selection, Field::Int(n) if n != 0);
+            destination.push(Track {
+                id,
+                kind,
+                title: bounded_metadata_string(row.title.into_string()),
+                lang: bounded_metadata_string(row.lang.into_string()),
+                codec,
+                selected: matches!(row.selected, Field::Bool(true)) && !secondary,
+                external,
+                external_path,
+                is_text_codec,
+            });
+        })?;
+        self.complete = slots <= MENU_ROWS;
+        Ok(self)
+    }
 }
 
 pub(super) fn parse_tags_json(raw: &str) -> MediaTags {
-    let Ok(serde_json::Value::Object(raw)) =
-        crate::bounded_json::decode(raw.as_bytes(), MAX_MPV_JSON_BYTES)
-    else {
-        return MediaTags::default();
-    };
+    // Retain the same ordering as a JSON object when aliases differ only in case.
+    #[derive(Default)]
+    struct Tags(serde_json::Map<String, serde_json::Value>);
+
+    impl<'de> Visitor<'de> for Tags {
+        type Value = Self;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("mpv metadata")
+        }
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+            while let Some((key, field)) = map.next_entry::<String, Field>()? {
+                if let Field::Text(value) = field {
+                    self.0.insert(key, value.into());
+                }
+            }
+            Ok(self)
+        }
+    }
+    let Tags(raw) = read_mpv(raw);
     // Demuxers keep the case used by the file, and ID3 lyrics carry a language suffix.
     let find = |wanted: &str| {
         raw.iter().find_map(|(key, value)| {
-            let key = key.to_ascii_lowercase();
-            let matches = key == wanted || (wanted == "lyrics" && key.starts_with("lyrics-"));
-            value
-                .as_str()
-                .map(str::trim)
-                .filter(|value| matches && !value.is_empty())
+            let matches = key.eq_ignore_ascii_case(wanted)
+                || (wanted == "lyrics"
+                    && key
+                        .as_bytes()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"lyrics-")));
+            let text = value.as_str()?.trim();
+            (matches && !text.is_empty()).then_some(text)
         })
     };
     let text = |keys: &[&str]| {
@@ -1002,39 +1191,9 @@ pub(super) fn parse_tags_json(raw: &str) -> MediaTags {
     }
 }
 
-pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
-    let Some(items) = parse_mpv_json_array(raw) else {
-        return Vec::new();
-    };
-    let mut chapters: Vec<Chapter> = Vec::with_capacity(items.len().min(128));
-    for item in items.iter().take(128) {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(time) = obj
-            .get("time")
-            .and_then(|v| v.as_f64())
-            .filter(|t| t.is_finite() && *t >= 0.)
-        else {
-            // A missing, negative, or non-finite timestamp cannot identify a
-            // chapter safely. Drop the malformed entry instead of turning it
-            // into chapter zero and corrupting chapter navigation.
-            continue;
-        };
-        let title = obj
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .map(bounded_metadata_string)
-            .unwrap_or_default();
-        // mpv reports chapter-list in timeline order. Keep the invariant used
-        // by chapter_index_at even when a malformed backend response is not.
-        if chapters.last().is_some_and(|previous| time < previous.time) {
-            continue;
-        }
-        chapters.push(Chapter { title, time });
-    }
-    chapters
+pub(super) fn parse_chapter_list_json(raw: &str) -> (Arc<[Chapter]>, Vec<usize>) {
+    let list = read_mpv::<ChapterList>(raw);
+    (list.chapters.into(), list.native_slots.unwrap_or_default())
 }
 
 /// mpv always offers `auto`; an empty or unreadable list falls back to it alone.
@@ -1050,33 +1209,34 @@ pub(super) fn audio_devices_or_auto(parsed: Vec<AudioDevice>) -> Vec<AudioDevice
 }
 
 pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
-    let Some(items) = parse_mpv_json_array(raw) else {
-        return Vec::new();
-    };
-    let mut devices = Vec::with_capacity(items.len().min(64));
-    for item in items.iter().take(64) {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if name.trim().is_empty()
-            || has_forbidden_metadata_char(name)
-            || name.len() > MAX_METADATA_FIELD_BYTES
-        {
-            continue;
-        }
-        let name = name.to_owned();
-        let description = obj
-            .get("description")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty() && !has_forbidden_metadata_char(s))
-            .map(bounded_metadata_string)
-            .unwrap_or_else(|| name.clone());
-        devices.push(AudioDevice { name, description });
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Row {
+        name: Field,
+        description: Field,
     }
-    devices
+    read_mpv::<FirstRows<Row, MENU_ROWS>>(raw)
+        .0
+        .into_iter()
+        .filter_map(|row| {
+            let name = row.name.into_string();
+            if name.trim().is_empty()
+                || name.len() > MAX_METADATA_FIELD_BYTES
+                || crate::text::has_control_or_bidi(&name)
+            {
+                return None;
+            }
+            let description = row.description.into_string();
+            let description = if description.trim().is_empty()
+                || crate::text::has_control_or_bidi(&description)
+            {
+                name.clone()
+            } else {
+                bounded_metadata_string(description)
+            };
+            Some(AudioDevice { name, description })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1085,9 +1245,9 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     use super::{
-        MAX_MPV_JSON_BYTES, MediaStats, Session, TrackKind, VideoColorSummary,
+        MAX_MPV_JSON_BYTES, MediaStats, Session, TrackKind, TrackList, VideoColorSummary,
         audio_devices_or_auto, parse_audio_device_list_json, parse_chapter_list_json,
-        parse_tags_json, parse_track_list_json,
+        parse_tags_json, read_mpv,
     };
 
     #[test]
@@ -1172,14 +1332,7 @@ mod tests {
         let mut session = Session::new_headless(true).unwrap();
         let dir = crate::test_util::TestDir::new("native-photo-stats");
         let y4m_path = dir.join("tiny.y4m");
-        std::fs::write(
-            &y4m_path,
-            format!(
-                "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-                "FRAME\nxxxxxx".repeat(20)
-            ),
-        )
-        .unwrap();
+        std::fs::write(&y4m_path, crate::player::fixtures::tiny_y4m(20)).unwrap();
         let mut events = session.events().unwrap();
         session
             .load(&y4m_path, Some(Kind::Video), None, 0.0, false)
@@ -1214,7 +1367,7 @@ mod tests {
 
     #[test]
     fn parses_mpv_track_chapter_and_audio_device_json() {
-        let tracks = parse_track_list_json(
+        let TrackList { tracks, .. } = read_mpv(
             r#"[
                 {"id":1,"type":"video","codec":"h264","selected":true},
                 {"id":1,"type":"audio","lang":"jpn","codec":"aac","selected":true,"external":false},
@@ -1231,10 +1384,11 @@ mod tests {
         assert!(tracks[1].is_text_codec);
         assert!(tracks[1].is_readable_text_subtitle());
 
-        let chapters =
+        let (chapters, native_slots) =
             parse_chapter_list_json(r#"[{"title":"Intro","time":0.0},{"title":"","time":42.5}]"#);
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[1].title, "");
+        assert!(native_slots.is_empty());
 
         let devs = parse_audio_device_list_json(
             r#"[{"name":"auto","description":"Autoselect"},{"name":"dac","description":"USB DAC"}]"#,
@@ -1250,24 +1404,124 @@ mod tests {
     #[test]
     fn mpv_json_parsers_bound_input_and_reject_duplicate_or_deep_values() {
         let oversized = format!("[{{\"name\":\"{}\"}}]", "x".repeat(MAX_MPV_JSON_BYTES));
-        assert!(parse_track_list_json(&oversized).is_empty());
-        assert!(parse_chapter_list_json(&oversized).is_empty());
+        assert!(read_mpv::<TrackList>(&oversized).tracks.is_empty());
+        assert!(parse_chapter_list_json(&oversized).0.is_empty());
         assert!(parse_audio_device_list_json(&oversized).is_empty());
 
-        let duplicate = r#"[{"type":"audio","type":"sub"}]"#;
-        assert!(parse_track_list_json(duplicate).is_empty());
+        // Keep raw slots 0..64 for tracks and devices, and validate even discarded rows.
+        let row = r#"{"type":"audio","id":1,"name":"dac","time":0}"#;
+        let first = format!("{row},{}", "null,".repeat(63));
+        let valid = format!("[{first}{row}]");
+        assert_eq!(read_mpv::<TrackList>(&valid).tracks.len(), 1);
+        assert_eq!(parse_audio_device_list_json(&valid).len(), 1);
+        let (chapters, slots) = parse_chapter_list_json(&valid);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(slots, [0, 64]);
+        for bad in [
+            r#"{"a":[{"x":1,"\u0078":2}]}"#,
+            r#"{"title":{"n":0,"n":2}}"#,
+            "1e400",
+        ] {
+            let raw = format!("[{first}{bad}]");
+            assert!(read_mpv::<TrackList>(&raw).tracks.is_empty());
+            assert!(parse_audio_device_list_json(&raw).is_empty());
+            assert!(parse_chapter_list_json(&raw).0.is_empty());
+        }
 
         let deep = format!(
             "{}0{}",
             "[".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1),
             "]".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1)
         );
-        assert!(parse_chapter_list_json(&deep).is_empty());
+        assert!(parse_chapter_list_json(&deep).0.is_empty());
+    }
+
+    #[test]
+    fn duplicate_chapters_keep_exact_transport_and_hover_tolerance() {
+        let raw = r#"[{"time":1},{"time":2},{"time":2},{"time":3}]"#;
+        let mut state = crate::player::PlaybackState {
+            chapters: parse_chapter_list_json(raw).0,
+            ..Default::default()
+        };
+        for (time, actual, hover) in [
+            (0.5, -1, None),
+            (1.96, 0, Some(2)),
+            (2., 2, Some(2)),
+            (3., 3, Some(3)),
+            (f64::NAN, -1, None),
+        ] {
+            state.time_pos = time;
+            state.update_timeline_chapter();
+            assert_eq!(state.current_chapter, actual);
+            assert_eq!(state.chapter_index_at(time).map(|v| v.0), hover);
+        }
+    }
+
+    #[test]
+    fn mpv_table_fields_do_not_coerce_mixed_json_types() {
+        let raw = r#"[
+            [1],true,42,"s",{"id":1.5,"type":"sub","time":[1]},
+            {"id":18446744073709551615,"type":"audio","time":"0"},
+            {"id":3,"type":"sub","selected":true,"main-selection":1,"external":"true","time":1.25,"title":{}},
+            {"time":2,"title":"  保留  "}
+        ]"#;
+        let TrackList { tracks, .. } = read_mpv(raw);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, 3);
+        assert!(!tracks[0].selected && !tracks[0].external);
+        let (chapters, slots) = parse_chapter_list_json(raw);
+        assert_eq!(slots, [6, 7]);
+        assert_eq!(chapters[0].time, 1.25);
+        assert!(chapters[0].title.is_empty());
+        assert_eq!(chapters[1].title, "保留");
+        assert_eq!(
+            parse_tags_json(r#"{"title":["ignored"],"ARTIST":"ok"}"#)
+                .artist
+                .as_deref(),
+            Some("ok")
+        );
+    }
+
+    #[test]
+    fn absent_track_ids_require_a_complete_table() {
+        for count in [0, 63, 64, 65] {
+            let raw = format!("[{}]", vec![r#"{"type":"video","id":1}"#; count].join(","));
+            let TrackList {
+                tracks, complete, ..
+            } = read_mpv(&raw);
+            assert!(tracks.is_empty());
+            assert_eq!(complete, count <= 64);
+        }
+        assert!(!read_mpv::<TrackList>("invalid").complete);
+    }
+
+    #[test]
+    fn native_tracks_beyond_the_menu_still_have_labels_and_attachment_ids() {
+        let mut rows = vec!["null"; 1025];
+        rows[63] = r#"{"id":1,"type":"audio"}"#;
+        rows[64] = r#"{"id":2,"type":"audio","title":"日本語","lang":"ja","selected":true,"external-filename":"2.wav"}"#;
+        rows[1023] = r#"{"id":7,"type":"sub","selected":true,"main-selection":1,"external":true,"external-filename":"7.srt"}"#;
+        rows[1024] = r#"{"id":8,"type":"sub","external-filename":"8.srt"}"#;
+        let raw = format!("[{}]", rows.join(","));
+        let list = read_mpv::<TrackList>(&raw);
+        assert!(!list.complete);
+        assert_eq!(list.tracks.len(), 1);
+        assert_eq!(list.tracks[0].id, 1);
+        assert_eq!(list.extra.len(), 2);
+        assert!(list.extra[0].selected);
+        assert_eq!(list.extra[0].title, "日本語");
+        assert_eq!(list.extra[0].lang, "ja");
+        assert!(!list.extra[1].selected);
+        assert_eq!(list.extra[1].external_path.as_deref(), Some("7.srt"));
+        assert_eq!(
+            super::native_track_ids(&raw).collect::<Vec<_>>(),
+            [("2.wav".into(), true, 2), ("7.srt".into(), false, 7)]
+        );
     }
 
     #[test]
     fn mpv_metadata_parsers_drop_invalid_timeline_ids_and_bound_fields() {
-        let tracks = parse_track_list_json(&format!(
+        let TrackList { tracks, .. } = read_mpv(&format!(
             r#"[
                 {{"type":"audio","codec":"aac"}},
                 {{"id":0,"type":"audio","codec":"aac"}},
@@ -1291,7 +1545,7 @@ mod tests {
             Some("memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi")
         );
 
-        let chapters = parse_chapter_list_json(
+        let (chapters, native_slots) = parse_chapter_list_json(
             r#"[
                 {"title":"bad","time":-1},
                 {"title":"ok","time":5},
@@ -1304,6 +1558,7 @@ mod tests {
         assert_eq!(chapters[0].title, "ok");
         assert_eq!(chapters[1].title, "later");
         assert_eq!(chapters[1].time, 9.);
+        assert_eq!(native_slots, [1, 4]);
 
         let devices = parse_audio_device_list_json(
             r#"[
@@ -1446,7 +1701,7 @@ mod tests {
 
     #[test]
     fn subtitle_track_readability_distinguishes_text_external_and_bitmap_codecs() {
-        let tracks = parse_track_list_json(
+        let TrackList { tracks, .. } = read_mpv(
             r#"[
                 {"id":1,"type":"audio","codec":"aac","selected":true,"external":false},
                 {"id":2,"type":"sub","codec":"hdmv_pgs_subtitle","selected":false,"external":false},
@@ -1544,7 +1799,7 @@ mod tests {
             }
         ])
         .to_string();
-        let parsed = parse_track_list_json(&payload);
+        let TrackList { tracks: parsed, .. } = read_mpv(&payload);
         assert_eq!(parsed.len(), 3);
         assert!(parsed[0].is_text_codec && parsed[0].is_readable_text_subtitle());
         assert_eq!(parsed[0].external_path.as_deref(), Some(large_vtt.as_str()));
@@ -1766,7 +2021,7 @@ mod tests {
 
     #[test]
     fn parse_track_list_json_distinguishes_primary_and_secondary_subtitle_selections() {
-        let tracks = super::parse_track_list_json(
+        let TrackList { tracks, .. } = read_mpv(
             r#"[
                 {"id": 1, "type": "sub", "title": "Primary", "codec": "subrip", "selected": true, "main-selection": 0},
                 {"id": 2, "type": "sub", "title": "Secondary", "codec": "ass", "selected": true, "main-selection": 1},

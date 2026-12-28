@@ -23,7 +23,6 @@ l10n! {
         exported_file_toast => ("已导出配置备份文件", "Configuration backup exported");
         read_backup_file_failed => ("读取备份文件失败", "Failed to read backup file");
         write_backup_file_failed => ("保存备份文件失败", "Failed to save backup file");
-        open_save_dialog_failed => ("无法打开保存文件对话框", "Could not open save file dialog");
         open_import_dialog_failed => ("无法打开选择文件对话框", "Could not open file picker");
         portable_import_startup_title => ("发现本机已有 Iris 配置", "Existing Iris Configuration Found");
         portable_import_startup_lead => ("发现本机已有 Iris 配置，是否继承到 portable_data 目录？", "Existing Iris configuration was found on this computer. Import it into portable_data?");
@@ -134,6 +133,7 @@ pub(in crate::ui) fn backup_error_message(loc: UiLocale, err: &BackupError) -> S
         BackupError::InvalidBookmarks(_) => loc.pick("备份中的书签内容无效或包含私密链接", "Invalid bookmarks section or private URI in backup").to_owned(),
         BackupError::WriteBlocked(files) => write_blocked_err(loc, &files.join(loc.pick("、", ", "))),
         BackupError::RollbackIncomplete(files) => rollback_incomplete_err(loc, &files.join(loc.pick("、", ", "))),
+        BackupError::ProtectedDestination => loc.pick("此文件用于保存 Iris 用户数据，请换个文件名或目录。", "Iris uses this file for profile data. Choose a different name or folder.").to_owned(),
         BackupError::DestinationExists => loc.pick("同名 JSON 文件已存在。如需替换，请在保存时选中该文件。", "A JSON file with that name already exists. To replace it, select that file in the save dialog.").to_owned(),
         BackupError::Io(_) => loc.pick("备份文件读写失败", "Backup file I/O failed").to_owned(),
     }

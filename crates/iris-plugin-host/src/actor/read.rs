@@ -57,9 +57,7 @@ impl ReadTicket {
         cancel: &HttpCancel,
         timeout: Duration,
     ) -> Result<ReadResult, ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let wake_slot = self.slot.clone();
         let _reg = cancel
             .register_callback(Arc::new(move || {
@@ -73,9 +71,7 @@ impl ReadTicket {
             if let Some(result) = guard.take() {
                 return result;
             }
-            if cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(cancel)?;
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(ErrorCode::Timeout);
             };

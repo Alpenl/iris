@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
 use iris_app::{PlaybackActionOutcome, WorkbenchDomainChanges};
 use iris_core::locale::UiLocale;
@@ -14,16 +14,16 @@ use iris_core::player::AudioDevice;
 use iris_core::settings::{
     AssOverride, AudioEqPreset, DEFAULT_AUDIO_GAIN_DB, DEFAULT_AUDIO_MIX_DB,
     DEFAULT_SECONDARY_SUB_GAP, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_BACK_OPACITY,
-    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, MAX_AUDIO_GAIN_DB,
-    MAX_AUDIO_MIX_DB, MAX_SECONDARY_SUB_GAP, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
-    MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_AUDIO_GAIN_DB, MIN_AUDIO_MIX_DB,
-    MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE,
-    MIN_SUB_SHADOW_OFFSET, Settings,
+    DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE, DEFAULT_SUB_SHADOW_OFFSET,
+    MAX_AUDIO_GAIN_DB, MAX_AUDIO_MIX_DB, MAX_SECONDARY_SUB_GAP, MAX_SUB_BACK_OPACITY,
+    MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MIN_AUDIO_GAIN_DB,
+    MIN_AUDIO_MIX_DB, MIN_SECONDARY_SUB_GAP, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE,
+    MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, Settings,
 };
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
-use super::super::kit::{ellipsis_text, hbetween, hstack, icon, section_label, vstack};
+use super::super::kit::{ellipsis_text, hbetween, hstack, icon, section_label, text_label, vstack};
 use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -81,6 +81,14 @@ fn apply_sub_font_field(this: &mut WindowShell, cx: &mut Context<WindowShell>) {
     this.show_toast(s_media::sub_font_applied_toast(loc), cx);
 }
 
+fn subtitle_style_value(value: f64, default: f64) -> (String, bool) {
+    let mut text = format!("{value:.2}");
+    if text.ends_with('0') {
+        text.pop();
+    }
+    (text, value != default)
+}
+
 fn sub_style_section(
     model: &Entity<WindowShell>,
     s: &Settings,
@@ -96,10 +104,14 @@ fn sub_style_section(
         .form_fields
         .get(settings_keys::SUB_FONT)
         .is_some_and(|st| st.text().trim() != s.sub_font);
+    let (border, border_changed) = subtitle_style_value(s.sub_border_size, DEFAULT_SUB_BORDER_SIZE);
+    let (shadow, shadow_changed) =
+        subtitle_style_value(s.sub_shadow_offset, DEFAULT_SUB_SHADOW_OFFSET);
+    let opacity_changed = s.sub_back_opacity != DEFAULT_SUB_BACK_OPACITY;
     let has_custom_style = has_custom_font
-        || (s.sub_border_size - DEFAULT_SUB_BORDER_SIZE).abs() > 0.01
-        || (s.sub_shadow_offset - DEFAULT_SUB_SHADOW_OFFSET).abs() > 0.01
-        || s.sub_back_opacity != DEFAULT_SUB_BACK_OPACITY
+        || border_changed
+        || shadow_changed
+        || opacity_changed
         || s.sub_ass_override != AssOverride::No;
     let font_seed = s.sub_font.clone();
 
@@ -185,9 +197,9 @@ fn sub_style_section(
             model,
             "set-sub-border",
             s_media::sub_border_copy(loc),
-            format!("{:.1}", s.sub_border_size),
+            border,
             (s.sub_border_size, MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE),
-            (s.sub_border_size - DEFAULT_SUB_BORDER_SIZE).abs() > 0.01,
+            border_changed,
             loc,
             t,
             cx,
@@ -198,13 +210,13 @@ fn sub_style_section(
             model,
             "set-sub-shadow",
             s_media::sub_shadow_copy(loc),
-            format!("{:.1}", s.sub_shadow_offset),
+            shadow,
             (
                 s.sub_shadow_offset,
                 MIN_SUB_SHADOW_OFFSET,
                 MAX_SUB_SHADOW_OFFSET,
             ),
-            (s.sub_shadow_offset - DEFAULT_SUB_SHADOW_OFFSET).abs() > 0.01,
+            shadow_changed,
             loc,
             t,
             cx,
@@ -221,7 +233,7 @@ fn sub_style_section(
                 MIN_SUB_BACK_OPACITY,
                 MAX_SUB_BACK_OPACITY,
             ),
-            s.sub_back_opacity != DEFAULT_SUB_BACK_OPACITY,
+            opacity_changed,
             loc,
             t,
             cx,
@@ -312,7 +324,7 @@ fn audio_processing_section(
             s_media::audio_normalize_downmix_copy(loc),
             s.audio_normalize_downmix,
             t,
-            |this| this.app.toggle_audio_normalize_downmix(),
+            |this, next| this.app.set_audio_normalize_downmix(next),
         ))
         .child(pb_toggle_row(
             model,
@@ -320,7 +332,7 @@ fn audio_processing_section(
             s_media::audio_lfe_downmix_copy(loc),
             s.audio_lfe_downmix,
             t,
-            |this| this.app.toggle_audio_lfe_downmix(),
+            |this, next| this.app.set_audio_lfe_downmix(next),
         ))
         .child(pb_stepper_row(
             model,
@@ -398,7 +410,7 @@ fn render_subtitles_page(
             s_media::sub_scale_copy(loc),
             format!("{:.2}×", s.sub_scale),
             (s.sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
-            (s.sub_scale - 1.0).abs() > 0.01,
+            s.sub_scale != DEFAULT_SUB_SCALE,
             loc,
             t,
             cx,
@@ -500,7 +512,7 @@ fn render_audio_page(
             s_media::volume_boost_copy(loc),
             s.volume_boost,
             t,
-            |this| this.app.toggle_volume_boost(),
+            |this, next| this.app.set_volume_boost(next),
         ))
         .child(pb_toggle_row(
             model,
@@ -508,20 +520,15 @@ fn render_audio_page(
             s_media::pitch_correction_copy(loc),
             s.audio_pitch_correction,
             t,
-            |this| this.app.toggle_audio_pitch_correction(),
+            |this, next| this.app.set_audio_pitch_correction(next),
         ))
         .child(
             vstack(8.)
                 .w_full()
                 .child(
                     vstack(2.)
-                        .child(div().text_size(t.text_md).text_color(t.text).child(dev_t))
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_faint)
-                                .child(dev_h),
-                        ),
+                        .child(text_label(dev_t, t.text_md, t.text))
+                        .child(text_label(dev_h, t.text_sm, t.text_faint)),
                 )
                 .child(
                     vstack(4.)
@@ -618,10 +625,28 @@ pub(super) fn settings_tracks(
                 view_ix: |v| v as usize,
                 on_select: WindowShell::show_tracks_view,
             },
-            |v| s_media::tracks_view_label(loc, v),
+            |v| s_str::tracks_view_label(loc, v),
             |_| None,
             t,
             cx,
         ))
         .child(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_style_value;
+
+    #[test]
+    fn subtitle_style_displays_and_resets_hundredth_steps() {
+        for (value, default, text, changed) in [
+            (3., 3., "3.0", false),
+            (3.01, 3., "3.01", true),
+            (2.99, 3., "2.99", true),
+            (0.01, 0., "0.01", true),
+            (0.1 + 0.2, 0., "0.3", true),
+        ] {
+            assert_eq!(subtitle_style_value(value, default), (text.into(), changed));
+        }
+    }
 }

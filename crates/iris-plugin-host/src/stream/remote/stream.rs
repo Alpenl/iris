@@ -160,9 +160,7 @@ impl StreamSlice for RemoteStream {
     fn read_chunk(&mut self, out: &mut [u8]) -> Result<usize, ErrorCode> {
         loop {
             self.target.grant.check_live()?;
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             if self.remaining == Some(0) || out.is_empty() {
                 return Ok(0);
             }
@@ -175,9 +173,7 @@ impl StreamSlice for RemoteStream {
                 None => Err(ErrorCode::IoError),
             };
             self.target.grant.check_live()?;
-            if self.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&self.cancel)?;
             match read_res {
                 Ok(0) => {
                     if self.exact_length && self.remaining.is_some_and(|left| left > 0) {
@@ -318,9 +314,7 @@ impl RemoteReader {
         cancel: &HttpCancel,
     ) -> Result<OpenedStream, ErrorCode> {
         self.target.grant.check_live()?;
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let known = self.target.known_size();
         if known.is_some_and(|size| offset > size) {
             return Err(ErrorCode::RangeInvalid);

@@ -22,22 +22,10 @@ const MIN_VIEWPORT_WITH_SIDEBAR_W: f32 = 220.0;
 /// Returns `true` when both `(width, height)` pairs are positive finite dimensions and their
 /// relative aspect-ratio difference `|cur_ar - vid_ar| / vid_ar.max(1e-6)` is within `tolerance`.
 pub fn aspect_within_deadband(current: (f32, f32), video: (f32, f32), tolerance: f32) -> bool {
-    if !current.0.is_finite()
-        || !current.1.is_finite()
-        || !video.0.is_finite()
-        || !video.1.is_finite()
-        || !tolerance.is_finite()
-        || current.0 <= 0.0
-        || current.1 <= 0.0
-        || video.0 <= 0.0
-        || video.1 <= 0.0
-        || tolerance < 0.0
-    {
+    let (Some(cur_ar), Some(vid_ar)) = (aspect_ratio(current), aspect_ratio(video)) else {
         return false;
-    }
-    let cur_ar = current.0 / current.1;
-    let vid_ar = video.0 / video.1;
-    (cur_ar - vid_ar).abs() / vid_ar.max(1e-6) <= tolerance
+    };
+    tolerance.is_finite() && (cur_ar - vid_ar).abs() / vid_ar.max(1e-6) <= tolerance
 }
 
 /// Usable display work area in logical points (excluding menu bar / Dock / taskbar).
@@ -116,32 +104,21 @@ pub fn effective_video_display_size(raw_size: (i64, i64), rotation_deg: i64) -> 
     }
 }
 
-fn sanitize_chrome(chrome: (f32, f32)) -> (f32, f32) {
-    let cw = if chrome.0.is_finite() {
-        chrome.0.max(0.0)
-    } else {
-        0.0
-    };
-    let ch = if chrome.1.is_finite() {
-        chrome.1.max(0.0)
-    } else {
-        0.0
-    };
-    (cw, ch)
+fn aspect_ratio((w, h): (f32, f32)) -> Option<f32> {
+    let ratio = w / h;
+    (w > 0.0 && h > 0.0 && ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
-fn sanitize_min_window(min_window: (f32, f32)) -> (f32, f32) {
-    let mw = if min_window.0.is_finite() && min_window.0 > 0.0 {
-        min_window.0
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+fn positive_or(value: f32, fallback: f32) -> f32 {
+    if value > 0.0 && value.is_finite() {
+        value
     } else {
-        MIN_WINDOW_SIZE.0
-    };
-    let mh = if min_window.1.is_finite() && min_window.1 > 0.0 {
-        min_window.1
-    } else {
-        MIN_WINDOW_SIZE.1
-    };
-    (mw, mh)
+        fallback
+    }
 }
 
 /// Rounds a floating-point viewport `(vw, vh)` to integer logical points inside
@@ -192,82 +169,99 @@ pub fn fit_video_viewport_size(
     work: WorkRect,
     min_window: (f32, f32),
 ) -> (f32, f32) {
-    let (chrome_w, chrome_h) = sanitize_chrome(chrome);
-    let (min_win_w, min_win_h) = sanitize_min_window(min_window);
-    let work_w = if work.w.is_finite() && work.w > 0.0 {
-        work.w
-    } else {
-        min_win_w
-    };
-    let work_h = if work.h.is_finite() && work.h > 0.0 {
-        work.h
-    } else {
-        min_win_h
-    };
-    let aspect = if video.0.is_finite() && video.1.is_finite() && video.0 > 0.0 && video.1 > 0.0 {
-        let ratio = video.0 / video.1;
-        if ratio.is_finite() && ratio > 0.0 {
-            ratio
-        } else {
-            16.0 / 9.0
+    FitBounds::new(work, chrome, min_window).viewport(video, desired_video)
+}
+
+struct FitBounds {
+    work: WorkRect,
+    chrome: (f32, f32),
+    min_window: (f32, f32),
+}
+
+impl FitBounds {
+    fn new(work: WorkRect, chrome: (f32, f32), min_window: (f32, f32)) -> Self {
+        let min_window = (
+            positive_or(min_window.0, MIN_WINDOW_SIZE.0),
+            positive_or(min_window.1, MIN_WINDOW_SIZE.1),
+        );
+        Self {
+            // Transient display queries may report a NaN origin. Clamp bounds must be finite.
+            work: WorkRect {
+                x: finite_or(work.x, 0.0),
+                y: finite_or(work.y, 0.0),
+                w: positive_or(work.w, min_window.0),
+                h: positive_or(work.h, min_window.1),
+            },
+            chrome: (
+                finite_or(chrome.0, 0.0).max(0.0),
+                finite_or(chrome.1, 0.0).max(0.0),
+            ),
+            min_window,
         }
-    } else {
-        16.0 / 9.0
-    };
-
-    let max_vw = (work_w - chrome_w).max(1.0);
-    let max_vh = (work_h - chrome_h).max(1.0);
-    let mut min_vw = (min_win_w - chrome_w).max(1.0);
-    if chrome_w > 0.5 {
-        min_vw = min_vw.max(MIN_VIEWPORT_WITH_SIDEBAR_W);
     }
-    let min_vh = (min_win_h - chrome_h).max(1.0);
 
-    let (mut vw, mut vh) = match desired_video {
-        Some((cur_w, cur_h))
-            if cur_w.is_finite()
-                && cur_h.is_finite()
-                && cur_w > 1.0
-                && cur_h > 1.0
-                && (cur_w * cur_h).is_finite() =>
-        {
-            let area = cur_w * cur_h;
-            let mut w = (area * aspect).sqrt();
-            let mut h = (area / aspect).sqrt();
-            // When switching from a wider landscape viewport to a portrait video (e.g. 16:9 -> 9:16),
-            // cap vertical growth to `cur_h.max(work_h * 0.75 - chrome_h)` so the window does not
-            // shoot across the full monitor height while still preserving exact video aspect.
-            if aspect < 1.0 && cur_w > cur_h {
-                let cap_h =
-                    cur_h.max((work_h * PORTRAIT_FIT_MAX_WORK_HEIGHT_RATIO - chrome_h).max(1.0));
-                if h > cap_h {
-                    h = cap_h;
-                    w = h * aspect;
+    fn viewport(&self, video: (f32, f32), desired_video: Option<(f32, f32)>) -> (f32, f32) {
+        let (chrome_w, chrome_h) = self.chrome;
+        let (min_win_w, min_win_h) = self.min_window;
+        let (video, aspect) = match aspect_ratio(video) {
+            Some(aspect) => (video, aspect),
+            None => ((16.0, 9.0), 16.0 / 9.0),
+        };
+
+        let max_vw = (self.work.w - chrome_w).max(1.0);
+        let max_vh = (self.work.h - chrome_h).max(1.0);
+        let mut min_vw = (min_win_w - chrome_w).max(1.0);
+        if chrome_w > 0.5 {
+            min_vw = min_vw.max(MIN_VIEWPORT_WITH_SIDEBAR_W);
+        }
+        let min_vh = (min_win_h - chrome_h).max(1.0);
+
+        let (mut vw, mut vh) = match desired_video {
+            Some((cur_w, cur_h))
+                if cur_w > 1.0
+                    && cur_h > 1.0
+                    && (cur_w * cur_h * aspect).is_finite()
+                    && (cur_w * cur_h / aspect).is_finite() =>
+            {
+                let area = cur_w * cur_h;
+                let mut w = (area * aspect).sqrt();
+                let mut h = (area / aspect).sqrt();
+                // When switching from a wider landscape viewport to a portrait video (e.g. 16:9 -> 9:16),
+                // cap vertical growth to `cur_h.max(work_h * 0.75 - chrome_h)` so the window does not
+                // shoot across the full monitor height while still preserving exact video aspect.
+                if aspect < 1.0 && cur_w > cur_h {
+                    let cap_h = cur_h.max(
+                        (self.work.h * PORTRAIT_FIT_MAX_WORK_HEIGHT_RATIO - chrome_h).max(1.0),
+                    );
+                    if h > cap_h {
+                        h = cap_h;
+                        w = h * aspect;
+                    }
                 }
+                (w, h)
             }
-            (w, h)
+            _ => (video.0.max(1.0), video.1.max(1.0)),
+        };
+
+        // Proportionally shrink to fit within the screen work area.
+        let down = (max_vw / vw).min(max_vh / vh).min(1.0);
+        vw *= down;
+        vh *= down;
+
+        // Proportionally grow to satisfy minimum window dimensions.
+        let up = (min_vw / vw).max(min_vh / vh).max(1.0);
+        vw *= up;
+        vh *= up;
+
+        // Extreme aspect ratios (e.g. 32:9 or 9:16 on a short screen) cannot simultaneously satisfy
+        // exact aspect ratio, min_window, and work_area; clamp safely within both constraints.
+        if vw > max_vw || vh > max_vh {
+            vw = vw.clamp(min_vw.min(max_vw), max_vw);
+            vh = vh.clamp(min_vh.min(max_vh), max_vh);
         }
-        _ => (video.0.max(1.0), video.1.max(1.0)),
-    };
 
-    // Proportionally shrink to fit within the screen work area.
-    let down = (max_vw / vw).min(max_vh / vh).min(1.0);
-    vw *= down;
-    vh *= down;
-
-    // Proportionally grow to satisfy minimum window dimensions.
-    let up = (min_vw / vw).max(min_vh / vh).max(1.0);
-    vw *= up;
-    vh *= up;
-
-    // Extreme aspect ratios (e.g. 32:9 or 9:16 on a short screen) cannot simultaneously satisfy
-    // exact aspect ratio, min_window, and work_area; clamp safely within both constraints.
-    if vw > max_vw || vh > max_vh {
-        vw = vw.clamp(min_vw.min(max_vw), max_vw);
-        vh = vh.clamp(min_vh.min(max_vh), max_vh);
+        round_viewport_preserving_aspect(vw, vh, aspect, min_vw, max_vw, min_vh, max_vh)
     }
-
-    round_viewport_preserving_aspect(vw, vh, aspect, min_vw, max_vw, min_vh, max_vh)
 }
 
 /// Computes the full target window [`FitWindowRect`] fitted to `video` with non-video `chrome`
@@ -280,47 +274,25 @@ pub fn compute_fitted_window_rect(
     min_window: (f32, f32),
     anchor: WindowFitAnchor,
 ) -> FitWindowRect {
-    let (chrome_w, chrome_h) = sanitize_chrome(chrome);
-    let (min_win_w, min_win_h) = sanitize_min_window(min_window);
-    // A transient display query can provide an invalid origin while still
-    // reporting usable dimensions. Never let that reach `clamp`, which
-    // panics when either bound is NaN and would take down the UI thread.
-    let work = WorkRect {
-        x: if work.x.is_finite() { work.x } else { 0.0 },
-        y: if work.y.is_finite() { work.y } else { 0.0 },
-        w: if work.w.is_finite() && work.w > 0.0 {
-            work.w
-        } else {
-            min_win_w
-        },
-        h: if work.h.is_finite() && work.h > 0.0 {
-            work.h
-        } else {
-            min_win_h
-        },
-    };
-    let (vw, vh) =
-        fit_video_viewport_size(video, desired_video, (chrome_w, chrome_h), work, min_window);
-    let w = (vw + chrome_w).max(min_win_w);
-    let h = (vh + chrome_h).max(min_win_h);
-
-    let max_x = (work.x + work.w - w).max(work.x);
-    let max_y = (work.y + work.h - h).max(work.y);
+    let bounds = FitBounds::new(work, chrome, min_window);
+    let (vw, vh) = bounds.viewport(video, desired_video);
+    let work = bounds.work;
+    let w = (vw + bounds.chrome.0).max(bounds.min_window.0);
+    let h = (vh + bounds.chrome.1).max(bounds.min_window.1);
+    let centered = (work.x + (work.w - w) * 0.5, work.y + (work.h - h) * 0.5);
     let (x, y) = match anchor {
-        WindowFitAnchor::KeepCenter(cur) => {
-            let cx = cur.x + cur.w * 0.5;
-            let cy = cur.y + cur.h * 0.5;
-            (
-                (cx - w * 0.5).clamp(work.x, max_x),
-                (cy - h * 0.5).clamp(work.y, max_y),
-            )
-        }
-        WindowFitAnchor::CenterInWorkArea => (
-            (work.x + (work.w - w) * 0.5).clamp(work.x, max_x),
-            (work.y + (work.h - h) * 0.5).clamp(work.y, max_y),
+        WindowFitAnchor::KeepCenter(cur) => (
+            finite_or(cur.x + cur.w * 0.5 - w * 0.5, centered.0),
+            finite_or(cur.y + cur.h * 0.5 - h * 0.5, centered.1),
         ),
+        WindowFitAnchor::CenterInWorkArea => centered,
     };
-    FitWindowRect { x, y, w, h }
+    FitWindowRect {
+        x: x.clamp(work.x, (work.x + work.w - w).max(work.x)),
+        y: y.clamp(work.y, (work.y + work.h - h).max(work.y)),
+        w,
+        h,
+    }
 }
 
 /// Constrains a native outer window rectangle `(left, top, right, bottom)` in physical pixels
@@ -356,70 +328,40 @@ pub fn constrain_aspect_resize_rect(
             .saturating_add(extra_w)
     };
 
-    let raw_w = right.saturating_sub(left);
-    let raw_h = bottom.saturating_sub(top);
-
-    match edge {
-        ResizeEdge::Left | ResizeEdge::Right => {
-            let mut w = raw_w.max(min_w);
-            let mut h = height_for_width(w);
-            if h < min_h {
-                h = min_h;
-                w = width_for_height(h).max(min_w);
-            }
-            if edge == ResizeEdge::Left {
-                left = right.saturating_sub(w);
-            } else {
-                right = left.saturating_add(w);
-            }
-            bottom = top.saturating_add(h);
+    // Dragging the top or bottom alone drives height. Corners follow width.
+    let (w, h) = if matches!(edge, ResizeEdge::Top | ResizeEdge::Bottom) {
+        let h = bottom.saturating_sub(top).max(min_h);
+        let w = width_for_height(h);
+        if w < min_w {
+            (min_w, height_for_width(min_w).max(min_h))
+        } else {
+            (w, h)
         }
-        ResizeEdge::Top | ResizeEdge::Bottom => {
-            let mut h = raw_h.max(min_h);
-            let mut w = width_for_height(h);
-            if w < min_w {
-                w = min_w;
-                h = height_for_width(w).max(min_h);
-            }
-            if edge == ResizeEdge::Top {
-                top = bottom.saturating_sub(h);
-            } else {
-                bottom = top.saturating_add(h);
-            }
-            right = left.saturating_add(w);
+    } else {
+        let w = right.saturating_sub(left).max(min_w);
+        let h = height_for_width(w);
+        if h < min_h {
+            (width_for_height(min_h).max(min_w), min_h)
+        } else {
+            (w, h)
         }
-        ResizeEdge::TopLeft
-        | ResizeEdge::TopRight
-        | ResizeEdge::BottomLeft
-        | ResizeEdge::BottomRight => {
-            let mut w = raw_w.max(min_w);
-            let mut h = height_for_width(w);
-            if h < min_h {
-                h = min_h;
-                w = width_for_height(h).max(min_w);
-            }
-            match edge {
-                ResizeEdge::TopLeft => {
-                    left = right.saturating_sub(w);
-                    top = bottom.saturating_sub(h);
-                }
-                ResizeEdge::TopRight => {
-                    right = left.saturating_add(w);
-                    top = bottom.saturating_sub(h);
-                }
-                ResizeEdge::BottomLeft => {
-                    left = right.saturating_sub(w);
-                    bottom = top.saturating_add(h);
-                }
-                ResizeEdge::BottomRight => {
-                    right = left.saturating_add(w);
-                    bottom = top.saturating_add(h);
-                }
-                _ => {}
-            }
-        }
+    };
+    if matches!(
+        edge,
+        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+    ) {
+        left = right.saturating_sub(w);
+    } else {
+        right = left.saturating_add(w);
     }
-
+    if matches!(
+        edge,
+        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
+    ) {
+        top = bottom.saturating_sub(h);
+    } else {
+        bottom = top.saturating_add(h);
+    }
     (left, top, right, bottom)
 }
 
@@ -585,35 +527,41 @@ mod tests {
             w: 1920.0,
             h: 1040.0,
         };
-        let (w, h) = fit_video_viewport_size(
-            (1920.0, 1080.0),
-            Some((f32::MAX, f32::MAX)),
-            (0.0, 0.0),
-            work,
-            MIN_WINDOW_SIZE,
-        );
-        assert!(w.is_finite() && h.is_finite());
-        assert!(w <= work.w && h <= work.h);
-        assert_aspect_within_1pt(w, h, (1920.0, 1080.0));
+        // The area can overflow on its own or only once scaled by the aspect ratio.
+        for desired in [(f32::MAX, f32::MAX), (1.7e19, 1.2e19)] {
+            for video in [(1920.0, 1080.0), (1080.0, 1920.0)] {
+                let (w, h) = fit_video_viewport_size(
+                    video,
+                    Some(desired),
+                    (0.0, 0.0),
+                    work,
+                    MIN_WINDOW_SIZE,
+                );
+                assert!(w.is_finite() && h.is_finite());
+                assert!(w <= work.w && h <= work.h);
+                assert_aspect_within_1pt(w, h, video);
+            }
+        }
     }
 
     #[test]
     fn fit_falls_back_for_unrepresentable_video_aspect_ratio() {
-        let (w, h) = fit_video_viewport_size(
+        let work = WorkRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1040.0,
+        };
+        for video in [
             (f32::MAX, f32::MIN_POSITIVE),
-            None,
-            (0.0, 0.0),
-            WorkRect {
-                x: 0.0,
-                y: 0.0,
-                w: 1920.0,
-                h: 1040.0,
-            },
-            MIN_WINDOW_SIZE,
-        );
-        assert!(w.is_finite() && h.is_finite());
-        assert!(w >= MIN_WINDOW_SIZE.0 && w <= 1920.0);
-        assert!(h >= MIN_WINDOW_SIZE.1 && h <= 1040.0);
+            (f32::INFINITY, 1080.0),
+            (1920.0, f32::NAN),
+        ] {
+            let (w, h) = fit_video_viewport_size(video, None, (0.0, 0.0), work, MIN_WINDOW_SIZE);
+            assert!(w.is_finite() && h.is_finite());
+            assert!(w >= MIN_WINDOW_SIZE.0 && w <= work.w);
+            assert!(h >= MIN_WINDOW_SIZE.1 && h <= work.h);
+        }
     }
 
     #[test]
@@ -715,60 +663,71 @@ mod tests {
 
     #[test]
     fn aspect_within_deadband_handles_dash_switches_minor_crop_and_invalid_inputs() {
-        // Same-aspect adaptive bitrate switches (720p <-> 1080p <-> 4K) stay inside deadband.
-        assert!(aspect_within_deadband(
-            (1280.0, 720.0),
-            (1920.0, 1080.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        assert!(aspect_within_deadband(
-            (1280.0, 720.0),
-            (3840.0, 2160.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        // Minor encoder crop variance (~0.75% AR diff) stays inside 1.5% deadband.
-        assert!(aspect_within_deadband(
-            (1280.0, 720.0),
-            (1920.0, 1072.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        // Distinct aspect ratios (4:3, 21:9, 9:16) exceed the deadband.
-        assert!(!aspect_within_deadband(
-            (1280.0, 720.0),
+        let hd = (1280.0, 720.0);
+        let full_hd = (1920.0, 1080.0);
+        for video in [full_hd, (3840.0, 2160.0), (1920.0, 1072.0)] {
+            assert!(
+                aspect_within_deadband(hd, video, FIT_ASPECT_DEADBAND),
+                "{video:?}"
+            );
+        }
+        for video in [
             (1440.0, 1080.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        assert!(!aspect_within_deadband(
-            (1280.0, 720.0),
             (1920.0, 816.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        assert!(!aspect_within_deadband(
-            (1280.0, 720.0),
             (1080.0, 1920.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        // Zero, negative, or non-finite dimensions / tolerance return false safely.
-        assert!(!aspect_within_deadband(
-            (0.0, 720.0),
-            (1920.0, 1080.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        assert!(!aspect_within_deadband(
-            (1280.0, 720.0),
             (1920.0, -1080.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        assert!(!aspect_within_deadband(
-            (f32::NAN, 720.0),
-            (1920.0, 1080.0),
-            FIT_ASPECT_DEADBAND
-        ));
-        assert!(!aspect_within_deadband(
-            (1280.0, 720.0),
-            (1920.0, 1080.0),
-            -0.01
-        ));
+        ] {
+            assert!(
+                !aspect_within_deadband(hd, video, FIT_ASPECT_DEADBAND),
+                "{video:?}"
+            );
+        }
+        for current in [(0.0, 720.0), (f32::NAN, 720.0)] {
+            assert!(!aspect_within_deadband(
+                current,
+                full_hd,
+                FIT_ASPECT_DEADBAND
+            ));
+        }
+        assert!(!aspect_within_deadband(hd, full_hd, -0.01));
+        let tiny = (f32::MIN_POSITIVE, f32::MAX);
+        assert!(!aspect_within_deadband(tiny, tiny, FIT_ASPECT_DEADBAND));
+    }
+
+    #[test]
+    fn non_finite_window_position_recenters_only_the_invalid_axis() {
+        let work = WorkRect {
+            x: -1920.0,
+            y: 24.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let fit = |current| {
+            compute_fitted_window_rect(
+                (640.0, 360.0),
+                None,
+                (0.0, 0.0),
+                work,
+                MIN_WINDOW_SIZE,
+                WindowFitAnchor::KeepCenter(current),
+            )
+        };
+        let current = FitWindowRect {
+            x: -1800.0,
+            y: 80.0,
+            w: 640.0,
+            h: 360.0,
+        };
+        let x = fit(FitWindowRect {
+            x: f32::NAN,
+            ..current
+        });
+        assert_eq!((x.x, x.y), (-1280.0, current.y));
+        let y = fit(FitWindowRect {
+            h: f32::INFINITY,
+            ..current
+        });
+        assert_eq!((y.x, y.y), (current.x, 384.0));
     }
 
     #[test]

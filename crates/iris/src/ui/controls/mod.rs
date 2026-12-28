@@ -22,7 +22,6 @@ pub(in crate::ui) use dock::{DockToken, collapse_dock_tokens};
 pub(in crate::ui) use fields::playback_mode_icon;
 
 use super::WindowShell;
-use super::actions::ToggleMute;
 use super::kit::{Button, separator, tip};
 use super::views::model_listener;
 use super::volume::{VOLUME_BAR_COUNT, is_boost_zone_bar, volume_filled_bars};
@@ -275,9 +274,7 @@ pub(super) fn render_volume(
                 mute_hint,
             ))
             .on_click_and_right_down(
-                model_listener(model, |this, _, w, cx| {
-                    this.toggle_mute(&ToggleMute, w, cx);
-                }),
+                model_listener(model, |this, _, _, cx| this.toggle_mute(cx)),
                 model_listener(model, |this, _, _, cx| {
                     this.reset_volume(cx);
                     cx.stop_propagation();

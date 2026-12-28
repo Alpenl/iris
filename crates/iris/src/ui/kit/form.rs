@@ -9,7 +9,7 @@ use gpui::{
 use iris_core::locale::UiLocale;
 
 use super::button::{bind_in_row, resolve_action};
-use super::{Button, ButtonSize, ButtonVariant, icon};
+use super::{Button, ButtonSize, ButtonVariant, icon, text_label};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
@@ -38,19 +38,9 @@ pub(in crate::ui) fn setting_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(title.into()),
-                )
+                .child(text_label(title.into(), t.text_md, t.text))
                 .when(!desc.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(t.text_sm)
-                            .text_color(t.text_faint)
-                            .child(desc),
-                    )
+                    d.child(text_label(desc, t.text_sm, t.text_faint))
                 }),
         )
         .child(
@@ -76,12 +66,17 @@ pub(in crate::ui) fn chip_button(
 /// The displayed value belongs to the caller. A click requests one change; the
 /// next render may still show the same value if the model rejected it.
 fn check_request(
-    row: Stateful<Div>,
+    mut row: Stateful<Div>,
     t: ThemeTokens,
     checked: bool,
     disabled_reason: Option<SharedString>,
 ) -> (Stateful<Div>, Option<bool>) {
     let enabled = disabled_reason.is_none();
+    // GPUI keeps a pending press in the element state. A new value or a
+    // newly enabled control must not receive the previous control's release.
+    if let Some(id) = row.interactivity().element_id.as_mut() {
+        *id = super::stable_element_id("check", (&*id, checked, enabled));
+    }
     let row = row.when_some(disabled_reason, |d, reason| {
         d.tooltip(super::tip_in(t, reason, None))
     });
@@ -393,6 +388,23 @@ mod tests {
         assert_eq!(activate(Some("Submitting…".into()), true), None);
         assert_eq!(activate(None, true), Some(true));
         assert_eq!(activate(None, true), Some(false));
+    }
+
+    #[test]
+    fn a_pending_press_belongs_to_the_displayed_check_state() {
+        let check = |value, enabled: bool| {
+            let reason = (!enabled).then(|| "Busy".into());
+            let (mut row, request) =
+                check_request(div().id("row"), Default::default(), value, reason);
+            (row.interactivity().element_id.clone().unwrap(), request)
+        };
+        for checked in [false, true] {
+            let (down, next) = check(checked, true);
+            assert_eq!(next, Some(!checked));
+            assert_eq!(down, check(checked, true).0);
+            assert_ne!(down, check(!checked, true).0);
+            assert_ne!(down, check(checked, false).0);
+        }
     }
 
     #[test]

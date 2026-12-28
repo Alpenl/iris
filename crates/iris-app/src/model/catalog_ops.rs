@@ -10,7 +10,7 @@ use iris_base::net::http_client::HttpCancel;
 use iris_core::archive::ArchiveError;
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{MediaFilter, QueueItem, QueueOrder};
-use iris_core::library::{Kind, SortBy, SortOrder};
+use iris_core::library::{Entry, Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 
@@ -121,9 +121,7 @@ impl<S: SessionPort> AppModel<S> {
     pub(super) fn confirm_opened_item(&mut self, item: crate::plugins::ConfirmedStreamItem) {
         let revision = self.catalog.queue().revision();
         self.catalog.confirm_stream_item(&self.plugins, item);
-        if self.catalog.queue().revision() != revision {
-            self.save_queue_if_allowed();
-        }
+        self.save_queue_change(self.catalog.queue().revision() != revision);
         self.record_opened_item();
     }
 
@@ -151,20 +149,16 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn record_opened_item(&mut self) {
-        let (cur_uri, share_identity, title) = {
-            let session = self.playback.session();
-            (
-                session.current_media_uri(),
-                session.may_share_current_identity(),
-                session.current_title().map(str::to_owned),
-            )
-        };
+        let session = self.playback.session();
+        let uri = session.current_media_uri();
         self.catalog
-            .bind_playback_record(&self.plugins, cur_uri.clone());
-        self.catalog
-            .record_media_opened(cur_uri, share_identity, title.as_deref());
-        self.catalog
-            .rebuild_rows_for_player(&self.plugins, self.playback.session());
+            .bind_playback_record(&self.plugins, uri.clone());
+        self.catalog.record_media_opened(
+            uri,
+            session.may_share_current_identity(),
+            session.current_title(),
+        );
+        self.catalog.rebuild_rows_for_player(&self.plugins, session);
     }
 
     pub(super) fn finish_local_media_open(
@@ -221,9 +215,6 @@ impl<S: SessionPort> AppModel<S> {
             still_viewing,
         );
         if outcome.queue_changed {
-            if self.catalog.queue().is_empty() {
-                self.queue_pause_after_each = false;
-            }
             self.save_queue_if_allowed();
         }
         if still_viewing && outcome.next_photo.is_none() {
@@ -353,10 +344,8 @@ impl<S: SessionPort> AppModel<S> {
             },
             now,
         );
-        if self.catalog.queue().revision() != queue_revision {
-            // A restored occurrence can replace an alias without changing the length.
-            self.save_queue_if_allowed();
-        }
+        // A restored occurrence can replace an alias without changing the length.
+        self.save_queue_change(self.catalog.queue().revision() != queue_revision);
         if let StepAction::PluginPlaylist(ref mut out) = action {
             self.reconcile_plugin_outcome(out);
         }
@@ -429,21 +418,16 @@ impl<S: SessionPort> AppModel<S> {
         Some(action)
     }
 
-    pub fn move_queue_before(
+    pub fn move_queue_to(
         &mut self,
         source: &crate::sidebar_pages::PlaylistRowKey,
-        before: Option<&crate::sidebar_pages::PlaylistRowKey>,
+        target: &crate::sidebar_pages::QueueDrop,
     ) -> bool {
         let view = self.playlist_view();
-        let Some(from) = view.queue_row_slot(source) else {
+        let (Some(from), Some(boundary)) =
+            (view.queue_row_slot(source), view.queue_drop_slot(target))
+        else {
             return false;
-        };
-        let boundary = match before {
-            Some(key) => match view.queue_row_slot(key) {
-                Some(slot) => slot,
-                None => return false,
-            },
-            None => view.queue_len(),
         };
         self.move_queue_slot(from, boundary - usize::from(from < boundary))
     }
@@ -523,38 +507,24 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         plugin_id: &str,
         source_id: &str,
-        query: String,
-        search_open: bool,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
-        self.set_search_query(query);
-        let (started, mut out) = self.catalog.refresh_plugin_source(
-            &mut self.plugins,
-            plugin_id,
-            source_id,
-            search_open,
-            now,
-        )?;
+        let (started, mut out) =
+            self.catalog
+                .refresh_plugin_source(&mut self.plugins, plugin_id, source_id, now)?;
         self.reconcile_plugin_outcome(&mut out);
         Some((started, out))
     }
 
     pub fn select_plugin_source_filter(
         &mut self,
-        query: String,
         filter_id: &str,
         value: Option<String>,
-        search_open: bool,
         now: Instant,
     ) -> Option<(bool, PluginBatchOutcome)> {
-        self.set_search_query(query);
-        let (started, mut out) = self.catalog.select_plugin_source_filter(
-            &mut self.plugins,
-            filter_id,
-            value,
-            search_open,
-            now,
-        )?;
+        let (started, mut out) =
+            self.catalog
+                .select_plugin_source_filter(&mut self.plugins, filter_id, value, now)?;
         self.reconcile_plugin_outcome(&mut out);
         Some((started, out))
     }
@@ -689,9 +659,20 @@ impl<S: SessionPort> AppModel<S> {
     /// Saves current edits, including an explicit retry after a transient I/O error.
     /// The UI reads the result via `CatalogController::queue_save_error`.
     pub fn save_queue_if_allowed(&mut self) {
+        // Consumption, explicit removal and Trash can all end the last queue.
+        if self.catalog.queue().is_empty() {
+            self.queue_pause_after_each = false;
+        }
         let _ = self
             .catalog
             .save_queue_if_allowed(self.workbench.settings.privacy_mode);
+    }
+
+    fn save_queue_change(&mut self, changed: bool) -> bool {
+        if changed {
+            self.save_queue_if_allowed();
+        }
+        changed
     }
 
     pub fn queue_visit_metadata(
@@ -767,26 +748,27 @@ impl<S: SessionPort> AppModel<S> {
         Ok(count)
     }
 
-    pub fn clear_queue(&mut self) {
+    pub(super) fn replace_queue_from_entries(&mut self, entries: &[Entry]) {
+        self.catalog.replace_queue_from_entries(entries);
         self.queue_pause_after_each = false;
+        self.save_queue_if_allowed();
+    }
+
+    pub fn clear_queue(&mut self) {
+        self.catalog
+            .prepare_queue_removal(self.playback.session(), true);
         self.catalog.clear_queue();
         self.save_queue_if_allowed();
     }
 
     pub fn move_queue_item(&mut self, from: usize, to: usize) -> bool {
         let moved = self.catalog.move_queue_item(from, to);
-        if moved {
-            self.save_queue_if_allowed();
-        }
-        moved
+        self.save_queue_change(moved)
     }
 
     pub fn move_queue_slot(&mut self, from: usize, to: usize) -> bool {
         let moved = self.catalog.move_queue_slot(from, to);
-        if moved {
-            self.save_queue_if_allowed();
-        }
-        moved
+        self.save_queue_change(moved)
     }
 
     pub fn insert_queue_next(&mut self, item: QueueItem) -> usize {
@@ -797,7 +779,7 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn set_queue_order(&mut self, order: QueueOrder) -> WorkbenchDomainChanges {
-        self.queue_pause_after_each = false;
+        self.set_queue_pause_after_each(false);
         self.catalog.set_queue_order(order);
         self.save_queue_if_allowed();
         if self.is_queue_active_for_current() {
@@ -808,55 +790,43 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn cycle_queue_order(&mut self) -> (QueueOrder, WorkbenchDomainChanges) {
-        self.queue_pause_after_each = false;
-        let next = self.catalog.cycle_queue_order();
-        self.save_queue_if_allowed();
-        let wb = if self.is_queue_active_for_current() {
-            self.clear_active_loop_for_queue()
-        } else {
-            WorkbenchDomainChanges::empty()
-        };
-        (next, wb)
+        let order = self.catalog.queue_order().next();
+        (order, self.set_queue_order(order))
     }
 
-    fn queue_items_removed(&mut self) {
-        if self.catalog.queue().is_empty() {
-            self.queue_pause_after_each = false;
+    fn remove_queue_rows(&mut self, indices: &[usize]) -> Vec<QueueItem> {
+        // Both callers supply strictly increasing indices.
+        let len = self.catalog.queue().len();
+        if indices.last().is_none_or(|&i| i >= len) {
+            return Vec::new();
         }
-        self.save_queue_if_allowed();
+        self.catalog
+            .prepare_queue_removal(self.playback.session(), indices.len() == len);
+        let removed = self.catalog.remove_queue_indices(indices);
+        self.save_queue_change(!removed.is_empty());
+        removed
     }
 
-    /// Validate the whole selection before mutation, then use the normal
-    /// removal path for cursor, metadata and return-to-source bookkeeping.
     pub fn remove_queue_indices(&mut self, indices: &std::collections::BTreeSet<usize>) -> bool {
         let indices: Vec<_> = indices.iter().copied().collect();
-        if self.catalog.remove_queue_indices(&indices).is_empty() {
-            return false;
-        }
-        self.queue_items_removed();
-        true
+        !self.remove_queue_rows(&indices).is_empty()
     }
 
     pub fn remove_queue_at(&mut self, ix: usize) -> Option<QueueItem> {
-        let removed = self.catalog.remove_queue_at(ix)?;
-        self.queue_items_removed();
-        Some(removed)
+        self.remove_queue_rows(&[ix]).pop()
     }
 
     pub fn remove_queue_uri(&mut self, uri: &MediaUri) -> bool {
-        let removed = self.catalog.remove_queue_uri(uri);
-        if removed {
-            self.queue_items_removed();
-        }
-        removed
+        self.catalog
+            .queue()
+            .position_of(uri)
+            .and_then(|index| self.remove_queue_at(index))
+            .is_some()
     }
 
     pub fn push_queue_item(&mut self, item: QueueItem) -> bool {
         let pushed = self.catalog.push_queue_item(item);
-        if pushed {
-            self.save_queue_if_allowed();
-        }
-        pushed
+        self.save_queue_change(pushed)
     }
 
     pub fn apply_plugin_queue_add(
@@ -871,17 +841,12 @@ impl<S: SessionPort> AppModel<S> {
             play_next,
             current.as_ref(),
         );
-        if applied {
-            self.save_queue_if_allowed();
-        }
-        applied
+        self.save_queue_change(applied)
     }
 
     pub fn extend_queue_from_catalog(&mut self) -> usize {
         let added = self.catalog.extend_queue_from_catalog(&self.plugins);
-        if added > 0 {
-            self.save_queue_if_allowed();
-        }
+        self.save_queue_change(added > 0);
         added
     }
 
@@ -895,9 +860,7 @@ impl<S: SessionPort> AppModel<S> {
         let result = self
             .catalog
             .insert_catalog_queue_item(&self.plugins, item, row, before, idle);
-        if result.0 > 0 {
-            self.save_queue_if_allowed();
-        }
+        self.save_queue_change(result.0 > 0);
         result
     }
 
@@ -908,9 +871,7 @@ impl<S: SessionPort> AppModel<S> {
         idle: bool,
     ) -> (usize, Option<QueueItem>) {
         let result = self.catalog.insert_queue_items(items, before, idle);
-        if result.0 > 0 {
-            self.save_queue_if_allowed();
-        }
+        self.save_queue_change(result.0 > 0);
         result
     }
 
@@ -962,7 +923,7 @@ impl<S: SessionPort> AppModel<S> {
             return Some(index);
         }
         let playing = self.catalog.filmstrip_index();
-        if self.catalog.photo_uris().get(playing)? != &session.current_media_uri()? {
+        if self.catalog.photos_from(playing).next()? != &session.current_media_uri()? {
             return None;
         }
         self.playback
@@ -971,33 +932,49 @@ impl<S: SessionPort> AppModel<S> {
             .or(Some(playing))
     }
 
-    /// Snapshot for opening the gallery (local folders and read-only archives).
-    pub fn filtered_photos(&self) -> Vec<MediaUri> {
-        if self.photo_queue_active() {
-            self.catalog.queue_photos().cloned().collect()
-        } else {
-            self.catalog.photo_uris().to_vec()
+    /// A queue may change independently of the directory. Check its filtered order
+    /// once, borrowing entries until we know the gallery needs a new snapshot.
+    pub fn filtered_photos(
+        &self,
+        previous_queue: Option<&Arc<Vec<MediaUri>>>,
+    ) -> Arc<Vec<MediaUri>> {
+        if !self.photo_queue_active() {
+            return Arc::clone(self.catalog.photo_snapshot());
         }
+        let Some(previous) = previous_queue else {
+            return Arc::new(self.catalog.queue_photos().cloned().collect());
+        };
+        let mut photos = Vec::with_capacity(previous.len());
+        photos.extend(self.catalog.queue_photos());
+        if previous.iter().eq(photos.iter().copied()) {
+            return Arc::clone(previous);
+        }
+        Arc::new(photos.into_iter().cloned().collect())
     }
 
-    /// Local-only snapshot for exporting files on disk (never includes archive entries).
-    pub fn filtered_local_photos(&self) -> Vec<PathBuf> {
-        if self.photo_queue_active() {
-            self.catalog
-                .local_queue_photos()
-                .map(Path::to_owned)
-                .collect()
+    /// Borrow matching files in export order. Archive pages do not have a local photo path.
+    pub fn iter_filtered_local_photos(&self) -> impl Iterator<Item = &Path> {
+        let (album, queue) = if self.photo_queue_active() {
+            (None, Some(self.catalog.local_queue_photos()))
         } else {
-            self.catalog
-                .photo_uris()
-                .iter()
-                .filter_map(|uri| uri.as_local_path().map(Path::to_owned))
-                .collect()
-        }
+            (Some(self.catalog.photos_from(0)), None)
+        };
+        album
+            .into_iter()
+            .flatten()
+            .filter_map(MediaUri::as_local_path)
+            .chain(queue.into_iter().flatten())
+    }
+
+    /// Freeze the selection only when the user starts a batch export.
+    pub fn filtered_local_photos(&self) -> Vec<PathBuf> {
+        self.iter_filtered_local_photos()
+            .map(Path::to_owned)
+            .collect()
     }
 
     pub fn photo_filmstrip_available(&self) -> bool {
-        self.catalog.photo_uris().len() >= 2 && self.selected_photo_index().is_some()
+        self.catalog.photos_from(0).len() >= 2 && self.selected_photo_index().is_some()
     }
 
     pub fn prioritized_filmstrip_window(&self) -> Vec<MediaUri> {
@@ -1050,11 +1027,7 @@ impl<S: SessionPort> AppModel<S> {
         let action = if slides.shuffled()
             && let Some(current) = self.playback.photo_selection_uri()
         {
-            let uri = if self.photo_queue_active() {
-                slides.shuffled_target(&self.filtered_photos(), &current)
-            } else {
-                slides.shuffled_target(self.catalog.photo_uris(), &current)
-            }?;
+            let uri = slides.shuffled_target(&self.filtered_photos(None), &current)?;
             StepAction::OpenMediaUri {
                 replay: None,
                 uri,
@@ -1086,35 +1059,10 @@ impl<S: SessionPort> AppModel<S> {
         }
         let current = self.current_photo_uri()?;
         let action = self.catalog.photo_step_target(&current, 1)?;
-        match (&current, &action) {
-            (
-                MediaUri::Local(cur_path),
-                StepAction::OpenMediaUri {
-                    uri: MediaUri::Local(next_path),
-                    ..
-                },
-            ) if cur_path != next_path
-                && cur_path.parent().is_some()
-                && cur_path.parent() == next_path.parent() =>
-            {
-                Some(action)
-            }
-            (
-                MediaUri::Archive {
-                    archive: cur_archive,
-                    entry: cur_entry,
-                },
-                StepAction::OpenMediaUri {
-                    uri:
-                        MediaUri::Archive {
-                            archive: next_archive,
-                            entry: next_entry,
-                        },
-                    ..
-                },
-            ) if cur_archive == next_archive && cur_entry != next_entry => Some(action),
-            _ => None,
-        }
+        let StepAction::OpenMediaUri { uri, .. } = &action else {
+            return None;
+        };
+        (uri != &current && current.same_photo_album(uri)).then_some(action)
     }
 }
 
@@ -1132,8 +1080,7 @@ impl AppModel<Session> {
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
                 if batch && let Some(local) = failed.directory.as_local() {
-                    self.catalog.replace_queue_from_entries(&local.entries);
-                    self.save_queue_if_allowed();
+                    self.replace_queue_from_entries(&local.entries);
                 }
                 self.playback.remember_failed_photo(failed.uri);
                 if failed.directory.folder().is_some() || failed.directory.archive_path().is_some()
@@ -1167,6 +1114,30 @@ impl AppModel<Session> {
         }
     }
 
+    fn open_prepared_media(
+        &mut self,
+        prepared: Prepared,
+        replay: Option<crate::QueueReplay>,
+    ) -> Result<()> {
+        let resume = if prepared.kind() == Some(Kind::Photo) {
+            0.
+        } else {
+            self.catalog.resume_for_uri(
+                self.workbench.settings.resume_playback,
+                prepared.target_uri().as_ref(),
+            )
+        };
+        let dir = self.playback.session_mut().open(prepared, resume)?;
+        let is_local = dir.as_local().is_some();
+        self.catalog.install_prepared_directory(dir);
+        if is_local {
+            self.finish_local_media_open(resume, replay);
+        } else {
+            self.finish_native_open(replay);
+        }
+        Ok(())
+    }
+
     pub fn commit_prepared_local_open(
         &mut self,
         generation: u64,
@@ -1187,26 +1158,7 @@ impl AppModel<Session> {
                 Err(error) => self.failed_local_open(error, false, now),
             };
         }
-        let result = prepared.and_then(|prepared| {
-            let resume = if prepared.kind() == Some(Kind::Photo) {
-                0.
-            } else {
-                self.catalog.resume_for_uri(
-                    self.workbench.settings.resume_playback,
-                    prepared.target_uri().as_ref(),
-                )
-            };
-            let dir = self.playback.session_mut().open(prepared, resume)?;
-            let is_local = dir.as_local().is_some();
-            self.catalog.install_prepared_directory(dir);
-            let replay = intent.replay();
-            if is_local {
-                self.finish_local_media_open(resume, replay);
-            } else {
-                self.finish_native_open(replay);
-            }
-            Ok(())
-        });
+        let result = prepared.and_then(|item| self.open_prepared_media(item, intent.replay()));
         match result {
             Ok(()) => MediaOpenCommit::Opened {
                 queued_count: None,
@@ -1235,32 +1187,14 @@ impl AppModel<Session> {
             None
         } else {
             let len = prepared.entries().len();
-            self.catalog.replace_queue_from_entries(prepared.entries());
-            self.save_queue_if_allowed();
+            self.replace_queue_from_entries(prepared.entries());
             Some(len)
         };
-        let resume = if prepared.kind() == Some(Kind::Photo) {
-            0.
-        } else {
-            self.catalog.resume_for_uri(
-                self.workbench.settings.resume_playback,
-                prepared.target_uri().as_ref(),
-            )
-        };
-        match self.playback.session_mut().open(prepared, resume) {
-            Ok(dir) => {
-                let is_local = dir.as_local().is_some();
-                self.catalog.install_prepared_directory(dir);
-                if is_local {
-                    self.finish_local_media_open(resume, None);
-                } else {
-                    self.finish_native_open(None);
-                }
-                MediaOpenCommit::Opened {
-                    queued_count: count,
-                    flush_idle_subtitles: false,
-                }
-            }
+        match self.open_prepared_media(prepared, None) {
+            Ok(()) => MediaOpenCommit::Opened {
+                queued_count: count,
+                flush_idle_subtitles: false,
+            },
             Err(error) => self.failed_local_open(error, false, now),
         }
     }
@@ -1282,11 +1216,10 @@ impl AppModel<Session> {
             req.kind,
             &req.uri,
         );
-        let settings = self.workbench.settings.clone();
         match self
             .playback
             .session_mut()
-            .open_remote(req, &settings, resume)
+            .open_remote(req, &self.workbench.settings, resume)
         {
             Ok(()) => {
                 self.finish_native_open(replay);

@@ -21,7 +21,7 @@ use super::super::kit::list_row::{
 };
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, stable_element_id, stable_ui_hash, tip, vstack,
+    section_label, stable_element_id, stable_ui_hash, text_label, tip, vstack,
 };
 use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
@@ -160,21 +160,11 @@ pub(super) fn render_plugin_panel_page(
                     .child(ellipsis_text(name))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.open_plugin_location(&pid, cx);
+                        this.open_plugin_location(&pid, None, cx);
                     })),
             )
-            .child(
-                div()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child("/"),
-            )
-            .child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text)
-                    .child(loc.pick("设置", "Settings")),
-            );
+            .child(text_label("/", t.text_xs, t.text_faint))
+            .child(text_label(loc.pick("设置", "Settings"), t.text_sm, t.text));
     } else {
         crumbs = crumbs.child(ellipsis_text(name).text_size(t.text_sm).text_color(t.text));
     }
@@ -207,46 +197,32 @@ pub(super) fn render_plugin_panel_page(
 }
 
 impl WindowShell {
-    /// Opens one specific plugin source (e.g. a top-level WebDAV server in 位置).
-    pub(in crate::ui) fn open_plugin_source(
-        &mut self,
-        plugin_id: &str,
-        source_id: &str,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        let browsing = matches!(
-            self.catalog().active_source(),
-            ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id && ps.source_id == source_id
-        );
-        if browsing {
-            self.show_browse_page(BrowsePage::Location, cx);
-            return;
-        }
-        self.browse_plugin_source(plugin_id, source_id, None, None, None, cx);
-    }
-
-    /// Opens a plugin's location: its active source if already browsing it, else its first source.
+    /// Opens a source, defaulting to this plugin’s active location or its first source.
     pub(in crate::ui) fn open_plugin_location(
         &mut self,
         plugin_id: &str,
+        source_id: Option<&str>,
         cx: &mut gpui::Context<Self>,
     ) {
-        let browsing = matches!(
-            self.catalog().active_source(),
-            ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id
-        );
-        if browsing {
+        if let ActiveSource::Plugin(ps) = self.catalog().active_source()
+            && ps.plugin_id == plugin_id
+            && source_id.is_none_or(|id| ps.source_id == id)
+        {
+            // Return from Favorites without reopening the current folder at its root.
+            if self.catalog().visible_source().is_none() {
+                self.select_directory_filter(iris_core::catalog::MediaFilter::All, cx);
+            }
             self.show_browse_page(BrowsePage::Location, cx);
-            return;
-        }
-        let first = self
+        } else if let Some(sid) = source_id {
+            self.browse_plugin_source(plugin_id, sid, None, cx);
+        } else if let Some(sid) = self
             .plugins()
             .browsable_media_sources()
             .into_iter()
             .find(|s| s.plugin_id == plugin_id)
-            .map(|s| s.id.to_owned());
-        if let Some(sid) = first {
-            self.browse_plugin_source(plugin_id, &sid, None, None, None, cx);
+            .map(|s| s.id.to_owned())
+        {
+            self.browse_plugin_source(plugin_id, &sid, None, cx);
         }
     }
 }
@@ -326,11 +302,7 @@ fn home_row(
 }
 
 fn chevron(t: ThemeTokens) -> Div {
-    div()
-        .flex_none()
-        .text_size(t.text_md)
-        .text_color(t.text_faint)
-        .child("›")
+    text_label("›", t.text_md, t.text_faint).flex_none()
 }
 
 /// 位置: local folder, pinned bookmarks, standalone remote servers (e.g. each WebDAV server),
@@ -338,10 +310,7 @@ fn chevron(t: ThemeTokens) -> Div {
 fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
-    let active_source: Option<(String, String)> = match m.catalog().active_source() {
-        ActiveSource::Plugin(ps) => Some((ps.plugin_id.clone(), ps.source_id.clone())),
-        ActiveSource::Local | ActiveSource::Archive => None,
-    };
+    let active_source = m.catalog().visible_plugin_source();
     let local_title = m
         .catalog()
         .local_dir()
@@ -356,7 +325,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                 this.browse_local_source(cx);
                 this.show_browse_page(BrowsePage::Location, cx);
             } else {
-                this.open_folder(&super::super::actions::OpenFolder, w, cx);
+                this.open_folder(w, cx);
             }
         }));
 
@@ -373,9 +342,9 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                 let configurable = source.configurable;
                 let removable = source.removable;
                 let glyph = super::super::plugin_runtime::source_icon_for_name(source.icon);
-                let is_active = active_source
-                    .as_ref()
-                    .is_some_and(|(p, s)| p == source.plugin_id && s == source.id);
+                let is_active = active_source.is_some_and(|ps| {
+                    ps.plugin_id == source.plugin_id && ps.source_id == source.id
+                });
                 let health_dot = m
                     .plugins()
                     .source_health(source.plugin_id, source.id)
@@ -421,15 +390,13 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                     }),
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.open_plugin_source(&pid, &sid, cx);
+                    this.open_plugin_location(&pid, Some(&sid), cx);
                 }))
             }
             BrowseLocation::PluginGroup(g) => {
                 let pid = g.plugin_id.to_owned();
                 let glyph = super::super::plugin_runtime::source_icon_for_name(g.icon);
-                let is_active = active_source
-                    .as_ref()
-                    .is_some_and(|(p, _)| p == g.plugin_id);
+                let is_active = active_source.is_some_and(|ps| ps.plugin_id == g.plugin_id);
                 home_row(
                     stable_home_row_id("home-loc-plugin", &pid),
                     glyph,
@@ -440,16 +407,13 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                 )
                 .when(g.sources.len() > 1, |d| {
                     d.child(
-                        div()
-                            .flex_none()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(g.sources.len().to_string()),
+                        text_label(g.sources.len().to_string(), t.text_xs, t.text_faint)
+                            .flex_none(),
                     )
                 })
                 .child(chevron(t))
                 .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.open_plugin_location(&pid, cx);
+                    this.open_plugin_location(&pid, None, cx);
                 }))
             }
         })
@@ -537,9 +501,8 @@ fn panels_section(
     let loc = m.ui_locale();
     let rows: Vec<Stateful<Div>> = m
         .visible_sidebar_panels()
-        .into_iter()
-        .filter(|(pid, _)| !m.plugin_has_sources(pid))
-        .map(|(pid, panel)| {
+        .filter(|(pid, _, _)| !m.plugin_has_sources(pid))
+        .map(|(pid, panel, _)| {
             let pid = pid.to_owned();
             let title = if panel.title.trim().is_empty() {
                 pid.clone()
@@ -569,12 +532,9 @@ fn panels_section(
 }
 
 fn icon_title_row(glyph: Icon, title: String, t: ThemeTokens) -> Div {
-    div()
+    hstack(RECENT_SECTION_GAP)
         .flex_1()
         .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(RECENT_SECTION_GAP))
         .child(icon(glyph, IconSize::Sm, t.accent, t))
         .child(
             ellipsis_text(title)
@@ -680,13 +640,9 @@ fn render_recent_history_header(
         confirm_prune,
         confirm_clear,
     } = state;
-    div()
+    hbetween(RECENT_SECTION_GAP)
         .w_full()
-        .flex()
         .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(RECENT_SECTION_GAP))
         .child(
             div()
                 .id("src-recent-toggle")
@@ -696,12 +652,11 @@ fn render_recent_history_header(
                 .gap(px(RECENT_SECTION_GAP))
                 .cursor_pointer()
                 .hover(|s| s.text_color(t.text))
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child(if collapsed { "▸" } else { "▾" }),
-                )
+                .child(text_label(
+                    if collapsed { "▸" } else { "▾" },
+                    t.text_xs,
+                    t.text_faint,
+                ))
                 .child(section_label(loc.pick("继续观看", "Continue Watching"), t))
                 .when(count > 0, |d| {
                     d.child(badge_pill(count.to_string(), false, t, cx))
@@ -714,11 +669,8 @@ fn render_recent_history_header(
         )
         .when(count > 0 && !collapsed, |d| {
             d.child(
-                div()
+                hstack(RECENT_SECTION_GAP)
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(RECENT_SECTION_GAP))
                     .child(
                         div()
                             .id("src-recent-prune")
@@ -938,12 +890,7 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
         cx,
     );
 
-    let sec = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(RECENT_SECTION_GAP))
-        .child(header);
+    let sec = vstack(RECENT_SECTION_GAP).w_full().child(header);
     if collapsed {
         return sec;
     }
@@ -1059,7 +1006,7 @@ mod tests {
     #[test]
     fn bookmark_removal_confirmation_does_not_follow_a_reused_id() {
         use super::{PinnedBookmark, bookmark_removal_key};
-        use crate::ui::state::OverlayState;
+        use crate::ui::overlays::OverlayState;
         use std::time::{Duration, Instant};
 
         let original = PinnedBookmark {

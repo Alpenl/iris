@@ -13,7 +13,7 @@ use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, hbetween, hstack, section_label, surface_card,
-    vstack,
+    text_label, vstack,
 };
 use super::super::popover::presets::render_preset_icon;
 use super::super::strings::presets as p_str;
@@ -97,12 +97,11 @@ fn render_active_card(
                     vstack(3.)
                         .flex_1()
                         .min_w(px(PRESET_TITLE_MIN_W))
-                        .child(
-                            div()
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(p_str::active_card_label(loc)),
-                        )
+                        .child(text_label(
+                            p_str::active_card_label(loc),
+                            t.text_xs,
+                            t.text_faint,
+                        ))
                         .child(
                             hstack(6.)
                                 .w_full()
@@ -278,12 +277,7 @@ fn render_preset_card(
                                         }),
                                 )
                                 .when(!desc.trim().is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_dim)
-                                            .child(desc),
-                                    )
+                                    d.child(text_label(desc, t.text_xs, t.text_dim))
                                 })
                                 .when(!tags.is_empty(), |d| {
                                     d.child(
@@ -343,18 +337,12 @@ pub(super) fn render_presets_page(
         .child(
             vstack(2.)
                 .w_full()
-                .child(
-                    div()
-                        .text_size(t.text_md)
-                        .text_color(t.text)
-                        .child(p_str::settings_heading(loc)),
-                )
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_faint)
-                        .child(p_str::settings_hint(loc)),
-                ),
+                .child(text_label(p_str::settings_heading(loc), t.text_md, t.text))
+                .child(text_label(
+                    p_str::settings_hint(loc),
+                    t.text_sm,
+                    t.text_faint,
+                )),
         )
         .child(render_active_card(model, m, active_preset, modified, t, cx))
         .child(
@@ -362,14 +350,11 @@ pub(super) fn render_presets_page(
                 .w_full()
                 .child(section_label(p_str::section_custom(loc), t))
                 .when(custom_cards.is_empty(), |d| {
-                    d.child(
-                        surface_card(SPACE_XS, t).p(px(SPACE_MD)).child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_faint)
-                                .child(p_str::custom_empty_hint(loc)),
-                        ),
-                    )
+                    d.child(surface_card(SPACE_XS, t).p(px(SPACE_MD)).child(text_label(
+                        p_str::custom_empty_hint(loc),
+                        t.text_sm,
+                        t.text_faint,
+                    )))
                 })
                 .children(custom_cards),
         )

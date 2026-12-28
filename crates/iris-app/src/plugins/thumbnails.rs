@@ -441,17 +441,21 @@ impl<T> ThumbnailCache<T> {
             };
             (binding, source, entry, meta.details.as_ref()?)
         };
-        let snapshot = stream.playlist_snapshot.as_deref().filter(|_| {
-            stream
-                .playlist_binding
-                .as_ref()
-                .is_some_and(|b| Arc::ptr_eq(binding, b))
-                && (index.is_some()
-                    || stream
-                        .playlist_current
-                        .and_then(|i| stream.playlist.get(i))
-                        .is_some_and(|row| row.source_id == source && row.entry_id == entry))
-        });
+        let snapshot = stream
+            .group_source
+            .as_ref()
+            .and_then(|g| g.revision.as_deref())
+            .filter(|_| {
+                stream
+                    .playlist_binding
+                    .as_ref()
+                    .is_some_and(|b| Arc::ptr_eq(binding, b))
+                    && (index.is_some()
+                        || stream
+                            .playlist_current
+                            .and_then(|i| stream.playlist.get(i))
+                            .is_some_and(|row| row.source_id == source && row.entry_id == entry))
+            });
         self.cover(
             ctrl,
             binding,

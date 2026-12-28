@@ -78,7 +78,6 @@ KNOWN_UI_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset({
     ("plugin_ui", "sidebar"),
     ("sidebar", "context_menu"),
     ("sidebar", "controls"),
-    ("sidebar", "nav"),
     ("sidebar", "plugin_runtime"),
     ("sidebar", "plugin_ui"),
     ("sidebar", "window_manager"),

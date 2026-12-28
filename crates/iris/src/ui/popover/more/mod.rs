@@ -5,11 +5,12 @@
 
 mod sections;
 
+use crate::ui::strings::feedback;
 use std::time::Instant;
 
 use crate::ui::kit::IconSize;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, App, Context, Entity, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::playback::deinterlace_label;
@@ -23,12 +24,14 @@ use iris_core::player::{AspectMode, format_time};
 use iris_core::settings::{DeinterlaceMode, VideoEqProfile};
 
 use super::super::WindowShell;
-use super::super::actions::{FitImage, ToggleSlideshow};
 use super::super::controls::DockOverflowControl;
 use super::super::kit::form::segmented;
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::modal::menu_row;
-use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
+use super::super::kit::{
+    badge_pill, ellipsis_text, hbetween, hstack, icon, stable_element_id, vstack,
+};
+use super::super::state::ChapterTarget;
 use super::super::views::model_listener;
 use super::{
     POPOVER_ROW_PAD_X, PluginStatusRow, PopoverAction, PopoverModel, RenderAction,
@@ -47,6 +50,7 @@ use sections::{
     wrap_row,
 };
 
+#[derive(Clone)]
 pub(super) struct MoreActionRow {
     pub(super) id: SharedString,
     pub(super) icon: Option<Icon>,
@@ -55,6 +59,7 @@ pub(super) struct MoreActionRow {
     pub(super) pad_x: f32,
 }
 
+#[derive(Clone)]
 pub(super) enum MoreStatic {
     OverflowHeader,
     OverflowDivider,
@@ -67,18 +72,11 @@ pub(super) enum MoreStatic {
     ChaptersHeader,
 }
 
+#[derive(Clone)]
 pub(super) enum MoreAction {
-    OverflowVolume {
-        muted: bool,
-        volume: f64,
-    },
+    OverflowVolume { muted: bool, volume: f64 },
     Action(MoreActionRow),
     Status(PluginStatusRow),
-    Chapter {
-        index: usize,
-        time: f64,
-        active: bool,
-    },
 }
 
 pub(super) struct MoreLayout {
@@ -321,17 +319,6 @@ pub(super) fn build_more_model(
 
     if !state.chapters.is_empty() {
         nodes.push(ScrollNode::Static(MoreStatic::ChaptersHeader));
-        for (i, ch) in state.chapters.iter().enumerate() {
-            nodes.push(ScrollNode::Action {
-                label: super::super::strings::chrome::chapter_title(loc, i, &ch.title).into(),
-                action: PopoverAction::SelectChapter(i),
-                row: MoreAction::Chapter {
-                    index: i,
-                    time: ch.time,
-                    active: state.current_chapter == i as i64,
-                },
-            });
-        }
     }
 
     (layout.is_visual, PopoverModel::scroll_only(nodes))
@@ -428,35 +415,21 @@ impl WindowShell {
         self.catalog_ui.slideshow_task = None;
     }
 
-    pub(in crate::ui) fn toggle_slideshow(
-        &mut self,
-        _: &ToggleSlideshow,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::ui) fn toggle_slideshow(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         if !self.catalog_ui.slideshow.is_active() {
             if !self.photo_open_failed() && self.playback_view().kind() != Some(Kind::Photo) {
-                self.show_toast(
-                    loc.pick(
-                        "请先打开照片再开启幻灯片",
-                        "Open a photo before starting a slideshow",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::slideshow_needs_photo(loc), cx);
                 return;
             }
             if !self.can_step_photo(1) {
-                self.show_toast(
-                    loc.pick("当前列表没有其他照片", "No other photos in this list"),
-                    cx,
-                );
+                self.show_toast(feedback::no_more_photos(loc), cx);
                 return;
             }
         }
         let active = self.catalog_ui.slideshow.toggle();
         if active && self.active().image.zoomed() {
-            self.fit_image(&FitImage, window, cx);
+            self.fit_image(cx);
         }
         let interval = self.catalog_ui.slideshow.interval().label(loc);
         self.reschedule_slideshow_timer(cx);
@@ -519,9 +492,7 @@ impl WindowShell {
                     self.playback()
                         .photo_selection_uri()
                         .as_ref()
-                        .is_some_and(|cur| {
-                            super::super::native_photo::same_photo_album(anchor, cur)
-                        })
+                        .is_some_and(|cur| anchor.same_photo_album(cur))
                 });
                 if in_queue == from_queue
                     && same_album
@@ -803,26 +774,32 @@ fn render_more_action_node(
                     .into_any_element()
             }
         }
-        MoreAction::Chapter {
-            index,
-            time,
-            active,
-        } => select_row(
-            ("ch-row", index),
-            item.label,
-            Some(format_time(time).into()),
-            active,
-            item.kb_focused,
-            false,
-            t,
-            cx,
-        )
-        .text_size(t.text_sm)
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.execute_popover_action(action.clone(), w, cx);
-        }))
-        .into_any_element(),
     }
+}
+
+// Chapters form a uniform suffix of the mixed-height menu. Only materialize
+// rows requested by keyboard navigation or by the visible GPUI list.
+pub(super) fn chapter_item(m: &WindowShell, index: usize) -> Option<(ChapterTarget, SharedString)> {
+    let chapter = m.playback_view().state().chapters.get(index)?;
+    let target = ChapterTarget::new(m.playback().committed_generation(), index, chapter.time);
+    let title = super::super::strings::chrome::chapter_title(m.ui_locale(), index, &chapter.title);
+    Some((target, title.into()))
+}
+
+pub(super) fn keyboard_bar(
+    m: &WindowShell,
+    model: &PopoverModel<MoreStatic, MoreAction>,
+) -> Option<(usize, usize, SharedString)> {
+    let selected = m.live_popover_selection()?;
+    let chapters = &m.playback_view().state().chapters;
+    let count = model.entry_count();
+    let index = match selected.action {
+        PopoverAction::SelectChapter(target) => {
+            count + target.resolve(m.playback().committed_generation(), chapters)?
+        }
+        _ => model.focused_index(m)?,
+    };
+    Some((index, count + chapters.len(), selected.label.clone()))
 }
 
 pub(super) fn render_more_popover(
@@ -854,19 +831,65 @@ pub(super) fn render_more_popover(
             (EQ_ROW_IDS[i], ch, ch.value(state))
         }),
     };
-    let focused_ix = m.overlays.popover_index;
-    let scroll_handle = m.overlays.menu_scroll.clone();
-    let scroll_nodes = more_model.into_render_parts(focused_ix).scroll;
-
-    let scroll_children: Vec<AnyElement> = scroll_nodes
-        .into_iter()
-        .map(|node| match node {
-            RenderScrollNode::Static(st_node) => {
-                render_more_static_node(model, st_node, &render_state, t, cx)
+    let focused = more_model.focused_index(m);
+    let nodes = more_model.into_render_parts(focused).scroll;
+    let selected_chapter = m
+        .live_popover_selection()
+        .and_then(|selected| match selected.action {
+            PopoverAction::SelectChapter(target) => {
+                target.resolve(m.playback().committed_generation(), &state.chapters)
             }
-            RenderScrollNode::Action(item) => render_more_action_node(model, item, loc, t, cx),
-        })
-        .collect();
+            _ => None,
+        });
+    let selected_row = selected_chapter.map(|i| nodes.len() + i).or_else(|| {
+        nodes
+            .iter()
+            .position(|node| matches!(node, RenderScrollNode::Action(row) if row.kb_focused))
+    });
+    let scroll = m.overlays.more_scroll.clone();
+    super::super::kit::list_row::sync_menu_rows(
+        &scroll,
+        nodes.len() + state.chapters.len(),
+        selected_row,
+        t.row_h,
+    );
+    let rows = model.clone();
+    let list = gpui::list(scroll.clone(), move |ix, _, cx| {
+        if let Some(row) = nodes.get(ix) {
+            return match row.clone() {
+                RenderScrollNode::Static(row) => {
+                    render_more_static_node(&rows, row, &render_state, t, cx)
+                }
+                RenderScrollNode::Action(item) => render_more_action_node(&rows, item, loc, t, cx),
+            };
+        }
+        let index = ix - nodes.len();
+        let m = rows.read(cx);
+        let Some((target, label)) = chapter_item(m, index) else {
+            return div().into_any_element();
+        };
+        select_row(
+            stable_element_id("ch-row", target),
+            label,
+            Some(format_time(target.time()).into()),
+            m.playback_view().state().current_chapter == index as i64,
+            selected_chapter == Some(index),
+            false,
+            t,
+            cx,
+        )
+        .text_size(t.text_sm)
+        .on_click(model_listener(&rows, move |this, _, w, cx| {
+            this.execute_popover_action(PopoverAction::SelectChapter(target), w, cx);
+        }))
+        .into_any_element()
+    })
+    // The popover only sets max-height. Its list must contribute an intrinsic
+    // height or the parent collapses to just the header and keyboard hint.
+    .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+    .w_full()
+    .min_h_0()
+    .py(px(MORE_SCROLL_PAD_Y));
 
     vstack(0.)
         .w_full()
@@ -884,19 +907,8 @@ pub(super) fn render_more_popover(
             t,
             cx,
         ))
-        .child(
-            vstack(0.)
-                .id("more-scroll")
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&scroll_handle)
-                .py(px(MORE_SCROLL_PAD_Y))
-                .children(scroll_children),
-        )
-        .child(super::super::kit::list_row::scroll_indicator(
-            scroll_handle,
-            t,
+        .child(list)
+        .child(super::super::kit::list_row::virtual_scroll_indicator(
+            scroll, t,
         ))
 }

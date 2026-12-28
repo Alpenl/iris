@@ -4,6 +4,23 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+### 菜单与键盘操作
+
+- 在插件的「+N」和「更多」菜单中，方向键能逐项经过同名、同命令的控件。菜单刷新后焦点跟随原控件，控件消失时按回车不会触发另一项。
+- 在设置中用方向键搜索时，当前结果会滚动到可见区域。刷新目录后按回车，仍会打开之前选中的文件。
+
+### 播放与插件
+
+- 从队列移除正在加载或播放的文件再添加同一路径时，切到下一首不再跳过条目。音轨和字幕轨超出菜单显示范围时，仍可正确循环切换。
+- 修复笔记搜索清空结果后点错时间点的问题。多窗口插件目录会同步更新，即使条目数量和日期没有变化。WebDAV 文件名按播放器的自然顺序排列。
+
+### English
+
+- Arrow keys now move past plugin controls that share a name and command in the +N and More menus. Focus follows the original control across refreshes. Enter does nothing if that control disappears.
+- Keyboard navigation keeps the selected settings result visible. Pressing Enter after a directory refresh opens the file you selected.
+- Removing and re-adding a loading or playing file no longer skips a queue entry. Audio and subtitle cycling works beyond the visible track list.
+- Selecting a note after a search with no matches seeks to the correct time. Plugin catalogs refresh across windows even when the date and item count stay the same. WebDAV listings use the player's natural filename order.
+
 ## [v0.0.65] — 2026-12-28
 
 ### 快捷键与预设

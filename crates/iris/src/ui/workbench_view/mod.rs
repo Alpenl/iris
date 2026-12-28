@@ -23,9 +23,10 @@ pub(in crate::ui) use layout::{
     TrustedModal, TrustedModalKind, TrustedModalStack, render_trusted_workbench_modals,
 };
 
+use crate::ui::strings::feedback;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,21 +37,19 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use iris_api::v2::{
-    Id, SubtitleTransferMode, WireU64, enhance::Chapter as ApiChapter, enhance::SubtitleFormat,
-};
+use iris_api::v2::{Id, SubtitleTransferMode, enhance::SubtitleFormat};
 use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
 use iris_app::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CatalogEntryKey,
-    DialCancelReason, DialReleaseOutcome, DialStepOutcome, WorkbenchExitReason,
-    WorkbenchNavigation as Nav, WorkbenchPageMount, WorkbenchPageState, WorkbenchPageTarget,
-    WorkbenchPages, format_workbench_numeric_binding, resolve_workbench_text,
+    CatalogVisit, CatalogVisitEntry, DialCancelReason, DialReleaseOutcome, DialStepOutcome,
+    WorkbenchExitReason, WorkbenchNavigation as Nav, WorkbenchPageMount, WorkbenchPageState,
+    WorkbenchPageTarget, WorkbenchPages, format_workbench_numeric_binding, resolve_workbench_text,
 };
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, ValidatedWorkbenchBundle,
 };
 
-use super::actions::OpenFile;
+use super::kit::stable_ui_hash;
 use super::state::PopoverKind;
 use super::views::model_listener;
 use super::window_manager::WindowManager;
@@ -199,6 +198,37 @@ pub(in crate::ui) struct WorkbenchDevtoolsProbes {
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 impl WorkbenchDevtoolsProbes {
+    fn button(
+        &self,
+        plugin_id: &str,
+        node_id: String,
+        action: &'static str,
+        in_slot: bool,
+        disabled: bool,
+    ) -> impl IntoElement + use<> {
+        let probes = self.buttons.clone();
+        let plugin_id = plugin_id.to_owned();
+        gpui::canvas(
+            move |rect, window, _| {
+                let bounds = rect.intersect(&window.content_mask().bounds);
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    probes.borrow_mut().push(WorkbenchButtonProbe {
+                        plugin_id,
+                        node_id,
+                        action,
+                        in_slot,
+                        disabled,
+                        bounds,
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
     pub(in crate::ui) fn reset_frame(&self) {
         self.content.replace(Default::default());
         self.components.borrow_mut().clear();
@@ -212,8 +242,23 @@ impl WorkbenchDevtoolsProbes {
     }
 }
 
-type RegionStamp = (Id, Id, u64, u64);
-type EpisodeNumbersCache = Option<(u64, u64, usize, Option<Rc<[u32]>>)>;
+#[derive(Clone, Debug)]
+struct RegionStamp {
+    instance: Id,
+    media: Id,
+    duration_ms: u64,
+    chapters: Arc<[iris_core::player::Chapter]>,
+}
+impl PartialEq for RegionStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.instance == other.instance
+            && self.media == other.media
+            && self.duration_ms == other.duration_ms
+            && (Arc::ptr_eq(&self.chapters, &other.chapters) || self.chapters == other.chapters)
+    }
+}
+
+type EpisodeCache = Option<((u64, u64, usize), Rc<layout::EpisodeIndex>)>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct VolumeArcDrag {
@@ -236,6 +281,9 @@ struct CatalogRowFocus {
     position: Cell<Option<usize>>,
 }
 
+// The same plugin ID can reappear in a different workbench or session.
+type ContentProvider = (Id, String, String);
+
 /// Lightweight window-local UI state supporting custom declarative workbenches without
 /// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
 #[derive(Default)]
@@ -249,7 +297,7 @@ pub(in crate::ui) struct WorkbenchUiState {
     catalog_picker: Option<SharedString>,
     tools: layout::ToolChoices,
     media: RefCell<media::Surfaces>,
-    content_provider: Option<(Id, String, String)>,
+    content_provider: Option<ContentProvider>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) seek_dispatches: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -260,12 +308,12 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(in crate::ui) entry_menu: Option<EntryMenu>,
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
     pub(in crate::ui) volume_arc: Option<VolumeArcDrag>,
-    pub(super) episode_numbers: RefCell<EpisodeNumbersCache>,
+    episode_index: RefCell<EpisodeCache>,
     collections: RefCell<BTreeMap<(SharedString, Option<u64>), CollectionScroll>>,
     catalog_focus: Option<CatalogRowFocus>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     page_scroll: RefCell<Option<ScrollHandle>>,
-    pub(super) last_region_sync: Option<RegionStamp>,
+    last_region_sync: Option<RegionStamp>,
     region_retry: Option<(RegionStamp, u8, Instant)>,
     pub(super) decor_effective_secs: Cell<f64>,
     pub(super) decor_last_instant: Cell<Option<Instant>>,
@@ -376,7 +424,8 @@ impl WorkbenchUiState {
         self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
         self.volume_arc = None;
-        *self.episode_numbers.borrow_mut() = None;
+        self.episode_index.get_mut().take();
+        self.catalog_picker = None;
         self.last_region_sync = None;
         self.region_retry = None;
         self.decor_effective_secs.set(0.0);
@@ -390,12 +439,30 @@ impl WorkbenchUiState {
 #[derive(Clone, Debug)]
 pub(super) struct ItemBindContext {
     pub(super) visit_id: Option<u64>,
-    pub(super) item_name: String,
-    pub(super) source_plugin_id: Option<String>,
-    pub(super) source_id: Option<String>,
-    pub(super) source_installation_id: Option<String>,
+    pub(super) item_name: SharedString,
+    pub(super) source_plugin_id: SharedString,
+    pub(super) source_id: SharedString,
+    pub(super) source_installation_id: Option<SharedString>,
     pub(super) entry_key: Option<CatalogEntryKey>,
     pub(super) is_folder: bool,
+}
+
+impl ItemBindContext {
+    /// The row and its press must agree even after a provider reinstall or
+    /// when two fixed folders share a source. Labels can change independently.
+    fn stable_key(&self) -> String {
+        if let Some(key) = &self.entry_key {
+            format!("wb-entry-{}", stable_ui_hash((self.visit_id, key)))
+        } else {
+            format!(
+                "wb-src-{}:{}:{}:{:?}",
+                self.source_installation_id.as_deref().unwrap_or_default(),
+                self.source_plugin_id,
+                self.source_id,
+                self.visit_id
+            )
+        }
+    }
 }
 
 /// Bind the visible choices to the catalog row the user actually opened.
@@ -439,9 +506,9 @@ pub(super) struct SlotMount {
 #[derive(Clone)]
 pub(super) struct PageTarget {
     instance: Id,
-    mount: Option<SlotMount>,
-    path: Option<String>,
-    page_id: Option<String>,
+    mount: Option<Rc<SlotMount>>,
+    path: Option<SharedString>,
+    page_id: Option<SharedString>,
 }
 
 impl PageTarget {
@@ -601,12 +668,12 @@ impl PageTarget {
         &self,
         wb: &ActiveCustomWorkbench,
         visits: &'a iris_app::CatalogVisitManager,
-    ) -> Option<&'a iris_app::CatalogVisit> {
+    ) -> Option<&'a CatalogVisit> {
         let bound = self.read(wb, |p| p.current().and_then(|entry| entry.visit_id))?;
         visits.visit(bound?)
     }
 
-    fn visit<'a>(&self, shell: &'a WindowShell) -> Option<&'a iris_app::CatalogVisit> {
+    fn visit<'a>(&self, shell: &'a WindowShell) -> Option<&'a CatalogVisit> {
         let visit = self.bound_visit(
             shell.app.active_custom_workbench()?,
             shell.plugins().catalog_visits(),
@@ -614,21 +681,25 @@ impl PageTarget {
         shell.plugins().live_catalog_visit(visit.visit_id)
     }
 
-    fn selected_entry(&self, shell: &WindowShell) -> Option<CatalogEntryKey> {
-        let visit = self.visit(shell)?;
-        let key = self
-            .current(shell)
-            .and_then(|p| p.selected_entry)
-            .or_else(|| visit.selected_entry_id.clone())?;
-        visit.find_entry(&key)?;
-        Some(key)
+    fn selected_entry<'a>(
+        &self,
+        shell: &WindowShell,
+        visit: &'a CatalogVisit,
+    ) -> Option<&'a CatalogVisitEntry> {
+        self.current(shell, |page| {
+            let key = page
+                .selected_entry
+                .as_ref()
+                .or(visit.selected_entry_id.as_ref())?;
+            visit.find_entry(key)
+        })?
     }
 
     fn item_visit<'a>(
         &self,
         shell: &'a WindowShell,
         item: Option<&ItemBindContext>,
-    ) -> Option<&'a iris_app::CatalogVisit> {
+    ) -> Option<&'a CatalogVisit> {
         if let Some(id) = item.and_then(|it| it.visit_id)
             && let Some(v) = shell.plugins().live_catalog_visit(id)
             && let Some(source) = &v.fixed
@@ -648,6 +719,20 @@ impl PageTarget {
                 .filter(|visit| visit.visit_id == id);
         }
         self.visit(shell)
+            .filter(|visit| item.is_none_or(|it| it.visit_id == Some(visit.visit_id)))
+    }
+
+    fn row<'a>(
+        &self,
+        shell: &'a WindowShell,
+        item: Option<&ItemBindContext>,
+    ) -> Option<(&'a CatalogVisit, &'a CatalogVisitEntry)> {
+        let visit = self.item_visit(shell, item)?;
+        let row = match item {
+            Some(it) => visit.find_entry(it.entry_key.as_ref()?),
+            None => self.selected_entry(shell, visit),
+        }?;
+        Some((visit, row))
     }
 
     fn entry_target(
@@ -657,16 +742,19 @@ impl PageTarget {
     ) -> Option<iris_app::CatalogEntryTarget> {
         let visit = self.item_visit(shell, item)?;
         let key = match item {
-            Some(it) if it.visit_id == Some(visit.visit_id) => it.entry_key.clone()?,
-            Some(_) => return None,
-            None => self.selected_entry(shell)?,
+            Some(it) => it.entry_key.clone()?,
+            None => self.selected_entry(shell, visit)?.key.clone(),
         };
         Some(visit.entry_target(key))
     }
 
-    fn current(&self, shell: &WindowShell) -> Option<iris_app::WorkbenchPageEntry> {
+    fn current<T>(
+        &self,
+        shell: &WindowShell,
+        read: impl FnOnce(&iris_app::WorkbenchPageEntry) -> T,
+    ) -> Option<T> {
         self.read(shell.app.active_custom_workbench()?, |pages| {
-            pages.current().cloned()
+            pages.current().map(read)
         })?
     }
 }
@@ -691,17 +779,13 @@ impl RangeTarget {
 pub(super) struct WorkbenchRenderCtx {
     pub(super) plugin_id: String,
     pub(super) digest_hex: String,
-    pub(super) workbench_instance_id: Id,
+    pub(super) pages: PageTarget,
     pub(super) bundle: Arc<ValidatedWorkbenchBundle>,
     pub(super) active_locale: String,
-    pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
     pub(super) fonts: ThemeFonts,
     pub(super) layout_direction: iris_api::LayoutDirection,
     pub(super) slot_scope: Option<String>,
-    pub(super) mount: Option<SlotMount>,
-    pub(super) page_path: Option<String>,
-    pub(super) page_id: Option<String>,
     pub(super) render_viewport: Option<ViewportRenderer>,
 }
 
@@ -745,28 +829,23 @@ impl WorkbenchRenderCtx {
         Self {
             plugin_id: wb.plugin_id.clone(),
             digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
-            workbench_instance_id: wb.workbench_instance_id,
+            pages: PageTarget::main(wb.workbench_instance_id),
             bundle: Arc::clone(&wb.bundle),
             active_locale,
-            system_locale: crate::platform::system_locale_tag(),
             tokens,
             fonts: shell.effective_workbench_fonts(),
             layout_direction,
             slot_scope,
-            mount: None,
-            page_path: None,
-            page_id: None,
             render_viewport,
         }
     }
 
-    fn page_target(&self) -> PageTarget {
-        PageTarget {
-            instance: self.workbench_instance_id,
-            mount: self.mount.clone(),
-            path: self.page_path.clone(),
-            page_id: self.page_id.clone(),
+    fn with_direction(&self, direction: iris_api::LayoutDirection) -> Cow<'_, Self> {
+        let mut ctx = Cow::Borrowed(self);
+        if direction != self.layout_direction {
+            ctx.to_mut().layout_direction = direction;
         }
+        ctx
     }
 
     pub(super) fn in_slot(&self) -> bool {
@@ -787,20 +866,20 @@ impl WorkbenchRenderCtx {
             return None;
         }
         let scope = format!("{slot_id}:{plugin_id}:{slot_view_id}");
+        // A mounted component may offer different catalogs from its host.
+        let active_locale = bundle
+            .resolve_locale_tag(Some(&self.active_locale), &[])
+            .unwrap_or_else(|| self.active_locale.clone());
         Some(Self {
             plugin_id,
             digest_hex,
-            workbench_instance_id: self.workbench_instance_id,
+            pages: PageTarget::main(self.pages.instance),
             bundle,
-            active_locale: self.active_locale.clone(),
-            system_locale: self.system_locale.clone(),
+            active_locale,
             tokens: self.tokens,
             fonts: self.fonts.clone(),
             layout_direction: self.layout_direction,
             slot_scope: Some(scope),
-            mount: None,
-            page_path: None,
-            page_id: None,
             render_viewport: self.render_viewport,
         })
     }
@@ -808,10 +887,10 @@ impl WorkbenchRenderCtx {
     /// Allocates a collision-free GPUI element ID scoped by workbench instance and,
     /// when inside a component slot, by `(slot_id, plugin_id, slot_view_id)`.
     pub(super) fn element_id(&self, kind: &str, node_id: &str) -> SharedString {
-        let instance = self.workbench_instance_id.0;
+        let instance = self.pages.instance.0;
         let scope = self.slot_scope.as_deref().unwrap_or("");
-        let path = self.page_path.as_deref().unwrap_or("");
-        let page = self.page_id.as_deref().unwrap_or("");
+        let path = self.pages.path.as_deref().unwrap_or("");
+        let page = self.pages.page_id.as_deref().unwrap_or("");
         format!("wb-{kind}-{instance}:{scope}:{path}:{page}:{node_id}").into()
     }
 
@@ -819,7 +898,7 @@ impl WorkbenchRenderCtx {
     /// cross between the host workbench and a mounted component slot with the same `id`.
     pub(super) fn scoped_node_id(&self, node_id: &str) -> String {
         let id = self.element_id("input", node_id);
-        match &self.mount {
+        match &self.pages.mount {
             Some(mount) => format!("mount-{}/{id}", mount.generation),
             None => id.to_string(),
         }
@@ -985,24 +1064,19 @@ fn workbench_binding(
             })
             .unwrap_or_else(|| loc.pick("未打开媒体", "No Media").to_owned()),
         ViewBinding::LyricsCurrentLine => view.current_sub_text().unwrap_or("").to_owned(),
-        ViewBinding::SelectionName => return resolve_selected_entry_name(shell, pages),
-        ViewBinding::ItemName => item?.item_name.clone(),
+        ViewBinding::ItemName => item?.item_name.to_string(),
         ViewBinding::SelectionThumbnail => return None,
         ViewBinding::ItemSubtitle
         | ViewBinding::ItemBadge
         | ViewBinding::ItemDescription
+        | ViewBinding::SelectionName
         | ViewBinding::SelectionSubtitle
         | ViewBinding::SelectionBadge
         | ViewBinding::SelectionDescription => {
-            let target =
-                pages.entry_target(shell, if binding.is_item_scoped() { item } else { None })?;
-            let e = &shell
-                .plugins()
-                .catalog_visits()
-                .visit(target.visit_id)?
-                .find_entry(&target.key)?
-                .entry;
+            let (_, row) = pages.row(shell, item.filter(|_| binding.is_item_scoped()))?;
+            let e = &row.entry;
             match binding {
+                ViewBinding::SelectionName => e.name.clone(),
                 ViewBinding::ItemSubtitle | ViewBinding::SelectionSubtitle => e.subtitle.clone()?,
                 ViewBinding::ItemBadge | ViewBinding::SelectionBadge => e.badge.clone()?,
                 _ => e.description.clone()?,
@@ -1011,13 +1085,8 @@ fn workbench_binding(
         ViewBinding::ItemCreator
         | ViewBinding::ItemCollection
         | ViewBinding::ItemUnavailableReason => {
-            let visit = pages.item_visit(shell, item)?;
-            let item = item.filter(|i| i.visit_id == Some(visit.visit_id))?;
-            let details = visit
-                .find_entry(item.entry_key.as_ref()?)?
-                .entry
-                .details
-                .as_ref()?;
+            let (_, row) = pages.row(shell, Some(item?))?;
+            let details = row.entry.details.as_ref()?;
             match binding {
                 ViewBinding::ItemCreator => details.creator.clone()?,
                 ViewBinding::ItemCollection => details.collection.clone()?,
@@ -1110,14 +1179,6 @@ fn workbench_binding(
     Some(value)
 }
 
-fn resolve_selected_entry_name(shell: &WindowShell, pages: &PageTarget) -> Option<String> {
-    let key = pages.selected_entry(shell)?;
-    pages
-        .visit(shell)?
-        .find_entry(&key)
-        .map(|entry| entry.entry.name.clone())
-}
-
 pub(super) fn resolve_localized_text(
     shell: &WindowShell,
     rctx: &WorkbenchRenderCtx,
@@ -1127,15 +1188,8 @@ pub(super) fn resolve_localized_text(
 ) -> String {
     let value = spec
         .bind
-        .and_then(|binding| workbench_binding(shell, &rctx.page_target(), item, binding, format));
-    let sys_slice: Vec<&str> = rctx.system_locale.as_deref().into_iter().collect();
-    resolve_workbench_text(
-        &rctx.bundle,
-        Some(rctx.active_locale.as_str()),
-        &sys_slice,
-        spec,
-        value,
-    )
+        .and_then(|binding| workbench_binding(shell, &rctx.pages, item, binding, format));
+    resolve_workbench_text(&rctx.bundle, &rctx.active_locale, spec, value)
 }
 
 /// Resolves a button icon ID against the active workbench's scoped plugin asset lease first,
@@ -1249,15 +1303,7 @@ fn button_target(
         | ViewAction::ChooseVariant
         | ViewAction::RetryStream
         | ViewAction::CancelGroup => action.as_str().to_owned(),
-        ViewAction::BrowseSource => item
-            .and_then(|it| {
-                Some(format!(
-                    "src:{}:{}",
-                    it.source_plugin_id.as_deref()?,
-                    it.source_id.as_deref()?
-                ))
-            })
-            .unwrap_or_else(|| "src:none".to_owned()),
+        ViewAction::BrowseSource => item.map(ItemBindContext::stable_key).unwrap_or_default(),
         ViewAction::OpenEntry
         | ViewAction::PlayEntry
         | ViewAction::ResumeEntry
@@ -1281,8 +1327,7 @@ fn button_target(
         ViewAction::OpenAuxiliary => format!("aux:{}", target.unwrap_or("")),
         ViewAction::NavigateBack => {
             let cur = pages
-                .current(shell)
-                .map(|entry| entry.page_id)
+                .current(shell, |entry| entry.page_id.clone())
                 .unwrap_or_default();
             format!("back:{cur}")
         }
@@ -1380,6 +1425,39 @@ pub(super) struct WorkbenchButtonSpec<'a> {
     pub(super) item: Option<&'a ItemBindContext>,
 }
 
+/// Pointer, keyboard and AccessKit use the same painted target and page.
+struct WorkbenchButton {
+    painted: ButtonMeaning,
+    pages: PageTarget,
+    item: Option<ItemBindContext>,
+}
+
+impl WorkbenchButton {
+    fn activate(
+        &self,
+        shell: &mut WindowShell,
+        window: &mut Window,
+        cx: &mut Context<WindowShell>,
+    ) {
+        let action = self.painted.action;
+        let target = self.painted.target.as_deref();
+        let item = self.item.as_ref();
+        // A page can change before repaint while the old handler is installed.
+        if self.painted
+            == button_target(
+                shell,
+                &self.pages,
+                &self.painted.node_id,
+                action,
+                target,
+                item,
+            )
+        {
+            shell.execute_workbench_action(&self.pages, action, target, item, window, cx);
+        }
+    }
+}
+
 /// Wires focus, AccessKit activation, polarity-checked press/release, and keyboard (`Enter`/`Space`)
 /// handlers consistently across Canvas and Flow custom-workbench buttons.
 pub(super) fn bind_workbench_button_interactions<F>(
@@ -1399,19 +1477,20 @@ where
         return btn.opacity(0.5);
     }
     let t = rctx.tokens;
-    let wb_id = rctx.workbench_instance_id;
-    let pages = rctx.page_target();
-    // A directory replacement can reuse both the template and the row id.
-    // Compare the painted target on every activation path, including handlers
-    // still installed between delivery of a new page and the next paint.
-    let painted = Rc::new(button_target(
-        shell,
-        &pages,
-        &rctx.scoped_node_id(spec.node_id),
-        action,
-        spec.target,
-        spec.item,
-    ));
+    let wb_id = rctx.pages.instance;
+    let pages = rctx.pages.clone();
+    let button = Rc::new(WorkbenchButton {
+        painted: button_target(
+            shell,
+            &pages,
+            &rctx.scoped_node_id(spec.node_id),
+            action,
+            spec.target,
+            spec.item,
+        ),
+        pages,
+        item: spec.item.cloned(),
+    });
     let btn = if let Some(item) = spec.item
         && let Some(row) = &shell.workbench_ui.catalog_focus
         && item.visit_id == Some(row.visit)
@@ -1429,27 +1508,9 @@ where
     } else {
         btn
     };
-    let down = painted.clone();
-    let up = painted.clone();
-    let item = spec.item.cloned();
-    let activate =
-        move |shell: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
-            let target = painted.target.as_deref();
-            if *painted
-                == button_target(
-                    shell,
-                    &pages,
-                    &painted.node_id,
-                    action,
-                    target,
-                    item.as_ref(),
-                )
-            {
-                shell.execute_workbench_action(&pages, action, target, item.as_ref(), window, cx);
-            }
-        };
-    let a11y_activate = activate.clone();
-    let pointer_activate = activate.clone();
+    let down = button.clone();
+    let up = button.clone();
+    let a11y = button.clone();
     let hit_down = hit_test.clone();
     let hit_up = hit_test;
     let weak_a11y = model.downgrade();
@@ -1460,7 +1521,7 @@ where
         .key_context("WorkbenchButton")
         .focus_visible(|s| s.border_1().border_color(t.accent))
         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-            let _ = weak_a11y.update(cx, |shell, cx| a11y_activate(shell, window, cx));
+            let _ = weak_a11y.update(cx, |shell, cx| a11y.activate(shell, window, cx));
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -1471,7 +1532,7 @@ where
                 {
                     return;
                 }
-                let meaning = pointer_meaning(shell, &down);
+                let meaning = pointer_meaning(shell, &down.painted);
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb.workbench_instance_id == wb_id
                 {
@@ -1484,7 +1545,7 @@ where
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseUpEvent, window, cx| {
                 let inside = hit_up(ev.position);
-                let meaning = pointer_meaning(shell, &up);
+                let meaning = pointer_meaning(shell, &up.painted);
                 let outcome = shell
                     .app
                     .active_custom_workbench_mut()
@@ -1493,7 +1554,7 @@ where
                     .unwrap_or(ButtonReleaseOutcome::Idle);
                 if let ButtonReleaseOutcome::Execute(_) = outcome {
                     cx.stop_propagation();
-                    pointer_activate(shell, window, cx);
+                    up.activate(shell, window, cx);
                 }
             }),
         )
@@ -1512,7 +1573,7 @@ where
                     if ev.is_held {
                         return;
                     }
-                    activate(shell, window, cx);
+                    button.activate(shell, window, cx);
                 }
             },
         ))
@@ -1522,72 +1583,32 @@ impl WindowShell {
     /// The picker also depends on the current panel set. Repaint it when a
     /// provider appears or disappears, including while playback is paused.
     pub(in crate::ui) fn workbench_content_panel_visible(&self) -> bool {
+        self.app
+            .active_custom_workbench()
+            .is_some_and(|wb| wb.pages.content_panel_visible())
+    }
+
+    fn content_provider_available(&self, (instance, pid, owner): &ContentProvider) -> bool {
         self.app.active_custom_workbench().is_some_and(|wb| {
-            wb.bundle.derived_scope.has_content_panel
-                && wb.bundle.main_view.as_ref().is_some_and(|doc| {
-                    active_subtree_contains(&doc.root, "", &wb.pages, &|node| {
-                        matches!(node, ViewNode::ContentPanel { .. })
-                    })
-                })
-        })
+            wb.workbench_instance_id == *instance && wb.pages.content_panel_visible()
+        }) && self.plugins().window().content_owner(pid).as_ref() == Some(owner)
+            && self.visible_sidebar_panels().any(|(p, _, _)| p == pid)
+    }
+
+    fn selected_content_provider(&self) -> Option<&ContentProvider> {
+        self.workbench_ui
+            .content_provider
+            .as_ref()
+            .filter(|p| self.content_provider_available(p))
     }
 
     pub(in crate::ui) fn workbench_content_provider(&self) -> Option<&str> {
-        let (instance, pid, owner) = self.workbench_ui.content_provider.as_ref()?;
-        let wb = self.app.active_custom_workbench()?;
-        (wb.workbench_instance_id == *instance
-            && self.workbench_content_panel_visible()
-            && self.plugins().window().content_owner(pid).as_ref() == Some(owner)
-            && self.visible_sidebar_panels().iter().any(|(p, _)| *p == pid))
-        .then_some(pid.as_str())
+        self.selected_content_provider()
+            .map(|(_, pid, _)| pid.as_str())
     }
 
     pub(in crate::ui) fn workbench_content_visible(&self, pid: &str) -> bool {
         self.workbench_content_provider() == Some(pid)
-    }
-}
-
-/// Hit testing and accessible actions must use the same page as the viewport.
-fn active_subtree_contains(
-    node: &ViewNode,
-    path: &str,
-    pages: &WorkbenchPages,
-    matches_node: &impl Fn(&ViewNode) -> bool,
-) -> bool {
-    match node {
-        ViewNode::Canvas { children, .. } | ViewNode::Flow { children, .. } => {
-            children.iter().enumerate().any(|(i, child)| {
-                active_subtree_contains(
-                    child,
-                    &WorkbenchPages::child_path(path, i),
-                    pages,
-                    matches_node,
-                )
-            })
-        }
-        ViewNode::Pages {
-            start, children, ..
-        } => {
-            let wanted = pages
-                .get(path)
-                .and_then(WorkbenchPageState::current_page_id)
-                .unwrap_or(start);
-            children
-                .iter()
-                .find(|c| c.id() == Some(wanted))
-                .is_some_and(|page| {
-                    active_subtree_contains(
-                        page,
-                        &WorkbenchPages::page_path(path, wanted),
-                        pages,
-                        matches_node,
-                    )
-                })
-        }
-        ViewNode::List { item, .. } | ViewNode::Grid { item, .. } => {
-            active_subtree_contains(item, path, pages, matches_node)
-        }
-        _ => matches_node(node),
     }
 }
 
@@ -1609,19 +1630,6 @@ fn find_region_canvas_size(
     }
 }
 
-/// Returns a stable-in-process fingerprint for the chapter payload sent to workbench regions.
-/// Chapter titles and positions can change while media generation, duration, and chapter count
-/// stay the same, so the region request stamp must include their content as well.
-fn chapter_fingerprint(chapters: &[iris_core::player::Chapter]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    chapters.len().hash(&mut hasher);
-    for chapter in chapters {
-        chapter.title.hash(&mut hasher);
-        chapter.time.to_bits().hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// Renders the active custom declarative workbench inside `IrisWindow`'s main content area.
 pub(in crate::ui) fn render_custom_workbench(
     model: &Entity<WindowShell>,
@@ -1630,7 +1638,7 @@ pub(in crate::ui) fn render_custom_workbench(
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
     let base_tokens = ThemeTokens::of(cx);
-    let (rctx, main_view, has_visible_viewport, needs_region_sync, mock_viewport) = {
+    let (rctx, has_visible_viewport, needs_region_sync, mock_viewport) = {
         let m = model.read(cx);
         let Some(wb) = m.app.active_custom_workbench() else {
             return div().flex_1().size_full().into_any_element();
@@ -1643,41 +1651,6 @@ pub(in crate::ui) fn render_custom_workbench(
                 row.position.set(None);
             }
         }
-        let has_vp = wb.bundle.main_view.as_ref().is_some_and(|doc| {
-            active_subtree_contains(&doc.root, "", &wb.pages, &|n| {
-                matches!(n, ViewNode::Viewport { .. })
-            })
-        });
-
-        let media_gen = m.plugins().generation().media;
-        let st = m.playback_view().state();
-        let dur_ms = if st.duration.is_finite() && st.duration > 0.0 {
-            (st.duration * 1000.0).round() as u64
-        } else {
-            0
-        };
-        let stamp = (
-            wb.workbench_instance_id,
-            media_gen,
-            chapter_fingerprint(&st.chapters),
-            dur_ms,
-        );
-        let has_wasm = m
-            .plugins()
-            .list()
-            .iter()
-            .find(|p| p.id == wb.plugin_id)
-            .and_then(|p| p.manifest.as_deref())
-            .is_some_and(|man| man.entry.is_some());
-        let region_sync = has_wasm
-            && !wb.bundle.derived_scope.region_ids.is_empty()
-            && m.workbench_ui.last_region_sync != Some(stamp)
-            && m.workbench_ui
-                .region_retry
-                .is_none_or(|(key, count, time)| {
-                    key != stamp || (count < 4 && Instant::now() >= time)
-                });
-
         #[cfg(feature = "devtools")]
         let devtools_vp = m.mock_scenario.viewport_size_override;
         #[cfg(not(feature = "devtools"))]
@@ -1687,9 +1660,8 @@ pub(in crate::ui) fn render_custom_workbench(
             WorkbenchRenderCtx::from_workbench(m, wb, base_tokens, None, Some(render_viewport));
         (
             rctx,
-            wb.bundle.main_view.clone(),
-            has_vp,
-            region_sync.then_some(stamp),
+            wb.pages.viewport_visible_in(""),
+            m.pending_region_sync(wb).map(|stamp| stamp.instance),
             devtools_vp,
         )
     };
@@ -1705,11 +1677,11 @@ pub(in crate::ui) fn render_custom_workbench(
     }
 
     // Request Wasm decorative region updates on demand (ZERO per-frame Wasm calls!).
-    if let Some(stamp) = needs_region_sync {
+    if let Some(instance) = needs_region_sync {
         let weak = model.downgrade();
         window.on_next_frame(move |_, cx| {
             let _ = weak.update(cx, |shell, cx| {
-                shell.request_workbench_regions_for_stamp(stamp, cx);
+                shell.request_workbench_regions(instance, cx);
             });
         });
     }
@@ -1728,7 +1700,7 @@ pub(in crate::ui) fn render_custom_workbench(
         None => (window_w, window_h),
     };
 
-    let content = match main_view {
+    let content = match &rctx.bundle.main_view {
         Some(doc) => layout::render_view_node(
             &layout::LayoutNodeCtx::root(model, &rctx, allocated_w, allocated_h),
             &doc.root,
@@ -1789,61 +1761,78 @@ pub(in crate::ui) fn render_custom_workbench(
 }
 
 impl WindowShell {
-    /// Requests updated Wasm `DecorNode` regions once per `(workbench_instance_id, media_gen, chapters, duration)`.
-    pub(super) fn request_workbench_regions_for_stamp(
-        &mut self,
-        stamp: RegionStamp,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workbench_ui.last_region_sync == Some(stamp) {
-            return;
+    fn pending_region_sync(&self, wb: &ActiveCustomWorkbench) -> Option<RegionStamp> {
+        if wb.bundle.derived_scope.region_ids.is_empty() {
+            return None;
         }
-        let (plugin_id, region_ids, main_root) = {
-            let Some(wb) = self.app.active_custom_workbench() else {
-                return;
-            };
-            if wb.workbench_instance_id != stamp.0 {
-                return;
-            }
-            (
-                wb.plugin_id.clone(),
-                wb.bundle.derived_scope.region_ids.clone(),
-                wb.bundle.main_view.as_ref().map(|d| d.root.clone()),
-            )
+        let plugin = self
+            .plugins()
+            .list()
+            .iter()
+            .find(|p| p.id == wb.plugin_id)?;
+        plugin.manifest.as_ref()?.entry.as_ref()?;
+        let st = self.playback_view().state();
+        let dur_ms = if st.duration.is_finite() && st.duration > 0.0 {
+            (st.duration * 1000.0).round() as u64
+        } else {
+            0
         };
-        let (duration, chapters) = {
-            let st = self.playback_view().state();
-            let dur = if st.duration.is_finite() && st.duration >= 0.0 {
-                st.duration
+        let stamp = RegionStamp {
+            instance: wb.workbench_instance_id,
+            media: self.plugins().generation().media,
+            duration_ms: dur_ms,
+            chapters: if plugin.has_capability(iris_api::v2::Capability::ReadChapters) {
+                Arc::clone(&st.chapters)
             } else {
-                0.0
-            };
-            let chaps: Vec<ApiChapter> = st
-                .chapters
-                .iter()
-                .map(|c| ApiChapter {
-                    title: c.title.clone(),
-                    start_ms: WireU64(if c.time.is_finite() && c.time > 0.0 {
-                        (c.time * 1000.0).round() as u64
-                    } else {
-                        0
-                    }),
-                })
-                .collect();
-            (dur, chaps)
+                Arc::default()
+            },
         };
-        let mut accepted = true;
-        for region_id in region_ids {
-            let Some(canvas_size) = main_root
+        (self.workbench_ui.last_region_sync.as_ref() != Some(&stamp)
+            && self
+                .workbench_ui
+                .region_retry
                 .as_ref()
-                .and_then(|root| find_region_canvas_size(root, &region_id, [240.0, 240.0]))
+                .is_none_or(|(key, count, time)| {
+                    key != &stamp || (*count < 4 && Instant::now() >= *time)
+                }))
+        .then_some(stamp)
+    }
+
+    fn request_workbench_regions(&mut self, instance: Id, cx: &mut Context<Self>) {
+        // Geometry and playback can change before on_next_frame. Only mark
+        // the current payload as sent, and never target a replacement workbench.
+        let Some(wb) = self
+            .app
+            .active_custom_workbench()
+            .filter(|w| w.workbench_instance_id == instance)
+        else {
+            return;
+        };
+        let Some(stamp) = self.pending_region_sync(wb) else {
+            return;
+        };
+        let plugin_id = wb.plugin_id.clone();
+        let bundle = Arc::clone(&wb.bundle);
+        let duration = self.playback_view().state().duration;
+        let duration = if duration.is_finite() {
+            duration.max(0.)
+        } else {
+            0.
+        };
+        let chapters = iris_app::PluginController::api_chapters(&stamp.chapters);
+        let mut accepted = true;
+        for region_id in &bundle.derived_scope.region_ids {
+            let Some(canvas_size) = bundle
+                .main_view
+                .as_ref()
+                .and_then(|doc| find_region_canvas_size(&doc.root, region_id, [240.0, 240.0]))
             else {
                 continue;
             };
             if matches!(
                 self.app.request_workbench_region(
                     &plugin_id,
-                    &region_id,
+                    region_id,
                     canvas_size,
                     duration,
                     &chapters
@@ -1861,7 +1850,8 @@ impl WindowShell {
             let attempt = self
                 .workbench_ui
                 .region_retry
-                .filter(|(key, _, _)| *key == stamp)
+                .as_ref()
+                .filter(|(key, _, _)| key == &stamp)
                 .map_or(1, |(_, n, _)| n.saturating_add(1));
             let delay = std::time::Duration::from_millis(100 * u64::from(attempt));
             self.workbench_ui.region_retry = Some((stamp, attempt, Instant::now() + delay));
@@ -2225,18 +2215,14 @@ impl WindowShell {
             }
             ViewAction::BrowseSource => {
                 let Some(it) = item else { return };
-                let (Some(plugin), Some(source), Some(installation)) = (
-                    it.source_plugin_id.as_deref(),
-                    it.source_id.as_deref(),
-                    it.source_installation_id.as_deref(),
-                ) else {
+                let Some(installation) = it.source_installation_id.as_deref() else {
                     return;
                 };
                 pages.request(
                     self,
                     Nav::Browse {
-                        plugin,
-                        source,
+                        plugin: &it.source_plugin_id,
+                        source: &it.source_id,
                         installation,
                         fixed: it.visit_id,
                         destination: target.unwrap_or("catalog"),
@@ -2275,7 +2261,7 @@ impl WindowShell {
                 }
             }
             ViewAction::ReplaceQueue => {
-                let Some(visit) = pages.visit(self).filter(|v| v.error().is_none()) else {
+                let Some(visit) = pages.visit(self).filter(|v| v.can_use_entries()) else {
                     return;
                 };
                 let visit_id = visit.visit_id;
@@ -2288,13 +2274,7 @@ impl WindowShell {
                     revision
                 );
                 if !self.catalog().queue().is_empty() && !self.confirm_destructive(key, cx) {
-                    self.show_toast(
-                        self.ui_locale().pick(
-                            "再次点击，将当前目录替换到临时队列",
-                            "Select again to replace the queue with this directory",
-                        ),
-                        cx,
-                    );
+                    self.show_toast(feedback::confirm_replace_queue(self.ui_locale()), cx);
                     return;
                 }
                 let out = self.app.replace_queue_from_visit(visit_id, revision);
@@ -2309,7 +2289,7 @@ impl WindowShell {
                 let Some(visit) = pages.item_visit(self, item) else {
                     return;
                 };
-                if visit.replacing_entries() || visit.error().is_some() {
+                if !visit.can_use_entries() {
                     return;
                 }
                 let Some(row_target) = pages.entry_target(self, item) else {
@@ -2438,22 +2418,26 @@ impl WindowShell {
         self.entry_menu_for(target.visit_id, target.key)
     }
 
+    fn entry_action_digest(
+        &self,
+        visit: &CatalogVisit,
+        row: &CatalogVisitEntry,
+    ) -> Option<[u8; 32]> {
+        let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
+        (row.key.provider_installation_id == installation
+            && visit.provider_installation_id == installation
+            && row.key.source_id == visit.source_id
+            && visit.can_use_entries()
+            && !row.entry.actions.is_empty())
+        .then_some(digest)
+    }
+
     fn entry_menu_for(&self, visit_id: u64, key: CatalogEntryKey) -> Option<EntryMenu> {
         let wb = self.app.active_custom_workbench()?;
         let visit = self.plugins().live_catalog_visit(visit_id)?;
-        let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
-        if key.provider_installation_id != installation
-            || visit.provider_installation_id != installation
-            || key.source_id != visit.source_id
-            || visit.replacing_entries()
-            || visit.error().is_some()
-        {
-            return None;
-        }
-        let entry = &visit.find_entry(&key)?.entry;
-        if entry.actions.is_empty() {
-            return None;
-        }
+        let row = visit.find_entry(&key)?;
+        let digest = self.entry_action_digest(visit, row)?;
+        let entry = &row.entry;
         Some(EntryMenu {
             workbench_id: wb.workbench_instance_id,
             target: visit.entry_target(key),
@@ -2493,13 +2477,7 @@ impl WindowShell {
         let Some(action) = menu
             .confirmed_action(self.entry_menu_for(menu.target.visit_id, menu.target.key.clone()))
         else {
-            self.show_toast(
-                self.ui_locale().pick(
-                    "条目或可用操作已变化，请重新选择",
-                    "Entry or actions changed. Choose again.",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::entry_changed(self.ui_locale()), cx);
             return;
         };
         self.invoke_plugin_source_entry_action(
@@ -2608,24 +2586,12 @@ impl WindowShell {
             }
         }
         if routes.is_empty() {
-            self.show_toast(
-                loc.pick(
-                    "未安装或未启用可用的字幕翻译插件",
-                    "No enabled subtitle translator plugin available",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::translator_unavailable(loc), cx);
             return;
         };
         let tracks = self.playback().readable_subtitle_tracks();
         let Some(selected) = tracks.iter().find(|t| t.track.selected).cloned() else {
-            self.show_toast(
-                loc.pick(
-                    "请先选择可读取的文本字幕轨道",
-                    "Select a readable text subtitle track first",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::select_subtitle(loc), cx);
             return;
         };
         if !selected.track.external
@@ -2635,13 +2601,7 @@ impl WindowShell {
                 .as_deref()
                 .is_none_or(str::is_empty)
         {
-            self.show_toast(
-                loc.pick(
-                    "无法读取整轨字幕，请选择外部 WebVTT 或 SRT 文本字幕",
-                    "Full track unavailable. Select an external WebVTT or SRT track",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::unsupported_subtitle(loc), cx);
             return;
         }
         let track_label = super::strings::chrome::track_label(loc, &selected.track);
@@ -2723,13 +2683,7 @@ impl WindowShell {
         let loc = self.ui_locale();
         self.notify_ui(cx);
         if !self.subtitle_prompt_live(&prompt) {
-            self.show_toast(
-                loc.pick(
-                    "字幕或翻译提供者已变更，请重新确认",
-                    "Subtitle or translator changed. Confirm again.",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::translation_changed(loc), cx);
             return;
         }
         // Do not reopen local files before consent or use a single mpv cue as a whole track.
@@ -2744,23 +2698,11 @@ impl WindowShell {
             let loaded = task.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 let Some((prompt, (format, source_text))) = loaded else {
-                    this.show_toast(
-                        loc.pick(
-                            "无法读取完整字幕，请检查格式和文件大小",
-                            "Cannot read the full subtitle. Check format and size.",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::subtitle_read_failed(loc), cx);
                     return;
                 };
                 if !this.subtitle_prompt_live(&prompt) {
-                    this.show_toast(
-                        loc.pick(
-                            "字幕或翻译提供者已变更，已取消传输",
-                            "Subtitle or translator changed. Transfer cancelled.",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::translation_cancelled(loc), cx);
                     return;
                 }
                 this.submit_subtitle_translation(prompt, format, source_text, cx);
@@ -2800,22 +2742,10 @@ impl WindowShell {
             .request_subtitle_translation(params, Instant::now())
         {
             Ok(Some(_grant)) => {
-                self.show_toast(
-                    loc.pick(
-                        "已发起单次字幕翻译请求…",
-                        "Submitted single-use subtitle translation request…",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::translation_submitted(loc), cx);
             }
             Ok(None) => {
-                self.show_toast(
-                    loc.pick(
-                        "正在按需激活翻译插件并提交字幕…",
-                        "Activating translator plugin on demand…",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::activating_translator(loc), cx);
             }
             Err(code) => {
                 let err_label = iris_app::i18n::error_code_label(loc, code);
@@ -2852,7 +2782,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file(&OpenFile, window, cx);
+        self.open_file(window, cx);
     }
 
     /// Triggers exit from the custom workbench from a workbench fallback bar.
@@ -3033,6 +2963,44 @@ mod tests {
     use super::*;
     use iris_api::FlowDirection;
 
+    fn workbench(root: ViewNode) -> ActiveCustomWorkbench {
+        let pages = WorkbenchPages::from_view(&root);
+        ActiveCustomWorkbench {
+            plugin_id: "demo.cinema".into(),
+            installation_id: "inst".into(),
+            content_digest: [1; 32],
+            workbench_instance_id: Id(1),
+            spec: iris_api::WorkbenchSpec {
+                view: "assets/cinema.json".into(),
+                window: None,
+                icons: Default::default(),
+                fonts: Default::default(),
+                direction: None,
+                auxiliary: vec![],
+            },
+            bundle: Arc::new(ValidatedWorkbenchBundle {
+                main_view: Some(iris_api::WorkbenchViewDoc::new(root)),
+                auxiliary_views: Default::default(),
+                derived_scope: Default::default(),
+                locales: Default::default(),
+                default_locale: None,
+                icon_svgs: Default::default(),
+                decor_svgs: Default::default(),
+                font_assets: Default::default(),
+                component_scopes: Default::default(),
+                component_slot_views: Default::default(),
+            }),
+            pre_enter_normal_size: None,
+            initial_size_applied: false,
+            frame_override: None,
+            active_locale: "en".into(),
+            pages,
+            auxiliary_open: Default::default(),
+            range: Default::default(),
+            button: Default::default(),
+        }
+    }
+
     #[test]
     fn slot_history_is_local_even_for_shared_page_names_and_stale_callbacks() {
         use std::rc::Rc;
@@ -3051,40 +3019,7 @@ mod tests {
         };
         let outer = view("player", &["player", "detail"]);
         let slot = view("tools", &["tools", "detail", "tool_options"]);
-        let mut wb = ActiveCustomWorkbench {
-            plugin_id: "demo.cinema".into(),
-            installation_id: "inst".into(),
-            content_digest: [1; 32],
-            workbench_instance_id: Id(1),
-            spec: iris_api::WorkbenchSpec {
-                view: "assets/cinema.json".into(),
-                window: None,
-                icons: Default::default(),
-                fonts: Default::default(),
-                direction: None,
-                auxiliary: vec![],
-            },
-            bundle: Arc::new(ValidatedWorkbenchBundle {
-                main_view: Some(iris_api::WorkbenchViewDoc::new(outer.clone())),
-                auxiliary_views: Default::default(),
-                derived_scope: Default::default(),
-                locales: Default::default(),
-                default_locale: None,
-                icon_svgs: Default::default(),
-                decor_svgs: Default::default(),
-                font_assets: Default::default(),
-                component_scopes: Default::default(),
-                component_slot_views: Default::default(),
-            }),
-            pre_enter_normal_size: None,
-            initial_size_applied: false,
-            frame_override: None,
-            active_locale: "en".into(),
-            pages: WorkbenchPages::from_view(&outer),
-            auxiliary_open: Default::default(),
-            range: Default::default(),
-            button: Default::default(),
-        };
+        let mut wb = workbench(outer);
         let siblings = ViewNode::Canvas {
             id: None,
             size: [320., 240.],
@@ -3094,12 +3029,12 @@ mod tests {
         let mounted = Rc::new(RefCell::new(WorkbenchPages::from_view(&siblings)));
         let target = PageTarget {
             instance: Id(1),
-            mount: Some(SlotMount {
+            mount: Some(Rc::new(SlotMount {
                 component: None,
                 generation: 1,
                 pages: Rc::downgrade(&mounted),
                 host_path: String::new(),
-            }),
+            })),
             page_id: None,
             path: Some("/0".into()),
         };
@@ -3202,7 +3137,7 @@ mod tests {
         );
         assert!(range.is_live(&wb, Id(5)));
         let mut hidden = range.clone();
-        hidden.pages.mount.as_mut().unwrap().host_path = "/page:detail/0".into();
+        Rc::make_mut(hidden.pages.mount.as_mut().unwrap()).host_path = "/page:detail/0".into();
         assert!(!hidden.is_live(&wb, Id(5)));
         drop(mounted);
         assert!(!range.is_live(&wb, Id(5)));
@@ -3245,29 +3180,42 @@ mod tests {
                     id: Some("home".into()),
                     size: [100., 100.],
                     background: None,
-                    children: vec![],
+                    children: vec![ViewNode::Viewport { id: "video".into() }],
                 },
-                ViewNode::Canvas {
+                ViewNode::Pages {
                     id: Some("detail".into()),
-                    size: [100., 100.],
-                    background: None,
-                    children: vec![ViewNode::ContentPanel {
-                        id: "discussion".into(),
-                    }],
+                    start: "discussion".into(),
+                    children: vec![
+                        ViewNode::ContentPanel {
+                            id: "discussion".into(),
+                        },
+                        ViewNode::Viewport {
+                            id: "player".into(),
+                        },
+                    ],
                 },
             ],
         };
-        let visible = |state: &WorkbenchPages| {
-            active_subtree_contains(&pages, "", state, &|node| {
-                matches!(node, ViewNode::ContentPanel { .. })
-            })
-        };
+        iris_api::validate_workbench_view("main.json", &pages, &Default::default()).unwrap();
         let mut state = WorkbenchPages::from_view(&pages);
-        assert!(!visible(&state));
+        assert!(!state.content_panel_visible());
+        assert!(state.viewport_visible_in(""));
         assert!(state.navigate_to("", "detail", None, None));
-        assert!(visible(&state));
+        assert!(state.content_panel_visible());
+        assert!(!state.viewport_visible_in(""));
         assert!(state.get_mut("").unwrap().navigate_back().is_some());
-        assert!(!visible(&state));
+        assert!(!state.content_panel_visible());
+        assert!(state.viewport_visible_in(""));
+        let detail = WorkbenchPages::page_path("", "detail");
+        assert!(!state.navigate_to(&detail, "player", None, None));
+        assert!(state.get_mut("").unwrap().navigate_forward().is_some());
+        assert!(state.content_panel_visible());
+        assert!(state.navigate_to(&detail, "player", None, None));
+        assert!(!state.content_panel_visible());
+        assert!(state.viewport_visible_in(""));
+        assert!(state.viewport_visible_in(&detail));
+        assert!(!state.viewport_visible_in("/page:det"));
+        assert!(!state.viewport_visible_in("/page:home"));
     }
 
     #[test]
@@ -3297,12 +3245,20 @@ mod tests {
             start: "first".into(),
             children: vec![page("first"), page("second")],
         };
-        let first =
-            |node: &ViewNode| matches!(node, ViewNode::Range {id, ..} if id == "first-slider");
-        let mut state = WorkbenchPages::from_view(&pages);
-        assert!(active_subtree_contains(&pages, "", &state, &first));
-        assert!(state.navigate_to("", "second", None, None));
-        assert!(!active_subtree_contains(&pages, "", &state, &first));
+        let mut wb = workbench(pages);
+        let first = RangeTarget {
+            action: ViewAction::SeekAbsolute,
+            pages: PageTarget {
+                path: Some(SharedString::default()),
+                page_id: Some("first".into()),
+                ..PageTarget::main(wb.workbench_instance_id)
+            },
+            key: "first-slider".into(),
+            media: Id(5),
+        };
+        assert!(first.is_live(&wb, Id(5)));
+        assert!(wb.pages.navigate_to("", "second", None, None));
+        assert!(!first.is_live(&wb, Id(5)));
     }
 
     #[test]
@@ -3490,17 +3446,26 @@ mod tests {
     }
 
     #[test]
-    fn chapter_fingerprint_changes_when_region_payload_changes_without_count_change() {
-        let mut chapters = vec![iris_core::player::Chapter {
-            title: "Intro".into(),
-            time: 0.,
-        }];
-        let original = chapter_fingerprint(&chapters);
-        chapters[0].title = "Opening".into();
-        assert_ne!(chapter_fingerprint(&chapters), original);
-        chapters[0].title = "Intro".into();
-        chapters[0].time = 12.5;
-        assert_ne!(chapter_fingerprint(&chapters), original);
+    fn region_stamp_tracks_payload_changes_without_count_change() {
+        let original = RegionStamp {
+            instance: Id(1),
+            media: Id(2),
+            duration_ms: 3000,
+            chapters: vec![iris_core::player::Chapter {
+                title: "Intro".into(),
+                time: 0.,
+            }]
+            .into(),
+        };
+        let mut current = original.clone();
+        assert_eq!(current, original);
+        let title = &mut Arc::make_mut(&mut current.chapters)[0].title;
+        *title = "Opening".into();
+        assert_ne!(current, original);
+        Arc::make_mut(&mut current.chapters)[0].title = "Intro".into();
+        assert_eq!(current, original);
+        Arc::make_mut(&mut current.chapters)[0].time = 12.5;
+        assert_ne!(current, original);
     }
 
     #[test]
@@ -3590,8 +3555,14 @@ mod tests {
             t0 + std::time::Duration::from_millis(200),
         );
         assert!(advanced > 0.1);
+        state.catalog_picker = Some("seasons".into());
         state.last_pre_enter_normal_size = Some((1280, 720));
-        state.last_region_sync = Some((Id(1), Id(2), 3, 4));
+        state.last_region_sync = Some(RegionStamp {
+            instance: Id(1),
+            media: Id(2),
+            duration_ms: 4,
+            chapters: Arc::default(),
+        });
         let visits = iris_app::CatalogVisitManager::default();
         let (first, _) = state.collection_scroll("grid-a".into(), None, Some(6), &visits);
         first.set_offset(gpui::point(px(0.), px(-240.)));
@@ -3610,6 +3581,7 @@ mod tests {
         state.reset_on_exit();
 
         assert!(state.entry_menu.is_none());
+        assert!(state.catalog_picker.is_none());
         assert!(state.last_pre_enter_normal_size.is_none());
         assert!(state.last_region_sync.is_none());
         assert_eq!(state.decor_effective_secs.get(), 0.0);

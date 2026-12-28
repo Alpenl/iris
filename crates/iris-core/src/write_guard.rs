@@ -5,6 +5,7 @@
 //! (`RestoreConflict`). Storing the state in an `AtomicU8` preserves interior mutability for
 //! `&self` save paths while keeping a single source of truth across all stores.
 
+use crate::fs_util;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -92,53 +93,36 @@ impl WriteGuard {
 /// Enforces: write-block check -> restore save guard -> bounded read of existing
 /// file -> caller-provided render/validation -> atomic write, latching
 /// `WriteBlock::LoadError` on `InvalidData` to protect corrupt or future-schema files.
-pub(crate) fn save_fail_closed_json(
+/// The caller receives the candidate only after its bytes are durable.
+pub(crate) fn save_fail_closed_json<T>(
     path: &Path,
     write_guard: &WriteGuard,
     file_label: &str,
     max_bytes: usize,
-    render: impl FnOnce(Option<&str>) -> io::Result<String>,
-) -> io::Result<()> {
+    render: impl FnOnce(Option<&str>) -> io::Result<(String, T)>,
+) -> io::Result<T> {
     if write_guard.is_blocked() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{file_label} is write-blocked"),
         ));
     }
-    let _guard = crate::profile_restore::guard_save(path)?;
-    let existing = match crate::fs_util::read_regular_utf8_bounded(path, max_bytes) {
-        Ok(existing) => existing,
-        Err(err) => {
-            if err.kind() == io::ErrorKind::InvalidData {
-                write_guard.mark_load_error();
-            }
-            return Err(err);
+    let _guard = crate::profile_restore::guard_save(path, file_label)?;
+    let latch = |err: &io::Error| {
+        if err.kind() == io::ErrorKind::InvalidData {
+            write_guard.mark_load_error();
         }
     };
-    let json = match render(existing.as_deref()) {
-        Ok(json) => json,
-        Err(err) => {
-            if err.kind() == io::ErrorKind::InvalidData {
-                write_guard.mark_load_error();
-            }
-            return Err(err);
-        }
-    };
-    crate::fs_util::atomic_write(path, json)
-}
-
-/// Runs a shadow-candidate persistence closure against a fresh `WriteGuard` and
-/// propagates any latched write block back onto `target_guard` when persistence fails.
-pub(crate) fn commit_shadow_write<T, E>(
-    target_guard: &WriteGuard,
-    persist: impl FnOnce(&WriteGuard) -> Result<T, E>,
-) -> Result<T, E> {
-    let candidate_guard = WriteGuard::default();
-    let result = persist(&candidate_guard);
-    if result.is_err() {
-        target_guard.merge_from(&candidate_guard);
+    let (existing, original) = fs_util::read_stamped_utf8_bounded(path, max_bytes)
+        .inspect_err(latch)?
+        .unzip();
+    let (json, value) = render(existing.as_deref()).inspect_err(latch)?;
+    if existing.as_deref() == Some(&json) {
+        fs_util::FileStamp::verify(path, original.as_ref())?;
+    } else {
+        fs_util::atomic_write_at(path, json, original.as_ref())?;
     }
-    result
+    Ok(value)
 }
 
 impl Clone for WriteGuard {
@@ -158,6 +142,28 @@ impl Eq for WriteGuard {}
 #[cfg(test)]
 mod tests {
     use super::{WriteBlock, WriteGuard};
+
+    #[test]
+    fn external_edits_during_render_block_both_rewrite_and_acknowledgement() {
+        let dir = crate::test_util::TestDir::new("guard-render");
+        let path = dir.join("keymap.json");
+        let guard = WriteGuard::default();
+        for candidate in ["{}", r#"{"changed":true}"#] {
+            std::fs::write(&path, "{}").unwrap();
+            let result =
+                super::save_fail_closed_json(&path, &guard, "keymap.json", 1024, |existing| {
+                    assert_eq!(existing, Some("{}"));
+                    std::fs::write(&path, b"external edit")?;
+                    Ok((candidate.to_owned(), ()))
+                });
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+            assert!(!guard.is_blocked());
+        }
+    }
 
     #[test]
     fn write_guard_transitions_and_preserves_restore_conflict() {

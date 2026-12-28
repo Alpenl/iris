@@ -1,10 +1,13 @@
+use super::{
+    TestDir, esc_wat_bytes, install_user_archive, shutdown_window, try_install_user_archive,
+    wasm_archive, zip_entries,
+};
 use crate::{
     ActionKind, BrowseTarget, Notice, PluginHost, PluginStatus, RuntimeReason, RuntimeState,
     check_archive_bytes,
-    installation::{Approval, FaultStore, InitFailureCause, Installer, UpdateCommitState},
+    installation::{FaultStore, InitFailureCause, Installer, UpdateCommitState},
     ledger::{Ledger, Resource},
     network::NetworkGrant,
-    package::{Package, Provenance},
     storage::{Storage, StorageExecutor},
 };
 use iris_api::{
@@ -22,42 +25,9 @@ use iris_base::net::http_client::HttpCancel;
 use iris_core::vault::CredentialVault;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Cursor, Write},
-    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn installer(&self) -> Installer {
-        Installer::new(
-            self.0.join("plugins-v2"),
-            self.0.join("plugin-v2-state"),
-            Ledger::default(),
-        )
-    }
-
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("iris-p269-{label}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        if self.0.starts_with(std::env::temp_dir()) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
 
 #[track_caller]
 fn wait(mut check: impl FnMut() -> bool) {
@@ -69,20 +39,6 @@ fn wait(mut check: impl FnMut() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-fn esc_wat_bytes(s: &str) -> String {
-    s.bytes().map(|b| format!("\\{b:02x}")).collect()
-}
-
-fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (name, bytes) in entries {
-        writer.start_file(*name, opts).unwrap();
-        writer.write_all(bytes).unwrap();
-    }
-    writer.finish().unwrap().into_inner()
 }
 
 fn noop_wasm() -> Vec<u8> {
@@ -234,40 +190,6 @@ fn has_any_staged_state_file(state_dir: &std::path::Path, installation_id: &str)
     })
 }
 
-fn install_user_archive(
-    installer: &mut Installer,
-    bytes: &[u8],
-    grants: Option<BTreeSet<Capability>>,
-    previous: Option<(String, [u8; 32])>,
-) -> crate::installation::Installed {
-    try_install_user_archive(installer, bytes, grants, previous).unwrap()
-}
-
-fn try_install_user_archive(
-    installer: &mut Installer,
-    bytes: &[u8],
-    grants: Option<BTreeSet<Capability>>,
-    previous: Option<(String, [u8; 32])>,
-) -> Result<crate::installation::Installed, ErrorCode> {
-    let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
-    let granted = grants.unwrap_or_else(|| pkg.manifest.permissions.iter().copied().collect());
-    let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
-        pkg.manifest.subtitle_transfer.as_ref(),
-    )
-    .unwrap();
-    installer.install(
-        bytes,
-        Approval {
-            digest: pkg.digest,
-            local_files: vec![],
-            grants: granted,
-            network: pkg.manifest.network,
-            subtitle_transfer,
-            previous,
-        },
-    )
-}
-
 fn safe_svg(label: &str) -> String {
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path id="{label}" d="M4 4h16v16H4z"/></svg>"#
@@ -387,7 +309,7 @@ fn declarative_workbench_archive(
 
 #[test]
 fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
-    let dir = TestDir::new("safe-mode");
+    let dir = TestDir::new("p269-safe-mode");
     let plugins_root = dir.0.join("plugins-v2");
     let mut installer = dir.installer();
 
@@ -401,10 +323,7 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
         "entry": "plugin.wasm",
         "permissions": ["notifications"],
     });
-    let archive = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", &noop_wasm()),
-    ]);
+    let archive = wasm_archive(&manifest, &noop_wasm());
     let installed = install_user_archive(&mut installer, &archive, None, None);
 
     // Record a persisted 2-strike fault so Safe Mode inventory surfaces it read-only.
@@ -464,15 +383,39 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
 
     // Safe Mode uninstall rejects bundled `iris.*` and cleanly removes user plugins.
     assert_eq!(
-        safe_host.safe_mode_uninstall("iris.guides", true),
+        safe_host.safe_mode_uninstall("iris.guides", "missing", true),
         Err(ErrorCode::Denied)
     );
-    safe_host.safe_mode_uninstall("vendor.safe", true).unwrap();
+    safe_host
+        .safe_mode_uninstall("vendor.safe", &installed.installation_id, true)
+        .unwrap();
+    let replacement = install_user_archive(&mut installer, &archive, None, None);
+    assert_ne!(installed.installation_id, replacement.installation_id);
+    let store = installation_storage(&dir, &replacement);
+    let cancel = HttpCancel::default();
+    let saved = store.write_state("key", Some("new-data"), &cancel).unwrap();
+    for delete_data in [false, true] {
+        assert_eq!(
+            safe_host.safe_mode_uninstall("vendor.safe", &installed.installation_id, delete_data),
+            Err(ErrorCode::StaleHandle)
+        );
+        assert_eq!(
+            installer.record("vendor.safe").unwrap().as_ref(),
+            Some(&replacement)
+        );
+        assert_eq!(
+            store.read_state("key", &cancel).unwrap(),
+            (Some("new-data".into()), saved)
+        );
+    }
+    safe_host
+        .safe_mode_uninstall("vendor.safe", &replacement.installation_id, true)
+        .unwrap();
     assert!(safe_host.read_safe_mode_inventory().plugins.is_empty());
     assert_eq!(safe_host.telemetry().wasm_instantiations, 0);
 
     // Fail-Closed corrupt `plugins-v2` (regular file instead of directory) is preserved on disk.
-    let corrupt_dir = TestDir::new("safe-mode-corrupt");
+    let corrupt_dir = TestDir::new("p269-safe-mode-corrupt");
     let corrupt_path = corrupt_dir.0.join("plugins-v2");
     std::fs::write(&corrupt_path, b"corrupt-sentinel").unwrap();
     let corrupt_host = PluginHost::open_safe_mode(Some(corrupt_dir.0.clone()));
@@ -481,7 +424,7 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"corrupt-sentinel");
 
     // Normal host shutdown permanently blocks late `open_window` from recreating Hub.
-    let normal_dir = TestDir::new("shutdown-guard");
+    let normal_dir = TestDir::new("p269-shutdown-guard");
     let normal =
         PluginHost::open_in(&normal_dir.0, CredentialVault::in_memory(), &[], false).unwrap();
     let (w1, _) = normal.open_window(&[], "dark");
@@ -492,7 +435,7 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     assert!(!late.is_connected());
     wait(|| normal.is_ledger_empty());
     assert_eq!(
-        normal.safe_mode_uninstall("vendor.safe", true),
+        normal.safe_mode_uninstall("vendor.safe", &installed.installation_id, true),
         Err(ErrorCode::BadState)
     );
     let ledger = normal.resources().unwrap().ledger;
@@ -540,7 +483,7 @@ fn staged_init(dir: &TestDir, installer: &mut Installer) -> (crate::installation
 
 #[test]
 fn in_place_upgrade_recovers_confirmed_init_before_changing_the_digest() {
-    let dir = TestDir::new("confirmed-upgrade");
+    let dir = TestDir::new("p269-confirmed-upgrade");
     let mut installer = dir.installer();
     let (candidate, revision) = staged_init(&dir, &mut installer);
     let confirmed = installer.confirm_update(&candidate).unwrap();
@@ -575,7 +518,7 @@ fn in_place_upgrade_recovers_confirmed_init_before_changing_the_digest() {
 
 #[test]
 fn upgrade_requires_the_base_of_a_confirmed_init_even_for_a_declarative_replacement() {
-    let dir = TestDir::new("confirmed-base");
+    let dir = TestDir::new("p269-confirmed-base");
     let mut installer = dir.installer();
     let (candidate, revision) = staged_init(&dir, &mut installer);
     let confirmed = installer.confirm_update(&candidate).unwrap();
@@ -618,7 +561,7 @@ fn upgrade_requires_the_base_of_a_confirmed_init_even_for_a_declarative_replacem
 
 #[test]
 fn superseding_an_unconfirmed_init_and_rolling_back_keep_only_the_last_confirmed_state() {
-    let dir = TestDir::new("pending-upgrade");
+    let dir = TestDir::new("p269-pending-upgrade");
     let mut installer = dir.installer();
     let (candidate, _) = staged_init(&dir, &mut installer);
     let package = declarative_workbench_archive(
@@ -676,7 +619,7 @@ fn superseding_an_unconfirmed_init_and_rolling_back_keep_only_the_last_confirmed
 
 #[test]
 fn safe_mode_uninstall_recovers_confirmed_init_before_reinstalling_a_different_digest() {
-    let dir = TestDir::new("safe-confirmed-reinstall");
+    let dir = TestDir::new("p269-safe-confirmed-reinstall");
     let mut installer = dir.installer();
     let (candidate, revision) = staged_init(&dir, &mut installer);
     let confirmed = installer.confirm_update(&candidate).unwrap();
@@ -693,7 +636,10 @@ fn safe_mode_uninstall_recovers_confirmed_init_before_reinstalling_a_different_d
     let state = state_dir.join(format!("{}.json", confirmed.installation_id));
     let base = std::fs::read(&state).unwrap();
     std::fs::write(&state, b"unreadable").unwrap();
-    assert!(host.safe_mode_uninstall(id, false).is_err());
+    assert!(
+        host.safe_mode_uninstall(id, &confirmed.installation_id, false)
+            .is_err()
+    );
     assert_eq!(std::fs::read(&state).unwrap(), b"unreadable");
     assert!(has_any_staged_state_file(
         &state_dir,
@@ -702,7 +648,8 @@ fn safe_mode_uninstall_recovers_confirmed_init_before_reinstalling_a_different_d
     assert_eq!(installer.record(id).unwrap(), Some(confirmed.clone()));
     assert!(installer.archived(id).unwrap().is_none());
     std::fs::write(&state, base).unwrap();
-    host.safe_mode_uninstall(id, false).unwrap();
+    host.safe_mode_uninstall(id, &confirmed.installation_id, false)
+        .unwrap();
     assert!(!has_any_staged_state_file(
         &state_dir,
         &confirmed.installation_id
@@ -731,7 +678,7 @@ fn safe_mode_uninstall_recovers_confirmed_init_before_reinstalling_a_different_d
 
 #[test]
 fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failure() {
-    let dir = TestDir::new("restored-init");
+    let dir = TestDir::new("p269-restored-init");
     let mut installer = dir.installer();
     let id = "vendor.restored";
     let package = |version, wasm: &[u8]| {
@@ -752,7 +699,8 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
     let state = state_dir.join(format!("{}.json", first.installation_id));
     let baseline = std::fs::read(&state).unwrap();
     let safe = PluginHost::open_safe_mode(Some(dir.0.clone()));
-    safe.safe_mode_uninstall(id, false).unwrap();
+    safe.safe_mode_uninstall(id, &first.installation_id, false)
+        .unwrap();
     let archived = installer.archived(id).unwrap().unwrap();
     let broken = package("2.0.0", &state_write_on_init_wasm("key", "dirty", true));
     // A failed install cannot consume the recovery identity before there is
@@ -786,8 +734,7 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
     // An uninstall removes the old executable. Without a rollback target the
     // failed package must remain installed for explicit retry, even on restart.
     for retry in [false, true] {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().len() == 1
@@ -809,15 +756,14 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
         assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
         assert!(installer.verified_package(&restored).is_ok());
         assert!(matches!(installer.load(&restored), Err(ErrorCode::Denied)));
-        ws.shutdown();
-        drop(ws);
-        host.shutdown();
+        shutdown_window(&host, ws);
         wait(|| host.is_ledger_empty());
     }
 
     // Re-archiving the failed package preserves the original identity. A
     // working replacement commits just once on its first successful activation.
-    safe.safe_mode_uninstall(id, false).unwrap();
+    safe.safe_mode_uninstall(id, &restored.installation_id, false)
+        .unwrap();
     let archived = installer.archived(id).unwrap().unwrap();
     assert_eq!(archived.installation_id, first.installation_id);
     let fixed = install_user_archive(
@@ -827,8 +773,7 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
         Some((archived.installation_id, archived.digest)),
     );
     assert_eq!(fixed.commit_state, UpdateCommitState::PendingFirstUse);
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().len() == 1
@@ -851,15 +796,13 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
             .unwrap(),
         (Some("fixed".into()), Id(original_revision.0 + 1))
     );
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.is_ledger_empty());
 }
 
 #[test]
 fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes() {
-    let dir = TestDir::new("safe-uninstall");
+    let dir = TestDir::new("p269-safe-uninstall");
     let root = dir.0.join("plugins-v2");
     let mut installer = dir.installer();
     let id = "vendor.recovery";
@@ -891,12 +834,16 @@ fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes
     let marker = root.join("archived").join(format!("{id}.json"));
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, b"damaged").unwrap();
-    assert!(host.safe_mode_uninstall(id, false).is_err());
+    assert!(
+        host.safe_mode_uninstall(id, &installed.installation_id, false)
+            .is_err()
+    );
     assert_eq!(std::fs::read(&marker).unwrap(), b"damaged");
     assert_eq!(installer.record(id).unwrap().as_ref(), Some(&installed));
     assert!(installer.load(&installed).is_ok());
     std::fs::remove_file(marker).unwrap();
-    host.safe_mode_uninstall(id, false).unwrap();
+    host.safe_mode_uninstall(id, &installed.installation_id, false)
+        .unwrap();
     assert!(installer.record(id).unwrap().is_none());
     let archived = installer.archived(id).unwrap().unwrap();
     assert_eq!(archived.installation_id, installed.installation_id);
@@ -921,7 +868,7 @@ fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes
     std::fs::create_dir_all(&temp).unwrap();
     let lock = iris_core::fs_util::lock_file(&state.with_extension("lock")).unwrap();
     assert_eq!(
-        host.safe_mode_uninstall(id, true),
+        host.safe_mode_uninstall(id, &restored.installation_id, true),
         Err(ErrorCode::Backpressure)
     );
     assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
@@ -932,7 +879,7 @@ fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes
         .join(format!("{}.lock", restored.installation_id));
     let lock = iris_core::fs_util::lock_file(&origins).unwrap();
     assert_eq!(
-        host.safe_mode_uninstall(id, true),
+        host.safe_mode_uninstall(id, &restored.installation_id, true),
         Err(ErrorCode::Backpressure)
     );
     assert_eq!(std::fs::read(&state).unwrap(), original);
@@ -940,10 +887,14 @@ fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes
     drop(lock);
     let summary = state.with_extension("summaries.json");
     std::fs::create_dir(&summary).unwrap();
-    assert_eq!(host.safe_mode_uninstall(id, true), Err(ErrorCode::IoError));
+    assert_eq!(
+        host.safe_mode_uninstall(id, &restored.installation_id, true),
+        Err(ErrorCode::IoError)
+    );
     assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
     std::fs::remove_dir(&summary).unwrap();
-    host.safe_mode_uninstall(id, true).unwrap();
+    host.safe_mode_uninstall(id, &restored.installation_id, true)
+        .unwrap();
     assert!(!state.exists() && !temp.exists());
     assert!(installer.record(id).unwrap().is_none());
     assert!(installer.archived(id).unwrap().is_none());
@@ -952,7 +903,7 @@ fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes
 
 #[test]
 fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_window_activation() {
-    let dir = TestDir::new("lazy-50");
+    let dir = TestDir::new("p269-lazy-50");
     let mut installer = dir.installer();
 
     let wasm = noop_wasm();
@@ -986,10 +937,7 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
         if idx == 0 {
             manifest["url_patterns"] = serde_json::json!(["https://example.test/*"]);
         }
-        let archive = zip_entries(&[
-            ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-            ("plugin.wasm", &wasm),
-        ]);
+        let archive = wasm_archive(&manifest, &wasm);
         install_user_archive(&mut installer, &archive, None, None);
     }
 
@@ -997,8 +945,7 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
     let decl_wb = declarative_workbench_archive("vendor.decl_wb", "1.0.0", "decl", None, &[]);
     install_user_archive(&mut installer, &decl_wb, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut win_a, _) = host.open_window(&[], "dark");
+    let (host, mut win_a) = dir.open_window();
     let (mut win_b, _) = host.open_window(&[], "dark");
 
     wait(|| {
@@ -1057,7 +1004,7 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
     assert!(!win_b.is_ready("vendor.p00"));
 
     // Window B broadcasts MediaOpened: must NOT wake dormant plugins or attach Window B to p00.
-    let _ = win_b.broadcast(&HostEvent::MediaOpened {
+    let _ = win_b.broadcast(HostEvent::MediaOpened {
         generation: win_b.generation(),
         snapshot: PlaybackSnapshot::default(),
     });
@@ -1140,7 +1087,7 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
 
 #[test]
 fn dependency_driven_standby_reclaim_module_cache_hit_and_stream_preservation() {
-    let dir = TestDir::new("standby");
+    let dir = TestDir::new("p269-standby");
     let mut installer = dir.installer();
 
     let manifest = serde_json::json!({
@@ -1153,14 +1100,10 @@ fn dependency_driven_standby_reclaim_module_cache_hit_and_stream_preservation() 
         "entry": "plugin.wasm",
         "permissions": ["read_state"],
     });
-    let archive = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", &noop_wasm()),
-    ]);
+    let archive = wasm_archive(&manifest, &noop_wasm());
     let installed = install_user_archive(&mut installer, &archive, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     host.set_standby_ttl(Duration::from_millis(60)).unwrap();
 
     wait(|| {
@@ -1197,7 +1140,7 @@ fn dependency_driven_standby_reclaim_module_cache_hit_and_stream_preservation() 
     });
 
     // Ordinary Tick broadcast must NOT wake a Dormant plugin.
-    let _ = ws.broadcast(&HostEvent::Tick {
+    let _ = ws.broadcast(HostEvent::Tick {
         generation: ws.generation(),
         position: 1.0,
         duration: 10.0,
@@ -1254,15 +1197,13 @@ fn dependency_driven_standby_reclaim_module_cache_hit_and_stream_preservation() 
                 .any(|p| p.id == "vendor.standby" && p.status == PluginStatus::Dormant)
     });
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
 #[test]
 fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime_auto_pause() {
-    let dir = TestDir::new("fault-isolation");
+    let dir = TestDir::new("p269-fault-isolation");
     let plugins_root = dir.0.join("plugins-v2");
     let state_dir = dir.0.join("plugin-v2-state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -1279,13 +1220,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         "entry": "plugin.wasm",
         "permissions": ["notifications"],
     });
-    let trap_v1 = zip_entries(&[
-        (
-            "plugin.json",
-            &serde_json::to_vec(&trap_manifest_v1).unwrap(),
-        ),
-        ("plugin.wasm", &trap_on_init_wasm()),
-    ]);
+    let trap_v1 = wasm_archive(&trap_manifest_v1, &trap_on_init_wasm());
     let trap_rec = install_user_archive(&mut installer, &trap_v1, None, None);
 
     // External/host errors must NEVER increment consecutive_init_failures.
@@ -1314,13 +1249,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         "permissions": ["notifications"],
         "commands": [{"id": "boom", "title": "Boom"}],
     });
-    let rtcrash_pkg = zip_entries(&[
-        (
-            "plugin.json",
-            &serde_json::to_vec(&rtcrash_manifest).unwrap(),
-        ),
-        ("plugin.wasm", &trap_on_command_wasm()),
-    ]);
+    let rtcrash_pkg = wasm_archive(&rtcrash_manifest, &trap_on_command_wasm());
     install_user_archive(&mut installer, &rtcrash_pkg, None, None);
 
     // 3. Update candidate (`vendor.upg`): v1 good -> v2 PendingFirstUse traps -> 1-strike rollback!
@@ -1336,13 +1265,10 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
             "permissions": perms,
         })
     };
-    let upg_v1_pkg = zip_entries(&[
-        (
-            "plugin.json",
-            &serde_json::to_vec(&upg_manifest("1.0.0", &["notifications", "ui_status"])).unwrap(),
-        ),
-        ("plugin.wasm", &noop_wasm()),
-    ]);
+    let upg_v1_pkg = wasm_archive(
+        &upg_manifest("1.0.0", &["notifications", "ui_status"]),
+        &noop_wasm(),
+    );
     let upg_v1 = install_user_archive(&mut installer, &upg_v1_pkg, None, None);
     let confirmed_state_path = state_dir.join(format!("{}.json", upg_v1.installation_id));
     let v1_record = serde_json::json!({
@@ -1359,16 +1285,10 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
 
     // Upgrade v1 -> v2 (PendingFirstUse, writes staged state during Init then traps on Completed,
     // and revokes `ui_status`!).
-    let upg_v2_pkg = zip_entries(&[
-        (
-            "plugin.json",
-            &serde_json::to_vec(&upg_manifest("2.0.0", &["notifications"])).unwrap(),
-        ),
-        (
-            "plugin.wasm",
-            &state_write_on_init_wasm("k", "dirty-v2", true),
-        ),
-    ]);
+    let upg_v2_pkg = wasm_archive(
+        &upg_manifest("2.0.0", &["notifications"]),
+        &state_write_on_init_wasm("k", "dirty-v2", true),
+    );
     let upg_v2 = install_user_archive(
         &mut installer,
         &upg_v2_pkg,
@@ -1379,8 +1299,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
 
     // Run host 1: test 2-strike FaultSuspended, 1-strike update rollback, and runtime auto-pause.
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().len() == 3
@@ -1470,16 +1389,13 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
             })
         });
 
-        ws.shutdown();
-        drop(ws);
-        host.shutdown();
+        shutdown_window(&host, ws);
         wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
     }
 
     // Run host 2 (fresh restart): `vendor.trap` stays FaultSuspended; `vendor.rtcrash` is Dormant!
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().len() == 3
@@ -1523,24 +1439,16 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
                     .is_some_and(|f| f.suspended && f.consecutive_init_failures == 2)
         });
 
-        ws.shutdown();
-        drop(ws);
-        host.shutdown();
+        shutdown_window(&host, ws);
         wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
     }
 
     // Upgrade `vendor.upg` v1 -> v3 (PendingFirstUse, working Wasm writing staged state during Init)
     // -> commits atomically!
-    let upg_v3_pkg = zip_entries(&[
-        (
-            "plugin.json",
-            &serde_json::to_vec(&upg_manifest("3.0.0", &["notifications"])).unwrap(),
-        ),
-        (
-            "plugin.wasm",
-            &state_write_on_init_wasm("k", "committed-v3", false),
-        ),
-    ]);
+    let upg_v3_pkg = wasm_archive(
+        &upg_manifest("3.0.0", &["notifications"]),
+        &state_write_on_init_wasm("k", "committed-v3", false),
+    );
     let upg_v3 = install_user_archive(
         &mut installer,
         &upg_v3_pkg,
@@ -1562,13 +1470,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         "entry": "plugin.wasm",
         "permissions": ["notifications"],
     });
-    let trap_v2 = zip_entries(&[
-        (
-            "plugin.json",
-            &serde_json::to_vec(&trap_manifest_v2).unwrap(),
-        ),
-        ("plugin.wasm", &noop_wasm()),
-    ]);
+    let trap_v2 = wasm_archive(&trap_manifest_v2, &noop_wasm());
     install_user_archive(
         &mut installer,
         &trap_v2,
@@ -1576,8 +1478,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         Some((trap_rec.installation_id, trap_rec.digest)),
     );
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().len() == 3
@@ -1606,9 +1507,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
     assert_eq!(committed_json["entries"]["k"], "committed-v3");
     assert_eq!(committed_json["revision"], "2");
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
@@ -1658,7 +1557,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
     assert!(!bad_svg_report.diagnostics.is_empty());
 
     // 2. Content-addressed versioned assets NEVER cross-contaminate across plugins or digests.
-    let dir = TestDir::new("assets-summaries-regions");
+    let dir = TestDir::new("p269-assets-summaries-regions");
     let mut installer = dir.installer();
 
     let asset_a_v1 =
@@ -1691,10 +1590,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
         "entry": "plugin.wasm",
         "permissions": ["media_source"],
     });
-    let pub_pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&pub_manifest).unwrap()),
-        ("plugin.wasm", &pub_wasm),
-    ]);
+    let pub_pkg = wasm_archive(&pub_manifest, &pub_wasm);
     install_user_archive(&mut installer, &pub_pkg, None, None);
 
     // 4. Workbench region plugin (`vendor.wb_reg`) with `ReadChapters` vs without.
@@ -1729,8 +1625,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
     install_user_archive(&mut installer, &reg_pkg_no_cap, None, None);
 
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().len() == 5
@@ -1835,9 +1730,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
                 .is_empty()
         );
 
-        ws.shutdown();
-        drop(ws);
-        host.shutdown();
+        shutdown_window(&host, ws);
         wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
     }
 
@@ -1853,8 +1746,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
         Some((rec_a_v1.installation_id.clone(), rec_a_v1.digest)),
     );
 
-    let host2 = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws2, _) = host2.open_window(&[], "dark");
+    let (host2, mut ws2) = dir.open_window();
     wait(|| {
         ws2.poll();
         ws2.list().len() == 5
@@ -1892,15 +1784,13 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
         ws2.source_summaries().is_empty()
     });
 
-    ws2.shutdown();
-    drop(ws2);
-    host2.shutdown();
+    shutdown_window(&host2, ws2);
     wait(|| host2.host_bytes_used() == 0 && host2.control_stores_used() == 0);
 }
 
 #[test]
 fn safe_mode_hardening_vault_flag_and_previous_good_path_traversal_guard() {
-    let dir = TestDir::new("safe-mode-hardening");
+    let dir = TestDir::new("p269-safe-mode-hardening");
     let prod_safe = PluginHost::open_safe_mode(None);
     assert!(prod_safe.is_safe_mode());
     assert!(
@@ -1957,7 +1847,7 @@ fn safe_mode_hardening_vault_flag_and_previous_good_path_traversal_guard() {
     );
     for delete_data in [false, true] {
         assert_eq!(
-            iso_safe.safe_mode_uninstall("vendor.evil", delete_data),
+            iso_safe.safe_mode_uninstall("vendor.evil", inst_id, delete_data),
             Err(ErrorCode::InvalidArgument)
         );
         assert_eq!(
@@ -2030,7 +1920,7 @@ fn bundle_validation_rejects_message_key_without_locales() {
 
 #[test]
 fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
-    let dir = TestDir::new("read-chapters-only");
+    let dir = TestDir::new("p269-read-chapters-only");
     let mut installer = dir.installer();
 
     let region_reply = serde_json::to_string(&Reply::Ok {
@@ -2100,8 +1990,7 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
     );
     install_user_archive(&mut installer, &archive, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().iter().any(|p| p.id == "vendor.chapters_only")
@@ -2112,7 +2001,7 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
         start_ms: 60_000.into(),
         title: "Chapter2".into(),
     }];
-    let _ = ws.broadcast(&HostEvent::MediaOpened {
+    let _ = ws.broadcast(HostEvent::MediaOpened {
         generation: ws.generation(),
         snapshot: PlaybackSnapshot {
             uri: Some("file:///secret-uri.mp4".into()),
@@ -2146,7 +2035,7 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
     );
 
     // Subsequent StateChanged broadcast with sensitive fields still delivers chapters cleanly without trapping!
-    let _ = ws.broadcast(&HostEvent::StateChanged {
+    let _ = ws.broadcast(HostEvent::StateChanged {
         generation: ws.generation(),
         snapshot: PlaybackSnapshot {
             uri: Some("file:///secret-uri.mp4".into()),
@@ -2160,15 +2049,13 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
     ws.poll();
     assert!(ws.is_ready("vendor.chapters_only"));
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
 #[test]
 fn lazy_webdav_style_async_init_registers_sources_before_browse() {
-    let dir = TestDir::new("async-webdav-wake");
+    let dir = TestDir::new("p269-async-webdav-wake");
     let mut installer = dir.installer();
 
     let task_json = serde_json::to_string(&Task::StateRead {
@@ -2248,14 +2135,10 @@ fn lazy_webdav_style_async_init_registers_sources_before_browse() {
         "entry": "plugin.wasm",
         "permissions": ["media_source", "notifications"],
     });
-    let pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", &wasm),
-    ]);
+    let pkg = wasm_archive(&manifest, &wasm);
     install_user_archive(&mut installer, &pkg, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().iter().any(|p| p.id == "vendor.async_src")
@@ -2321,15 +2204,13 @@ fn lazy_webdav_style_async_init_registers_sources_before_browse() {
         })
     });
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
 #[test]
 fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
-    let dir = TestDir::new("standby-hardening");
+    let dir = TestDir::new("p269-standby-hardening");
     let mut installer = dir.installer();
 
     let modal_reply = serde_json::to_string(&Reply::Ok {
@@ -2363,14 +2244,10 @@ fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
         "permissions": ["read_state", "ui_modal"],
         "commands": [{"id": "open_cfg", "title": "Open"}],
     });
-    let pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", &wasm),
-    ]);
+    let pkg = wasm_archive(&manifest, &wasm);
     let installed = install_user_archive(&mut installer, &pkg, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     host.set_standby_ttl(Duration::from_millis(80)).unwrap();
     wait(|| {
         ws.poll();
@@ -2385,7 +2262,7 @@ fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
     });
     ws.release_plugin_ui("vendor.modal_sb").unwrap();
     wait(|| {
-        let _ = ws.broadcast(&HostEvent::Tick {
+        let _ = ws.broadcast(HostEvent::Tick {
             generation: ws.generation(),
             position: 1.0,
             duration: 60.0,
@@ -2450,15 +2327,13 @@ fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
                 .any(|p| p.id == "vendor.modal_sb" && p.status == PluginStatus::Dormant)
     });
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
 #[test]
 fn seek_during_lazy_compile_and_disable_cancels_pending_requests() {
-    let dir = TestDir::new("seek-and-disable");
+    let dir = TestDir::new("p269-seek-and-disable");
     let mut installer = dir.installer();
 
     let toast_reply = serde_json::to_string(&Reply::Ok {
@@ -2480,14 +2355,10 @@ fn seek_during_lazy_compile_and_disable_cancels_pending_requests() {
         "commands": [{"id": "go", "title": "Go"}],
         "sources": [{"id": "s1", "name": "S1"}],
     });
-    let pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-        ("plugin.wasm", &wasm),
-    ]);
+    let pkg = wasm_archive(&manifest, &wasm);
     install_user_archive(&mut installer, &pkg, None, None);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().iter().any(|p| p.id == "vendor.seek_wake")
@@ -2535,15 +2406,13 @@ fn seek_during_lazy_compile_and_disable_cancels_pending_requests() {
         })
     });
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
 #[test]
 fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_rollback() {
-    let dir = TestDir::new("fault-fail-closed");
+    let dir = TestDir::new("p269-fault-fail-closed");
     let plugins_root = dir.0.join("plugins-v2");
     let mut installer = dir.installer();
 
@@ -2558,10 +2427,7 @@ fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_roll
         "entry": "plugin.wasm",
         "permissions": ["notifications"],
     });
-    let ok_pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&ok_manifest).unwrap()),
-        ("plugin.wasm", &noop_wasm()),
-    ]);
+    let ok_pkg = wasm_archive(&ok_manifest, &noop_wasm());
     let corrupt_rec = install_user_archive(&mut installer, &ok_pkg, None, None);
     let fault_path = plugins_root
         .join("faults")
@@ -2587,10 +2453,7 @@ fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_roll
         "entry": "plugin.wasm",
         "permissions": ["notifications"],
     });
-    let v1_pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&v1_manifest).unwrap()),
-        ("plugin.wasm", &noop_wasm()),
-    ]);
+    let v1_pkg = wasm_archive(&v1_manifest, &noop_wasm());
     let v1 = install_user_archive(&mut installer, &v1_pkg, None, None);
     let v2_manifest = serde_json::json!({
         "id": "vendor.bad_init_cmd",
@@ -2602,13 +2465,10 @@ fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_roll
         "entry": "plugin.wasm",
         "permissions": ["notifications"],
     });
-    let v2_pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&v2_manifest).unwrap()),
-        (
-            "plugin.wasm",
-            &reply_on_tag_wasm(b":\"init\",", &bad_init_reply),
-        ),
-    ]);
+    let v2_pkg = wasm_archive(
+        &v2_manifest,
+        &reply_on_tag_wasm(b":\"init\",", &bad_init_reply),
+    );
     let v2 = install_user_archive(
         &mut installer,
         &v2_pkg,
@@ -2617,8 +2477,7 @@ fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_roll
     );
     assert_eq!(v2.commit_state, UpdateCommitState::PendingFirstUse);
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().len() == 2
@@ -2650,15 +2509,13 @@ fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_roll
             })
     });
 
-    ws.shutdown();
-    drop(ws);
-    host.shutdown();
+    shutdown_window(&host, ws);
     wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
 }
 
 #[test]
 fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_secrets() {
-    let dir = TestDir::new("rollback-net-and-staged");
+    let dir = TestDir::new("p269-rollback-net-and-staged");
     let mut installer = dir.installer();
 
     let make_net_pkg = |ver: &str, net: NetworkDeclaration| {
@@ -2673,10 +2530,7 @@ fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_sec
             "permissions": ["net_http"],
             "network": net,
         });
-        zip_entries(&[
-            ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-            ("plugin.wasm", &noop_wasm()),
-        ])
+        wasm_archive(&manifest, &noop_wasm())
     };
     let broad = NetworkDeclaration {
         net_public: false,
@@ -2861,7 +2715,7 @@ fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_sec
 
 #[test]
 fn host_load_package_asset_rejects_previous_good_during_pending_and_after_uninstall() {
-    let dir = TestDir::new("asset-gate-pending-uninstall");
+    let dir = TestDir::new("p269-asset-gate-pending-uninstall");
     let plugins_root = dir.0.join("plugins-v2");
     let mut installer = dir.installer();
 
@@ -2894,8 +2748,7 @@ fn host_load_package_asset_rejects_previous_good_during_pending_and_after_uninst
         "previous_good object stays on disk during PendingFirstUse"
     );
 
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut ws, _) = host.open_window(&[], "dark");
+    let (host, mut ws) = dir.open_window();
     wait(|| {
         ws.poll();
         ws.list().iter().any(|p| p.id == "vendor.asset_life")
@@ -2928,7 +2781,7 @@ fn host_load_package_asset_rejects_previous_good_during_pending_and_after_uninst
 
 #[test]
 fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_restart() {
-    let dir = TestDir::new("corrupt-pending-rollback");
+    let dir = TestDir::new("p269-corrupt-pending-rollback");
     let plugins_root = dir.0.join("plugins-v2");
     let mut installer = dir.installer();
 
@@ -2943,10 +2796,7 @@ fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_rest
             "entry": "plugin.wasm",
             "permissions": []
         });
-        zip_entries(&[
-            ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
-            ("plugin.wasm", &noop_wasm()),
-        ])
+        wasm_archive(&manifest, &noop_wasm())
     };
 
     // Case 1: v1 -> v2 (PendingFirstUse), corrupt v2 archive on disk so `manifest == None` on scan.
@@ -2984,8 +2834,7 @@ fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_rest
     std::fs::remove_file(plugins_root.join("objects").join(&orphan_v1.object)).unwrap();
 
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().len() == 2
@@ -3028,8 +2877,7 @@ fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_rest
 
     // Restarting host keeps `vendor.corrupt_orphan` FaultSuspended (recognized by digest even with manifest == None).
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().iter().any(|p| {
@@ -3043,7 +2891,7 @@ fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_rest
 
 #[test]
 fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
-    let dir = TestDir::new("rollback-preserves-summaries");
+    let dir = TestDir::new("p269-rollback-preserves-summaries");
     let mut installer = dir.installer();
 
     let pub_reply = serde_json::to_string(&Reply::Ok {
@@ -3068,16 +2916,12 @@ fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
         "entry": "plugin.wasm",
         "permissions": ["media_source"],
     });
-    let v1_pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&v1_manifest).unwrap()),
-        ("plugin.wasm", &reply_on_tag_wasm(b":\"init\",", &pub_reply)),
-    ]);
+    let v1_pkg = wasm_archive(&v1_manifest, &reply_on_tag_wasm(b":\"init\",", &pub_reply));
     let v1 = install_user_archive(&mut installer, &v1_pkg, None, None);
 
     // Step 1: Run v1 so it persists its `SourceEntrySummary` cache to disk.
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().iter().any(|p| p.id == "vendor.rb_summaries")
@@ -3106,10 +2950,7 @@ fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
         "entry": "plugin.wasm",
         "permissions": ["media_source"],
     });
-    let v2_pkg = zip_entries(&[
-        ("plugin.json", &serde_json::to_vec(&v2_manifest).unwrap()),
-        ("plugin.wasm", &trap_on_init_wasm()),
-    ]);
+    let v2_pkg = wasm_archive(&v2_manifest, &trap_on_init_wasm());
     let v2 = install_user_archive(
         &mut installer,
         &v2_pkg,
@@ -3121,8 +2962,7 @@ fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
     // Step 3: Open host and activate trapping v2 -> auto-rollback to v1 must PRESERVE and
     // immediately reload v1's cached `source_summaries` without waking v1 Wasm!
     {
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut ws, _) = host.open_window(&[], "dark");
+        let (host, mut ws) = dir.open_window();
         wait(|| {
             ws.poll();
             ws.list().iter().any(|p| p.id == "vendor.rb_summaries")
@@ -3169,7 +3009,7 @@ fn component_archive(id: &str, ack: &str, permissions: &[&str], view: &[u8]) -> 
 fn component_mount_is_bound_to_provider_window_and_one_acknowledgement() {
     use crate::{ComponentKey, ComponentStatus};
     use iris_api::v2::{ComponentInput, ComponentOutcome};
-    let dir = TestDir::new("component-turn");
+    let dir = TestDir::new("p269-component-turn");
     let mut installer = dir.installer();
     let mut keys = Vec::new();
     for (name, ack) in [
@@ -3188,8 +3028,7 @@ fn component_mount_is_bound_to_provider_window_and_one_acknowledgement() {
             contribution: "timer".into(),
         });
     }
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut a, _) = host.open_window(&[], "dark");
+    let (host, mut a) = dir.open_window();
     let (mut b, _) = host.open_window(&[], "dark");
     wait(|| {
         a.poll();
@@ -3398,7 +3237,7 @@ fn component_mount_is_bound_to_provider_window_and_one_acknowledgement() {
 fn component_invalid_refresh_stops_until_explicit_retry_on_a_shared_use() {
     use crate::{ComponentStatus, actor::component::Purpose};
     use iris_api::v2::ComponentChange;
-    let dir = TestDir::new("component-missing-state");
+    let dir = TestDir::new("p269-component-missing-state");
     let plugin = "tool.missing";
     // The guest always omits the required field, even on a read-only refresh.
     let archive = component_archive(
@@ -3414,8 +3253,7 @@ fn component_invalid_refresh_stops_until_explicit_retry_on_a_shared_use() {
         digest: rec.digest,
         contribution: "timer".into(),
     };
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut window, _) = host.open_window(&[], "dark");
+    let (_host, mut window) = dir.open_window();
     wait(|| {
         window.poll();
         window.component_slots(None).len() == 1
@@ -3468,11 +3306,10 @@ fn component_last_mount_reopens_before_previous_guest_reply_is_delivered() {
     use crate::{ComponentStatus, actor::component::Checkpoint};
     use iris_api::v2::ComponentInput;
     use std::sync::{Arc, Mutex, mpsc};
-    let dir = TestDir::new("component-reopen");
+    let dir = TestDir::new("p269-component-reopen");
     let key = install_component_counter(&dir);
     let plugin = key.plugin.as_str();
-    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-    let (mut window, _) = host.open_window(&[], "dark");
+    let (host, mut window) = dir.open_window();
     wait(|| {
         window.poll();
         window.component_slots(None).len() == 1
@@ -3540,11 +3377,10 @@ fn component_exit_during_dispatch_claim_reply_and_slow_delivery() {
         Some(Checkpoint::GuestReturned),
         None, // The reply has been confirmed but has not yet been read by the window.
     ] {
-        let dir = TestDir::new("component-exit");
+        let dir = TestDir::new("p269-component-exit");
         let key = install_component_counter(&dir);
         let plugin = key.plugin.as_str();
-        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
-        let (mut a, _) = host.open_window(&[], "dark");
+        let (host, mut a) = dir.open_window();
         let (mut b, _) = host.open_window(&[], "dark");
         let (mut cold, _) = host.open_window(&[], "dark");
         let left = a.open_workbench_instance().unwrap();

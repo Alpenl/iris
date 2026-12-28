@@ -1,9 +1,9 @@
-use super::super::text_buffer::markdown::Crop;
+use super::super::text_buffer::{AreaState, markdown::Crop};
 use super::*;
 
 #[derive(Clone, Copy)]
 pub(in crate::ui) struct PictureDrag {
-    pub revision: u64,
+    version: (u64, u64),
     pub offset: usize,
     origin: Point<Pixels>,
     rect: Bounds<Pixels>,
@@ -82,7 +82,7 @@ impl PictureDrag {
             .map(|(edge, _)| edge)
             .or_else(|| (crop.is_some() && active.contains(&pos)).then_some((0, 0)))?;
         Some(Self {
-            revision: area.revision,
+            version: area.version(),
             offset: frame.offset,
             origin: pos,
             rect,
@@ -91,9 +91,17 @@ impl PictureDrag {
             percent: frame.picture.percent,
         })
     }
-    pub fn update(&mut self, input: &mut TextInputState, pos: Point<Pixels>) {
+    pub(super) fn matches(&self, area: &AreaState) -> bool {
+        self.version == area.version()
+            && !area.source_mode
+            && area.crop.map(|(at, _)| at) == self.crop.map(|_| self.offset)
+    }
+    pub fn update(&mut self, input: &mut TextInputState, pos: Point<Pixels>) -> bool {
+        if input.marked_range.is_some() || !input.area.as_ref().is_some_and(|a| self.matches(a)) {
+            return false;
+        }
         let Some(frame) = input.selected_frame().filter(|f| f.offset == self.offset) else {
-            return;
+            return false;
         };
         let delta = pos - self.origin;
         let dx = delta.x / self.rect.size.width;
@@ -113,6 +121,13 @@ impl PictureDrag {
                 .round()
                 .clamp(10., 100.) as u8;
         }
+        true
+    }
+
+    pub fn finish(mut self, input: &mut TextInputState, pos: Point<Pixels>) -> bool {
+        self.update(input, pos)
+            && self.crop.is_none()
+            && input.edit_frame(|frame| frame.picture.percent = self.percent)
     }
 }
 pub(super) fn paint_handles(w: &mut Window, rect: Bounds<Pixels>, crop: Option<Crop>, color: Rgba) {
@@ -178,6 +193,57 @@ pub(super) fn paint_handles(w: &mut Window, rect: Bounds<Pixels>, crop: Option<C
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn selected_image() -> TextInputState {
+        let mut field = TextInputState::document(
+            format!("![视频帧](attachment:{})", "a".repeat(64)),
+            false,
+            4096,
+        );
+        field.area.as_mut().unwrap().markdown = true;
+        field.select_all();
+        field
+            .area
+            .as_mut()
+            .unwrap()
+            .scroll
+            .image_rect
+            .set(Some(Bounds::new(
+                Point::default(),
+                size(px(100.), px(100.)),
+            )));
+        field
+    }
+    #[test]
+    fn stale_drag_cannot_restore_a_crop_after_undo_or_field_replacement() {
+        let mut field = selected_image();
+        let pending = Some((0, Crop::default()));
+        field.area.as_mut().unwrap().crop = pending;
+        let mut drag = PictureDrag::start(&field, Point::default()).unwrap();
+        let next = point(px(15.), px(10.));
+        assert!(drag.update(&mut field, next));
+        let mut other = selected_image();
+        other.area.as_mut().unwrap().crop = pending;
+        assert!(!drag.update(&mut other, next));
+        assert!(field.finish_crop(true).unwrap());
+        assert!(field.undo());
+        assert!(field.area.as_ref().unwrap().crop.is_none());
+        field.area.as_mut().unwrap().crop = pending;
+        assert!(!drag.update(&mut field, next));
+        assert_eq!(field.area.as_ref().unwrap().crop, pending);
+    }
+    #[test]
+    fn resize_preview_cannot_commit_over_quota() {
+        let mut field = selected_image();
+        field.area.as_mut().unwrap().limit = field.text().len();
+        let mut drag = PictureDrag::start(&field, Point::default()).unwrap();
+        let next = point(px(25.), px(0.));
+        assert!(drag.update(&mut field, next));
+        assert_eq!(drag.percent, 75);
+        assert!(!drag.finish(&mut field, next));
+        assert!(field.area.as_ref().unwrap().overflow);
+        assert_eq!(field.selected_frame().unwrap().picture.percent, 100);
+        assert!(!field.undo());
+    }
     #[test]
     fn crop_box_moves_without_distortion_and_never_inverts() {
         let c = Crop([500, 500, 8000, 7000]);

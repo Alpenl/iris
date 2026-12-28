@@ -353,7 +353,7 @@ pub(in crate::ui) fn describe_conflict(locale: UiLocale, target: &ConflictTarget
 #[cfg(test)]
 mod tests {
     use super::{action_search_keywords, action_title};
-    use crate::ui::fields_match_query_tokens;
+    use crate::ui::SearchQuery;
     use iris_core::locale::UiLocale;
 
     #[test]
@@ -369,11 +369,7 @@ mod tests {
             ] {
                 let fields = [action_title(loc, id), action_search_keywords(id)];
                 for query in queries {
-                    let tokens = query
-                        .split_whitespace()
-                        .map(str::to_lowercase)
-                        .collect::<Vec<_>>();
-                    assert!(fields_match_query_tokens(&tokens, &fields), "{id} {query}");
+                    assert!(SearchQuery::new(query).matches(fields), "{id} {query}");
                 }
             }
         }

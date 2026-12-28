@@ -273,7 +273,7 @@ pub(super) fn render(
         let show_translation = frame.translated && !reader.hide_translation;
         let scroll = reader.scroll.clone();
         drop(state);
-        let pages = rctx.page_target();
+        let pages = rctx.pages.clone();
         let mut head = div()
             .flex()
             .flex_row()
@@ -640,7 +640,7 @@ pub(super) fn render(
         } else {
             loc.pick("允许当前音轨电平分析", "Allow levels for this track")
         };
-        let pages = rctx.page_target();
+        let pages = rctx.pages.clone();
         let button = host_button(
             model,
             theme,
@@ -784,31 +784,15 @@ impl WindowShell {
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 fn probe(shell: &WindowShell, id: String, action: &'static str) -> impl IntoElement + use<> {
-    let probes = shell.workbench_ui.probes.buttons.clone();
     let plugin_id = shell
         .app
         .active_custom_workbench()
-        .map(|w| w.plugin_id.clone())
+        .map(|w| w.plugin_id.as_str())
         .unwrap_or_default();
-    gpui::canvas(
-        move |rect, window, _| {
-            let bounds = rect.intersect(&window.content_mask().bounds);
-            if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                probes.borrow_mut().push(super::WorkbenchButtonProbe {
-                    plugin_id,
-                    node_id: id,
-                    action,
-                    in_slot: false,
-                    disabled: false,
-                    bounds,
-                });
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0()
-    .size_full()
+    shell
+        .workbench_ui
+        .probes
+        .button(plugin_id, id, action, false, false)
 }
 #[cfg(test)]
 mod tests {

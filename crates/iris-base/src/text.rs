@@ -59,7 +59,9 @@ fn fold_unicode_into(src: &str, out: &mut String) {
     out.clear();
     out.reserve(src.len());
     for ch in src.chars() {
-        if ch == '\u{03C2}' {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '\u{03C2}' {
             out.push('\u{03C3}');
         } else {
             out.extend(ch.to_lowercase());
@@ -71,9 +73,62 @@ fn fold_unicode_into(src: &str, out: &mut String) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaseInsensitiveNeedle {
     lower: String,
-    is_ascii: bool,
-    may_fold_non_ascii: bool,
-    has_foldable_non_ascii: bool,
+    mode: MatchMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchMode {
+    Exact,
+    Ascii { check_unicode: bool },
+    Unicode,
+}
+
+impl MatchMode {
+    // A case-invariant CJK or emoji prefix does not require folding entire
+    // filenames. Of the non-ASCII scalars only İ and K lowercase into ASCII.
+    fn for_lower(lower: &str) -> Self {
+        if !lower.is_ascii()
+            && lower
+                .chars()
+                .any(|c| !c.is_ascii() && (c.is_lowercase() || c == '\u{0307}'))
+        {
+            return Self::Unicode;
+        }
+        if !lower.as_bytes().iter().any(u8::is_ascii_alphabetic) {
+            return Self::Exact;
+        }
+        Self::Ascii {
+            check_unicode: lower.as_bytes().iter().any(|&b| matches!(b, b'i' | b'k')),
+        }
+    }
+
+    #[inline]
+    fn matches(self, lower: &str, haystack: &str, scratch: &mut String) -> bool {
+        match self {
+            Self::Exact => return haystack.contains(lower),
+            Self::Ascii { check_unicode } => {
+                if contains_ascii_ignore_case_raw(haystack.as_bytes(), lower.as_bytes()) {
+                    return true;
+                }
+                if !check_unicode
+                    || haystack.is_ascii()
+                    || (!haystack.contains('İ') && !haystack.contains('K'))
+                {
+                    return false;
+                }
+            }
+            Self::Unicode => {
+                if haystack.is_ascii() {
+                    return false;
+                }
+                if haystack.contains(lower) {
+                    return true;
+                }
+            }
+        }
+        fold_unicode_into(haystack, scratch);
+        scratch.contains(lower)
+    }
 }
 
 impl CaseInsensitiveNeedle {
@@ -90,20 +145,11 @@ impl CaseInsensitiveNeedle {
     }
 
     /// Builds a matcher from an already-lowercased search needle.
-    pub fn from_lowercased(mut lower: String) -> Self {
-        let is_ascii = lower.is_ascii();
-        if !is_ascii && lower.contains('\u{03C2}') {
-            lower = lower.replace('\u{03C2}', "\u{03C3}");
-        }
-        let may_fold_non_ascii =
-            is_ascii && lower.as_bytes().iter().any(|&b| b == b'i' || b == b'k');
-        let has_foldable_non_ascii =
-            !is_ascii && lower.chars().any(|c| c.is_lowercase() || c == '\u{0307}');
+    pub fn from_lowercased(lower: String) -> Self {
+        let lower = normalize_final_sigma(&lower).unwrap_or(lower);
         Self {
+            mode: MatchMode::for_lower(&lower),
             lower,
-            is_ascii,
-            may_fold_non_ascii,
-            has_foldable_non_ascii,
         }
     }
 
@@ -114,27 +160,59 @@ impl CaseInsensitiveNeedle {
     /// Matches against `haystack` without a caller-provided scratch buffer.
     #[inline]
     pub fn matches(&self, haystack: &str) -> bool {
-        contains_lowercased_impl(
-            haystack,
-            &self.lower,
-            self.is_ascii,
-            self.may_fold_non_ascii,
-            self.has_foldable_non_ascii,
-            None,
-        )
+        self.matches_with_scratch(haystack, &mut String::new())
     }
 
     /// Matches against `haystack` using a caller-owned reusable `scratch` buffer.
     #[inline]
     pub fn matches_with_scratch(&self, haystack: &str, scratch: &mut String) -> bool {
-        contains_lowercased_impl(
-            haystack,
-            &self.lower,
-            self.is_ascii,
-            self.may_fold_non_ascii,
-            self.has_foldable_non_ascii,
-            Some(scratch),
-        )
+        self.mode.matches(&self.lower, haystack, scratch)
+    }
+
+    /// Non-overlapping highlights in the original UTF-8 text. A partial match
+    /// of a lowercase expansion (e.g. the i in İ) covers the source scalar.
+    pub fn match_ranges(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut folded = String::new();
+        let exact = self.mode == MatchMode::Exact;
+        let search = if exact {
+            text
+        } else {
+            fold_unicode_into(text, &mut folded);
+            &folded
+        };
+        let hits = search.match_indices(&self.lower);
+        if exact || text.is_ascii() {
+            return hits.map(|(i, s)| i..i + s.len()).collect();
+        }
+        // Walk the original text once in match order. Both lowercase sigma
+        // forms have the same byte length, even when folded to one form.
+        let mut chars = text.char_indices();
+        let mut source = 0..0;
+        let mut end = 0;
+        let mut locate = |byte| {
+            while end <= byte {
+                let (start, c) = chars.next().expect("byte within folded text");
+                source = start..start + c.len_utf8();
+                end += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            }
+            source.clone()
+        };
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for (i, s) in hits {
+            let span = locate(i).start..locate(i + s.len() - 1).end;
+            // Consecutive hits can share one expanded source character.
+            if let Some(last) = ranges.last_mut()
+                && span.start < last.end
+            {
+                last.end = span.end;
+            } else {
+                ranges.push(span);
+            }
+        }
+        ranges
     }
 }
 
@@ -143,98 +221,47 @@ impl CaseInsensitiveNeedle {
 /// equivalence (including Greek final sigma `Σ` / `ς` / `σ`).
 #[inline]
 pub fn contains_lowercased_needle(haystack: &str, needle_lower: &str) -> bool {
-    let is_ascii = needle_lower.is_ascii();
-    let normalized = if !is_ascii && needle_lower.contains('\u{03C2}') {
-        std::borrow::Cow::Owned(needle_lower.replace('\u{03C2}', "\u{03C3}"))
-    } else {
-        std::borrow::Cow::Borrowed(needle_lower)
-    };
-    let may_fold_non_ascii = is_ascii
-        && normalized
-            .as_bytes()
-            .iter()
-            .any(|&b| b == b'i' || b == b'k');
-    let has_foldable_non_ascii = !is_ascii
-        && normalized
-            .chars()
-            .any(|c| c.is_lowercase() || c == '\u{0307}');
-    contains_lowercased_impl(
-        haystack,
-        &normalized,
-        is_ascii,
-        may_fold_non_ascii,
-        has_foldable_non_ascii,
-        None,
-    )
+    let normalized = normalize_final_sigma(needle_lower);
+    let needle = normalized.as_deref().unwrap_or(needle_lower);
+    MatchMode::for_lower(needle).matches(needle, haystack, &mut String::new())
 }
 
+fn normalize_final_sigma(lower: &str) -> Option<String> {
+    (!lower.is_ascii() && lower.contains('ς')).then(|| lower.replace('ς', "σ"))
+}
+
+// Match one byte of the pattern at a time before comparing whole candidates.
+// A failed comparison selects the next byte to look for: this skips repeated
+// prefixes without allocating a lowercased copy, even with uncased UTF-8 bytes.
+#[inline]
 fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
     let nlen = needle_lower.len();
-    if nlen == 0 {
-        return true;
-    }
-    if nlen > haystack.len() {
+    let Some(last) = haystack.len().checked_sub(nlen) else {
         return false;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let last = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= last {
-        let b = haystack[i];
-        if (b == first || b == first_upper)
-            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
-        {
+    };
+    let mut start = 0;
+    let Some(mut anchor) = nlen.checked_sub(1) else {
+        return true;
+    };
+    while start <= last {
+        let key = needle_lower[anchor];
+        let starts = &haystack[start + anchor..=last + anchor];
+        let Some(delta) = memchr::memchr2(key, key.to_ascii_uppercase(), starts) else {
+            return false;
+        };
+        start += delta;
+        let window = &haystack[start..start + nlen];
+        let Some(mismatch) = window
+            .iter()
+            .zip(needle_lower)
+            .position(|(a, b)| !a.eq_ignore_ascii_case(b))
+        else {
             return true;
-        }
-        i += 1;
+        };
+        anchor = mismatch;
+        start += 1;
     }
     false
-}
-
-fn contains_lowercased_impl(
-    haystack: &str,
-    needle_lower: &str,
-    is_ascii: bool,
-    may_fold_non_ascii: bool,
-    has_foldable_non_ascii: bool,
-    scratch: Option<&mut String>,
-) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if is_ascii {
-        if contains_ascii_ignore_case_raw(haystack.as_bytes(), needle_lower.as_bytes()) {
-            return true;
-        }
-        // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k") lowercase from non-ASCII to ASCII.
-        if haystack.is_ascii()
-            || !may_fold_non_ascii
-            || (!haystack.contains('\u{0130}') && !haystack.contains('\u{212A}'))
-        {
-            return false;
-        }
-    } else if haystack.is_ascii() {
-        return false;
-    } else if haystack.contains(needle_lower) {
-        return true;
-    } else if !has_foldable_non_ascii {
-        // Pure CJK / symbol needles contain no lowercase scalars (and no U+0307 combining dot
-        // emitted by `'İ'.to_lowercase()`), so lowercasing `haystack` cannot create a new match.
-        return false;
-    }
-
-    match scratch {
-        Some(buf) => {
-            fold_unicode_into(haystack, buf);
-            buf.contains(needle_lower)
-        }
-        None => {
-            let mut buf = String::new();
-            fold_unicode_into(haystack, &mut buf);
-            buf.contains(needle_lower)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -310,10 +337,35 @@ mod tests {
     }
 
     #[test]
+    fn highlights_keep_source_offsets_when_lowercase_changes_byte_lengths() {
+        let text = "İKiK Σσς 音乐 İİ";
+        let matched = |query| {
+            CaseInsensitiveNeedle::new(query)
+                .match_ranges(text)
+                .into_iter()
+                .map(|range| &text[range])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(matched("i"), ["İ", "i", "İ", "İ"]);
+        assert_eq!(matched("k"), ["K", "K"]);
+        assert_eq!(matched("\u{0307}k"), ["İK"]);
+        assert_eq!(
+            CaseInsensitiveNeedle::new("\u{0307}i").match_ranges("İİİ"),
+            std::iter::once(0..6).collect::<Vec<_>>()
+        );
+        assert_eq!(matched("ς"), ["Σ", "σ", "ς"]);
+        assert_eq!(matched("音乐"), ["音乐"]);
+        assert!(matched("").is_empty());
+    }
+
+    #[test]
     fn unicode_and_mixed_cjk_ascii_parity_matches_std_to_lowercase() {
         let haystacks = [
             "Hello World",
             "电影_Episode_01.mkv",
+            "发布_İ_300K",
+            "xabbababABA",
+            "📷_A",
             "İstanbul",
             "300\u{212A} Kelvin",
             "ΜΈΓΑΣ ΣΙΓΜΑ",
@@ -325,6 +377,12 @@ mod tests {
             "",
             "hello",
             "EPISODE",
+            "电影_epi",
+            "发布_i",
+            "300k",
+            "_300k",
+            "ababa",
+            "📷_a",
             "电影",
             "i",
             "k",

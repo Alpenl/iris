@@ -1,34 +1,32 @@
 //! Concurrency, cancellation, late-arriving reply, generation filtering, and
 //! deterministic side-effect execution-order tests (Checkpoint Criterion C4).
 
+use crate::test_support::{command_reply, command_spec, wat_bytes};
 use std::time::{Duration, Instant};
 
-use iris_api::CommandSpec;
 use iris_api::v2::{
-    Capability, Generation, HostCommand, Id, Reply,
+    Capability, Generation, HostCommand, Id,
     enhance::Chapter as ApiChapter,
     source::{SourceDescriptor, SourceEntry, SourcePage},
 };
 
 use super::{
-    ActiveSource, AppRig, PluginContext, PluginSideEffect, RecordedOp, ResolveEntryParams,
-    SOURCE_TIMEOUT, SourceBrowseParams, build_routed_wat, package_zip, wait_until,
+    ActiveSource, AppRig, PluginSideEffect, RecordedOp, ResolveEntryParams, SOURCE_TIMEOUT,
+    SourceBrowseParams, build_routed_wat, package_zip, wait_until,
 };
+use crate::test_support::{source_entry, source_page};
 
 #[test]
 fn activation_after_a_paused_seek_seeds_the_confirmed_position() {
     let mut rig = AppRig::new("late-reader");
     let pid = "demo.late-reader";
-    let opened = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: vec![SourceDescriptor {
-                id: "confirmed".into(),
-                name: "Confirmed".into(),
-                ..SourceDescriptor::default()
-            }],
+    let opened = command_reply(vec![HostCommand::SetSources {
+        sources: vec![SourceDescriptor {
+            id: "confirmed".into(),
+            name: "Confirmed".into(),
+            ..SourceDescriptor::default()
         }],
-    })
-    .unwrap();
+    }]);
     let wat = build_routed_wat(&[(b"5.291667", &opened)], r#"{"ok":[]}"#);
     let zip = package_zip(
         pid,
@@ -41,24 +39,15 @@ fn activation_after_a_paused_seek_seeds_the_confirmed_position() {
     rig.install_zip_dormant(pid, &zip);
     rig.player.state.paused = true;
     rig.player.state.time_pos = 0.291667;
-    rig.ctrl.broadcast_state_changed(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        Instant::now(),
-    );
+    rig.ctrl
+        .broadcast_state_changed(test_context!(rig), Instant::now());
     rig.player.state.time_pos = 5.291667;
     rig.ctrl.notify_seek_advanced();
     assert!(!rig.ctrl.window().is_ready(pid));
     rig.ctrl
         .activate_plugin(pid, &rig.player, &rig.store)
         .unwrap();
-    wait_until("WindowOpened includes the new paused position", || {
-        rig.poll(Instant::now());
+    rig.poll_until("WindowOpened includes the new paused position", |rig| {
         rig.ctrl
             .window()
             .media_sources()
@@ -118,13 +107,7 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
     let zip = super::support::package_zip_with_sources(
         pid,
         &[Capability::MediaSource, Capability::NetHttp],
-        &[CommandSpec {
-            id: "auth_org".into(),
-            title: "Check server".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("auth_org", "Check server")],
         &[],
         &[SourceDescriptor {
             id: "nas".into(),
@@ -150,8 +133,7 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
         assert!(started);
     };
     browse(&mut rig);
-    wait_until("independent review after a terminal source error", || {
-        rig.poll(Instant::now());
+    rig.poll_until("independent review after a terminal source error", |rig| {
         rig.ctrl.origin_summary().is_some()
     });
     assert_eq!(
@@ -160,8 +142,7 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
     );
     assert!(!rig.ctrl.has_pending_browse());
     rig.ctrl.cancel_host_consent();
-    wait_until("independent review closed", || {
-        rig.poll(Instant::now());
+    rig.poll_until("independent review closed", |rig| {
         rig.ctrl.origin_summary().is_none()
     });
 
@@ -171,8 +152,7 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
         ErrorCode::Backpressure,
     ] {
         browse(&mut rig);
-        wait_until("browse origin prompt", || {
-            rig.poll(Instant::now());
+        rig.poll_until("browse origin prompt", |rig| {
             rig.ctrl.origin_summary().is_some()
         });
         let prompt = rig.ctrl.origin_summary().unwrap().id;
@@ -197,12 +177,14 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
                 assert!(rig.ctrl.has_pending_browse());
                 assert_eq!(rig.ctrl.origin_summary().unwrap().id, prompt);
                 rig.ctrl.cancel_host_consent();
-                wait_until("guest requested another origin for the same browse", || {
-                    rig.poll(Instant::now());
-                    rig.ctrl
-                        .origin_summary()
-                        .is_some_and(|origin| origin.origin == "http://127.0.0.1:8082")
-                });
+                rig.poll_until(
+                    "guest requested another origin for the same browse",
+                    |rig| {
+                        rig.ctrl
+                            .origin_summary()
+                            .is_some_and(|origin| origin.origin == "http://127.0.0.1:8082")
+                    },
+                );
                 assert!(rig.ctrl.has_pending_browse());
                 // Force approval to fail before it can persist the grant.
                 let (owner, _) = rig.ctrl.plugin_identity(pid).unwrap();
@@ -236,17 +218,9 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
                 .notices
                 .iter()
                 .any(|n| matches!(n, Notice::SourceError { .. }));
-            let batch = rig.ctrl.apply_poll_report(
-                &mut PluginContext {
-                    player: &mut rig.player,
-                    store: &mut rig.store,
-                    settings: &rig.settings,
-                    active_source: &mut rig.active_source,
-                    ownership: None,
-                },
-                report,
-                Instant::now(),
-            );
+            let batch = rig
+                .ctrl
+                .apply_poll_report(&mut test_context!(rig), report, Instant::now());
             for effect in batch.effects {
                 if let PluginSideEffect::ShowToast { message, .. } = effect {
                     toasts.push(message);
@@ -266,89 +240,41 @@ fn origin_review_failure_and_guest_source_error_show_one_browse_error() {
 
 #[test]
 fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_siblings() {
-    let init_sources = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: vec![SourceDescriptor {
-                id: "src".into(),
-                name: "Source".into(),
-                subtitle: None,
-                badge: None,
-                icon: None,
-                supports_search: false,
-                requires_auth: false,
-                auth_command_id: None,
-                configurable: false,
-                removable: false,
-            }],
+    let init_sources = command_reply(vec![HostCommand::SetSources {
+        sources: vec![SourceDescriptor {
+            id: "src".into(),
+            name: "Source".into(),
+            ..Default::default()
         }],
-    })
-    .unwrap();
+    }]);
     // Save Browse #1 (`folder_1`)'s dynamic `request_id` without answering yet,
     // answer Browse #2 (`folder_2`) echoing `{{REQ}}`, and replay Browse #1's saved ID on `emit_old`!
     let save_browse_one = format!(
         "{{{{SAVE_REQ}}}}{}",
         init_sources.replace("Source", "Browse One Saved")
     );
-    let page_two = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ProvideSourcePage {
-            request_id: Id(999_999_991),
-            page: Box::new(SourcePage {
-                siblings: Vec::new(),
-                revision: None,
-                source_id: "src".into(),
-                folder_id: Some("folder_2".into()),
-                parent_id: None,
-                title: "Folder Two".into(),
-                entries: vec![SourceEntry {
-                    playback_id: None,
-                    details: None,
-                    id: "v2".into(),
-                    name: "Video Two".into(),
-                    kind: iris_api::SourceEntryKind::Video,
-                    size: None,
-                    modified_secs: None,
-                    duration: None,
-                    subtitle: None,
-                    variants: Vec::new(),
-                    thumbnail: None,
-                    badge: None,
-                    description: None,
-                    watched_ratio: None,
-                    actions: Vec::new(),
-                    playable_folder: false,
-                }],
-                next_page: None,
-                authenticated: true,
-                auth_hint: None,
-                filters: Vec::new(),
-                breadcrumbs: Vec::new(),
-            }),
-        }],
-    })
-    .unwrap()
+    let page_two = command_reply(vec![HostCommand::ProvideSourcePage {
+        request_id: Id(999_999_991),
+        page: Box::new(SourcePage {
+            folder_id: Some("folder_2".into()),
+            entries: vec![source_entry(
+                "v2",
+                "Video Two",
+                iris_api::SourceEntryKind::Video,
+            )],
+            ..source_page("src", "Folder Two")
+        }),
+    }])
     .replace("999999991", "{{REQ}}");
-    let stale_page_one = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ProvideSourcePage {
-            request_id: Id(999_999_992),
-            page: Box::new(SourcePage {
-                siblings: Vec::new(),
-                revision: None,
-                source_id: "src".into(),
-                folder_id: Some("folder_1".into()),
-                parent_id: None,
-                title: "Stale Folder One".into(),
-                entries: Vec::new(),
-                next_page: None,
-                authenticated: true,
-                auth_hint: None,
-                filters: Vec::new(),
-                breadcrumbs: Vec::new(),
-            }),
-        }],
-    })
-    .unwrap()
+    let stale_page_one = command_reply(vec![HostCommand::ProvideSourcePage {
+        request_id: Id(999_999_992),
+        page: Box::new(SourcePage {
+            folder_id: Some("folder_1".into()),
+            ..source_page("src", "Stale Folder One")
+        }),
+    }])
     .replace("999999992", "{{SAVED_REQ}}");
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let empty_reply = command_reply(Vec::new());
     let wat = build_routed_wat(
         &[
             (b"w_opened", &init_sources),
@@ -361,13 +287,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     let zip = package_zip(
         "demo.race",
         &[Capability::MediaSource],
-        &[CommandSpec {
-            id: "emit_old".into(),
-            title: "Emit Stale".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("emit_old", "Emit Stale")],
         &[],
         None,
         &wat,
@@ -375,8 +295,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
 
     let mut rig = AppRig::new("cancel-race");
     rig.install_zip("demo.race", &zip);
-    wait_until("source ready", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("source ready", |rig| {
         !rig.ctrl.window().media_sources().is_empty()
     });
 
@@ -446,13 +365,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     );
     assert!(!matched_old_err);
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.race",
         "emit_old",
         t0 + Duration::from_millis(30),
@@ -468,13 +381,7 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
 
     // 2. Start a Resolve request AND then close browse -> closing browse must NOT cancel in-flight Resolve!
     let resolve_out = rig.ctrl.resolve_entry(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id: "demo.race",
             source_id: "src",
@@ -522,35 +429,26 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
 
 #[test]
 fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves_control_work() {
-    let burst_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::TogglePlayback,
-            HostCommand::SetTimelineMeta {
-                activity: Vec::new(),
-                media: Id(0),
-                generation: Generation::default(),
-                chapters: vec![ApiChapter {
-                    start_ms: 0.into(),
-                    title: "Stale Chapter".into(),
-                }],
-                heat: Vec::new(),
-                skip: Vec::new(),
-            },
-        ],
-    })
-    .unwrap();
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let burst_reply = command_reply(vec![
+        HostCommand::TogglePlayback,
+        HostCommand::SetTimelineMeta {
+            activity: Vec::new(),
+            media: Id(0),
+            generation: Generation::default(),
+            chapters: vec![ApiChapter {
+                start_ms: 0.into(),
+                title: "Stale Chapter".into(),
+            }],
+            heat: Vec::new(),
+            skip: Vec::new(),
+        },
+    ]);
+    let empty_reply = command_reply(Vec::new());
     let wat = build_routed_wat(&[(b"fire_old", &burst_reply)], &empty_reply);
     let zip = package_zip(
         "demo.fence",
         &[Capability::ControlPlayback, Capability::MediaEnhance],
-        &[CommandSpec {
-            id: "fire_old".into(),
-            title: "Fire".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("fire_old", "Fire")],
         &[],
         None,
         &wat,
@@ -563,18 +461,9 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
     // Dispatch command in media generation 0, wait until wake_rx confirms the guest queued its
     // reply in Inbox, then advance media to generation 1 BEFORE calling `rig.poll(...)`!
     while rig.wake_rx.try_recv().is_ok() {}
-    let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.fence",
-        "fire_old",
-        Instant::now(),
-    );
+    let _ = rig
+        .ctrl
+        .invoke_command(test_context!(rig), "demo.fence", "fire_old", Instant::now());
     wait_until("stale reply queued in inbox", || {
         rig.wake_rx.try_recv().is_ok()
     });
@@ -597,16 +486,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
 
     // Seeking advances inner overlay seek epoch and clears glyphs/wake without advancing media generation!
     let seek_before = rig.ctrl.window().overlay_generation();
-    let seek_out = rig.ctrl.advance_seek(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        Instant::now(),
-    );
+    let seek_out = rig.ctrl.advance_seek(test_context!(rig), Instant::now());
     let seek_after = rig.ctrl.window().overlay_generation();
     assert_eq!(seek_after.media, seek_before.media);
     assert_eq!(seek_after.seek.0, seek_before.seek.0 + 1);
@@ -627,32 +507,29 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
     // 3. RefreshSource ("feed")
     // 4. ShowToast ("batch-done")
     // 5. SetTimelineMeta (immediate ReadyEffect::Timeline)
-    let ordered_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::SetSpeed { speed: 1.5 },
-            HostCommand::SetVolume { volume: 50.0 },
-            HostCommand::OpenNext,
-            HostCommand::RefreshSource {
-                source_id: "feed".into(),
-            },
-            HostCommand::ShowToast {
-                message: "batch-done".into(),
-            },
-            HostCommand::SetTimelineMeta {
-                activity: Vec::new(),
-                media: Id(0),
-                generation: Generation::default(),
-                chapters: vec![ApiChapter {
-                    start_ms: 1_000.into(),
-                    title: "Ch1".into(),
-                }],
-                heat: Vec::new(),
-                skip: Vec::new(),
-            },
-        ],
-    })
-    .unwrap();
-    let empty_reply = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let ordered_reply = command_reply(vec![
+        HostCommand::SetSpeed { speed: 1.5 },
+        HostCommand::SetVolume { volume: 50.0 },
+        HostCommand::OpenNext,
+        HostCommand::RefreshSource {
+            source_id: "feed".into(),
+        },
+        HostCommand::ShowToast {
+            message: "batch-done".into(),
+        },
+        HostCommand::SetTimelineMeta {
+            activity: Vec::new(),
+            media: Id(0),
+            generation: Generation::default(),
+            chapters: vec![ApiChapter {
+                start_ms: 1_000.into(),
+                title: "Ch1".into(),
+            }],
+            heat: Vec::new(),
+            skip: Vec::new(),
+        },
+    ]);
+    let empty_reply = command_reply(Vec::new());
     let wat = build_routed_wat(&[(b"run_ordr", &ordered_reply)], &empty_reply);
     let zip = package_zip(
         "demo.order",
@@ -663,13 +540,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
             Capability::MediaEnhance,
             Capability::ReadState,
         ],
-        &[CommandSpec {
-            id: "run_ordr".into(),
-            title: "Run Ordered".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("run_ordr", "Run Ordered")],
         &[],
         None,
         &wat,
@@ -682,36 +553,14 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
     let t0 = Instant::now();
     // Verify 5Hz `maybe_tick` throttle (`< 200ms` skipped, `>= 200ms` dispatched).
     assert!(rig.ctrl.has_state_listeners());
-    let early_tick = rig.ctrl.maybe_tick(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        t0,
-    );
+    let early_tick = rig.ctrl.maybe_tick(test_context!(rig), t0);
     assert!(early_tick.effects.is_empty());
-    let _ = rig.ctrl.maybe_tick(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        t0 + Duration::from_millis(250),
-    );
+    let _ = rig
+        .ctrl
+        .maybe_tick(test_context!(rig), t0 + Duration::from_millis(250));
 
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.order",
         "run_ordr",
         t0 + Duration::from_millis(260),
@@ -755,7 +604,6 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
 
 #[test]
 fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
-    let encode = |s: &str| s.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
     let begin_json = r#"{"operation":"artifact_begin","format":"cube"}"#;
     let clear_json = r#"{"ok":[{"command":"set_monitor_lut","media":"0","generation":{"media":"0","seek":"0","context":"0"},"artifact":null}]}"#;
     let empty_ok = r#"{"ok":[]}"#;
@@ -852,23 +700,23 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
                 end
                 i64.const {empty_ret})
         )"#,
-        begin = encode(begin_json),
+        begin = wat_bytes(begin_json.as_bytes()),
         begin_len = begin_json.len(),
-        empty = encode(empty_ok),
+        empty = wat_bytes(empty_ok.as_bytes()),
         empty_ret = (1152_u64 << 32) | empty_ok.len() as u64,
-        c1 = encode(&cube1),
+        c1 = wat_bytes(cube1.as_bytes()),
         cube_len = cube1.len(),
-        wp = encode(write_prefix),
+        wp = wat_bytes(write_prefix.as_bytes()),
         wp_len = write_prefix.len(),
-        wm = encode(write_mid),
+        wm = wat_bytes(write_mid.as_bytes()),
         wm_len = write_mid.len(),
-        ws = encode(write_suffix),
+        ws = wat_bytes(write_suffix.as_bytes()),
         ws_len = write_suffix.len(),
-        cp = encode(cmd_prefix),
+        cp = wat_bytes(cmd_prefix.as_bytes()),
         cp_len = cmd_prefix.len(),
-        cs = encode(cmd_suffix),
+        cs = wat_bytes(cmd_suffix.as_bytes()),
         cs_len = cmd_suffix.len(),
-        clr = encode(clear_json),
+        clr = wat_bytes(clear_json.as_bytes()),
         clr_ret = (2240_u64 << 32) | clear_json.len() as u64,
         pat_lut1 = u64::from_le_bytes(*b"mk_lut_1"),
         pat_clr = u64::from_le_bytes(*b"clr_lut1"),
@@ -879,20 +727,8 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
         "demo.lutctrl",
         &[Capability::MediaEnhance],
         &[
-            CommandSpec {
-                id: "mk_lut_1".into(),
-                title: "Set LUT".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
-            CommandSpec {
-                id: "clr_lut1".into(),
-                title: "Clear LUT".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
+            command_spec("mk_lut_1", "Set LUT"),
+            command_spec("clr_lut1", "Clear LUT"),
         ],
         &[],
         None,
@@ -904,13 +740,7 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
     // 1. Failure path: `set_monitor_lut` error does not commit LUT owner.
     rig.player.fail_lut = true;
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.lutctrl",
         "mk_lut_1",
         Instant::now(),
@@ -931,36 +761,22 @@ fn monitor_lut_artifact_workflow_delivers_filter_and_rolls_back_on_failure() {
     rig.player.fail_lut = false;
     rig.player.ops.clear();
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.lutctrl",
         "mk_lut_1",
         Instant::now(),
     );
-    wait_until("lut applied", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("lut applied", |rig| {
         rig.player.ops.contains(&RecordedOp::SetLut(true))
     });
 
     let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         "demo.lutctrl",
         "clr_lut1",
         Instant::now(),
     );
-    wait_until("lut cleared", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("lut cleared", |rig| {
         rig.player.ops.contains(&RecordedOp::SetLut(false))
     });
 }
@@ -975,50 +791,44 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
     use super::support::{LoopbackMediaServer, package_zip_with_sources};
 
     let server = LoopbackMediaServer::start(b"DORMANTVIDEO".to_vec());
-    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let req_origin = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::RequestOrigin {
-            request_id: Id(1),
-            origin: server.url.clone(),
-        }],
-    })
-    .unwrap();
-    let resolve_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ResolveStream {
-            request_id: Id(999_999_991),
-            media: Box::new(ResolvedMedia {
-                details: None,
-                playlist_index: None,
-                default_start: None,
-                stream: StreamSpec {
-                    source_id: Some("feed".into()),
-                    entry_id: Some("ep1".into()),
-                    title: Some("Dormant Ep 1".into()),
-                    kind: Some(iris_api::SourceEntryKind::Video),
-                    is_live: false,
-                    source: StreamSource::DirectHttp {
-                        primary: RemoteResource {
-                            url: format!("{}/ep1.mp4", server.url),
-                            headers: Vec::new(),
-                            origin_grant: Some(Id(999_999_992)),
-                        },
-                        fallback_urls: Vec::new(),
-                        identity: None,
+    let empty = command_reply(Vec::new());
+    let req_origin = command_reply(vec![HostCommand::RequestOrigin {
+        request_id: Id(1),
+        origin: server.url.clone(),
+    }]);
+    let resolve_reply = command_reply(vec![HostCommand::ResolveStream {
+        request_id: Id(999_999_991),
+        media: Box::new(ResolvedMedia {
+            details: None,
+            playlist_index: None,
+            default_start: None,
+            stream: StreamSpec {
+                source_id: Some("feed".into()),
+                entry_id: Some("ep1".into()),
+                title: Some("Dormant Ep 1".into()),
+                kind: Some(iris_api::SourceEntryKind::Video),
+                is_live: false,
+                source: StreamSource::DirectHttp {
+                    primary: RemoteResource {
+                        url: format!("{}/ep1.mp4", server.url),
+                        headers: Vec::new(),
+                        origin_grant: Some(Id(999_999_992)),
                     },
-                    variants: Vec::new(),
-                    active_variant: None,
-                    audio_tracks: Vec::new(),
-                    subtitles: Vec::new(),
+                    fallback_urls: Vec::new(),
+                    identity: None,
                 },
-                playlist: Vec::new(),
-                start_position_secs: None,
-                chapters: Vec::new(),
-                heat: Vec::new(),
-                skip: Vec::new(),
-            }),
-        }],
-    })
-    .unwrap()
+                variants: Vec::new(),
+                active_variant: None,
+                audio_tracks: Vec::new(),
+                subtitles: Vec::new(),
+            },
+            playlist: Vec::new(),
+            start_position_secs: None,
+            chapters: Vec::new(),
+            heat: Vec::new(),
+            skip: Vec::new(),
+        }),
+    }])
     .replace("999999991", "{{REQ}}")
     .replace("999999992", "{{GRANT}}");
 
@@ -1033,13 +843,7 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
             Capability::NetHttp,
             Capability::UiModal,
         ],
-        &[CommandSpec {
-            id: "auth_org".into(),
-            title: "Auth".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("auth_org", "Auth")],
         &[],
         &[SourceDescriptor {
             id: "feed".into(),
@@ -1056,13 +860,7 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
 
     // 1. Rejected resolve_entry (empty entry_id / unknown plugin) must emit MediaLoadCancelled.
     let bad_empty = rig.ctrl.resolve_entry(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id: "demo.lazy_src",
             source_id: "feed",
@@ -1079,13 +877,7 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
     );
 
     let bad_unknown = rig.ctrl.resolve_entry(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id: "demo.missing",
             source_id: "feed",
@@ -1104,13 +896,7 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
     // 2. Calling resolve_entry on a Dormant enabled MediaSource plugin enqueues ResolveEntry,
     //    activates the plugin, and dispatches once Ready (no premature MediaLoadCancelled).
     let wake_out = rig.ctrl.resolve_entry(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
+        test_context!(rig),
         ResolveEntryParams {
             plugin_id: "demo.lazy_src",
             source_id: "feed",
@@ -1127,10 +913,514 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
     );
     assert_eq!(rig.ctrl.pending_intents().len(), 1);
 
-    wait_until("dormant source wakes and dispatches ResolveEntry", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("dormant source wakes and dispatches ResolveEntry", |rig| {
         rig.ctrl.window().is_ready("demo.lazy_src") && rig.ctrl.pending_intents().is_empty()
     });
+}
+
+fn dormant_search_source() -> (AppRig, SourceBrowseParams<'static>) {
+    let pid = "demo.wake-rejected";
+    let page = |title| {
+        command_reply(vec![HostCommand::ProvideSourcePage {
+            request_id: Id(999_999_991),
+            page: Box::new(source_page("feed", title)),
+        }])
+        .replace("999999991", "{{REQ}}")
+    };
+    let zip = super::support::package_zip_with_sources(
+        pid,
+        &[
+            Capability::MediaSource,
+            Capability::Notifications,
+            Capability::Annotations,
+        ],
+        &[],
+        &[],
+        &[SourceDescriptor {
+            id: "feed".into(),
+            name: "Feed".into(),
+            supports_search: true,
+            ..Default::default()
+        }],
+        None,
+        &build_routed_wat(
+            &[
+                (b"toyplane", &page("Saw toyplane")),
+                (
+                    b"failpage",
+                    r#"{"ok":[{"command":"source_error","request_id":"{{REQ}}","message":"Offline"}]}"#,
+                ),
+                (
+                    b"sailboat",
+                    r#"{"ok":[{"command":"show_toast","message":"Saw sailboat"}]}"#,
+                ),
+                (
+                    b"starfish",
+                    r#"{"ok":[{"command":"show_toast","message":"Saw starfish"}]}"#,
+                ),
+                (b"source_b", &page("Feed")),
+            ],
+            r#"{"ok":[]}"#,
+        ),
+    );
+    let mut rig = AppRig::new("rejected-wake");
+    rig.install_zip_dormant(pid, &zip);
+    (
+        rig,
+        SourceBrowseParams {
+            plugin_id: pid,
+            source_id: "feed",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
+    )
+}
+
+fn favorites_over_feed() -> (AppRig, crate::catalog::CatalogController) {
+    use iris_core::catalog::MediaFilter;
+    let (mut rig, params) = dormant_search_source();
+    assert!(
+        rig.ctrl
+            .browse_source(&mut rig.active_source, params, Instant::now())
+            .0
+    );
+    rig.poll_until("searchable feed", |rig| {
+        !rig.ctrl.has_pending_browse()
+            && rig
+                .ctrl
+                .pages()
+                .first()
+                .is_some_and(|p| p.page.title == "Feed")
+    });
+    let mut catalog = rig.catalog();
+    catalog.with_plugin_parts(|_, source| *source = rig.active_source.clone());
+    catalog.rebuild_rows(&rig.ctrl, None, None);
+    catalog.set_filter(MediaFilter::FavoritesOnly, None);
+    (rig, catalog)
+}
+
+#[test]
+fn favorites_search_never_submits_local_text_to_the_underlying_feed() {
+    use iris_core::catalog::MediaFilter;
+    let (mut rig, mut catalog) = favorites_over_feed();
+    catalog.set_search_query("toyplane", None);
+    let finish = |rig: &mut AppRig, catalog: &mut crate::catalog::CatalogController| {
+        rig.active_source = catalog.active_source().clone();
+        rig.poll_until("search finished", |rig| !rig.ctrl.has_pending_browse());
+        catalog.with_plugin_parts(|_, active| *active = rig.active_source.clone());
+        catalog.rebuild_rows(&rig.ctrl, None, None);
+    };
+    let sent = catalog
+        .submit_directory_search(&mut rig.ctrl, None, Instant::now())
+        .is_some();
+    if sent {
+        finish(&mut rig, &mut catalog);
+    }
+    assert_eq!(rig.ctrl.pages()[0].page.title, "Feed");
+    assert!(!sent);
+    assert!(
+        catalog
+            .refresh_plugin_source(&mut rig.ctrl, "demo.wake-rejected", "feed", Instant::now())
+            .is_none()
+    );
+    assert!(
+        catalog
+            .clear_directory_search(&mut rig.ctrl, None, Instant::now())
+            .is_none()
+    );
+    let favorite_generation = catalog.dir_generation();
+    assert!(catalog.visible_source().is_none());
+    assert!(!catalog.supports_remote_search());
+    assert!(catalog.begin_local_directory_refresh().is_none());
+    assert!(catalog.pin_current_location().is_err());
+    catalog.set_filter(MediaFilter::All, None);
+    assert!(catalog.supports_remote_search());
+    assert_ne!(catalog.dir_generation(), favorite_generation);
+    let refresh = |rig: &mut AppRig, catalog: &mut crate::catalog::CatalogController| {
+        assert!(
+            catalog
+                .refresh_plugin_source(&mut rig.ctrl, "demo.wake-rejected", "feed", Instant::now())
+                .unwrap()
+                .0
+        );
+        finish(rig, catalog);
+    };
+    catalog.set_search_query("toyplane", None);
+    refresh(&mut rig, &mut catalog);
+    assert_eq!(rig.ctrl.pages()[0].page.title, "Feed");
+    assert_eq!(catalog.search_query(), "toyplane");
+    assert!(
+        catalog
+            .submit_directory_search(&mut rig.ctrl, None, Instant::now())
+            .unwrap()
+            .0
+    );
+    finish(&mut rig, &mut catalog);
+    assert_eq!(rig.ctrl.pages()[0].page.title, "Saw toyplane");
+    // A provider may trigger a reload while the user types a different query.
+    catalog.set_search_query("failpage", None);
+    refresh(&mut rig, &mut catalog);
+    assert_eq!(rig.ctrl.pages()[0].page.title, "Saw toyplane");
+    assert_eq!(catalog.search_query(), "failpage");
+    assert!(catalog.visible_plugin_source().unwrap().error.is_none());
+    assert!(
+        catalog
+            .clear_directory_search(&mut rig.ctrl, None, Instant::now())
+            .unwrap()
+            .0
+    );
+    finish(&mut rig, &mut catalog);
+    assert_eq!(rig.ctrl.pages()[0].page.title, "Feed");
+}
+
+#[test]
+fn favorites_queue_uses_the_visible_rows_independent_of_the_underlying_feed() {
+    use iris_core::{catalog::QueueItem, media_uri::MediaUri};
+    let (rig, mut catalog) = favorites_over_feed();
+    let path = rig.dir.0.join("local.mp4");
+    std::fs::write(&path, b"sample").unwrap();
+    for uri in [
+        MediaUri::Local(path),
+        MediaUri::HttpUrl("https://example.invalid/audio.ogg".into()),
+        MediaUri::Plugin {
+            plugin_id: "demo.other".into(),
+            source_id: "library".into(),
+            entry_id: "saved".into(),
+        },
+    ] {
+        assert!(catalog.toggle_favorite(&uri, &rig.ctrl, None, None));
+    }
+    let scan = catalog.begin_favorite_scan().unwrap().run();
+    assert!(catalog.finish_favorite_scan(scan, None));
+    let expected: Vec<_> = catalog
+        .items()
+        .iter()
+        .filter_map(QueueItem::from_catalog_item)
+        .collect();
+    assert_eq!(expected.len(), 3);
+    assert_eq!(catalog.extend_queue_from_catalog(&rig.ctrl), expected.len());
+    assert_eq!(catalog.extend_queue_from_catalog(&rig.ctrl), 0);
+    assert_eq!(catalog.queue().items(), expected);
+    catalog.clear_queue();
+    let plugin = expected
+        .iter()
+        .find(|q| matches!(q.uri, MediaUri::Plugin { .. }))
+        .unwrap();
+    let mut stale = plugin.clone();
+    stale.title = "untrusted label".into();
+    assert_eq!(
+        catalog.insert_catalog_queue_item(
+            &rig.ctrl,
+            stale.clone(),
+            &MediaUri::Local("other".into()),
+            None,
+            false
+        ),
+        (0, None)
+    );
+    assert_eq!(
+        catalog.insert_catalog_queue_item(&rig.ctrl, stale, &plugin.uri, None, true),
+        (1, Some(plugin.clone()))
+    );
+    catalog.clear_queue();
+    for q in &expected {
+        assert_eq!(
+            catalog.insert_catalog_queue_item(&rig.ctrl, q.clone(), &q.uri, None, false),
+            (1, None)
+        );
+        assert!(catalog.queue_visit_metadata(&rig.ctrl, &q.uri).is_none());
+    }
+    assert_eq!(catalog.queue().items(), expected);
+}
+
+fn reinstall_before_poll(owner: &mut AppRig, observer: &mut AppRig, pid: &str) {
+    observer.poll_until("observer sees original install", |observer| {
+        observer.ctrl.plugin_identity(pid).is_some()
+    });
+    let old_id = observer.ctrl.plugin_identity(pid).unwrap().0.to_owned();
+    let zip = std::fs::read(owner.dir.0.join(format!("{pid}.irisplugin"))).unwrap();
+    let _ = owner
+        .ctrl
+        .uninstall_plugin(test_context!(owner), pid, false, Instant::now());
+    owner.poll_until("old installation removed", |owner| {
+        owner.ctrl.list().iter().all(|p| p.id != pid)
+    });
+    owner.install_zip(pid, &zip);
+    let new_id = owner.ctrl.plugin_identity(pid).unwrap().0;
+    assert_ne!(old_id, new_id);
+    // Attachment can finish in the hub before this window consumes its lifecycle events.
+    observer
+        .ctrl
+        .activate_plugin(pid, &observer.player, &observer.store)
+        .unwrap();
+    wait_until("replacement attached", || {
+        observer.ctrl.window().is_ready(pid)
+    });
+    assert_eq!(observer.ctrl.plugin_identity(pid).unwrap().0, old_id);
+}
+
+#[test]
+fn stale_window_cannot_send_first_search_to_reinstalled_provider() {
+    let (mut owner, mut params) = dormant_search_source();
+    let pid = params.plugin_id;
+    params.query = Some("toyplane".into());
+    let mut observer = owner.sibling();
+    reinstall_before_poll(&mut owner, &mut observer, pid);
+    let search = |rig: &mut AppRig| {
+        rig.ctrl
+            .browse_source(&mut rig.active_source, params.clone(), Instant::now())
+            .0
+    };
+    let started = search(&mut observer);
+    if started {
+        observer.poll_until("stale request result", |observer| {
+            !observer.ctrl.has_pending_browse()
+        });
+        assert_ne!(
+            observer.ctrl.pages().first().map(|p| p.page.title.as_str()),
+            Some("Saw toyplane"),
+            "new Wasm instance received the old window's search"
+        );
+    }
+    assert!(!started);
+    let stale = Err(iris_api::v2::ErrorCode::StaleHandle);
+    assert_eq!(
+        observer
+            .ctrl
+            .window()
+            .resolve(pid, "feed", None, "toyplane", None, false),
+        stale
+    );
+    assert_eq!(
+        observer
+            .ctrl
+            .window()
+            .resolve_url(pid, "https://example.invalid/toyplane"),
+        stale
+    );
+    observer.poll(Instant::now());
+    assert_eq!(
+        observer.ctrl.plugin_identity(pid),
+        owner.ctrl.plugin_identity(pid)
+    );
+    assert!(search(&mut observer));
+    observer.poll_until("refreshed search reaches replacement", |observer| {
+        observer
+            .ctrl
+            .pages()
+            .first()
+            .is_some_and(|p| p.page.title == "Saw toyplane")
+    });
+}
+
+#[test]
+fn stale_window_cannot_send_widget_input_to_reinstalled_provider() {
+    let (mut owner, params) = dormant_search_source();
+    let pid = params.plugin_id;
+    let mut observer = owner.sibling();
+    reinstall_before_poll(&mut owner, &mut observer, pid);
+    let submit = |rig: &mut AppRig, value: &str| {
+        rig.ctrl.invoke_widget_action(
+            test_context!(rig),
+            pid,
+            "send",
+            Some(value.into()),
+            Instant::now(),
+        );
+    };
+    submit(&mut observer, "sailboat");
+    observer
+        .ctrl
+        .invoke_command(test_context!(observer), pid, "sailboat", Instant::now());
+    observer
+        .ctrl
+        .fire_view_timer_tick(test_context!(observer), pid, "sailboat", Instant::now());
+    let grant = |rig: &mut AppRig| {
+        let uri = iris_core::media_uri::MediaUri::Local(rig.dir.0.join("synthetic.mp4"));
+        rig.ctrl.window.grant_annotations(pid, vec![uri]).is_some()
+    };
+    assert!(!grant(&mut observer));
+    let poll = |rig: &mut AppRig| {
+        let out = rig.poll(Instant::now());
+        let saw = |text: &str| {
+            out.effects.iter().any(|effect| {
+                matches!(effect, PluginSideEffect::ShowToast { message, .. } if message.contains(text))
+            })
+        };
+        assert!(
+            !saw("Saw sailboat"),
+            "replacement received the old window's widget input"
+        );
+        saw("Saw starfish")
+    };
+    poll(&mut observer);
+    assert!(grant(&mut observer));
+    submit(&mut observer, "starfish");
+    wait_until("fresh widget input reaches the replacement", || {
+        poll(&mut observer)
+    });
+}
+
+#[test]
+fn reinstalled_provider_does_not_restore_previous_directories() {
+    let (mut owner, params) = dormant_search_source();
+    let pid = params.plugin_id;
+    let mut observer = owner.sibling();
+    observer.poll(Instant::now());
+    let browse = |rig: &mut AppRig, query| {
+        let params = SourceBrowseParams {
+            query,
+            ..params.clone()
+        };
+        assert!(
+            rig.ctrl
+                .browse_source(&mut rig.active_source, params, Instant::now())
+                .0
+        );
+        rig.poll_until("browse completed", |rig| !rig.ctrl.has_pending_browse());
+    };
+    browse(&mut observer, None);
+    let old = std::sync::Arc::downgrade(&observer.ctrl.pages()[0]);
+    let leave = |rig: &mut AppRig| {
+        rig.ctrl.close_browse(&mut rig.active_source);
+        rig.active_source = ActiveSource::Local;
+    };
+    leave(&mut observer);
+    assert!(old.upgrade().is_some());
+    browse(&mut observer, Some("failpage".into()));
+    assert!(
+        matches!(&observer.active_source, ActiveSource::Plugin(ps) if ps.error.is_some() && ps.stale_listing)
+    );
+    assert_eq!(observer.ctrl.pages()[0].page.title, "Feed");
+    leave(&mut observer);
+    reinstall_before_poll(&mut owner, &mut observer, pid);
+    observer.poll(Instant::now());
+    let health = observer.ctrl.source_health(pid, "feed");
+    browse(&mut observer, Some("failpage".into()));
+    assert!(matches!(&observer.active_source, ActiveSource::Plugin(ps) if ps.error.is_some()));
+    assert_eq!(
+        observer.ctrl.pages().first().map(|p| p.page.title.as_str()),
+        None
+    );
+    assert!(old.upgrade().is_none());
+    assert_eq!(health, None);
+}
+
+#[test]
+fn rejected_browse_after_wake_releases_loading_and_allows_retry() {
+    let (mut rig, params) = dormant_search_source();
+    let browse = |rig: &mut AppRig, query| {
+        let (started, _) = rig.ctrl.browse_source(
+            &mut rig.active_source,
+            SourceBrowseParams {
+                query,
+                ..params.clone()
+            },
+            Instant::now(),
+        );
+        assert!(started && rig.ctrl.has_pending_browse());
+    };
+    // Activation succeeds, then the host rejects the oversized query before issuing a ticket.
+    browse(&mut rig, Some("x".repeat(4097)));
+    assert!(matches!(&rig.active_source, ActiveSource::Plugin(ps) if ps.loading));
+    wait_until("deferred browse rejected", || {
+        let out = rig.poll(Instant::now());
+        if rig.ctrl.has_pending_browse() {
+            return false;
+        }
+        assert!(
+            out.effects
+                .iter()
+                .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+        );
+        assert!(matches!(&rig.active_source, ActiveSource::Plugin(ps)
+                if !ps.loading && !ps.has_loaded && ps.error.is_some()));
+        assert!(out.domain.catalog_changed);
+        true
+    });
+    browse(&mut rig, None);
+    rig.poll_until("retry loads the first page", |rig| matches!(&rig.active_source, ActiveSource::Plugin(ps) if ps.has_loaded && !ps.loading && ps.error.is_none()));
+}
+
+#[test]
+fn ready_search_supersedes_a_same_directory_wake_before_poll() {
+    let (mut rig, mut params) = dormant_search_source();
+    params.query = Some("old".into());
+    let issue = |rig: &mut AppRig, params| {
+        let (started, _) = rig
+            .ctrl
+            .browse_source(&mut rig.active_source, params, Instant::now());
+        assert!(started);
+    };
+    issue(&mut rig, params.clone());
+    assert!(rig.ctrl.poll_deadline().is_some());
+    wait_until("host attached before the first window poll", || {
+        rig.ctrl.window().is_ready(params.plugin_id)
+    });
+    params.query = Some("new".into());
+    issue(&mut rig, params);
+    assert!(rig.ctrl.pending_intents().is_empty());
+    assert_eq!(rig.ctrl.poll_deadline(), None);
+    rig.poll_until("new search delivered", |rig| !rig.ctrl.has_pending_browse());
+    assert!(matches!(&rig.active_source, ActiveSource::Plugin(ps)
+        if ps.has_loaded && !ps.loading && ps.remote_search_query.as_deref() == Some("new")));
+}
+
+#[test]
+fn full_intent_queue_protects_the_waiting_browse_and_allows_replacement() {
+    use crate::plugins::{MAX_PENDING_INTENTS, PendingIntentKind, ScopedPendingIntent};
+    let (mut rig, params) = dormant_search_source();
+    let pid = params.plugin_id;
+    let now = Instant::now();
+    assert!(
+        rig.ctrl
+            .browse_source(&mut rig.active_source, params, now)
+            .0
+    );
+    let visit = |visit_id| PendingIntentKind::CatalogVisit {
+        visit_id,
+        generation: 1,
+    };
+    for id in 1..MAX_PENDING_INTENTS {
+        let first = &rig.ctrl.pending_intents()[0];
+        rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+            plugin_id: pid.into(),
+            installation_id: first.installation_id.clone(),
+            content_digest: first.content_digest,
+            generation: first.generation,
+            kind: visit(id as u64),
+            created_at: now,
+        });
+    }
+    assert_eq!(
+        rig.ctrl
+            .enqueue_pending_intent_for_plugin(pid, visit(MAX_PENDING_INTENTS as u64), now),
+        Err(iris_api::v2::ErrorCode::Backpressure)
+    );
+    assert!(rig.ctrl.has_pending_browse());
+    let renewed = now + Duration::from_secs(2);
+    rig.ctrl
+        .enqueue_pending_intent_for_plugin(
+            pid,
+            PendingIntentKind::BrowseSource {
+                source_id: "feed".into(),
+                folder_id: None,
+                page: None,
+                query: Some("retry".into()),
+            },
+            renewed,
+        )
+        .unwrap();
+    assert_eq!(rig.ctrl.pending_intents().len(), MAX_PENDING_INTENTS);
+    assert_eq!(
+        rig.ctrl.pending_intents().last().unwrap().created_at,
+        renewed
+    );
+    let _ = rig.ctrl.close_browse(&mut rig.active_source);
+    assert!(!rig.ctrl.has_pending_browse());
+    assert_eq!(rig.ctrl.pending_intents().len(), MAX_PENDING_INTENTS - 1);
+    assert!(matches!(&rig.active_source, ActiveSource::Plugin(ps) if !ps.loading));
 }
 
 #[test]
@@ -1140,7 +1430,7 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
         PENDING_INTENT_TTL, PendingIntentKind, PluginSourceView, ScopedPendingIntent,
     };
 
-    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let empty = command_reply(Vec::new());
     let wat = build_routed_wat(&[], &empty);
     let zip = package_zip_with_sources(
         "demo.drop_pending",
@@ -1168,33 +1458,10 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
         .unwrap();
     let now = Instant::now();
 
-    // 1. TTL-expired ResolveUrl emits MediaLoadCancelled + error toast + playback_changed.
-    let cur_gen = rig.ctrl.generation();
-    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
-        plugin_id: "demo.drop_pending".into(),
-        installation_id: installed.installation_id.clone(),
-        content_digest: installed.digest,
-        generation: cur_gen,
-        kind: PendingIntentKind::ResolveUrl {
-            url: "https://example.com/watch/1".into(),
-        },
-        created_at: now,
-    });
-    let out_url = rig.poll(now + PENDING_INTENT_TTL);
-    assert!(out_url.domain.playback_changed);
-    assert!(
-        out_url
-            .effects
-            .contains(&PluginSideEffect::MediaLoadCancelled)
-    );
-    assert!(
-        out_url
-            .effects
-            .iter()
-            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
-    );
-
-    // 2. TTL-expired BrowseSource clears `ps.loading`, populates `ps.error`, and emits error toast.
+    // A dormant provider sends no events. Queue the later deadline first to exercise
+    // rearming and ensure the first timeout does not cancel the other request.
+    let later = now + Duration::from_secs(2);
+    assert_eq!(rig.ctrl.poll_deadline(), None);
     rig.active_source = ActiveSource::Plugin(Box::new(PluginSourceView {
         plugin_id: "demo.drop_pending".into(),
         plugin_name: "Plugin demo.drop_pending".into(),
@@ -1226,9 +1493,55 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
             page: None,
             query: None,
         },
+        created_at: later,
+    });
+    assert_eq!(rig.ctrl.poll_deadline(), Some(later + PENDING_INTENT_TTL));
+    rig.poll(now);
+    while rig.wake_rx.try_recv().is_ok() {}
+
+    // 1. TTL-expired ResolveUrl emits MediaLoadCancelled + error toast + playback_changed.
+    let cur_gen = rig.ctrl.generation();
+    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+        plugin_id: "demo.drop_pending".into(),
+        installation_id: installed.installation_id.clone(),
+        content_digest: installed.digest,
+        generation: cur_gen,
+        kind: PendingIntentKind::ResolveUrl {
+            url: "https://example.com/watch/1".into(),
+        },
         created_at: now,
     });
-    let out_browse = rig.poll(now + PENDING_INTENT_TTL);
+    assert!(
+        rig.wake_rx.try_recv().is_ok(),
+        "earlier deadline must rearm the window timer"
+    );
+    assert_eq!(rig.ctrl.poll_deadline(), Some(now + PENDING_INTENT_TTL));
+    let out_url = rig.poll(rig.ctrl.poll_deadline().unwrap());
+    assert!(out_url.domain.playback_changed);
+    assert!(
+        out_url
+            .effects
+            .contains(&PluginSideEffect::MediaLoadCancelled)
+    );
+    assert!(
+        out_url
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }))
+    );
+
+    assert!(
+        matches!(&rig.active_source, ActiveSource::Plugin(ps) if ps.loading && ps.error.is_none())
+    );
+    assert_eq!(rig.ctrl.poll_deadline(), Some(later + PENDING_INTENT_TTL));
+    assert!(
+        rig.wake_rx.try_recv().is_err(),
+        "waiting must not schedule a busy poll"
+    );
+
+    // 2. TTL-expired BrowseSource clears `ps.loading`, populates `ps.error`, and emits error toast.
+    let out_browse = rig.poll(rig.ctrl.poll_deadline().unwrap());
+    assert_eq!(rig.ctrl.poll_deadline(), None);
     assert!(out_browse.domain.catalog_changed);
     assert!(
         out_browse
@@ -1276,18 +1589,9 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
         },
         created_at: now,
     });
-    let toggle_out = rig.ctrl.toggle_plugin_enabled(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.drop_pending",
-        false,
-        now,
-    );
+    let toggle_out =
+        rig.ctrl
+            .toggle_plugin_enabled(test_context!(rig), "demo.drop_pending", false, now);
     let mut saw_cancel = toggle_out
         .effects
         .contains(&PluginSideEffect::MediaLoadCancelled);
@@ -1306,73 +1610,35 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
 fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_error() {
     use super::support::package_zip_with_sources;
 
-    let init_sources = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: vec![SourceDescriptor {
-                id: "feed".into(),
-                name: "Fresh Feed".into(),
-                subtitle: None,
-                badge: None,
-                icon: None,
-                supports_search: true,
-                requires_auth: true,
-                auth_command_id: Some("do_login".into()),
-                configurable: false,
-                removable: false,
-            }],
+    let init_sources = command_reply(vec![HostCommand::SetSources {
+        sources: vec![SourceDescriptor {
+            id: "feed".into(),
+            name: "Fresh Feed".into(),
+            supports_search: true,
+            requires_auth: true,
+            auth_command_id: Some("do_login".into()),
+            ..Default::default()
         }],
-    })
-    .unwrap();
-    let root_page = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ProvideSourcePage {
-            request_id: Id(999_999_991),
-            page: Box::new(SourcePage {
-                siblings: Vec::new(),
-                revision: None,
-                source_id: "feed".into(),
-                folder_id: Some("folder_a".into()),
-                parent_id: None,
-                title: "Folder A".into(),
-                entries: vec![SourceEntry {
-                    playback_id: None,
-                    details: None,
-                    id: "vid_a".into(),
-                    name: "Video A".into(),
-                    kind: iris_api::SourceEntryKind::Video,
-                    size: None,
-                    modified_secs: None,
-                    duration: None,
-                    subtitle: None,
-                    variants: Vec::new(),
-                    thumbnail: None,
-                    badge: None,
-                    description: None,
-                    watched_ratio: None,
-                    actions: Vec::new(),
-                    playable_folder: false,
-                }],
-                next_page: None,
-                authenticated: true,
-                auth_hint: None,
-                filters: Vec::new(),
-                breadcrumbs: Vec::new(),
-            }),
-        }],
-    })
-    .unwrap()
+    }]);
+    let root_page = command_reply(vec![HostCommand::ProvideSourcePage {
+        request_id: Id(999_999_991),
+        page: Box::new(SourcePage {
+            folder_id: Some("folder_a".into()),
+            entries: vec![source_entry(
+                "vid_a",
+                "Video A",
+                iris_api::SourceEntryKind::Video,
+            )],
+            ..source_page("feed", "Folder A")
+        }),
+    }])
     .replace("999999991", "{{REQ}}");
 
     let wat = build_routed_wat(&[(b"source_b", &root_page)], &init_sources);
     let zip = package_zip_with_sources(
         "demo.dynmeta",
         &[Capability::MediaSource],
-        &[CommandSpec {
-            id: "do_login".into(),
-            title: "Login".into(),
-            subtitle: None,
-            shortcut_hint: None,
-            context_menu: false,
-        }],
+        &[command_spec("do_login", "Login")],
         &[],
         &[SourceDescriptor {
             id: "feed".into(),
@@ -1409,10 +1675,9 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
 
     // After waking, SetSources + ProvideSourcePage must refresh `source_name`, `supports_search`,
     // and `auth_command_id` on the active PluginSourceView.
-    wait_until(
+    rig.poll_until(
         "dynamic source metadata refreshed and folder_a loaded",
-        || {
-            let _ = rig.poll(Instant::now());
+        |rig| {
             matches!(
                 &rig.active_source,
                 ActiveSource::Plugin(ps)
@@ -1473,14 +1738,11 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
     use crate::plugins::ThumbnailCache;
 
     let server = LoopbackMediaServer::start(b"PNGDATA".to_vec());
-    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
-    let req_origin = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::RequestOrigin {
-            request_id: Id(1),
-            origin: server.url.clone(),
-        }],
-    })
-    .unwrap();
+    let empty = command_reply(Vec::new());
+    let req_origin = command_reply(vec![HostCommand::RequestOrigin {
+        request_id: Id(1),
+        origin: server.url.clone(),
+    }]);
     let echo_grant = r#"{"ok":[{"command":"show_toast","message":"grant:{{GRANT}}"}]}"#;
     let wat = build_routed_wat(
         &[(b"auth_org", &req_origin), (b"get_grnt", echo_grant)],
@@ -1495,20 +1757,8 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
             Capability::Notifications,
         ],
         &[
-            CommandSpec {
-                id: "auth_org".into(),
-                title: "Auth".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
-            CommandSpec {
-                id: "get_grnt".into(),
-                title: "Grant".into(),
-                subtitle: None,
-                shortcut_hint: None,
-                context_menu: false,
-            },
+            command_spec("auth_org", "Auth"),
+            command_spec("get_grnt", "Grant"),
         ],
         &[],
         None,
@@ -1518,18 +1768,9 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
     rig.install_zip("demo.thumb", &zip);
     rig.authorize_loopback_origin("demo.thumb", "auth_org");
 
-    let _ = rig.ctrl.invoke_command(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.thumb",
-        "get_grnt",
-        Instant::now(),
-    );
+    let _ = rig
+        .ctrl
+        .invoke_command(test_context!(rig), "demo.thumb", "get_grnt", Instant::now());
     let mut grant_id: Option<Id> = None;
     wait_until("echoed origin grant id", || {
         let out = rig.poll(Instant::now());
@@ -1588,43 +1829,23 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
 
     // 2. CORE-18: disabling & re-enabling the plugin replaces its Binding (old binding is dead).
     //    Without pruning, `needs_widget_fetch` must recognize the stale binding and return `true`!
-    let _ = rig.ctrl.toggle_plugin_enabled(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.thumb",
-        false,
-        Instant::now(),
-    );
-    wait_until("thumb plugin disabled", || {
-        let _ = rig.poll(Instant::now());
+    let _ = rig
+        .ctrl
+        .toggle_plugin_enabled(test_context!(rig), "demo.thumb", false, Instant::now());
+    rig.poll_until("thumb plugin disabled", |rig| {
         rig.ctrl
             .list()
             .iter()
             .find(|p| p.id == "demo.thumb")
             .is_some_and(|p| !p.enabled)
     });
-    let _ = rig.ctrl.toggle_plugin_enabled(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        "demo.thumb",
-        true,
-        Instant::now(),
-    );
+    let _ = rig
+        .ctrl
+        .toggle_plugin_enabled(test_context!(rig), "demo.thumb", true, Instant::now());
     let _ = rig
         .ctrl
         .activate_plugin("demo.thumb", &rig.player, &rig.store);
-    wait_until("thumb plugin re-activated with fresh binding", || {
-        let _ = rig.poll(Instant::now());
+    rig.poll_until("thumb plugin re-activated with fresh binding", |rig| {
         // The hub can become ready just after poll. Widget lookups also
         // require this window's catalog to have observed Ready.
         rig.ctrl.window().is_ready("demo.thumb")
@@ -1650,87 +1871,50 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
 
 #[test]
 fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wake_on_browse() {
-    use std::io::{Cursor, Write};
-
-    use iris_api::v2::source::SourceEntrySummary;
-    use iris_core::vault::CredentialVault;
-    use iris_plugin_host::{PluginHost, PluginStatus};
-
-    use crate::plugins::PluginController;
     use crate::sidebar_pages::{BrowseLocation, browse_locations};
+    use iris_api::v2::source::SourceEntrySummary;
+    use iris_plugin_host::PluginStatus;
 
-    let init_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![
-            HostCommand::SetSources {
-                sources: vec![SourceDescriptor {
-                    id: "6pan".into(),
-                    name: "6盘".into(),
-                    subtitle: Some("https://dav.example/6pan".into()),
-                    badge: Some("WebDAV".into()),
-                    icon: Some("globe".into()),
-                    supports_search: true,
-                    requires_auth: false,
-                    auth_command_id: None,
-                    configurable: true,
-                    removable: true,
-                }],
-            },
-            HostCommand::PublishSourceSummaries {
-                source_id: "webdav".into(),
-                folder_id: None,
-                entries: vec![SourceEntrySummary {
-                    entry_id: "6pan".into(),
-                    display_name: "6盘".into(),
-                    icon: Some("globe".into()),
-                }],
-            },
-        ],
-    })
-    .unwrap();
-    let browse_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::ProvideSourcePage {
-            request_id: Id(999_999_991),
-            page: Box::new(SourcePage {
-                siblings: Vec::new(),
-                revision: None,
-                source_id: "6pan".into(),
-                folder_id: None,
-                parent_id: None,
-                title: "6盘".into(),
-                entries: vec![SourceEntry {
-                    playback_id: None,
-                    details: None,
-                    id: "/movie.mp4".into(),
-                    name: "movie.mp4".into(),
-                    kind: iris_api::SourceEntryKind::Video,
-                    size: None,
-                    modified_secs: None,
-                    duration: None,
-                    subtitle: None,
-                    variants: Vec::new(),
-                    thumbnail: None,
-                    badge: None,
-                    description: None,
-                    watched_ratio: None,
-                    actions: Vec::new(),
-                    playable_folder: false,
-                }],
-                next_page: None,
-                authenticated: true,
-                auth_hint: None,
-                filters: Vec::new(),
-                breadcrumbs: Vec::new(),
-            }),
-        }],
-    })
-    .unwrap()
+    let init_reply = command_reply(vec![
+        HostCommand::SetSources {
+            sources: vec![SourceDescriptor {
+                id: "6pan".into(),
+                name: "6盘".into(),
+                subtitle: Some("https://dav.example/6pan".into()),
+                badge: Some("WebDAV".into()),
+                icon: Some("globe".into()),
+                supports_search: true,
+                requires_auth: false,
+                auth_command_id: None,
+                configurable: true,
+                removable: true,
+            }],
+        },
+        HostCommand::PublishSourceSummaries {
+            source_id: "webdav".into(),
+            folder_id: None,
+            entries: vec![SourceEntrySummary {
+                entry_id: "6pan".into(),
+                display_name: "6盘".into(),
+                icon: Some("globe".into()),
+            }],
+        },
+    ]);
+    let browse_reply = command_reply(vec![HostCommand::ProvideSourcePage {
+        request_id: Id(999_999_991),
+        page: Box::new(SourcePage {
+            entries: vec![source_entry(
+                "/movie.mp4",
+                "movie.mp4",
+                iris_api::SourceEntryKind::Video,
+            )],
+            ..source_page("6pan", "6盘")
+        }),
+    }])
     .replace("999999991", "{{REQ}}");
-    let clear_sources_reply = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: Vec::new(),
-        }],
-    })
-    .unwrap();
+    let clear_sources_reply = command_reply(vec![HostCommand::SetSources {
+        sources: Vec::new(),
+    }]);
 
     let wat = build_routed_wat(
         &[
@@ -1739,7 +1923,6 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
         ],
         &init_reply,
     );
-    let wasm = wat::parse_str(&wat).expect("valid WAT");
     let manifest = serde_json::json!({
         "id": "demo.dav_dormant",
         "name": "Demo WebDAV",
@@ -1759,105 +1942,33 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
             {"id": "clear_sr", "title": "Clear Dynamic Sources"}
         ],
     });
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default();
-    zip.start_file("plugin.json", opts).unwrap();
-    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+    let pkg = super::support::wasm_zip(manifest, &wat);
+
+    let mut rig = AppRig::new("dormant-webdav-summaries");
+    rig.install_zip_dormant("demo.dav_dormant", &pkg);
+    rig.ctrl
+        .activate_plugin("demo.dav_dormant", &rig.player, &rig.store)
         .unwrap();
-    zip.start_file("plugin.wasm", opts).unwrap();
-    zip.write_all(&wasm).unwrap();
-    let pkg_bytes = zip.finish().unwrap().into_inner();
-
-    let dir = super::support::TempDir::new("dormant-webdav-summaries");
-    // Session 1: install and activate so `PublishSourceSummaries` persists to disk.
-    {
-        let host =
-            PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host 1");
-        let (mut ctrl, _wake) =
-            PluginController::open_window(host, &[], "graphite", Instant::now());
-        let mut player = super::support::FakePlayer::default();
-        let mut store = iris_core::store::Store::load_from_dir(&dir.0);
-        let settings = iris_core::settings::Settings::default();
-        let mut active_source = ActiveSource::Local;
-
-        let pkg_path = dir.0.join("demo.dav_dormant.irisplugin");
-        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
-        let _ = ctrl.review_package_path(pkg_path);
-        wait_until("review summary ready", || {
-            let _ = ctrl.poll(
-                PluginContext {
-                    player: &mut player,
-                    store: &mut store,
-                    settings: &settings,
-                    active_source: &mut active_source,
-                    ownership: None,
-                },
-                Instant::now(),
-            );
-            ctrl.review_summary().is_some()
-        });
-        let _ = ctrl.approve_host_consent();
-        wait_until("installed dormant", || {
-            let _ = ctrl.poll(
-                PluginContext {
-                    player: &mut player,
-                    store: &mut store,
-                    settings: &settings,
-                    active_source: &mut active_source,
-                    ownership: None,
-                },
-                Instant::now(),
-            );
-            ctrl.list().iter().any(|p| p.id == "demo.dav_dormant")
-        });
-        ctrl.activate_plugin("demo.dav_dormant", &player, &store)
-            .unwrap();
-        wait_until("live sources and summaries persisted", || {
-            let _ = ctrl.poll(
-                PluginContext {
-                    player: &mut player,
-                    store: &mut store,
-                    settings: &settings,
-                    active_source: &mut active_source,
-                    ownership: None,
-                },
-                Instant::now(),
-            );
-            !ctrl.window().media_sources().is_empty()
-                && !ctrl.window().source_summaries().is_empty()
-        });
-        ctrl.shutdown();
-    }
-
-    // Session 2 (restart): `demo.dav_dormant` starts Dormant with 0 Wasm instantiations.
-    let host2 =
-        PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host 2");
-    let (mut ctrl2, _wake2) = PluginController::open_window(host2, &[], "graphite", Instant::now());
-    let mut player2 = super::support::FakePlayer::default();
-    let mut store2 = iris_core::store::Store::load_from_dir(&dir.0);
-    let settings2 = iris_core::settings::Settings::default();
-    let mut active_source2 = ActiveSource::Local;
-    wait_until("dormant plugin discovered with persisted summaries", || {
-        let _ = ctrl2.poll(
-            PluginContext {
-                player: &mut player2,
-                store: &mut store2,
-                settings: &settings2,
-                active_source: &mut active_source2,
-                ownership: None,
-            },
-            Instant::now(),
-        );
-        ctrl2
-            .list()
-            .iter()
-            .any(|p| p.id == "demo.dav_dormant" && p.status == PluginStatus::Dormant)
-            && !ctrl2.window().source_summaries().is_empty()
+    rig.poll_until("live sources and summaries persisted", |rig| {
+        !rig.ctrl.window().media_sources().is_empty()
+            && !rig.ctrl.window().source_summaries().is_empty()
     });
 
-    assert_eq!(ctrl2.telemetry().wasm_instantiations, 0);
+    let mut rig = rig.restart();
+    rig.poll_until(
+        "dormant plugin discovered with persisted summaries",
+        |rig| {
+            rig.ctrl
+                .list()
+                .iter()
+                .any(|p| p.id == "demo.dav_dormant" && p.status == PluginStatus::Dormant)
+                && !rig.ctrl.window().source_summaries().is_empty()
+        },
+    );
+
+    assert_eq!(rig.ctrl.telemetry().wasm_instantiations, 0);
     assert!(
-        ctrl2
+        rig.ctrl
             .window()
             .media_sources()
             .iter()
@@ -1866,7 +1977,7 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
     );
 
     // Unified browsable catalog surfaces the dormant summary immediately as a standalone location.
-    let browsable = ctrl2.browsable_media_sources();
+    let browsable = rig.ctrl.browsable_media_sources();
     let dav_entries: Vec<_> = browsable
         .iter()
         .filter(|s| s.plugin_id == "demo.dav_dormant")
@@ -1891,31 +2002,20 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
     );
 
     // Clicking/browsing the dormant summary wakes the plugin on demand and loads entries.
-    let (started, _) = ctrl2.browse_source(
-        &mut active_source2,
-        SourceBrowseParams {
-            plugin_id: "demo.dav_dormant",
-            source_id: "6pan",
-            folder_id: None,
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    let location = SourceBrowseParams {
+        plugin_id: "demo.dav_dormant",
+        source_id: "6pan",
+        folder_id: None,
+        page: None,
+        query: None,
+    };
+    let (started, _) =
+        rig.ctrl
+            .browse_source(&mut rig.active_source, location.clone(), Instant::now());
     assert!(started);
-    wait_until("dormant plugin woke and delivered browse page", || {
-        let _ = ctrl2.poll(
-            PluginContext {
-                player: &mut player2,
-                store: &mut store2,
-                settings: &settings2,
-                active_source: &mut active_source2,
-                ownership: None,
-            },
-            Instant::now(),
-        );
+    rig.poll_until("dormant plugin woke and delivered browse page", |rig| {
         matches!(
-            &active_source2,
+            &rig.active_source,
             ActiveSource::Plugin(ps)
                 if ps.plugin_id == "demo.dav_dormant"
                     && ps.source_id == "6pan"
@@ -1923,10 +2023,10 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
                     && ps.has_loaded
         )
     });
-    assert!(ctrl2.telemetry().wasm_instantiations >= 1);
+    assert!(rig.ctrl.telemetry().wasm_instantiations >= 1);
 
     // Once awake, live `SourceDescriptor` replaces the dormant summary without duplication.
-    let live_browsable = ctrl2.browsable_media_sources();
+    let live_browsable = rig.ctrl.browsable_media_sources();
     let dav_live: Vec<_> = live_browsable
         .iter()
         .filter(|s| s.plugin_id == "demo.dav_dormant")
@@ -1935,7 +2035,7 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
     assert_eq!(dav_live[0].id, "6pan");
     assert_eq!(dav_live[0].subtitle, Some("https://dav.example/6pan"));
     assert_eq!(
-        ctrl2
+        rig.ctrl
             .source_entries("6pan")
             .map(|e| e.name.as_str())
             .collect::<Vec<_>>(),
@@ -1944,44 +2044,28 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
 
     // Live `SetSources { sources: [] }` becomes the single source of truth once published,
     // hiding stale persisted `source_summaries` even if the plugin has not re-published summaries.
-    let _ = ctrl2.invoke_command(
-        PluginContext {
-            player: &mut player2,
-            store: &mut store2,
-            settings: &settings2,
-            active_source: &mut active_source2,
-            ownership: None,
-        },
+    let _ = rig.ctrl.invoke_command(
+        test_context!(rig),
         "demo.dav_dormant",
         "clear_sr",
         Instant::now(),
     );
-    wait_until("live empty SetSources hides stale summaries", || {
-        let _ = ctrl2.poll(
-            PluginContext {
-                player: &mut player2,
-                store: &mut store2,
-                settings: &settings2,
-                active_source: &mut active_source2,
-                ownership: None,
-            },
-            Instant::now(),
-        );
-        ctrl2
+    rig.poll_until("live empty SetSources hides stale summaries", |rig| {
+        rig.ctrl
             .window()
             .media_sources()
             .iter()
             .all(|(pid, _, _)| *pid != "demo.dav_dormant")
     });
     assert!(
-        ctrl2
+        rig.ctrl
             .window()
             .source_summaries()
             .iter()
             .any(|(pid, _, entries)| *pid == "demo.dav_dormant" && !entries.is_empty()),
         "stale persisted summaries are still present in store"
     );
-    let after_clear = ctrl2.browsable_media_sources();
+    let after_clear = rig.ctrl.browsable_media_sources();
     assert!(
         after_clear
             .iter()
@@ -1993,8 +2077,16 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
             .iter()
             .all(|loc| loc.plugin_id() != "demo.dav_dormant")
     );
-
-    ctrl2.shutdown();
+    let (started, _) = rig
+        .ctrl
+        .browse_source(&mut rig.active_source, location, Instant::now());
+    assert!(
+        !started,
+        "a stale click must not requeue a withdrawn source"
+    );
+    assert!(!rig.ctrl.has_pending_browse());
+    assert!(rig.active_source.is_local());
+    assert!(rig.ctrl.pages().is_empty());
 }
 
 #[test]
@@ -2005,22 +2097,16 @@ fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
         name: "Movies".into(),
         ..Default::default()
     };
-    let opened = serde_json::to_string(&Reply::Ok {
-        ok: vec![HostCommand::SetSources {
-            sources: vec![descriptor.clone()],
-        }],
-    })
-    .unwrap();
+    let opened = command_reply(vec![HostCommand::SetSources {
+        sources: vec![descriptor.clone()],
+    }]);
     let page = |folder: &str, entry: &str, next: Option<&str>| {
         let value = serde_json::json!({"source_id":"src","folder_id":folder,"title":folder,
             "entries":[{"id":entry,"name":entry,"kind":"video"}],"next_page":next});
-        serde_json::to_string(&Reply::Ok {
-            ok: vec![HostCommand::ProvideSourcePage {
-                request_id: Id(999_999_991),
-                page: Box::new(serde_json::from_value(value).unwrap()),
-            }],
-        })
-        .unwrap()
+        command_reply(vec![HostCommand::ProvideSourcePage {
+            request_id: Id(999_999_991),
+            page: Box::new(serde_json::from_value(value).unwrap()),
+        }])
         .replace("999999991", "{{REQ}}")
     };
     let wat = build_routed_wat(
@@ -2065,9 +2151,8 @@ fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
             .map(|e| e.entry.id.clone())
             .collect::<Vec<_>>()
     };
-    wait_until("both visits received their own initial pages", || {
-        rig.poll(Instant::now());
-        ids(&rig, a) == ["a1"] && ids(&rig, b) == ["b1"]
+    rig.poll_until("both visits received their own initial pages", |rig| {
+        ids(rig, a) == ["a1"] && ids(rig, b) == ["b1"]
     });
     assert_eq!(rig.ctrl.catalog_visits.active_visit_id(), Some(b));
     assert_eq!(
@@ -2088,9 +2173,8 @@ fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
         panic!("no pagination request")
     };
     assert!(rig.ctrl.is_browse_pending(*request_id));
-    wait_until("inactive tab paginated using its original view", || {
-        rig.poll(Instant::now());
-        ids(&rig, a) == ["a1", "a2"]
+    rig.poll_until("inactive tab paginated using its original view", |rig| {
+        ids(rig, a) == ["a1", "a2"]
     });
     assert!(!rig.ctrl.is_browse_pending(*request_id));
     assert_eq!(ids(&rig, b), ["b1"]);
@@ -2108,19 +2192,16 @@ fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
 #[test]
 fn paused_seek_updates_window_snapshot_for_newly_activated_plugin() {
     let pid = "demo.seek_snapshot";
-    let matched_reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
-        ok: vec![iris_api::v2::HostCommand::SetStatuses {
-            badges: vec![iris_api::StatusBadge {
-                id: "pos".into(),
-                text: "matched-15.5".into(),
-                tooltip: None,
-                accent: false,
-                color: None,
-                action_id: None,
-            }],
+    let matched_reply = command_reply(vec![iris_api::v2::HostCommand::SetStatuses {
+        badges: vec![iris_api::StatusBadge {
+            id: "pos".into(),
+            text: "matched-15.5".into(),
+            tooltip: None,
+            accent: false,
+            color: None,
+            action_id: None,
         }],
-    })
-    .unwrap();
+    }]);
     let wat = build_routed_wat(&[(b"ion\":15.", &matched_reply)], r#"{"ok":[]}"#);
     let zip = super::support::package_zip(
         pid,
@@ -2138,41 +2219,24 @@ fn paused_seek_updates_window_snapshot_for_newly_activated_plugin() {
 
     // Announce initial paused media at 0.25s while the plugin is still dormant.
     let now = Instant::now();
-    let _ = rig.ctrl.announce_media_if_loaded(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        now,
-    );
+    let _ = rig.ctrl.announce_media_if_loaded(test_context!(rig), now);
 
     // Seek while paused to 15.5s (no StateChanged, no Tick) before activating the plugin.
     rig.player.state.time_pos = 15.5;
-    let _ = rig.ctrl.broadcast_seeked(
-        PluginContext {
-            player: &mut rig.player,
-            store: &mut rig.store,
-            settings: &rig.settings,
-            active_source: &mut rig.active_source,
-            ownership: None,
-        },
-        15.5,
-        now,
-    );
+    let _ = rig.ctrl.broadcast_seeked(test_context!(rig), 15.5, now);
 
     // Now activate the dormant plugin; WindowOpened must carry the post-seek 15.5s position.
     rig.ctrl
         .activate_plugin(pid, &rig.player, &rig.store)
         .unwrap();
-    wait_until("newly activated plugin observed post-seek snapshot", || {
-        rig.poll(Instant::now());
-        rig.ctrl
-            .window()
-            .status_badges()
-            .into_iter()
-            .any(|(owner, item)| owner == pid && item.text == "matched-15.5")
-    });
+    rig.poll_until(
+        "newly activated plugin observed post-seek snapshot",
+        |rig| {
+            rig.ctrl
+                .window()
+                .status_badges()
+                .into_iter()
+                .any(|(owner, item)| owner == pid && item.text == "matched-15.5")
+        },
+    );
 }

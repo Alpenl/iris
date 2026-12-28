@@ -68,9 +68,7 @@ impl LocalFiles {
                 offset += n;
             }
             pinned.unchanged()?;
-            if context.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&context.cancel)?;
             let blob = Arc::new(Blob::new(&context.ledger, &context.owner, bytes)?);
             Ok(IoOutcome::new(
                 serde_json::json!({ "eof": true }),

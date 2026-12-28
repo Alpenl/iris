@@ -1,33 +1,32 @@
 //! Renderers for the interactive and list-like plugin widgets. Each one takes
 //! the shared [`WidgetCx`] so `render_plugin_widget` stays a plain dispatcher.
 
+use crate::ui::strings::feedback;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, prelude::FluentBuilder,
-    px, relative,
+    MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled,
+    StyledImage, Window, canvas, div, prelude::FluentBuilder, px, relative,
 };
 
 use super::super::super::WindowShell;
 use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
-use super::super::super::kit::text_buffer::{TextInputState, format_slider_value, text_area_key};
+use super::super::super::kit::text_buffer::format_slider_value;
 use super::super::super::kit::text_field::{AreaOptions, render_text_area};
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
 use super::super::super::kit::{Button, ButtonSize, ButtonVariant};
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
 use super::super::super::views::model_listener;
-use super::super::content::{editor_footer, submitting, target};
+use super::super::content::Editor;
 use super::super::overlay::resolve_overlay_color;
 use super::{
-    PillButtonStyle, PluginButtonPlacement, ValCallback, WidgetCx, dispatch_widget_value,
-    finite_value, icon_pill_button, row_box, sanitize_range, step_clamped, trunc_txt, txt,
-    widget_element_id,
+    PillButtonStyle, PluginButtonPlacement, ValCallback, WidgetCx, WidgetRenderCtx, WidgetSurface,
+    dispatch_widget_value, finite_value, icon_pill_button, row_box, sanitize_range, step_clamped,
+    text_label, trunc_txt, widget_element_id,
 };
-use iris_api::{ButtonSpec, Color, SelectOption};
+use iris_api::SelectOption;
 use iris_api::{Widget, content::SubmitKeys};
 use iris_core::locale::UiLocale;
 use unicode_segmentation::UnicodeSegmentation;
@@ -45,55 +44,18 @@ const LIST_BADGE_PAD_X: f32 = 5.;
 const LIST_BADGE_PAD_Y: f32 = 1.;
 const LIST_ROW_PAD_Y: f32 = 6.;
 
-pub(super) struct SliderSpec {
-    pub(super) id: String,
-    pub(super) label: String,
-    pub(super) value: f64,
-    pub(super) min: f64,
-    pub(super) max: f64,
-    pub(super) step: f64,
-    pub(super) unit: Option<String>,
-    pub(super) action_id: String,
-}
-
-pub(super) struct InputSpec {
-    pub(super) id: String,
-    pub(super) label: Option<String>,
-    pub(super) value: String,
-    pub(super) placeholder: String,
-    pub(super) secret: bool,
-    pub(super) action_id: Option<String>,
-}
-
-pub(super) struct ListItemSpec {
-    pub(super) id: String,
-    pub(super) title: String,
-    pub(super) subtitle: Option<String>,
-    pub(super) badge: Option<String>,
-    pub(super) badge_color: Option<Color>,
-    pub(super) active: bool,
-    pub(super) action_id: String,
-    pub(super) has_thumbnail: bool,
-    pub(super) thumbnail: Option<Arc<RenderImage>>,
-    pub(super) secondary_action: Option<ButtonSpec>,
-}
-
 /// Active plugin slider drag state owned by `PluginUiState` and driven by `#root`
 /// pointer capture (eliminating paint-time `window.on_mouse_event` listener leaks
 /// and per-frame `last_emitted` resets).
-#[derive(Clone, Debug)]
 pub(in crate::ui) struct ActiveSliderDrag {
-    pub(in crate::ui) scope: String,
-    pub(in crate::ui) target: super::WidgetTarget,
-    pub(in crate::ui) widget_id: String,
-    pub(in crate::ui) action_id: String,
-    pub(in crate::ui) modal_id: Option<String>,
-    pub(in crate::ui) modal_key: Option<String>,
-    pub(in crate::ui) track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(in crate::ui) min: f64,
-    pub(in crate::ui) max: f64,
-    pub(in crate::ui) step: f64,
-    pub(in crate::ui) last_emitted: f64,
+    scope: String,
+    pub(in crate::ui) target: Rc<super::WidgetTarget>,
+    dispatch: ValCallback<f64>,
+    track_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    min: f64,
+    max: f64,
+    step: f64,
+    last_emitted: f64,
 }
 
 impl ActiveSliderDrag {
@@ -113,21 +75,6 @@ impl ActiveSliderDrag {
         } else {
             None
         }
-    }
-
-    fn sample_at(
-        &mut self,
-        pos: Point<Pixels>,
-    ) -> Option<(super::WidgetTarget, String, String, Option<String>, String)> {
-        let snapped = self.next_emitted_value(f32::from(pos.x))?;
-        let clamped = finite_value(snapped, self.min, self.max, self.min);
-        Some((
-            self.target.clone(),
-            self.widget_id.clone(),
-            self.action_id.clone(),
-            self.modal_key.clone(),
-            format_slider_value(clamped, self.step),
-        ))
     }
 }
 
@@ -149,23 +96,6 @@ fn slider_value_at_x(
 }
 
 impl WindowShell {
-    fn emit_slider_drag_sample(
-        &mut self,
-        sample: Option<(super::WidgetTarget, String, String, Option<String>, String)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((target, widget_id, action_id, modal_key, next_s)) = sample {
-            dispatch_widget_value(
-                self,
-                (&target, &widget_id, Some(&action_id), modal_key.as_deref()),
-                next_s,
-                window,
-                cx,
-            );
-        }
-    }
-
     fn end_plugin_slider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plugin_ui.active_slider_drag = None;
         self.reconcile_dock_hover(window, cx);
@@ -181,19 +111,16 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.plugin_ui.active_slider_drag.is_none() {
+        let Some(drag) = self.plugin_ui.active_slider_drag.as_mut() else {
             return false;
-        }
+        };
         if !pressed_left {
             self.end_plugin_slider_drag(window, cx);
-            return true;
+        } else if let Some(next) = drag.next_emitted_value(f32::from(position.x)) {
+            // Dispatch can close the overlay and clear this drag.
+            let dispatch = drag.dispatch.clone();
+            dispatch(self, next, window, cx);
         }
-        let sample = self
-            .plugin_ui
-            .active_slider_drag
-            .as_mut()
-            .and_then(|drag| drag.sample_at(position));
-        self.emit_slider_drag_sample(sample, window, cx);
         true
     }
 
@@ -207,7 +134,9 @@ impl WindowShell {
         let Some(mut drag) = self.plugin_ui.active_slider_drag.take() else {
             return false;
         };
-        self.emit_slider_drag_sample(position.and_then(|p| drag.sample_at(p)), window, cx);
+        if let Some(next) = position.and_then(|p| drag.next_emitted_value(f32::from(p.x))) {
+            (drag.dispatch)(self, next, window, cx);
+        }
         self.end_plugin_slider_drag(window, cx);
         true
     }
@@ -219,9 +148,9 @@ impl WindowShell {
 }
 
 impl WidgetCx<'_> {
-    pub(super) fn slider(&self, spec: SliderSpec) -> AnyElement {
+    pub(super) fn slider(&self, widget: Widget) -> AnyElement {
         let t = self.t;
-        let SliderSpec {
+        let Widget::Slider {
             id,
             label,
             value,
@@ -230,7 +159,10 @@ impl WidgetCx<'_> {
             step,
             unit,
             action_id,
-        } = spec;
+        } = widget
+        else {
+            return div().into_any_element();
+        };
         let (lo, hi, st, fallback) = sanitize_range(value, min, max, step);
         let mk = self.modal_key(&id);
         let cur_val = self
@@ -243,17 +175,18 @@ impl WidgetCx<'_> {
             .filter(|u| !u.is_empty())
             .map_or(val_str.clone(), |u| format!("{val_str}{u}"));
 
-        let pid_owned = self.target.clone();
-        let id_for_drag = id.clone();
-        let action_for_drag = action_id.clone();
-        let modal_id_for_drag = self.modal_id.map(str::to_owned);
-        let mk_for_drag = mk.clone();
-        let pid_for_drag = pid_owned.clone();
+        let pid_for_drag = Rc::new(self.target.clone());
+        let pid_owned = pid_for_drag.clone();
         let mk_for_step = mk.clone();
         let dispatch_val: ValCallback<f64> = Rc::new(move |this, next_val, w, cx| {
             let clamped = finite_value(next_val, lo, hi, cur_val);
             let next_s = format_slider_value(clamped, st);
-            let target = (&pid_owned, &id[..], Some(&action_id[..]), mk.as_deref());
+            let target = (
+                pid_owned.as_ref(),
+                &id[..],
+                Some(&action_id[..]),
+                mk.as_deref(),
+            );
             dispatch_widget_value(this, target, next_s, w, cx);
         });
         let step_dispatch = dispatch_val.clone();
@@ -310,6 +243,9 @@ impl WidgetCx<'_> {
             .on_mouse_down(
                 MouseButton::Left,
                 model_listener(self.model, move |this, ev: &MouseDownEvent, w, cx| {
+                    if !pid_for_drag.is_current(this) {
+                        return;
+                    }
                     let initial_snapped = track_bounds.get().and_then(|b| {
                         slider_value_at_x(
                             f32::from(ev.position.x),
@@ -323,10 +259,7 @@ impl WidgetCx<'_> {
                     this.plugin_ui.active_slider_drag = Some(ActiveSliderDrag {
                         scope: scope_down.clone(),
                         target: pid_for_drag.clone(),
-                        widget_id: id_for_drag.clone(),
-                        action_id: action_for_drag.clone(),
-                        modal_id: modal_id_for_drag.clone(),
-                        modal_key: mk_for_drag.clone(),
+                        dispatch: track_dispatch.clone(),
                         track_bounds: track_bounds.clone(),
                         min: lo,
                         max: hi,
@@ -384,7 +317,7 @@ impl WidgetCx<'_> {
                             .border_color(t.window_bg),
                     ),
             );
-        let lbl_col = if self.is_modal {
+        let lbl_col = if self.modal_id.is_some() {
             t.text_muted
         } else {
             t.text_dim
@@ -397,34 +330,7 @@ impl WidgetCx<'_> {
             .into_any_element()
     }
 
-    pub(super) fn modal_input(
-        &self,
-        spec: InputSpec,
-        modal_id: &str,
-        on_submit: FormEnterCallback,
-        window: &Window,
-    ) -> AnyElement {
-        let t = self.t;
-        let InputSpec {
-            id,
-            label,
-            value,
-            placeholder,
-            secret,
-            ..
-        } = spec;
-        let key = format!("modal:{}:{modal_id}:{id}", self.pid);
-        let spec = TextFieldSpec::form(key, Some(value), placeholder, secret, Some(on_submit));
-        vstack(5.)
-            .w_full()
-            .when_some(label.filter(|l| !l.is_empty()), |d, l| {
-                d.child(txt(l, t.text_sm, t.text_muted))
-            })
-            .child(render_text_field(self.model, spec, Some(window), self.cx))
-            .into_any_element()
-    }
-
-    pub(super) fn text_area(&self, area: Widget, window: &Window) -> AnyElement {
+    pub(super) fn text_area(&self, area: Widget, rctx: &WidgetRenderCtx<'_>) -> AnyElement {
         let Widget::TextArea {
             id,
             draft_key,
@@ -434,85 +340,34 @@ impl WidgetCx<'_> {
             max_rows,
             max_chars,
             submit_keys,
-            ..
-        } = &area
+            submit_action,
+            attachments,
+        } = area
         else {
             return div().into_any_element();
         };
         let shell = self.model.read(self.cx);
-        let owner = shell
-            .plugins()
-            .window()
-            .content_owner(self.pid)
-            .unwrap_or_default();
-        let key = text_area_key(self.pid, self.modal_id, id, draft_key);
+        let editor = Rc::new(Editor::new(rctx, id, draft_key, submit_action));
+        let key = &editor.field;
+        let owner = editor.owner();
         let state = shell
             .text_inputs
             .form_fields
-            .get(&key)
-            .filter(|_| shell.text_inputs.owns_text_area(self.pid, &owner));
+            .get(key)
+            .filter(|_| shell.text_inputs.owns_text_area(self.pid, owner));
         let text = state.map_or(initial.as_str(), |s| s.text());
         let count = text.graphemes(true).count();
-        let limit = *max_chars as usize;
-        let overflow = state
-            .and_then(|s| s.draft.as_ref())
-            .is_some_and(|d| d.oversized);
-        let busy = submitting(shell, self.pid, id, draft_key, self.modal_id);
+        let limit = max_chars as usize;
+        let draft = state.and_then(|s| s.draft.as_ref());
+        let overflow = draft.is_some_and(|d| d.oversized);
+        let busy = editor.busy(shell);
         let composing = state.is_some_and(|s| s.marked_range.is_some());
         let unavailable = owner.is_empty() || composing || count > limit || overflow;
-        let pid = self.pid.to_owned();
-        let field = key.clone();
-        let submit_owner = owner.clone();
-        let submit_modal = self.modal_id.map(str::to_owned);
-        let widget = area.clone();
-        let submit: FormEnterCallback = Rc::new(move |shell, _, cx| {
-            let Widget::TextArea {
-                id,
-                draft_key,
-                initial,
-                ..
-            } = &widget
-            else {
-                return;
-            };
-            if submit_owner.is_empty()
-                || shell.plugins().window().content_owner(&pid).as_deref()
-                    != Some(submit_owner.as_str())
-                || !shell.is_form_key_visible(&field)
-                || submitting(shell, &pid, id, draft_key, submit_modal.as_deref())
-            {
-                return;
-            }
-            shell.text_inputs.bind_text_area_owner(&pid, &submit_owner);
-            if !shell.text_inputs.ensure_text_area(&field, initial) {
-                shell.show_toast(
-                    shell.ui_locale().pick(
-                        "请先处理现有草稿",
-                        "Finish or discard existing drafts first",
-                    ),
-                    cx,
-                );
-                return;
-            }
-            let Some(current) = shell.text_inputs.form_fields.get(&field) else {
-                return;
-            };
-            let Some(draft) = &current.draft else { return };
-            if current.marked_range.is_some()
-                || draft.oversized
-                || current.text().graphemes(true).count() > limit
-            {
-                return;
-            }
-            shell.submit_text_area(
-                &pid,
-                &widget,
-                current.text().to_owned(),
-                draft.revision,
-                (&submit_owner, submit_modal.as_deref()),
-                cx,
-            );
-        });
+        let submit: FormEnterCallback = {
+            let editor = editor.clone();
+            let initial = initial.clone();
+            Rc::new(move |shell, _, cx| editor.submit(shell, &initial, limit, cx))
+        };
         let t = self.t;
         let loc = self.loc;
         let shortcut = match submit_keys {
@@ -522,8 +377,8 @@ impl WidgetCx<'_> {
         };
         let spec = TextFieldSpec::form(
             key.clone(),
-            Some(initial.clone()),
-            placeholder.clone(),
+            Some(initial),
+            placeholder,
             false,
             Some(submit.clone()),
         );
@@ -531,16 +386,16 @@ impl WidgetCx<'_> {
             self.model,
             spec,
             AreaOptions {
-                owner: Some((self.pid.to_owned(), owner.clone())),
-                min_rows: *min_rows,
-                max_rows: *max_rows,
-                submit_keys: *submit_keys,
+                owner: Some((self.pid.to_owned(), owner.to_owned())),
+                min_rows,
+                max_rows,
+                submit_keys,
             },
-            window,
+            rctx.surface.window(),
             self.cx,
         );
         let button = Button::text(
-            widget_element_id("area-submit", &self.scope, Some(&key)),
+            widget_element_id("area-submit", &self.scope, Some(owner)),
             loc.pick("提交", "Submit"),
             ButtonVariant::Primary,
             ButtonSize::Sm,
@@ -559,15 +414,13 @@ impl WidgetCx<'_> {
             format!("{count}/{limit}")
         };
         let mut actions = hstack(4.).flex_wrap().min_w_0();
-        if shell.text_inputs.active_form_key() == Some(&key) && state.is_some() {
+        if shell.text_inputs.active_form_key() == Some(key) && state.is_some() {
             for insertion in [Some("👍"), Some("❤️"), Some("😂"), None] {
                 // GPUI 0.3 implements show_character_palette only on macOS.
                 if insertion.is_none() && !crate::platform::IS_MACOS {
                     continue;
                 }
-                let field = key.clone();
-                let owner = owner.clone();
-                let pid = self.pid.to_owned();
+                let editor = editor.clone();
                 let symbol = insertion.unwrap_or("…");
                 let label = if insertion.is_none() {
                     loc.pick("更多表情", "More emoji")
@@ -579,7 +432,7 @@ impl WidgetCx<'_> {
                         widget_element_id(
                             "area-emoji",
                             &self.scope,
-                            Some(&format!("{key}:{symbol}")),
+                            Some(&format!("{owner}:{symbol}")),
                         ),
                         symbol,
                         ButtonVariant::Chip,
@@ -591,15 +444,13 @@ impl WidgetCx<'_> {
                     .on_click(model_listener(
                         self.model,
                         move |shell, _, window, cx| {
-                            if !shell.is_form_key_visible(&field)
-                                || shell.text_inputs.active_form_key() != Some(&field)
-                                || shell.plugins().window().content_owner(&pid).as_deref()
-                                    != Some(owner.as_str())
-                                || !shell.text_inputs.owns_text_area(&pid, &owner)
+                            if !editor.owns_visible_field(shell)
+                                || shell.text_inputs.active_form_key() != Some(&editor.field)
                             {
                                 return;
                             }
-                            let Some(current) = shell.text_inputs.form_fields.get_mut(&field)
+                            let Some(current) =
+                                shell.text_inputs.form_fields.get_mut(&editor.field)
                             else {
                                 return;
                             };
@@ -620,13 +471,10 @@ impl WidgetCx<'_> {
                 );
             }
         }
-        if let Some(draft) = state.and_then(|s| s.draft.as_ref()).filter(|d| d.dirty) {
+        if let Some(draft) = draft.filter(|d| d.dirty) {
             let revision = draft.revision;
             let confirm = format!("discard-draft:{revision}");
-            let pid = self.pid.to_owned();
-            let id = id.clone();
-            let draft_key = draft_key.clone();
-            let modal = self.modal_id.map(str::to_owned);
+            let editor = editor.clone();
             let label = if shell.is_confirming(&confirm) {
                 loc.pick("确认放弃", "Confirm")
             } else {
@@ -634,7 +482,7 @@ impl WidgetCx<'_> {
             };
             actions = actions.child(
                 Button::text(
-                    widget_element_id("area-discard", &self.scope, Some(&key)),
+                    widget_element_id("area-discard", &self.scope, Some(&confirm)),
                     label,
                     ButtonVariant::Chip,
                     ButtonSize::Xs,
@@ -644,31 +492,7 @@ impl WidgetCx<'_> {
                 .on_click(model_listener(
                     self.model,
                     move |shell, _, window, cx| {
-                        if !shell.is_form_key_visible(&key)
-                            || shell.plugins().window().content_owner(&pid).as_ref() != Some(&owner)
-                            || !shell.text_inputs.owns_text_area(&pid, &owner)
-                            || submitting(shell, &pid, &id, &draft_key, modal.as_deref())
-                            || !shell.confirm_destructive(confirm.clone(), cx)
-                        {
-                            return;
-                        }
-                        let Some(current) = shell.text_inputs.form_fields.get_mut(&key) else {
-                            return;
-                        };
-                        if current
-                            .draft
-                            .as_ref()
-                            .is_some_and(|d| d.revision == revision)
-                            && current.marked_range.is_none()
-                        {
-                            *current = TextInputState::multiline("");
-                            shell
-                                .plugin_ui
-                                .content
-                                .remove_file(&owner, &target(&id, &draft_key, modal.as_deref()));
-                            window.notify_text_input_changed(&shell.text_inputs.form_focus);
-                            shell.notify_ui(cx);
-                        }
+                        editor.discard(shell, revision, &confirm, window, cx);
                     },
                 )),
             );
@@ -678,18 +502,12 @@ impl WidgetCx<'_> {
             .min_w_0()
             .flex_none()
             .child(field)
-            .child(editor_footer(
-                self.model,
-                self.pid,
-                &area,
-                self.cx,
-                self.modal_id,
-            ))
+            .child(editor.footer(rctx, attachments.is_some(), busy, draft.map(|d| d.revision)))
             .child(
                 hbetween(5.)
                     .w_full()
                     .flex_wrap()
-                    .child(txt(
+                    .child(text_label(
                         counter,
                         t.text_xs,
                         if count > limit || overflow {
@@ -703,64 +521,92 @@ impl WidgetCx<'_> {
             .into_any_element()
     }
 
-    pub(super) fn sidebar_input(&self, spec: InputSpec, window: &Window) -> AnyElement {
-        let t = self.t;
-        let InputSpec {
+    pub(super) fn input(&self, widget: Widget, surface: &WidgetSurface<'_>) -> AnyElement {
+        let Widget::Input {
             id,
             label,
             value,
             placeholder,
             secret,
             action_id,
-        } = spec;
-        let pid_owned = self.target.clone();
-        let field_key = pid_owned.panel.map_or_else(
-            || format!("sb:{}:{id}", pid_owned.plugin),
-            |(mount, _)| format!("dock:{}:{id}", mount.0),
-        );
-        let seed_sub = value.clone();
-        let target_act = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
-        let fk_sub = field_key.clone();
-        let submit_cb: FormEnterCallback = Rc::new(move |this, w, cx| {
-            let had_modal = this.plugins().window().active_modal().is_some();
-            let val = this
-                .text_inputs
-                .form_fields
-                .get(&fk_sub)
-                .map_or_else(|| seed_sub.clone(), |s| s.text().to_string());
-            pid_owned.dispatch(this, &target_act, Some(val), w, cx);
-            if had_modal || this.plugins().window().active_modal().is_none() {
-                this.text_inputs.clear_form_key_here(w);
-                this.focus.focus(w, cx);
-            }
-            this.notify_ui(cx);
-        });
-        let btn_cb = submit_cb.clone();
-        let spec =
-            TextFieldSpec::form(field_key, Some(value), placeholder, secret, Some(submit_cb));
-        let btn = chip_button(
-            widget_element_id("pl-inp-sub", &self.scope, None),
-            self.loc.pick("提交", "Submit"),
-            false,
-            t,
-        )
-        .h(px(f32::from(t.control_h_md).max(30.)))
-        .on_click(model_listener(self.model, move |this, _, w, cx| {
-            btn_cb(this, w, cx);
-        }));
-        let field = div().flex_1().min_w_0().child(render_text_field(
-            self.model,
-            spec,
-            Some(window),
-            self.cx,
-        ));
-        vstack(4.)
+            ..
+        } = widget
+        else {
+            return div().into_any_element();
+        };
+        let t = self.t;
+        let window = Some(surface.window());
+        let (key, submit, button) = if let WidgetSurface::Modal {
+            modal_id,
+            on_submit,
+            ..
+        } = surface
+        {
+            (
+                format!("modal:{}:{modal_id}:{id}", self.pid),
+                on_submit.clone(),
+                None,
+            )
+        } else {
+            let target = self.target.clone();
+            let key = target.panel().map_or_else(
+                || format!("sb:{}:{id}", target.plugin),
+                |(mount, _)| format!("dock:{}:{id}", mount.0),
+            );
+            let seed = value.clone();
+            let action = action_id.filter(|a| !a.is_empty()).unwrap_or(id);
+            let field = key.clone();
+            let submit: FormEnterCallback = Rc::new(move |this, w, cx| {
+                let had_modal = this.plugins().window().active_modal().is_some();
+                let val = this
+                    .text_inputs
+                    .form_fields
+                    .get(&field)
+                    .map_or_else(|| seed.clone(), |s| s.text().to_string());
+                if !target.dispatch(this, &action, Some(val), w, cx) {
+                    return;
+                }
+                if had_modal || this.plugins().window().active_modal().is_none() {
+                    this.clear_form_key_here(w, cx);
+                    this.focus.focus(w, cx);
+                }
+                this.notify_ui(cx);
+            });
+            let on_click = submit.clone();
+            let button = chip_button(
+                widget_element_id("pl-inp-sub", &self.scope, None),
+                self.loc.pick("提交", "Submit"),
+                false,
+                t,
+            )
+            .h(px(f32::from(t.control_h_md).max(30.)))
+            .on_click(model_listener(self.model, move |this, _, w, cx| {
+                on_click(this, w, cx)
+            }));
+            (key, submit, Some(button))
+        };
+        let spec = TextFieldSpec::form(key, Some(value), placeholder, secret, Some(submit));
+        let field = render_text_field(self.model, spec, window, self.cx);
+        let (gap, size, color) = if self.modal_id.is_some() {
+            (5., t.text_sm, t.text_muted)
+        } else {
+            (4., t.text_xs, t.text_dim)
+        };
+        let group = vstack(gap)
             .w_full()
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
-                d.child(txt(l, t.text_xs, t.text_dim))
-            })
-            .child(hstack(4.).w_full().child(field).child(btn))
-            .into_any_element()
+                d.child(text_label(l, size, color))
+            });
+        match button {
+            Some(button) => group.child(
+                hstack(4.)
+                    .w_full()
+                    .child(div().flex_1().min_w_0().child(field))
+                    .child(button),
+            ),
+            None => group.child(field),
+        }
+        .into_any_element()
     }
 
     pub(super) fn toggle(
@@ -771,7 +617,7 @@ impl WidgetCx<'_> {
         action_id: Option<String>,
     ) -> AnyElement {
         let t = self.t;
-        let is_modal = self.is_modal;
+        let is_modal = self.modal_id.is_some();
         let mk = self.modal_key(&id);
         let cur = self
             .form_text(mk.as_deref())
@@ -789,7 +635,6 @@ impl WidgetCx<'_> {
         let lbl_size = if is_modal { t.text_md } else { t.text_sm };
         let lbl = trunc_txt(label, lbl_size, lbl_col).flex_1();
         let pid_owned = self.target.clone();
-        let modal_id = self.modal_id.map(str::to_owned);
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
         let row = row_box(row_id, self.rest_bg, border, t)
             .h(self.control_h())
@@ -804,15 +649,6 @@ impl WidgetCx<'_> {
             cur,
             t,
             model_listener(self.model, move |this, &next: &bool, w, cx| {
-                if let Some(mid) = modal_id.as_deref()
-                    && this
-                        .plugins()
-                        .window()
-                        .active_modal()
-                        .is_none_or(|(pid, modal)| pid != pid_owned.plugin || modal.id != mid)
-                {
-                    return;
-                }
                 let target = (&pid_owned, &id[..], action_id.as_deref(), mk.as_deref());
                 dispatch_widget_value(this, target, next.to_string(), w, cx);
             }),
@@ -837,16 +673,17 @@ impl WidgetCx<'_> {
             dispatch_widget_value(this, target, val, w, cx);
         });
         let chip_h = self.control_h();
-        let chips = options.into_iter().enumerate().map(|(oi, opt)| {
+        let chips = options.into_iter().map(|opt| {
             let (cb, val) = (on_sel.clone(), opt.value);
-            let sid = widget_element_id("pl-sel", &self.scope, Some(&oi.to_string()));
+            // The host enforces distinct option values, even across reordering.
+            let sid = widget_element_id("pl-sel", &self.scope, Some(&val));
             chip_button(sid, opt.label, val == cur_sel, t)
                 .h(chip_h)
                 .on_click(model_listener(self.model, move |this, _, w, cx| {
                     cb(this, val.clone(), w, cx);
                 }))
         });
-        let (lbl_size, lbl_col) = if self.is_modal {
+        let (lbl_size, lbl_col) = if self.modal_id.is_some() {
             (t.text_sm, t.text_muted)
         } else {
             (t.text_xs, t.text_dim)
@@ -854,15 +691,15 @@ impl WidgetCx<'_> {
         vstack(4.)
             .w_full()
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
-                d.child(txt(l, lbl_size, lbl_col))
+                d.child(text_label(l, lbl_size, lbl_col))
             })
             .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(chips))
             .into_any_element()
     }
 
-    pub(super) fn list_item(&self, spec: ListItemSpec) -> AnyElement {
+    pub(super) fn list_item(&self, widget: Widget, rctx: &mut WidgetRenderCtx<'_>) -> AnyElement {
         let t = self.t;
-        let ListItemSpec {
+        let Widget::ListItem {
             id,
             title,
             subtitle,
@@ -870,11 +707,14 @@ impl WidgetCx<'_> {
             badge_color,
             active,
             action_id,
-            has_thumbnail,
             thumbnail,
             secondary_action,
-        } = spec;
-        let thumb_el = has_thumbnail.then(|| {
+        } = widget
+        else {
+            return div().into_any_element();
+        };
+        let thumb_el = thumbnail.as_ref().map(|resource| {
+            let thumbnail = super::resolve_widget_thumbnail(rctx, Some(resource));
             let frame = div()
                 .w(px(LIST_THUMB_W))
                 .h(px(LIST_THUMB_H))
@@ -979,7 +819,7 @@ impl WidgetCx<'_> {
                 .unwrap_or(loc.pick("打开链接", "Open Link"))
                 .to_string()
         };
-        let link_pill = |kind: &str,
+        let link_pill = |kind: &'static str,
                          text: gpui::SharedString,
                          icon_path: Option<gpui::SharedString>,
                          accent| {
@@ -1074,15 +914,12 @@ impl WidgetCx<'_> {
         .on_click(model_listener(self.model, move |this, _, _, cx| {
             let loc = this.ui_locale();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-            this.show_toast(
-                loc.pick("已复制链接到剪贴板", "Link copied to clipboard"),
-                cx,
-            );
+            this.show_toast(feedback::link_copied(loc), cx);
         }));
         surface_card(6., t)
             .w_full()
             .when(!label.is_empty(), |d| {
-                d.child(txt(label, t.text_sm, t.text_muted))
+                d.child(text_label(label, t.text_sm, t.text_muted))
             })
             .child(
                 hstack(0.).w_full().child(
@@ -1143,15 +980,12 @@ mod tests {
     #[test]
     fn active_slider_drag_deduplicates_repeated_moves_on_same_step() {
         let mut drag = ActiveSliderDrag {
-            scope: "sb:11:iris.guides:0:1".into(),
-            target: super::super::WidgetTarget {
+            scope: super::super::sidebar_widget_scope(1, 0, 1),
+            target: Rc::new(super::super::WidgetTarget {
                 plugin: "iris.guides".into(),
-                panel: None,
-            },
-            widget_id: "opacity".into(),
-            action_id: "set_opacity".into(),
-            modal_id: None,
-            modal_key: None,
+                owner: super::super::WidgetOwner::Sidebar(1),
+            }),
+            dispatch: Rc::new(|_, _, _, _| unreachable!()),
             track_bounds: Rc::new(Cell::new(Some(Bounds::new(
                 point(px(10.0), px(20.0)),
                 size(px(100.0), px(16.0)),

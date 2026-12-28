@@ -79,7 +79,7 @@ pub struct ScopedPlayback {
     pub photo: Option<Photo>,
     pub attachments: Vec<ScopedAttachment>,
     /// Optional initial plugin chapter timeline (`(owner_installation_id, chapters)`).
-    pub chapters: Option<(String, Vec<Chapter>)>,
+    pub chapters: Option<(String, Arc<[Chapter]>)>,
     pub stream: Arc<dyn ScopedStream>,
 }
 

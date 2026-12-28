@@ -1,8 +1,7 @@
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::plugins::{
-    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginSideEffect,
-};
+use crate::plugins::{ActiveSource, PluginBatchOutcome, PluginController, PluginSideEffect};
 use crate::test_support::{FakePlayer, TempDir, wait_until};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::settings::Settings;
@@ -11,7 +10,7 @@ use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
 pub(super) struct AppRig {
-    pub dir: TempDir,
+    pub dir: Arc<TempDir>,
     pub ctrl: PluginController,
     pub wake_rx: UnboundedReceiver<()>,
     pub player: FakePlayer,
@@ -22,7 +21,17 @@ pub(super) struct AppRig {
 
 impl AppRig {
     pub fn new(label: &str) -> Self {
-        let dir = TempDir::new(label);
+        Self::open(Arc::new(TempDir::new(label)))
+    }
+
+    /// Restart the host and window, keeping only the files on disk.
+    pub fn restart(self) -> Self {
+        let dir = self.dir.clone();
+        drop(self);
+        Self::open(dir)
+    }
+
+    fn open(dir: Arc<TempDir>) -> Self {
         let host =
             PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host");
         let now = Instant::now();
@@ -38,10 +47,14 @@ impl AppRig {
             "graphite",
             Instant::now(),
         );
-        Self::with_window(TempDir::new("sibling"), ctrl, wake_rx)
+        Self::with_window(Arc::new(TempDir::new("sibling")), ctrl, wake_rx)
     }
 
-    fn with_window(dir: TempDir, ctrl: PluginController, wake_rx: UnboundedReceiver<()>) -> Self {
+    fn with_window(
+        dir: Arc<TempDir>,
+        ctrl: PluginController,
+        wake_rx: UnboundedReceiver<()>,
+    ) -> Self {
         let store = Store::load_from_dir(&dir.0);
         Self {
             dir,
@@ -52,6 +65,20 @@ impl AppRig {
             settings: Settings::default(),
             active_source: ActiveSource::Local,
         }
+    }
+
+    pub fn catalog(&self) -> crate::catalog::CatalogController {
+        use iris_core::bookmarks::LocationStore;
+        use iris_core::catalog::SidebarMode;
+        use iris_core::library::{SortBy, SortOrder};
+
+        crate::catalog::CatalogController::with_stores(
+            LocationStore::load_from(&self.dir.0.join("locations.json")),
+            Store::load_from_dir(&self.dir.0),
+            SidebarMode::Playlist,
+            SortBy::Name,
+            SortOrder::Asc,
+        )
     }
 
     pub fn confirm_loaded(&mut self) -> bool {
@@ -65,29 +92,19 @@ impl AppRig {
     }
 
     pub fn retry(&mut self) -> Option<PluginBatchOutcome> {
-        self.ctrl.retry_stream(
-            PluginContext {
-                player: &mut self.player,
-                store: &mut self.store,
-                settings: &self.settings,
-                active_source: &mut self.active_source,
-                ownership: None,
-            },
-            Instant::now(),
-        )
+        self.ctrl.retry_stream(test_context!(self), Instant::now())
     }
 
     pub fn poll(&mut self, now: Instant) -> PluginBatchOutcome {
-        self.ctrl.poll(
-            PluginContext {
-                player: &mut self.player,
-                store: &mut self.store,
-                settings: &self.settings,
-                active_source: &mut self.active_source,
-                ownership: None,
-            },
-            now,
-        )
+        self.ctrl.poll(test_context!(self), now)
+    }
+
+    #[track_caller]
+    pub(super) fn poll_until(&mut self, label: &str, mut ready: impl FnMut(&Self) -> bool) {
+        wait_until(label, || {
+            let _ = self.poll(Instant::now());
+            ready(self)
+        });
     }
 
     /// Installs `bytes` through Host Permission Review and waits until the plugin is
@@ -100,16 +117,14 @@ impl AppRig {
             e,
             PluginSideEffect::ShowToast { message, is_error: false } if message.contains("正在验证")
         )));
-        wait_until("package review sheet", || {
-            let _ = self.poll(Instant::now());
-            self.ctrl.review_summary().is_some()
+        self.poll_until("package review sheet", |rig| {
+            rig.ctrl.review_summary().is_some()
         });
         let approve = self.ctrl.approve_host_consent();
         assert!(approve.domain.consent_changed);
-        wait_until("plugin installed", || {
-            let _ = self.poll(Instant::now());
-            !self.ctrl.has_host_consent()
-                && self.ctrl.list().iter().any(|p| {
+        self.poll_until("plugin installed", |rig| {
+            !rig.ctrl.has_host_consent()
+                && rig.ctrl.list().iter().any(|p| {
                     p.id == name && matches!(p.status, PluginStatus::Dormant | PluginStatus::Ready)
                 })
         });
@@ -134,29 +149,16 @@ impl AppRig {
     }
 
     pub fn authorize_loopback_origin(&mut self, plugin_id: &str, cmd_id: &str) {
-        let _ = self.ctrl.invoke_command(
-            PluginContext {
-                player: &mut self.player,
-                store: &mut self.store,
-                settings: &self.settings,
-                active_source: &mut self.active_source,
-                ownership: None,
-            },
-            plugin_id,
-            cmd_id,
-            Instant::now(),
-        );
-        wait_until("origin prompt", || {
-            let _ = self.poll(Instant::now());
-            self.ctrl.origin_summary().is_some()
-        });
+        let _ = self
+            .ctrl
+            .invoke_command(test_context!(self), plugin_id, cmd_id, Instant::now());
+        self.poll_until("origin prompt", |rig| rig.ctrl.origin_summary().is_some());
         let origin_id = self.ctrl.origin_summary().unwrap().id;
         assert!(self.ctrl.toggle_insecure_auth(origin_id));
         let _ = self.ctrl.approve_host_consent();
-        wait_until("origin granted acked by guest", || {
-            let _ = self.poll(Instant::now());
-            !self.ctrl.has_host_consent()
-                && self
+        self.poll_until("origin granted acked by guest", |rig| {
+            !rig.ctrl.has_host_consent()
+                && rig
                     .ctrl
                     .window()
                     .active_modal()

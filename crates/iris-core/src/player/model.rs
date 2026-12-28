@@ -13,7 +13,7 @@ use crate::photo::{ExifSummary, Photo};
 use crate::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, AudioPassthroughMode, DEFAULT_AUDIO_GAIN_DB,
     DEFAULT_AUDIO_MIX_DB, DEFAULT_MAX_VOLUME, DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUB_POS,
-    DeinterlaceMode, MAX_SPEED, MIN_SPEED, VideoEqProfile,
+    DeinterlaceMode, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MIN_SPEED, VideoEqProfile,
 };
 
 pub const SPEED_STEPS: &[f64] = &[
@@ -54,21 +54,11 @@ pub fn mpv_volume_to_ui(mpv_volume: f64) -> f64 {
 }
 
 pub fn step_speed(current: f64, dir: isize) -> f64 {
-    if dir > 0 {
-        SPEED_STEPS
-            .iter()
-            .copied()
-            .find(|&s| s > current + 0.01)
-            .unwrap_or(MAX_SPEED)
-    } else if dir < 0 {
-        SPEED_STEPS
-            .iter()
-            .rev()
-            .copied()
-            .find(|&s| s < current - 0.01)
-            .unwrap_or(MIN_SPEED)
-    } else {
-        current
+    let mut presets = SPEED_STEPS.iter().copied();
+    match dir.signum() {
+        1 => presets.find(|&speed| speed > current).unwrap_or(MAX_SPEED),
+        -1 => presets.rfind(|&speed| speed < current).unwrap_or(MIN_SPEED),
+        _ => current,
     }
 }
 
@@ -117,7 +107,7 @@ pub enum PlayerActionError {
 impl std::fmt::Display for PlayerActionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotSeekable => f.write_str("A-B loop requires seekable media"),
+            Self::NotSeekable => f.write_str("Current media does not support seeking"),
             Self::InvalidAbRange => {
                 f.write_str("A-B loop requires a finite range in current seekable media")
             }
@@ -528,7 +518,7 @@ pub struct PlaybackState {
     pub hflip: bool,
     pub vflip: bool,
     pub tracks: Vec<Track>,
-    pub chapters: Vec<Chapter>,
+    pub chapters: Arc<[Chapter]>,
     pub tags: MediaTags,
     pub current_chapter: i64,
     pub photo_colour: Option<&'static str>,
@@ -591,7 +581,7 @@ impl Default for PlaybackState {
             hflip: false,
             vflip: false,
             tracks: Vec::new(),
-            chapters: Vec::new(),
+            chapters: Arc::default(),
             tags: MediaTags::default(),
             current_chapter: -1,
             photo_colour: None,
@@ -628,6 +618,30 @@ pub enum SubtitleSlot {
 }
 
 impl PlaybackState {
+    // All native and plugin tables are ordered. At duplicate native
+    // timestamps the last chapter wins, including at the end of the file.
+    fn chapter_at_or_before(&self, time: f64) -> Option<usize> {
+        let (last, rest) = self.chapters.split_last()?;
+        if last.time <= time {
+            Some(rest.len())
+        } else {
+            rest.partition_point(|chapter| chapter.time <= time)
+                .checked_sub(1)
+        }
+    }
+
+    /// Hover labels anticipate the boundary by 50 ms. Transport uses exact time.
+    pub fn chapter_index_at(&self, time: f64) -> Option<(usize, &Chapter)> {
+        let index = self.chapter_at_or_before(time + 0.05)?;
+        Some((index, &self.chapters[index]))
+    }
+
+    pub(super) fn update_timeline_chapter(&mut self) {
+        self.current_chapter = self
+            .chapter_at_or_before(self.time_pos)
+            .map_or(-1, |i| i as i64);
+    }
+
     /// Resolve the chapter before notifying scoped streams or retiring a
     /// candidate. With keep-open=yes mpv accepts "add chapter 1" past the
     /// last chapter without seeking. Submit only a validated target.
@@ -908,6 +922,22 @@ pub enum Command {
 }
 
 impl Command {
+    /// Resolve both relative user steps and absolute plugin requests on the same
+    /// millisecond grid. Reject invalid input before changing either subtitle slot.
+    pub fn delay_seconds(&self, state: &PlaybackState) -> Option<f64> {
+        let (value, limit) = match *self {
+            Self::SetSubDelay(v) => (v, MAX_SUB_DELAY),
+            Self::SubDelayBy(delta) => (state.sub_delay + delta, MAX_SUB_DELAY),
+            Self::SetAudioDelay(v) => (v, MAX_AUDIO_DELAY),
+            Self::AudioDelayBy(delta) => (state.audio_delay + delta, MAX_AUDIO_DELAY),
+            _ => return None,
+        };
+        value.is_finite().then(|| {
+            let ms = (value.clamp(-limit, limit) * 1000.).round() as i32;
+            f64::from(ms) / 1000.
+        })
+    }
+
     pub fn transport_effect(&self) -> TransportEffect {
         match self {
             Self::SetPaused(_) | Self::TogglePlayback => TransportEffect::Pause,

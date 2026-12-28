@@ -91,7 +91,7 @@ enum InstallRequest {
 pub struct PluginGithubMirror {
     pub installing_spec: Option<String>,
     pub checking_updates: bool,
-    pub directory_registry: Option<PluginRegistry>,
+    pub directory_registry: Option<Arc<PluginRegistry>>,
     pub directory_loading: bool,
     pub directory_last_error: Option<String>,
 }
@@ -265,14 +265,10 @@ impl PluginController {
             self.directory.last_error = mirror.directory_last_error.clone();
             changed = true;
         }
-        if let Some(reg) = &mirror.directory_registry {
-            let needs_update = self.directory.registry.as_ref().is_none_or(|cur| {
-                cur.updated_at != reg.updated_at || cur.entries.len() != reg.entries.len()
-            });
-            if needs_update {
-                self.directory.registry = Some(reg.clone());
-                changed = true;
-            }
+        if let Some(registry) = &mirror.directory_registry {
+            // The date is optional and the entry count can stay unchanged after edits.
+            changed |= self.directory.registry.as_ref() != Some(registry);
+            self.directory.registry = Some(Arc::clone(registry));
         }
         changed
     }
@@ -980,7 +976,7 @@ impl PluginController {
                     out.status_changed = true;
                     match result {
                         Ok(registry) => {
-                            self.directory.registry = Some(registry);
+                            self.directory.registry = Some(Arc::new(registry));
                             self.directory.last_error = None;
                         }
                         Err(err) => {

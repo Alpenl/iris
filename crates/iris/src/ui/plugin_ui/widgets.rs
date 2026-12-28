@@ -1,6 +1,7 @@
 //! Unified renderer for all `iris_api::Widget` variants shared between
 //! `SidebarPanel` and `PluginModal`, backed by `kit::text_field` and `kit::form`.
 
+use crate::ui::strings::feedback;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,7 +17,10 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
 use super::super::kit::text_field::FormEnterCallback;
-use super::super::kit::{Button, ellipsis_text, hbetween, hstack, surface_card, tip_in, vstack};
+use super::super::kit::{
+    Button, ellipsis_text, hbetween, hstack, stable_element_id, stable_ui_hash, surface_card,
+    text_label, tip_in, vstack,
+};
 use super::super::views::model_listener;
 use super::overlay::resolve_overlay_color;
 use super::plugin_icon_svg;
@@ -61,10 +65,12 @@ pub(super) enum WidgetSurface<'a> {
         revision: iris_api::v2::WireU64,
     },
     Sidebar {
+        session: u64,
         section_ix: usize,
         window: &'a Window,
     },
     Modal {
+        session: u64,
         modal_id: &'a str,
         modal_w: f32,
         inline_sidebar: bool,
@@ -73,9 +79,42 @@ pub(super) enum WidgetSurface<'a> {
     },
 }
 
+impl<'a> WidgetSurface<'a> {
+    fn window(&self) -> &'a Window {
+        match self {
+            Self::Sidebar { window, .. }
+            | Self::Panel { window, .. }
+            | Self::Modal { window, .. }
+            | Self::Row { window, .. } => window,
+        }
+    }
+
+    pub(super) fn modal_id(&self) -> Option<&'a str> {
+        match self {
+            Self::Modal { modal_id, .. } => Some(modal_id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn modal_session(&self) -> Option<u64> {
+        match self {
+            Self::Modal { session, .. } => Some(*session),
+            _ => None,
+        }
+    }
+}
+
+// The host assigns a unique session to each panel publisher. A replacement
+// can reuse the plugin ID, the action name and the entire layout.
+fn sidebar_widget_scope(session: u64, section: usize, widget: usize) -> String {
+    format!("sb:{session}:{section}:{widget}")
+}
+
 fn widget_id_scope(pid: &str, surface: &WidgetSurface<'_>, base_id: usize) -> String {
     match surface {
-        WidgetSurface::Panel { mount, .. } => format!("panel:{}:{base_id}", mount.0),
+        WidgetSurface::Panel {
+            mount, revision, ..
+        } => format!("panel:{}:{}:{base_id}", mount.0, revision.0),
         WidgetSurface::Row {
             mount_id,
             row_key,
@@ -88,87 +127,97 @@ fn widget_id_scope(pid: &str, surface: &WidgetSurface<'_>, base_id: usize) -> St
             row_key.len(),
             revision.0
         ),
-        WidgetSurface::Sidebar { section_ix, .. } => {
-            format!("sb:{}:{pid}:{section_ix}:{base_id}", pid.len())
-        }
-        WidgetSurface::Modal { modal_id, .. } => {
-            format!(
-                "md:{}:{pid}:{}:{modal_id}:{base_id}",
-                pid.len(),
-                modal_id.len()
-            )
-        }
+        WidgetSurface::Sidebar {
+            session,
+            section_ix,
+            ..
+        } => sidebar_widget_scope(*session, *section_ix, base_id),
+        WidgetSurface::Modal { session, .. } => format!("md:{session}:{base_id}"),
     }
 }
 
-/// Derives a deterministic scope from a widget's declared identity. Modal widgets are
-/// filtered when `visible_when` changes, so a positional index would otherwise be reused by
-/// the next visible widget and leave GPUI handlers attached to the previous control.
+/// Keep the same control when visibility filtering changes its position. GPUI
+/// retains a pending mouse-down by element ID, so a replacement action must
+/// get a distinct scope even when it reuses the same field or list item.
 pub(super) fn widget_scope_id(widget: &Widget, fallback: usize) -> usize {
     let Some(key) = widget_scope_key(widget) else {
         return fallback;
     };
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    hash as usize
+    // An action belongs to its control, not the parent layout. Replacing a
+    // submit action must leave focus and rich-text selection in siblings alone.
+    let scope = match widget {
+        Widget::TextArea {
+            draft_key,
+            submit_action,
+            ..
+        } => stable_ui_hash((key, draft_key, submit_action)),
+        Widget::Slider { action_id, .. } => stable_ui_hash((key, action_id)),
+        Widget::Input { action_id, .. }
+        | Widget::Toggle { action_id, .. }
+        | Widget::Select { action_id, .. } => stable_ui_hash((key, action_id)),
+        Widget::ListItem {
+            action_id,
+            secondary_action,
+            ..
+        } => stable_ui_hash((
+            key,
+            action_id,
+            secondary_action.as_ref().map(|b| &b.action_id),
+        )),
+        _ => key,
+    };
+    scope as usize
 }
 
-fn widget_scope_key(widget: &Widget) -> Option<String> {
-    let key = match widget {
+fn widget_scope_key(widget: &Widget) -> Option<u64> {
+    let kind = std::mem::discriminant(widget);
+    Some(match widget {
         Widget::RichText { id, .. }
-        | Widget::TextArea { id, .. }
         | Widget::Document { id, .. }
         | Widget::Collection { id, .. }
+        | Widget::TextArea { id, .. }
         | Widget::Slider { id, .. }
         | Widget::Input { id, .. }
         | Widget::Toggle { id, .. }
         | Widget::Select { id, .. }
-        | Widget::ListItem { id, .. } => format!("id:{id}"),
+        | Widget::ListItem { id, .. } => stable_ui_hash((kind, id)),
         Widget::Button {
             label, action_id, ..
-        } => format!("button:{action_id}:{label}"),
+        } => stable_ui_hash((kind, action_id, label)),
         Widget::ButtonGroup { buttons } => {
-            let values = buttons
+            let keys = buttons
                 .iter()
-                .map(|button| format!("{}:{}", button.action_id, button.label))
-                .collect::<Vec<_>>()
-                .join("|");
-            format!("button-group:{values}")
+                .map(|b| (&b.action_id, &b.label))
+                .collect::<Vec<_>>();
+            stable_ui_hash((kind, keys))
         }
-        Widget::Link { label, url, .. } => format!("link:{url}:{label}"),
+        Widget::Link { label, url, .. } => stable_ui_hash((kind, url, label)),
         Widget::Image {
-            action_id: Some(action_id),
+            action_id: Some(id),
             ..
         }
         | Widget::Badge {
-            action_id: Some(action_id),
+            action_id: Some(id),
             ..
-        } => format!("action:{action_id}"),
+        } => stable_ui_hash((kind, id)),
         Widget::Row { children, .. }
         | Widget::Column { children, .. }
         | Widget::Card { children, .. } => {
-            let child_keys = children
+            let keys = children
                 .iter()
                 .filter_map(widget_scope_key)
                 .collect::<Vec<_>>();
-            if child_keys.is_empty() {
+            if keys.is_empty() {
                 return None;
             }
-            format!("container:{}", child_keys.join("|"))
+            stable_ui_hash((kind, keys))
         }
         _ => return None,
-    };
-    Some(key)
+    })
 }
 
-fn widget_element_id(kind: &str, scope: &str, sub: Option<&str>) -> SharedString {
-    match sub {
-        Some(part) => SharedString::from(format!("{kind}:{scope}:{part}")),
-        None => SharedString::from(format!("{kind}:{scope}")),
-    }
+fn widget_element_id(kind: &'static str, scope: &str, sub: Option<&str>) -> ElementId {
+    stable_element_id(kind, (scope, sub))
 }
 
 fn is_qr_dark_module(ch: char) -> bool {
@@ -211,10 +260,6 @@ fn finite_value(value: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     }
 }
 
-fn txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
-    div().text_size(size).text_color(col).child(s.into())
-}
-
 fn trunc_txt(s: impl Into<SharedString>, size: Pixels, col: Rgba) -> Div {
     ellipsis_text(s).text_size(size).text_color(col)
 }
@@ -243,12 +288,68 @@ fn progress_bar(ratio: f32, bar_color: Rgba, height_px: f32, t: ThemeTokens) -> 
         .child(div().h_full().w(relative(ratio)).bg(bar_color))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WidgetOwner {
+    Sidebar(u64),
+    Modal(u64),
+    Dock(iris_api::v2::Id, iris_api::v2::WireU64),
+    // Collection actions use content::Origin with a row key and revision.
+    Row,
+}
+
+impl WidgetOwner {
+    fn matches_form(
+        self,
+        covered: bool,
+        modal: Option<u64>,
+        sidebar: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        !covered
+            && match self {
+                Self::Modal(session) => modal == Some(session),
+                Self::Sidebar(session) => modal.is_none() && sidebar() == Some(session),
+                Self::Dock(..) | Self::Row => false,
+            }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct WidgetTarget {
     pub(in crate::ui) plugin: String,
-    pub(in crate::ui) panel: Option<(iris_api::v2::Id, iris_api::v2::WireU64)>,
+    owner: WidgetOwner,
 }
 impl WidgetTarget {
+    pub(in crate::ui) fn is_modal(&self) -> bool {
+        matches!(self.owner, WidgetOwner::Modal(_))
+    }
+    fn panel(&self) -> Option<(iris_api::v2::Id, iris_api::v2::WireU64)> {
+        match self.owner {
+            WidgetOwner::Dock(mount, revision) => Some((mount, revision)),
+            _ => None,
+        }
+    }
+    pub(in crate::ui) fn is_current(&self, shell: &WindowShell) -> bool {
+        if let Some((mount, revision)) = self.panel() {
+            return !shell.has_active_modal() && shell.panel_widget_current(mount, revision);
+        }
+        let modal = shell
+            .plugins()
+            .window()
+            .active_modal_session()
+            .map(|(_, _, session)| session);
+        self.owner
+            .matches_form(shell.prompt_covers_forms(), modal, || {
+                if shell.has_active_modal()
+                    || shell.displayed_panel_provider().as_deref() != Some(&self.plugin)
+                {
+                    return None;
+                }
+                shell
+                    .visible_sidebar_panels()
+                    .find_map(|(pid, _, session)| (pid == self.plugin).then_some(session))
+            })
+            && modal.is_none_or(|session| shell.text_inputs.is_current_modal(session))
+    }
     fn dispatch(
         &self,
         shell: &mut WindowShell,
@@ -256,12 +357,16 @@ impl WidgetTarget {
         value: Option<String>,
         w: &mut Window,
         cx: &mut Context<WindowShell>,
-    ) {
-        if let Some(panel) = self.panel {
+    ) -> bool {
+        if !self.is_current(shell) {
+            return false;
+        }
+        if let Some(panel) = self.panel() {
             shell.invoke_panel_widget(panel, id, value, cx);
         } else {
             shell.invoke_plugin_widget_action(&self.plugin, id, value, w, cx);
         }
+        true
     }
     fn button(
         &self,
@@ -284,13 +389,7 @@ fn dispatch_widget_value(
     let pid = target.plugin.as_str();
     let explicit_act = action_id.filter(|a| !a.is_empty());
     if let Some(mk) = modal_key {
-        if !this
-            .plugins()
-            .window()
-            .active_modal()
-            .is_some_and(|(owner, modal)| {
-                owner == pid && mk == format!("modal:{pid}:{}:{id}", modal.id)
-            })
+        if !target.is_current(this)
             || this
                 .text_inputs
                 .form_fields
@@ -481,7 +580,7 @@ fn render_pixel_grid_widget(
     let copy_row = copy_text.filter(|s| !s.trim().is_empty()).map(|data| {
         let copy_payload = data.clone();
         let btn = chip_button(
-            widget_element_id("pl-grid-copy", scope, None),
+            widget_element_id("pl-grid-copy", scope, Some(&data)),
             loc.pick("复制内容", "Copy"),
             false,
             t,
@@ -489,7 +588,7 @@ fn render_pixel_grid_widget(
         .on_click(model_listener(model, move |this, _, _, cx| {
             let loc = this.ui_locale();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-            this.show_toast(loc.pick("内容已复制到剪贴板", "Copied to clipboard"), cx);
+            this.show_toast(feedback::content_copied(loc), cx);
         }));
         let url_txt = trunc_txt(data, t.text_xs, t.text_dim)
             .flex_1()
@@ -563,12 +662,12 @@ fn render_pixel_grid_widget(
     surface_card(8., t)
         .w_full()
         .when(!label.is_empty(), |d| {
-            d.child(txt(label, t.text_sm, t.text_muted))
+            d.child(text_label(label, t.text_sm, t.text_muted))
         })
         .children(grid)
         .children(copy_row)
         .when_some(caption.filter(|h| !h.trim().is_empty()), |d, h| {
-            d.child(txt(h, t.text_sm, t.text_dim))
+            d.child(text_label(h, t.text_sm, t.text_dim))
         })
         .into_any_element()
 }
@@ -587,13 +686,13 @@ impl WidgetRenderCtx<'_> {
     fn target(&self) -> WidgetTarget {
         WidgetTarget {
             plugin: self.pid.to_owned(),
-            panel: if let WidgetSurface::Panel {
-                mount, revision, ..
-            } = self.surface
-            {
-                Some((*mount, *revision))
-            } else {
-                None
+            owner: match self.surface {
+                WidgetSurface::Panel {
+                    mount, revision, ..
+                } => WidgetOwner::Dock(*mount, *revision),
+                WidgetSurface::Row { .. } => WidgetOwner::Row,
+                WidgetSurface::Modal { session, .. } => WidgetOwner::Modal(*session),
+                WidgetSurface::Sidebar { session, .. } => WidgetOwner::Sidebar(*session),
             },
         }
     }
@@ -605,7 +704,6 @@ struct WidgetCx<'a> {
     pid: &'a str,
     scope: String,
     modal_id: Option<&'a str>,
-    is_modal: bool,
     rest_bg: Rgba,
     loc: UiLocale,
     t: ThemeTokens,
@@ -626,7 +724,7 @@ impl WidgetCx<'_> {
     }
 
     fn control_h(&self) -> Pixels {
-        if self.is_modal {
+        if self.modal_id.is_some() {
             self.t.control_h_md
         } else {
             self.t.control_h_sm
@@ -781,7 +879,7 @@ fn render_label_widget(
         },
         |s| px(s.clamp(8., 64.)),
     );
-    txt(text, sz, col)
+    text_label(text, sz, col)
         .font_family(if mono {
             fonts.mono.clone()
         } else {
@@ -814,7 +912,7 @@ fn render_stat_widget(
         .w_full()
         .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
         .child(
-            txt(value, t.text_sm, val_col)
+            text_label(value, t.text_sm, val_col)
                 .flex_none()
                 .whitespace_nowrap()
                 .font_family(fonts.mono.clone()),
@@ -854,7 +952,7 @@ fn render_progress_widget(
                     .child(trunc_txt(label, t.text_xs, t.text_dim).flex_1())
                     .when_some(val_txt, |r, vt| {
                         r.child(
-                            txt(vt, t.text_xs, t.text_muted)
+                            text_label(vt, t.text_xs, t.text_muted)
                                 .flex_none()
                                 .whitespace_nowrap()
                                 .font_family(fonts.mono.clone()),
@@ -946,87 +1044,6 @@ pub(super) fn resolve_widget_thumbnail(
     })
 }
 
-fn render_container_or_media_widget(
-    ctx: &WidgetCx<'_>,
-    rctx: &mut WidgetRenderCtx<'_>,
-    depth: usize,
-    row_mode: RowMode,
-    widget: Widget,
-) -> AnyElement {
-    match widget {
-        Widget::Row {
-            children,
-            gap,
-            wrap,
-            ..
-        } => layout::render_row(&ctx.scope, rctx, depth, children, gap, wrap),
-        Widget::Column { children, gap, .. } => {
-            layout::render_column(&ctx.scope, rctx, depth, children, gap)
-        }
-        Widget::Card {
-            title,
-            children,
-            bg,
-            border,
-            accent,
-            ..
-        } => layout::render_card(
-            &ctx.scope,
-            rctx,
-            depth,
-            layout::CardSpec {
-                title,
-                children,
-                bg,
-                border,
-                accent,
-            },
-        ),
-        Widget::Badge {
-            text,
-            color,
-            bg,
-            icon: icon_name,
-            action_id,
-        } => layout::render_badge(
-            ctx,
-            row_mode,
-            layout::BadgeSpec {
-                text,
-                color,
-                bg,
-                icon_name,
-                action_id,
-            },
-        ),
-        Widget::Image {
-            remote,
-            svg,
-            width,
-            height,
-            aspect_ratio,
-            radius,
-            caption,
-            action_id,
-        } => layout::render_image(
-            &ctx.scope,
-            rctx,
-            layout::ImageSpec {
-                remote,
-                svg,
-                width,
-                height,
-                aspect_ratio,
-                radius,
-                caption,
-                action_id,
-            },
-        ),
-        Widget::Divider => render_divider_widget(row_mode, ctx.t),
-        _ => div().into_any_element(),
-    }
-}
-
 pub(super) fn render_widget_node(
     rctx: &mut WidgetRenderCtx<'_>,
     scope: String,
@@ -1044,7 +1061,8 @@ pub(super) fn render_widget_node(
             | Widget::Divider
             | Widget::Image { width: Some(_), .. }
     );
-    let is_modal = matches!(rctx.surface, WidgetSurface::Modal { .. });
+    let modal_id = rctx.surface.modal_id();
+    let is_modal = modal_id.is_some();
     let inline_sidebar_modal = matches!(
         rctx.surface,
         WidgetSurface::Modal {
@@ -1060,13 +1078,7 @@ pub(super) fn render_widget_node(
         model: rctx.model,
         pid: rctx.pid,
         scope,
-        modal_id: match rctx.surface {
-            WidgetSurface::Modal { modal_id, .. } => Some(*modal_id),
-            WidgetSurface::Sidebar { .. }
-            | WidgetSurface::Panel { .. }
-            | WidgetSurface::Row { .. } => None,
-        },
-        is_modal,
+        modal_id,
         rest_bg: if is_modal { t.window_bg } else { t.panel },
         loc,
         t,
@@ -1115,15 +1127,7 @@ pub(super) fn render_widget_node(
             };
             super::collection::render(rctx.model, rctx.pid, panel, &id, follow)
         }
-        area @ Widget::TextArea { .. } => {
-            let window = match rctx.surface {
-                WidgetSurface::Sidebar { window, .. }
-                | WidgetSurface::Panel { window, .. }
-                | WidgetSurface::Modal { window, .. }
-                | WidgetSurface::Row { window, .. } => *window,
-            };
-            ctx.text_area(area, window)
-        }
+        area @ Widget::TextArea { .. } => ctx.text_area(area, rctx),
         label @ Widget::Label { .. } => render_label_widget(
             label,
             is_modal && !inline_sidebar_modal && depth == 0 && row_mode == RowMode::Stacked,
@@ -1144,25 +1148,7 @@ pub(super) fn render_widget_node(
             value_text,
             height,
         } => render_progress_widget(label, ratio, color, value_text, height, &fonts, t),
-        Widget::Slider {
-            id,
-            label,
-            value,
-            min,
-            max,
-            step,
-            unit,
-            action_id,
-        } => ctx.slider(controls::SliderSpec {
-            id,
-            label,
-            value,
-            min,
-            max,
-            step,
-            unit,
-            action_id,
-        }),
+        slider @ Widget::Slider { .. } => ctx.slider(slider),
         Widget::Button {
             label,
             action_id,
@@ -1188,57 +1174,24 @@ pub(super) fn render_widget_node(
         ),
         Widget::ButtonGroup { buttons } => render_button_group_widget(&ctx, buttons, toolbar),
         area @ Widget::Document { .. } => {
-            let (surface, window) = match rctx.surface {
-                WidgetSurface::Panel { mount, window, .. } => (
+            let (surface, width) = match rctx.surface {
+                WidgetSurface::Panel { mount, width, .. } => (
                     iris_api::TextSurface::DockPanel { mount_id: *mount },
-                    *window,
+                    *width,
                 ),
-                WidgetSurface::Sidebar { window, .. }
-                | WidgetSurface::Modal { window, .. }
-                | WidgetSurface::Row { window, .. } => (iris_api::TextSurface::Sidebar, *window),
+                _ => (iris_api::TextSurface::Sidebar, 0.),
             };
             super::panels::documents::text_area(
                 rctx.model,
                 Some(rctx.pid),
                 surface,
                 &area,
-                window,
-                match rctx.surface {
-                    WidgetSurface::Panel { width, .. } => *width,
-                    _ => 0.,
-                },
+                rctx.surface.window(),
+                width,
                 rctx.cx,
             )
         }
-        Widget::Input {
-            id,
-            label,
-            value,
-            placeholder,
-            secret,
-            action_id,
-            ..
-        } => {
-            let spec = controls::InputSpec {
-                id,
-                label,
-                value,
-                placeholder,
-                secret,
-                action_id,
-            };
-            match rctx.surface {
-                WidgetSurface::Modal {
-                    modal_id,
-                    on_submit,
-                    window,
-                    ..
-                } => ctx.modal_input(spec, modal_id, on_submit.clone(), window),
-                WidgetSurface::Sidebar { window, .. }
-                | WidgetSurface::Panel { window, .. }
-                | WidgetSurface::Row { window, .. } => ctx.sidebar_input(spec, window),
-            }
-        }
+        input @ Widget::Input { .. } => ctx.input(input, rctx.surface),
         Widget::Toggle {
             id,
             label,
@@ -1254,32 +1207,7 @@ pub(super) fn render_widget_node(
             action_id,
             ..
         } => ctx.select(id, label, selected, options, action_id),
-        Widget::ListItem {
-            id,
-            title,
-            subtitle,
-            badge,
-            active,
-            action_id,
-            thumbnail,
-            badge_color,
-            secondary_action,
-        } => {
-            let has_thumbnail = thumbnail.is_some();
-            let cached_image = resolve_widget_thumbnail(rctx, thumbnail.as_ref());
-            ctx.list_item(controls::ListItemSpec {
-                id,
-                title,
-                subtitle,
-                badge,
-                badge_color,
-                active,
-                action_id,
-                has_thumbnail,
-                thumbnail: cached_image,
-                secondary_action,
-            })
-        }
+        item @ Widget::ListItem { .. } => ctx.list_item(item, rctx),
         grid @ Widget::PixelGrid { .. } => render_pixel_grid_widget(
             &ctx,
             resolve_pixel_grid_bounds(rctx.surface, rctx.model, rctx.cx),
@@ -1291,7 +1219,19 @@ pub(super) fn render_widget_node(
             url,
             button_text,
         } => ctx.link(label, url, button_text),
-        other => render_container_or_media_widget(&ctx, rctx, depth, row_mode, other),
+        Widget::Row {
+            children,
+            gap,
+            wrap,
+            ..
+        } => layout::render_row(&ctx.scope, rctx, depth, children, gap, wrap),
+        Widget::Column { children, gap, .. } => {
+            layout::render_column(&ctx.scope, rctx, depth, children, gap)
+        }
+        card @ Widget::Card { .. } => layout::render_card(&ctx.scope, rctx, depth, card),
+        badge @ Widget::Badge { .. } => layout::render_badge(&ctx, row_mode, badge),
+        image @ Widget::Image { .. } => layout::render_image(&ctx.scope, rctx, image),
+        Widget::Divider => render_divider_widget(row_mode, t),
     };
     let wrapper = div().id(widget_element_id("plugin-widget", &ctx.scope, None));
     match row_mode {
@@ -1328,16 +1268,38 @@ pub(super) fn render_widget_node(
 #[cfg(test)]
 mod tests {
     use super::{
-        QR_QUIET_MODULES, QrMatrix, finite_value, qr_canvas_metrics, sanitize_range, step_clamped,
-        widget_element_id, widget_scope_id,
+        QR_QUIET_MODULES, QrMatrix, finite_value, qr_canvas_metrics, sanitize_range,
+        sidebar_widget_scope, step_clamped, widget_element_id, widget_scope_id,
     };
 
     #[test]
+    fn slider_drag_clearing_matches_modal_identity_and_sidebar_visibility() {
+        use super::WidgetOwner::{Modal, Sidebar};
+        for close in [false, true] {
+            for covered in [false, true] {
+                for modal in [None, Some(1), Some(2), Some(3)] {
+                    for sidebar in [None, Some(4), Some(5)] {
+                        let live = |owner: super::WidgetOwner| {
+                            !close && owner.matches_form(covered, modal, || sidebar)
+                        };
+                        assert_eq!(
+                            live(Sidebar(4)),
+                            !(close || covered) && modal.is_none() && sidebar == Some(4)
+                        );
+                        assert_eq!(live(Modal(1)), !(close || covered) && modal == Some(1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn widget_element_ids_stay_unique_across_plugins_sections_and_controls() {
-        let s1 = format!("sb:{}:{}:{}:{}", "iris.guides".len(), "iris.guides", 0, 0);
-        let s2 = format!("sb:{}:{}:{}:{}", "iris.webdav".len(), "iris.webdav", 0, 0);
-        let s3 = format!("sb:{}:{}:{}:{}", "iris.guides".len(), "iris.guides", 1, 0);
-        let s4 = format!("sb:{}:{}:{}:{}", "iris.guides".len(), "iris.guides", 0, 1);
+        let s1 = sidebar_widget_scope(1, 0, 0);
+        let s2 = sidebar_widget_scope(2, 0, 0);
+        let s3 = sidebar_widget_scope(1, 1, 0);
+        let s4 = sidebar_widget_scope(1, 0, 1);
+        assert_eq!(s1, sidebar_widget_scope(1, 0, 0));
         assert_ne!(
             widget_element_id("pl-btn", &s1, None),
             widget_element_id("pl-btn", &s2, None)
@@ -1395,6 +1357,20 @@ mod tests {
             visible_when: None,
         };
         assert_eq!(widget_scope_id(&row, 1), widget_scope_id(&row, 4));
+
+        let mut replacement = row.clone();
+        let iris_api::Widget::Column { children, .. } = &mut replacement else {
+            unreachable!()
+        };
+        let iris_api::Widget::Input { action_id, .. } = &mut children[0] else {
+            unreachable!()
+        };
+        *action_id = Some("publish".into());
+        assert_ne!(
+            widget_scope_id(&input_a, 0),
+            widget_scope_id(&children[0], 0)
+        );
+        assert_eq!(widget_scope_id(&row, 1), widget_scope_id(&replacement, 1));
     }
 
     #[test]

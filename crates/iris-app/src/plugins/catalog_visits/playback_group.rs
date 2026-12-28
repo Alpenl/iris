@@ -7,6 +7,7 @@ use iris_api::v2::{
     ErrorCode, Id,
     source::{PlaybackStart, PlaylistEntry},
 };
+use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{AcceptedPage, Binding, PlaylistBudget};
 
 use super::{
@@ -19,6 +20,30 @@ const GROUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PAGES: usize = 256;
 const MAX_STAGNANT_PAGES: usize = 3;
 
+/// A playback target can appear several times. Only aliases need a separate
+/// directory key. Keep their ordered occurrence indices with the reservation.
+pub(in crate::plugins) struct GroupSource {
+    pub revision: Option<String>,
+    aliases: Vec<(usize, Box<str>)>,
+    _budget: PlaylistBudget,
+}
+
+impl GroupSource {
+    pub(in crate::plugins) fn row(
+        &self,
+        index: usize,
+        plugin: &str,
+        source: &str,
+    ) -> Option<Box<MediaUri>> {
+        let slot = self.aliases.binary_search_by_key(&index, |a| a.0).ok()?;
+        Some(Box::new(MediaUri::Plugin {
+            plugin_id: plugin.into(),
+            source_id: source.into(),
+            entry_id: self.aliases[slot].1.to_string(),
+        }))
+    }
+}
+
 /// Complete, verified group. Keep the reservation alive until the last retained
 /// summary is released, including during target resolution.
 pub(crate) struct PlaybackGroup {
@@ -27,18 +52,16 @@ pub(crate) struct PlaybackGroup {
     pub(crate) selected: CatalogEntryKey,
     pub(crate) provider_digest: [u8; 32],
     pub(crate) folder_id: Option<String>,
-    pub(crate) revision: Option<String>,
     pub(crate) start: Option<PlaybackStart>,
     pub(crate) index: usize,
     pub(crate) entries: Vec<PlaylistEntry>,
-    pub(crate) budget: PlaylistBudget,
+    pub(in crate::plugins) source: GroupSource,
 }
 
 pub(crate) struct PendingPlaybackGroup {
     plugin_id: String,
     provider_digest: [u8; 32],
     selected: CatalogEntryKey,
-    playback_id: String,
     folder_id: Option<String>,
     revision: Option<String>,
     start: Option<PlaybackStart>,
@@ -54,6 +77,7 @@ pub(crate) struct PendingPlaybackGroup {
     stagnant: usize,
     pub(in crate::plugins) index: Option<usize>,
     pub(in crate::plugins) entries: Vec<PlaylistEntry>,
+    aliases: Vec<(usize, Box<str>)>,
     budget: Option<PlaylistBudget>,
 }
 
@@ -117,22 +141,27 @@ impl PendingPlaybackGroup {
         }
 
         let mut batch = Vec::new();
+        let mut row_bytes = 0;
         for row in &page.entries {
+            let selected = row.id == self.selected.entry_id;
+            if selected && (!row.is_playable() || !self.selected.points_to(row)) {
+                return Err(ErrorCode::StaleHandle);
+            }
             if !self.seen_ids.insert(row.id.clone()) {
-                if row.id == self.selected.entry_id
-                    && (!row.is_playable() || row.playback_id() != self.playback_id)
-                {
-                    return Err(ErrorCode::StaleHandle);
-                }
                 continue;
             }
-            if row.id == self.selected.entry_id {
-                if !row.is_playable() || row.playback_id() != self.playback_id {
-                    return Err(ErrorCode::StaleHandle);
-                }
+            if selected {
                 self.index = Some(self.entries.len() + batch.len());
             }
             if row.is_playable() {
+                if row.id != row.playback_id() {
+                    let alias = (
+                        self.entries.len() + batch.len(),
+                        Box::<str>::from(row.id.as_str()),
+                    );
+                    row_bytes += std::mem::size_of_val(&alias) + row.id.len();
+                    self.aliases.push(alias);
+                }
                 batch.push(row.as_playlist_entry(&self.selected.source_id));
             }
         }
@@ -149,7 +178,7 @@ impl PendingPlaybackGroup {
             self.budget
                 .as_mut()
                 .ok_or(ErrorCode::Internal)?
-                .charge(&batch)?;
+                .charge(&batch, row_bytes)?;
             self.entries.extend(batch);
         }
         Ok(())
@@ -162,11 +191,14 @@ impl PendingPlaybackGroup {
             selected: self.selected,
             provider_digest: self.provider_digest,
             folder_id: self.folder_id,
-            revision: self.revision,
             start: self.start,
             index: self.index.ok_or(ErrorCode::StaleHandle)?,
             entries: self.entries,
-            budget: self.budget.ok_or(ErrorCode::StaleHandle)?,
+            source: GroupSource {
+                revision: self.revision,
+                aliases: self.aliases,
+                _budget: self.budget.ok_or(ErrorCode::StaleHandle)?,
+            },
         })
     }
 }
@@ -355,7 +387,7 @@ impl PluginController {
             .ok_or(ErrorCode::StaleHandle)?;
         let provider_digest = visit.provider_digest.ok_or(ErrorCode::StaleHandle)?;
         let plugin_id = visit.plugin_id.clone();
-        if visit.error().is_some()
+        if !visit.can_use_entries()
             || visit.provider_installation_id != key.provider_installation_id
             || visit.source_id != key.source_id
             || !self.group_provider_live(&plugin_id, key, provider_digest)
@@ -365,13 +397,10 @@ impl PluginController {
         if visit.next_cursor().is_some() && visit.revision.is_none() {
             return Err(ErrorCode::Unsupported);
         }
-        let playback_id = visit
+        visit
             .find_entry(key)
             .filter(|row| row.entry.is_playable())
-            .ok_or(ErrorCode::StaleHandle)?
-            .entry
-            .playback_id()
-            .to_owned();
+            .ok_or(ErrorCode::StaleHandle)?;
         let revision = visit.revision.clone();
         let target = visit.browse_target()?;
         let folder_id = target.folder.clone();
@@ -381,7 +410,6 @@ impl PluginController {
             plugin_id,
             provider_digest,
             selected: key.clone(),
-            playback_id,
             folder_id,
             revision,
             start,
@@ -397,6 +425,7 @@ impl PluginController {
             stagnant: 0,
             index: None,
             entries: Vec::new(),
+            aliases: Vec::new(),
             budget: None,
         })
     }

@@ -458,7 +458,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 ab_end: Some(45.0),
                 ..Default::default()
             };
-            let _ = manager.broadcast(&HostEvent::StateChanged {
+            let _ = manager.broadcast(HostEvent::StateChanged {
                 generation,
                 snapshot: rich,
             });
@@ -486,7 +486,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             }));
 
             // Opt-in WorkspaceChanged event updates sidebar with active theme & locale.
-            let _ = manager.broadcast(&HostEvent::WorkspaceChanged {
+            let _ = manager.broadcast(HostEvent::WorkspaceChanged {
                 locale: "zh-CN".into(),
                 theme_mode: "dark".into(),
                 active_theme_id: "example.slate-minimal".into(),
@@ -837,7 +837,7 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
             // Inline Blob subtitle attachment round-trip via WindowSession::execute_enhancement.
             manager.advance_media().unwrap();
             let media_gen = manager.generation();
-            let _ = manager.broadcast(&HostEvent::MediaOpened {
+            let _ = manager.broadcast(HostEvent::MediaOpened {
                 generation: media_gen,
                 snapshot: PlaybackSnapshot {
                     media: Some(media_gen.media),
@@ -1050,7 +1050,7 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
     let open_notebook =
         |manager: &mut WindowSession| {
             let generation = manager.generation();
-            manager.broadcast(&HostEvent::StateChanged {
+            manager.broadcast(HostEvent::StateChanged {
                 generation,
                 snapshot: PlaybackSnapshot {
                     media: Some(generation.media),
@@ -1111,7 +1111,7 @@ fn check_content_package(host: &PluginHost, manager: &mut WindowSession, pid: &s
         // Only the opt-in Seeked events carry these confirmed positions.
         for position in [18.25, 23.25] {
             manager.advance_seek().unwrap();
-            manager.broadcast(&HostEvent::Seeked {
+            manager.broadcast(HostEvent::Seeked {
                 generation: manager.generation(),
                 position,
             });

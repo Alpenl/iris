@@ -1,24 +1,26 @@
 //! Play-queue file prompts used by the 播放列表 page: append files, import and
 //! export `.m3u8` playlists.
 
+use std::rc::Rc;
+
 use super::super::views::model_listener;
 use crate::platform::prompt_for_save_path;
 use crate::theme::ThemeTokens;
+use crate::ui::strings::feedback;
 use gpui::{
-    AppContext, Context, InteractiveElement, ParentElement, PathPromptOptions,
+    AppContext, Context, InteractiveElement, ParentElement, PathPromptOptions, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use iris_app::sidebar_pages::PlaylistRowKey;
+use iris_app::sidebar_pages::{PlaylistRowKey, QueueDrop};
 
 #[derive(Clone)]
 enum DragOrigin {
-    Catalog(MediaUri),
-    Queue(PlaylistRowKey),
+    Catalog(QueueItem, MediaUri),
+    Queue(Rc<PlaylistRowKey>, SharedString),
 }
 
 #[derive(Clone)]
 struct QueueDrag {
-    item: QueueItem,
     origin: DragOrigin,
     window: u64,
     epoch: u64,
@@ -34,7 +36,10 @@ impl gpui::Render for QueueDrag {
             .p(px(6.))
             .max_w(px(240.))
             .overflow_hidden()
-            .child(self.item.title.clone())
+            .child(match &self.origin {
+                DragOrigin::Catalog(item, _) => SharedString::from(item.title.clone()),
+                DragOrigin::Queue(_, title) => title.clone(),
+            })
     }
 }
 
@@ -44,17 +49,15 @@ pub(in crate::ui::sidebar) fn draggable(
     row_uri: &MediaUri,
     m: &WindowShell,
 ) -> gpui::Stateful<gpui::Div> {
-    drag_row(row, item, DragOrigin::Catalog(row_uri.clone()), m)
+    drag_row(row, DragOrigin::Catalog(item, row_uri.clone()), m)
 }
 
 fn drag_row(
     row: gpui::Stateful<gpui::Div>,
-    item: QueueItem,
     origin: DragOrigin,
     m: &WindowShell,
 ) -> gpui::Stateful<gpui::Div> {
     let drag = QueueDrag {
-        item,
         origin,
         window: m.window_id,
         epoch: m.app.privacy_epoch(),
@@ -66,28 +69,25 @@ pub(super) fn queue_row(
     row: gpui::Stateful<gpui::Div>,
     model: &gpui::Entity<WindowShell>,
     m: &WindowShell,
-    item: &QueueItem,
-    key: &PlaylistRowKey,
-    next: Option<PlaylistRowKey>,
+    title: SharedString,
+    key: &Rc<PlaylistRowKey>,
     t: ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
     // Both halves resolve to a boundary in visible (possibly shuffled) order.
     // Absolute hitboxes keep the list height fixed while showing the insertion line.
     let half = || div().absolute().left_0().right_0().h(gpui::relative(0.5));
-    drag_row(row, item.clone(), DragOrigin::Queue(key.clone()), m)
+    drag_row(row, DragOrigin::Queue(key.clone(), title), m)
         .relative()
         .child(drop_target(
             half().top_0().id("before"),
             model,
-            Some(key.clone()),
-            false,
+            QueueDrop::Before(key.clone()),
             t,
         ))
         .child(drop_target(
             half().bottom_0().id("after"),
             model,
-            next,
-            true,
+            QueueDrop::After(key.clone()),
             t,
         ))
 }
@@ -97,25 +97,25 @@ pub(in crate::ui) fn drop_zone(
     model: &gpui::Entity<WindowShell>,
     t: ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
-    drop_target(row, model, None, true, t)
+    drop_target(row, model, QueueDrop::Append, t)
 }
 
 fn drop_target(
     row: gpui::Stateful<gpui::Div>,
     model: &gpui::Entity<WindowShell>,
-    before: Option<PlaylistRowKey>,
-    after: bool,
+    target: QueueDrop,
     t: ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
+    let above = matches!(target, QueueDrop::Before(_));
     let line = move |style: gpui::StyleRefinement| {
-        if after {
-            style.border_b_2()
-        } else {
+        if above {
             style.border_t_2()
+        } else {
+            style.border_b_2()
         }
         .border_color(t.accent)
     };
-    let anchor = before.clone();
+    let anchor = target.clone();
 
     row.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| line(s))
         .drag_over::<QueueDrag>(move |s, _, _, _| line(s))
@@ -135,13 +135,11 @@ fn drop_target(
                     && this.app.privacy_epoch() == drag.epoch
                 {
                     match &drag.origin {
-                        DragOrigin::Catalog(row) => this.add_queue_items(
-                            QueueInput::Catalog(&drag.item, row),
-                            before.as_ref(),
-                            cx,
-                        ),
-                        DragOrigin::Queue(key) => {
-                            if this.app.move_queue_before(key, before.as_ref()) {
+                        DragOrigin::Catalog(item, row) => {
+                            this.add_queue_items(QueueInput::Catalog(item, row), &target, cx)
+                        }
+                        DragOrigin::Queue(key, _) => {
+                            if this.app.move_queue_to(key, &target) {
                                 this.clamp_playlist_focus();
                                 this.broadcast_queue_changed_now(Some(window), cx);
                                 this.notify_ui(cx);
@@ -196,6 +194,10 @@ fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
         PlaylistError::UnsupportedFormat => {
             loc.pick("不支持的播放列表格式", "Unsupported playlist format")
         }
+        PlaylistError::ProtectedDestination => loc.pick(
+            "此文件用于保存 Iris 用户数据，请换个文件名或目录。",
+            "Iris uses this file for profile data. Choose a different name or folder.",
+        ),
         PlaylistError::DestinationExists => loc.pick(
             "同名播放列表已存在。如需替换，请在保存时选中该文件。",
             "Playlist already exists. To replace it, select that file in the save dialog.",
@@ -250,7 +252,7 @@ impl WindowShell {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.app.privacy_epoch() == epoch {
-                    this.queue_paths(paths, None, cx);
+                    this.queue_paths(paths, QueueDrop::Append, cx);
                 }
             });
         })
@@ -260,18 +262,18 @@ impl WindowShell {
     pub(in crate::ui) fn queue_dropped_paths(
         &mut self,
         paths: &gpui::ExternalPaths,
-        before: Option<PlaylistRowKey>,
+        target: QueueDrop,
         cx: &mut Context<Self>,
     ) {
         if !self.has_active_modal() {
-            self.queue_paths(paths.paths().to_vec(), before, cx);
+            self.queue_paths(paths.paths().to_vec(), target, cx);
         }
     }
 
     fn queue_paths(
         &mut self,
         paths: Vec<std::path::PathBuf>,
-        before: Option<PlaylistRowKey>,
+        target: QueueDrop,
         cx: &mut Context<Self>,
     ) {
         let epoch = self.app.privacy_epoch();
@@ -282,7 +284,7 @@ impl WindowShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.app.privacy_epoch() == epoch {
-                    this.add_queue_items(QueueInput::Paths(items), before.as_ref(), cx);
+                    this.add_queue_items(QueueInput::Paths(items), &target, cx);
                 }
             });
         })
@@ -297,20 +299,26 @@ impl WindowShell {
         let Some(q) = QueueItem::from_catalog_item(item) else {
             return;
         };
-        self.add_queue_items(QueueInput::Catalog(&q, item.row_uri()), None, cx);
+        self.add_queue_items(
+            QueueInput::Catalog(&q, item.row_uri()),
+            &QueueDrop::Append,
+            cx,
+        );
     }
 
     fn add_queue_items(
         &mut self,
         input: QueueInput<'_>,
-        before: Option<&PlaylistRowKey>,
+        target: &QueueDrop,
         cx: &mut Context<Self>,
     ) {
         let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
-        if before.is_some_and(|key| !self.app.playlist_view().matches_row(key)) {
+        let view = self.app.playlist_view();
+        let Some(slot) = view.queue_drop_slot(target) else {
             return;
-        }
-        let anchor = before.map(PlaylistRowKey::uri);
+        };
+        let before = view.queue_key_at_slot(slot);
+        let anchor = before.as_ref().map(PlaylistRowKey::uri);
         let queue = self.catalog().queue();
         let queued = match &input {
             QueueInput::Catalog(item, _) => queue.position_of(&item.uri).is_some(),
@@ -420,13 +428,7 @@ impl WindowShell {
             }
         };
         if out.exported == 0 {
-            self.show_toast(
-                loc.pick(
-                    "当前队列无可导出的本地或直链项目",
-                    "No exportable local or direct URL items in queue",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::no_exportable_queue_items(loc), cx);
             return;
         }
         let msg = if out.skipped > 0 {
@@ -478,13 +480,7 @@ impl WindowShell {
             if !is_playlist_path(&path) {
                 let _ = this.update(cx, |this, cx| {
                     let loc = this.ui_locale();
-                    this.show_error_toast(
-                        loc.pick(
-                            "请选择 .m3u 或 .m3u8 本地播放列表文件",
-                            "Select a local .m3u or .m3u8 playlist file",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::choose_playlist(loc), cx);
                 });
                 return;
             }
@@ -507,26 +503,14 @@ impl WindowShell {
         let loc = self.ui_locale();
         let items = self.catalog().queue_items_snapshot();
         if items.is_empty() {
-            self.show_toast(
-                loc.pick(
-                    "播放队列为空，无可导出的项目",
-                    "Play queue is empty; nothing to export",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::no_queue_to_export(loc), cx);
             return;
         }
         if !items.iter().any(|item| {
             matches!(&item.uri, MediaUri::Local(_) | MediaUri::HttpUrl(_))
                 && item.uri.may_share_identity()
         }) {
-            self.show_toast(
-                loc.pick(
-                    "当前队列无可导出的本地或直链项目",
-                    "No exportable local or direct URL items in queue",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::no_exportable_queue_items(loc), cx);
             return;
         }
         let epoch = self.app.privacy_epoch();
@@ -545,10 +529,7 @@ impl WindowShell {
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
                         let loc = this.ui_locale();
-                        this.show_error_toast(
-                            loc.pick("无法打开保存文件对话框", "Could not open save file dialog"),
-                            cx,
-                        );
+                        this.show_error_toast(feedback::open_save_dialog_failed(loc), cx);
                     });
                     return;
                 }

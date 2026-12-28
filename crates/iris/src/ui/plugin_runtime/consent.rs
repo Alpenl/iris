@@ -9,6 +9,7 @@ use super::super::{
     views::model_listener,
 };
 use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::ui::kit::text_label;
 use gpui::{
     AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, PathPromptOptions,
     SharedString, Styled, Window, div, px,
@@ -193,12 +194,11 @@ fn render_origin_consent_body(
             surface_card(6., t)
                 .min_w(px(0.))
                 .border_color(t.danger)
-                .child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.danger)
-                        .child(loc.pick("明文传输警告", "Unencrypted HTTP Warning")),
-                )
+                .child(text_label(
+                    loc.pick("明文传输警告", "Unencrypted HTTP Warning"),
+                    t.text_xs,
+                    t.danger,
+                ))
                 .child(checkbox(
                     "host-origin-http-auth",
                     ctx.shell.plugins().insecure_auth(),
@@ -308,12 +308,7 @@ fn render_identity_inheritance_card(
         ))));
     }
     let archived = review.archived.as_ref()?;
-    let prev_digest: String = archived
-        .digest
-        .iter()
-        .take(8)
-        .map(|v| format!("{v:02x}"))
-        .collect();
+    let prev_digest = iris_core::text::hex_encode(&archived.digest[..8]);
     let archived_line = match loc {
         UiLocale::ZhHans => format!(
             "检测到此前删除 {} 时保留的登录凭据与设置（原包摘要前缀：{prev_digest}…）。默认创建新的独立存储身份。",
@@ -570,10 +565,13 @@ pub(in crate::ui) fn render_host_consent(
         let review = m.plugins().review_summary()?;
         render_package_review_body(&body_ctx, review)
     };
-    let cancel: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.cancel_host_consent(window, cx));
-    let submit: ModalCallback<WindowShell> =
-        Rc::new(|this, window, cx| this.approve_host_consent(window, cx));
+    let action = |run: fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>)| -> ModalCallback<WindowShell> {
+        Rc::new(move |this, window, cx| {
+            if this.plugins().active_consent_id() == Some(consent_id) {
+                run(this, window, cx);
+            }
+        })
+    };
     let viewport = window.viewport_size();
     let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
     let scrim_top = f32::from(scrim_top_px);
@@ -592,9 +590,10 @@ pub(in crate::ui) fn render_host_consent(
                 loc.pick("确认授权", "Approve")
             },
             body.into_any_element(),
-            cancel,
-            submit,
+            action(WindowShell::cancel_host_consent),
+            action(WindowShell::approve_host_consent),
         )
+        .with_session_key(consent_id)
         .with_submit_busy(busy),
         t,
         cx,
@@ -633,12 +632,7 @@ pub(in crate::ui) fn meta_field(
     vstack(2.)
         .w_full()
         .min_w(px(0.))
-        .child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(label),
-        )
+        .child(text_label(label, t.text_xs, t.text_dim))
         .child(hstack(0.).w_full().min_w(px(0.)).child(val_div))
 }
 

@@ -51,6 +51,24 @@ pub fn compute_photo_prefetch_plan(
     budget_bytes: u64,
     cached: &[CachedPhotoEntry],
 ) -> PhotoPrefetchPlan {
+    prefetch_plan(
+        generation,
+        |start| photo_uris.iter().skip(start),
+        filmstrip_index,
+        direction,
+        budget_bytes,
+        cached,
+    )
+}
+
+fn prefetch_plan<'a, I: ExactSizeIterator<Item = &'a MediaUri>>(
+    generation: u64,
+    photos_from: impl Fn(usize) -> I,
+    filmstrip_index: usize,
+    direction: isize,
+    budget_bytes: u64,
+    cached: &[CachedPhotoEntry],
+) -> PhotoPrefetchPlan {
     let mut cached_unique: Vec<&CachedPhotoEntry> = Vec::with_capacity(cached.len());
     let mut seen_cached = HashSet::with_capacity(cached.len());
     for entry in cached {
@@ -59,32 +77,28 @@ pub fn compute_photo_prefetch_plan(
         }
     }
 
+    let current = filmstrip_index.min(photos_from(0).len().saturating_sub(1));
+    let mut photos = photos_from(current.saturating_sub(1));
+    let prev = if current > 0 { photos.next() } else { None };
+    let mut candidates = [
+        (photos.next(), PhotoPrefetchRole::Current),
+        (photos.next(), PhotoPrefetchRole::Next),
+        (prev, PhotoPrefetchRole::Prev),
+    ];
+    if direction < 0 {
+        candidates.swap(1, 2);
+    }
     let mut targets = Vec::with_capacity(3);
-    if !photo_uris.is_empty() {
-        let cur_ix = filmstrip_index.min(photo_uris.len() - 1);
-        let mut candidates = Vec::with_capacity(3);
-        candidates.push((cur_ix, PhotoPrefetchRole::Current));
-        if cur_ix + 1 < photo_uris.len() {
-            candidates.push((cur_ix + 1, PhotoPrefetchRole::Next));
+    for (uri, role) in candidates {
+        let Some(uri) = uri else { continue };
+        if targets.iter().any(|t: &PhotoPrefetchSlot| &t.uri == uri) {
+            continue;
         }
-        if cur_ix > 0 {
-            candidates.push((cur_ix - 1, PhotoPrefetchRole::Prev));
-        }
-        if direction < 0 {
-            candidates[1..].reverse();
-        }
-        for (ix, role) in candidates {
-            let uri = &photo_uris[ix];
-            if targets.iter().any(|t: &PhotoPrefetchSlot| &t.uri == uri) {
-                continue;
-            }
-            let already_cached = seen_cached.contains(uri) && budget_bytes > 0;
-            targets.push(PhotoPrefetchSlot {
-                uri: uri.clone(),
-                role,
-                already_cached,
-            });
-        }
+        targets.push(PhotoPrefetchSlot {
+            uri: uri.clone(),
+            role,
+            already_cached: seen_cached.contains(uri) && budget_bytes > 0,
+        });
     }
 
     let mut total_bytes: u64 = cached_unique
@@ -140,9 +154,9 @@ impl CatalogController {
         budget_bytes: u64,
         cached: &[CachedPhotoEntry],
     ) -> PhotoPrefetchPlan {
-        compute_photo_prefetch_plan(
+        prefetch_plan(
             self.dir_generation(),
-            self.photo_uris(),
+            |start| self.photos_from(start),
             self.filmstrip_index(),
             direction,
             budget_bytes,

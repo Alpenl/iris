@@ -155,9 +155,7 @@ impl NetworkExecutor {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        if handle.cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(&handle.cancel)?;
         let busy = handle.busy.try_acquire()?;
         // Cancelling a read/write also closes its underlying response socket.
         context
@@ -266,9 +264,7 @@ impl Executor for NetworkExecutor {
                 let activity = self.0.activity.start();
                 Ok(Operation::blocking(move || {
                     let _activity = activity;
-                    if context.cancel.is_cancelled() {
-                        return Err(ErrorCode::Cancelled);
-                    }
+                    crate::check_cancelled(&context.cancel)?;
                     let result = grant.lookup_origin(&origin, kind)?;
                     Ok(IoOutcome::new(
                         serde_json::to_value(result).map_err(|_| ErrorCode::Internal)?,

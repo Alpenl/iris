@@ -29,6 +29,7 @@ pub(super) enum RowStatus {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TsvReadOutcome {
+    pub original: Option<fs_util::FileStamp>,
     pub needs_rewrite: bool,
     pub corrupt: bool,
 }
@@ -38,10 +39,12 @@ pub(super) fn read_tsv(
     path: &Path,
     row: impl FnMut(&str) -> RowStatus,
 ) -> io::Result<TsvReadOutcome> {
-    let Some(file) = fs_util::open_regular_file(path)? else {
+    let Some((file, original)) = fs_util::open_stamped_file(path)? else {
         return Ok(TsvReadOutcome::default());
     };
-    read_tsv_reader(file, row)
+    let mut outcome = read_tsv_reader(file, row)?;
+    outcome.original = Some(original);
+    Ok(outcome)
 }
 
 pub(super) fn read_tsv_reader<R: Read>(
@@ -66,7 +69,13 @@ pub(super) fn read_tsv_reader<R: Read>(
                 reader.skip_until(b'\n')?;
             }
         } else if let Ok(text) = std::str::from_utf8(&line) {
-            match row(text.trim_end_matches(['\r', '\n'])) {
+            // Consume one line ending only. A second CR is part of the row,
+            // not permission to strip control bytes from an opaque column.
+            let text = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(text);
+            match row(text) {
                 RowStatus::Ok => {}
                 RowStatus::NeedsRewrite => outcome.needs_rewrite = true,
                 RowStatus::Corrupt => outcome.corrupt = true,
@@ -78,17 +87,6 @@ pub(super) fn read_tsv_reader<R: Read>(
     Ok(outcome)
 }
 
-pub(super) fn canonical_hex_matches(raw: &str, key: &str) -> bool {
-    raw.len() == key.len() * 2
-        && raw
-            .as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(key.bytes())
-            .all(|(hex, byte)| *hex == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
-}
-
 pub(super) fn push_hex(bytes: &[u8], out: &mut String) {
     out.reserve(bytes.len() * 2);
     for &b in bytes {
@@ -97,44 +95,70 @@ pub(super) fn push_hex(bytes: &[u8], out: &mut String) {
     }
 }
 
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+// The low four bits are the nibble. Bit 4 records uppercase spelling;
+// 0xff poisons the entire row, even in a fixed-size coverage bitmap.
+const UPPER: u8 = 0x10;
+const NIBBLES: [u8; 256] = {
+    let mut digits = [0xff; 256];
+    let mut i = 0;
+    while i < HEX.len() {
+        digits[HEX[i] as usize] = i as u8;
+        if i >= 10 {
+            digits[HEX[i].to_ascii_uppercase() as usize] = i as u8 | UPPER;
+        }
+        i += 1;
     }
-}
+    digits
+};
 
-pub(super) fn decode_hex_bytes(hex_text: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    let raw = hex_text.as_bytes();
-    if raw.is_empty() || !raw.len().is_multiple_of(2) || raw.len() > max_bytes * 2 {
+/// Returns whether the source needs a lowercase rewrite.
+pub(super) fn decode_hex_into(raw: &str, out: &mut [u8]) -> Option<bool> {
+    if raw.len() != out.len() * 2 {
         return None;
     }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for &[hi, lo] in raw.as_chunks::<2>().0 {
-        out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+    let mut seen = 0;
+    for (byte, &[hi, lo]) in out.iter_mut().zip(raw.as_bytes().as_chunks::<2>().0) {
+        let hi = NIBBLES[hi as usize];
+        let lo = NIBBLES[lo as usize];
+        seen |= hi | lo;
+        *byte = (hi << 4) | (lo & 15);
     }
-    Some(out)
+    (seen != 0xff).then_some(seen & UPPER != 0)
 }
 
-/// Decodes a hex-encoded canonical URI or local path.
-pub(super) fn decode_any_media_uri(hex_text: &str) -> Option<MediaUri> {
-    let bytes = decode_hex_bytes(hex_text, MAX_RECORD_KEY)?;
-    if bytes.is_empty() || bytes.contains(&0) {
+pub(super) fn decode_hex_bytes(raw: &str, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
+    if raw.is_empty() || raw.len() > max_bytes * 2 {
         return None;
     }
-    if let Ok(s) = std::str::from_utf8(&bytes) {
-        return Some(MediaUri::parse(s));
+    let mut out = vec![0; raw.len() / 2];
+    let rewrite = decode_hex_into(raw, &mut out)?;
+    (!out.contains(&0)).then_some((out, rewrite))
+}
+
+/// Decode and validate the URI for both TSV formats. Keep the original
+/// allocation when it already holds the canonical record key.
+pub(super) fn decode_media_key(raw: &str) -> Option<(MediaUri, String, bool)> {
+    let (bytes, mut rewrite) = decode_hex_bytes(raw, MAX_RECORD_KEY)?;
+    let (uri, source) = match String::from_utf8(bytes) {
+        Ok(text) => (MediaUri::parse(&text), Some(text)),
+        #[cfg(unix)]
+        Err(err) => {
+            use std::os::unix::ffi::OsStringExt;
+            let path = std::ffi::OsString::from_vec(err.into_bytes()).into();
+            (MediaUri::Local(path), None)
+        }
+        #[cfg(not(unix))]
+        Err(_) => return None,
+    };
+    let key = uri.with_uri_str(|key| match source {
+        Some(raw) if raw == key => raw,
+        _ => {
+            rewrite = true;
+            key.to_owned()
+        }
+    });
+    if key.is_empty() || key.len() > MAX_RECORD_KEY || uri.has_forbidden_non_local_char() {
+        return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Some(MediaUri::Local(std::ffi::OsString::from_vec(bytes).into()))
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    Some((uri, key, rewrite))
 }

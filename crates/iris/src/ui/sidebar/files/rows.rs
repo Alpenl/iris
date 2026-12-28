@@ -2,14 +2,16 @@
 //! subfolders, media items with thumbnails/badges/actions/favorite stars, and `LoadMore`.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, ClickEvent, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, svg,
 };
-use iris_api::v2::source::SourceEntry;
-use iris_app::{ActiveSource, DirRow, UiLocale};
+use iris_api::v2::{Id, source::SourceEntry};
+use iris_app::catalog::CatalogItemKey;
+use iris_app::{DirRow, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
@@ -22,21 +24,25 @@ use crate::ui::WindowShell;
 use crate::ui::context_menu::ContextTarget;
 use crate::ui::kit::IconSize;
 use crate::ui::kit::list_row::{
-    FolderCover, FolderRowSpec, MediaRowSpec, folder_row, media_row, media_row_id, row_action_icon,
+    FolderCover, FolderRowSpec, MediaRowSpec, folder_row, media_row, row_action_icon,
     with_kb_focus_ring,
 };
-use crate::ui::kit::{Button, badge_pill, ellipsis_text, hstack, icon, stable_element_id, tip};
+use crate::ui::kit::{
+    Button, badge_pill, ellipsis_text, hstack, icon, stable_element_id, stable_ui_hash, text_label,
+    tip,
+};
 use crate::ui::views::model_listener;
 
 const ENTRY_ACTION_BTN_SIZE: f32 = 20.;
+const ENTRY_ACTION_LIMIT: usize = 3;
 const LOAD_MORE_PAD_X: f32 = 10.;
 const LOAD_MORE_GAP: f32 = 6.;
 
 pub(super) struct DirRowCtx {
+    pub(super) generation: u64,
     pub(super) current_row: Option<usize>,
+    pub(super) view: Option<Id>,
     pub(super) focused_ix: Option<usize>,
-    pub(super) plugin_loading: bool,
-    pub(super) plugin_has_error: bool,
     pub(super) density: SidebarRowDensity,
     pub(super) row_h: f32,
     pub(super) loc: UiLocale,
@@ -47,272 +53,155 @@ pub(super) fn item_meta_with_description(
     item: &CatalogItem,
     description: Option<&str>,
 ) -> Option<SharedString> {
-    let sub = item
-        .subtitle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| description.map(str::trim).filter(|s| !s.is_empty()));
+    let sub = entry_text(item.subtitle.as_deref()).or_else(|| entry_text(description));
     let dur = item
         .duration
         .filter(|d| d.is_finite() && *d > 0.)
         .map(format_time);
     match (sub, dur) {
         (Some(sub), Some(dur)) => Some(format!("{sub} · {dur}").into()),
-        (Some(sub), None) => Some(sub.to_owned().into()),
+        (Some(sub), None) => Some(sub.into()),
         (None, Some(dur)) => Some(dur.into()),
         (None, None) => None,
     }
 }
 
-#[cfg(test)]
-pub(super) fn item_meta(item: &CatalogItem) -> Option<SharedString> {
-    item_meta_with_description(item, None)
+fn entry_text(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn source_entry<'a>(m: &'a WindowShell, uri: &MediaUri) -> Option<&'a SourceEntry> {
-    let MediaUri::Plugin {
-        plugin_id,
-        source_id,
-        entry_id,
-    } = uri
-    else {
-        return None;
-    };
-    m.plugins()
-        .source_entry_for_plugin(plugin_id, source_id, entry_id)
+/// Pointer callbacks also expire when navigation supersedes the rendered view.
+pub(super) struct RowTarget {
+    id: u64,
+    generation: u64,
+    item: CatalogItemKey,
 }
 
-/// Stable identity for an action nested inside a virtualized directory row.
-/// GPUI keeps pointer state by `ElementId`, so an index-based action id can
-/// route a delayed click to a different item after sorting or filtering.
-pub(super) fn directory_action_id(
-    prefix: &'static str,
-    uri: &MediaUri,
-    action_id: &str,
-) -> ElementId {
-    stable_element_id(prefix, (uri, action_id))
-}
-
-pub(super) fn directory_row_present(rows: &[DirRow], uri: &MediaUri) -> bool {
-    rows.iter()
-        .any(|row| matches!(row, DirRow::Item(item) if item.row_uri() == uri))
-}
-
-fn parent_row_id(
-    parent_local: Option<&PathBuf>,
-    parent_plugin: Option<&(String, String, Option<String>)>,
-) -> ElementId {
-    if let Some(path) = parent_local {
-        return media_row_id("dir-up", &MediaUri::Local(path.clone()));
+impl RowTarget {
+    pub(super) fn new(item: &CatalogItem, generation: u64) -> Rc<Self> {
+        // GPUI retains pending presses by ID. Aliases can share a playback URI,
+        // and a refresh can reuse a row for a different target.
+        Rc::new(Self {
+            id: stable_ui_hash((generation, &item.uri, &item.source_row, item.media_kind())),
+            generation,
+            item: CatalogItemKey::new(item),
+        })
     }
-    if let Some((plugin_id, source_id, folder_id)) = parent_plugin {
-        return media_row_id(
-            "dir-up",
-            &MediaUri::Plugin {
-                plugin_id: plugin_id.clone(),
-                source_id: source_id.clone(),
-                entry_id: folder_id.clone().unwrap_or_default(),
-            },
-        );
+
+    fn resolve<'a>(&self, model: &'a WindowShell) -> Option<&'a CatalogItem> {
+        let catalog = model.catalog();
+        if self.generation != catalog.dir_generation() {
+            return None;
+        }
+        self.item.resolve(catalog).map(|(_, item)| item)
     }
-    // `DirRow::Up` always carries one parent, but keep the fallback stable if
-    // a future source introduces an empty parent row.
-    "dir-up-empty".into()
-}
 
-fn load_more_row_id(
-    plugin_id: &str,
-    source_id: &str,
-    folder_id: Option<&str>,
-    next_page: &str,
-) -> ElementId {
-    stable_element_id("dir-more", (plugin_id, source_id, folder_id, next_page))
-}
+    pub(super) fn action_id(
+        &self,
+        prefix: &'static str,
+        view: Option<Id>,
+        action: &str,
+    ) -> ElementId {
+        stable_element_id(prefix, (self.id, view.map(|id| id.0), action))
+    }
 
-fn entry_text(text: Option<&str>) -> Option<String> {
-    text.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    fn live_entry<'a>(
+        &self,
+        m: &'a WindowShell,
+        view: Id,
+    ) -> Option<(&'a CatalogItem, &'a SourceEntry)> {
+        if m.plugins().live_browse_view(m.catalog().visible_source()?) != Some(view) {
+            return None;
+        }
+        let item = self.resolve(m)?;
+        let entry = m
+            .plugins()
+            .source_entry_for_target(item.row_uri(), &item.uri)?;
+        Some((item, entry))
+    }
+
+    fn open(
+        self: Rc<Self>,
+        model: &Entity<WindowShell>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        model_listener(model, move |this, _, _, cx| {
+            if let Some(current) = self.resolve(this).cloned() {
+                this.catalog_ui.sidebar_kb_active = false;
+                this.activate_directory_item(current, cx);
+            }
+        })
+    }
+
+    fn menu(
+        self: Rc<Self>,
+        model: &Entity<WindowShell>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+            let Some(item) = self.resolve(this) else {
+                return;
+            };
+            let (catalog_row, folder_id) = match &item.kind {
+                CatalogItemKind::Folder { folder_id } => (None, folder_id.clone()),
+                CatalogItemKind::Media(_) => (Some(Box::new(item.row_uri().clone())), None),
+            };
+            let target = ContextTarget::Media {
+                uri: item.uri.clone(),
+                catalog_row,
+                title: item.name.clone(),
+                kind: item.media_kind(),
+                folder_id,
+            };
+            this.open_context_menu_at(ev.position, target, w, cx);
+        })
+    }
 }
 
 fn entry_action_buttons(
     model: &Entity<WindowShell>,
-    id_prefix: &'static str,
-    uri: &MediaUri,
-    m: &WindowShell,
+    target: &Rc<RowTarget>,
     entry: Option<&SourceEntry>,
-    t: ThemeTokens,
-) -> Vec<AnyElement> {
-    let MediaUri::Plugin {
-        plugin_id,
-        source_id,
-        entry_id,
-    } = uri
-    else {
-        return Vec::new();
-    };
-    let Some(entry) = entry else {
-        return Vec::new();
-    };
-    let folder_id = match m.catalog().active_source() {
-        ActiveSource::Plugin(ps) => ps.folder_id.as_ref(),
-        ActiveSource::Local | ActiveSource::Archive => None,
-    };
-    entry
-        .actions
-        .iter()
-        .take(3)
-        .map(|action| {
-            let pid = plugin_id.clone();
-            let sid = source_id.clone();
-            let eid = entry_id.clone();
-            let fid = folder_id.cloned();
-            let aid = action.id.clone();
-            let row_uri = uri.clone();
-            let svg_path = action
-                .icon
-                .as_deref()
-                .and_then(custom_icon_path)
-                .unwrap_or_else(|| icon_path(Icon::Command));
-            div()
-                .id(directory_action_id(id_prefix, uri, &action.id))
-                .size(px(ENTRY_ACTION_BTN_SIZE))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .hover(|s| s.bg(t.panel))
-                .tooltip(tip(action.label.clone(), None))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    if !directory_row_present(this.catalog().rows(), &row_uri) {
-                        return;
-                    }
-                    this.invoke_plugin_source_entry_action(
-                        &pid,
-                        &sid,
-                        fid.clone(),
-                        &eid,
-                        &aid,
-                        w,
-                        cx,
-                    );
-                }))
-                .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
-                .into_any_element()
-        })
-        .collect()
-}
-
-/// Right-click handler that opens the media context menu for one catalog row.
-fn context_menu_listener(
-    model: &Entity<WindowShell>,
-    uri: MediaUri,
-    catalog_row: Option<Box<MediaUri>>,
-    title: String,
-    kind: Option<Kind>,
-    folder_id: Option<String>,
-) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-        this.open_context_menu_at(
-            ev.position,
-            ContextTarget::Media {
-                uri: uri.clone(),
-                catalog_row: catalog_row.clone(),
-                title: title.clone(),
-                kind,
-                folder_id: folder_id.clone(),
-            },
-            w,
-            cx,
-        );
-    })
-}
-
-/// Folder row; pushes the item's URI onto `missing_thumbs` when its plugin cover must be fetched.
-fn folder_item_row(
-    model: &Entity<WindowShell>,
-    ix: usize,
-    item: CatalogItem,
     ctx: &DirRowCtx,
-    missing_thumbs: &mut Vec<MediaUri>,
-    cx: &App,
-) -> AnyElement {
+) -> Vec<AnyElement> {
+    let Some((view, entry)) = ctx.view.zip(entry) else {
+        return Vec::new();
+    };
     let t = ctx.t;
-    let loc = ctx.loc;
-    let density = ctx.density;
-    let title = item.name.clone();
-    let fid_menu = match &item.kind {
-        CatalogItemKind::Folder { folder_id } => folder_id.clone(),
-        CatalogItemKind::Media(_) => None,
-    };
-    let m = model.read(cx);
-    let entry = source_entry(m, item.row_uri());
-    let cover = if entry.is_some_and(|e| e.thumbnail.is_some()) {
-        match m.cached_plugin_thumbnail(item.row_uri()) {
-            Some(image) => FolderCover::Ready(image),
-            None => {
-                if m.needs_plugin_thumbnail(item.row_uri()) {
-                    missing_thumbs.push(item.row_uri().clone());
-                }
-                FolderCover::Loading
-            }
-        }
-    } else {
-        FolderCover::None
-    };
-    let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
-    let archive_badge = match &item.uri {
-        MediaUri::Local(path) if iris_core::archive::is_archive(path) => {
-            Some(crate::ui::archive_extension_badge(path).to_owned())
-        }
-        _ => None,
-    };
-    let entry_badge = entry
-        .and_then(|e| entry_text(e.badge.as_deref()))
-        .or(archive_badge);
-    let sub = item
-        .subtitle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(entry_desc.as_deref())
-        .map(|s| SharedString::from(s.to_owned()));
-    let badge_el = entry_badge.map(|b| badge_pill(b, false, t, cx).into_any_element());
-    let play_btn = if entry.is_some_and(|e| e.playable_folder)
-        && let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = &item.uri
-    {
-        let pid = plugin_id.clone();
-        let sid = source_id.clone();
-        let eid = entry_id.clone();
-        let play_title = title.clone();
-        let play_uri = item.uri.clone();
-        Some(
+    let play_folder = entry.kind == iris_api::SourceEntryKind::Folder && entry.is_playable();
+    let actions = entry.actions.iter().take(ENTRY_ACTION_LIMIT);
+    let mut buttons = Vec::with_capacity(actions.len() + usize::from(play_folder));
+    if play_folder {
+        let target = target.clone();
+        buttons.push(
             row_action_icon(
-                directory_action_id("dir-folder-play", &item.uri, "play"),
+                target.action_id("dir-folder-play", Some(view), "play"),
                 Icon::Play,
                 false,
                 true,
                 t,
             )
-            .tooltip(tip(loc.pick("播放文件夹", "Play Folder"), None))
+            .tooltip(tip(ctx.loc.pick("播放文件夹", "Play Folder"), None))
             .on_click(model_listener(model, move |this, _, _, cx| {
-                if !directory_row_present(this.catalog().rows(), &play_uri) {
+                let Some((current, entry)) = target.live_entry(this, view) else {
+                    return;
+                };
+                if entry.kind != iris_api::SourceEntryKind::Folder || !entry.is_playable() {
                     return;
                 }
+                let MediaUri::Plugin {
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                } = &target.item.uri
+                else {
+                    return;
+                };
+                let title = current.name.clone();
                 this.open_plugin_item(
                     iris_app::ResolveEntryParams {
-                        plugin_id: &pid,
-                        source_id: &sid,
-                        entry_id: &eid,
-                        title: Some(play_title.clone()),
+                        plugin_id,
+                        source_id,
+                        entry_id,
+                        title: Some(title),
                         variant: None,
                     },
                     None,
@@ -322,90 +211,95 @@ fn folder_item_row(
                 this.dismiss_floating_sidebar_if_open(cx);
             }))
             .into_any_element(),
-        )
-    } else {
-        None
-    };
-    let actions = play_btn
-        .into_iter()
-        .chain(entry_action_buttons(
-            model,
-            "dir-folder-act",
-            item.row_uri(),
-            m,
-            entry,
-            t,
-        ))
-        .collect();
-    let on_menu =
-        context_menu_listener(model, item.uri.clone(), None, title.clone(), None, fid_menu);
-    let row_uri = item.uri.clone();
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let cover_id = match &cover {
-        FolderCover::Ready(image) => Some(image.id.0),
-        FolderCover::None | FolderCover::Loading => None,
-    };
-    let spec = FolderRowSpec {
-        is_up: false,
-        title: title.into(),
-        subtitle: sub,
-        cover,
-        badge: badge_el,
-        actions,
-        kb_focused: ctx.focused_ix == Some(ix),
-        density,
-    };
-    let row = folder_row(media_row_id("dir-folder", &item.uri), spec, t, cx);
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let row = with_cover_probe(row, m, ix, cover_id);
-    row.when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
-        .when(density.is_comfortable(), |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_faint)
-                    .child("›"),
-            )
-        })
-        .on_mouse_down(MouseButton::Right, on_menu)
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            if !directory_row_present(this.catalog().rows(), &row_uri) {
-                return;
-            }
-            this.catalog_ui.sidebar_kb_active = false;
-            this.catalog_ui.dir_focus_index = None;
-            this.open_catalog_item(item.clone(), cx);
-        }))
-        .into_any_element()
+        );
+    }
+    for action in actions {
+        let target = target.clone();
+        let aid = SharedString::from(&action.id);
+        let svg_path = action
+            .icon
+            .as_deref()
+            .and_then(custom_icon_path)
+            .unwrap_or_else(|| icon_path(Icon::Command));
+        buttons.push(
+            div()
+                .id(target.action_id("dir-entry-act", Some(view), &aid))
+                .size(px(ENTRY_ACTION_BTN_SIZE))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(t.radius_sm)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.panel))
+                .tooltip(tip(&action.label, None))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    let Some((_, entry)) = target.live_entry(this, view) else {
+                        return;
+                    };
+                    if !entry
+                        .actions
+                        .iter()
+                        .take(ENTRY_ACTION_LIMIT)
+                        .any(|a| a.id == aid.as_str())
+                    {
+                        return;
+                    }
+                    let Some(source) = this.catalog().visible_plugin_source() else {
+                        return;
+                    };
+                    let MediaUri::Plugin {
+                        plugin_id,
+                        source_id,
+                        ..
+                    } = &target.item.uri
+                    else {
+                        return;
+                    };
+                    let entry_id = entry.id.clone();
+                    this.invoke_plugin_source_entry_action(
+                        plugin_id,
+                        source_id,
+                        source.folder_id.clone(),
+                        &entry_id,
+                        &aid,
+                        w,
+                        cx,
+                    );
+                }))
+                .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
+                .into_any_element(),
+        );
+    }
+    buttons
 }
 
 fn favorite_star(
     model: &Entity<WindowShell>,
-    item: &CatalogItem,
+    target: Rc<RowTarget>,
     is_fav: bool,
     t: ThemeTokens,
 ) -> AnyElement {
-    let row = item.row_uri().clone();
-    let uri = item.uri.clone();
     let glyph = if is_fav { Icon::StarFill } else { Icon::Star };
     row_action_icon(
-        directory_action_id("dir-fav", &row, "favorite"),
+        target.action_id(
+            "dir-fav",
+            None,
+            if is_fav { "unfavorite" } else { "favorite" },
+        ),
         glyph,
         is_fav,
         false,
         t,
     )
     .on_click(model_listener(model, move |this, _, _, cx| {
-        if !this
-            .catalog()
-            .items()
-            .iter()
-            .any(|item| item.row_uri() == &row && item.uri == uri)
+        if target.resolve(this).is_none()
+            || this.catalog().store().is_favorite(&target.item.uri) != is_fav
         {
             return;
         }
-        this.app.toggle_favorite(&uri);
+        this.app.toggle_favorite(&target.item.uri);
         let wid = this.window_id;
         cx.defer(move |cx| {
             crate::ui::window_manager::WindowManager::broadcast_store_sync(wid, cx);
@@ -447,109 +341,128 @@ fn with_cover_probe(
     })
 }
 
-/// Media row; pushes the item's URI onto `missing_thumbs` when a plugin thumbnail must be fetched,
-/// or onto `missing_local_video_thumbs` when a local video thumbnail should be extracted.
-fn media_item_row(
+/// A folder and a media row share the same directory identity, metadata and
+/// thumbnail request. Only media rows can be dragged to the queue.
+fn item_row(
     model: &Entity<WindowShell>,
     ix: usize,
-    item: CatalogItem,
+    item: &CatalogItem,
     ctx: &DirRowCtx,
     missing_thumbs: &mut Vec<MediaUri>,
     missing_local_video_thumbs: &mut Vec<PathBuf>,
     cx: &App,
 ) -> AnyElement {
     let m = model.read(cx);
-    let kind = item.media_kind().unwrap_or(Kind::Video);
-    let thumbnail = match &item.uri {
-        MediaUri::Local(path) if kind == Kind::Video => {
-            if iris_core::library::is_slow_network_path(path) {
-                None
-            } else {
-                let thumb = m.cached_local_video_thumbnail(path);
-                if thumb.is_none() && m.needs_local_video_thumbnail(path) {
-                    missing_local_video_thumbs.push(path.clone());
-                }
-                thumb
+    let t = ctx.t;
+    let target = RowTarget::new(item, ctx.generation);
+    let entry = m
+        .plugins()
+        .source_entry_for_target(item.row_uri(), &item.uri);
+    let description = entry.and_then(|e| entry_text(e.description.as_deref()));
+    let badge = entry
+        .and_then(|e| entry_text(e.badge.as_deref()))
+        .or_else(|| match &item.uri {
+            MediaUri::Local(path) if item.is_folder() && iris_core::archive::is_archive(path) => {
+                Some(crate::ui::archive_extension_badge(path))
             }
+            _ => None,
+        })
+        .map(|label| badge_pill(label, false, t, cx).into_any_element());
+    let actions = entry_action_buttons(model, &target, entry, ctx);
+    let folder_cover = item.is_folder() && entry.is_some_and(|e| e.thumbnail.is_some());
+    let thumbnail = match &item.uri {
+        MediaUri::Local(path)
+            if item.media_kind() == Some(Kind::Video)
+                && !iris_core::library::is_slow_network_path(path) =>
+        {
+            let thumb = m.cached_local_video_thumbnail(path);
+            if thumb.is_none() && m.needs_local_video_thumbnail(path) {
+                missing_local_video_thumbs.push(path.clone());
+            }
+            thumb
         }
-        _ => {
+        MediaUri::Plugin { .. } if !item.is_folder() || folder_cover => {
             let thumb = m.cached_plugin_thumbnail(item.row_uri());
             if thumb.is_none() && m.needs_plugin_thumbnail(item.row_uri()) {
                 missing_thumbs.push(item.row_uri().clone());
             }
             thumb
         }
-    };
-    let store = m.catalog().store();
-    let entry = source_entry(m, item.row_uri());
-    let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
-    let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
-    let star_btn = favorite_star(model, &item, store.is_favorite(&item.uri), ctx.t);
-    let badge_el = entry_badge.map(|b| badge_pill(b, false, ctx.t, cx).into_any_element());
-    let action_btns = entry_action_buttons(model, "dir-media-act", item.row_uri(), m, entry, ctx.t);
-    let trailing = if badge_el.is_none() && action_btns.is_empty() {
-        star_btn
-    } else {
-        hstack(SPACE_XS)
-            .flex_none()
-            .children(badge_el)
-            .children(action_btns)
-            .child(star_btn)
-            .into_any_element()
+        _ => None,
     };
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    let cover = thumbnail.as_ref().map(|image| image.id.0);
-    let spec = MediaRowSpec {
-        thumbnail,
-        kind,
-        title: item.name.clone().into(),
-        meta: item_meta_with_description(&item, entry_desc.as_deref()),
-        is_current: ctx.current_row == Some(ix),
-        kb_focused: ctx.focused_ix == Some(ix),
-        is_live: item.is_live,
-        progress: store
-            .progress_ratio(&item.uri)
-            .or_else(|| entry.and_then(|e| e.watched_ratio)),
-        trailing: Some(trailing),
-        density: ctx.density,
-    };
-    let on_menu = context_menu_listener(
-        model,
-        item.uri.clone(),
-        Some(Box::new(item.row_uri().clone())),
-        item.name.clone(),
-        Some(kind),
-        None,
-    );
-    let row = media_row(media_row_id("dir-media", item.row_uri()), spec, ctx.t, cx);
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    let row = with_cover_probe(row, m, ix, cover);
-    row.when_some(
-        iris_core::catalog::QueueItem::from_catalog_item(&item),
-        |row, q| super::super::queue::draggable(row, q, item.row_uri(), m),
-    )
-    .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
-    .on_mouse_down(MouseButton::Right, on_menu)
-    .on_click(model_listener(model, move |this, _, _, cx| {
-        if !this
-            .catalog()
-            .items()
-            .iter()
-            .any(|current| current.row_uri() == item.row_uri() && current.uri == item.uri)
-        {
-            return;
+    let cover_id = thumbnail.as_ref().map(|image| image.id.0);
+    let title = SharedString::from(&item.name);
+    let kb_focused = ctx.focused_ix == Some(ix);
+    let density = ctx.density;
+    let row = match item.kind {
+        CatalogItemKind::Folder { .. } => {
+            let cover = match thumbnail {
+                Some(image) => FolderCover::Ready(image),
+                None if folder_cover => FolderCover::Loading,
+                None => FolderCover::None,
+            };
+            let spec = FolderRowSpec {
+                is_up: false,
+                title,
+                subtitle: entry_text(item.subtitle.as_deref())
+                    .or(description)
+                    .map(SharedString::from),
+                cover,
+                badge,
+                actions,
+                kb_focused,
+                density,
+            };
+            folder_row(("dir-folder", target.id), spec, t, cx).when(density.is_comfortable(), |d| {
+                d.child(text_label("›", t.text_sm, t.text_faint).flex_none())
+            })
         }
-        this.catalog_ui.sidebar_kb_active = false;
-        this.open_catalog_item(item.clone(), cx);
-        this.dismiss_floating_sidebar_if_open(cx);
-    }))
-    .into_any_element()
+        CatalogItemKind::Media(kind) => {
+            let store = m.catalog().store();
+            let star = favorite_star(model, target.clone(), store.is_favorite(&item.uri), t);
+            let trailing = if badge.is_none() && actions.is_empty() {
+                star
+            } else {
+                hstack(SPACE_XS)
+                    .flex_none()
+                    .children(badge)
+                    .children(actions)
+                    .child(star)
+                    .into_any_element()
+            };
+            let spec = MediaRowSpec {
+                thumbnail,
+                kind,
+                title,
+                meta: item_meta_with_description(item, description),
+                is_current: ctx.current_row == Some(ix),
+                kb_focused,
+                is_live: item.is_live,
+                progress: store
+                    .progress_ratio(&item.uri)
+                    .or_else(|| entry.and_then(|e| e.watched_ratio)),
+                trailing: Some(trailing),
+                density,
+            };
+            media_row(("dir-media", target.id), spec, t, cx).when_some(
+                iris_core::catalog::QueueItem::from_catalog_item(item),
+                |row, q| super::super::queue::draggable(row, q, item.row_uri(), m),
+            )
+        }
+    };
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let row = with_cover_probe(row, m, ix, cover_id);
+    row.when_some(description, |d, desc| d.tooltip(tip(desc, None)))
+        .on_mouse_down(MouseButton::Right, target.clone().menu(model))
+        .on_click(target.open(model))
+        .into_any_element()
 }
 
 pub(super) fn render_dir_row(
     model: &Entity<WindowShell>,
     ix: usize,
-    row: DirRow,
+    row: DirRow<'_>,
     ctx: &DirRowCtx,
     missing_thumbs: &mut Vec<MediaUri>,
     missing_local_video_thumbs: &mut Vec<PathBuf>,
@@ -557,15 +470,10 @@ pub(super) fn render_dir_row(
 ) -> AnyElement {
     let kb_focused = ctx.focused_ix == Some(ix);
     match row {
-        DirRow::Up {
-            parent_local,
-            parent_plugin,
-        } => {
-            let expected = DirRow::Up {
-                parent_local: parent_local.clone(),
-                parent_plugin: parent_plugin.clone(),
-            };
-            let row_id = parent_row_id(parent_local.as_ref(), parent_plugin.as_ref());
+        DirRow::Up(parent) => {
+            let row_id = stable_element_id("dir-up", (ctx.generation, parent));
+            let expected = parent.clone();
+            let generation = ctx.generation;
             folder_row(
                 row_id,
                 FolderRowSpec {
@@ -582,35 +490,25 @@ pub(super) fn render_dir_row(
                 cx,
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.catalog().rows().first() != Some(&expected) {
-                    return;
-                }
-                this.catalog_ui.sidebar_kb_active = false;
-                this.catalog_ui.dir_focus_index = None;
-                if let Some(p) = &parent_local {
-                    this.clear_search_on_navigation();
-                    this.open_path(p, cx);
-                } else if let Some((pid, sid, fid)) = &parent_plugin {
-                    this.browse_plugin_source(pid, sid, fid.clone(), None, None, cx);
+                if this.catalog().dir_generation() == generation
+                    && this.catalog().row_at(0) == Some(DirRow::Up(&expected))
+                {
+                    this.catalog_ui.sidebar_kb_active = false;
+                    this.open_directory_parent(&expected, cx);
                 }
             }))
             .into_any_element()
         }
-        DirRow::LoadMore {
-            plugin_id,
-            source_id,
-            folder_id,
-            next_page,
-        } => {
-            let expected = DirRow::LoadMore {
-                plugin_id: plugin_id.clone(),
-                source_id: source_id.clone(),
-                folder_id: folder_id.clone(),
-                next_page: next_page.clone(),
-            };
+        DirRow::LoadMore(page) => {
+            let expected = page.clone();
+            let generation = ctx.generation;
             let t = ctx.t;
-            let loading = ctx.plugin_loading;
-            let has_error = ctx.plugin_has_error;
+            let (loading, error) = model
+                .read(cx)
+                .catalog()
+                .visible_plugin_source()
+                .map_or((false, None), |ps| (ps.loading, ps.error.as_ref()));
+            let has_error = error.is_some();
             let label = if loading {
                 ctx.loc.pick("正在加载更多…", "Loading more…")
             } else if has_error {
@@ -628,7 +526,7 @@ pub(super) fn render_dir_row(
             };
             let hover_text_col = if has_error { t.danger } else { t.text };
             let row = Button::surface(
-                load_more_row_id(&plugin_id, &source_id, folder_id.as_deref(), &next_page),
+                stable_element_id("dir-more", (generation, page)),
                 (!kb_focused).then(|| {
                     gpui::StyleRefinement::default()
                         .bg(t.hover)
@@ -648,6 +546,7 @@ pub(super) fn render_dir_row(
             .rounded(t.radius_sm)
             .text_color(text_col)
             .busy_with_tip(loading, label)
+            .when_some(error, |d, err| d.tooltip(tip(&err.message, None)))
             .child(icon(
                 Icon::Refresh,
                 IconSize::Sm,
@@ -658,31 +557,13 @@ pub(super) fn render_dir_row(
             with_kb_focus_ring(row, kb_focused, t).on_click(model_listener(
                 model,
                 move |this, _, _, cx| {
-                    if this.catalog().rows().last() != Some(&expected) {
-                        return;
+                    if this.catalog().dir_generation() == generation {
+                        this.load_catalog_page(&expected, cx);
                     }
-                    if matches!(
-                        this.catalog().active_source(),
-                        ActiveSource::Plugin(ps) if ps.loading
-                    ) {
-                        return;
-                    }
-                    this.catalog_ui.auto_load_more_key = None;
-                    this.browse_plugin_source(
-                        &plugin_id,
-                        &source_id,
-                        folder_id.clone(),
-                        Some(next_page.clone()),
-                        None,
-                        cx,
-                    );
                 },
             ))
         }
-        DirRow::Item(item) if item.is_folder() => {
-            folder_item_row(model, ix, item, ctx, missing_thumbs, cx)
-        }
-        DirRow::Item(item) => media_item_row(
+        DirRow::Item(item) => item_row(
             model,
             ix,
             item,

@@ -14,7 +14,6 @@ use iris_core::player::format_time;
 use iris_core::settings::DockStyle;
 
 use super::super::WindowShell;
-use super::super::actions::{ToggleFavorite, ToggleFullscreen, ToggleInfo};
 use super::super::kit::{Button, icon, icon_on_ghost, tip};
 use super::super::plugin_ui::{
     MAX_VISIBLE_STATUS_BADGES, visible_status_badge_limit, visible_toolbar_limit,
@@ -190,144 +189,73 @@ impl DockVisibility {
             0.
         };
         let floating = style == DockStyle::Floating;
-        // Keep compact spacing/readout tied to true geometric width so `HH:MM:SS` docks stay
-        // unclipped across the non-compact transition while wide `Floating` capsules keep
-        // normal spacing and volume readout, and reclaim unused plugin/variant budget (`w`).
+        // Reserve room for HH:MM:SS before reclaiming unused plugin and stream slots.
         let compact = raw_w < 680.;
-        let w = if raw_w >= 460. {
+        let available_w = if raw_w >= 460. {
             raw_w + slots.reclaimed_width_for_kind(kind)
         } else {
             raw_w
         };
-        let (show_frame_step, show_idle_ab_loop, w_sec) = match kind {
+        let (show_frame_step, show_idle_ab_loop, secondary_w) = match kind {
             Kind::Video => {
-                let show = precision_controls && raw_w >= 620. && w >= 792.;
+                let show = precision_controls && raw_w >= 620. && available_w >= 792.;
                 let cost = if show { 112. } else { 0. };
-                (show, show, (w - cost).max(0.))
+                (show, show, (available_w - cost).max(0.))
             }
             Kind::Audio => {
-                let show_ab = precision_controls && raw_w >= 560. && w >= 682.;
+                let show_ab = precision_controls && raw_w >= 560. && available_w >= 682.;
                 let cost = if show_ab { 42. } else { 0. };
-                (false, show_ab, (w - cost).max(0.))
+                (false, show_ab, (available_w - cost).max(0.))
             }
-            Kind::Photo => (false, false, w),
+            Kind::Photo => (false, false, available_w),
         };
+
         // Gate plugin toolbar/status strictly on true geometric width (`raw_w`) so empty slots
         // never self-bootstrap plugin buttons onto a narrow dock and clip `More`/`Fullscreen`.
-        let (show_plugin_status, show_plugin_toolbar) = match kind {
-            Kind::Video => (
-                if show_frame_step {
-                    raw_w >= 880.
-                } else if floating {
-                    raw_w >= 660.
-                } else {
-                    raw_w >= 760.
-                },
-                if floating {
-                    raw_w >= 540.
-                } else {
-                    raw_w >= 620.
-                },
-            ),
-            Kind::Audio => (
-                if floating {
-                    raw_w >= 640.
-                } else {
-                    raw_w >= 720.
-                },
-                if floating {
-                    raw_w >= 520.
-                } else {
-                    raw_w >= 580.
-                },
-            ),
-            Kind::Photo => (
-                if floating {
-                    raw_w >= 660.
-                } else {
-                    raw_w >= 780.
-                },
-                if floating {
-                    raw_w >= 520.
-                } else {
-                    raw_w >= 560.
-                },
-            ),
+        let (status_min, toolbar_min) = match (kind, floating) {
+            (Kind::Video, true) => (660., 540.),
+            (Kind::Video, false) => (760., 620.),
+            (Kind::Audio, true) => (640., 520.),
+            (Kind::Audio, false) => (720., 580.),
+            (Kind::Photo, true) => (660., 520.),
+            (Kind::Photo, false) => (780., 560.),
         };
-        let status_inline =
-            show_plugin_status.then(|| slots.status_badges.min(visible_status_badge_limit(raw_w)));
+        // Precision video needs a wider dock for status badges in either dock style.
+        let status_min = if show_frame_step { 880. } else { status_min };
+        let status_inline = (raw_w >= status_min)
+            .then(|| slots.status_badges.min(visible_status_badge_limit(raw_w)));
         let toolbar_inline =
-            show_plugin_toolbar.then(|| slots.toolbar_buttons.min(visible_toolbar_limit(raw_w)));
-        match kind {
-            Kind::Video => Self {
-                compact,
-                show_frame_step,
-                show_idle_ab_loop,
-                show_subtitles: w_sec >= 520.,
-                show_audio_track: w_sec >= 560.,
-                show_audio_lang: w_sec >= 860. && !floating,
-                show_speed: w_sec >= 600.,
-                show_loop: w_sec >= 680.,
-                show_volume_bars: w_sec >= 640.,
-                show_favorite: w_sec >= 760.,
-                show_info: w_sec >= 900.,
-                status_inline,
-                toolbar_inline,
-                show_stream_variant: w_sec >= 560.,
-                show_photo_zoom_pct: false,
-                show_photo_slideshow: false,
-                show_photo_fit: false,
-                show_photo_actual: false,
-                show_photo_rotate: false,
-                show_photo_flip_h: false,
-                show_photo_filmstrip: false,
-            },
-            Kind::Audio => Self {
-                compact,
-                show_frame_step,
-                show_idle_ab_loop,
-                show_subtitles: w_sec >= 520.,
-                show_audio_track: w_sec >= 560.,
-                show_audio_lang: false,
-                show_speed: w_sec >= 600.,
-                show_loop: w_sec >= 680.,
-                show_volume_bars: w_sec >= 640.,
-                show_favorite: w_sec >= 740.,
-                show_info: w_sec >= 880.,
-                status_inline,
-                toolbar_inline,
-                show_stream_variant: w_sec >= 560.,
-                show_photo_zoom_pct: false,
-                show_photo_slideshow: false,
-                show_photo_fit: false,
-                show_photo_actual: false,
-                show_photo_rotate: false,
-                show_photo_flip_h: false,
-                show_photo_filmstrip: false,
-            },
-            Kind::Photo => Self {
-                compact,
-                show_frame_step,
-                show_idle_ab_loop,
-                show_subtitles: false,
-                show_audio_track: false,
-                show_audio_lang: false,
-                show_speed: false,
-                show_loop: false,
-                show_volume_bars: false,
-                show_favorite: w_sec >= 720.,
-                show_info: w_sec >= 860.,
-                status_inline,
-                toolbar_inline,
-                show_stream_variant: false,
-                show_photo_zoom_pct: w_sec >= 540.,
-                show_photo_slideshow: w_sec >= 800.,
-                show_photo_fit: w_sec >= 560.,
-                show_photo_actual: w_sec >= 600.,
-                show_photo_rotate: w_sec >= 640.,
-                show_photo_flip_h: w_sec >= 760.,
-                show_photo_filmstrip: w_sec >= 680.,
-            },
+            (raw_w >= toolbar_min).then(|| slots.toolbar_buttons.min(visible_toolbar_limit(raw_w)));
+
+        // Secondary controls use the remaining width after frame-step and A-B controls.
+        let (favorite_min, info_min) = match kind {
+            Kind::Video => (760., 900.),
+            Kind::Audio => (740., 880.),
+            Kind::Photo => (720., 860.),
+        };
+        let photo = kind == Kind::Photo;
+        Self {
+            compact,
+            show_frame_step,
+            show_idle_ab_loop,
+            status_inline,
+            toolbar_inline,
+            show_subtitles: !photo && secondary_w >= 520.,
+            show_audio_track: !photo && secondary_w >= 560.,
+            show_audio_lang: kind == Kind::Video && !floating && secondary_w >= 860.,
+            show_speed: !photo && secondary_w >= 600.,
+            show_loop: !photo && secondary_w >= 680.,
+            show_volume_bars: !photo && secondary_w >= 640.,
+            show_favorite: secondary_w >= favorite_min,
+            show_info: secondary_w >= info_min,
+            show_stream_variant: !photo && secondary_w >= 560.,
+            show_photo_zoom_pct: photo && secondary_w >= 540.,
+            show_photo_slideshow: photo && secondary_w >= 800.,
+            show_photo_fit: photo && secondary_w >= 560.,
+            show_photo_actual: photo && secondary_w >= 600.,
+            show_photo_rotate: photo && secondary_w >= 640.,
+            show_photo_flip_h: photo && secondary_w >= 760.,
+            show_photo_filmstrip: photo && secondary_w >= 680.,
         }
     }
 
@@ -347,67 +275,35 @@ impl DockVisibility {
         kind: Kind,
         want_visible: bool,
     ) -> Vec<DockOverflowControl> {
-        let pairs: &[(bool, DockOverflowControl)] = match kind {
-            Kind::Video => &[
-                (self.show_subtitles, DockOverflowControl::Subtitles),
-                (self.show_audio_track, DockOverflowControl::AudioTrack),
-                (self.show_speed, DockOverflowControl::Speed),
-                (self.show_stream_variant, DockOverflowControl::StreamVariant),
-                (self.show_volume_bars, DockOverflowControl::Volume),
-                (self.show_loop, DockOverflowControl::Loop),
-                (self.show_favorite, DockOverflowControl::Favorite),
-                (self.show_info, DockOverflowControl::MediaInfo),
-                (
-                    self.toolbar_inline.is_some(),
-                    DockOverflowControl::PluginToolbar,
-                ),
-                (
-                    self.status_inline.is_some(),
-                    DockOverflowControl::PluginStatus,
-                ),
-            ],
-            Kind::Audio => &[
-                (self.show_subtitles, DockOverflowControl::Subtitles),
-                (self.show_audio_track, DockOverflowControl::AudioTrack),
-                (self.show_speed, DockOverflowControl::Speed),
-                (self.show_stream_variant, DockOverflowControl::StreamVariant),
-                (self.show_volume_bars, DockOverflowControl::Volume),
-                (self.show_loop, DockOverflowControl::Loop),
-                (self.show_favorite, DockOverflowControl::Favorite),
-                (self.show_info, DockOverflowControl::MediaInfo),
-                (
-                    self.toolbar_inline.is_some(),
-                    DockOverflowControl::PluginToolbar,
-                ),
-                (
-                    self.status_inline.is_some(),
-                    DockOverflowControl::PluginStatus,
-                ),
+        use DockOverflowControl::*;
+
+        let media: &[(bool, DockOverflowControl)] = match kind {
+            Kind::Video | Kind::Audio => &[
+                (self.show_subtitles, Subtitles),
+                (self.show_audio_track, AudioTrack),
+                (self.show_speed, Speed),
+                (self.show_stream_variant, StreamVariant),
+                (self.show_volume_bars, Volume),
+                (self.show_loop, Loop),
             ],
             Kind::Photo => &[
-                (self.show_photo_zoom_pct, DockOverflowControl::PhotoZoom),
-                (self.show_photo_fit, DockOverflowControl::PhotoFit),
-                (self.show_photo_actual, DockOverflowControl::PhotoActualSize),
-                (self.show_photo_rotate, DockOverflowControl::PhotoRotateCw),
-                (self.show_photo_flip_h, DockOverflowControl::PhotoFlipH),
-                (
-                    self.show_photo_filmstrip,
-                    DockOverflowControl::PhotoFilmstrip,
-                ),
-                (self.show_favorite, DockOverflowControl::Favorite),
-                (self.show_info, DockOverflowControl::MediaInfo),
-                (
-                    self.toolbar_inline.is_some(),
-                    DockOverflowControl::PluginToolbar,
-                ),
-                (
-                    self.status_inline.is_some(),
-                    DockOverflowControl::PluginStatus,
-                ),
+                (self.show_photo_zoom_pct, PhotoZoom),
+                (self.show_photo_fit, PhotoFit),
+                (self.show_photo_actual, PhotoActualSize),
+                (self.show_photo_rotate, PhotoRotateCw),
+                (self.show_photo_flip_h, PhotoFlipH),
+                (self.show_photo_filmstrip, PhotoFilmstrip),
             ],
         };
-        pairs
+        let common = [
+            (self.show_favorite, Favorite),
+            (self.show_info, MediaInfo),
+            (self.toolbar_inline.is_some(), PluginToolbar),
+            (self.status_inline.is_some(), PluginStatus),
+        ];
+        media
             .iter()
+            .chain(&common)
             .filter(|(visible, _)| *visible == want_visible)
             .map(|(_, ctrl)| *ctrl)
             .collect()
@@ -655,11 +551,11 @@ pub(super) fn render_favorite_button(
                 },
                 m.key_hint("toggle_favorite"),
             ))
-            .on_click(model_listener(model, move |this, _, w, cx| {
+            .on_click(model_listener(model, move |this, _, _, cx| {
                 if this.app.current_favorite_target().as_ref() == Some(&uri)
                     && this.catalog().store().is_favorite(&uri) == favorite
                 {
-                    this.toggle_favorite(&ToggleFavorite, w, cx);
+                    this.toggle_favorite(cx);
                 }
             })),
     )
@@ -674,9 +570,7 @@ pub(super) fn render_info_button(
     Button::icon("info", Icon::Info, t)
         .selected(open)
         .tooltip(tip(m.info_label(), m.key_hint("toggle_info")))
-        .on_click(model_listener(model, |this, _, w, cx| {
-            this.toggle_info(&ToggleInfo, w, cx);
-        }))
+        .on_click(model_listener(model, |this, _, _, cx| this.toggle_info(cx)))
 }
 
 pub(super) fn render_more_button(
@@ -736,7 +630,7 @@ pub(super) fn render_fullscreen_button(
         m.key_hint("toggle_fullscreen"),
     ))
     .on_click(model_listener(model, |this, _, w, cx| {
-        this.toggle_fullscreen(&ToggleFullscreen, w, cx);
+        this.toggle_fullscreen(w, cx)
     }))
 }
 

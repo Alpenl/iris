@@ -126,10 +126,7 @@ impl OriginStore {
         if grant.owner() != self.owner {
             return Err(ErrorCode::Denied);
         }
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        Ok(())
+        crate::check_cancelled(cancel)
     }
     /// Startup worker only. Restore exact persisted pins without re-resolving or
     /// widening them; a changed private address requires another user review.
@@ -292,9 +289,7 @@ fn resolve(
     .map_err(|_| ErrorCode::Internal)?;
     let deadline = Deadline::after(Duration::from_secs(10));
     loop {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let left = deadline
             .remaining_capped(Duration::from_millis(50))
             .map_err(|_| ErrorCode::Timeout)?;

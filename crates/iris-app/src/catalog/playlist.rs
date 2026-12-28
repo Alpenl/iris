@@ -87,35 +87,15 @@ mod tests {
         PlaylistExportOutcome, default_playlist_export_dir, export_queue_to_m3u8_file,
         load_playlist_from_path,
     };
+    use crate::test_support::TempDir;
     use iris_core::catalog::QueueItem;
     use iris_core::library::Kind;
     use iris_core::media_uri::MediaUri;
     use iris_core::playlist::PlaylistError;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempPlaylistDir(PathBuf);
-    impl TempPlaylistDir {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "iris-app-playlist-{label}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempPlaylistDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn playlist_export_skips_session_only_links_and_their_titles() {
-        let dir = TempPlaylistDir::new("session-only");
+        let dir = TempDir::new("session-only");
         let source = dir.0.join("in.m3u8");
         std::fs::write(
             &source,
@@ -148,7 +128,7 @@ mod tests {
     #[test]
     fn playlist_export_rejects_overflow_before_replacing_the_destination() {
         use iris_core::playlist::{MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES};
-        let dir = TempPlaylistDir::new("limits");
+        let dir = TempDir::new("limits");
         let dest = dir.0.join("playlist.m3u8");
         let entries: Vec<_> = (0..=MAX_PLAYLIST_ENTRIES)
             .map(|i| {
@@ -197,7 +177,7 @@ mod tests {
 
     #[test]
     fn playlist_export_only_replaces_the_confirmed_path() {
-        let dir = TempPlaylistDir::new("suffix");
+        let dir = TempDir::new("suffix");
         let items = [QueueItem::new(
             MediaUri::HttpUrl("https://example.org/clip.mp4".into()),
             "Clip",
@@ -226,7 +206,7 @@ mod tests {
 
     #[test]
     fn playlist_export_import_roundtrip() {
-        let dir = TempPlaylistDir::new("roundtrip");
+        let dir = TempDir::new("roundtrip");
         let clip = dir.0.join("ep01.mp4");
         std::fs::write(&clip, b"v").unwrap();
         let resolved_clip = iris_core::library::safe_resolve_path(&clip);
@@ -270,6 +250,12 @@ mod tests {
         assert_eq!(loaded[0].uri, MediaUri::Local(resolved_clip));
         assert_eq!(loaded[0].title, "EP 01");
         assert_eq!(loaded[1].kind, Kind::Audio);
+
+        std::fs::write(&out_file, "ep01.mp4\r#EXTINF:-1,Skip\rbad.txt\rep01.mp4\n").unwrap();
+        let (repeated, skipped) = load_playlist_from_path(&out_file).unwrap();
+        assert_eq!((repeated.len(), skipped), (2, 1));
+        assert_eq!(repeated[0], repeated[1]);
+        assert_eq!(repeated[1].title, "ep01.mp4");
 
         let hls_file = dir.0.join("live.m3u8");
         std::fs::write(&hls_file, "#EXTM3U\n#EXT-X-TARGETDURATION:4\nseg0.ts\n").unwrap();

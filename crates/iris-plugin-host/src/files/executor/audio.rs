@@ -102,9 +102,7 @@ impl FileExecutor {
                 f64::from(duration_ms) / 1000.,
                 &cancel,
             );
-            if context.cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(&context.cancel)?;
             if source.is_cancelled() {
                 return Err(ErrorCode::StaleHandle);
             }

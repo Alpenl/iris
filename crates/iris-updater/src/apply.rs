@@ -27,8 +27,8 @@ use super::{
     DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_SYMLINK_TARGET_BYTES,
     MAX_ZIP_ENTRIES, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo, ReplacementCapability,
     StageError, StagedUpdate, TargetAssetKind, UpdaterErrorKind, create_new_regular_file,
-    create_truncated_regular_file, open_regular_nofollow, parse_semver, probe_dir_writable,
-    validate_relative_symlink_target, validate_relative_zip_path,
+    create_truncated_regular_file, invalid_archive, open_regular_nofollow, parse_semver,
+    probe_dir_writable, validate_relative_symlink_target, validate_relative_zip_path,
 };
 
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -430,13 +430,12 @@ fn stage_update_transaction(
     // staging directory below `updates_root` even for that entry point by requiring
     // the same canonical stable version format used by manifest discovery.
     if parse_semver(spec.version).is_none_or(|version| version.to_string() != spec.version) {
-        return Err(StageError::InvalidArchive(
-            "update release version is not canonical semver".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "update release version is not canonical semver",
+        ));
     }
     if !is_safe_single_filename(spec.file_name) {
-        return Err(StageError::InvalidArchive("invalid update asset filename".into()).into());
+        return Err(invalid_archive("invalid update asset filename"));
     }
     let stage_dir = spec.updates_root.join(format!("v{}", spec.version));
     let marker_path = stage_dir.join("ready.json");
@@ -632,10 +631,9 @@ pub(super) fn download_and_stage_delta_update(
             "extracted/Iris",
         ),
         _ => {
-            return Err(StageError::InvalidArchive(
-                "delta target kind does not match local installation layout".into(),
-            )
-            .into());
+            return Err(invalid_archive(
+                "delta target kind does not match local installation layout",
+            ));
         }
     };
 
@@ -681,10 +679,9 @@ pub(super) fn download_and_stage_delta_update(
                 TargetAssetKind::WindowsDirDelta => {
                     let exe = payload_path.join("iris.exe");
                     if !exe.is_file() {
-                        return Err(StageError::InvalidArchive(
-                            "reconstructed Windows delta directory is missing iris.exe".into(),
-                        )
-                        .into());
+                        return Err(invalid_archive(
+                            "reconstructed Windows delta directory is missing iris.exe",
+                        ));
                     }
                     verify_pe_executable_magic(&exe)?;
                     // Persist sanitized delete list for the detached native Windows swap helper.
@@ -706,9 +703,7 @@ fn delta_delete_list(paths: &[String]) -> Result<String> {
     let mut list = String::new();
     for path in paths {
         if sanitize_delete_rel_path(path).is_none() {
-            return Err(
-                StageError::InvalidArchive("invalid delete path in staged delta".into()).into(),
-            );
+            return Err(invalid_archive("invalid delete path in staged delta"));
         }
         list.push_str(path);
         list.push('\n');
@@ -941,10 +936,9 @@ fn verify_pe_executable_magic(path: &Path) -> Result<()> {
     f.read_exact(&mut magic)
         .context("failed to read Windows executable header")?;
     if &magic != b"MZ" {
-        return Err(StageError::InvalidArchive(
-            "downloaded Windows updater lacks valid PE (MZ) header".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "downloaded Windows updater lacks valid PE (MZ) header",
+        ));
     }
     Ok(())
 }
@@ -962,10 +956,9 @@ fn verify_macho_magic(path: &Path) -> Result<()> {
             | [0xBE, 0xBA, 0xFE, 0xCA]
     );
     if !valid {
-        return Err(StageError::InvalidArchive(
-            "updated macOS binary is not a valid Mach-O executable".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "updated macOS binary is not a valid Mach-O executable",
+        ));
     }
     Ok(())
 }
@@ -984,11 +977,10 @@ fn preflight_zip_archive(
     require_mac_app_root: bool,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
-        return Err(StageError::InvalidArchive(format!(
+        return Err(invalid_archive(format!(
             "unexpected ZIP entry count ({})",
             zip.len()
-        ))
-        .into());
+        )));
     }
     let mut total_uncompressed = 0u64;
     let mut dir_paths: HashMap<String, PathBuf> = HashMap::new();
@@ -1006,42 +998,35 @@ fn preflight_zip_archive(
         if require_mac_app_root {
             let top = raw_name.split('/').next().unwrap_or("");
             if top != "Iris.app" && top != "__MACOSX" {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "unexpected top-level entry in macOS archive: {top}"
-                ))
-                .into());
+                )));
             }
         }
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > MAX_EXTRACTED_BYTES {
-            return Err(StageError::InvalidArchive(
-                "extracted ZIP size exceeds 512 MiB limit".into(),
-            )
-            .into());
+            return Err(invalid_archive("extracted ZIP size exceeds 512 MiB limit"));
         }
         let is_dir = raw_name.ends_with('/') || entry.is_dir();
         if rel == Path::new("Iris.app") && (!is_dir || entry.is_symlink()) {
-            return Err(StageError::InvalidArchive(
-                "top-level Iris.app entry must be a directory".into(),
-            )
-            .into());
+            return Err(invalid_archive(
+                "top-level Iris.app entry must be a directory",
+            ));
         }
         let folded_key = fold_rel_path_key(&rel);
         if entry.is_symlink() {
             if require_mac_app_root && !rel.starts_with("Iris.app") {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "ZIP symlink outside Iris.app bundle: {raw_name}"
-                ))
-                .into());
+                )));
             }
             if symlink_map.contains_key(&folded_key)
                 || file_paths.contains(&folded_key)
                 || dir_paths.contains_key(&folded_key)
             {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "duplicate or colliding ZIP symlink path: {raw_name}"
-                ))
-                .into());
+                )));
             }
             let mut link_target = String::new();
             (&mut entry)
@@ -1072,17 +1057,15 @@ fn preflight_zip_archive(
             symlinks_ordered.push((rel, target_rel));
         } else if is_dir {
             if symlink_map.contains_key(&folded_key) || file_paths.contains(&folded_key) {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "ZIP directory collides with file or symlink: {raw_name}"
-                ))
-                .into());
+                )));
             }
             if let Some(existing) = dir_paths.get(&folded_key) {
                 if existing != &rel {
-                    return Err(StageError::InvalidArchive(format!(
+                    return Err(invalid_archive(format!(
                         "case-colliding ZIP directory path: {raw_name}"
-                    ))
-                    .into());
+                    )));
                 }
             } else {
                 all_paths.push(rel.clone());
@@ -1093,10 +1076,9 @@ fn preflight_zip_archive(
                 || file_paths.contains(&folded_key)
                 || dir_paths.contains_key(&folded_key)
             {
-                return Err(StageError::InvalidArchive(format!(
+                return Err(invalid_archive(format!(
                     "duplicate or colliding ZIP entry path: {raw_name}"
-                ))
-                .into());
+                )));
             }
             all_paths.push(rel);
             file_paths.insert(folded_key);
@@ -1137,10 +1119,9 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
         StageError::InvalidArchive("update archive is missing Iris.app/Contents/MacOS/iris".into())
     })?;
     if !macos_meta.file_type().is_file() {
-        return Err(StageError::InvalidArchive(
-            "updated macOS executable must be a regular file".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "updated macOS executable must be a regular file",
+        ));
     }
     verify_macho_magic(&macos_bin)?;
 
@@ -1148,9 +1129,7 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         if macos_bin.metadata()?.permissions().mode() & 0o111 == 0 {
-            return Err(
-                StageError::InvalidArchive("macOS update binary is not executable".into()).into(),
-            );
+            return Err(invalid_archive("macOS update binary is not executable"));
         }
     }
     if cfg!(target_os = "macos") {
@@ -1177,7 +1156,7 @@ fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
         .is_ok_and(|meta| iris_base::fs_util::is_symlink_or_reparse(&meta))
         || payload != stage_dir.join(rel)
     {
-        return Err(StageError::InvalidArchive("unexpected staged app location".into()).into());
+        return Err(invalid_archive("unexpected staged app location"));
     }
     ensure_no_symlink_ancestors(stage_dir, rel)?;
     verify_staged_macos_bundle(payload)
@@ -1222,24 +1201,19 @@ fn verify_cached_windows_payload(
     if fs::symlink_metadata(stage_dir)
         .is_ok_and(|meta| iris_base::fs_util::is_symlink_or_reparse(&meta))
     {
-        return Err(StageError::InvalidArchive(
-            "staged update directory must not be a symlink".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "staged update directory must not be a symlink",
+        ));
     }
     match kind {
         TargetAssetKind::WindowsSetupExe => {
             let Some(file_name) = payload.file_name().and_then(|s| s.to_str()) else {
-                return Err(StageError::InvalidArchive(
-                    "unexpected staged Windows installer path".into(),
-                )
-                .into());
+                return Err(invalid_archive("unexpected staged Windows installer path"));
             };
             if payload.parent() != Some(stage_dir) || !is_safe_single_filename(file_name) {
-                return Err(StageError::InvalidArchive(
-                    "unexpected staged Windows installer location".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "unexpected staged Windows installer location",
+                ));
             }
             let rel = Path::new(file_name);
             ensure_no_symlink_ancestors(stage_dir, rel)?;
@@ -1247,10 +1221,9 @@ fn verify_cached_windows_payload(
                 StageError::InvalidArchive("missing staged Windows installer".into())
             })?;
             if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-                return Err(StageError::InvalidArchive(
-                    "staged Windows installer is not a regular file".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "staged Windows installer is not a regular file",
+                ));
             }
             if meta.len() > MAX_ARCHIVE_BYTES {
                 return Err(StageError::ArchiveTooLarge.into());
@@ -1261,20 +1234,18 @@ fn verify_cached_windows_payload(
         TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta => {
             let rel = Path::new("extracted/Iris");
             if payload != stage_dir.join(rel) {
-                return Err(StageError::InvalidArchive(
-                    "unexpected staged Windows payload directory location".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "unexpected staged Windows payload directory location",
+                ));
             }
             ensure_no_symlink_ancestors(stage_dir, rel)?;
             let meta = fs::symlink_metadata(payload).map_err(|_| {
                 StageError::InvalidArchive("missing staged Windows payload directory".into())
             })?;
             if !meta.file_type().is_dir() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-                return Err(StageError::InvalidArchive(
-                    "staged Windows payload path is not a directory".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "staged Windows payload path is not a directory",
+                ));
             }
             ensure_no_symlink_ancestors(payload, Path::new("iris.exe"))?;
             let exe = payload.join("iris.exe");
@@ -1284,10 +1255,9 @@ fn verify_cached_windows_payload(
             if !exe_meta.file_type().is_file()
                 || iris_base::fs_util::is_symlink_or_reparse(&exe_meta)
             {
-                return Err(StageError::InvalidArchive(
-                    "staged Windows iris.exe is not a regular file".into(),
-                )
-                .into());
+                return Err(invalid_archive(
+                    "staged Windows iris.exe is not a regular file",
+                ));
             }
             verify_pe_executable_magic(&exe)?;
             let actual_tree = compute_dir_canonical_tree_sha256(payload)?;
@@ -1300,10 +1270,9 @@ fn verify_cached_windows_payload(
             }
             Ok(())
         }
-        TargetAssetKind::MacAppZip => Err(StageError::InvalidArchive(
-            "macOS bundle passed to Windows payload verifier".into(),
-        )
-        .into()),
+        TargetAssetKind::MacAppZip => Err(invalid_archive(
+            "macOS bundle passed to Windows payload verifier",
+        )),
     }
 }
 
@@ -1318,7 +1287,7 @@ fn verify_delta_delete_list_file(stage_dir: &Path, paths: &[String]) -> Result<(
     let meta =
         fs::symlink_metadata(&path).context("missing delete-list.txt for staged Windows delta")?;
     if !meta.is_file() || meta.len() != expected.len() as u64 {
-        return Err(StageError::InvalidArchive("invalid Windows delta delete list".into()).into());
+        return Err(invalid_archive("invalid Windows delta delete list"));
     }
     verify_file_sha256_bounded(&path, &delete_list_sha256(&expected), meta.len())
 }
@@ -1367,10 +1336,9 @@ fn stage_windows_portable_zip(
         verify_pe_executable_magic(&nested_exe)?;
         return Ok("extracted/Iris".to_owned());
     }
-    Err(StageError::InvalidArchive(
-        "Iris/iris.exe not found inside Windows portable update archive".into(),
-    )
-    .into())
+    Err(invalid_archive(
+        "Iris/iris.exe not found inside Windows portable update archive",
+    ))
 }
 
 #[cfg(test)]
@@ -1441,10 +1409,7 @@ fn extract_zip_pure_rust_with_root_cancel(
             }
             written_total = written_total.saturating_add(n as u64);
             if written_total > MAX_EXTRACTED_BYTES {
-                return Err(StageError::InvalidArchive(
-                    "extracted ZIP size exceeds 512 MiB limit".into(),
-                )
-                .into());
+                return Err(invalid_archive("extracted ZIP size exceeds 512 MiB limit"));
             }
             out.write_all(&copy_buf[..n])?;
         }
@@ -1470,11 +1435,10 @@ fn extract_zip_pure_rust_with_root_cancel(
         ensure_no_symlink_ancestors(extract_dir, &rel)?;
         let dest = extract_dir.join(&rel);
         if fs::symlink_metadata(&dest).is_ok() {
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "ZIP symlink destination already exists: {}",
                 rel.display()
-            ))
-            .into());
+            )));
         }
         #[cfg(unix)]
         {
@@ -1486,11 +1450,10 @@ fn extract_zip_pure_rust_with_root_cancel(
         #[cfg(not(unix))]
         {
             let _ = target_rel;
-            return Err(StageError::InvalidArchive(format!(
+            return Err(invalid_archive(format!(
                 "ZIP symlink entry not supported on this platform: {}",
                 rel.display()
-            ))
-            .into());
+            )));
         }
     }
     Ok(())
@@ -1693,10 +1656,9 @@ fn stage_windows_swap_helper(app_dir: &Path, updates_root: &Path) -> Result<Path
         .read_exact(&mut magic)
         .map_err(|_| StageError::InvalidArchive("Windows swap helper is truncated".into()))?;
     if &magic != b"MZ" {
-        return Err(StageError::InvalidArchive(
-            "Windows swap helper is not a valid PE executable".into(),
-        )
-        .into());
+        return Err(invalid_archive(
+            "Windows swap helper is not a valid PE executable",
+        ));
     }
     fs::create_dir_all(updates_root).with_context(|| {
         format!(

@@ -1,6 +1,7 @@
 //! Playback, seek, volume, speed, track, chapter, and queue-step GPUI action
 //! adapters delegating all orchestration to [`iris_app::AppModel`].
 
+use crate::ui::strings::feedback;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -15,14 +16,7 @@ use iris_core::player::SubtitleSlot;
 use iris_core::settings::OnEof;
 
 use super::WindowShell;
-use super::actions::{
-    AudioDelayBack, AudioDelayForward, AudioDelayReset, ClearAbLoop, CycleAbLoop, CycleAudio,
-    CyclePlaybackMode, CycleSub, FrameBack, FrameForward, HoldSpeedBoost, LoadSubtitle,
-    NextChapter, OpenNextMedia, OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact,
-    SeekBackwardLarge, SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack,
-    SubDelayForward, SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause,
-    ToggleSubs, VolumeDown, VolumeUp,
-};
+use super::actions::{HoldSpeedBoost, SeekForwardExact, SpeedDown, SpeedUp};
 use super::window_manager::WindowManager;
 
 fn hold_seek_keys(map: &Keymap, scope: u8) -> Vec<String> {
@@ -104,27 +98,17 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn cycle_ab_loop(
-        &mut self,
-        _: &CycleAbLoop,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn cycle_ab_loop(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().cycle_ab_loop();
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn clear_ab_loop(
-        &mut self,
-        _: &ClearAbLoop,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn clear_ab_loop(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().clear_ab_loop();
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         // Explicit pause/play supersedes any pending 200ms single-click viewport debounce.
         self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -143,18 +127,8 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn seek_back(
-        &mut self,
-        _: &SeekBackwardExact,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.seek_relative_step(false);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn seek_forward_immediate(&mut self, cx: &mut Context<Self>) {
-        let out = self.app.seek_relative_step(true);
+    pub(super) fn seek_relative_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let out = self.app.seek_relative_step(forward);
         self.apply_playback_action(out, cx);
     }
 
@@ -199,7 +173,7 @@ impl WindowShell {
             .playback_mut()
             .on_seek_forward_key_down(hold_right_enabled, hold_key)
         {
-            SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
+            SpeedBoostInputOutcome::SeekForward => self.seek_relative_step(true, cx),
             SpeedBoostInputOutcome::ArmRightHoldTimer { token } => {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
@@ -230,7 +204,7 @@ impl WindowShell {
         }
         match outcome {
             SpeedBoostInputOutcome::Ignored => {}
-            SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
+            SpeedBoostInputOutcome::SeekForward => self.seek_relative_step(true, cx),
             SpeedBoostInputOutcome::ArmRightHoldTimer { .. } => {}
             SpeedBoostInputOutcome::BoostEngaged { .. } => {
                 self.chrome.feedback.clear_osd();
@@ -354,49 +328,15 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn seek_back_large(
-        &mut self,
-        _: &SeekBackwardLarge,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.seek_relative_large(false);
+    pub(super) fn seek_relative_large(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let out = self.app.seek_relative_large(forward);
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn seek_forward_large(
-        &mut self,
-        _: &SeekForwardLarge,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.seek_relative_large(true);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn frame_back(&mut self, _: &FrameBack, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn frame_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        let out = self.app.frame_step(false);
+        let out = self.app.frame_step(forward);
         self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn frame_forward(
-        &mut self,
-        _: &FrameForward,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
-        let out = self.app.frame_step(true);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.adjust_volume_by(5., cx);
-    }
-
-    pub(super) fn volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.adjust_volume_by(-5., cx);
     }
 
     pub(super) fn adjust_volume_by(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -438,7 +378,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         let (out, wb) = self.app.toggle_mute();
         self.apply_remembered_playback_action(out, wb, cx);
     }
@@ -458,7 +398,7 @@ impl WindowShell {
         self.apply_remembered_playback_action(out, wb, cx);
     }
 
-    pub(super) fn reset_speed(&mut self, _: &ResetSpeed, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reset_speed(&mut self, cx: &mut Context<Self>) {
         let (out, wb) = self.app.reset_speed();
         self.apply_remembered_playback_action(out, wb, cx);
     }
@@ -508,12 +448,7 @@ impl WindowShell {
         self.finish_playback_mode_change(mode, wb, queue_changed, window, cx);
     }
 
-    pub(super) fn toggle_loop(
-        &mut self,
-        _: &ToggleLoop,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.playback_view();
         if !view.is_loaded() || view.state().is_live {
             return;
@@ -522,12 +457,7 @@ impl WindowShell {
         self.finish_playback_mode_change(mode, wb, queue_changed, Some(window), cx);
     }
 
-    pub(super) fn cycle_playback_mode(
-        &mut self,
-        _: &CyclePlaybackMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn cycle_playback_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.playback_view().state().is_live {
             return;
         }
@@ -535,108 +465,44 @@ impl WindowShell {
         self.finish_playback_mode_change(mode, wb, queue_changed, Some(window), cx);
     }
 
-    pub(super) fn toggle_subs(&mut self, _: &ToggleSubs, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_subs(&mut self, cx: &mut Context<Self>) {
         let (out, wb) = self.app.toggle_subtitles();
         self.apply_remembered_playback_action(out, wb, cx);
     }
 
-    pub(super) fn cycle_sub(&mut self, _: &CycleSub, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_sub(&mut self, cx: &mut Context<Self>) {
         let (out, wb) = self.app.cycle_subtitle_track();
         self.apply_remembered_playback_action(out, wb, cx);
     }
 
-    pub(super) fn sub_seek_prev(
-        &mut self,
-        _: &SubSeekPrev,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.seek_subtitle_cue(false);
+    pub(super) fn seek_subtitle_cue(&mut self, next: bool, cx: &mut Context<Self>) {
+        let out = self.app.seek_subtitle_cue(next);
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn sub_seek_next(
-        &mut self,
-        _: &SubSeekNext,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.seek_subtitle_cue(true);
+    pub(super) fn adjust_sub_delay(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let out = self.app.playback_mut().adjust_sub_delay(delta);
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn sub_delay_back(
-        &mut self,
-        _: &SubDelayBack,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.playback_mut().adjust_sub_delay(-0.1);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn sub_delay_forward(
-        &mut self,
-        _: &SubDelayForward,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.playback_mut().adjust_sub_delay(0.1);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn sub_delay_reset(
-        &mut self,
-        _: &SubDelayReset,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn sub_delay_reset(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().reset_sub_delay();
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn cycle_audio(&mut self, _: &CycleAudio, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_audio(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().cycle_audio_track();
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn audio_delay_back(
-        &mut self,
-        _: &AudioDelayBack,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.playback_mut().adjust_audio_delay(-0.05);
+    pub(super) fn adjust_audio_delay(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let out = self.app.playback_mut().adjust_audio_delay(delta);
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn audio_delay_forward(
-        &mut self,
-        _: &AudioDelayForward,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let out = self.app.playback_mut().adjust_audio_delay(0.05);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn audio_delay_reset(
-        &mut self,
-        _: &AudioDelayReset,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn audio_delay_reset(&mut self, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().reset_audio_delay();
         self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn load_subtitle(
-        &mut self,
-        _: &LoadSubtitle,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.prompt_load_subtitles(SubtitleSlot::Primary, cx);
     }
 
     /// Loads at most the first subtitle file into `slot`, scrubbing OS recent-documents
@@ -686,13 +552,7 @@ impl WindowShell {
         }
         let loc = self.ui_locale();
         if !matches!(self.playback_view().kind(), Some(Kind::Video | Kind::Audio)) {
-            self.show_toast(
-                loc.pick(
-                    "请先打开视频或音频，再加载字幕",
-                    "Open a video or audio file before loading subtitles",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::open_before_subtitles(loc), cx);
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -712,13 +572,7 @@ impl WindowShell {
             let _ = this.update(cx, |this, cx| {
                 if subs.is_empty() {
                     let loc = this.ui_locale();
-                    this.show_toast(
-                        loc.pick(
-                            "请选择有效的字幕文件（.srt / .ass / .vtt / .sub）",
-                            "Select a valid subtitle file (.srt / .ass / .vtt / .sub)",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::invalid_subtitle(loc), cx);
                     return;
                 }
                 this.load_subtitles_in_slot(subs, slot, cx);
@@ -728,17 +582,12 @@ impl WindowShell {
         .detach();
     }
 
-    pub(super) fn prev_chapter(&mut self, _: &PrevChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.step_chapter(false);
+    pub(super) fn step_chapter(&mut self, next: bool, cx: &mut Context<Self>) {
+        let out = self.app.step_chapter(next);
         self.apply_playback_action(out, cx);
     }
 
-    pub(super) fn next_chapter(&mut self, _: &NextChapter, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.step_chapter(true);
-        self.apply_playback_action(out, cx);
-    }
-
-    pub(super) fn next_item(&mut self, _: &OpenNextMedia, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_item(&mut self, cx: &mut Context<Self>) {
         if self.document_viewer.is_open() {
             self.next_document_page(cx);
         } else {
@@ -746,12 +595,7 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn prev_item(
-        &mut self,
-        _: &OpenPreviousMedia,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn prev_item(&mut self, cx: &mut Context<Self>) {
         if self.document_viewer.is_open() {
             self.previous_document_page(cx);
         } else {

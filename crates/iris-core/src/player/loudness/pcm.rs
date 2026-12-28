@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use iris_base::rt::CancelToken;
 
 use super::{CURVE_POINTS, record_bucket};
+use crate::audio_container::read_up_to;
 
 const MAX_CHUNKS: usize = 256;
 const FULL_SCAN_MAX_BYTES: u64 = 256 * 1024;
@@ -43,112 +44,55 @@ impl PcmFormat {
     }
 }
 
-/// Computes `(sum_of_squares, sample_count)` for tightly-packed PCM bytes,
-/// normalizing every sample into `[-1.0, 1.0]`.
+/// Sums squares of complete PCM samples. Signed and unsigned integers are
+/// normalized by their full-scale magnitude. Ignore non-finite float samples
+/// and cap finite ones at ±2 to limit the influence of overshoot.
 pub(super) fn pcm_energy(bytes: &[u8], format: PcmFormat) -> (f64, u64) {
-    let mut sum = 0_f64;
-    let mut count = 0_u64;
-    match format {
-        PcmFormat::U8 => {
-            for &b in bytes {
-                let v = (f64::from(b) - 128.) / 128.;
-                sum += v * v;
-                count += 1;
-            }
+    fn integer<const N: usize>(bytes: &[u8], decode: impl Fn(&[u8; N]) -> f64) -> (f64, u64) {
+        let chunks = bytes.as_chunks::<N>().0;
+        let scale = (1_u64 << (8 * N - 1)) as f64;
+        let mut sum = 0.;
+        let mut count = 0_u64;
+        for b in chunks {
+            let value = decode(b) / scale;
+            sum += value * value;
+            count += 1;
         }
-        PcmFormat::S8 => {
-            for &b in bytes {
-                let v = f64::from(b as i8) / 128.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::S16Le => {
-            for chunk in bytes.as_chunks::<2>().0 {
-                let v = f64::from(i16::from_le_bytes(*chunk)) / 32_768.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::S16Be => {
-            for chunk in bytes.as_chunks::<2>().0 {
-                let v = f64::from(i16::from_be_bytes(*chunk)) / 32_768.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::S24Le => {
-            for chunk in bytes.as_chunks::<3>().0 {
-                let raw = i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8;
-                let v = f64::from(raw) / 8_388_608.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::S24Be => {
-            for chunk in bytes.as_chunks::<3>().0 {
-                let raw = i32::from_be_bytes([chunk[0], chunk[1], chunk[2], 0]) >> 8;
-                let v = f64::from(raw) / 8_388_608.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::S32Le => {
-            for chunk in bytes.as_chunks::<4>().0 {
-                let v = f64::from(i32::from_le_bytes(*chunk)) / 2_147_483_648.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::S32Be => {
-            for chunk in bytes.as_chunks::<4>().0 {
-                let v = f64::from(i32::from_be_bytes(*chunk)) / 2_147_483_648.;
-                sum += v * v;
-                count += 1;
-            }
-        }
-        PcmFormat::F32Le => {
-            for chunk in bytes.as_chunks::<4>().0 {
-                let v = f64::from(f32::from_le_bytes(*chunk));
-                if v.is_finite() {
-                    let c = v.clamp(-2., 2.);
-                    sum += c * c;
-                    count += 1;
-                }
-            }
-        }
-        PcmFormat::F32Be => {
-            for chunk in bytes.as_chunks::<4>().0 {
-                let v = f64::from(f32::from_be_bytes(*chunk));
-                if v.is_finite() {
-                    let c = v.clamp(-2., 2.);
-                    sum += c * c;
-                    count += 1;
-                }
-            }
-        }
-        PcmFormat::F64Le => {
-            for chunk in bytes.as_chunks::<8>().0 {
-                let v = f64::from_le_bytes(*chunk);
-                if v.is_finite() {
-                    let c = v.clamp(-2., 2.);
-                    sum += c * c;
-                    count += 1;
-                }
-            }
-        }
-        PcmFormat::F64Be => {
-            for chunk in bytes.as_chunks::<8>().0 {
-                let v = f64::from_be_bytes(*chunk);
-                if v.is_finite() {
-                    let c = v.clamp(-2., 2.);
-                    sum += c * c;
-                    count += 1;
-                }
-            }
-        }
+        (sum, count)
     }
-    (sum, count)
+
+    fn float<const N: usize>(bytes: &[u8], decode: impl Fn(&[u8; N]) -> f64) -> (f64, u64) {
+        let mut sum = 0_f64;
+        let mut count = 0_u64;
+        for b in bytes.as_chunks::<N>().0 {
+            let value = decode(b);
+            if value.is_finite() {
+                let v = value.clamp(-2., 2.);
+                sum += v * v;
+                count += 1;
+            }
+        }
+        (sum, count)
+    }
+
+    match format {
+        PcmFormat::U8 => integer(bytes, |&[b]| f64::from(b) - 128.),
+        PcmFormat::S8 => integer(bytes, |&[b]| f64::from(b as i8)),
+        PcmFormat::S16Le => integer(bytes, |b| f64::from(i16::from_le_bytes(*b))),
+        PcmFormat::S16Be => integer(bytes, |b| f64::from(i16::from_be_bytes(*b))),
+        PcmFormat::S24Le => integer(bytes, |&[a, b, c]| {
+            f64::from(i32::from_le_bytes([0, a, b, c]) >> 8)
+        }),
+        PcmFormat::S24Be => integer(bytes, |&[a, b, c]| {
+            f64::from(i32::from_be_bytes([a, b, c, 0]) >> 8)
+        }),
+        PcmFormat::S32Le => integer(bytes, |b| f64::from(i32::from_le_bytes(*b))),
+        PcmFormat::S32Be => integer(bytes, |b| f64::from(i32::from_be_bytes(*b))),
+        PcmFormat::F32Le => float(bytes, |b| f64::from(f32::from_le_bytes(*b))),
+        PcmFormat::F32Be => float(bytes, |b| f64::from(f32::from_be_bytes(*b))),
+        PcmFormat::F64Le => float(bytes, |b| f64::from_le_bytes(*b)),
+        PcmFormat::F64Be => float(bytes, |b| f64::from_be_bytes(*b)),
+    }
 }
 
 /// Computes normalized RMS for tightly-packed PCM bytes.
@@ -417,14 +361,37 @@ fn parse_ieee80_be(bytes: &[u8]) -> Option<f64> {
     (value.is_finite() && value > 0.).then_some(value)
 }
 
-pub(super) fn read_up_to(file: &mut File, buf: &mut [u8]) -> Option<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(_) => return None,
+#[cfg(test)]
+mod tests {
+    use super::{PcmFormat::*, pcm_energy};
+
+    #[test]
+    fn integer_energy_uses_full_scale_and_ignores_incomplete_samples() {
+        assert_eq!(pcm_energy(&[0, 128, 192], U8), (1.25, 3));
+        assert_eq!(pcm_energy(&[128, 0, 64], S8), (1.25, 3));
+        for (width, le, be) in [(2, S16Le, S16Be), (3, S24Le, S24Be), (4, S32Le, S32Be)] {
+            // -1, +0.5, then one byte short of a third sample.
+            let mut data = vec![0; 3 * width - 1];
+            data[width - 1] = 0x80;
+            data[2 * width - 1] = 0x40;
+            assert_eq!(pcm_energy(&data, le), (1.25, 2));
+            for chunk in data.chunks_exact_mut(width) {
+                chunk.reverse();
+            }
+            assert_eq!(pcm_energy(&data, be), (1.25, 2));
         }
     }
-    Some(total)
+
+    #[test]
+    fn float_energy_counts_only_finite_samples_and_caps_overshoot() {
+        let samples = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -3., 0.5, 3.];
+        for (format, data) in [
+            (F32Le, samples.map(|v| (v as f32).to_le_bytes()).concat()),
+            (F32Be, samples.map(|v| (v as f32).to_be_bytes()).concat()),
+            (F64Le, samples.map(f64::to_le_bytes).concat()),
+            (F64Be, samples.map(f64::to_be_bytes).concat()),
+        ] {
+            assert_eq!(pcm_energy(&data, format), (8.25, 3));
+        }
+    }
 }

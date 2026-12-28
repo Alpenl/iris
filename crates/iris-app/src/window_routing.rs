@@ -118,32 +118,21 @@ pub enum OpenBatchTarget {
 /// Returns `true` when `path` carries the `.irisplugin` package extension.
 pub fn is_plugin_package_path(path: &std::path::Path) -> bool {
     path.extension()
-        .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("irisplugin"))
 }
 
 /// Classifies an incoming list of local file/folder paths for multi-window routing.
 pub fn classify_open_paths(paths: &[PathBuf]) -> OpenBatchTarget {
-    let mut saw_any = false;
-    let mut all_plugins = true;
-    let mut all_subtitles = true;
-
-    for path in paths {
-        if path.as_os_str().is_empty() {
-            continue;
-        }
-        saw_any = true;
-        let is_plugin = is_plugin_package_path(path);
-        let is_sub = library::is_subtitle(path);
-        all_plugins &= is_plugin;
-        all_subtitles &= is_sub;
-    }
-
-    if !saw_any {
-        OpenBatchTarget::Empty
-    } else if all_plugins {
+    let mut paths = paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| !path.as_os_str().is_empty());
+    let Some(first) = paths.next() else {
+        return OpenBatchTarget::Empty;
+    };
+    if is_plugin_package_path(first) && paths.all(is_plugin_package_path) {
         OpenBatchTarget::PluginPackageOnly
-    } else if all_subtitles {
+    } else if library::is_subtitle(first) && paths.all(library::is_subtitle) {
         OpenBatchTarget::SubtitlesOnly
     } else {
         OpenBatchTarget::Media
@@ -429,6 +418,13 @@ mod tests {
             classify_open_paths(&[PathBuf::from("/tmp/demo.irisplugin")]),
             OpenBatchTarget::PluginPackageOnly
         );
+        let packages = ["", "a.IRISPLUGIN", "", "b.irisplugin"].map(PathBuf::from);
+        assert_eq!(
+            classify_open_paths(&packages),
+            OpenBatchTarget::PluginPackageOnly
+        );
+        let mixed = ["a.irisplugin", "", "b.srt"].map(PathBuf::from);
+        assert_eq!(classify_open_paths(&mixed), OpenBatchTarget::Media);
         assert_eq!(
             classify_open_paths(&[PathBuf::from("/tmp/a.srt"), PathBuf::from("/tmp/b.ASS")]),
             OpenBatchTarget::SubtitlesOnly

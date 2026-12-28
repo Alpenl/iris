@@ -3,6 +3,35 @@ use std::sync::{atomic::AtomicBool, mpsc};
 mod reads;
 mod windows;
 
+impl TaskContext {
+    pub(crate) fn test_control(instance: u64, owner: &str, ledger: &Ledger) -> Self {
+        Self {
+            instance_id: Id(instance),
+            window: None,
+            owner: owner.into(),
+            role: Role::Control,
+            generation: Generation::default(),
+            cancel: HttpCancel::default(),
+            ledger: ledger.clone(),
+        }
+    }
+}
+
+impl Update {
+    pub(crate) fn test_command(window: Option<Id>, command: HostCommand) -> Self {
+        Self {
+            window,
+            commands: vec![command],
+            generation: Generation::default(),
+            queue_revision: None,
+            blobs: BTreeMap::new(),
+            user_initiated: false,
+            request_scope: None,
+            _memory: Ledger::default().reserve("fixture", &[]).unwrap(),
+        }
+    }
+}
+
 impl Actor {
     pub(crate) fn open_window(&self, window: Id, generation: Generation) -> Result<(), ErrorCode> {
         self.shared.open_window(window, generation)
@@ -38,6 +67,33 @@ fn mailbox() -> Arc<Mailbox> {
         .unwrap(),
     )
 }
+#[track_caller]
+fn control_mailbox(owner: &str, grants: &[Capability], executor: Arc<dyn Executor>) -> Mailbox {
+    Mailbox::new(
+        owner.into(),
+        Role::Control,
+        Generation::default(),
+        grants.iter().copied().collect(),
+        Ledger::default(),
+        executor,
+        Arc::new(|| {}),
+    )
+    .unwrap()
+}
+
+#[track_caller]
+fn test_bridge(shared: &Arc<Mailbox>) -> Bridge {
+    Bridge {
+        queue_revision: None,
+        shared: shared.clone(),
+        io: IoPool::new().unwrap(),
+        generation: Generation::default(),
+        read: None,
+        window: None,
+        request_scope: None,
+    }
+}
+
 fn blob(shared: &Mailbox, bytes: &[u8]) -> Arc<Blob> {
     Arc::new(Blob::new(&shared.ledger, &shared.owner, bytes.to_vec()).unwrap())
 }
@@ -265,31 +321,16 @@ fn operation_cancel_preserves_slots_and_discards_undelivered_handles() {
     let (started, rx) = mpsc::sync_channel(1);
     let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let discarded = Arc::new(AtomicBool::new(false));
-    let shared = Arc::new(
-        Mailbox::new(
-            "cancel-test".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(Paused {
-                started,
-                release: release.clone(),
-                discarded: discarded.clone(),
-            }),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
-    let mut bridge = Bridge {
-        queue_revision: None,
-        shared: shared.clone(),
-        io: IoPool::new().unwrap(),
-        generation: Generation::default(),
-        read: None,
-        window: None,
-        request_scope: None,
-    };
+    let shared = Arc::new(control_mailbox(
+        "cancel-test",
+        &[],
+        Arc::new(Paused {
+            started,
+            release: release.clone(),
+            discarded: discarded.clone(),
+        }),
+    ));
+    let mut bridge = test_bridge(&shared);
     let operation = bridge
         .submit(
             Task::HttpRead {
@@ -343,28 +384,12 @@ fn cancelled_submission_rolls_back_task_slot_and_operation_handle() {
         fn stop(&self) {}
     }
 
-    let shared = Arc::new(
-        Mailbox::new(
-            "cancelled-submit".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(Noop),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
+    let shared = Arc::new(control_mailbox("cancelled-submit", &[], Arc::new(Noop)));
     let request_scope = HttpCancel::default();
     request_scope.cancel();
     let mut bridge = Bridge {
-        queue_revision: None,
-        shared: shared.clone(),
-        io: IoPool::new().unwrap(),
-        generation: Generation::default(),
-        read: None,
-        window: None,
         request_scope: Some(EventRequest::Work(request_scope)),
+        ..test_bridge(&shared)
     };
 
     assert_eq!(
@@ -415,27 +440,12 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
     }
 
     // Path 1: cancel fires during prepare() after TaskLease is constructed.
-    let shared1 = Arc::new(
-        Mailbox::new(
-            "cancel-mid-prepare".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(CancelDuringPrepare),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
-    let mut bridge1 = Bridge {
-        queue_revision: None,
-        shared: shared1.clone(),
-        io: IoPool::new().unwrap(),
-        generation: Generation::default(),
-        read: None,
-        window: None,
-        request_scope: None,
-    };
+    let shared1 = Arc::new(control_mailbox(
+        "cancel-mid-prepare",
+        &[],
+        Arc::new(CancelDuringPrepare),
+    ));
+    let mut bridge1 = test_bridge(&shared1);
     assert_eq!(
         bridge1.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
         Err(ErrorCode::Cancelled)
@@ -447,27 +457,12 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
     shared1.stop();
 
     // Path 2: Operation::dispatch returns Err after owning/dropping TaskLease.
-    let shared2 = Arc::new(
-        Mailbox::new(
-            "dispatch-fail".into(),
-            Role::Control,
-            Generation::default(),
-            BTreeSet::new(),
-            Ledger::default(),
-            Arc::new(FailingDispatch),
-            Arc::new(|| {}),
-        )
-        .unwrap(),
-    );
-    let mut bridge2 = Bridge {
-        queue_revision: None,
-        shared: shared2.clone(),
-        io: IoPool::new().unwrap(),
-        generation: Generation::default(),
-        read: None,
-        window: None,
-        request_scope: None,
-    };
+    let shared2 = Arc::new(control_mailbox(
+        "dispatch-fail",
+        &[],
+        Arc::new(FailingDispatch),
+    ));
+    let mut bridge2 = test_bridge(&shared2);
     assert_eq!(
         bridge2.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
         Err(ErrorCode::Backpressure)
@@ -483,27 +478,15 @@ fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
 fn mailbox_advance_allows_seek_reset_on_media_bump_and_rejects_context_rollback() {
     let shared = mailbox();
     shared
-        .advance(Generation {
-            media: Id(1),
-            seek: Id(7),
-            context: Id(2),
-        })
+        .advance(crate::scope::test_generation(1, 7, 2))
         .unwrap();
     // Advancing media resets seek to 0; Mailbox::advance must allow this.
     shared
-        .advance(Generation {
-            media: Id(2),
-            seek: Id(0),
-            context: Id(2),
-        })
+        .advance(crate::scope::test_generation(2, 0, 2))
         .unwrap();
     // Decreasing context even on a media bump must be rejected.
     assert_eq!(
-        shared.advance(Generation {
-            media: Id(3),
-            seek: Id(0),
-            context: Id(1),
-        }),
+        shared.advance(crate::scope::test_generation(3, 0, 1)),
         Err(ErrorCode::StaleHandle)
     );
     shared.stop();
@@ -511,16 +494,7 @@ fn mailbox_advance_allows_seek_reset_on_media_bump_and_rejects_context_rollback(
 
 #[test]
 fn revoked_request_cannot_overwrite_a_component_projection_before_or_after_queueing() {
-    let shared = Mailbox::new(
-        "projection".into(),
-        Role::Control,
-        Generation::default(),
-        BTreeSet::from([Capability::UiSidebar]),
-        Ledger::default(),
-        Arc::new(Reject),
-        Arc::new(|| {}),
-    )
-    .unwrap();
+    let shared = control_mailbox("projection", &[Capability::UiSidebar], Arc::new(Reject));
     let reserve = || {
         shared
             .ledger

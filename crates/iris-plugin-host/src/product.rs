@@ -17,7 +17,7 @@ use super::{
     ui::WindowSession,
 };
 use futures::channel::mpsc::UnboundedReceiver;
-use iris_api::v2::{ErrorCode, Generation};
+use iris_api::v2::ErrorCode;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -321,7 +321,12 @@ impl PluginHost {
 
     /// Safely uninstalls a user plugin record and its immutable archive object
     /// without spawning `Hub`, `RuntimeEngine`, or Wasm.
-    pub fn safe_mode_uninstall(&self, plugin_id: &str, delete_data: bool) -> Result<(), ErrorCode> {
+    pub fn safe_mode_uninstall(
+        &self,
+        plugin_id: &str,
+        installation_id: &str,
+        delete_data: bool,
+    ) -> Result<(), ErrorCode> {
         let HostMode::SafeMode {
             data_dir,
             plugins_dir,
@@ -347,7 +352,10 @@ impl PluginHost {
         }
         // As in normal mode, pin a validated record and recheck it under the
         // install lock before touching the archive, state or credentials.
-        let record = installer.record(plugin_id)?.ok_or(ErrorCode::StaleHandle)?;
+        let record = installer
+            .record(plugin_id)?
+            .filter(|current| current.installation_id == installation_id)
+            .ok_or(ErrorCode::StaleHandle)?;
         installer.uninstall(&record, !delete_data, |id| {
             let vault = use_system_vault.then(iris_core::vault::CredentialVault::system);
             remove_installation_data(&state_dir, &data.join("plugin-v2-temp"), vault.as_ref(), id)
@@ -390,7 +398,7 @@ impl PluginHost {
                 } else {
                     let mut attempt = slot.as_ref().map(|hub| {
                         let _ = hub.sync_disabled(disabled_set.clone());
-                        hub.open_window(Generation::default(), None)
+                        hub.open_window()
                     });
                     if matches!(attempt, Some(Err(ErrorCode::Cancelled))) {
                         *slot = None;
@@ -401,7 +409,7 @@ impl PluginHost {
                         None if !shutdown.load(Ordering::Acquire) => {
                             match origin.spawn(resources, disabled_set) {
                                 Ok(new_hub) => {
-                                    let opened = new_hub.open_window(Generation::default(), None);
+                                    let opened = new_hub.open_window();
                                     *slot = Some(new_hub);
                                     opened
                                 }
@@ -645,7 +653,7 @@ mod tests {
                 "Safe Mode inventory must reject symlink/junction plugins-v2 root"
             );
             assert_eq!(
-                safe_host.safe_mode_uninstall("vendor.any", true),
+                safe_host.safe_mode_uninstall("vendor.any", "missing", true),
                 Err(ErrorCode::IoError),
                 "Safe Mode uninstall must reject symlink/junction plugins-v2 root"
             );

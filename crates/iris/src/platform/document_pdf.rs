@@ -48,11 +48,8 @@ pub(super) fn decode_page(encoded: &[u8], format: ImageFormat) -> Result<RgbaIma
 }
 
 pub(crate) fn render_pdf_page(path: &Path, page_index: usize) -> Result<(usize, Arc<RenderImage>)> {
-    let (count, mut rgba) = native::render_pdf_page(path, page_index)?;
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2); // GPUI expects straight BGRA.
-    }
-    Ok((count, Arc::new(RenderImage::new([image::Frame::new(rgba)]))))
+    let (count, rgba) = native::render_pdf_page(path, page_index)?;
+    Ok((count, super::render_image_from_rgba(rgba)))
 }
 
 #[cfg(test)]

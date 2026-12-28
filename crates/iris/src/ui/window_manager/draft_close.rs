@@ -1,6 +1,7 @@
 //! Drafts belong to one window. Never pass them to another window or to a
 //! replacement plugin, even if it chose exactly the same target identifiers.
 
+use crate::ui::strings::feedback;
 use std::collections::BTreeSet;
 
 use gpui::{App, ClipboardItem, Context, PromptButton, PromptLevel, Window};
@@ -139,24 +140,12 @@ impl WindowShell {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.text_inputs.draft_prompt_pending = false;
                 if revisions(&this.text_inputs) != original {
-                    this.show_toast(
-                        loc.pick(
-                            "草稿已更改，窗口已保留",
-                            "Drafts changed. Window kept open.",
-                        ),
-                        cx,
-                    );
+                    this.show_toast(feedback::draft_changed_keep_open(loc), cx);
                     return;
                 }
                 match choice {
                     Some(0) if this.settings().privacy_mode => {
-                        this.show_error_toast(
-                            loc.pick(
-                                "隐私模式无法写入草稿，可选择复制草稿",
-                                "Saving is disabled in privacy mode. You can copy the drafts.",
-                            ),
-                            cx,
-                        );
+                        this.show_error_toast(feedback::drafts_private(loc), cx);
                     }
                     Some(0) => this.save_drafts(intent, original, window, cx),
                     Some(1) => this.finish_draft_close(intent, original, window, cx),
@@ -199,13 +188,7 @@ impl WindowShell {
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
                         this.text_inputs.draft_prompt_pending = false;
-                        this.show_error_toast(
-                            this.ui_locale().pick(
-                                "无法打开保存文件对话框，草稿已保留",
-                                "Could not open save dialog. Drafts kept.",
-                            ),
-                            cx,
-                        );
+                        this.show_error_toast(feedback::draft_dialog_failed(this.ui_locale()), cx);
                     });
                     return;
                 }
@@ -219,13 +202,7 @@ impl WindowShell {
                     || revisions(&this.text_inputs) != original
                 {
                     this.text_inputs.draft_prompt_pending = false;
-                    this.show_error_toast(
-                        this.ui_locale().pick(
-                            "未保存草稿，请检查隐私模式并使用 .txt 文件",
-                            "Drafts kept. Check privacy mode and use a .txt file.",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::draft_save_restricted(this.ui_locale()), cx);
                     return None;
                 }
                 Some(export_text(&this.text_inputs))
@@ -241,13 +218,7 @@ impl WindowShell {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.text_inputs.draft_prompt_pending = false;
                 if result.is_err() {
-                    this.show_error_toast(
-                        this.ui_locale().pick(
-                            "保存失败，草稿已保留，可选择复制草稿",
-                            "Save failed. Drafts kept. You can copy them.",
-                        ),
-                        cx,
-                    );
+                    this.show_error_toast(feedback::draft_save_failed(this.ui_locale()), cx);
                     return;
                 }
                 this.finish_draft_close(intent, original, window, cx);
@@ -268,13 +239,7 @@ impl WindowShell {
             return;
         }
         if revisions(&self.text_inputs) != original {
-            self.show_toast(
-                self.ui_locale().pick(
-                    "草稿已更改，窗口已保留",
-                    "Drafts changed. Window kept open.",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::draft_changed_keep_open(self.ui_locale()), cx);
             return;
         }
         match intent {

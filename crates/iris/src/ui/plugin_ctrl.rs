@@ -1,6 +1,7 @@
 //! Thin GPUI bridge translating [`iris_app::PluginBatchOutcome`] domain changes and
 //! side effects into UI repaints, modal focus sync, and background timer tasks.
 
+use crate::ui::strings::feedback;
 use std::time::{Duration, Instant};
 
 use gpui::{ClipboardItem, Context, Window};
@@ -9,7 +10,6 @@ use iris_app::{ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEff
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
-use super::actions::ToggleFullscreen;
 use super::state::{BrowsePage, DirectoryPopup, InlinePluginForm};
 use super::views::{plugin_outcome_non_empty, should_repaint_plugin_outcome};
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
@@ -25,29 +25,6 @@ struct PluginEffectFlags {
     queue_dirty: bool,
     state_dirty: bool,
     focus_reconcile: bool,
-}
-
-fn should_clear_slider_drag(
-    active_drag: Option<(&str, Option<&str>)>,
-    close_overlays: bool,
-    has_trusted_modal: bool,
-    active_plugin_modal: Option<(&str, &str)>,
-    sidebar_visible: bool,
-    has_sidebar_panel_for_owner: impl FnOnce(&str) -> bool,
-) -> bool {
-    let Some((owner_pid, drag_modal_id)) = active_drag else {
-        return false;
-    };
-    if close_overlays || has_trusted_modal {
-        return true;
-    }
-    if let Some(modal_id) = drag_modal_id {
-        return active_plugin_modal != Some((owner_pid, modal_id));
-    }
-    if active_plugin_modal.is_some() || !sidebar_visible {
-        return true;
-    }
-    !has_sidebar_panel_for_owner(owner_pid)
 }
 
 impl WindowShell {
@@ -366,38 +343,11 @@ impl WindowShell {
             self.overlays.close_app_menu();
             self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
         }
-        let clear_slider_drag = should_clear_slider_drag(
-            self.plugin_ui
-                .active_slider_drag
-                .as_ref()
-                .filter(|d| d.target.panel.is_none())
-                .map(|d| (d.target.plugin.as_str(), d.modal_id.as_deref())),
-            d.close_overlays,
-            self.has_trusted_modal(),
-            self.plugins()
-                .window()
-                .active_modal()
-                .map(|(pid, modal)| (pid, modal.id.as_str())),
-            sidebar_plugins_visible,
-            |owner| {
-                self.displayed_panel_provider().as_deref() == Some(owner)
-                    && self.plugins().window().is_ready(owner)
-                    && self
-                        .plugins()
-                        .window()
-                        .sidebar_panels()
-                        .iter()
-                        .any(|(pid, _)| *pid == owner)
-            },
-        );
-        if clear_slider_drag
-            || self
-                .plugin_ui
-                .active_slider_drag
-                .as_ref()
-                .is_some_and(|drag| {
-                    drag.target.panel.is_some() && (d.close_overlays || self.has_active_modal())
-                })
+        if self
+            .plugin_ui
+            .active_slider_drag
+            .as_ref()
+            .is_some_and(|drag| d.close_overlays || !drag.target.is_current(self))
         {
             self.clear_plugin_slider_drag();
         }
@@ -425,7 +375,7 @@ impl WindowShell {
             if Self::should_initial_sync_browse_kb_cursor(
                 self.catalog().sidebar_mode(),
                 d.catalog_pagination,
-                self.catalog_ui.dir_focus_index,
+                self.directory_focus_index(),
             ) {
                 self.sync_sidebar_kb_cursor(cx);
             } else {
@@ -624,7 +574,7 @@ impl WindowShell {
                 source_id,
                 folder_id,
             } => {
-                self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
+                self.browse_plugin_source(&plugin_id, &source_id, folder_id, cx);
                 self.set_sidebar_mode(SidebarMode::Browse, cx);
                 flags.workspace_dirty = true;
                 flags.dirty = true;
@@ -655,9 +605,7 @@ impl WindowShell {
                 flags.dirty = true;
             }
             PluginSideEffect::ToggleFullscreen => {
-                self.on_player_window(window.as_deref_mut(), cx, |this, w, cx| {
-                    this.toggle_fullscreen(&ToggleFullscreen, w, cx);
-                });
+                self.on_player_window(window.as_deref_mut(), cx, WindowShell::toggle_fullscreen);
                 flags.dirty = true;
             }
             PluginSideEffect::OpenExternalUrl(url) => {
@@ -738,14 +686,16 @@ impl WindowShell {
             } => {
                 let win_size = self.current_window_size_for_preset(window.as_deref());
                 let peers = WindowManager::peer_preset_streams(self.window_id, cx);
-                if let Some(switch_out) = self.app.apply_plugin_preset_request(
-                    &plugin_id,
-                    (&installation, digest),
-                    active,
-                    &peers,
-                    win_size,
-                    now,
-                ) {
+                if let Some(switch_out) = self.with_font_sync(|app| {
+                    app.apply_plugin_preset_request(
+                        &plugin_id,
+                        (&installation, digest),
+                        active,
+                        &peers,
+                        win_size,
+                        now,
+                    )
+                }) {
                     let loc = self.ui_locale();
                     let name = self
                         .app
@@ -918,6 +868,7 @@ impl WindowShell {
                     flags.focus_reconcile = true;
                 }
                 cx.defer(WindowManager::maybe_flush_deferred_github_updates);
+                flags.workspace_dirty = true;
                 flags.dirty = true;
             }
             _ => unreachable!("non-media-lifecycle plugin side effect"),
@@ -1039,6 +990,15 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn has_plugin_modal_session(&self, session: u64) -> bool {
+        self.text_inputs.is_current_modal(session)
+            && self
+                .plugins()
+                .window()
+                .active_modal_session()
+                .is_some_and(|(_, _, current)| current == session)
+    }
+
     pub(in crate::ui) fn plugin_modal_draft_changed(&mut self) {
         self.app.plugins_mut().modal_mut().on_edit();
         let Some((pid, modal)) = self.app.plugins().window().active_modal() else {
@@ -1057,21 +1017,19 @@ impl WindowShell {
         if !self.app.plugins_mut().modal_mut().take_focus_pending() {
             return;
         }
-        let refreshing = self
-            .plugins()
-            .window()
-            .active_modal()
-            .is_some_and(|(pid, modal)| self.text_inputs.is_current_modal(pid, modal));
-        let focus_field = match self.plugins().window().active_modal() {
+        let active = self.plugins().window().active_modal_session();
+        let refreshing =
+            active.is_some_and(|(_, _, session)| self.text_inputs.is_current_modal(session));
+        let focus_field = match active {
             Some(_) if refreshing => {
                 // Refreshing an existing inline form must not close a newer menu
                 // or promote the sidebar's first field over the current input.
                 if !self.text_inputs.form_focus.is_focused(window) {
-                    self.text_inputs.clear_form_key_here(window);
+                    self.clear_form_key_here(window, cx);
                 }
                 None
             }
-            Some((pid, _)) if self.is_inline_form_expecting(pid) => {
+            Some((pid, _, _)) if self.is_inline_form_expecting(pid) => {
                 self.overlays.close_overlays_keep_dir_popup();
                 self.app.catalog_mut().set_sidebar_mode(SidebarMode::Browse);
                 self.catalog_ui.browse_page = BrowsePage::InlineForm;
@@ -1088,8 +1046,8 @@ impl WindowShell {
             }
             None => None,
         };
-        let modal = self.app.plugins().window().active_modal();
-        if let Some((pid, _)) = modal {
+        let modal = self.app.plugins().window().active_modal_session();
+        if let Some((pid, _, _)) = modal {
             self.text_inputs.bind_text_area_owner(
                 pid,
                 self.app
@@ -1100,10 +1058,13 @@ impl WindowShell {
                     .unwrap_or_default(),
             );
         }
+        if !refreshing {
+            self.text_inputs.modal_scroll.set_offset(Default::default());
+        }
         let mut focus_input = self.text_inputs.sync_plugin_modal(modal);
         // Plugin discovery can refresh an empty modal slot while another field is active.
         // Drop stale fields above and let reconcile_input_focus handle dismissal.
-        let Some((pid, modal)) = modal else {
+        let Some((pid, modal, _)) = modal else {
             return;
         };
         if let Some(field_id) = focus_field {
@@ -1141,6 +1102,14 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let text_inputs = &self.text_inputs;
+        if !self
+            .plugins()
+            .window()
+            .active_modal_session()
+            .is_some_and(|(_, _, session)| text_inputs.is_current_modal(session))
+        {
+            return;
+        }
         let out = self.app.submit_active_plugin_modal(
             action,
             |pid, modal| text_inputs.collect_modal_values(pid, modal),
@@ -1280,7 +1249,7 @@ impl WindowShell {
             .plugin_ui
             .active_slider_drag
             .as_ref()
-            .is_some_and(|d| d.modal_id.is_some())
+            .is_some_and(|d| d.target.is_modal())
         {
             self.clear_plugin_slider_drag();
         }
@@ -1362,7 +1331,7 @@ impl WindowShell {
             .plugin_ui
             .active_slider_drag
             .as_ref()
-            .is_some_and(|d| d.modal_id.is_none() && d.target.plugin == id)
+            .is_some_and(|d| !d.target.is_modal() && d.target.plugin == id)
         {
             self.clear_plugin_slider_drag();
         }
@@ -1724,36 +1693,15 @@ impl WindowShell {
         if started {
             cx.defer(move |cx| WindowManager::broadcast_github_mirror(wid, cx));
             if only_plugin.is_some() {
-                self.show_toast(
-                    loc.pick("正在检查插件更新…", "Checking plugin updates…"),
-                    cx,
-                );
+                self.show_toast(feedback::checking_plugin_update(loc), cx);
             } else {
-                self.show_toast(
-                    loc.pick(
-                        "正在后台检查全部 GitHub 插件更新…",
-                        "Checking updates for all GitHub plugins…",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::checking_plugin_updates(loc), cx);
             }
             self.notify_ui(cx);
         } else if count == 0 {
-            self.show_toast(
-                loc.pick(
-                    "当前没有可检查更新的未锁定 GitHub 插件",
-                    "No unpinned GitHub plugins eligible for update checks",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::no_unlocked_plugins(loc), cx);
         } else {
-            self.show_toast(
-                loc.pick(
-                    "插件更新检查正在进行中，请稍候…",
-                    "Plugin update check already in progress…",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::update_check_busy(loc), cx);
         }
     }
 
@@ -1771,13 +1719,7 @@ impl WindowShell {
         self.notify_ui(cx);
         if unpin {
             let loc = self.ui_locale();
-            self.show_toast(
-                loc.pick(
-                    "已解除版本锁定并开启自动更新",
-                    "Version unpinned and auto-update enabled",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::auto_update_enabled(loc), cx);
         }
     }
 
@@ -1814,118 +1756,7 @@ fn is_plugin_info_live(info: &iris_plugin_host::PluginInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::workbench_view::TrustedModalStack;
-    use super::{
-        TrustedModal, TrustedModalKind, arm_overlay_wake, is_plugin_info_live,
-        should_clear_slider_drag,
-    };
-
-    #[test]
-    fn slider_drag_clearing_matches_modal_identity_and_sidebar_visibility() {
-        let sb_drag = Some(("iris.guides", None));
-        let md_drag = Some(("iris.guides", Some("auth")));
-
-        // Sidebar drag survives when no modal is open, sidebar is visible, and panel remains present.
-        assert!(!should_clear_slider_drag(
-            sb_drag,
-            false,
-            false,
-            None,
-            true,
-            |pid| pid == "iris.guides"
-        ));
-        // Sidebar drag clears on overlay close, modal open, trusted modal, sidebar hide, or panel removal.
-        assert!(should_clear_slider_drag(
-            sb_drag,
-            true,
-            false,
-            None,
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            sb_drag,
-            false,
-            true,
-            None,
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            sb_drag,
-            false,
-            false,
-            Some(("iris.guides", "auth")),
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            sb_drag,
-            false,
-            false,
-            None,
-            false,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            sb_drag,
-            false,
-            false,
-            None,
-            true,
-            |pid| pid == "other.plugin"
-        ));
-
-        // Modal drag stays alive ONLY while the exact `(plugin_id, modal_id)` stays active.
-        assert!(!should_clear_slider_drag(
-            md_drag,
-            false,
-            false,
-            Some(("iris.guides", "auth")),
-            false,
-            |_| false
-        ));
-        // Replacing modal with another modal (same plugin or different plugin) clears the drag!
-        assert!(should_clear_slider_drag(
-            md_drag,
-            false,
-            false,
-            Some(("iris.guides", "settings")),
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            md_drag,
-            false,
-            false,
-            Some(("other.plugin", "auth")),
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            md_drag,
-            false,
-            false,
-            None,
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            md_drag,
-            false,
-            true,
-            Some(("iris.guides", "auth")),
-            true,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            md_drag,
-            true,
-            false,
-            Some(("iris.guides", "auth")),
-            true,
-            |_| true
-        ));
-    }
+    use super::{TrustedModal, TrustedModalKind, arm_overlay_wake, is_plugin_info_live};
 
     #[test]
     fn reconcile_pending_workbench_modals_clears_all_four_stale_modals_on_disable_and_reload() {
@@ -1993,6 +1824,7 @@ mod tests {
         use iris_plugin_host::{PluginInfo, PluginStatus, RuntimeState};
 
         let make_info = |enabled: bool, auto_paused: bool, status: PluginStatus| PluginInfo {
+            activation: Default::default(),
             id: "plugin.auto".into(),
             enabled,
             status,

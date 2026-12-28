@@ -4,13 +4,15 @@ use super::{
     IrisWindow, ItemBindContext, LayoutNodeCtx, WindowShell, grid::catalog_item, host_button,
 };
 use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
+use crate::ui::kit::{stable_element_id, stable_ui_hash, vstack};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use iris_api::v2::source::SourceEntry;
 use iris_api::{CatalogSource, ViewAction, ViewNode};
 use iris_app::sidebar_pages::episode_number;
-use std::{collections::BTreeSet, rc::Rc};
+use std::rc::Rc;
 
 pub(super) fn ensure_fixed(
     ctx: &LayoutNodeCtx<'_>,
@@ -19,7 +21,7 @@ pub(super) fn ensure_fixed(
 ) -> Option<u64> {
     let plugin = &ctx.rctx.plugin_id;
     let shell = ctx.model.read(cx);
-    let pages = ctx.rctx.page_target();
+    let pages = &ctx.rctx.pages;
     if let Some(v) = shell.plugins().catalog_visits().fixed_visit(
         plugin,
         src,
@@ -32,6 +34,7 @@ pub(super) fn ensure_fixed(
             .live_catalog_visit(v.visit_id)
             .map(|v| v.visit_id);
     }
+    let pages = pages.clone();
     let plugin = plugin.clone();
     let source = src.clone();
     let weak = ctx.model.downgrade();
@@ -59,10 +62,10 @@ pub(super) fn source_item(
     let id = ensure_fixed(ctx, src, cx)?;
     let v = ctx.model.read(cx).plugins().live_catalog_visit(id)?;
     Some(ItemBindContext {
-        item_name: v.tab_label.clone(),
-        source_plugin_id: Some(v.plugin_id.clone()),
-        source_id: Some(v.source_id.clone()),
-        source_installation_id: Some(v.provider_installation_id.clone()),
+        item_name: SharedString::from(&v.tab_label),
+        source_plugin_id: SharedString::from(&v.plugin_id),
+        source_id: SharedString::from(&v.source_id),
+        source_installation_id: Some(SharedString::from(&v.provider_installation_id)),
         visit_id: Some(id),
         entry_key: None,
         is_folder: true,
@@ -76,7 +79,7 @@ pub(super) fn render(
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
     let model = ctx.model;
-    let pages = ctx.rctx.page_target();
+    let pages = ctx.rctx.pages.clone();
     let t = ctx.rctx.tokens;
     let fixed = match node {
         ViewNode::SearchField {
@@ -149,18 +152,29 @@ pub(super) fn render(
             )
         }
         ViewNode::SourceFilters { .. } => {
-            let mut list = div().w_full().flex().flex_col().gap(px(4.));
+            let mut list = vstack(4.).w_full();
             let origin = Rc::new(v.request());
-            for (index, f) in v.filters.iter().enumerate() {
+            // Match filter_request: rapid edits of another filter keep this
+            // option live, but a different query or source cannot inherit it.
+            let scope = stable_ui_hash((
+                &key,
+                &origin.provider_installation_id,
+                &origin.plugin_id,
+                &origin.source_id,
+                &origin.folder_id,
+                &origin.query,
+                &origin.sort,
+            ));
+            for f in &v.filters {
                 let mut strip = div()
-                    .id(gpui::SharedString::from(format!("{key}-{index}")))
+                    .id(stable_element_id("wb-filter", (scope, &f.id)))
                     .flex()
                     .gap(px(4.))
                     .items_center()
                     .overflow_x_scroll()
                     .child(f.label.clone());
                 let selected = v.filter.get(&f.id).or(f.selected.as_ref());
-                for (j, option) in f.options.iter().enumerate() {
+                for option in &f.options {
                     let field = f.id.clone();
                     let value = option.value.clone();
                     let pages = pages.clone();
@@ -170,7 +184,7 @@ pub(super) fn render(
                         host_button(
                             model,
                             t,
-                            gpui::SharedString::from(format!("{key}-{index}-{j}")),
+                            stable_element_id("wb-option", &value),
                             option.label.clone(),
                             !active || !f.required,
                             move |shell, w, cx| {
@@ -203,22 +217,11 @@ pub(super) fn render(
                 .position(|season| Some(&season.id) == v.folder_id.as_ref())
                 .unwrap_or(0);
             let generation = v.page_generation();
-            let labels = v
-                .siblings
-                .iter()
-                .map(|season| {
-                    season.badge.as_ref().map_or_else(
-                        || season.name.clone(),
-                        |badge| format!("{} · {badge}", season.name),
-                    )
-                })
-                .collect();
             picker(
                 ctx,
-                key,
-                labels,
+                format!("{key}:{id}:{generation}").into(),
+                Picker::Siblings(&v.siblings),
                 active,
-                false,
                 cx,
                 move |index, shell, w, cx| {
                     pages.request(
@@ -234,47 +237,77 @@ pub(super) fn render(
                 },
             )
         }
-        ViewNode::NumberGrid { target, .. } => episodes(ctx, id, target.clone(), window, cx),
+        ViewNode::NumberGrid { target, .. } => episodes(ctx, key, id, target.clone(), window, cx),
         _ => div().into_any_element(),
     }
+}
+
+enum Picker<'a> {
+    Siblings(&'a [SourceEntry]),
+    Segments(&'a EpisodeIndex),
 }
 
 /// Short lists fit inline. A constrained viewport keeps one selected label
 /// visible and expands a bounded, scrollable set of choices on demand.
 fn picker(
     ctx: &LayoutNodeCtx<'_>,
-    key: gpui::SharedString,
-    labels: Vec<String>,
+    key: SharedString,
+    items: Picker<'_>,
     active: usize,
-    ranges: bool,
     cx: &gpui::App,
-    choose: impl Fn(usize, &mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
+    choose: impl Fn(usize, &mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
 ) -> AnyElement {
     let t = ctx.rctx.tokens;
     let model = ctx.model;
     let shell = model.read(cx);
     let loc = shell.ui_locale();
-    let compact = if ranges {
-        labels.len() as f32 * 94. > ctx.allocated_w
-    } else {
-        labels.len() > 3
+    let (count, compact) = match items {
+        Picker::Siblings(rows) => (rows.len(), rows.len() > 3),
+        Picker::Segments(index) => (
+            index.groups.len(),
+            index.groups.len() as f32 * 94. > ctx.allocated_w,
+        ),
+    };
+    let label = |i: usize| match items {
+        Picker::Segments(index) => index.label(i),
+        Picker::Siblings(rows) => {
+            let season = &rows[i];
+            season.badge.as_ref().map_or_else(
+                || season.name.clone(),
+                |badge| format!("{} · {badge}", season.name),
+            )
+        }
+    };
+    let choose = Rc::new(choose);
+    let choice = |i: usize, step: Option<&'static str>| {
+        let target = match items {
+            Picker::Siblings(rows) => stable_ui_hash(&rows[i].id),
+            Picker::Segments(index) => u64::from(index.groups[i]),
+        };
+        let choose = choose.clone();
+        host_button(
+            model,
+            t,
+            stable_element_id("wb-choice", (&key, step.is_some(), target)),
+            step.map_or_else(|| label(i), str::to_owned),
+            i != active,
+            move |shell, w, cx| {
+                shell.workbench_ui.catalog_picker = None;
+                choose(i, shell, w, cx)
+            },
+        )
+        .flex_none()
     };
     let open = shell.workbench_ui.catalog_picker.as_ref() == Some(&key);
-    let mut root = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .min_w_0()
-        .gap(px(4.));
+    let mut root = vstack(4.).flex_none().w_full().min_w_0();
     let mut row = div().id(key.clone()).w_full().min_w_0().flex().gap(px(5.));
     if compact {
         let toggle = key.clone();
         let header = host_button(
             model,
             t,
-            gpui::SharedString::from(format!("{key}-toggle")),
-            format!("{} {}", labels[active], if open { "▴" } else { "▾" }),
+            stable_element_id("wb-picker-toggle", &key),
+            format!("{} {}", label(active), if open { "▴" } else { "▾" }),
             true,
             move |shell, _, cx| {
                 shell.workbench_ui.catalog_picker = (!open).then(|| toggle.clone());
@@ -284,31 +317,16 @@ fn picker(
         .aria_expanded(open)
         .flex_1();
         let mut head = div().flex().w_full().min_w_0().gap(px(4.));
-        if ranges {
-            let step = |index: usize, label: &'static str| {
-                let choose = choose.clone();
-                host_button(
-                    model,
-                    t,
-                    gpui::SharedString::from(format!("{key}-{label}")),
-                    label,
-                    index != active,
-                    move |shell, w, cx| {
-                        shell.workbench_ui.catalog_picker = None;
-                        choose(index, shell, w, cx)
-                    },
-                )
-                .flex_none()
-            };
+        if matches!(items, Picker::Segments(_)) {
             head = head
-                .child(step(
+                .child(choice(
                     active.saturating_sub(1),
-                    loc.pick("上一段", "Previous"),
+                    Some(loc.pick("上一段", "Previous")),
                 ))
                 .child(header)
-                .child(step(
-                    (active + 1).min(labels.len() - 1),
-                    loc.pick("下一段", "Next"),
+                .child(choice(
+                    (active + 1).min(count - 1),
+                    Some(loc.pick("下一段", "Next")),
                 ));
         } else {
             head = head.child(header);
@@ -321,37 +339,118 @@ fn picker(
     } else {
         row = row.overflow_x_scroll();
     }
-    for (i, label) in labels.into_iter().enumerate() {
-        let choose = choose.clone();
+    for i in 0..count {
         row = row.child(
-            host_button(
-                model,
-                t,
-                gpui::SharedString::from(format!("{key}-{i}")),
-                label,
-                i != active,
-                move |shell, w, cx| {
-                    shell.workbench_ui.catalog_picker = None;
-                    choose(i, shell, w, cx)
-                },
-            )
-            .flex_none()
-            .aria_toggled((i == active).into())
-            .when(i == active, |b| b.border_color(t.accent)),
+            choice(i, None)
+                .aria_toggled((i == active).into())
+                .when(i == active, |b| b.border_color(t.accent)),
         );
     }
     root.child(row).into_any_element()
 }
 
+const EPISODE_SEGMENT: u32 = 100;
+
+/// One snapshot per window. Only fully numbered visits group by episode
+/// number; mixed titles keep the provider's order and page by position.
+pub(in crate::ui::workbench_view) struct EpisodeIndex {
+    numbers: Option<Box<[u32]>>,
+    groups: Vec<u32>,
+    last: u32,
+    watched: Option<u32>,
+}
+
+impl EpisodeIndex {
+    fn new<'a>(
+        mut rows: impl ExactSizeIterator<Item = (&'a str, Option<f32>)> + Clone + DoubleEndedIterator,
+    ) -> Self {
+        let mut groups = Vec::new();
+        let mut last = 0;
+        let mut watched = None;
+        let mut numbers = Vec::new();
+        for (name, ratio) in rows.clone() {
+            let Some(n) = episode_number(name).filter(|&n| n > 0) else {
+                let last = rows.len() as u32;
+                let watched = rows
+                    .rposition(|(_, ratio)| ratio.is_some_and(|r| r > 0.))
+                    .map(|i| i as u32 / EPISODE_SEGMENT);
+                return Self {
+                    numbers: None,
+                    groups: (0..last.div_ceil(EPISODE_SEGMENT)).collect(),
+                    last,
+                    watched,
+                };
+            };
+            // Skip the numeric table entirely for title-only directories.
+            if numbers.is_empty() {
+                numbers.reserve_exact(rows.len());
+            }
+            numbers.push(n);
+            last = last.max(n);
+            let group = (n - 1) / EPISODE_SEGMENT;
+            if groups.last() != Some(&group) {
+                groups.push(group);
+            }
+            if ratio.is_some_and(|r| r > 0.) {
+                watched = watched.max(Some(group));
+            }
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        groups.shrink_to_fit();
+        Self {
+            numbers: Some(numbers.into_boxed_slice()),
+            groups,
+            last,
+            watched,
+        }
+    }
+
+    fn label(&self, i: usize) -> String {
+        let base = self.groups[i] * EPISODE_SEGMENT;
+        let end = base.saturating_add(EPISODE_SEGMENT).min(self.last);
+        format!("{}–{end}", base + 1)
+    }
+
+    fn segment(&self, i: usize) -> u32 {
+        self.numbers.as_ref().map_or(i as u32, |n| n[i] - 1) / EPISODE_SEGMENT
+    }
+
+    fn active(&self, requested: Option<u32>, playing: Option<usize>) -> usize {
+        let find = |id| self.groups.binary_search(&id).ok();
+        requested
+            .and_then(find)
+            .or_else(|| {
+                playing
+                    .map(|i| self.segment(i))
+                    .or(self.watched)
+                    .and_then(find)
+            })
+            .unwrap_or_default()
+    }
+
+    fn visible(&self, active: usize, total: usize) -> impl Iterator<Item = usize> + '_ {
+        let group = self.groups.get(active).copied().unwrap_or_default();
+        let range = if self.numbers.is_some() {
+            0..total
+        } else {
+            let start = group as usize * EPISODE_SEGMENT as usize;
+            start..(start + EPISODE_SEGMENT as usize).min(total)
+        };
+        range.filter(move |&i| self.segment(i) == group)
+    }
+}
+
 fn episodes(
     ctx: &LayoutNodeCtx<'_>,
+    key: SharedString,
     id: u64,
     target: Option<String>,
     window: &Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
     let model = ctx.model;
-    let pages = ctx.rctx.page_target();
+    let pages = &ctx.rctx.pages;
     let shell = model.read(cx);
     let t = ctx.rctx.tokens;
     let loc = shell.ui_locale();
@@ -377,11 +476,7 @@ fn episodes(
     }
     let shell = model.read(cx);
     let v = shell.plugins().live_catalog_visit(id).unwrap();
-    let current = shell
-        .plugins()
-        .active_stream_meta()
-        .filter(|m| m.matches_source(Some(&v.plugin_id), Some(&v.source_id)))
-        .and_then(|m| m.entry_id.as_deref());
+    let current = shell.app.playing_visit_entry_index(v);
     // Only a pinned catalog can be collected again without mixing episodes from
     // different snapshots. Other sources supply their playlist when resolving.
     let play_action = if v.has_stable_revision() {
@@ -389,92 +484,53 @@ fn episodes(
     } else {
         ViewAction::PlayEntry
     };
-    const EPISODE_SEGMENT: usize = 100;
-    let total_entries = v.entries.len().min(2000);
-    let numbers = {
-        let stamp = (v.visit_id, v.page_generation(), v.entries.len());
-        let mut cache = shell.workbench_ui.episode_numbers.borrow_mut();
-        if let Some((cid, cgen, clen, cached)) = cache.as_ref()
-            && (*cid, *cgen, *clen) == stamp
+    // The last automatic page can cross the fetch limit. Index every loaded
+    // row, and recompute only when replacement or append changes the snapshot.
+    let total_entries = v.entries.len();
+    let index = {
+        let stamp = (id, generation, total_entries);
+        let mut cache = shell.workbench_ui.episode_index.borrow_mut();
+        if let Some((cached, index)) = cache.as_ref()
+            && *cached == stamp
         {
-            cached.clone()
+            index.clone()
         } else {
-            let parsed = v
-                .entries
-                .iter()
-                .map(|e| episode_number(&e.entry.name).filter(|n| *n > 0))
-                .collect::<Option<Vec<_>>>()
-                .map(Rc::<[u32]>::from);
-            *cache = Some((stamp.0, stamp.1, stamp.2, parsed.clone()));
-            parsed
+            let index = Rc::new(EpisodeIndex::new(
+                v.entries
+                    .iter()
+                    .map(|e| (e.entry.name.as_str(), e.entry.watched_ratio)),
+            ));
+            *cache = Some((stamp, index.clone()));
+            index
         }
     };
-    let mut result = div()
-        .w_full()
-        .min_h_0()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(6.));
-    let mut segment = None;
-    let mut pos_range = 0..total_entries;
-    if let Some(nums) = numbers.as_deref() {
-        let groups = nums.iter().map(|n| (n - 1) / 100).collect::<BTreeSet<_>>();
-        let playing = v
-            .entries
-            .iter()
-            .position(|e| Some(e.entry.playback_id()) == current)
-            .map(|i| nums[i]);
-        let watched = v
-            .entries
-            .iter()
-            .zip(nums.iter())
-            .filter(|(e, _)| e.entry.watched_ratio.is_some_and(|r| r > 0.))
-            .map(|(_, n)| *n)
-            .max();
-        segment = v
-            .episode_segment
-            .filter(|n| groups.contains(n))
-            .or_else(|| playing.or(watched).map(|n| (n - 1) / 100))
-            .or_else(|| groups.first().copied());
-        if groups.len() > 1 {
-            let groups = groups.into_iter().collect::<Vec<_>>();
-            let last = nums.iter().copied().max().unwrap_or_default();
-            let labels = groups
-                .iter()
-                .map(|g| {
-                    format!(
-                        "{}–{}",
-                        g * 100 + 1,
-                        (g * 100).saturating_add(100).min(last)
-                    )
-                })
-                .collect();
-            let active = groups.iter().position(|&g| segment == Some(g)).unwrap_or(0);
-            let target_page = pages.clone();
-            let groups = Rc::new(groups);
-            let bar = picker(
-                ctx,
-                ctx.rctx.element_id("episode-groups", &id.to_string()),
-                labels,
-                active,
-                true,
-                cx,
-                move |index, shell, _, cx| {
-                    target_page.request(
-                        shell,
-                        Nav::Episode {
-                            visit: id,
-                            generation,
-                            segment: Some(groups[index]),
-                            jump: None,
-                        },
-                        None,
-                        cx,
-                    );
-                },
-            );
-            let field = crate::ui::state::catalog_field(pages.instance.0, id, "jump");
+    let mut result = vstack(6.).w_full().min_h_0().flex_1();
+    let active = index.active(v.episode_segment, current);
+    if index.groups.len() > 1 {
+        let target_page = pages.clone();
+        let selected = index.clone();
+        result = result.child(picker(
+            ctx,
+            format!("{key}:{id}:{generation}").into(),
+            Picker::Segments(&index),
+            active,
+            cx,
+            move |i, shell, _, cx| {
+                target_page.request(
+                    shell,
+                    Nav::Episode {
+                        visit: id,
+                        generation,
+                        segment: Some(selected.groups[i]),
+                        jump: None,
+                    },
+                    None,
+                    cx,
+                );
+            },
+        ));
+        if index.numbers.is_some() {
+            let field = crate::ui::state::catalog_field(pages.instance.0, id, &key);
             let submit = field.clone();
             let pages = pages.clone();
             let target = target.clone();
@@ -507,7 +563,7 @@ fn episodes(
                         Nav::Episode {
                             visit: id,
                             generation,
-                            segment: (!play).then_some((n - 1) / 100),
+                            segment: (!play).then_some((n - 1) / EPISODE_SEGMENT),
                             jump: (!play).then_some(n),
                         },
                         None,
@@ -528,7 +584,7 @@ fn episodes(
                     shell.notify_ui(cx);
                 },
             );
-            result = result.child(bar).child(render_text_field(
+            result = result.child(render_text_field(
                 model,
                 TextFieldSpec::form(
                     field,
@@ -541,54 +597,6 @@ fn episodes(
                 cx,
             ));
         }
-    } else if total_entries > EPISODE_SEGMENT {
-        let seg_count = total_entries.div_ceil(EPISODE_SEGMENT) as u32;
-        let playing_seg = v.entries[..total_entries]
-            .iter()
-            .position(|e| Some(e.entry.playback_id()) == current)
-            .map(|i| (i / EPISODE_SEGMENT) as u32);
-        let watched_seg = v.entries[..total_entries]
-            .iter()
-            .rposition(|e| e.entry.watched_ratio.is_some_and(|r| r > 0.))
-            .map(|i| (i / EPISODE_SEGMENT) as u32);
-        let active_seg = v
-            .episode_segment
-            .filter(|&s| s < seg_count)
-            .or(playing_seg)
-            .or(watched_seg)
-            .unwrap_or(0);
-        let labels = (0..seg_count)
-            .map(|g| {
-                let first = g as usize * EPISODE_SEGMENT + 1;
-                let last = ((g as usize + 1) * EPISODE_SEGMENT).min(total_entries);
-                format!("{first}–{last}")
-            })
-            .collect();
-        let target_page = pages.clone();
-        let bar = picker(
-            ctx,
-            ctx.rctx.element_id("episode-groups", &id.to_string()),
-            labels,
-            active_seg as usize,
-            true,
-            cx,
-            move |index, shell, _, cx| {
-                target_page.request(
-                    shell,
-                    Nav::Episode {
-                        visit: id,
-                        generation,
-                        segment: Some(index as u32),
-                        jump: None,
-                    },
-                    None,
-                    cx,
-                );
-            },
-        );
-        result = result.child(bar);
-        let start = active_seg as usize * EPISODE_SEGMENT;
-        pos_range = start..(start + EPISODE_SEGMENT).min(total_entries);
     }
     let (scroll, _) = shell.workbench_ui.collection_scroll(
         ctx.rctx.element_id("episodes", ctx.path),
@@ -601,7 +609,7 @@ fn episodes(
         *shell.workbench_ui.page_scroll.borrow_mut() = Some(scroll.clone());
     }
     let mut cells = div()
-        .id(("episodes", id as usize))
+        .id(stable_element_id("episodes", (&key, id)))
         .track_scroll(&scroll)
         .w_full()
         .min_h_0()
@@ -611,13 +619,10 @@ fn episodes(
         .flex_wrap()
         .content_start()
         .gap(px(5.));
-    for i in pos_range {
+    for i in index.visible(active, total_entries) {
         let entry = &v.entries[i];
-        let n = numbers.as_deref().map(|nums| nums[i]);
-        if n.is_some_and(|n| Some((n - 1) / 100) != segment) {
-            continue;
-        }
-        let selected = Some(entry.entry.playback_id()) == current || (n.is_some() && n == v.jump);
+        let n = index.numbers.as_deref().map(|nums| nums[i]);
+        let selected = current == Some(i) || (n.is_some() && n == v.jump);
         let label = n.map_or_else(|| entry.entry.name.clone(), |n| n.to_string());
         let pages = pages.clone();
         let target = target.clone();
@@ -626,7 +631,7 @@ fn episodes(
             host_button(
                 model,
                 t,
-                ("episode", i),
+                stable_element_id("episode", (generation, &entry.key)),
                 label,
                 entry.entry.is_playable(),
                 move |shell, w, cx| {
@@ -690,4 +695,39 @@ fn episodes(
         );
     }
     result.child(cells).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_groups_preserve_sparse_order_and_use_ordinal_pages_for_mixed_titles() {
+        let numbered = EpisodeIndex::new(
+            [
+                ("第 208 集", Some(0.5)),
+                ("P2", Some(1.0)),
+                ("208", None),
+                ("4294967295", None),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(numbered.groups, [0, 2, 42_949_672]);
+        assert_eq!(numbered.label(2), "4294967201–4294967295");
+        assert_eq!(numbered.active(None, None), 1);
+        assert_eq!(numbered.active(Some(1), Some(1)), 0);
+        assert_eq!(numbered.active(Some(2), Some(1)), 1);
+        assert_eq!(numbered.visible(1, 4).collect::<Vec<_>>(), [0, 2]);
+
+        let mixed = EpisodeIndex::new((0..203).map(|i| {
+            (
+                if i == 202 { "花絮" } else { "P2" },
+                (i == 160).then_some(0.5),
+            )
+        }));
+        assert!(mixed.numbers.is_none());
+        assert_eq!(mixed.active(None, None), 1);
+        assert_eq!(mixed.label(2), "201–203");
+        assert_eq!(mixed.visible(2, 203).collect::<Vec<_>>(), [200, 201, 202]);
+    }
 }

@@ -6,7 +6,7 @@ use crate::ui::kit::text_buffer::{
 
 #[derive(Clone)]
 pub(super) struct SelectionTarget {
-    revision: u64,
+    version: (u64, u64),
     range: Range<usize>,
 }
 
@@ -17,7 +17,7 @@ impl SelectionTarget {
             && field
                 .area
                 .as_ref()
-                .is_some_and(|a| a.revision == self.revision)
+                .is_some_and(|a| !a.source_mode && !a.read_only && a.version() == self.version)
     }
 }
 
@@ -156,7 +156,7 @@ pub(super) fn toolbar(
             _ => false,
         });
         let target = SelectionTarget {
-            revision: area.revision,
+            version: area.version(),
             range: input.selected_range.clone(),
         };
         let glyph = match action {
@@ -222,29 +222,24 @@ pub(super) fn toolbar(
                 Action::Reset => {
                     field.edit_frame(|f| f.picture = Default::default());
                 }
-                Action::Crop | Action::Full | Action::Cancel | Action::Apply => {
-                    let Some(frame) = field.selected_frame() else {
-                        return;
-                    };
-                    let offset = frame.offset;
-                    let current = frame.picture.crop;
-                    let a = field.area.as_mut().unwrap();
-                    match action {
-                        Action::Apply => {
-                            if let Some((at, crop)) = a.crop.take()
-                                && offset == at
-                            {
-                                field.edit_frame(|f| f.picture.crop = crop);
-                            }
-                        }
-                        Action::Cancel => a.crop = None,
-                        Action::Full => a.crop = Some((offset, Crop::default())),
-                        _ => a.crop = Some((offset, current)),
-                    }
-                    if !matches!(action, Action::Apply) {
+                Action::Cancel | Action::Apply => {
+                    if field.finish_crop(matches!(action, Action::Apply)) != Some(true) {
                         s.notify_ui(cx);
                         return;
                     }
+                }
+                Action::Crop | Action::Full => {
+                    let Some(frame) = field.selected_frame() else {
+                        return;
+                    };
+                    let crop = if matches!(action, Action::Full) {
+                        Crop::default()
+                    } else {
+                        frame.picture.crop
+                    };
+                    field.area.as_mut().unwrap().crop = Some((frame.offset, crop));
+                    s.notify_ui(cx);
+                    return;
                 }
                 Action::Caption => {
                     let Some(frame) = field.selected_frame() else {
@@ -447,10 +442,14 @@ mod tests {
         field.area.as_mut().unwrap().markdown = true;
         field.selected_range = 0..image.len();
         let target = SelectionTarget {
-            revision: field.area.as_ref().unwrap().revision,
+            version: field.area.as_ref().unwrap().version(),
             range: field.selected_range.clone(),
         };
         assert!(target.matches(&field));
+        let mut other = TextInputState::document(field.text().to_owned(), false, 4096);
+        other.area.as_mut().unwrap().markdown = true;
+        other.selected_range = target.range.clone();
+        assert!(!target.matches(&other));
         field.selected_range = image.len() + 1..field.text().len();
         assert!(field.selected_frame().is_some());
         assert!(!target.matches(&field));

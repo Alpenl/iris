@@ -905,7 +905,6 @@ impl<S: SessionPort> AppModel<S> {
     /// ownership and stashing any custom workbench exit for newly disabled plugins.
     pub(super) fn reconcile_plugin_enablement_delta(
         &mut self,
-        disabled_plugins: &[String],
         now: Instant,
     ) -> (Vec<(String, bool)>, Vec<String>, PluginBatchOutcome) {
         let toggles: Vec<(String, bool)> = self
@@ -913,7 +912,7 @@ impl<S: SessionPort> AppModel<S> {
             .list()
             .iter()
             .filter_map(|p| {
-                let want_enabled = !disabled_plugins.iter().any(|d| d == &p.id);
+                let want_enabled = self.wants_plugin_enabled(&p.id);
                 (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
             })
             .collect();
@@ -1051,6 +1050,7 @@ impl<S: SessionPort> AppModel<S> {
         let (mut workbench, settings_changed, presets_changed) = self
             .workbench
             .reload_imported_files(target_dir, &report.copied_files);
+        let active_queue = self.catalog.queue().revision();
         let (bookmarks_changed, store_changed, queue_changed) =
             self.catalog.reload_imported_stores(
                 target_dir,
@@ -1078,6 +1078,12 @@ impl<S: SessionPort> AppModel<S> {
             now,
         );
 
+        // Importing a public queue during private playback leaves the
+        // active queue untouched until the privacy context changes.
+        if queue_changed && self.catalog.queue().revision() != active_queue {
+            self.queue_pause_after_each = false;
+        }
+
         Ok((
             PortableImportOutcome {
                 report,
@@ -1099,45 +1105,35 @@ impl<S: SessionPort> AppModel<S> {
     /// stale `speed_before_automation` from a prior rule never clobbers the imported baseline.
     fn apply_imported_session_baseline(&mut self) {
         let idle = !self.playback.session().is_loaded() && !self.has_media_load_pending();
-        let active = self.workbench.settings.clone();
-        let session_settings = self.session_settings();
+        let active = self.session_settings();
         {
             let session = self.playback.session_mut();
-            session.apply_settings(&session_settings);
+            session.apply_settings(&active);
             session.set_initial_photo_background(active.photo_background);
             let _ = session.set_photo_background(active.photo_background);
             let audio_dev = if active.audio_device.is_empty() {
                 "auto".to_owned()
             } else {
-                active.audio_device.clone()
+                active.audio_device
             };
             let _ = session.execute(Command::SetAudioDevice(audio_dev));
-            if let Some(vol) = active.volume {
+            if let Some(vol) = active.volume.or(idle.then_some(100.0)) {
                 let _ = session.execute(Command::SetVolume(vol));
-            } else if idle {
-                let _ = session.execute(Command::SetVolume(100.0));
             }
             // Apply `SetMute` AFTER `SetVolume` because `SetVolume(> 0)` clears mute.
             let _ = session.execute(Command::SetMute(active.muted));
             let _ = session.execute(Command::SetSubVisibility(active.sub_visible));
         }
-        if let Some(speed) = active.speed {
+        let key = iris_core::ownership::ControlledStateKey::PlaybackSpeed;
+        let speed = active.speed.or_else(|| {
+            (idle || self.playback.ownership().active_owner(key).is_none()).then_some(1.0)
+        });
+        if let Some(speed) = speed {
             let _ = self
                 .playback
                 .session_mut()
                 .execute(Command::SetSpeed(speed));
-            self.playback
-                .record_user_ownership(iris_core::ownership::ControlledStateKey::PlaybackSpeed);
-        } else if idle
-            || self
-                .playback
-                .ownership()
-                .active_owner(iris_core::ownership::ControlledStateKey::PlaybackSpeed)
-                .is_none()
-        {
-            let _ = self.playback.session_mut().execute(Command::SetSpeed(1.0));
-            self.playback
-                .record_user_ownership(iris_core::ownership::ControlledStateKey::PlaybackSpeed);
+            self.playback.record_user_ownership(key);
         }
     }
 
@@ -1161,11 +1157,10 @@ impl<S: SessionPort> AppModel<S> {
             }
             self.plugins.clear_deferred_preset_activation();
             if workbench.locale_changed {
-                let tag = self.system_locale_tag.clone();
-                let _ = self.set_system_locale_tag(tag);
+                self.sync_resolved_locale();
             }
-            let active_settings = self.workbench.settings.clone();
             self.apply_imported_session_baseline();
+            let active_settings = &self.workbench.settings;
             if (self.catalog.sort_by(), self.catalog.sort_order())
                 != (active_settings.sort_by, active_settings.sort_order)
             {
@@ -1181,8 +1176,7 @@ impl<S: SessionPort> AppModel<S> {
             }
             // Reconcile live plugin enablement against restored `settings.disabled_plugins`.
             if !self.is_safe_mode() {
-                let (plugin_toggles, _, toggle_out) =
-                    self.reconcile_plugin_enablement_delta(&active_settings.disabled_plugins, now);
+                let (plugin_toggles, _, toggle_out) = self.reconcile_plugin_enablement_delta(now);
                 plugin_outcome.merge(toggle_out);
                 self.reconcile_plugin_outcome(&mut plugin_outcome);
                 if !plugin_toggles.is_empty()

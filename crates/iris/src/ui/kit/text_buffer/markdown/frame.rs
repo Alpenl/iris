@@ -159,6 +159,31 @@ impl Frame {
     }
 }
 impl TextInputState {
+    /// None leaves the key to the editor. A handled crop only needs an edit
+    /// notification if it actually changed the selected picture.
+    pub(in crate::ui) fn crop_key(&mut self, key: &str) -> Option<bool> {
+        self.finish_crop(match key {
+            "enter" => true,
+            "escape" => false,
+            _ => return None,
+        })
+    }
+
+    pub(in crate::ui) fn finish_crop(&mut self, apply: bool) -> Option<bool> {
+        let (offset, crop) = self.area.as_ref()?.crop?;
+        if apply
+            && self
+                .selected_frame()
+                .is_some_and(|f| f.offset == offset && f.picture.crop != crop)
+        {
+            // A successful document edit clears the crop. Keep it on quota
+            // failure so a second Enter cannot replace the image with a newline.
+            return Some(self.edit_frame(|f| f.picture.crop = crop));
+        }
+        self.area.as_mut()?.crop = None;
+        Some(false)
+    }
+
     pub(in crate::ui) fn edit_frame(&mut self, update: impl FnOnce(&mut Frame)) -> bool {
         let Some(mut frame) = self.selected_frame().cloned() else {
             return false;
@@ -214,7 +239,8 @@ mod tests {
         let source = format!("[00:01](#t=1000)\n![视频帧](attachment:{hash})");
         let mut s = TextInputState::document(source.clone(), false, 2048);
         s.area.as_mut().unwrap().markdown = true;
-        s.select_word_at_display(6);
+        let view = s.projection().cloned();
+        s.select_word_at_display(6, view.as_deref());
         let p = Picture {
             percent: 68,
             align: Align::Right,

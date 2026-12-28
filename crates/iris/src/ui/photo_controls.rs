@@ -1,5 +1,6 @@
 //! Per-window photograph controls. A comparison pins the visible pixels and
 //! their orientation. B remains the only active media and annotation target.
+use crate::ui::strings::feedback;
 use gpui::{Context, Keystroke, Window};
 use iris_app::StepAction;
 use iris_core::geometry::{ImageView, OrientationTransform};
@@ -78,15 +79,14 @@ impl PhotoPeek {
     }
 
     #[cfg(test)]
-    pub(super) fn test_stub(key: &str, saved: ImageView) -> Self {
-        Self {
-            key: iris_core::keymap::HeldKey::bare(key),
-            saved,
-            orientation: OrientationTransform::IDENTITY,
-            viewport_snapshot: ([800., 600.], 1.0),
-            expected_zoom: saved.zoom,
-            expected_fits_width: saved.fits_width(),
-        }
+    pub(super) fn test_stub(binding: &'static str, peeking: ImageView) -> Self {
+        Self::from_keystroke(
+            Keystroke::parse(binding).unwrap(),
+            ImageView::default(),
+            peeking,
+            OrientationTransform::IDENTITY,
+            ([800., 600.], 1.),
+        )
     }
 }
 
@@ -107,13 +107,7 @@ impl WindowShell {
             Ok((texture, wb))
         });
         let Ok((texture, wb)) = result else {
-            self.show_toast(
-                self.ui_locale().pick(
-                    "无法更改透明背景",
-                    "Could not change transparency background",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::background_change_failed(self.ui_locale()), cx);
             return false;
         };
         self.photos.background = texture;
@@ -160,34 +154,22 @@ impl WindowShell {
 
     pub(super) fn toggle_photo_compare(&mut self, cx: &mut Context<Self>) {
         if self.photos.exit_compare() {
-            self.photos.discard_peek();
             self.photos.cancel();
+            self.end_photo_peek(None, cx);
             self.sync_viewport_effects(cx);
             self.notify_ui(cx);
             return;
         }
         let Some(target) = self.comparison_target() else {
             if self.playback_view().kind() == Some(Kind::Photo) && !self.media_load_pending() {
-                self.show_toast(
-                    self.ui_locale().pick(
-                        "请在普通模式下比较同一文件夹中的两张照片",
-                        "Compare two photos from the same local folder outside private mode",
-                    ),
-                    cx,
-                );
+                self.show_toast(feedback::compare_requirements(self.ui_locale()), cx);
             }
             return;
         };
         self.stop_slideshow();
         self.end_photo_peek(None, cx);
         let Some(reference) = self.photos.pin(self.photo_plane().map(|p| p.orientation)) else {
-            self.show_toast(
-                self.ui_locale().pick(
-                    "此照片不支持并排比较",
-                    "Comparison unavailable for this photo",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::compare_unavailable(self.ui_locale()), cx);
             return;
         };
         self.photos.direction = 1;
@@ -283,7 +265,7 @@ impl WindowShell {
     ) -> Option<ImageView> {
         let session = self.playback_view();
         let same_album = match (session.current_media_uri(), item.target_uri()) {
-            (Some(cur), Some(next)) => super::native_photo::same_photo_album(&cur, &next),
+            (Some(cur), Some(next)) => cur.same_photo_album(&next),
             _ => false,
         };
         let keep = (self.photos.keep_view || self.photos.comparing_or_pending())
@@ -303,27 +285,13 @@ mod tests {
 
     #[test]
     fn photo_peek_matches_shifted_symbols_and_modifier_releases() {
-        let shifted = Keystroke::parse("shift-z").unwrap();
-        let peek = PhotoPeek::from_keystroke(
-            shifted,
-            ImageView::default(),
-            ImageView::default(),
-            OrientationTransform::IDENTITY,
-            ([800., 600.], 1.),
-        );
+        let peek = PhotoPeek::test_stub("shift-z", ImageView::default());
         assert!(peek.key.matches_key_up("z"));
         assert!(peek.key.matches_key_up("Z"));
         assert!(peek.key.matches_key_up("shift"));
         assert!(!peek.key.matches_key_up("control"));
 
-        let bang = Keystroke::parse("!").unwrap();
-        let peek_bang = PhotoPeek::from_keystroke(
-            bang,
-            ImageView::default(),
-            ImageView::default(),
-            OrientationTransform::IDENTITY,
-            ([800., 600.], 1.),
-        );
+        let peek_bang = PhotoPeek::test_stub("!", ImageView::default());
         assert!(peek_bang.key.matches_key_up("!"));
         assert!(peek_bang.key.matches_key_up("1"));
         assert!(peek_bang.key.matches_key_up("shift"));
@@ -345,26 +313,17 @@ mod tests {
     fn photo_peek_reconcile_allows_pan_and_resize_but_invalidates_mutations() {
         let mut peeking = ImageView::default();
         peeking.toggle_actual_size([800., 600.], [3200., 2400.], 1.0);
-        let mut peek = PhotoPeek::from_keystroke(
-            Keystroke::parse("z").unwrap(),
-            ImageView::default(),
-            peeking,
-            OrientationTransform::IDENTITY,
-            ([800., 600.], 1.0),
-        );
+        let mut peek = PhotoPeek::test_stub("z", peeking);
         // Panning keeps peek alive.
         let mut panned = peeking;
         panned.pan_by([40., -20.], [800., 600.], [3200., 2400.]);
         assert!(peek.reconcile(panned, OrientationTransform::IDENTITY, ([800., 600.], 1.0)));
 
         // Window resize updates zoom baseline and keeps peek alive.
+        let resized_viewport = ([1000., 700.], 1.0);
         let mut resized = panned;
-        resized.sync_photo_viewport([1000., 700.], [3200., 2400.], 1.0);
-        assert!(peek.reconcile(
-            resized,
-            OrientationTransform::IDENTITY,
-            ([1000., 700.], 1.0)
-        ));
+        resized.sync_photo_viewport(resized_viewport.0, [3200., 2400.], resized_viewport.1);
+        assert!(peek.reconcile(resized, OrientationTransform::IDENTITY, resized_viewport));
 
         // Rotation / flip invalidates peek so key-up does not clobber the rotated view.
         assert!(!peek.reconcile(
@@ -373,22 +332,18 @@ mod tests {
                 rotate_cw: 90,
                 ..OrientationTransform::IDENTITY
             },
-            ([1000., 700.], 1.0)
+            resized_viewport
         ));
 
         // Explicit fit or scale change at the same viewport invalidates peek.
         assert!(!peek.reconcile(
             ImageView::default(),
             OrientationTransform::IDENTITY,
-            ([1000., 700.], 1.0)
+            resized_viewport
         ));
 
         // Switching to width-fit invalidates peek.
-        let width_fit = ImageView::fit_photo_width([1000., 700.], [3200., 2400.]).unwrap();
-        assert!(!peek.reconcile(
-            width_fit,
-            OrientationTransform::IDENTITY,
-            ([1000., 700.], 1.0)
-        ));
+        let width_fit = ImageView::fit_photo_width(resized_viewport.0, [3200., 2400.]).unwrap();
+        assert!(!peek.reconcile(width_fit, OrientationTransform::IDENTITY, resized_viewport));
     }
 }

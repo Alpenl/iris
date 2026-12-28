@@ -1349,6 +1349,23 @@ def check_toolbar(session):
         wait(visible_dock, lambda s: picked(s, expected + 1), "overflow plugin reply")
         results.append({"width": width, "size": size, "inline": expected, "overflow": expected + 1})
 
+    # At 960px, button 3 starts the overflow. Buttons 6 and 7 have the
+    # same label and action. The next Down must reach button 8.
+    click(session, visible_dock()["bounds"]["plugin_overflow"])
+    menu = wait(session.query_ui_json, lambda s: s["plugins"]["toolbar_overflow_buttons"],
+                "keyboard overflow menu")
+    items = menu["plugins"]["toolbar_overflow_buttons"]
+    check([(b["id"], b["action_id"]) for b in items[3:6]] == [
+        ("button-6", "pick-6"), ("button-7", "pick-6"), ("button-8", "pick-8"),
+    ], items)
+    key(session, "home")
+    for _ in range(5):
+        key(session, "down")
+    key(session, "enter")
+    selected = wait(visible_dock, lambda s: picked(s, 6) or picked(s, 8), "keyboard reply")
+    check(picked(selected, 8), selected["plugins"]["toolbar_buttons"])
+    results.append({"keyboard_after_duplicates": 8})
+
     # The status-only action moves from the dock to More. A toolbar +N
     # trigger remains mounted at this width and must not duplicate the action.
     wide = wait(visible_dock, lambda s: s["plugins"]["status_buttons"], "inline status")
@@ -1531,7 +1548,7 @@ def sweep(session, passes):
     return samples
 
 
-def sweep_covers(session, passes):
+def sweep_covers(session, movie, passes):
     """Scroll a local directory using the actual keyboard and virtualized list."""
     wait(session.query_ui_line, lambda line: f" rows={COVERS + 1} " in line, "directory scan")
     samples = []
@@ -1559,6 +1576,16 @@ def sweep_covers(session, passes):
             "painted_ids_so_far": len(ids), "cached": state["video_thumbnails"],
             **memory_sample(session.proc.pid),
         })
+    # After timing, move the last focused file down one row. The viewport and
+    # Enter must follow the same file, even when playback is still on row 1.
+    last = movie.with_name(f"clip-{COVERS - 1:03}.mp4")
+    os.link(movie, movie.with_name("added-before.mp4"))
+    key(session, f"{MOD}-r")
+    wait(session.query_ui_line, lambda line: f" rows={COVERS + 2} " in line, "directory refresh")
+    wait(lambda: interaction(session), lambda r: COVERS + 1 in dict(r["directory_covers"]),
+         "focused cover after refresh")
+    key(session, "enter")
+    wait(lambda: at_path(session, last), bool, "open the same file after refresh")
     return samples
 
 
@@ -2196,13 +2223,41 @@ def check_workbench_dial(session, package, movie):
     return report
 
 
-def make_movie(movie, source):
+def make_movie(movie, source, *, chapters=0):
+    metadata = None
+    if chapters:
+        metadata = ";FFMETADATA1\n" + "".join(
+            f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={i*500}\nEND={(i+1)*500}\ntitle=chaptest {i}\n"
+            for i in range(chapters))
     subprocess.run([
         "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-        f"{source}duration={DURATION}:size=256x144:rate=4", "-an", "-c:v", "libx264",
+        f"{source}duration={DURATION}:size=256x144:rate=4",
+        *(["-f", "ffmetadata", "-i", "pipe:0", "-map_chapters", "1"] if chapters else []),
+        "-an", "-c:v", "libx264",
         "-g", "4", "-crf", "28", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", str(movie),
-    ], check=True)
+    ], input=metadata, text=True, check=True)
+
+
+def check_timed_commands(session, chapters):
+    """Resolve real keyboard targets, including two different markers at the same time."""
+    wait(lambda: number(session, "chapter-list/count"), lambda n: n == chapters, "fixture chapters")
+    if session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    session.reveal_dock()
+    click(session, wait(lambda: session.query_ui_json()["bounds"]["more_menu"], bool, "More"))
+    last = (chapters - 1) / 2
+    for strokes, seconds in [
+        (["end"], last),
+        ([f"{MOD}-p", *"marktest", "down", "down"], 63),
+        ([f"{MOD}-p", *"chaptest", "up"], last),
+    ]:
+        for stroke in [*strokes, "enter"]:
+            key(session, stroke)
+        wait(lambda: number(session, "time-pos"), lambda t: t is not None and abs(t - seconds) < .26,
+             f"{strokes} to {seconds}s")
+        check(session.get_prop("pause") == "yes", "selecting a timestamp resumed playback")
+    return {"last_chapter": chapters, "last_start": last, "after_equal_markers": 63}
 
 
 def check_shortcut_actions(binary, log):
@@ -2217,7 +2272,13 @@ def check_shortcut_actions(binary, log):
         overrides = {"seek_forward": "d", "hold_speed_boost": "shift-d"}
         path.write_text(json.dumps({"scheme": "iris_default", "overrides": overrides}), encoding="utf-8")
         movie = root / "test.mp4"
-        make_movie(movie, "testsrc2=")
+        chapters = 160
+        make_movie(movie, "testsrc2=", chapters=chapters)
+        markers = {str(i): {"id": str(i), "position_ms": str(ms), "label": f"marktest {i}", "color": None}
+                   for i, ms in enumerate((33000, 33000, 63000))}
+        (root / "annotations.json").write_text(json.dumps({
+            movie.resolve().as_uri(): {"rating": 0, "color": None, "markers": markers}
+        }), encoding="utf-8")
         with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
             def release(stroke):
                 check(reply(session, "key-up " + stroke) == "ok", "key release failed")
@@ -2252,6 +2313,7 @@ def check_shortcut_actions(binary, log):
             wait(lambda: session.get_prop("pause"), lambda v: v == "yes", "paused after boost")
             close_player(session, b)
             focus_window(session, a)
+            timed = check_timed_commands(session, chapters)
 
             def settings_key(stroke):
                 check(reply(session, "settings-window key " + stroke) == "key true", stroke)
@@ -2282,14 +2344,23 @@ def check_shortcut_actions(binary, log):
             window_id = settings_window(session)
             settings_key("escape")
             check(settings_window(session) == window_id, "search escape closed settings")
+
+            click_setting(session, 4)
+            settings_key("a")
+            for stroke, scrolled in (("up", True), ("down", False), ("up", True), ("u", False)):
+                settings_key(stroke)
+                wait(lambda: interaction(session)["settings_scroll_y"],
+                     lambda y: (y < 0) == scrolled, f"settings search scroll after {stroke}")
+            settings_key("escape")
+            wait(controls, lambda c: c[3], "return to shortcut settings")
             close_settings(session)
             key(session, "space")
             settings_window(session)
             check(interaction(session)["pause_dispatches"] == count, "recording dispatched pause")
             close_settings(session)
             close_last_window(session, "shortcut actions")
-        return {"tap": True, "boost": 3, "after_blur": 1, "affected": 2,
-                "cancelled_unchanged": True, "space_opens_settings": True}
+        return {"tap": True, "boost": 3, "after_blur": 1, "affected": 2, "timed": timed,
+                "cancelled_unchanged": True, "space_opens_settings": True, "settings_scroll": True}
 
 
 def check_photo_shortcuts(binary, log):
@@ -2444,6 +2515,84 @@ def check_shortcut_scope(binary, log):
             close_last_window(session, "shortcut scope")
         return {"cold_start_preset": "cinema", "video_frame_seconds": after - before,
                 "audio_toggles": 2, "photo": second.name}
+
+
+def check_window_geometry(binary, log):
+    """Check Enter and cover fitting against the actual startup and user rectangles."""
+    profile = tempfile.TemporaryDirectory(prefix="iris-geometry-")
+    with profile as folder:
+        root = Path(folder)
+        (root / "settings.conf").write_text(
+            "auto_update=off\naudio_device=null\nmuted=true\nmusic_fit_window=true\n", encoding="utf-8")
+        for name, cover in (("square", "600x600"), ("second", "800x800"), ("wide", "960x540"), ("plain", None)):
+            args = ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+            if cover:
+                # Limit the source to one frame. An output frame limit can end the audio early.
+                args += ["-f", "lavfi", "-i", f"testsrc2=s={cover}:r=1:d=1", "-map", "0:a", "-map", "1:v",
+                         "-c:v", "mjpeg", "-disposition:v", "attached_pic"]
+            subprocess.run([*args, "-t", "60", "-c:a", "aac", str(root / f"{name}.m4a")], check=True, timeout=40)
+
+        with IrisHarnessSession(binary, profile=profile, log_path=log) as session:
+            focus_test_window(session)
+
+            def matches(rect, expected):
+                return all(abs(rect[k] - expected[k]) <= 2 for k in ("x", "y", "w", "h"))
+
+            def settled(label, accept):
+                last = since = None
+
+                def ready(rect):
+                    nonlocal last, since
+                    if rect != last:
+                        last, since = rect, time.monotonic()
+                    return rect and accept(rect) and time.monotonic() - since >= 0.5
+
+                return wait(lambda: interaction(session)["window_bounds"], ready, label, timeout=10, interval=0.06)
+
+            def enter(fullscreen):
+                key(session, "enter")
+                expected = f" fullscreen={str(fullscreen).lower()} "
+                wait(lambda: reply(session, "state"), lambda line: expected in line, expected, timeout=12)
+                if sys.platform == "darwin":
+                    # AppKit reports the new flag before its Space animation ends.
+                    time.sleep(1.25)
+
+            check(not interaction(session)["media_ready"], "expected an empty window")
+            initial = settled("startup", lambda r: min(r["w"], r["h"]) > 0)
+            # An untouched window cycles directly back to fullscreen after its first return.
+            for _ in range(2):
+                enter(True)
+                enter(False)
+                settled("default center", lambda r: matches(r, initial))
+
+            w, h = max(480, round(initial["w"] * .75)), max(300, round(initial["h"] * .75))
+            session.resize(w, h)
+            custom = settled("user resize", lambda r: abs(r["w"] - w) <= 2 and abs(r["h"] - h) <= 2)
+            check(not matches(custom, initial), "display too small for a distinct custom size")
+            enter(True)
+            enter(False)
+            settled("center from custom", lambda r: matches(r, initial))
+            key(session, "enter")
+            settled("restore custom", lambda r: matches(r, custom))
+            check(" fullscreen=false " in reply(session, "state"), "custom must stay windowed")
+
+            def song(name, accept):
+                path = root / f"{name}.m4a"
+                previous = int(reply(session, f"open {path}"))
+                wait(lambda: interaction(session), lambda r: (
+                    r["committed_generation"] != previous and r["media_ready"] and at_path(session, path)
+                    and session.get_prop("audio-params/samplerate") == "44100"
+                ), f"committed {name}", timeout=15)
+                check(session.pause_playback(), f"pause {name}")
+                return settled(name, accept)
+
+            square = song("square", lambda r: abs(r["w"] - 520) <= 2 and r["h"] >= r["w"])
+            song("second", lambda r: matches(r, square))
+            chrome = square["h"] - square["w"]
+            wide = song("wide", lambda r: abs(r["w"] / max(1, r["h"] - chrome) - 16 / 9) < .035)
+            restored = song("plain", lambda r: matches(r, custom))
+            close_last_window(session, "window geometry")
+            return dict(initial=initial, custom=custom, square=square, wide=wide, restored=restored)
 
 
 def check_startup_recovery(binary):
@@ -3417,6 +3566,7 @@ def parse_args(argv=None):
     mode.add_argument("--shortcut-photos", action="store_true",
                       help="Check temporary zoom, failed pictures, gallery and animated playback")
     mode.add_argument("--shortcut-scope", action="store_true", help="Check Space across video, audio and photos")
+    mode.add_argument("--window-geometry", action="store_true", help="Check Enter and music cover sizing with synthetic media")
     mode.add_argument("--account-settings", action="store_true", help="Only test telemetry opt-out in Settings")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
@@ -3446,6 +3596,8 @@ def main():
         return write_report(check_photo_shortcuts(args.bin.resolve(), log), args.output_report)
     if args.shortcut_scope:
         return write_report(check_shortcut_scope(args.bin.resolve(), log), args.output_report)
+    if args.window_geometry:
+        return write_report(check_window_geometry(args.bin.resolve(), log), args.output_report)
     if args.account_settings:
         return write_report(check_account_settings(args.bin.resolve(), log), args.output_report)
     if args.workbench_suite:
@@ -3517,7 +3669,7 @@ def main():
         if args.sweep:
             report = {"timeline": sweep(session, args.sweep)}
         elif args.covers:
-            report = {"directory": sweep_covers(session, args.covers)}
+            report = {"directory": sweep_covers(session, movie, args.covers)}
         else:
             report = {
                 "focus": check_focus(session),

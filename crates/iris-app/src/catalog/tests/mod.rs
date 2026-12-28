@@ -1,7 +1,7 @@
 mod fencing_queue;
 mod persistence;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use iris_api::v2::{
@@ -18,11 +18,21 @@ use iris_core::store::Store;
 use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
-use super::{CatalogController, CatalogCounts, DirRow, StepOptions};
+use super::{CatalogController, CatalogCounts, DirParent, DirRow, StepOptions};
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SourceBrowseParams,
 };
-use crate::test_support::{FakePlayer, TempDir, build_routed_wat, package_zip, wait_until};
+use crate::test_support::{
+    FakePlayer, TempDir, build_routed_wat, package_zip, source_entry, source_page, wait_until,
+};
+
+fn projected_rows(catalog: &CatalogController) -> Vec<DirRow<'_>> {
+    assert_eq!(catalog.row_at(catalog.row_count()), None);
+    assert_eq!(catalog.row_at(usize::MAX), None);
+    (0..catalog.row_count())
+        .map(|ix| catalog.row_at(ix).unwrap())
+        .collect()
+}
 
 pub(super) struct CatalogRig {
     dir: TempDir,
@@ -32,7 +42,80 @@ pub(super) struct CatalogRig {
     settings: Settings,
 }
 
+fn open_catalog(locations: &Path, data_dir: &Path) -> CatalogController {
+    CatalogController::with_stores(
+        LocationStore::load_from(locations),
+        Store::load_from_dir(data_dir),
+        SidebarMode::Browse,
+        SortBy::Name,
+        SortOrder::Asc,
+    )
+}
+
+const NEXT: StepOptions = StepOptions {
+    delta: 1,
+    wrap: false,
+    shuffle: false,
+};
+const WRAP_NEXT: StepOptions = StepOptions { wrap: true, ..NEXT };
+const SHUFFLE_NEXT: StepOptions = StepOptions {
+    shuffle: true,
+    ..NEXT
+};
+const WRAP_SHUFFLE_NEXT: StepOptions = StepOptions {
+    shuffle: true,
+    ..WRAP_NEXT
+};
+
 impl CatalogRig {
+    fn step(&mut self, current: Option<&MediaUri>, opts: StepOptions) -> super::StepAction {
+        self.catalog.step(
+            &mut self.plugins,
+            &mut self.player,
+            &self.settings,
+            current,
+            opts,
+            Instant::now(),
+        )
+    }
+
+    fn show_directory(
+        &mut self,
+        folder: PathBuf,
+        entries: Vec<library::Entry>,
+        current: Option<&MediaUri>,
+        local: Option<&Path>,
+    ) {
+        self.catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(folder),
+                entries,
+                subfolders: Vec::new(),
+            },
+            &self.plugins,
+            current,
+            local,
+        );
+    }
+
+    fn browse_drive(
+        &mut self,
+        folder_id: Option<String>,
+        page: Option<String>,
+    ) -> (bool, PluginBatchOutcome) {
+        self.catalog.browse_plugin_source(
+            &mut self.plugins,
+            SourceBrowseParams {
+                plugin_id: "demo.cloud",
+                source_id: "drive",
+                folder_id,
+                page,
+                query: None,
+            },
+            Instant::now(),
+        )
+    }
+
     fn new(label: &str) -> Self {
         let dir = TempDir::new(label);
         let data_dir = dir.0.join("app-data");
@@ -41,15 +124,7 @@ impl CatalogRig {
             .expect("open test PluginHost");
         let now = Instant::now();
         let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
-        let locations = LocationStore::load_from(&data_dir.join("locations.json"));
-        let store = Store::load_from_dir(&data_dir);
-        let catalog = CatalogController::with_stores(
-            locations,
-            store,
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        );
+        let catalog = open_catalog(&data_dir.join("locations.json"), &data_dir);
         Self {
             dir,
             catalog,
@@ -68,15 +143,7 @@ impl CatalogRig {
             .expect("open test PluginHost");
         let now = Instant::now();
         let (plugins, _wake_rx) = PluginController::open_window(host, &[], "graphite", now);
-        let locations = LocationStore::load_from(&locations_file);
-        let store = Store::load_from_dir(&data_dir);
-        let catalog = CatalogController::with_stores(
-            locations,
-            store,
-            SidebarMode::Browse,
-            SortBy::Name,
-            SortOrder::Asc,
-        );
+        let catalog = open_catalog(&locations_file, &data_dir);
         let app = crate::AppModel::from_parts(
             crate::playback::PlaybackOrchestrator::new(FakePlayer::default(), now),
             catalog,
@@ -201,7 +268,7 @@ fn filmstrip_decodes_every_visible_thumbnail_even_at_the_edges() {
 
     let mut rig = CatalogRig::new("filmstrip-edges");
     let folder = rig.dir.0.join("Photos");
-    let entries = (0..27)
+    let entries: Vec<_> = (0..27)
         .map(|i| {
             let name = format!("image-{i:02}.jpg");
             Entry {
@@ -213,20 +280,14 @@ fn filmstrip_decodes_every_visible_thumbnail_even_at_the_edges() {
             }
         })
         .collect();
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(folder),
-            entries,
-            subfolders: vec![],
-        },
-        &rig.plugins,
-        None,
-        None,
-    );
+    let photos: Vec<_> = entries
+        .iter()
+        .map(|e| MediaUri::Local(e.path.clone()))
+        .collect();
+    rig.show_directory(folder, entries, None, None);
+    assert!(rig.catalog.photos_from(0).eq(&photos));
     for pos in 0usize..27 {
-        let current = rig.catalog.photo_uris()[pos].clone();
-        rig.catalog.sync_current_selection(Some(&current));
-        let photos = rig.catalog.photo_uris();
+        rig.catalog.sync_current_selection(Some(&photos[pos]));
         let work = rig.catalog.prioritized_filmstrip_window(Some(pos), true);
         assert_eq!(work.len(), 13);
         assert_eq!(work[0], photos[pos]);
@@ -237,6 +298,8 @@ fn filmstrip_decodes_every_visible_thumbnail_even_at_the_edges() {
             assert_eq!(work[2], photos[pos - 1]);
         }
     }
+    assert!(rig.catalog.cache.visible().photo_uris.get().is_none());
+    assert_eq!(rig.catalog.photo_uris(), photos);
 }
 
 #[test]
@@ -263,16 +326,7 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
     let a = MediaUri::Local(folder.join("a_trip.jpg"));
     let c = MediaUri::Local(folder.join("c.jpg"));
     let e = MediaUri::Local(folder.join("e_trip.png"));
-    rig.catalog.set_local_directory(
-        LocalDirectory {
-            folder: Some(folder),
-            entries,
-            subfolders: vec![],
-        },
-        &rig.plugins,
-        Some(&a),
-        a.as_local_path(),
-    );
+    rig.show_directory(folder, entries, Some(&a), a.as_local_path());
     let target = |catalog: &CatalogController, current: &MediaUri, delta| {
         catalog
             .photo_step_target(current, delta)
@@ -290,6 +344,16 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
     assert_eq!(target(&rig.catalog, &c, 1), Some(e.clone()));
     assert_eq!(target(&rig.catalog, &a, -1), Some(e.clone()));
     assert_eq!(target(&rig.catalog, &a, 0), None);
+    assert!(
+        rig.catalog
+            .prioritized_filmstrip_window(Some(0), false)
+            .is_empty()
+    );
+    let plan = rig.catalog.photo_prefetch_plan(1, 0, &[]);
+    assert_eq!(plan.targets.len(), 2);
+    assert_eq!(plan.targets[0].uri, a);
+    assert_eq!(plan.targets[1].uri, c);
+    assert!(rig.catalog.cache.visible().photo_uris.get().is_none());
     assert_eq!(rig.catalog.queue(), &queued);
     assert!(rig.catalog.queue_return_anchor().is_none());
     rig.catalog.set_sort(
@@ -454,11 +518,10 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     );
 
     assert_eq!(
-        rig.catalog.rows().first(),
-        Some(&DirRow::Up {
-            parent_local: media_root.parent().map(PathBuf::from),
-            parent_plugin: None,
-        })
+        rig.catalog.row_at(0),
+        Some(DirRow::Up(&DirParent::Local(
+            media_root.parent().unwrap().to_path_buf()
+        )))
     );
     let item_names = |c: &CatalogController| -> Vec<String> {
         c.items().iter().map(|i| i.name.clone()).collect()
@@ -564,10 +627,7 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
 
     rig.catalog
         .set_filter(MediaFilter::Photo, Some(&current_pic_uri));
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(
         item_names(&rig.catalog),
         vec!["SubA", "SubB", "m_pic.png", "y_pic.webp", "z_pic.jpg"]
@@ -596,10 +656,7 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
     assert_eq!(rig.catalog.filmstrip_index(), 0);
 
     rig.catalog.clear_search_query(Some(&current_pic_uri));
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(rig.catalog.current_playable_number(), Some(3));
     assert_eq!(rig.catalog.photo_uris(), &[pic_m_uri, pic_y_uri, pic_z_uri]);
     assert_eq!(rig.catalog.filmstrip_index(), 0);
@@ -632,6 +689,10 @@ fn local_directory_browsing_sorting_filtering_filmstrip_and_cached_parent_scan()
 }
 
 fn open_cloud_root(label: &str) -> CatalogRig {
+    cloud_root_with_replies(label, &[])
+}
+
+fn cloud_root_with_replies(label: &str, attempts: &[(&[u8; 8], &str)]) -> CatalogRig {
     let mut rig = CatalogRig::new(label);
     let local_folder = rig.dir.0.join("LocalVideos");
     std::fs::create_dir_all(&local_folder).unwrap();
@@ -668,63 +729,19 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     .unwrap();
 
     let search_page = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Search: eva".into(),
         entries: vec![SourceEntry {
-            playback_id: None,
-            details: None,
-            id: "eva01".into(),
-            name: "EVA Episode 01".into(),
-            kind: SourceEntryKind::Video,
             size: Some(WireU64(1_000)),
-            modified_secs: None,
             duration: Some(1440.0),
-            subtitle: None,
-            variants: Vec::new(),
-            thumbnail: None,
-            badge: None,
-            description: None,
-            watched_ratio: None,
-            actions: Vec::new(),
-            playable_folder: false,
+            ..source_entry("eva01", "EVA Episode 01", SourceEntryKind::Video)
         }],
-        next_page: None,
-        filters: Vec::new(),
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Search: eva")
     });
 
     let filtered_page = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Movies Only".into(),
         entries: vec![SourceEntry {
-            playback_id: None,
-            details: None,
-            id: "mov1".into(),
-            name: "Feature Film".into(),
-            kind: SourceEntryKind::Video,
-            size: None,
-            modified_secs: None,
             duration: Some(7200.0),
-            subtitle: None,
-            variants: Vec::new(),
-            thumbnail: None,
-            badge: None,
-            description: None,
-            watched_ratio: None,
-            actions: Vec::new(),
-            playable_folder: false,
+            ..source_entry("mov1", "Feature Film", SourceEntryKind::Video)
         }],
-        next_page: None,
         filters: vec![SourceFilter {
             id: "genre".into(),
             label: "类型".into(),
@@ -735,183 +752,64 @@ fn open_cloud_root(label: &str) -> CatalogRig {
             }],
             required: false,
         }],
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Movies Only")
     });
 
     let sub_page = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
         folder_id: Some("sub1".into()),
         parent_id: Some("root".into()),
-        title: "Season 1".into(),
         entries: vec![SourceEntry {
-            playback_id: None,
-            details: None,
-            id: "s1e1".into(),
-            name: "S01E01.mkv".into(),
-            kind: SourceEntryKind::Video,
-            size: None,
-            modified_secs: None,
             duration: Some(1200.0),
-            subtitle: None,
-            variants: Vec::new(),
-            thumbnail: None,
-            badge: None,
-            description: None,
-            watched_ratio: None,
-            actions: Vec::new(),
-            playable_folder: false,
+            ..source_entry("s1e1", "S01E01.mkv", SourceEntryKind::Video)
         }],
-        next_page: None,
-        filters: Vec::new(),
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Season 1")
     });
 
     let page_two = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Cloud Root".into(),
         entries: vec![SourceEntry {
-            playback_id: None,
-            details: None,
-            id: "vid2".into(),
-            name: "Zebra Ep 2.mp4".into(),
-            kind: SourceEntryKind::Video,
             size: Some(WireU64(2_000)),
             modified_secs: Some(WireU64(200)),
             duration: Some(600.0),
-            subtitle: None,
-            variants: Vec::new(),
-            thumbnail: None,
-            badge: None,
-            description: None,
-            watched_ratio: None,
-            actions: Vec::new(),
-            playable_folder: false,
+            ..source_entry("vid2", "Zebra Ep 2.mp4", SourceEntryKind::Video)
         }],
         next_page: Some("token_p3".into()),
-        filters: Vec::new(),
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Cloud Root")
     });
     let page_three = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Cloud Root".into(),
         entries: vec![SourceEntry {
-            playback_id: None,
-            details: None,
-            id: "vid3".into(),
-            name: "Middle Ep 3.mp4".into(),
-            kind: SourceEntryKind::Video,
             size: Some(WireU64(3_000)),
             modified_secs: Some(WireU64(300)),
             duration: Some(620.0),
-            subtitle: None,
-            variants: Vec::new(),
-            thumbnail: None,
-            badge: None,
-            description: None,
-            watched_ratio: None,
-            actions: Vec::new(),
-            playable_folder: false,
+            ..source_entry("vid3", "Middle Ep 3.mp4", SourceEntryKind::Video)
         }],
         next_page: Some("token_p4".into()),
-        filters: Vec::new(),
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Cloud Root")
     });
     let page_four = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Cloud Root".into(),
         entries: vec![SourceEntry {
-            playback_id: None,
-            details: None,
-            id: "vid4".into(),
-            name: "Alpha Ep 4.mp4".into(),
-            kind: SourceEntryKind::Video,
             size: Some(WireU64(1_000)),
             modified_secs: Some(WireU64(400)),
             duration: Some(640.0),
-            subtitle: None,
-            variants: Vec::new(),
-            thumbnail: None,
-            badge: None,
-            description: None,
-            watched_ratio: None,
-            actions: Vec::new(),
-            playable_folder: false,
+            ..source_entry("vid4", "Alpha Ep 4.mp4", SourceEntryKind::Video)
         }],
-        next_page: None,
-        filters: Vec::new(),
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Cloud Root")
     });
 
     let page_one = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Cloud Root".into(),
         entries: vec![
             SourceEntry {
-                playback_id: None,
-                details: None,
-                id: "sub1".into(),
-                name: "Season 1".into(),
-                kind: SourceEntryKind::Folder,
-                size: None,
-                modified_secs: None,
-                duration: None,
                 subtitle: Some("1 item".into()),
-                variants: Vec::new(),
-                thumbnail: None,
-                badge: None,
-                description: None,
-                watched_ratio: None,
-                actions: Vec::new(),
-                playable_folder: false,
+                ..source_entry("sub1", "Season 1", SourceEntryKind::Folder)
             },
             SourceEntry {
-                playback_id: None,
-                details: None,
-                id: "vid1".into(),
-                name: "🚀 Launch Video.mp4".into(),
-                kind: SourceEntryKind::Video,
                 size: Some(WireU64(4_000)),
                 modified_secs: Some(WireU64(100)),
                 duration: Some(300.0),
-                subtitle: None,
                 variants: vec![StreamVariant {
                     id: "1080p".into(),
                     label: "1080P".into(),
                 }],
-                thumbnail: None,
-                badge: None,
-                description: None,
-                watched_ratio: None,
-                actions: Vec::new(),
-                playable_folder: false,
+                ..source_entry("vid1", "🚀 Launch Video.mp4", SourceEntryKind::Video)
             },
         ],
         next_page: Some("token_p2".into()),
@@ -925,39 +823,26 @@ fn open_cloud_root(label: &str) -> CatalogRig {
             }],
             required: false,
         }],
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Cloud Root")
     });
 
-    let wat = build_routed_wat(
-        &[
-            (b"w_opened", &init_sources),
-            (b"\"eva 4k\"", &search_page),
-            (b"\"movie\"}", &filtered_page),
-            (b":\"sub1\",", &sub_page),
-            (b"token_p4", &page_four),
-            (b"token_p3", &page_three),
-            (b"token_p2", &page_two),
-            (b"ce_brows", &page_one),
-        ],
-        r#"{"ok":[]}"#,
-    );
+    let mut rules = attempts.to_vec();
+    rules.extend_from_slice(&[
+        (b"w_opened", &init_sources),
+        (b"\"eva 4k\"", &search_page),
+        (b"\"movie\"}", &filtered_page),
+        (b":\"sub1\",", &sub_page),
+        (b"token_p4", &page_four),
+        (b"token_p3", &page_three),
+        (b"token_p2", &page_two),
+        (b"ce_brows", &page_one),
+    ]);
+    let wat = build_routed_wat(&rules, r#"{"ok":[]}"#);
     rig.install_plugin("demo.cloud", &[Capability::MediaSource], &[], &wat);
     rig.wait_for_source("demo.cloud", "drive");
 
     rig.catalog.set_sidebar_mode(SidebarMode::Browse);
-    let (started, _) = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        SourceBrowseParams {
-            plugin_id: "demo.cloud",
-            source_id: "drive",
-            folder_id: None,
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    let (started, _) = rig.browse_drive(None, None);
     assert!(started);
     assert_eq!(rig.catalog.sidebar_mode(), SidebarMode::Browse);
 
@@ -970,8 +855,8 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     });
     assert_eq!(rig.catalog.sidebar_header_title(), "Cloud Root");
     assert!(matches!(
-        rig.catalog.rows().last(),
-        Some(DirRow::LoadMore { next_page, .. }) if next_page == "token_p2"
+        rig.catalog.load_more_row(),
+        Some(page) if page.next_page == "token_p2"
     ));
     rig
 }
@@ -993,18 +878,21 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
     }
     rig.player.uri = Some(a.clone());
     rig.player.local_path = a.as_local_path().map(ToOwned::to_owned);
-    let original = rig.catalog.rows().to_vec();
-    assert!(matches!(
-        original.as_slice(),
-        [DirRow::Item(folder), DirRow::Item(media), DirRow::LoadMore { .. }]
-            if folder.is_folder() && media.media_kind() == Some(Kind::Video)
-    ));
+    let items = rig.catalog.items().iter().cloned().collect::<Vec<_>>();
+    let page = rig.catalog.load_more_row().unwrap().clone();
+    let original = [
+        DirRow::Item(&items[0]),
+        DirRow::Item(&items[1]),
+        DirRow::LoadMore(&page),
+    ];
+    assert_eq!(projected_rows(&rig.catalog), original);
+    assert!(items[0].is_folder() && items[1].media_kind() == Some(Kind::Video));
     let unrated = PhotoFilter {
         rating: PhotoRatingFilter::Unrated,
         ..Default::default()
     };
     rig.catalog.set_photo_filter(unrated, Some(&a));
-    assert_eq!(rig.catalog.rows(), original);
+    assert_eq!(projected_rows(&rig.catalog), original);
     assert!(matches!(
         rig.catalog.photo_step_target(&a, 1),
         Some(StepAction::OpenMediaUri { uri, .. }) if uri == b
@@ -1021,19 +909,9 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
     assert_eq!(rig.catalog.playable_count(), 1);
     assert!(rig.catalog.photo_step_target(&a, 1).is_none());
     rig.catalog.set_filter(MediaFilter::All, Some(&a));
-    assert_eq!(rig.catalog.rows(), original);
+    assert_eq!(projected_rows(&rig.catalog), original);
 
-    let (started, _) = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        SourceBrowseParams {
-            plugin_id: "demo.cloud",
-            source_id: "drive",
-            folder_id: Some("sub1".into()),
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    let (started, _) = rig.browse_drive(Some("sub1".into()), None);
     assert!(started);
     wait_until("subfolder loaded while culling the queue", || {
         let _ = rig.poll(Instant::now());
@@ -1043,35 +921,139 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
         )
     });
     assert!(matches!(
-        rig.catalog.rows(),
-        [DirRow::Up { parent_plugin: Some(_), .. }, DirRow::Item(item)] if item.name == "S01E01.mkv"
+        projected_rows(&rig.catalog).as_slice(),
+        [DirRow::Up(DirParent::Plugin { .. }), DirRow::Item(item)] if item.name == "S01E01.mkv"
     ));
     assert_eq!(rig.catalog.photo_filter(), red);
-    assert_eq!(rig.catalog.matching_queue_photos(), 0);
+    assert_eq!(rig.catalog.local_queue_photos().count(), 0);
 
     rig.catalog.set_filter(MediaFilter::Video, Some(&a));
     rig.catalog
         .browse_local_source(&mut rig.plugins, Some(&a), a.as_local_path());
     assert_eq!(rig.catalog.items().len(), 1);
     assert_eq!(rig.catalog.items()[0].name, "local_ep.mkv");
-    assert_eq!(rig.catalog.matching_queue_photos(), 0);
+    assert_eq!(rig.catalog.local_queue_photos().count(), 0);
 }
 
-#[test]
-fn plugin_page_timeout_is_a_pagination_update_only_for_the_matching_request() {
-    let mut rig = open_cloud_root("catalog-page-timeout");
+fn queued_page_and_timeout(timer_first: bool) {
+    let mut rig = open_cloud_root("catalog-page-timeout-race");
+    let plugin = "demo.cloud";
+    let view = rig.plugins.active_browse_view().unwrap().1;
+    let now = Instant::now();
     let (started, out) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
         SourceBrowseParams {
-            plugin_id: "demo.cloud",
+            plugin_id: plugin,
             source_id: "drive",
             folder_id: None,
             page: Some("token_p2".into()),
             query: None,
         },
-        Instant::now(),
+        now,
     );
     assert!(started);
+    let [
+        crate::PluginSideEffect::ScheduleBrowseTimeout {
+            request_id,
+            timeout,
+            ..
+        },
+    ] = out.effects.as_slice()
+    else {
+        panic!("expected a page timeout");
+    };
+    // A cursor never offered by this fixture cannot issue a request. The host
+    // reports Backpressure while P2 is pending and StaleHandle after committing P2.
+    wait_until("P2 committed before the UI polls", || {
+        rig.plugins.window().next_page(plugin, view, "never-issued")
+            == Err(iris_api::v2::ErrorCode::StaleHandle)
+    });
+    let timeout_callback = |rig: &mut CatalogRig| {
+        rig.plugins
+            .on_source_request_timeout(&mut rig.catalog.active_source, plugin, *request_id)
+    };
+    if timer_first {
+        let _ = timeout_callback(&mut rig);
+    }
+    let _ = rig.poll(now + *timeout);
+    let repeated = timeout_callback(&mut rig);
+    assert_eq!(rig.catalog.items().len(), 3, "the host already consumed P2");
+    assert_eq!(
+        rig.catalog.automatic_page(&rig.plugins).unwrap().next_page,
+        "token_p3"
+    );
+    assert!(!rig.plugins.has_pending_pagination());
+    assert!(!repeated.domain.catalog_changed);
+}
+
+#[test]
+fn plugin_page_timeout_race_poll_first() {
+    queued_page_and_timeout(false);
+}
+
+#[test]
+fn plugin_page_timeout_race_timer_first() {
+    queued_page_and_timeout(true);
+}
+
+#[test]
+fn plugin_page_timeout_is_a_pagination_update_only_for_the_matching_request() {
+    let mut rig = cloud_root_with_replies(
+        "catalog-page-timeout",
+        &[
+            (
+                b"token_p2",
+                r#"{"ok":[{"command":"source_error","request_id":"{{REQ}}","message":"temporary error"}]}"#,
+            ),
+            (b"token_p3", r#"{"ok":[]}"#),
+        ],
+    );
+    let page = rig.catalog.automatic_page(&rig.plugins).unwrap().clone();
+    let mut params = SourceBrowseParams {
+        plugin_id: &page.plugin_id,
+        source_id: &page.source_id,
+        folder_id: Some("other".into()),
+        page: Some(page.next_page.clone()),
+        query: None,
+    };
+    let issue = |rig: &mut CatalogRig, params| {
+        rig.catalog
+            .browse_plugin_source(&mut rig.plugins, params, Instant::now())
+    };
+    assert!(
+        !issue(&mut rig, params.clone()).0,
+        "wrong folder must not redirect"
+    );
+    params.folder_id.clone_from(&page.folder_id);
+    assert!(issue(&mut rig, params.clone()).0);
+    wait_until("guest reports a retryable page failure", || {
+        let _ = rig.poll(Instant::now());
+        !rig.plugins.has_pending_pagination()
+    });
+    assert!(
+        matches!(rig.catalog.active_source(), ActiveSource::Plugin(ps) if !ps.stale_listing && ps.error.is_some())
+    );
+    assert_eq!(rig.catalog.items().len(), 2);
+    assert!(rig.catalog.automatic_page(&rig.plugins).is_none());
+    assert_eq!(rig.catalog.available_page(), Some(&page));
+    assert!(issue(&mut rig, params.clone()).0);
+    wait_until("retry appends once", || {
+        let _ = rig.poll(Instant::now());
+        rig.catalog.items().len() == 3
+    });
+    assert_eq!(
+        rig.catalog.automatic_page(&rig.plugins).unwrap().next_page,
+        "token_p3"
+    );
+    assert!(
+        !issue(&mut rig, params.clone()).0,
+        "a consumed cursor cannot replay"
+    );
+    let page = rig.catalog.automatic_page(&rig.plugins).unwrap().clone();
+    params.page = Some(page.next_page.clone());
+    let (started, out) = issue(&mut rig, params);
+    assert!(started);
+    assert!(rig.catalog.available_page().is_none());
     let [crate::PluginSideEffect::ScheduleBrowseTimeout { request_id, .. }] =
         out.effects.as_slice()
     else {
@@ -1089,6 +1071,8 @@ fn plugin_page_timeout_is_a_pagination_update_only_for_the_matching_request() {
     let stale = timeout();
     assert!(!stale.domain.catalog_changed && !stale.domain.catalog_pagination);
     assert!(!rig.plugins.has_pending_pagination());
+    assert!(rig.catalog.automatic_page(&rig.plugins).is_none());
+    assert_eq!(rig.catalog.available_page(), Some(&page), "manual retry");
 }
 
 #[test]
@@ -1102,21 +1086,14 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         ("token_p3", 4, Some("token_p4")),
         ("token_p4", 5, None),
     ] {
-        let (started_next, request) = rig.catalog.browse_plugin_source(
-            &mut rig.plugins,
-            SourceBrowseParams {
-                plugin_id: "demo.cloud",
-                source_id: "drive",
-                folder_id: None,
-                page: Some(token.into()),
-                query: None,
-            },
-            Instant::now(),
-        );
+        let pending = rig.catalog.automatic_page(&rig.plugins).unwrap().clone();
+        assert_eq!(pending.next_page, token);
+        let (started_next, request) = rig.browse_drive(None, Some(token.into()));
         assert!(started_next, "pagination token {token} should start");
         assert!(request.domain.catalog_changed && request.domain.catalog_pagination);
         assert!(rig.plugins.has_pending_pagination());
         assert_eq!(rig.catalog.dir_generation(), gen_before_page2);
+        assert!(rig.catalog.automatic_page(&rig.plugins).is_none());
         wait_until("paginated page appended", || {
             let reply = rig.poll(Instant::now());
             if rig.catalog.items().len() != expected_items {
@@ -1126,16 +1103,11 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
             true
         });
         assert!(!rig.plugins.has_pending_pagination());
-        match expected_next {
-            Some(next) => assert!(matches!(
-                rig.catalog.rows().last(),
-                Some(DirRow::LoadMore { next_page, .. }) if next_page == next
-            )),
-            None => assert!(!matches!(
-                rig.catalog.rows().last(),
-                Some(DirRow::LoadMore { .. })
-            )),
-        }
+        assert_ne!(rig.catalog.available_page(), Some(&pending));
+        assert_eq!(
+            rig.catalog.load_more_row().map(|p| p.next_page.as_str()),
+            expected_next
+        );
     }
 
     // Remote plugin sources default to native feed order (`active_sort() == None`) so
@@ -1204,18 +1176,8 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         Some((SortBy::Name, SortOrder::Asc))
     );
 
-    // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with `parent_plugin`.
-    let (_, request) = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        SourceBrowseParams {
-            plugin_id: "demo.cloud",
-            source_id: "drive",
-            folder_id: Some("sub1".into()),
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with a plugin parent.
+    let (_, request) = rig.browse_drive(Some("sub1".into()), None);
     assert!(request.domain.catalog_changed && !request.domain.catalog_pagination);
     assert!(!rig.plugins.has_pending_pagination());
     assert_eq!(rig.catalog.active_sort(), None);
@@ -1228,25 +1190,16 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
         )
     });
     assert_eq!(
-        rig.catalog.rows().first(),
-        Some(&DirRow::Up {
-            parent_local: None,
-            parent_plugin: Some(("demo.cloud".into(), "drive".into(), Some("root".into()))),
-        })
+        rig.catalog.row_at(0),
+        Some(DirRow::Up(&DirParent::Plugin {
+            plugin_id: "demo.cloud".into(),
+            source_id: "drive".into(),
+            folder_id: Some("root".into())
+        }))
     );
 
     // Source filter selection triggers remote browse with `"genre":"movie"`.
-    let _ = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        SourceBrowseParams {
-            plugin_id: "demo.cloud",
-            source_id: "drive",
-            folder_id: None,
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    let _ = rig.browse_drive(None, None);
     wait_until("back at root", || {
         let _ = rig.poll(Instant::now());
         !rig.plugins.source_filters().is_empty()
@@ -1257,7 +1210,6 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
                 &mut rig.plugins,
                 "genre",
                 Some("movie".into()),
-                false,
                 Instant::now(),
             )
             .is_some()
@@ -1357,13 +1309,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     let (mut plugins, _wake) = PluginController::open_window(host, &[], "graphite", now);
     let mut player = FakePlayer::default();
     let settings = Settings::default();
-    let mut catalog = CatalogController::with_stores(
-        LocationStore::load_from(&dir.0.join("locations.json")),
-        Store::load_from_dir(&dir.0.join("store")),
-        SidebarMode::Browse,
-        SortBy::Name,
-        SortOrder::Asc,
-    );
+    let mut catalog = open_catalog(&dir.0.join("locations.json"), &dir.0.join("store"));
 
     let folder = dir.0.join("media");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1402,7 +1348,7 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     assert_eq!(catalog.current_playable_number(), Some(1));
     assert_eq!(catalog.current_row_index(Some(&alpha_uri)), Some(1));
 
-    // Stepping updates cleanly via lazy uri_slots & playable_indices.
+    // Stepping uses the visible subset of the directory index.
     match catalog.step(
         &mut plugins,
         &mut player,
@@ -1419,6 +1365,24 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         other => panic!("expected OpenCatalogItem step, got {other:?}"),
     }
 
+    // Step across a shuffle round boundary, then refresh only file metadata.
+    // The next shuffled track and the played range must survive the new snapshot.
+    let plan = &mut catalog.play_source.as_mut().unwrap().shuffle;
+    let len = plan.order().len();
+    let last = plan.order()[len - 1];
+    plan.step(len, Some(last), 1, true, true);
+    let first = plan.order()[0];
+    plan.step(len, Some(first), 1, true, true);
+    let expected = plan.clone();
+    let mut refreshed = local_dir.clone();
+    refreshed.entries[0].size += 1;
+    catalog.set_local_directory(refreshed, &plugins, Some(&alpha_uri), None);
+    assert_eq!(catalog.play_source_shuffle(), &expected);
+    assert_eq!(
+        catalog.play_source_view(Some(&alpha_uri)).unwrap().1[0].size,
+        101
+    );
+
     // Local UI navigation closes any plugin browse before preparing the file.
     // This must still cancel stale work without dropping the lazy row index.
     let generation = catalog.dir_generation();
@@ -1429,13 +1393,12 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     assert_eq!(catalog.filmstrip_index(), 0);
     assert_eq!(
         catalog.current_row_index(Some(&sigma_uri)),
-        catalog
-            .rows()
+        projected_rows(&catalog)
             .iter()
             .position(|r| matches!(r, DirRow::Item(it) if it.uri == sigma_uri))
     );
 
-    // In-place re-sort invalidates lazy uri_slots so row_index and step reflect the new order.
+    // Re-sorting invalidates the row index, including step and scroll targets.
     catalog.set_sort(
         SortBy::Size,
         SortOrder::Desc,
@@ -1444,10 +1407,13 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         None,
     );
     assert_eq!(catalog.items()[0].name, "中文影片_Mix.mp4");
-    assert_eq!(catalog.items().last().unwrap().name, "Alpha_01.mkv");
+    assert_eq!(
+        catalog.items().iter().next_back().unwrap().name,
+        "Alpha_01.mkv"
+    );
     assert_eq!(
         catalog.current_row_index(Some(&alpha_uri)),
-        Some(catalog.rows().len() - 1)
+        Some(catalog.row_count() - 1)
     );
     match catalog.step(
         &mut plugins,
@@ -1470,8 +1436,21 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
     assert_eq!(catalog.items().len(), 5);
     assert_eq!(catalog.counts().favorite, 1);
 
+    // Every name includes its extension. An all-match query can share both snapshots.
+    let source = catalog.play_source.as_ref().unwrap().items.clone();
+    catalog.set_search_query(".", Some(&alpha_uri));
+    assert!(catalog.cache.filtered.is_none());
+    assert!(std::sync::Arc::ptr_eq(
+        &catalog.play_source.as_ref().unwrap().items.all,
+        &source.all
+    ));
+    assert_eq!(catalog.items().len(), 5);
+
     // Unicode + mixed CJK/ASCII search parity against `.to_lowercase().contains(...)`.
-    for query in ["alpha", "i", "k", "σ", "中文", "mix", "CLIP"] {
+    for query in [
+        "a", "al", "alpha", "alpha!", "alpha!!", "al", "i", "k", "σ", "中", "中文", "文", "mix",
+        "CLIP",
+    ] {
         catalog.set_search_query(query, None);
         let q_lo = query.to_lowercase();
         let expected: Vec<&str> = files
@@ -1554,7 +1533,8 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
     rig.catalog
         .set_local_directory(local_dir, &rig.plugins, Some(&cur), cur.as_local_path());
 
-    let mut expected_asc: Vec<CatalogItem> = rig.catalog.items().to_vec();
+    let mut expected_asc: Vec<CatalogItem> =
+        rig.catalog.items().iter().cloned().collect::<Vec<_>>();
     let mut expected_desc = expected_asc.clone();
     iris_core::catalog::sort_catalog_items_with_order(
         &mut expected_asc,
@@ -1567,9 +1547,9 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
         SortOrder::Desc,
     );
 
-    assert_eq!(rig.catalog.items(), expected_asc.as_slice());
+    assert!(rig.catalog.items().iter().eq(&expected_asc));
 
-    // Flip Name Asc -> Desc (hits O(N) tie-stable reverse path).
+    // Flip Name Asc -> Desc while keeping ties stable.
     rig.catalog.set_sort(
         SortBy::Name,
         SortOrder::Desc,
@@ -1577,21 +1557,18 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
         Some(&cur),
         cur.as_local_path(),
     );
-    assert_eq!(
-        rig.catalog.items(),
-        expected_desc.as_slice(),
+    assert!(
+        rig.catalog.items().iter().eq(&expected_desc),
         "Name Desc in-place reverse must match full sort including case-insensitive tie order"
     );
-    let desc_row_items: Vec<&CatalogItem> = rig
-        .catalog
-        .rows()
-        .iter()
+    let desc_row_items: Vec<CatalogItem> = projected_rows(&rig.catalog)
+        .into_iter()
         .filter_map(|r| match r {
-            DirRow::Item(it) => Some(it),
+            DirRow::Item(it) => Some(it.clone()),
             _ => None,
         })
         .collect();
-    assert_eq!(desc_row_items, expected_desc.iter().collect::<Vec<_>>());
+    assert_eq!(desc_row_items, expected_desc);
     assert_eq!(
         rig.catalog.photo_uris(),
         &[
@@ -1603,8 +1580,7 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
     assert_eq!(rig.catalog.filmstrip_index(), 1);
     assert_eq!(
         rig.catalog.current_row_index(Some(&cur)),
-        rig.catalog
-            .rows()
+        projected_rows(&rig.catalog)
             .iter()
             .position(|r| matches!(r, DirRow::Item(it) if it.uri == cur))
     );
@@ -1617,7 +1593,7 @@ fn name_sort_flip_in_place_matches_full_sort_with_case_ties_and_photos() {
         Some(&cur),
         cur.as_local_path(),
     );
-    assert_eq!(rig.catalog.items(), expected_asc.as_slice());
+    assert!(rig.catalog.items().iter().eq(&expected_asc));
     assert_eq!(
         rig.catalog.photo_uris(),
         &[
@@ -1677,17 +1653,13 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
         );
     };
     let step = |rig: &mut CatalogRig, cur: &MediaUri, delta: isize, wrap: bool| {
-        rig.catalog.step(
-            &mut rig.plugins,
-            &mut rig.player,
-            &rig.settings,
+        rig.step(
             Some(cur),
             StepOptions {
                 delta,
                 wrap,
                 shuffle: false,
             },
-            Instant::now(),
         )
     };
     let item_names = |c: &CatalogController| -> Vec<String> {
@@ -1697,10 +1669,7 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
     // 1. Default (`All`): shows `..`, subfolders, and all media kinds; Next from v1 goes to p1.
     open_dir(&mut rig, &root, Some(&u_v1));
     assert_eq!(rig.catalog.filter(), MediaFilter::All);
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(
         item_names(&rig.catalog),
         vec![
@@ -1722,10 +1691,7 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
     // 2. Switch to `Video`: keeps `..` and subfolders, hides photos & audio, and aligns Prev/Next
     //    (and EOF auto-continue) to skip photos & audio completely.
     rig.catalog.set_filter(MediaFilter::Video, Some(&u_v1));
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(
         item_names(&rig.catalog),
         vec!["PhotosOnly", "SubAlbum", "01_clip.mp4", "05_clip.mkv"]
@@ -1752,10 +1718,7 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
     // 3. Switch to `Photo` while playing a video (`v1`, now excluded from the active directory):
     //    stale video play_source is invalidated so Next/Prev step strictly to photos in sort order.
     rig.catalog.set_filter(MediaFilter::Photo, Some(&u_v1));
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(
         item_names(&rig.catalog),
         vec!["PhotosOnly", "SubAlbum", "02_cover.jpg", "04_still.png"]
@@ -1778,6 +1741,14 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
         step(&mut rig, &u_v1, -1, true),
         StepAction::OpenCatalogItem(it) if it.uri == u_p2
     ));
+
+    // Key repeat can advance the requested URI before the next selection refresh.
+    for (direction, expected) in [(-1, &u_p1), (1, &u_p2)] {
+        assert!(matches!(
+            step(&mut rig, &u_a1, direction, false),
+            StepAction::OpenCatalogItem(it) if &it.uri == expected
+        ));
+    }
 
     // Now open `p1` under `Photo`: stepping stays strictly inside `[p1, p2]`.
     rig.catalog
@@ -1806,28 +1777,19 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
 
     // 4. Filter composes cleanly with search query (hides `..`, filters matching folders & videos).
     rig.catalog.set_search_query("05", Some(&u_v1));
-    assert!(!matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(!matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(item_names(&rig.catalog), vec!["05_clip.mkv"]);
     assert_eq!(rig.catalog.playable_count(), 1);
     rig.catalog.set_search_query("sub", Some(&u_v1));
     assert_eq!(item_names(&rig.catalog), vec!["SubAlbum"]);
     assert_eq!(rig.catalog.playable_count(), 0);
     rig.catalog.clear_search_query(Some(&u_v1));
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
 
     // 5. Navigating into a subfolder preserves the active `Video` filter.
     open_dir(&mut rig, &sub, Some(&u_sub_v));
     assert_eq!(rig.catalog.filter(), MediaFilter::Video);
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(item_names(&rig.catalog), vec!["sub_clip.mp4"]);
     assert_eq!(rig.catalog.playable_count(), 1);
 
@@ -1835,11 +1797,8 @@ fn directory_media_filter_preserves_subfolders_aligns_navigation_and_keeps_queue
     //    and prevents stepping into hidden photos.
     open_dir(&mut rig, &photo_only, Some(&u_only_p1));
     assert_eq!(rig.catalog.filter(), MediaFilter::Video);
-    assert_eq!(rig.catalog.rows().len(), 1);
-    assert!(matches!(
-        rig.catalog.rows().first(),
-        Some(DirRow::Up { .. })
-    ));
+    assert_eq!(rig.catalog.row_count(), 1);
+    assert!(matches!(rig.catalog.row_at(0), Some(DirRow::Up(_))));
     assert_eq!(rig.catalog.playable_count(), 0);
     assert!(
         !rig.catalog
@@ -1909,38 +1868,28 @@ fn plugin_directory_media_filter_keeps_subfolders_parent_row_and_load_more() {
     // videos are hidden.
     rig.catalog.set_filter(MediaFilter::Photo, None);
     assert!(matches!(
-        rig.catalog.rows(),
-        [DirRow::Item(folder), DirRow::LoadMore { next_page, .. }]
-            if folder.is_folder() && folder.name == "Season 1" && next_page == "token_p2"
+        projected_rows(&rig.catalog).as_slice(),
+        [DirRow::Item(folder), DirRow::LoadMore(page)]
+            if folder.is_folder() && folder.name == "Season 1" && page.next_page == "token_p2"
     ));
     assert_eq!(rig.catalog.playable_count(), 0);
 
     // Under Video filter, both the subfolder and the video remain visible alongside LoadMore.
     rig.catalog.set_filter(MediaFilter::Video, None);
     assert!(matches!(
-        rig.catalog.rows(),
+        projected_rows(&rig.catalog).as_slice(),
         [
             DirRow::Item(folder),
             DirRow::Item(video),
-            DirRow::LoadMore { next_page, .. }
+            DirRow::LoadMore(page)
         ] if folder.is_folder()
             && video.name == "🚀 Launch Video.mp4"
-            && next_page == "token_p2"
+            && page.next_page == "token_p2"
     ));
     assert_eq!(rig.catalog.playable_count(), 1);
 
     // Entering a plugin subfolder keeps `DirRow::Up` visible while Video filter stays active.
-    let (started, _) = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        SourceBrowseParams {
-            plugin_id: "demo.cloud",
-            source_id: "drive",
-            folder_id: Some("sub1".into()),
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    let (started, _) = rig.browse_drive(Some("sub1".into()), None);
     assert!(started);
     wait_until("plugin subfolder loaded under Video filter", || {
         let _ = rig.poll(Instant::now());
@@ -1951,8 +1900,8 @@ fn plugin_directory_media_filter_keeps_subfolders_parent_row_and_load_more() {
     });
     assert_eq!(rig.catalog.filter(), MediaFilter::Video);
     assert!(matches!(
-        rig.catalog.rows(),
-        [DirRow::Up { parent_plugin: Some(_), .. }, DirRow::Item(item)]
+        projected_rows(&rig.catalog).as_slice(),
+        [DirRow::Up(DirParent::Plugin { .. }), DirRow::Item(item)]
             if item.name == "S01E01.mkv"
     ));
 }
@@ -1996,11 +1945,34 @@ fn remove_trashed_local_photo_updates_directory_and_advances_next_prev_or_idle()
     rig.catalog
         .set_local_directory(local_dir, &rig.plugins, Some(&u2), Some(&p2));
 
+    let ticket = rig.catalog.begin_local_directory_refresh().unwrap();
+    let before = crate::catalog::LocalRefreshOutcome::Local(library::ScanResult {
+        entries: rig.catalog.local_dir().entries.clone(),
+        subfolders: vec![],
+    });
+    assert!(rig.catalog.item_by_row_uri(&u2).is_some());
+    let key = |uri| super::CatalogItemKey::new(rig.catalog.item_by_row_uri(uri).unwrap());
+    let (removed, retained) = (key(&u2), key(&u3));
+    let previous = retained.resolve(&rig.catalog).unwrap().0;
     // 1. Trashing middle photo advances to the next photo (`03.jpg`) and removes `02.jpg`.
     let out = rig
         .catalog
         .remove_trashed_local_photo(&p2, &rig.plugins, Some(&u2), Some(&p2), true);
     assert_eq!(out.next_photo.as_ref(), Some(&u3));
+    assert!(!rig.catalog.finish_local_directory_refresh(
+        &ticket,
+        before,
+        false,
+        &rig.plugins,
+        Some(&u3),
+        Some(&p3),
+    ));
+    assert!(rig.catalog.item_by_row_uri(&u2).is_none());
+    assert!(removed.resolve(&rig.catalog).is_none());
+    let (index, item) = retained.resolve(&rig.catalog).unwrap();
+    assert_eq!(index + 1, previous);
+    assert_eq!(rig.catalog.row_at(index), Some(super::DirRow::Item(item)));
+    assert_eq!(rig.catalog.item_by_row_uri(&u3).unwrap().uri, u3);
     assert!(out.catalog_changed);
     assert!(!out.queue_changed);
     assert_eq!(
@@ -2202,56 +2174,27 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
             sources: vec![SourceDescriptor {
                 id: "drive".into(),
                 name: "Cloud Drive".into(),
-                subtitle: None,
-                badge: None,
-                icon: None,
-                supports_search: false,
-                requires_auth: false,
-                auth_command_id: None,
-                configurable: false,
-                removable: false,
+                ..Default::default()
             }],
         }],
     })
     .unwrap();
     let entry = |id: &str, name: &str, kind: SourceEntryKind, unavailable: bool| SourceEntry {
-        playback_id: None,
+        playback_id: (id == "row3").then(|| "ep3".into()),
         details: unavailable.then(|| {
             serde_json::from_value(serde_json::json!({ "unavailable_reason": "offline" })).unwrap()
         }),
-        id: id.into(),
-        name: name.into(),
-        kind,
-        size: None,
-        modified_secs: None,
         duration: Some(120.0),
-        subtitle: None,
-        variants: Vec::new(),
-        thumbnail: None,
-        badge: None,
-        description: None,
-        watched_ratio: None,
-        actions: Vec::new(),
-        playable_folder: false,
+        ..source_entry(id, name, kind)
     };
     let root_page = page_json_with_req_echo(&SourcePage {
-        siblings: Vec::new(),
-        revision: None,
-        source_id: "drive".into(),
-        folder_id: None,
-        parent_id: None,
-        title: "Mixed Availability".into(),
         entries: vec![
             entry("dir1", "Extras", SourceEntryKind::Folder, false),
             entry("ep1", "01_alpha.mp4", SourceEntryKind::Video, false),
             entry("ep2", "02_beta_offline.mp4", SourceEntryKind::Video, true),
-            entry("ep3", "03_gamma.mp4", SourceEntryKind::Video, false),
+            entry("row3", "03_gamma.mp4", SourceEntryKind::Video, false),
         ],
-        next_page: None,
-        filters: Vec::new(),
-        authenticated: true,
-        auth_hint: None,
-        breadcrumbs: Vec::new(),
+        ..source_page("drive", "Mixed Availability")
     });
     let wat = build_routed_wat(
         &[(b"w_opened", &init_sources), (b"ce_brows", &root_page)],
@@ -2260,17 +2203,7 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     rig.install_plugin("demo.cloud", &[Capability::MediaSource], &[], &wat);
     rig.wait_for_source("demo.cloud", "drive");
 
-    let (started, _) = rig.catalog.browse_plugin_source(
-        &mut rig.plugins,
-        SourceBrowseParams {
-            plugin_id: "demo.cloud",
-            source_id: "drive",
-            folder_id: None,
-            page: None,
-            query: None,
-        },
-        Instant::now(),
-    );
+    let (started, _) = rig.browse_drive(None, None);
     assert!(started);
     wait_until("mixed availability page loaded", || {
         let _ = rig.poll(Instant::now());
@@ -2285,17 +2218,24 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     let u1 = ep_uri("ep1");
     let u2 = ep_uri("ep2");
     let u3 = ep_uri("ep3");
+    let select_third = |rig: &mut CatalogRig| {
+        rig.catalog.confirm_stream_item(
+            &rig.plugins,
+            crate::plugins::ConfirmedStreamItem::Source(crate::plugins::SelectedSource {
+                uri: u3.clone(),
+                row: Some(Box::new(ep_uri("row3"))),
+            }),
+        );
+    };
 
-    // 1. Activate plugin `SortBy::Name` `Asc` and materialize `rows()` before flipping in place.
+    // 1. Activate plugin `SortBy::Name` `Asc` and read the directory before flipping in place.
     assert_eq!(
         rig.catalog.cycle_sort(&rig.plugins, Some(&u1), None),
         Some((SortBy::Name, SortOrder::Asc))
     );
     assert_eq!(rig.catalog.playable_count(), 2);
-    let asc_row_names: Vec<_> = rig
-        .catalog
-        .rows()
-        .iter()
+    let asc_row_names: Vec<_> = projected_rows(&rig.catalog)
+        .into_iter()
         .filter_map(|r| match r {
             DirRow::Item(it) => Some(it.name.as_str()),
             _ => None,
@@ -2312,16 +2252,15 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     );
 
     // 2. Flip in place to `SortOrder::Desc`: `unavailable` `ep2` must remain excluded from
-    //    `playable_count()`, `play_source_view`, and `step`, while materialized `rows()` reverses!
+    //    `playable_count()`, `play_source_view`, and `step`, while the visible order reverses.
+    select_third(&mut rig);
     assert_eq!(
         rig.catalog.cycle_sort(&rig.plugins, Some(&u3), None),
         Some((SortBy::Name, SortOrder::Desc))
     );
     assert_eq!(rig.catalog.playable_count(), 2);
-    let desc_row_names: Vec<_> = rig
-        .catalog
-        .rows()
-        .iter()
+    let desc_row_names: Vec<_> = projected_rows(&rig.catalog)
+        .into_iter()
         .filter_map(|r| match r {
             DirRow::Item(it) => Some(it.name.as_str()),
             _ => None,
@@ -2348,18 +2287,7 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     assert!(!playable_uris.contains(&u2));
     assert_eq!(pos, Some(0));
 
-    let next = rig.catalog.step(
-        &mut rig.plugins,
-        &mut rig.player,
-        &rig.settings,
-        Some(&u3),
-        StepOptions {
-            delta: 1,
-            wrap: false,
-            shuffle: false,
-        },
-        Instant::now(),
-    );
+    let next = rig.step(Some(&u3), NEXT);
     assert!(
         matches!(next, StepAction::OpenCatalogItem(ref item) if item.uri == u1),
         "stepping forward in Desc order must skip unavailable ep2 and land on ep1, got {next:?}"
@@ -2376,6 +2304,28 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     assert_eq!(asc_uris, vec![u1.clone(), u3.clone()]);
     assert_eq!(asc_pos, Some(0));
 
+    // Only alpha and the offline entry match. The latter is visible but not
+    // playable, so both stepping modes must offer the remaining track.
+    rig.catalog.set_search_query("l", Some(&u2));
+    assert_eq!(rig.catalog.playable_count(), 1);
+    assert!(rig.catalog.current_row_index(Some(&u2)).is_some());
+    for shuffle in [false, true] {
+        assert!(
+            rig.catalog
+                .can_step_media(&rig.plugins, Some(&u2), -1, shuffle)
+        );
+        let next = rig.step(
+            Some(&u2),
+            StepOptions {
+                delta: -1,
+                wrap: true,
+                shuffle,
+            },
+        );
+        assert!(matches!(next, StepAction::OpenCatalogItem(it) if it.uri == u1));
+    }
+    rig.catalog.clear_search_query(Some(&u1));
+
     assert!(
         rig.catalog
             .toggle_favorite(&u3, &rig.plugins, Some(&u1), None)
@@ -2383,9 +2333,10 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     assert_eq!(rig.catalog.counts().favorite, 1);
     rig.catalog.set_filter(MediaFilter::Video, Some(&u1));
     assert_eq!(rig.catalog.items().len(), 4);
-    assert_eq!(rig.catalog.rows().len(), 4);
+    assert_eq!(rig.catalog.row_count(), 4);
     assert_eq!(rig.catalog.playable_count(), 2);
 
+    select_third(&mut rig);
     rig.catalog
         .set_filter(MediaFilter::FavoritesOnly, Some(&u3));
     let fav_job = rig
@@ -2395,5 +2346,61 @@ fn name_sort_in_place_flip_excludes_unavailable_items_and_syncs_lazy_rows_and_fa
     assert!(rig.catalog.finish_favorite_scan(fav_job.run(), Some(&u3)));
     assert_eq!(rig.catalog.items().len(), 1);
     assert_eq!(rig.catalog.items()[0].uri, u3);
-    assert_eq!(rig.catalog.rows().len(), 1);
+    assert_eq!(rig.catalog.row_count(), 1);
+    assert_eq!(rig.catalog.current_row_index(Some(&u3)), Some(0));
+    assert_eq!(rig.catalog.current_playable_number(), Some(1));
+    assert_eq!(rig.catalog.play_source_view(Some(&u3)).unwrap().2, Some(0));
+
+    // A captured favorite keeps its stable URI while we browse plugin aliases.
+    rig.catalog.set_filter(MediaFilter::Video, None);
+    assert_eq!(rig.catalog.current_row_index(Some(&u3)), Some(3));
+    let (title, source, pos) = rig.catalog.play_source_view(Some(&u3)).unwrap();
+    assert_eq!(title, rig.catalog.locale.pick("收藏", "Favorites"));
+    assert_eq!(source.len(), 1);
+    assert_eq!(pos, Some(0));
+}
+
+#[test]
+fn plugin_page_without_new_rows_requires_manual_continuation() {
+    let repeated = page_json_with_req_echo(&SourcePage {
+        entries: vec![source_entry("sub1", "Season 1", SourceEntryKind::Folder)],
+        next_page: Some("token_p3".into()),
+        ..source_page("drive", "Cloud Root")
+    });
+    let empty = page_json_with_req_echo(&SourcePage {
+        next_page: Some("token_p4".into()),
+        ..source_page("drive", "Cloud Root")
+    });
+    let mut rig = cloud_root_with_replies(
+        "catalog-no-progress",
+        &[(b"token_p2", &repeated), (b"token_p3", &empty)],
+    );
+    for next in ["token_p2", "token_p3", "token_p4"] {
+        let page = rig.catalog.available_page().unwrap().clone();
+        assert_eq!(page.next_page, next);
+        assert_eq!(rig.catalog.items().len(), 2);
+        assert_eq!(
+            rig.catalog.automatic_page(&rig.plugins).is_some(),
+            next == "token_p2",
+            "{next}"
+        );
+        let (started, _) = rig.catalog.browse_plugin_source(
+            &mut rig.plugins,
+            SourceBrowseParams {
+                plugin_id: &page.plugin_id,
+                source_id: &page.source_id,
+                folder_id: page.folder_id,
+                page: Some(page.next_page),
+                query: None,
+            },
+            Instant::now(),
+        );
+        assert!(started);
+        wait_until("manual continuation", || {
+            let _ = rig.poll(Instant::now());
+            !rig.plugins.has_pending_pagination()
+        });
+    }
+    assert_eq!(rig.catalog.items().len(), 3);
+    assert!(rig.catalog.available_page().is_none());
 }

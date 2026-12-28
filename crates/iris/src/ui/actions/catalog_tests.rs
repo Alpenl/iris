@@ -251,7 +251,10 @@ fn overlapping_dynamic_shortcuts_follow_the_available_owner_without_rewriting_th
         )
         .unwrap();
     let original = saved.clone();
-    assert!(saved.preset_bindings().is_empty() && saved.plugin_bindings().is_empty());
+    assert!(
+        saved.bindings().preset_bindings().is_empty()
+            && saved.bindings().plugin_bindings().is_empty()
+    );
     crate::with_test_app(|cx| {
         let video = surface(SCOPE_VIDEO, false, false);
         for (plugin, preset) in [

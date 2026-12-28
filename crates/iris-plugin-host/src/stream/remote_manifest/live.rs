@@ -47,9 +47,7 @@ impl Drop for RefreshGuard<'_> {
 }
 impl Refresh for Live {
     fn refresh(&self, cancel: &HttpCancel) -> Result<(), ErrorCode> {
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         let state_arc = Arc::clone(&self.state);
         let changed_arc = Arc::clone(&self.changed);
         let _cancel_reg = cancel
@@ -60,14 +58,10 @@ impl Refresh for Live {
             .map_err(|_| ErrorCode::Cancelled)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.refreshing {
-            if cancel.is_cancelled() {
-                return Err(ErrorCode::Cancelled);
-            }
+            crate::check_cancelled(cancel)?;
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        if cancel.is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
+        crate::check_cancelled(cancel)?;
         if state.now() < state.next {
             return state.error.map_or(Ok(()), Err);
         }

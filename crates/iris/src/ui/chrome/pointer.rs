@@ -1,6 +1,7 @@
 //! OSD / Toast / buffering feedback pill rendering and window-level pointer capture
 //! state machine (timeline scrubbing, volume dragging, sidebar resizing, frameless drag).
 
+use crate::ui::strings::feedback;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -20,6 +21,7 @@ use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::ellipsis_text;
+use crate::ui::kit::text_label;
 use crate::ui::state::ActivePointerDrag;
 use crate::ui::views::model_listener;
 
@@ -60,10 +62,7 @@ fn render_feedback_pill(
                     if let Some(copy_text) = copy_msg.as_ref() {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                         let loc = this.ui_locale();
-                        this.show_toast(
-                            loc.pick("已复制错误信息到剪贴板", "Error copied to clipboard"),
-                            cx,
-                        );
+                        this.show_toast(feedback::error_copied(loc), cx);
                     } else {
                         this.chrome.feedback.dismiss_toast();
                         this.notify_ui(cx);
@@ -80,12 +79,9 @@ fn render_feedback_pill(
         )
         .when(is_error, |d| {
             d.child(
-                div()
+                text_label(loc.pick("点击复制", "Click to copy"), t.text_xs, t.text_dim)
                     .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("点击复制", "Click to copy")),
+                    .whitespace_nowrap(),
             )
         });
     div()
@@ -527,19 +523,18 @@ impl WindowShell {
     }
 
     fn complete_edge_hover_dwell(&mut self, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let pointer_inside = {
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            let synth = self.chrome.synth_pointer_active;
-            #[cfg(not(any(debug_assertions, feature = "devtools")))]
-            let synth = false;
-            synth || platform::is_cursor_inside_window(window)
-        };
+        if !self.chrome.edge_hover_dwell.is_current(seq) {
+            return;
+        }
+        self.chrome.edge_hover_dwell_task = None;
+        let pointer_inside = self.pointer_is_inside_window(window);
         let mode = self.directory_edge_hover_mode(false, window);
-        let t = ThemeTokens::of(cx);
-        let current_zone = self.chrome.mouse_pos.map_or(DirectoryZone::Outside, |pos| {
-            self.directory_zone_at(pos, mode, window, t)
-        });
-        let was_current = self.chrome.edge_hover_dwell.is_current(seq);
+        // A bounds change can update GPUI's pointer position without a root mouse move.
+        let current_zone = self
+            .live_pointer_position(window, pointer_inside)
+            .map_or(DirectoryZone::Outside, |pos| {
+                self.directory_zone_at(pos, mode, window, ThemeTokens::of(cx))
+            });
         let should_open = finish_directory_hover_dwell(
             mode,
             self.overlays.dir_popup,
@@ -548,12 +543,9 @@ impl WindowShell {
             pointer_inside,
             current_zone,
         );
-        if was_current {
-            self.chrome.edge_hover_dwell_task = None;
-        }
         if should_open {
             self.apply_directory_popup_transition(DirectoryPopup::Hover, window, cx);
-        } else if was_current && !pointer_inside {
+        } else if !pointer_inside {
             self.on_window_pointer_exit(window, cx);
         }
     }
@@ -594,20 +586,18 @@ impl WindowShell {
         }
         self.chrome.mouse_pos = None;
         self.cancel_edge_hover_dwell();
-        let cursor_restored = !std::mem::replace(&mut self.chrome.cursor_visible, true);
-        if cursor_restored || self.cursor_hidden {
-            // Release the window's hide before the pointer reaches another window or display.
-            self.sync_cursor_hidden(false);
-        }
+        let tb_changed = self.chrome.titlebar_hover;
+        let pointer_changed = self.chrome.reset_pointer_visibility();
+        // Release the window's hide before the pointer reaches another window or display.
+        self.sync_cursor_hidden(false);
         self.chrome.last_cursor_activity = Instant::now();
         if !self.is_fullscreen() {
             self.chrome.last_pointer_pos = None;
         }
-        let tb_changed = std::mem::take(&mut self.chrome.titlebar_hover);
         let tl_changed = std::mem::take(&mut self.chrome.scrub.timeline_hover);
         let dock_changed =
             !self.dock_held_by_interaction() && std::mem::take(&mut self.chrome.dock_revealed);
-        let mut dirty = cursor_restored || tb_changed || tl_changed || dock_changed;
+        let mut dirty = pointer_changed || tl_changed || dock_changed;
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;

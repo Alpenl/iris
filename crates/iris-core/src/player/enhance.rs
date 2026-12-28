@@ -60,39 +60,9 @@ impl TrackState {
 }
 
 fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
-    let Ok(raw) = mpv.get_property_string("track-list") else {
-        return Vec::new();
-    };
-    if raw.len() > 1 << 20 {
-        return Vec::new();
-    }
-    let Ok(values) = crate::bounded_json::decode::<Vec<serde_json::Value>>(raw.as_bytes(), 1 << 20)
-    else {
-        return Vec::new();
-    };
-    values
-        .iter()
-        .take(1024)
-        .filter_map(|v| {
-            let url = v["external-filename"].as_str()?.to_owned();
-            if url.is_empty()
-                || url.len() > MAX_EXTERNAL_TRACK_URL_BYTES
-                || has_forbidden_external_track_url_char(&url)
-            {
-                return None;
-            }
-            let is_audio = match v["type"].as_str()? {
-                "audio" => true,
-                "sub" => false,
-                _ => return None,
-            };
-            let id = v["id"].as_i64()?;
-            if id <= 0 {
-                return None;
-            }
-            Some((url, is_audio, id))
-        })
-        .collect()
+    mpv.get_property_string("track-list")
+        .map(|raw| super::inspect::native_track_ids(&raw).collect())
+        .unwrap_or_default()
 }
 
 fn native_track(mpv: &Mpv, track: &dyn ExternalTrack) -> Option<i64> {
@@ -588,6 +558,7 @@ impl Session {
         }
         if self.enhancements.timeline_owner.as_deref() == Some(owner) {
             self.enhancements.timeline_owner = None;
+            self.machine.clear_chapters();
             self.machine.source.mark_chapters_dirty();
         }
     }
@@ -599,21 +570,15 @@ impl Session {
         );
         validate_plugin_chapters(chapters)?;
         self.enhancements.timeline_owner = Some(owner);
-        self.machine.state.chapter_target = None;
-        self.machine.state.chapters = chapters.to_vec();
+        self.machine.clear_chapters();
+        self.machine.state.chapters = chapters.into();
         self.update_plugin_chapter();
         Ok(())
     }
 
     pub(super) fn update_plugin_chapter(&mut self) {
         if self.enhancements.timeline_owner.is_some() {
-            self.machine.state.current_chapter = self
-                .machine
-                .state
-                .chapters
-                .iter()
-                .rposition(|c| c.time <= self.machine.state.time_pos)
-                .map_or(-1, |v| v as i64);
+            self.machine.state.update_timeline_chapter();
         }
     }
 }
@@ -633,7 +598,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::library::Kind;
-    use crate::player::machine::{MediaIdentity, OpeningTransport};
+    use crate::player::machine::MediaIdentity;
     use crate::player::{MonitorLutFilter, Session, SessionEvent};
 
     struct StubLut;
@@ -647,20 +612,7 @@ mod tests {
     #[test]
     fn lut_reply_does_not_mark_tracks_dirty() {
         let mut session = Session::new().unwrap();
-        session.machine.begin_load(
-            1,
-            MediaIdentity {
-                local_path: None,
-                uri: "file:///video.mp4".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        session.begin_test_video(1, "file:///video.mp4", false);
         let _ = session.machine.promote_opening_to_loaded();
         let _ = session.machine.take_deferred_refresh_ops();
         session
@@ -691,20 +643,7 @@ mod tests {
     #[test]
     fn stale_track_add_reply_does_not_dirty_the_new_media() {
         let mut session = Session::new_headless(true).unwrap();
-        session.machine.begin_load(
-            1,
-            MediaIdentity {
-                local_path: None,
-                uri: "file:///old.mp4".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        session.begin_test_video(1, "file:///old.mp4", false);
         let _ = session.machine.promote_opening_to_loaded();
         let track: Arc<dyn super::ExternalTrack> = Arc::new(StubTrack {
             owner: "plug",
@@ -720,20 +659,7 @@ mod tests {
             },
         );
 
-        session.machine.begin_load(
-            2,
-            MediaIdentity {
-                local_path: None,
-                uri: "file:///new.mp4".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        session.begin_test_video(2, "file:///new.mp4", false);
         let _ = session.machine.promote_opening_to_loaded();
         let _ = session.machine.take_deferred_refresh_ops();
         session.apply(&SessionEvent::CommandReply { id: 700, error: 0 });
@@ -745,20 +671,7 @@ mod tests {
     fn error_event_retires_active_lut_until_vf_clear_reply() {
         let mut session = Session::new_headless(true).unwrap();
         let lut: Arc<dyn MonitorLutFilter> = Arc::new(StubLut);
-        session.machine.begin_load(
-            1,
-            MediaIdentity {
-                local_path: None,
-                uri: "file:///video.mp4".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        session.begin_test_video(1, "file:///video.mp4", false);
         let _ = session.machine.promote_opening_to_loaded();
         session.enhancements.monitor_lut = Some(Arc::clone(&lut));
         assert_eq!(Arc::strong_count(&lut), 2);
@@ -1013,20 +926,7 @@ mod tests {
         assert_eq!(session.visual.source_rotation, 0);
 
         // [CORE-30] Plugin chapter navigation: PrevChapter before chapter 0 and OOB commands are consumed no-ops.
-        session.machine.begin_load(
-            1,
-            MediaIdentity {
-                local_path: None,
-                uri: "file:///video.mp4".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        session.begin_test_video(1, "file:///video.mp4", false);
         let _ = session.machine.promote_opening_to_loaded();
         session
             .set_plugin_timeline(

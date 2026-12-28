@@ -2,6 +2,8 @@ use super::super::{
     WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener,
     window_manager::WindowManager,
 };
+use crate::ui::kit::text_label;
+use crate::ui::strings::feedback;
 use crate::{
     assets::Icon,
     theme::ThemeTokens,
@@ -97,7 +99,7 @@ impl WindowShell {
             return;
         }
         self.stop_slideshow();
-        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.dir_focus = None;
         self.reset_directory_scroll();
         if self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor(cx);
@@ -114,7 +116,7 @@ impl WindowShell {
     ) {
         let loc = self.ui_locale();
         if self.playback_view().kind() != Some(Kind::Photo) {
-            self.show_toast(loc.pick("请先打开一张照片", "Open a photo first"), cx);
+            self.show_toast(feedback::open_photo_first(loc), cx);
         } else {
             self.native_annotation(Some(StoreAnnotationEdit::Rating { rating: action.0 }), cx);
         }
@@ -126,13 +128,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if self.gallery_open() || self.photo_open_failed() || !self.app.can_cull_photos() {
-            self.show_toast(
-                self.ui_locale().pick(
-                    "当前照片无法保存标记",
-                    "Annotations are unavailable for this photo",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::cannot_mark_photo(self.ui_locale()), cx);
             return;
         }
         let Some(uri) = self.app.visible_annotation_uri() else {
@@ -246,7 +242,7 @@ impl WindowShell {
         .detach();
     }
 
-    fn current_markers_and_chapters(&self) -> (String, Vec<TimeMarker>, Vec<Chapter>) {
+    fn current_markers_and_chapters(&self) -> (String, Vec<TimeMarker>, std::sync::Arc<[Chapter]>) {
         let view = self.playback_view();
         let chapters = view.state().chapters.clone();
         let uri = self.app.visible_annotation_uri();
@@ -267,48 +263,24 @@ impl WindowShell {
         let loc = self.ui_locale();
         let (title, markers, chapters) = self.current_markers_and_chapters();
         if markers.is_empty() && chapters.is_empty() {
-            self.show_toast(
-                loc.pick(
-                    "当前媒体暂无可导出的标记或章节",
-                    "No markers or chapters to export",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::no_markers_or_chapters(loc), cx);
             return;
         }
         let md = format_markers_markdown(&title, &markers, &chapters);
         cx.write_to_clipboard(ClipboardItem::new_string(md));
-        self.show_toast(
-            loc.pick(
-                "已复制 Markdown 时间标记到剪贴板",
-                "Copied Markdown markers to clipboard",
-            ),
-            cx,
-        );
+        self.show_toast(feedback::markers_copied(loc), cx);
     }
 
     pub(in crate::ui) fn copy_markers_ffmetadata(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let (_, markers, chapters) = self.current_markers_and_chapters();
         if markers.is_empty() && chapters.is_empty() {
-            self.show_toast(
-                loc.pick(
-                    "当前媒体暂无可导出的标记或章节",
-                    "No markers or chapters to export",
-                ),
-                cx,
-            );
+            self.show_toast(feedback::no_markers_or_chapters(loc), cx);
             return;
         }
         let meta = format_markers_ffmetadata(&markers, &chapters);
         cx.write_to_clipboard(ClipboardItem::new_string(meta));
-        self.show_toast(
-            loc.pick(
-                "已复制 FFmetadata 章节元数据到剪贴板",
-                "Copied FFmetadata chapters to clipboard",
-            ),
-            cx,
-        );
+        self.show_toast(feedback::chapters_copied(loc), cx);
     }
 }
 
@@ -410,12 +382,7 @@ pub(in crate::ui) fn photo_filters(
         .child(
             row()
                 .justify_between()
-                .child(
-                    div()
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .child(format!("{scope} · {count}")),
-                )
+                .child(text_label(format!("{scope} · {count}"), t.text_sm, t.text))
                 .when(current.active(), |d| {
                     d.child(
                         photo_button(
@@ -486,12 +453,11 @@ pub(in crate::ui) fn photo_filters(
                 .children(color_choices),
         )
         .when(current.active() && count == 0, |d| {
-            d.child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("没有匹配的照片", "No matching photos")),
-            )
+            d.child(text_label(
+                loc.pick("没有匹配的照片", "No matching photos"),
+                t.text_sm,
+                t.text_dim,
+            ))
         })
 }
 
@@ -620,12 +586,7 @@ fn render_photo_annotations_panel(
             .w_full()
             .justify_between()
             .flex_wrap()
-            .child(
-                div()
-                    .text_size(t.text_sm)
-                    .text_color(t.text_dim)
-                    .child(label),
-            )
+            .child(text_label(label, t.text_sm, t.text_dim))
             .child(buttons)
     };
     let controls = || hstack(1.).max_w_full().flex_wrap();
@@ -863,12 +824,7 @@ fn render_media_markers_panel(
         .p(px(10.))
         .border_t_1()
         .border_color(t.line)
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(header_text),
-        )
+        .child(text_label(header_text, t.text_sm, t.text_dim))
         .child(div().flex().flex_wrap().gap(px(3.)).children(ratings))
         .child(div().flex().flex_wrap().gap(px(3.)).children(colors))
         .child(

@@ -246,22 +246,18 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub fn select_subtitle(&mut self, id: i64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        let track_meta = self
+        let prev_lang = self.workbench.settings.sub_lang;
+        let inferred_lang = self
             .playback
             .session()
             .tracks_of(TrackKind::Sub)
-            .into_iter()
             .find(|tr| tr.id == id)
-            .map(|tr| (tr.lang.clone(), tr.title.clone()));
+            .and_then(|tr| SubLang::from_track(&tr.lang, &tr.title, prev_lang));
         let out = self.playback.select_subtitle(id);
         if out.error.is_some() {
             return (out, WorkbenchDomainChanges::empty());
         }
         let subs_visible = self.playback.session().state().subs_visible;
-        let prev_lang = self.workbench.settings.sub_lang;
-        let inferred_lang = track_meta
-            .as_ref()
-            .and_then(|(lang, title)| SubLang::from_track(lang, title, prev_lang));
         let wb = self
             .workbench
             .commit_settings_edit(PersistMode::Immediate, |s| {
@@ -555,8 +551,10 @@ impl<S: SessionPort> AppModel<S> {
         settings
     }
 
-    pub fn toggle_volume_boost(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        let enabled = !self.workbench.settings.volume_boost;
+    pub fn set_volume_boost(
+        &mut self,
+        enabled: bool,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let out = self.playback.set_volume_boost(enabled);
         let max_vol = self.playback.session().state().max_volume;
         let clamp_volume = !enabled && self.workbench.settings.volume.is_some_and(|v| v > max_vol);
@@ -572,10 +570,10 @@ impl<S: SessionPort> AppModel<S> {
         (out, changes)
     }
 
-    pub fn toggle_audio_pitch_correction(
+    pub fn set_audio_pitch_correction(
         &mut self,
+        enabled: bool,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        let enabled = !self.workbench.settings.audio_pitch_correction;
         self.commit_playback_field(
             |s| &mut s.audio_pitch_correction,
             enabled,
@@ -616,10 +614,10 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    pub fn toggle_audio_normalize_downmix(
+    pub fn set_audio_normalize_downmix(
         &mut self,
+        enabled: bool,
     ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        let enabled = !self.workbench.settings.audio_normalize_downmix;
         self.commit_playback_field(
             |s| &mut s.audio_normalize_downmix,
             enabled,
@@ -644,8 +642,10 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    pub fn toggle_audio_lfe_downmix(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
-        let enabled = !self.workbench.settings.audio_lfe_downmix;
+    pub fn set_audio_lfe_downmix(
+        &mut self,
+        enabled: bool,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let osd = if enabled {
             self.active_locale
                 .pick("低音 LFE 混入 · 开启", "Mix LFE Channel · On")
@@ -1065,12 +1065,12 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn sync_subtitle_track_revisions_to_plugins(&mut self) {
-        let tracks = self.playback.readable_subtitle_tracks();
-        self.plugins.replace_subtitle_track_revisions(
-            tracks
-                .into_iter()
-                .map(|item| (item.track.id, item.content_revision)),
-        );
+        let revisions = self
+            .playback
+            .view()
+            .readable_subtitles()
+            .map(|(track, revision)| (track.id, revision));
+        self.plugins.replace_subtitle_track_revisions(revisions);
     }
 
     pub fn recover_after_gpu_reset(
@@ -1087,8 +1087,10 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Returns `true` when the active playback item belongs to (or is anchored by) `PlayQueue`.
     pub fn is_queue_active_for_current(&self) -> bool {
-        let current_uri = self.playback.session().current_media_uri();
-        self.catalog.is_queue_active(current_uri.as_ref())
+        !self.catalog.queue().is_empty()
+            && self
+                .catalog
+                .is_queue_active(self.playback.session().current_media_uri().as_ref())
     }
 
     /// Computes the single authoritative active playback/loop mode across `PlayQueue`,
@@ -1099,6 +1101,10 @@ impl<S: SessionPort> AppModel<S> {
     ///    preserving queue auto-advance even under default standalone `OnEof::Pause`.
     /// 3. Outside `PlayQueue`, uses `settings.on_eof` directly.
     pub fn effective_playback_mode(&self) -> OnEof {
+        self.playback_mode_for(|| self.is_queue_active_for_current())
+    }
+
+    pub(super) fn playback_mode_for(&self, queue_active: impl FnOnce() -> bool) -> OnEof {
         let session = self.playback.session();
         let st = session.state();
         if st.loop_file
@@ -1108,18 +1114,14 @@ impl<S: SessionPort> AppModel<S> {
         {
             return OnEof::Loop;
         }
-        if self.is_queue_active_for_current() {
+        if queue_active() {
             return self.queue_non_loop_mode();
         }
         if self.workbench.settings.on_eof.is_loop_file() {
             if st.is_live {
                 return OnEof::Pause;
             }
-            return if self.last_non_loop_on_eof.is_loop_file() {
-                OnEof::Pause
-            } else {
-                self.last_non_loop_on_eof
-            };
+            return self.last_non_loop_on_eof;
         }
         self.workbench.settings.on_eof
     }
@@ -1137,17 +1139,21 @@ impl<S: SessionPort> AppModel<S> {
 
     pub(super) fn clear_active_loop_for_queue(&mut self) -> WorkbenchDomainChanges {
         if self.workbench.settings.on_eof.is_loop_file() {
-            let fallback = if self.last_non_loop_on_eof.is_loop_file() {
-                OnEof::Pause
-            } else {
-                self.last_non_loop_on_eof
-            };
-            self.set_on_eof(fallback)
+            self.set_on_eof(self.last_non_loop_on_eof)
         } else if self.playback.session().state().loop_file {
             let _ = self.playback.session_mut().execute(Command::SetLoop(false));
             WorkbenchDomainChanges::empty()
         } else {
             WorkbenchDomainChanges::empty()
+        }
+    }
+
+    // A mode change retires actions captured for the old playlist,
+    // including when the queue keeps its current ordering.
+    pub(super) fn set_queue_pause_after_each(&mut self, pause: bool) {
+        if self.queue_pause_after_each != pause {
+            self.queue_pause_after_each = pause;
+            self.catalog.invalidate_playlist_rows();
         }
     }
 
@@ -1157,49 +1163,32 @@ impl<S: SessionPort> AppModel<S> {
     ///
     /// Returns `(workbench_changes, queue_changed)`.
     pub fn set_playback_mode(&mut self, mode: OnEof) -> (WorkbenchDomainChanges, bool) {
-        let in_queue = self.is_queue_active_for_current();
-        if in_queue {
-            let mut queue_changed = false;
-            if mode != OnEof::Loop && self.queue_pause_after_each != (mode == OnEof::Pause) {
-                self.catalog.invalidate_playlist_rows();
-                self.queue_pause_after_each = mode == OnEof::Pause;
-            }
-            let wb = if mode == OnEof::Loop {
-                self.set_on_eof(OnEof::Loop)
-            } else {
-                // If persisted `on_eof` was `Loop`, restore the remembered non-loop setting so
-                // the next queued track does not re-enable `loop-file=inf` on `Session::load`.
-                let wb = if self.catalog.queue_return_anchor().is_some() && mode != OnEof::Pause {
-                    self.set_on_eof(mode)
-                } else {
-                    self.clear_active_loop_for_queue()
-                };
-                let target_order = match mode {
-                    OnEof::Next => Some(QueueOrder::Sequential),
-                    OnEof::RepeatAll => Some(QueueOrder::RepeatAll),
-                    OnEof::Shuffle => Some(QueueOrder::Shuffle),
-                    OnEof::Pause | OnEof::Loop => None,
-                };
-                if let Some(order) = target_order
-                    && self.catalog.queue_order() != order
-                {
-                    self.catalog.set_queue_order(order);
-                    let _ = self
-                        .catalog
-                        .save_queue_if_allowed(self.workbench.settings.privacy_mode);
-                    queue_changed = true;
-                }
-                wb
-            };
-            return (wb, queue_changed);
+        if !self.is_queue_active_for_current() {
+            self.set_queue_pause_after_each(false);
+            return (self.set_on_eof(mode), false);
         }
-
-        self.queue_pause_after_each = false;
-        if !mode.is_loop_file() {
-            self.last_non_loop_on_eof = mode;
+        if mode.is_loop_file() {
+            return (self.set_on_eof(mode), false);
         }
-        let wb = self.set_on_eof(mode);
-        (wb, false)
+        let pause = mode == OnEof::Pause;
+        self.set_queue_pause_after_each(pause);
+        let wb = if self.catalog.queue_return_anchor().is_some() && !pause {
+            self.set_on_eof(mode)
+        } else {
+            self.clear_active_loop_for_queue()
+        };
+        let order = match mode {
+            OnEof::Next => QueueOrder::Sequential,
+            OnEof::RepeatAll => QueueOrder::RepeatAll,
+            OnEof::Shuffle => QueueOrder::Shuffle,
+            OnEof::Pause | OnEof::Loop => return (wb, false),
+        };
+        let changed = self.catalog.queue_order() != order;
+        if changed {
+            self.catalog.set_queue_order(order);
+            self.save_queue_if_allowed();
+        }
+        (wb, changed)
     }
 
     /// Advances the unified playback/loop mode in canonical order:
@@ -1213,20 +1202,19 @@ impl<S: SessionPort> AppModel<S> {
     /// Toggles single-track loop (`OnEof::Loop`) while remembering the prior non-loop mode
     /// so pressing `L` twice restores `Next` / `RepeatAll` / `Shuffle` / `Pause` cleanly.
     pub fn toggle_single_loop(&mut self) -> (OnEof, WorkbenchDomainChanges, bool) {
-        let cur = self.effective_playback_mode();
-        let target = if cur.is_loop_file() {
+        let target = if self.effective_playback_mode().is_loop_file() {
             if self.is_queue_active_for_current() {
-                self.queue_non_loop_mode()
-            } else if self.last_non_loop_on_eof.is_loop_file() {
-                OnEof::Pause
-            } else {
-                self.last_non_loop_on_eof
+                // Restore the interrupted source's saved mode independently
+                // of the queue's current order and stop-after-item policy.
+                return (
+                    self.queue_non_loop_mode(),
+                    self.clear_active_loop_for_queue(),
+                    false,
+                );
             }
+            self.last_non_loop_on_eof
         } else {
-            if !self.is_queue_active_for_current() && !self.workbench.settings.on_eof.is_loop_file()
-            {
-                self.last_non_loop_on_eof = self.workbench.settings.on_eof;
-            }
+            self.sync_last_non_loop_on_eof();
             OnEof::Loop
         };
         let (wb, queue_changed) = self.set_playback_mode(target);
@@ -1318,8 +1306,8 @@ impl<S: SessionPort> AppModel<S> {
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();
         }
-        if let Some((lang, title)) = report.cycled_subtitle_track.clone() {
-            let wb = self.sync_remembered_sub_lang_from_track(&lang, &title);
+        if let Some((lang, title)) = &report.cycled_subtitle_track {
+            let wb = self.sync_remembered_sub_lang_from_track(lang, title);
             report.workbench_synced |= wb.changed;
         }
         if let Some(wb) = self.custom_workbench.as_mut() {

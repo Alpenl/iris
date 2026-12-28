@@ -16,6 +16,7 @@ mod sync;
 mod taken;
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -24,19 +25,20 @@ use iris_core::archive::ArchiveDirectory;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
 pub use iris_core::catalog::QueueOrder;
 use iris_core::catalog::{
-    CatalogItem, LocalDirectory, MediaFilter, PlayQueue, QueueItem, SidebarMode,
+    CatalogItem, CatalogItemKind, LocalDirectory, MediaFilter, PlayQueue, QueueItem, SidebarMode,
 };
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{QueueStore, Store};
 
-use crate::plugins::{ActiveSource, PluginController};
+use crate::plugins::{ActiveSource, PluginController, PluginSourceView};
 use crate::state_util::{EpisodeGridLayout, ShufflePlan, SingleFlightSlot};
 
 pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
-    StepOptions, can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
+    StepOptions, can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_folder,
+    resolve_queue_paths,
 };
 pub use persistence::{QueueReplaceError, StoreFlushIntent, StoreFlushReceipt};
 pub use photo_filter::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter};
@@ -55,23 +57,61 @@ pub use sync::{
 pub use taken::{CaptureSortJob, CompletedCaptureSort};
 
 use persistence::StoreFlushState;
-use sync::{BuiltRowsKey, BuiltSourceBase, BuiltSourceKey, CatalogItemSlot};
+use sync::{BuiltRowsKey, BuiltSourceBase, BuiltSourceKey};
 
-/// Pure domain row model driving the unified `Files` virtual list across local
-/// folders, `MediaSource` plugins, and favorites.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DirRow {
-    Up {
-        parent_local: Option<PathBuf>,
-        parent_plugin: Option<(String, String, Option<String>)>,
-    },
-    Item(CatalogItem),
-    LoadMore {
+/// Exactly one destination for the parent row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DirParent {
+    Local(PathBuf),
+    Plugin {
         plugin_id: String,
         source_id: String,
         folder_id: Option<String>,
-        next_page: String,
     },
+}
+
+/// Continuation shared by the visible row and automatic pagination.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CatalogPage {
+    pub plugin_id: String,
+    pub source_id: String,
+    pub folder_id: Option<String>,
+    pub next_page: String,
+}
+
+/// Stable identity shared by keyboard selection and delayed pointer callbacks.
+/// Different occurrences may play the same media, and a provider may reuse
+/// an occurrence for a different target after a refresh.
+pub struct CatalogItemKey {
+    pub uri: MediaUri,
+    source_row: Option<Box<MediaUri>>,
+    kind: CatalogItemKind,
+}
+
+impl CatalogItemKey {
+    pub fn new(item: &CatalogItem) -> Self {
+        Self {
+            uri: item.uri.clone(),
+            source_row: item.source_row.clone(),
+            kind: item.kind.clone(),
+        }
+    }
+
+    pub fn resolve<'a>(&self, catalog: &'a CatalogController) -> Option<(usize, &'a CatalogItem)> {
+        let row = self.source_row.as_deref().unwrap_or(&self.uri);
+        let index = catalog.items().position(row)?;
+        let item = catalog.items().get(index)?;
+        let offset = usize::from(catalog.cache.up_row.is_some());
+        (item.uri == self.uri && item.kind == self.kind).then_some((index + offset, item))
+    }
+}
+
+/// Virtual rows borrow the current projection, including all media variants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DirRow<'a> {
+    Up(&'a DirParent),
+    Item(&'a CatalogItem),
+    LoadMore(&'a CatalogPage),
 }
 
 /// Per-category item counts across the active catalog source and favorites store.
@@ -104,145 +144,189 @@ enum PlaySourceOrigin {
     Favorites,
 }
 
+/// A directory and its ordered subsets share the same immutable entries.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogItems {
+    all: Arc<Vec<CatalogItem>>,
+    positions: Option<Arc<Vec<usize>>>,
+    // An initialized index covers every subset. Until that first lookup,
+    // leave each view free to index only its visible rows.
+    by_row: OnceLock<Arc<RowIndex>>,
+}
+
+/// Row keys stay in the directory. A bucket contains all its candidates in
+/// directory order, including aliases. A lookup always checks the full URI.
+#[derive(Debug, Default)]
+struct RowIndex {
+    first: HashMap<u64, usize>,
+    next: HashMap<usize, usize>,
+}
+
+fn ordered_position(order: &[usize], raw: usize) -> Option<usize> {
+    let first = *order.first()?;
+    let offset = raw.checked_sub(first)?;
+    if order.get(offset) == Some(&raw) {
+        Some(offset)
+    } else {
+        order.binary_search(&raw).ok()
+    }
+}
+
+impl CatalogItems {
+    fn new(all: impl Into<Arc<Vec<CatalogItem>>>) -> Self {
+        Self {
+            all: all.into(),
+            positions: None,
+            by_row: OnceLock::new(),
+        }
+    }
+
+    fn subset(&self, positions: Arc<Vec<usize>>) -> Self {
+        Self {
+            positions: Some(positions),
+            ..self.clone()
+        }
+    }
+
+    fn occurrences<'a>(&'a self, uri: &'a MediaUri) -> impl Iterator<Item = usize> + Clone + 'a {
+        let rows = self.by_row.get_or_init(|| {
+            let mut first = HashMap::with_capacity(self.len());
+            let mut next = HashMap::new();
+            for ix in self.indices().rev() {
+                let item = &self.all[ix];
+                let key = first.hasher().hash_one(item.row_uri());
+                if let Some(other) = first.insert(key, ix) {
+                    next.insert(ix, other);
+                }
+            }
+            Arc::new(RowIndex { first, next })
+        });
+        let key = rows.first.hasher().hash_one(uri);
+        std::iter::successors(rows.first.get(&key).copied(), |i| rows.next.get(i).copied())
+            .filter(move |&i| self.all[i].row_uri() == uri)
+    }
+
+    fn rank(&self, raw: usize) -> Option<usize> {
+        match &self.positions {
+            Some(order) => ordered_position(order, raw),
+            None => Some(raw),
+        }
+    }
+
+    fn position(&self, uri: &MediaUri) -> Option<usize> {
+        self.occurrences(uri).find_map(|i| self.rank(i))
+    }
+
+    /// Keep just the captured playlist when its directory changes or is
+    /// about to be reordered. Move entries in place if the last reader left.
+    fn compact(&mut self) {
+        let Some(positions) = self.positions.as_ref() else {
+            return;
+        };
+        if positions.len() < self.all.len() {
+            if let Some(all) = Arc::get_mut(&mut self.all) {
+                // Positions increase, so every swap leaves the remaining sources intact.
+                for (dest, &src) in positions.iter().enumerate() {
+                    all.swap(dest, src);
+                }
+                all.truncate(positions.len());
+                all.shrink_to_fit();
+            } else {
+                // An outstanding capture-time sort can still hold the old directory.
+                self.all = Arc::new(self.iter().cloned().collect());
+            }
+            self.by_row.take();
+        }
+        self.positions = None;
+    }
+
+    pub fn len(&self) -> usize {
+        self.positions.as_ref().map_or(self.all.len(), |v| v.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<&CatalogItem> {
+        let raw = match &self.positions {
+            Some(rows) => *rows.get(index)?,
+            None => index,
+        };
+        self.all.get(raw)
+    }
+
+    fn indices(&self) -> impl ExactSizeIterator<Item = usize> + DoubleEndedIterator {
+        (0..self.len()).map(|i| self.positions.as_ref().map_or(i, |rows| rows[i]))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &CatalogItem> + DoubleEndedIterator {
+        self.indices().map(|i| &self.all[i])
+    }
+}
+
+impl std::ops::Index<usize> for CatalogItems {
+    type Output = CatalogItem;
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("catalog index out of bounds")
+    }
+}
+
 /// Playable list captured from the view the current item was started in, so `Next`
 /// keeps following that list while the user browses other folders.
 #[derive(Debug, Default)]
 struct PlaySource {
-    title: String,
+    title: Option<String>,
     origin: Option<PlaySourceOrigin>,
-    items: Arc<Vec<CatalogItem>>,
-    offset: usize,
-    positions: HashMap<MediaUri, usize>,
+    items: CatalogItems,
     shuffle: ShufflePlan,
     episode_grid: OnceLock<Option<EpisodeGridLayout>>,
 }
 
-impl PlaySource {
-    fn set_items(&mut self, items: Arc<Vec<CatalogItem>>, offset: usize) {
-        let slice = &items[offset..];
-        let mut positions = HashMap::with_capacity(slice.len());
-        for (pos, item) in slice.iter().enumerate() {
-            positions.entry(item.row_uri().clone()).or_insert(pos);
-        }
-        self.shuffle.prepare(slice.len());
-        self.episode_grid.take();
-        self.positions = positions;
-        self.items = items;
-        self.offset = offset;
-    }
-
-    fn slice(&self) -> &[CatalogItem] {
-        self.items.get(self.offset..).unwrap_or(&[])
-    }
+/// Counts before a hidden item are the insertion points in the two visible lists.
+#[derive(Clone, Copy)]
+struct FilterGap {
+    playable: usize,
+    photo: usize,
 }
 
-/// Tagged storage backing [`CatalogController::items`]: either borrows `sorted_source_items`
-/// directly (unfiltered `All` view) or owns a filtered subset.
+/// Positions belong to the ordered items. Header rows and selection belong to the view.
 #[derive(Default)]
-enum FilteredItems {
-    #[default]
-    Source,
-    Owned(Vec<CatalogItem>),
-}
-
-/// Derived row, count, filmstrip, and lookup caches rebuilt from the active source and filters.
-struct CatalogRowCache {
-    up_row: Option<DirRow>,
-    load_more_row: Option<DirRow>,
-    rows: OnceLock<Vec<DirRow>>,
-    filtered: FilteredItems,
-    playable_indices: Vec<usize>,
-    uri_slots: OnceLock<HashMap<MediaUri, CatalogItemSlot>>,
-    playable_count: usize,
-    current_playable_number: Option<usize>,
-    sorted_source_items: Arc<Vec<CatalogItem>>,
-    local_source_rev: u64,
-    archive_source_rev: u64,
-    built_source_base: Option<BuiltSourceBase>,
-    built_source_key: Option<BuiltSourceKey>,
-    built_rows_key: Option<BuiltRowsKey>,
-    photo_uris: Vec<MediaUri>,
-    filmstrip_index: usize,
+struct CatalogRows {
+    items: CatalogItems,
+    playable_indices: Arc<Vec<usize>>,
+    photo_uris: OnceLock<Arc<Vec<MediaUri>>>,
+    photo_indices: Vec<usize>,
     counts: CatalogCounts,
 }
 
+#[derive(Default)]
+struct CatalogRowCache {
+    source: CatalogRows,
+    filtered: Option<Arc<CatalogRows>>,
+    up_row: Option<DirParent>,
+    load_more_row: Option<CatalogPage>,
+    current_favorite: Option<usize>,
+    current: Option<sync::CatalogItemSlot>,
+    built_source_key: Option<BuiltSourceKey>,
+    built_rows_key: Option<BuiltRowsKey>,
+}
+
 impl CatalogRowCache {
-    fn new(favorite_count: usize) -> Self {
-        Self {
-            up_row: None,
-            load_more_row: None,
-            rows: OnceLock::new(),
-            filtered: FilteredItems::Owned(Vec::new()),
-            playable_indices: Vec::new(),
-            uri_slots: OnceLock::new(),
-            playable_count: 0,
-            current_playable_number: None,
-            sorted_source_items: Arc::new(Vec::new()),
-            local_source_rev: 0,
-            archive_source_rev: 0,
-            built_source_base: None,
-            built_source_key: None,
-            built_rows_key: None,
-            photo_uris: Vec::new(),
-            filmstrip_index: 0,
-            counts: CatalogCounts {
-                favorite: favorite_count,
-                ..CatalogCounts::default()
-            },
-        }
-    }
-
-    fn items(&self) -> &[CatalogItem] {
-        match &self.filtered {
-            FilteredItems::Source => self.sorted_source_items.as_slice(),
-            FilteredItems::Owned(items) => items,
-        }
-    }
-
-    fn rows(&self) -> &[DirRow] {
-        self.rows.get_or_init(|| {
-            let items = self.items();
-            let cap = items.len()
-                + usize::from(self.up_row.is_some())
-                + usize::from(self.load_more_row.is_some());
-            let mut out = Vec::with_capacity(cap);
-            if let Some(up) = &self.up_row {
-                out.push(up.clone());
-            }
-            out.extend(items.iter().cloned().map(DirRow::Item));
-            if let Some(more) = &self.load_more_row {
-                out.push(more.clone());
-            }
-            out
-        })
-    }
-
-    fn invalidate_uri_slots(&mut self) {
-        self.uri_slots = OnceLock::new();
+    fn visible(&self) -> &CatalogRows {
+        self.filtered.as_deref().unwrap_or(&self.source)
     }
 }
 
 /// Generation-fenced and coalescing async job trackers owned by [`CatalogController`].
+#[derive(Default)]
 struct CatalogJobs {
     local_refresh: SingleFlightSlot<PathBuf>,
     favorite_scan: SingleFlightSlot<()>,
-    capture_sort: taken::CaptureSortTracker,
+    capture_sort: taken::CaptureSort,
     remote_load: Option<RemoteLoadCancel>,
     remote_work_slot: Arc<futures::lock::Mutex<()>>,
     flush: StoreFlushState,
-}
-
-impl Default for CatalogJobs {
-    fn default() -> Self {
-        Self {
-            local_refresh: SingleFlightSlot::default(),
-            favorite_scan: SingleFlightSlot::default(),
-            capture_sort: taken::CaptureSortTracker::default(),
-            remote_load: None,
-            remote_work_slot: Arc::new(futures::lock::Mutex::new(())),
-            flush: StoreFlushState::default(),
-        }
-    }
 }
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
@@ -254,8 +338,6 @@ struct QueueReturn {
     awaiting_load: bool,
     /// Source item that was playing when the queue cut in.
     anchor: MediaUri,
-    /// Optional display title of the anchor item for direct `OpenMediaUri` fallbacks.
-    anchor_title: Option<String>,
     /// The exact source and occurrence are revalidated before returning.
     source: ReturnSource,
     /// Length of `CatalogController::queue_played` when this cut-in began, so `Previous`
@@ -324,8 +406,10 @@ pub struct CatalogController {
     queue_played: Vec<PlayedQueueItem>,
     queue_metadata: HashMap<MediaUri, crate::plugins::QueuedSourceEntry>,
     favorite_uris: Arc<[MediaUri]>,
-    favorite_uri_set: HashSet<MediaUri>,
-    favorite_items: Vec<CatalogItem>,
+    favorite_rows: Arc<CatalogRows>,
+    // Only identities whose displayed label depends on history. Includes a
+    // detached playback snapshot while another source is being browsed.
+    favorite_title_uris: HashSet<MediaUri>,
     jobs: CatalogJobs,
     queue: PlayQueue,
     queue_before_privacy: Option<PlayQueue>,
@@ -358,8 +442,6 @@ impl CatalogController {
         sort_order: SortOrder,
     ) -> Self {
         let favorites = Arc::clone(store.favorites());
-        let favorite_count = favorites.len();
-        let favorite_uri_set: HashSet<MediaUri> = favorites.iter().cloned().collect();
         let queue_store = store
             .backing_dir()
             .map(|dir| QueueStore::load_from(&dir.join("queue.json")))
@@ -377,7 +459,7 @@ impl CatalogController {
             sort_order,
             plugin_sort_override: None,
             search_query: String::new(),
-            cache: CatalogRowCache::new(favorite_count),
+            cache: CatalogRowCache::default(),
             catalog_shuffle: ShufflePlan::default(),
             play_source_revision: 0,
             selected_source: None,
@@ -386,8 +468,8 @@ impl CatalogController {
             queue_played: Vec::new(),
             queue_metadata: HashMap::new(),
             favorite_uris: favorites,
-            favorite_uri_set,
-            favorite_items: Vec::new(),
+            favorite_rows: Arc::default(),
+            favorite_title_uris: HashSet::new(),
             jobs: CatalogJobs::default(),
             queue,
             queue_before_privacy: None,
@@ -444,6 +526,33 @@ impl CatalogController {
         &self.active_source
     }
 
+    /// Favorites are a local, mixed-source list. Keep the underlying directory
+    /// alive for navigation, without routing favorites actions to it.
+    pub fn visible_source(&self) -> Option<&ActiveSource> {
+        (self.filter != MediaFilter::FavoritesOnly).then_some(&self.active_source)
+    }
+
+    fn visible_directory_path(&self) -> Option<&Path> {
+        match self.visible_source()? {
+            ActiveSource::Local => self.local_dir.folder(),
+            ActiveSource::Archive => Some(self.archive_dir.as_ref()?.archive_path()),
+            ActiveSource::Plugin(_) => None,
+        }
+    }
+
+    pub fn visible_plugin_source(&self) -> Option<&PluginSourceView> {
+        match self.visible_source()? {
+            ActiveSource::Plugin(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The placeholder, Enter key and submit path must agree on where input goes.
+    pub fn supports_remote_search(&self) -> bool {
+        self.visible_plugin_source()
+            .is_some_and(|ps| ps.supports_search)
+    }
+
     pub fn local_dir(&self) -> &LocalDirectory {
         &self.local_dir
     }
@@ -485,36 +594,117 @@ impl CatalogController {
         &self.search_query
     }
 
-    pub fn rows(&self) -> &[DirRow] {
-        self.cache.rows()
+    pub fn row_count(&self) -> usize {
+        self.items().len()
+            + usize::from(self.cache.up_row.is_some())
+            + usize::from(self.cache.load_more_row.is_some())
     }
 
-    pub fn items(&self) -> &[CatalogItem] {
-        self.cache.items()
+    pub fn row_at(&self, index: usize) -> Option<DirRow<'_>> {
+        let items = self.items();
+        // The optional parent maps to an out-of-range item index.
+        let i = index.wrapping_sub(usize::from(self.cache.up_row.is_some()));
+        if let Some(item) = items.get(i) {
+            Some(DirRow::Item(item))
+        } else if i == items.len() {
+            self.load_more_row().map(DirRow::LoadMore)
+        } else if index == 0 {
+            self.cache.up_row.as_ref().map(DirRow::Up)
+        } else {
+            None
+        }
+    }
+
+    pub fn load_more_row(&self) -> Option<&CatalogPage> {
+        self.cache.load_more_row.as_ref()
+    }
+
+    /// A queued UI callback may outlive the page, the filter or the active request.
+    pub fn available_page(&self) -> Option<&CatalogPage> {
+        let source = self.visible_plugin_source()?;
+        self.load_more_row().filter(|page| {
+            !source.loading
+                && source.matches_browse(
+                    &page.plugin_id,
+                    &page.source_id,
+                    page.folder_id.as_deref(),
+                    Some(&page.next_page),
+                )
+        })
+    }
+
+    pub fn automatic_page(&self, plugins: &PluginController) -> Option<&CatalogPage> {
+        let source = self.visible_plugin_source()?;
+        if source.error.is_some()
+            || source.remote_search_query.is_some()
+            || self.filter != MediaFilter::All
+            || !self.search_query.trim().is_empty()
+            // Earlier rows remain visible even when the latest page was empty
+            // or entirely deduplicated. Leave further requests to the user.
+            || plugins.pages().last().is_none_or(|p| p.page.entries.is_empty())
+        {
+            return None;
+        }
+        self.available_page()
+    }
+
+    pub fn item_at_row(&self, index: usize) -> Option<&CatalogItem> {
+        self.items()
+            .get(index.checked_sub(usize::from(self.cache.up_row.is_some()))?)
+    }
+
+    /// An action belongs to a directory occurrence, not a shared playback URI.
+    pub fn item_by_row_uri(&self, row: &MediaUri) -> Option<&CatalogItem> {
+        self.items().get(self.items().position(row)?)
+    }
+
+    pub fn items(&self) -> &CatalogItems {
+        &self.cache.visible().items
     }
 
     pub fn playable_count(&self) -> usize {
-        self.cache.playable_count
+        self.cache.visible().playable_indices.len()
     }
 
     pub fn current_playable_number(&self) -> Option<usize> {
-        self.cache.current_playable_number
+        self.cache.current?.playable_pos.map(|i| i + 1)
     }
 
     pub fn favorite_items(&self) -> &[CatalogItem] {
-        &self.favorite_items
+        &self.favorite_rows.items.all
+    }
+
+    /// Borrow a suffix in filmstrip order. Slice before mapping so jumps
+    /// to the far end never visit earlier photos.
+    pub fn photos_from(&self, start: usize) -> impl ExactSizeIterator<Item = &MediaUri> {
+        let rows = self.cache.visible();
+        let indices = rows.photo_indices.get(start..).unwrap_or_default();
+        indices.iter().map(|&ix| &rows.items.all[ix].uri)
     }
 
     pub fn photo_uris(&self) -> &[MediaUri] {
-        &self.cache.photo_uris
+        self.photo_snapshot()
+    }
+
+    pub(crate) fn photo_snapshot(&self) -> &Arc<Vec<MediaUri>> {
+        self.cache
+            .visible()
+            .photo_uris
+            .get_or_init(|| Arc::new(self.photos_from(0).cloned().collect()))
     }
 
     pub fn filmstrip_index(&self) -> usize {
-        self.cache.filmstrip_index
+        self.cache
+            .current
+            .and_then(|slot| slot.photo_index)
+            .unwrap_or(0)
     }
 
     pub fn counts(&self) -> CatalogCounts {
-        self.cache.counts
+        CatalogCounts {
+            favorite: self.favorite_uris.len(),
+            ..self.cache.source.counts
+        }
     }
 
     pub fn dir_generation(&self) -> u64 {
@@ -532,7 +722,7 @@ impl CatalogController {
     pub(crate) fn play_source_episode_grid(&self) -> Option<&EpisodeGridLayout> {
         let src = self.play_source.as_ref()?;
         src.episode_grid
-            .get_or_init(|| EpisodeGridLayout::new(src.slice().iter().map(|it| it.name.as_str())))
+            .get_or_init(|| EpisodeGridLayout::new(src.items.iter().map(|it| it.name.as_str())))
             .as_ref()
     }
 
@@ -576,6 +766,7 @@ impl CatalogController {
         op: impl FnOnce(&mut Store, &mut ActiveSource) -> R,
     ) -> R {
         let was_plugin = self.active_source.is_plugin();
+        let titles = self.store.recent_titles_revision();
         let out = op(&mut self.store, &mut self.active_source);
         if was_plugin && !self.active_source.is_plugin() {
             self.plugin_sort_override = None;
@@ -583,6 +774,9 @@ impl CatalogController {
             self.bump_dir_generation();
         }
         self.reconcile_plugin_store_edits();
+        if titles != self.store.recent_titles_revision() {
+            self.refresh_favorite_titles();
+        }
         out
     }
 
@@ -615,11 +809,9 @@ impl CatalogController {
         self.store.refresh_from_disk();
         self.invalidate_photo_filter();
         self.reconcile_plugin_store_edits();
-        let favs_changed = self.sync_favorites_from_store();
-        if favs_changed {
-            self.cache.built_rows_key = None;
-        }
-        favs_changed
+        let changed = self.sync_favorites_from_store();
+        self.refresh_favorite_titles();
+        changed
     }
 
     /// Synchronizes `LocationStore` and catalog rows from a [`crate::PluginDomainChanges`] batch.

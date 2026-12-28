@@ -1,7 +1,8 @@
 //! The editor remains mounted in the document store while reading or browsing.
 use super::*;
 use crate::ui::kit::text_field::{TextFieldSpec, render_text_field};
-use gpui::{HighlightStyle, ListAlignment, ListOffset, ListState, ScrollHandle, StyledText};
+use crate::ui::kit::{stable_element_id, text_label};
+use gpui::{HighlightStyle, ListAlignment, ListOffset, ListState, StyledText};
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::SystemTime};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -17,51 +18,45 @@ struct TranscriptRow {
     ms: u64,
     media: Option<String>,
     words: String,
-    lower: String,
     summary: Option<String>,
-    line: Option<usize>,
+    line: Option<u64>,
 }
 
 #[derive(Default)]
 struct TranscriptCache {
-    initialized: bool,
-    notebook_rev: u64,
-    excerpts_rev: u64,
+    revisions: Option<(u64, u64)>,
     rows: Rc<Vec<TranscriptRow>>,
-    query: String,
-    hits: Rc<Vec<usize>>,
+    hits: Option<Rc<[usize]>>,
     width: f32,
 }
 
 fn merge_transcript_rows(
-    lines: &[notebook::Line],
-    excerpts: &[(u64, Option<String>, String)],
+    lines: &[(u64, notebook::Line)],
+    excerpts: Vec<(u64, Option<String>, String)>,
 ) -> Vec<TranscriptRow> {
     let seen: HashSet<(u64, &str, &str)> = lines
         .iter()
-        .map(|l| (l.ms, l.media.as_str(), l.text.as_str()))
+        .map(|(_, l)| (l.ms, l.media.as_str(), l.text.as_str()))
         .collect();
     let mut rows = Vec::with_capacity(lines.len() + excerpts.len());
-    for (i, l) in lines.iter().enumerate() {
+    for (key, l) in lines {
         rows.push(TranscriptRow {
             ms: l.ms,
             media: Some(l.media.clone()),
-            lower: l.text.to_ascii_lowercase(),
             words: l.text.clone(),
             summary: l.summary.clone(),
-            line: Some(i),
+            line: Some(*key),
         });
     }
     for (ms, key, words) in excerpts {
         if key
             .as_deref()
-            .is_none_or(|k| !seen.contains(&(*ms, k, words.as_str())))
+            .is_none_or(|k| !seen.contains(&(ms, k, words.as_str())))
         {
             rows.push(TranscriptRow {
-                ms: *ms,
-                media: key.clone(),
-                lower: words.to_ascii_lowercase(),
-                words: words.clone(),
+                ms,
+                media: key,
+                words,
                 summary: None,
                 line: None,
             });
@@ -71,18 +66,27 @@ fn merge_transcript_rows(
     rows
 }
 
+fn active_row(rows: &[TranscriptRow], media: Option<&str>, now: u64) -> Option<usize> {
+    let end = if rows.last().is_some_and(|row| row.ms <= now) {
+        rows.len()
+    } else {
+        rows.partition_point(|row| row.ms <= now)
+    };
+    rows[..end]
+        .iter()
+        .rposition(|r| r.media.is_none() || r.media.as_deref() == media)
+}
+
 pub(super) struct Reader {
     tab: Tab,
     pub more: bool,
-    scroll: ScrollHandle,
-    transcript_list: ListState,
+    list: ListState,
     transcript_cache: std::cell::RefCell<TranscriptCache>,
     paused: bool,
     target: Cell<Option<usize>>,
     last_query: std::cell::RefCell<String>,
     hit: Cell<usize>,
-    visible: Cell<usize>,
-    history: Vec<Record>,
+    history: Rc<[Record]>,
     loading: Option<gpui::Task<()>>,
     failed: bool,
 }
@@ -92,15 +96,13 @@ impl Default for Reader {
         Self {
             tab: Tab::default(),
             more: false,
-            scroll: ScrollHandle::default(),
-            transcript_list: ListState::new(0, ListAlignment::Top, px(144.)),
+            list: ListState::new(0, ListAlignment::Top, px(144.)),
             transcript_cache: Default::default(),
             paused: false,
             target: Cell::new(None),
             last_query: Default::default(),
             hit: Cell::new(0),
-            visible: Cell::new(0),
-            history: Vec::new(),
+            history: Default::default(),
             loading: None,
             failed: false,
         }
@@ -112,6 +114,36 @@ struct Record {
     title: String,
     bytes: usize,
     modified: SystemTime,
+}
+
+fn history_matches<'a>(
+    records: &[Record],
+    open_titles: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+    query: &str,
+) -> Option<Vec<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let needle = iris_app::CaseInsensitiveNeedle::new(query);
+    let mut scratch = String::new();
+    let open: HashSet<_> = open_titles
+        .filter_map(|(key, title)| {
+            needle
+                .matches_with_scratch(title, &mut scratch)
+                .then_some(key)
+        })
+        .collect();
+    Some(
+        records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                (needle.matches_with_scratch(&row.title, &mut scratch)
+                    || open.contains(&row.key.as_deref()))
+                .then_some(i)
+            })
+            .collect(),
+    )
 }
 
 fn history(root: PathBuf) -> std::io::Result<Vec<Record>> {
@@ -178,20 +210,17 @@ impl Document {
     }
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) fn diagnostics(&self) -> String {
+        let reader = self.info.local.as_ref().map(|file| &file.reader);
         format!(
             r#"{},"tab":"{:?}","history":{},"more":{},"hits":{},"manual":{}"#,
             self.notebook.diagnostics(),
             self.tab(),
-            self.info
-                .local
-                .as_ref()
-                .map_or(0, |f| f.reader.history.len()),
-            self.info.local.as_ref().is_some_and(|f| f.reader.more),
-            self.info
-                .local
-                .as_ref()
-                .map_or(0, |f| f.reader.visible.get()),
-            self.info.local.as_ref().is_some_and(|f| f.reader.paused)
+            reader.map_or(0, |r| r.history.len()),
+            reader.is_some_and(|r| r.more),
+            reader
+                .filter(|r| r.tab == Tab::Transcript)
+                .map_or(0, |r| r.list.item_count()),
+            reader.is_some_and(|r| r.paused)
         )
     }
 }
@@ -218,7 +247,7 @@ impl WindowShell {
         };
         if tab == Tab::Transcript {
             let weak = cx.weak_entity();
-            reader.transcript_list.set_scroll_handler(move |_, _, cx| {
+            reader.list.set_scroll_handler(move |_, _, cx| {
                 let _ = weak.update(cx, |s, cx| {
                     if let Some(r) = s.note_reader(id)
                         && !r.paused
@@ -241,7 +270,7 @@ impl WindowShell {
                 let _ = this.update(cx, |s, cx| {
                     if let Some(r) = s.note_reader(id) {
                         r.failed = records.is_err();
-                        r.history = records.unwrap_or_default();
+                        r.history = records.unwrap_or_default().into();
                         r.loading = None;
                         s.notify_ui(cx);
                     }
@@ -320,15 +349,11 @@ pub(in crate::ui::plugin_ui) fn native_contents(
     let file = doc.info.local.as_ref().unwrap();
     let reader = &file.reader;
     let key = doc.reader_key();
-    let query = shell.text_inputs.form_fields[&key]
-        .text()
-        .trim()
-        .to_ascii_lowercase();
-    if *reader.last_query.borrow() != query {
-        reader.last_query.replace(query.clone());
+    let query = shell.text_inputs.form_fields[&key].text().trim();
+    let query_changed = *reader.last_query.borrow() != query;
+    if query_changed {
+        reader.last_query.replace(query.to_owned());
         reader.hit.set(0);
-        reader.scroll.scroll_to_top_of_item(0);
-        reader.transcript_list.scroll_to(ListOffset::default());
     }
     let search = TextFieldSpec::form(
         key,
@@ -347,15 +372,15 @@ pub(in crate::ui::plugin_ui) fn native_contents(
             .min_w_0()
             .child(render_text_field(model, search, Some(window), cx)),
     );
-    let mut list = vstack(4.)
+    let list = div()
         .id(("note-reader", id.0))
         .w_full()
         .flex_1()
         .min_h_0()
+        .overflow_hidden()
         .text_size(t.text_sm)
         .text_color(t.text)
-        .track_scroll(&reader.scroll)
-        .overflow_y_scroll();
+        .on_scroll(|_, _, cx| cx.stop_propagation());
     let empty = |msg: &'static str| {
         div()
             .px(px(12.))
@@ -365,59 +390,23 @@ pub(in crate::ui::plugin_ui) fn native_contents(
             .child(msg)
     };
     if tab == Tab::History {
-        let mut count = 0;
-        for (i, record) in reader.history.iter().enumerate() {
-            let open = shell
-                .panels
-                .docs
-                .values()
-                .find(|d| d.info.local.as_ref().is_some_and(|n| n.media == record.key));
-            let title = open.map_or_else(|| record.title.clone(), |d| d.info.owner.clone());
-            if !title.to_ascii_lowercase().contains(&query)
-                && !record.title.to_ascii_lowercase().contains(&query)
-            {
-                continue;
-            }
-            count += 1;
-            let current = record.key == file.media;
-            let key = record.key.clone();
-            let status = if current {
-                "当前笔记"
-            } else if open.is_some_and(|d| d.dirty(shell)) {
-                "有未保存编辑"
-            } else if key.is_none() {
-                "通用笔记"
-            } else {
-                "媒体笔记"
-            };
-            list = list.child(
-                vstack(5.)
-                    .id(("note-history", i))
-                    .w_full()
-                    .flex_none()
-                    .p(px(10.))
-                    .rounded(t.radius_sm)
-                    .when(current, |d| d.bg(t.selected))
-                    .hover(|d| d.bg(t.hover))
-                    .cursor_pointer()
-                    .child(ellipsis_text(title.clone()))
-                    .child(div().text_xs().text_color(t.text_muted).child(format!(
-                        "{status}   ·   {:.1} KB",
-                        record.bytes as f64 / 1024.
-                    )))
-                    .on_click(model_listener(model, move |s, _, _, cx| {
-                        s.open_note_file(title.clone(), key.clone(), cx)
-                    })),
-            );
+        // Keep the disk snapshot shared. Only a non-empty search needs an
+        // index, and a draft can match both its open title and the saved one.
+        let records = reader.history.clone();
+        let open_titles = shell.panels.docs.values().filter_map(|doc| {
+            Some((
+                doc.info.local.as_ref()?.media.as_deref(),
+                doc.info.owner.as_str(),
+            ))
+        });
+        let indices = history_matches(&records, open_titles, query);
+        let count = indices.as_ref().map_or(records.len(), Vec::len);
+        if query_changed || count != reader.list.item_count() {
+            reader.list.reset(count);
         }
-        bar = bar.child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_dim)
-                .child(format!("{count} 篇")),
-        );
-        if count == 0 {
-            list = list.child(empty(if reader.loading.is_some() {
+        bar = bar.child(text_label(format!("{count} 篇"), t.text_xs, t.text_dim));
+        let list = if count == 0 {
+            list.child(empty(if reader.loading.is_some() {
                 "正在读取笔记…"
             } else if reader.failed {
                 "无法读取笔记目录"
@@ -425,40 +414,96 @@ pub(in crate::ui::plugin_ui) fn native_contents(
                 "保存后，笔记会按最近修改时间排列在这里。"
             } else {
                 "没有匹配的笔记"
-            }));
-        }
+            }))
+        } else {
+            let rows = model.clone();
+            let current = file.media.clone();
+            list.child(
+                gpui::list(reader.list.clone(), move |position, _, cx| {
+                    let Some(record) = indices
+                        .as_ref()
+                        .map_or(Some(position), |hits| hits.get(position).copied())
+                        .and_then(|index| records.get(index))
+                    else {
+                        return div().into_any_element();
+                    };
+                    let shell = rows.read(cx);
+                    let open = shell.panels.docs.values().find(|d| {
+                        d.info
+                            .local
+                            .as_ref()
+                            .is_some_and(|note| note.media == record.key)
+                    });
+                    let title = open.map_or(&record.title, |d| &d.info.owner).clone();
+                    let key = record.key.clone();
+                    let selected = key == current;
+                    let status = if selected {
+                        "当前笔记"
+                    } else if open.is_some_and(|d| d.dirty(shell)) {
+                        "有未保存编辑"
+                    } else if key.is_none() {
+                        "通用笔记"
+                    } else {
+                        "媒体笔记"
+                    };
+                    let item = vstack(5.)
+                        .id(stable_element_id("note-history", (id.0, &key)))
+                        .w_full()
+                        .flex_none()
+                        .p(px(10.))
+                        .rounded(t.radius_sm)
+                        .when(selected, |d| d.bg(t.selected))
+                        .hover(|d| d.bg(t.hover))
+                        .cursor_pointer()
+                        .child(ellipsis_text(title.clone()))
+                        .child(div().text_xs().text_color(t.text_muted).child(format!(
+                            "{status}   ·   {:.1} KB",
+                            record.bytes as f64 / 1024.
+                        )))
+                        .on_click(model_listener(&rows, move |s, _, _, cx| {
+                            s.open_note_file(title.clone(), key.clone(), cx)
+                        }));
+                    div().w_full().pb(px(4.)).child(item).into_any_element()
+                })
+                .size_full(),
+            )
+        };
         children.push(bar.into_any_element());
         children.push(list.into_any_element());
         return children;
     }
 
     let media = shell.note_media(id);
-    let doc_rev = doc.revision(shell);
-    let notebook_rev = doc.notebook.revision;
+    let revisions = (doc.notebook.revision, doc.revision(shell));
+    let query = iris_app::CaseInsensitiveNeedle::new(query);
     let (rows, hits) = {
         let mut cache = reader.transcript_cache.borrow_mut();
-        let rows_changed = !cache.initialized
-            || cache.notebook_rev != notebook_rev
-            || cache.excerpts_rev != doc_rev;
+        let rows_changed = cache.revisions != Some(revisions);
         if rows_changed {
             let excerpts = markdown::excerpts(shell.text_inputs.form_fields[&doc.key].text());
-            cache.rows = Rc::new(merge_transcript_rows(&doc.notebook.lines, &excerpts));
-            cache.notebook_rev = notebook_rev;
-            cache.excerpts_rev = doc_rev;
-            cache.initialized = true;
+            cache.rows = Rc::new(merge_transcript_rows(&doc.notebook.lines, excerpts));
+            cache.revisions = Some(revisions);
         }
-        if rows_changed || cache.query != query {
-            let filtered: Vec<usize> = (0..cache.rows.len())
-                .filter(|&i| query.is_empty() || cache.rows[i].lower.contains(&query))
-                .collect();
-            let old_count = reader.transcript_list.item_count();
-            reader.transcript_list.splice(0..old_count, filtered.len());
-            cache.hits = Rc::new(filtered);
-            cache.query = query.clone();
+        if rows_changed || query_changed {
+            cache.hits = (!query.is_empty()).then(|| {
+                let mut scratch = String::new();
+                (0..cache.rows.len())
+                    .filter(|&i| query.matches_with_scratch(&cache.rows[i].words, &mut scratch))
+                    .collect()
+            });
+            let count = cache.hits.as_ref().map_or(cache.rows.len(), |h| h.len());
+            // Splicing into an empty GPUI list advances its old end anchor to
+            // the new end. A fresh query always starts at the first match.
+            let top = (!query_changed && reader.paused).then(|| reader.list.logical_scroll_top());
+            reader.list.reset(count);
+            if let Some(top) = top {
+                reader.list.scroll_to(top);
+            }
+            reader.target.set(None);
             cache.width = width;
         } else if (cache.width - width).abs() > 0.5 {
             cache.width = width;
-            reader.transcript_list.remeasure_items(0..cache.hits.len());
+            reader.list.remeasure_items(0..reader.list.item_count());
         }
         (cache.rows.clone(), cache.hits.clone())
     };
@@ -467,24 +512,22 @@ pub(in crate::ui::plugin_ui) fn native_contents(
     let can_highlight =
         file.matches(shell) && shell.playback_view().is_loaded() && !shell.settings().privacy_mode;
     let active = can_highlight
-        .then(|| {
-            rows.iter()
-                .rposition(|r| r.ms <= now && (r.media.is_none() || r.media == media))
-        })
+        .then(|| active_row(&rows, media.as_deref(), now))
         .flatten();
-    reader.visible.set(hits.len());
-    let current = reader.hit.get().min(hits.len().saturating_sub(1));
+    let total = reader.list.item_count();
+    let current = reader.hit.get().min(total.saturating_sub(1));
+    reader.hit.set(current);
     if query.is_empty() {
         if !reader.paused
             && reader.target.replace(active) != active
             && let Some(index) = active
         {
-            reader.transcript_list.scroll_to(ListOffset {
+            reader.list.scroll_to(ListOffset {
                 item_ix: index,
                 offset_in_item: px(0.),
             });
         }
-        if let Some(index) = active {
+        if active.is_some() {
             bar = bar.child(
                 Button::ghost(("note-here", id.0), t)
                     .text_size(t.text_xs)
@@ -497,28 +540,22 @@ pub(in crate::ui::plugin_ui) fn native_contents(
                     .on_click(model_listener(model, move |s, _, _, cx| {
                         if let Some(r) = s.note_reader(id) {
                             r.paused = false;
-                            r.transcript_list.scroll_to(ListOffset {
-                                item_ix: index,
-                                offset_in_item: px(0.),
-                            });
+                            r.target.set(None);
                             s.notify_ui(cx);
                         }
                     })),
             );
         }
     } else {
-        reader.target.set(None);
-        let total = hits.len();
-        bar = bar.child(
-            div()
-                .text_size(t.text_xs)
-                .text_color(t.text_muted)
-                .child(if total == 0 {
-                    "0 条".to_owned()
-                } else {
-                    format!("{}/{total}", current + 1)
-                }),
-        );
+        bar = bar.child(text_label(
+            if total == 0 {
+                "0 条".to_owned()
+            } else {
+                format!("{}/{total}", current + 1)
+            },
+            t.text_xs,
+            t.text_muted,
+        ));
         if total > 1 {
             for (label, index) in [
                 ("↑", (current + total - 1) % total),
@@ -529,7 +566,7 @@ pub(in crate::ui::plugin_ui) fn native_contents(
                         model_listener(model, move |s, _, _, cx| {
                             if let Some(reader) = s.note_reader(id) {
                                 reader.hit.set(index);
-                                reader.transcript_list.scroll_to(ListOffset {
+                                reader.list.scroll_to(ListOffset {
                                     item_ix: index,
                                     offset_in_item: px(0.),
                                 });
@@ -543,7 +580,7 @@ pub(in crate::ui::plugin_ui) fn native_contents(
     }
 
     children.push(bar.into_any_element());
-    if hits.is_empty() {
+    if total == 0 {
         children.push(
             list.child(empty(if !query.is_empty() {
                 "没有匹配的原文"
@@ -558,100 +595,90 @@ pub(in crate::ui::plugin_ui) fn native_contents(
     }
 
     let row_model = model.clone();
-    let transcript_list = reader.transcript_list.clone();
-    let virtual_list = div()
-        .id(("note-reader", id.0))
-        .w_full()
-        .flex_1()
-        .min_h_0()
-        .overflow_hidden()
-        .text_size(t.text_sm)
-        .text_color(t.text)
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(
-            gpui::list(transcript_list, move |position, _, _| {
-                let Some(&i) = hits.get(position) else {
-                    return div().into_any_element();
-                };
-                let Some(row) = rows.get(i) else {
-                    return div().into_any_element();
-                };
-                let playing = Some(i) == active;
-                let selected = !query.is_empty() && position == current;
-                let ms = row.ms;
-                let row_media = row.media.clone();
-                let mut top = hstack(6.)
-                    .w_full()
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(if playing { t.accent } else { t.text_muted })
-                            .child(time(ms)),
+    let virtual_list = list.child(
+        gpui::list(reader.list.clone(), move |position, _, _| {
+            let Some(i) = hits
+                .as_ref()
+                .map_or(Some(position), |indices| indices.get(position).copied())
+            else {
+                return div().into_any_element();
+            };
+            let Some(row) = rows.get(i) else {
+                return div().into_any_element();
+            };
+            let playing = Some(i) == active;
+            let selected = !query.is_empty() && position == current;
+            let ms = row.ms;
+            let row_media = row.media.clone();
+            let mut top = hstack(6.)
+                .w_full()
+                .child(text_label(
+                    time(ms),
+                    t.text_xs,
+                    if playing { t.accent } else { t.text_muted },
+                ))
+                .child(div().flex_1());
+            if let Some(line_id) = row.line {
+                top = top.child(
+                    tool(
+                        stable_element_id("insert-transcript", (id.0, line_id)),
+                        "加入笔记",
+                        false,
+                        t,
                     )
-                    .child(div().flex_1());
-                if let Some(index) = row.line {
-                    top = top.child(
-                        tool(format!("insert-{}-{index}", id.0), "加入笔记", false, t).on_click(
-                            model_listener(&row_model, move |s, _, _, cx| {
-                                cx.stop_propagation();
-                                s.insert_transcript(id, index, cx);
-                            }),
-                        ),
-                    );
-                }
-                let styled = if query.is_empty() {
-                    StyledText::new(row.words.clone())
-                } else {
-                    StyledText::new(row.words.clone()).with_highlights(
-                        row.lower
-                            .match_indices(&query)
-                            .filter(|(_, s)| !s.is_empty())
-                            .map(|(at, s)| {
-                                (
-                                    at..at + s.len(),
-                                    HighlightStyle {
-                                        color: Some(t.accent.into()),
-                                        font_weight: Some(gpui::FontWeight::BOLD),
-                                        ..Default::default()
-                                    },
-                                )
-                            }),
+                    .on_click(model_listener(
+                        &row_model,
+                        move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.insert_transcript(id, line_id, cx);
+                        },
+                    )),
+                );
+            }
+            let styled = StyledText::new(row.words.clone()).with_highlights(
+                query.match_ranges(&row.words).into_iter().map(|range| {
+                    (
+                        range,
+                        HighlightStyle {
+                            color: Some(t.accent.into()),
+                            font_weight: Some(gpui::FontWeight::BOLD),
+                            ..Default::default()
+                        },
                     )
-                };
-                let mut item = vstack(4.)
-                    .id(("transcript-row", i))
-                    .w_full()
-                    .flex_none()
-                    .p(px(9.))
-                    .rounded(t.radius_sm)
-                    .when(playing, |d| d.bg(t.selected).text_color(t.accent))
-                    .when(selected, |d| {
-                        d.border_l_2().border_color(t.accent).bg(t.hover)
-                    })
-                    .hover(|d| d.bg(t.hover))
-                    .cursor_pointer()
-                    .child(top)
-                    .child(styled);
-                if let Some(summary) = row.summary.clone() {
-                    item = item.child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_muted)
-                            .child(summary),
-                    );
-                }
-                div()
-                    .w_full()
-                    .pb(px(4.))
-                    .child(
-                        item.on_click(model_listener(&row_model, move |s, _, _, cx| {
-                            s.note_seek(id, ms, row_media.as_deref(), cx)
-                        })),
-                    )
-                    .into_any_element()
-            })
-            .size_full(),
-        );
+                }),
+            );
+            let mut item = vstack(4.)
+                .id(stable_element_id(
+                    "transcript-row",
+                    (id.0, i, row.line, ms, &row.media),
+                ))
+                .w_full()
+                .flex_none()
+                .p(px(9.))
+                .rounded(t.radius_sm)
+                .when(playing, |d| d.bg(t.selected).text_color(t.accent))
+                .when(selected, |d| {
+                    d.border_l_2().border_color(t.accent).bg(t.hover)
+                })
+                .hover(|d| d.bg(t.hover))
+                .cursor_pointer()
+                .child(top)
+                .child(styled);
+            if let Some(summary) = row.summary.clone() {
+                item = item.child(text_label(summary, t.text_xs, t.text_muted));
+            }
+            div()
+                .w_full()
+                .pb(px(4.))
+                .child(
+                    item.on_click(model_listener(&row_model, move |s, _, _, cx| {
+                        s.note_seek(id, ms, row_media.as_deref(), cx)
+                    })),
+                )
+                .into_any_element()
+        })
+        .size_full(),
+    );
     children.push(virtual_list.into_any_element());
     children
 }
@@ -661,13 +688,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_matches_both_draft_and_saved_titles_in_disk_order() {
+        let records = [
+            (Some("a"), "Résumé"),
+            (None, "通用笔记"),
+            (Some("b"), "Beta"),
+        ]
+        .map(|(key, title)| Record {
+            key: key.map(str::to_owned),
+            title: title.into(),
+            bytes: 0,
+            modified: SystemTime::UNIX_EPOCH,
+        });
+        let hits = |query| {
+            history_matches(
+                &records,
+                [(Some("b"), "RÉSUMÉ"), (None, "Notes")].into_iter(),
+                query,
+            )
+        };
+        assert_eq!(hits(""), None);
+        assert_eq!(hits("résumé"), Some(vec![0, 2]));
+        assert_eq!(hits("notes"), Some(vec![1]));
+        assert_eq!(hits("通用"), Some(vec![1]));
+        assert_eq!(hits("beta"), Some(vec![2]));
+        assert_eq!(hits("unmatched"), Some(vec![]));
+    }
+
+    #[test]
+    fn active_transcript_respects_media_and_the_last_equal_timestamp() {
+        let rows = merge_transcript_rows(
+            &[],
+            vec![
+                (2, Some("a".to_owned()), "1".to_owned()),
+                (2, Some("a".to_owned()), "2".to_owned()),
+                (2, Some("b".to_owned()), "3".to_owned()),
+                (1, None, "4".to_owned()),
+            ],
+        );
+        assert_eq!(active_row(&rows, None, 0), None);
+        assert_eq!(active_row(&rows, Some("a"), 1), Some(0));
+        assert_eq!(active_row(&rows, Some("a"), 2), Some(2));
+        assert_eq!(active_row(&rows, Some("b"), u64::MAX), Some(3));
+        assert_eq!(active_row(&rows, None, 3), Some(0));
+    }
+
+    #[test]
     fn merge_transcript_rows_deduplicates_in_linear_time_and_sorts_by_timestamp() {
-        let lines: Vec<notebook::Line> = (0..2_500_u64)
-            .map(|i| notebook::Line {
-                ms: i * 1_000,
-                media: "m1".into(),
-                text: format!("Line {i}"),
-                summary: (i % 500 == 0).then(|| format!("Summary {i}")),
+        let lines: Vec<_> = (0..2_500_u64)
+            .map(|i| {
+                (
+                    i,
+                    notebook::Line {
+                        ms: i * 1_000,
+                        media: "m1".into(),
+                        text: format!("Line {i}"),
+                        summary: (i % 500 == 0).then(|| format!("Summary {i}")),
+                    },
+                )
             })
             .collect();
         let mut excerpts: Vec<(u64, Option<String>, String)> = (0..2_500_u64)
@@ -678,7 +756,7 @@ mod tests {
         }
 
         let start = std::time::Instant::now();
-        let merged = merge_transcript_rows(&lines, &excerpts);
+        let merged = merge_transcript_rows(&lines, excerpts);
         assert!(
             start.elapsed() < std::time::Duration::from_millis(200),
             "5k transcript merge took {:?}",

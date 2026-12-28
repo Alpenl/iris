@@ -98,17 +98,13 @@ pub(in crate::ui) fn ellipsis_text(text: impl Into<SharedString>) -> Div {
 /// chaining `.truncate()`, which sets `whitespace_nowrap` and disables
 /// `truncate_wrapped_line`.
 pub(in crate::ui) fn ellipsis_text_lines(text: impl Into<SharedString>, max_lines: usize) -> Div {
-    let text = normalize_single_line(text.into());
-    if max_lines <= 1 {
-        div().min_w(px(0.)).overflow_hidden().truncate().child(text)
+    let base = div().min_w(px(0.)).overflow_hidden();
+    let lines = if max_lines <= 1 {
+        base.truncate()
     } else {
-        div()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .text_ellipsis()
-            .line_clamp(max_lines)
-            .child(text)
-    }
+        base.text_ellipsis().line_clamp(max_lines)
+    };
+    lines.child(normalize_single_line(text.into()))
 }
 
 /// Single-line truncated title whose glyph ink sweeps horizontally from `played_color`
@@ -123,26 +119,19 @@ pub(in crate::ui) fn progressive_gray_title(
     played_color: Rgba,
     unplayed_color: Rgba,
 ) -> Div {
+    let ratio = ratio.filter(|r| r.is_finite()).unwrap_or_default();
+    if !(0.01..0.98).contains(&ratio) || played_color == unplayed_color {
+        let color = if ratio < 0.01 {
+            unplayed_color
+        } else {
+            played_color
+        };
+        return ellipsis_text(text)
+            .flex_1()
+            .text_size(font_size)
+            .text_color(color);
+    }
     let text = normalize_single_line(text.into());
-    let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.0) else {
-        return ellipsis_text(text)
-            .flex_1()
-            .text_size(font_size)
-            .text_color(unplayed_color);
-    };
-    let clamped = r.clamp(0.0, 1.0);
-    if clamped < 0.01 {
-        return ellipsis_text(text)
-            .flex_1()
-            .text_size(font_size)
-            .text_color(unplayed_color);
-    }
-    if clamped >= 0.98 || played_color == unplayed_color {
-        return ellipsis_text(text)
-            .flex_1()
-            .text_size(font_size)
-            .text_color(played_color);
-    }
     let line_h = px((f32::from(font_size) * 1.35).ceil());
     div()
         .flex_1()
@@ -153,7 +142,6 @@ pub(in crate::ui) fn progressive_gray_title(
             gpui::canvas(
                 move |bounds, w, _| {
                     let avail_w = bounds.size.width;
-                    let font = w.text_style().font();
                     if text.is_empty() || f32::from(avail_w) <= 1.0 {
                         let empty = w.text_system().shape_line(
                             SharedString::new_static(""),
@@ -163,39 +151,27 @@ pub(in crate::ui) fn progressive_gray_title(
                         );
                         return (empty.clone(), empty);
                     }
+                    let font = w.text_style().font();
                     let probe_run = gpui::TextRun {
                         len: text.len(),
                         font: font.clone(),
                         color: unplayed_color.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
+                        ..Default::default()
                     };
-                    let (shown, _) = w
-                        .text_system()
-                        .line_wrapper(font.clone(), font_size)
-                        .truncate_line(
-                            text.clone(),
-                            avail_w,
-                            "…",
-                            std::slice::from_ref(&probe_run),
-                            gpui::TruncateFrom::End,
-                        );
-                    let played_run = gpui::TextRun {
-                        len: shown.len(),
-                        font: font.clone(),
-                        color: played_color.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
+                    let (shown, _) = w.text_system().line_wrapper(font, font_size).truncate_line(
+                        text.clone(),
+                        avail_w,
+                        "…",
+                        std::slice::from_ref(&probe_run),
+                        gpui::TruncateFrom::End,
+                    );
                     let unplayed_run = gpui::TextRun {
                         len: shown.len(),
-                        font,
-                        color: unplayed_color.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
+                        ..probe_run
+                    };
+                    let played_run = gpui::TextRun {
+                        color: played_color.into(),
+                        ..unplayed_run.clone()
                     };
                     let played_line =
                         w.text_system()
@@ -216,59 +192,26 @@ pub(in crate::ui) fn progressive_gray_title(
                         bounds.origin.x,
                         bounds.origin.y + (bounds.size.height - line_h) * 0.5,
                     );
-                    let split_w = (text_w * clamped).clamp(0.0, f32::from(bounds.size.width));
+                    let split_w = (text_w * ratio).clamp(0.0, f32::from(bounds.size.width));
                     let split_x = bounds.origin.x + px(split_w);
                     let parent_mask = w.content_mask().bounds;
 
-                    let left_bounds = gpui::Bounds::new(
-                        bounds.origin,
-                        gpui::size(px(split_w), bounds.size.height),
-                    )
-                    .intersect(&parent_mask);
-                    if f32::from(left_bounds.size.width) > 0.0
-                        && f32::from(left_bounds.size.height) > 0.0
-                    {
-                        w.with_content_mask(
-                            Some(gpui::ContentMask {
-                                bounds: left_bounds,
-                            }),
-                            |w| {
-                                let _ = played_line.paint(
-                                    origin,
-                                    line_h,
-                                    gpui::TextAlign::Left,
-                                    None,
-                                    w,
-                                    cx,
-                                );
-                            },
-                        );
-                    }
-
-                    let right_w = (f32::from(bounds.size.width) - split_w).max(0.0);
-                    let right_bounds = gpui::Bounds::new(
-                        gpui::point(split_x, bounds.origin.y),
-                        gpui::size(px(right_w), bounds.size.height),
-                    )
-                    .intersect(&parent_mask);
-                    if f32::from(right_bounds.size.width) > 0.0
-                        && f32::from(right_bounds.size.height) > 0.0
-                    {
-                        w.with_content_mask(
-                            Some(gpui::ContentMask {
-                                bounds: right_bounds,
-                            }),
-                            |w| {
-                                let _ = unplayed_line.paint(
-                                    origin,
-                                    line_h,
-                                    gpui::TextAlign::Left,
-                                    None,
-                                    w,
-                                    cx,
-                                );
-                            },
-                        );
+                    let right_w = (f32::from(bounds.size.width) - split_w).max(0.);
+                    for (line, x, width) in [
+                        (&played_line, bounds.origin.x, split_w),
+                        (&unplayed_line, split_x, right_w),
+                    ] {
+                        let clip = gpui::Bounds::new(
+                            gpui::point(x, bounds.origin.y),
+                            gpui::size(px(width), bounds.size.height),
+                        )
+                        .intersect(&parent_mask);
+                        if f32::from(clip.size.width) > 0. && f32::from(clip.size.height) > 0. {
+                            w.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |w| {
+                                let _ =
+                                    line.paint(origin, line_h, gpui::TextAlign::Left, None, w, cx);
+                            });
+                        }
                     }
                 },
             )
@@ -367,12 +310,16 @@ pub(in crate::ui) fn surface_card(gap: f32, t: ThemeTokens) -> Div {
         .border_color(t.line)
 }
 
+/// Set size and color without altering the text element or its wrapping.
+#[track_caller]
+pub(super) fn text_label(text: impl IntoElement, size: gpui::Pixels, color: Rgba) -> Div {
+    div().text_size(size).text_color(color).child(text)
+}
+
 /// Dim section heading label used above card groups and setting sections.
+#[track_caller]
 pub(in crate::ui) fn section_label(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
-    div()
-        .text_size(t.text_sm)
-        .text_color(t.text_dim)
-        .child(text.into())
+    text_label(text.into(), t.text_sm, t.text_dim)
 }
 
 /// Shrink-safe truncated tab item inside sub-view strips.
@@ -440,16 +387,19 @@ pub(super) fn separator(t: ThemeTokens) -> Div {
 }
 
 /// Horizontal centered flex row with `gap` in logical pixels.
+#[track_caller]
 pub(super) fn hstack(gap: f32) -> Div {
     div().flex().items_center().gap(px(gap))
 }
 
 /// Vertical flex column with `gap` in logical pixels.
+#[track_caller]
 pub(super) fn vstack(gap: f32) -> Div {
     div().flex().flex_col().gap(px(gap))
 }
 
 /// Space-between horizontal flex row with `gap` in logical pixels.
+#[track_caller]
 pub(super) fn hbetween(gap: f32) -> Div {
     div().flex().items_center().justify_between().gap(px(gap))
 }

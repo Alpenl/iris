@@ -1214,7 +1214,7 @@ mod tests {
                 .mounts
                 .get_mut(&panel)
                 .unwrap()
-                .declare(&slot.binding, WireU64(revision), &widgets, generation);
+                .declare(WireU64(revision), &widgets, generation);
             slot.adopt_panel(panel, &widgets, generation);
             let mut dirty = DirtySlots {
                 panels: true,

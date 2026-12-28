@@ -221,8 +221,8 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::SUB, "sid", Format::Str),
         (prop::TRACK_COUNT, "track-list/count", Format::Int),
         (prop::LOOP_FILE, "loop-file", Format::Str),
-        (prop::AB_START, "ab-loop-a", Format::Str),
-        (prop::AB_END, "ab-loop-b", Format::Str),
+        (prop::AB_START, "ab-loop-a", Format::Double),
+        (prop::AB_END, "ab-loop-b", Format::Double),
         (prop::SUB_DELAY, "sub-delay", Format::Double),
         (prop::CHAPTER, "chapter", Format::Int),
         (prop::CHAPTER_COUNT, "chapter-list/count", Format::Int),
@@ -1061,7 +1061,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::library::Kind;
-    use crate::player::machine::{MediaIdentity, OpeningTransport};
+    use crate::player::machine::MediaIdentity;
     use crate::player::{Command, MonitorLutFilter, Session, SubtitleSlot};
 
     #[test]
@@ -1187,20 +1187,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
-        session.machine.begin_load(
-            entry_id,
-            MediaIdentity {
-                local_path: None,
-                uri: "memory://lut-test".into(),
-                title: None,
-                private_identity: false,
-                kind: Kind::Video,
-                photo: None,
-            },
-            false,
-            OpeningTransport::Local,
-            false,
-        );
+        session.begin_test_video(entry_id, "memory://lut-test", false);
         let _ = session.machine.promote_opening_to_loaded();
         session.set_monitor_lut(Some(Arc::clone(&lut))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1244,14 +1231,7 @@ mod tests {
         use crate::player::{SeekStatus, TransportEffect};
         let dir = crate::test_util::TestDir::new("step-landing");
         let path = dir.join("steps.y4m");
-        std::fs::write(
-            &path,
-            format!(
-                "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-                "FRAME\nxxxxxx".repeat(60)
-            ),
-        )
-        .unwrap();
+        std::fs::write(&path, crate::player::fixtures::tiny_y4m(60)).unwrap();
         std::fs::write(
             path.with_extension("srt"),
             concat!(
@@ -1322,9 +1302,7 @@ mod tests {
         session.execute(Command::SetPaused(false)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             let state = session.state();
             if state.seek_status == SeekStatus::Settled && !state.paused && state.time_pos > 4.6 {
                 break;
@@ -1340,9 +1318,7 @@ mod tests {
         for expected_end in [true, false] {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                while let Ok(update) = events.try_recv() {
-                    session.apply_update(&update);
-                }
+                session.drain_test_events(&mut events);
                 let state = session.state();
                 if state.ended == expected_end
                     && state.paused
@@ -1599,9 +1575,7 @@ mod tests {
             let mut settle = |session: &mut Session, target: i64| {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
-                    while let Ok(update) = events.try_recv() {
-                        session.apply_update(&update);
-                    }
+                    session.drain_test_events(&mut events);
                     session.flush_deferred();
                     let state = session.state();
                     if session.is_loaded()
@@ -1678,9 +1652,7 @@ mod tests {
         let mut settle = |session: &mut Session| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                while let Ok(update) = events.try_recv() {
-                    session.apply_update(&update);
-                }
+                session.drain_test_events(&mut events);
                 session.flush_deferred();
                 let state = session.state();
                 if session.is_loaded()
@@ -1708,6 +1680,13 @@ mod tests {
         session.apply(&SessionEvent::Seekable(false));
         assert!(session.execute(Command::SeekRelative(30.)).is_err());
         assert!(session.execute(Command::SubSeekNext).is_err());
+        assert!(session.execute(Command::CycleAbLoop).is_err());
+        assert!(
+            session
+                .execute(Command::SetAbLoop { start: 0., end: 1. })
+                .is_err()
+        );
+        session.execute(Command::ClearAbLoop).unwrap();
         assert_eq!(session.state().seek_status, SeekStatus::Settled);
         session.apply(&SessionEvent::Seekable(true));
         // An empty subtitle step must block immediate handoff while queued,
@@ -1755,9 +1734,7 @@ mod tests {
 
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                while let Ok(update) = events.try_recv() {
-                    session.apply_update(&update);
-                }
+                session.drain_test_events(&mut events);
                 session.flush_deferred();
                 let subs = session.tracks_of(crate::player::TrackKind::Sub);
                 let text = session.mpv.get_property_string("sub-text").ok();
@@ -1796,9 +1773,7 @@ mod tests {
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                while let Ok(update) = events.try_recv() {
-                    session.apply_update(&update);
-                }
+                session.drain_test_events(&mut events);
                 session.flush_deferred();
                 if session.mpv.get_property_string("sub-text").ok().as_deref() == Some(ass_cue) {
                     break;
@@ -1813,22 +1788,13 @@ mod tests {
 
             // Verify file-local demuxer=lavf does not leak to a subsequent non-Matroska load.
             let y4m_path = dir.join("clip.y4m");
-            std::fs::write(
-                &y4m_path,
-                format!(
-                    "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
-                    "FRAME\nxxxxxx".repeat(10)
-                ),
-            )
-            .unwrap();
+            std::fs::write(&y4m_path, crate::player::fixtures::tiny_y4m(10)).unwrap();
             session
                 .load(&y4m_path, Some(Kind::Video), None, 0.0, true)
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !session.is_loaded() {
-                while let Ok(update) = events.try_recv() {
-                    session.apply_update(&update);
-                }
+                session.drain_test_events(&mut events);
                 session.flush_deferred();
                 assert!(Instant::now() < deadline, "non-Matroska reload timed out");
                 thread::sleep(Duration::from_millis(10));
@@ -1904,10 +1870,10 @@ mod tests {
                 tracks: vec![Arc::downgrade(&track)],
                 timeline: Some((
                     "plugin-a".into(),
-                    vec![Chapter {
+                    Arc::from([Chapter {
                         title: "Ch1".into(),
                         time: 0.0,
-                    }],
+                    }]),
                 )),
             },
             recovery: Default::default(),
@@ -1960,9 +1926,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !session.is_loaded() {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             assert!(Instant::now() < deadline, "initial photo load timed out");
             thread::sleep(Duration::from_millis(5));
         }
@@ -1985,9 +1949,7 @@ mod tests {
         session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !session.is_loaded() {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             assert!(Instant::now() < deadline, "recovered photo load timed out");
             thread::sleep(Duration::from_millis(5));
         }
@@ -2008,32 +1970,29 @@ mod tests {
 
     #[test]
     fn local_media_enables_in_memory_readahead_without_clobbering_photos_or_network_streams() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         use crate::media_uri::MediaUri;
-        use crate::player::{ScopedPlayback, ScopedStream};
+        use crate::player::fixtures::{LoopbackAssetServer, TestStream};
         use crate::settings::Settings;
 
-        struct StubScopedStream {
-            url: String,
-            stopped: AtomicBool,
-        }
-
-        impl ScopedStream for StubScopedStream {
-            fn root_url(&self) -> anyhow::Result<String> {
-                Ok(self.url.clone())
-            }
-            fn is_cancelled(&self) -> bool {
-                self.stopped.load(Ordering::Acquire)
-            }
-            fn advance_seek(&self) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn stop(&self) {
-                self.stopped.store(true, Ordering::Release);
-            }
+        #[track_caller]
+        fn assert_cache(session: &Session, label: &str, mode: &str, bytes: &str, seconds: f64) {
+            let mpv = &session.mpv;
+            assert_eq!(mpv.get_property_string("cache").unwrap(), mode, "{label}");
+            assert_eq!(
+                mpv.get_property_string("cache-on-disk").unwrap(),
+                "no",
+                "{label}"
+            );
+            assert_eq!(
+                mpv.get_property_string("demuxer-max-bytes").unwrap(),
+                bytes,
+                "{label}"
+            );
+            let actual = mpv.get_property_f64("demuxer-readahead-secs").unwrap();
+            assert!(
+                (actual - seconds).abs() < 0.01,
+                "{label}: expected {seconds}s, got {actual}s"
+            );
         }
 
         let dir = crate::test_util::TestDir::new("local-readahead-cache");
@@ -2048,36 +2007,7 @@ mod tests {
         std::fs::write(&audio_path, build_zlib_subtitle_mkv("hi", "hi")).unwrap();
         std::fs::write(&photo_path, &y4m_body).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_done = Arc::new(AtomicBool::new(false));
-        let done_flag = Arc::clone(&server_done);
-        let server_bytes = y4m_body.into_bytes();
-        let server_thread = thread::spawn(move || {
-            while !done_flag.load(Ordering::Acquire) {
-                let Ok((mut socket, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let _ = socket.set_nonblocking(false);
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req = Vec::new();
-                let mut byte = [0u8; 1];
-                while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
-                    if socket.read_exact(&mut byte).is_err() {
-                        break;
-                    }
-                    req.push(byte[0]);
-                }
-                let _ = write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    server_bytes.len()
-                );
-                let _ = socket.write_all(&server_bytes);
-            }
-        });
+        let server = LoopbackAssetServer::start(y4m_body.into_bytes());
 
         let mut session = Session::new_headless(true).unwrap();
         let mut events = session.events().unwrap();
@@ -2088,9 +2018,7 @@ mod tests {
                            label: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !session.is_loaded() {
-                while let Ok(update) = events.try_recv() {
-                    session.apply_update(&update);
-                }
+                session.drain_test_events(events);
                 session.flush_deferred();
                 assert!(Instant::now() < deadline, "{label} load timed out");
                 thread::sleep(Duration::from_millis(10));
@@ -2116,114 +2044,36 @@ mod tests {
         assert_ne!(default_max_bytes, expected_local_max_bytes);
         assert!((default_readahead - 20.0).abs() > 1.0);
 
-        // 1. Local video enables in-memory 32MiB / 20s read-ahead cache (`cache-on-disk=no`).
-        session
-            .load(&video_path, Some(Kind::Video), None, 0.0, true)
-            .unwrap();
-        wait_loaded(&mut session, &mut events, "local video");
-        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
-        assert_eq!(
-            session.mpv.get_property_string("cache-on-disk").unwrap(),
-            "no"
-        );
-        assert_eq!(
-            session
-                .mpv
-                .get_property_string("demuxer-max-bytes")
-                .unwrap(),
-            expected_local_max_bytes
-        );
-        assert!(
-            (session
-                .mpv
-                .get_property_f64("demuxer-readahead-secs")
-                .unwrap()
-                - 20.0)
-                .abs()
-                < 0.01
-        );
+        // Local video and audio both use the in-memory 32 MiB / 20 s cache.
+        for (path, kind, label) in [
+            (&video_path, Kind::Video, "local video"),
+            (&audio_path, Kind::Audio, "local audio"),
+        ] {
+            session.load(path, Some(kind), None, 0.0, true).unwrap();
+            wait_loaded(&mut session, &mut events, label);
+            assert_cache(&session, label, "yes", &expected_local_max_bytes, 20.0);
+        }
 
-        // 2. Local audio enables the exact same in-memory read-ahead cache.
-        session
-            .load(&audio_path, Some(Kind::Audio), None, 0.0, true)
-            .unwrap();
-        wait_loaded(&mut session, &mut events, "local audio");
-        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
-        assert_eq!(
-            session.mpv.get_property_string("cache-on-disk").unwrap(),
-            "no"
-        );
-        assert_eq!(
-            session
-                .mpv
-                .get_property_string("demuxer-max-bytes")
-                .unwrap(),
-            expected_local_max_bytes
-        );
-        assert!(
-            (session
-                .mpv
-                .get_property_f64("demuxer-readahead-secs")
-                .unwrap()
-                - 20.0)
-                .abs()
-                < 0.01
-        );
-
-        // 3. Switching to a local photo restores baseline cache defaults (no read-ahead leak).
+        // Photos and plugin streams must independently return to mpv's defaults.
         session
             .load(&photo_path, Some(Kind::Photo), None, 0.0, true)
             .unwrap();
         wait_loaded(&mut session, &mut events, "local photo");
-        assert_eq!(
-            session.mpv.get_property_string("cache").unwrap(),
-            default_cache
-        );
-        assert_eq!(
-            session.mpv.get_property_string("cache-on-disk").unwrap(),
-            "no"
-        );
-        assert_eq!(
-            session
-                .mpv
-                .get_property_string("demuxer-max-bytes")
-                .unwrap(),
-            default_max_bytes
-        );
-        assert!(
-            (session
-                .mpv
-                .get_property_f64("demuxer-readahead-secs")
-                .unwrap()
-                - default_readahead)
-                .abs()
-                < 0.01
+        assert_cache(
+            &session,
+            "local photo",
+            &default_cache,
+            &default_max_bytes,
+            default_readahead,
         );
 
-        // 4. Local video -> WebDAV / plugin scoped network stream restores mpv's network cache
-        //    defaults without leaking or downgrading `demuxer-max-bytes` / `demuxer-readahead-secs`.
         session
             .load(&video_path, Some(Kind::Video), None, 0.0, true)
             .unwrap();
         wait_loaded(&mut session, &mut events, "local video before scoped");
         assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
 
-        let scoped_url = format!("http://{addr}/clip.y4m");
-        let stream = Arc::new(StubScopedStream {
-            url: scoped_url.clone(),
-            stopped: AtomicBool::new(false),
-        });
-        let playback = Arc::new(ScopedPlayback {
-            url: scoped_url,
-            profile: None,
-            kind: Kind::Video,
-            title: "WebDAV Clip".into(),
-            is_live: false,
-            photo: None,
-            attachments: Vec::new(),
-            chapters: None,
-            stream,
-        });
+        let playback = Arc::new(TestStream::new(&server.url).playback("WebDAV Clip"));
         session
             .open_scoped(
                 playback,
@@ -2237,34 +2087,15 @@ mod tests {
             )
             .unwrap();
         wait_loaded(&mut session, &mut events, "scoped webdav stream");
-        assert_eq!(
-            session.mpv.get_property_string("cache").unwrap(),
-            default_cache
-        );
-        assert_eq!(
-            session.mpv.get_property_string("cache-on-disk").unwrap(),
-            "no"
-        );
-        assert_eq!(
-            session
-                .mpv
-                .get_property_string("demuxer-max-bytes")
-                .unwrap(),
-            default_max_bytes
-        );
-        assert!(
-            (session
-                .mpv
-                .get_property_f64("demuxer-readahead-secs")
-                .unwrap()
-                - default_readahead)
-                .abs()
-                < 0.01
+        assert_cache(
+            &session,
+            "scoped webdav stream",
+            &default_cache,
+            &default_max_bytes,
+            default_readahead,
         );
 
         session.shutdown();
-        server_done.store(true, Ordering::Release);
-        let _ = server_thread.join();
     }
 
     fn silent_wav(channels: u16) -> Vec<u8> {
@@ -2369,9 +2200,7 @@ mod tests {
             || session.state().audio != "1"
             || !session.state().audio_parameters.supports_analysis(mode)
         {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             assert!(Instant::now() < deadline, "decoder not ready");
             thread::sleep(Duration::from_millis(5));
         }
@@ -2460,9 +2289,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             if session.is_loaded()
                 && session.state().current_sub_text.as_deref() == Some(auto_cue)
@@ -2490,9 +2317,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             if session.state().current_sub_text.as_deref() == Some(manual_cue) {
                 break;
@@ -2515,9 +2340,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             let secondary_id = session.state().secondary_sub.parse::<i64>().ok();
             let tracks = session.tracks_of(crate::player::TrackKind::Sub);
@@ -2554,9 +2377,7 @@ mod tests {
         session.execute(Command::SetSubVisibility(false)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             if !session.state().subs_visible {
                 break;
@@ -2596,9 +2417,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             if session.is_loaded() {
                 break;
@@ -2615,9 +2434,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             if session.state().current_sub_text.as_deref() == Some(cue) {
                 break;
@@ -2769,9 +2586,7 @@ mod tests {
         assert_eq!(session.state().cache_end, None);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !session.is_loaded() {
-            while let Ok(update) = events.try_recv() {
-                session.apply_update(&update);
-            }
+            session.drain_test_events(&mut events);
             session.flush_deferred();
             assert!(Instant::now() < deadline, "photo load timed out");
             thread::sleep(Duration::from_millis(10));

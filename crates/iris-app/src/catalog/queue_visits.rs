@@ -17,7 +17,8 @@ fn validated_visit(plugins: &PluginController, id: u64) -> Result<&CatalogVisit,
         .ok_or(ErrorCode::StaleHandle)?;
     let digest = visit.provider_digest.ok_or(ErrorCode::StaleHandle)?;
     let first = visit.entries.first().ok_or(ErrorCode::StaleHandle)?;
-    if visit.error().is_some() || !plugins.group_provider_live(&visit.plugin_id, &first.key, digest)
+    if !visit.can_use_entries()
+        || !plugins.group_provider_live(&visit.plugin_id, &first.key, digest)
     {
         return Err(ErrorCode::StaleHandle);
     }
@@ -127,6 +128,18 @@ impl CatalogController {
     ) -> (usize, Option<QueueItem>) {
         if !matches!(item.uri, MediaUri::Plugin { .. }) {
             return self.insert_queue_items(vec![item], before, idle);
+        }
+        // A persisted favorite carries its own stable URI, never page grants.
+        // Re-read the visible row so stale drags cannot supply an alias or metadata.
+        if self.visible_source().is_none() {
+            let Some(saved) = self
+                .item_by_row_uri(row)
+                .filter(|saved| saved.uri == item.uri)
+                .and_then(QueueItem::from_catalog_item)
+            else {
+                return (0, None);
+            };
+            return self.insert_queue_items(vec![saved], before, idle);
         }
         let Ok(entry) = QueuedSourceEntry::from_native(plugins, row, &item.uri) else {
             return (0, None);

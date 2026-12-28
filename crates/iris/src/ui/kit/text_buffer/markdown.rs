@@ -22,19 +22,16 @@ pub(in crate::ui) fn time_link(url: &str) -> Option<(u64, Option<String>)> {
 }
 
 pub(in crate::ui) fn digest(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
+    iris_core::text::hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
+#[derive(PartialEq)]
 struct Token {
     source: Range<usize>,
     shown: Range<usize>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 pub(in crate::ui) struct Style {
     pub bold: bool,
     pub italic: bool,
@@ -49,6 +46,8 @@ pub(in crate::ui) use frame::{Align, Crop, Frame, Picture, image_bytes, read_jpe
 #[derive(Default)]
 pub(in crate::ui) struct Projection {
     pub(in crate::ui) shown: String,
+    // Caret positions that reveal exactly the same Markdown delimiters.
+    pub(super) stable: Range<usize>,
     tokens: Vec<Token>,
     pub(in crate::ui) frames: Vec<Frame>,
     pub(in crate::ui) styles: Vec<(Range<usize>, Style)>,
@@ -57,7 +56,9 @@ pub(in crate::ui) struct Projection {
 impl Projection {
     fn new(text: &str, caret: usize) -> Self {
         let active = text[..caret].rfind('\n').map_or(0, |p| p + 1)
-            ..caret + text[caret..].find('\n').unwrap_or(text.len());
+            ..text[caret..].find('\n').map_or(text.len(), |p| caret + p);
+        let mut before = 0;
+        let mut after = text.len();
         let mut view = Self::default();
         let mut last = 0;
         let mut style = Style::default();
@@ -117,7 +118,16 @@ impl Projection {
                 _ => None,
             };
             if let Some((open, n)) = marker {
-                if range.len() <= 2 * n || range.start < active.end && range.end > active.start {
+                if range.len() <= 2 * n {
+                    continue;
+                }
+                if range.end <= active.start {
+                    before = before.max(range.end);
+                } else if range.start >= active.end {
+                    after = after.min(range.start);
+                } else {
+                    before = active.start;
+                    after = active.end;
                     continue;
                 }
                 if open {
@@ -236,6 +246,15 @@ impl Projection {
             });
         }
         view.shown.push_str(&text[last..]);
+        // Only entering or leaving a line with emphasis changes the projection.
+        // Find the two nearest such lines once, including multi-line spans.
+        if before > 0 {
+            before += text[before..active.start].find('\n').map_or(0, |i| i + 1);
+        }
+        if after < text.len() {
+            after = active.end + text[active.end..after].rfind('\n').unwrap_or(0);
+        }
+        view.stable = before..after + 1;
         view
     }
 
@@ -258,6 +277,27 @@ impl Projection {
             return t.source.start;
         }
         t.source.end + pos.saturating_sub(t.shown.end)
+    }
+
+    pub(super) fn snap_boundary(view: Option<&Self>, pos: usize, forward: bool) -> usize {
+        view.and_then(|v| v.inside(pos)).map_or(pos, |t| {
+            if forward {
+                t.source.end
+            } else {
+                t.source.start
+            }
+        })
+    }
+
+    fn token(&self, display: usize) -> Option<&Token> {
+        let t = self
+            .tokens
+            .get(self.tokens.partition_point(|t| t.shown.end <= display))?;
+        t.shown.contains(&display).then_some(t)
+    }
+
+    pub(in crate::ui) fn token_at(&self, display: usize) -> Option<Range<usize>> {
+        self.token(display).map(|t| t.source.clone())
     }
 
     fn inside(&self, pos: usize) -> Option<&Token> {
@@ -295,18 +335,6 @@ impl TextInputState {
             return None;
         }
         Some(view)
-    }
-
-    pub(super) fn snap_boundary(&self, pos: usize, forward: bool) -> usize {
-        self.projection()
-            .and_then(|v| v.inside(pos))
-            .map_or(pos, |t| {
-                if forward {
-                    t.source.end
-                } else {
-                    t.source.start
-                }
-            })
     }
 }
 
@@ -351,31 +379,36 @@ pub(in crate::ui) const FORMATS: [(&str, Format); 17] = [
 ];
 
 impl TextInputState {
-    pub(super) fn token_at(&self, display: usize) -> Option<Range<usize>> {
-        let view = self.projection()?;
-        let t = view
-            .tokens
-            .get(view.tokens.partition_point(|t| t.shown.end <= display))?;
-        t.shown.contains(&display).then(|| t.source.clone())
-    }
     pub(in crate::ui) fn selected_frame(&self) -> Option<&Frame> {
         if self.selected_range.is_empty() {
             return None;
         }
-        let offset = self.display_range(&self.selected_range).start;
-        let frames = &self.projection()?.frames;
+        let view = self.projection()?;
+        let offset = view.display(self.selected_range.start);
+        let frames = &view.frames;
         let index = frames.binary_search_by_key(&offset, |f| f.offset).ok()?;
-        (self.token_at(offset)? == self.selected_range).then(|| &frames[index])
+        (view.token_at(offset)? == self.selected_range).then(|| &frames[index])
     }
-    pub(in crate::ui) fn toggle_task(&mut self, display: usize) -> bool {
-        let Some(range) = self.token_at(display) else {
+    pub(in crate::ui) fn toggle_task(&mut self, display: usize, painted: &Projection) -> bool {
+        let Some(token) = painted.token(display) else {
             return false;
         };
-        let raw = &self.content[range.clone()];
+        let Some(current) = self.projection() else {
+            return false;
+        };
+        // Typing after a checkbox may precede the next paint. Accept the hit
+        // only if the source span, displayed position and check state survived.
+        if !std::ptr::eq(current.as_ref(), painted)
+            && (current.token(display) != Some(token)
+                || current.shown.get(..token.shown.end) != painted.shown.get(..token.shown.end))
+        {
+            return false;
+        }
+        let raw = &self.content[token.source.clone()];
         if !matches!(raw.get(2..), Some("[ ] " | "[x] " | "[X] ")) {
             return false;
         }
-        let pos = range.start + 3;
+        let pos = token.source.start + 3;
         let selected = self.selected_range.clone();
         let reversed = self.selection_reversed;
         self.replace_utf8(
@@ -386,18 +419,20 @@ impl TextInputState {
         self.selection_reversed = reversed;
         true
     }
-    pub(in crate::ui) fn inline_timestamp(&self, display: usize) -> Option<(u64, Option<String>)> {
-        let token = self.token_at(display)?;
-        let raw = &self.content[token];
+    pub(in crate::ui) fn inline_timestamp(
+        &self,
+        token: Range<usize>,
+    ) -> Option<(u64, Option<String>)> {
+        let raw = self.content.get(token)?;
         if !raw.starts_with('[') {
             return None;
         }
         time_link(raw.split_once("](")?.1.strip_suffix(')')?)
     }
     pub(in crate::ui) fn timestamp_at(&self, display: usize) -> Option<(u64, Option<String>)> {
-        let token = self.token_at(display)?;
+        let view = self.projection()?;
+        let token = view.token_at(display)?;
         let raw = if self.content[token.clone()].starts_with("![") {
-            let view = self.projection()?;
             let prior = view.tokens.get(
                 view.tokens
                     .partition_point(|t| t.source.end <= token.start)
@@ -527,7 +562,7 @@ impl TextInputState {
             self.replace_utf8(0..self.content.len(), &text);
             self.move_to(first.start + replace.len(), false);
         } else {
-            self.selected_range = if back {
+            let found = if back {
                 let mut prev = None;
                 let mut last = first;
                 for r in hits {
@@ -541,8 +576,7 @@ impl TextInputState {
                 hits.find(|r| r.start >= self.selected_range.end)
                     .unwrap_or(first)
             };
-            self.selection_reversed = false;
-            self.projection.take();
+            self.select(found.start, found.end);
         }
         self.area.as_ref().unwrap().scroll.reveal.set(true);
         true
@@ -673,8 +707,7 @@ impl TextInputState {
                     .find(|r| r.start > self.selected_range.end)
             };
             if let Some(next) = next {
-                self.selected_range = next;
-                self.selection_reversed = false;
+                self.select(next.start, next.end);
             }
             return true;
         }
@@ -877,12 +910,66 @@ mod tests {
     fn rich_markers_follow_the_editing_line() {
         let mut s = note("**粗体** _斜体_ ~~旧~~\n正文");
         assert_eq!(s.display_text(), "粗体 斜体 旧\n正文");
-        s.set_cursor_from_display(3, false);
+        let view = s.projection().cloned();
+        s.set_cursor_from_display(3, view.as_deref(), false);
         assert_eq!(s.caret(), 5);
         assert_eq!(s.display_text(), s.text());
         s.move_end(false);
         assert_eq!(s.display_text(), "粗体 斜体 旧\n正文");
     }
+
+    #[test]
+    fn drag_uses_the_painted_mapping_until_the_next_frame() {
+        let mut s = note("**abc**\nuvw");
+        let painted = s.projection().cloned();
+        let view = painted.as_deref();
+        s.set_cursor_from_display(1, view, false);
+        assert_eq!(s.display_text(), s.text());
+        s.set_cursor_from_display(5, view, true);
+        assert_eq!(s.selected_range, 3..9);
+        assert_eq!(s.display_range(&s.selected_range, view), 1..5);
+
+        s.select_word_at_display(1, view);
+        assert_eq!(s.display_text(), s.text());
+        s.select_all();
+        assert_eq!(s.display_text(), "abc\nuvw");
+    }
+
+    #[test]
+    fn crossing_plain_lines_keeps_the_layout_and_reveals_only_active_markers() {
+        let text = "**甲**\n# 第一行\n乙🙂\n- [ ] 丙\n_多\n行_\n~~丁~~";
+        let mut s = note(text);
+        s.move_to(text.find('#').unwrap(), false);
+        let previous = s.projection().unwrap().clone();
+        s.move_to(text.find('丙').unwrap(), true);
+        assert!(Rc::ptr_eq(&previous, s.projection().unwrap()));
+        for (pos, _) in text.char_indices().rev().chain(text.char_indices()) {
+            s.move_to(pos, false);
+            let fresh = Projection::new(text, pos);
+            let expected = if fresh.inside(pos).is_some() {
+                text
+            } else {
+                &fresh.shown
+            };
+            assert_eq!(s.display_text(), expected, "{pos}");
+        }
+    }
+
+    #[test]
+    fn checkbox_hit_survives_trailing_typing_but_not_a_moved_or_changed_task() {
+        let mut s = note("A\n- [ ] tas");
+        let painted = s.projection().unwrap().clone();
+        s.insert_paste("k");
+        assert!(s.toggle_task(2, &painted));
+        assert_eq!(s.text(), "A\n- [x] task");
+        assert!(!s.toggle_task(2, &painted));
+        assert!(s.undo());
+        s.replace_utf16(Some(0..1), "B");
+        assert!(!s.toggle_task(2, &painted));
+        s.clear();
+        assert!(!s.toggle_task(2, &painted));
+    }
+
     #[test]
     fn task_input_nesting_switch_and_undo() {
         let mut s = note("");
@@ -891,7 +978,8 @@ mod tests {
         assert!(s.smart_input(" "));
         s.insert_paste("复习");
         assert_eq!(s.display_text(), "☐ 复习");
-        assert!(s.toggle_task(1));
+        let view = s.projection().unwrap().clone();
+        assert!(s.toggle_task(1, &view));
         assert_eq!(s.text(), "- [x] 复习");
         assert!(s.undo());
         assert!(s.markdown_tab(false));
@@ -937,8 +1025,9 @@ mod tests {
         for _ in 0..5 {
             s.insert_paste("中");
             let end = s.display_text().len();
-            assert_eq!(s.content_offset_from_display(end), s.text().len());
-            assert_eq!(s.display_caret_index(), end);
+            let view = s.projection().map(Rc::as_ref);
+            assert_eq!(s.content_offset_from_display(end, view), s.text().len());
+            assert_eq!(s.display_caret_index(view), end);
         }
         eprintln!(
             "5 edits and projections of {} bytes in {:?}",
@@ -953,7 +1042,8 @@ mod tests {
         let hash = "b".repeat(64);
         let raw = format!("[00:01](#t=1000)\n![视频帧](attachment:{hash})");
         let mut s = note(&raw);
-        s.select_word_at_display(6);
+        let view = s.projection().cloned();
+        s.select_word_at_display(6, view.as_deref());
         assert_eq!(s.selected_frame().unwrap().picture.percent, 100);
         assert!(s.edit_frame(|f| f.picture.percent = 50));
         assert!(s.text().ends_with(" \"50%\")"));
@@ -963,6 +1053,63 @@ mod tests {
         assert_eq!(s.text(), raw);
         s.select_all();
         assert!(s.selected_frame().is_none());
+    }
+    #[test]
+    fn copy_during_crop_keeps_enter_bound_to_the_same_frame() {
+        let image = format!("![视频帧](attachment:{})", "b".repeat(64));
+        let raw = format!("{image}\n{image}");
+        let mut s = note(&raw);
+        let view = s.projection().cloned().unwrap();
+        let first = view.frames[0].offset;
+        let second = view.frames[1].offset;
+        let crop = Crop([500, 800, 8000, 9000]);
+        s.select_word_at_display(first, Some(&view));
+        s.area.as_mut().unwrap().crop = Some((first, crop));
+        assert_eq!(s.crop_key("c"), None);
+        assert_eq!(s.clipboard_text(true), Some(image.as_str()));
+        s.select_word_at_display(first, Some(&view));
+        assert_eq!(s.crop_key("enter"), Some(true));
+        assert_eq!(s.selected_frame().unwrap().picture.crop, crop);
+        assert!(s.undo());
+        assert_eq!(s.text(), raw);
+        assert!(s.redo());
+        assert_eq!(s.selected_frame().unwrap().picture.crop, crop);
+        assert!(s.undo());
+
+        s.area.as_mut().unwrap().crop = Some((first, crop));
+        s.select_word_at_display(second, Some(&view));
+        assert!(s.area.as_ref().unwrap().crop.is_none());
+        // Identical digests do not make two occurrences interchangeable.
+        s.area.as_mut().unwrap().crop = Some((first, crop));
+        assert_eq!(s.crop_key("enter"), Some(false));
+        s.area.as_mut().unwrap().crop = Some((second, crop));
+        assert_eq!(s.crop_key("escape"), Some(false));
+        assert_eq!(s.crop_key("enter"), None);
+        s.area.as_mut().unwrap().crop = Some((second, crop));
+        s.replace_utf8(s.selected_range.clone(), &image);
+        assert!(s.area.as_ref().unwrap().crop.is_none());
+        assert_eq!(s.text(), raw);
+    }
+    #[test]
+    fn rejected_crop_keeps_enter_from_replacing_a_selected_image() {
+        let image = format!("![视频帧](attachment:{})", "b".repeat(64));
+        let mut s = note(&image);
+        s.select_all();
+        let crop = Crop([500, 800, 8000, 9000]);
+        let area = s.area.as_mut().unwrap();
+        area.limit = image.len();
+        area.crop = Some((0, crop));
+        for _ in 0..2 {
+            assert_eq!(s.crop_key("enter"), Some(false));
+            assert!(s.area.as_ref().unwrap().overflow);
+            assert_eq!(s.text(), image);
+        }
+        s.area.as_mut().unwrap().limit = 4096;
+        assert_eq!(s.crop_key("enter"), Some(true));
+        assert_eq!(s.selected_frame().unwrap().picture.crop, crop);
+        assert!(s.undo());
+        assert_eq!(s.text(), image);
+        assert!(!s.undo());
     }
     #[test]
     fn references_preserve_source_selection_and_history() {
@@ -979,7 +1126,11 @@ mod tests {
         );
         assert_eq!(s.timestamp_at(8), Some((1000, Some(hash))));
         for pos in [0, 4, 4 + link.len(), 5 + link.len(), raw.len()] {
-            assert_eq!(s.content_offset_from_display(s.display_offset(pos)), pos);
+            let view = s.projection().map(Rc::as_ref);
+            assert_eq!(
+                s.content_offset_from_display(s.display_offset(pos, view), view),
+                pos
+            );
         }
         s.move_left(true);
         assert_eq!(&s.text()[s.selected_range.clone()], frame);
@@ -987,7 +1138,8 @@ mod tests {
         assert_eq!(s.display_text(), "🙂00:01\n");
         assert!(s.undo());
         assert_eq!(s.text(), raw);
-        s.select_word_at_display(6);
+        let view = s.projection().cloned();
+        s.select_word_at_display(6, view.as_deref());
         assert_eq!(&s.text()[s.selected_range.clone()], link);
         s.replace_and_mark_utf16(None, "中", None);
         assert_eq!(s.projection().unwrap().frames.len(), 1);

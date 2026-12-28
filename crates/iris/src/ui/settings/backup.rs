@@ -4,6 +4,7 @@
 //! via JSON files or clipboard while strictly excluding credentials,
 //! plugin secrets/cookies, watch history, and queue data.
 
+use crate::ui::strings::feedback;
 use std::io::Read as _;
 use std::time::Instant;
 
@@ -17,10 +18,10 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{checkbox, chip_button};
-use super::super::kit::{ButtonSize, hstack, surface_card, vstack};
-use super::super::state::settings_keys;
+use super::super::kit::{ButtonSize, hstack, surface_card, text_label, vstack};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
+use super::super::window_manager::{ProfileRequest, WindowManager};
 use super::confirm_button;
 use crate::platform::prompt_for_save_path;
 use crate::theme::ThemeTokens;
@@ -56,7 +57,8 @@ impl WindowShell {
             let Ok(bytes) = read_bounded_file(path) else {
                 return false;
             };
-            self.restore_selected_backup(&bytes, selection, window, cx);
+            let request = WindowManager::profile_imports(cx).begin(self.app.workbench(), selection);
+            self.restore_selected_backup(&bytes, request, window, cx);
             true
         } else {
             self.app
@@ -69,19 +71,26 @@ impl WindowShell {
     fn restore_selected_backup(
         &mut self,
         bytes: &[u8],
-        sel: BackupSelection,
+        request: ProfileRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(sel) =
+            WindowManager::profile_imports(cx).remaining(&request, self.app.workbench())
+        else {
+            return;
+        };
         let was_privacy = self.settings().privacy_mode;
-        match self
-            .app
-            .import_profile_bundle_bytes(bytes, sel, Instant::now())
+        match self.with_font_sync(|app| app.import_profile_bundle_bytes(bytes, sel, Instant::now()))
         {
             Ok((outcome, plugin_out)) => {
-                self.overlays.recording_shortcut = None;
-                self.overlays.shortcut_conflict = None;
-                settings_keys::clear_font_drafts(&mut self.text_inputs);
+                WindowManager::profile_imports(cx).restored(
+                    &request,
+                    &outcome.summary,
+                    self.app.workbench(),
+                );
+                self.overlays
+                    .finish_profile_import(&mut self.text_inputs, outcome.settings_changed);
                 self.reconcile_input_focus(window, cx);
                 self.apply_privacy_transition(was_privacy, cx);
                 if !was_privacy && self.settings().privacy_mode {
@@ -91,19 +100,19 @@ impl WindowShell {
                 self.apply_plugin_outcome(plugin_out, Some(window), cx);
                 self.reconcile_plugin_presets(Some(window), cx);
                 let wid = self.window_id;
-                cx.defer(move |cx| {
-                    super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-                });
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
                 let loc = self.ui_locale();
                 self.show_toast(s_bk::restored_summary_toast(loc, &outcome.summary), cx);
             }
+            // The file may contain only the sections a newer restore already replaced.
+            Err(BackupError::EmptyBundle) if sel != request.selected => {}
             Err(err) => {
                 if matches!(
                     err,
                     BackupError::RollbackIncomplete(_) | BackupError::WriteBlocked(_)
                 ) {
                     // Propagate the write guards even though no imported values were applied.
-                    super::super::window_manager::WindowManager::sync_workbench(self, cx);
+                    WindowManager::sync_workbench(self, cx);
                     self.notify_ui(cx);
                 }
                 let loc = self.ui_locale();
@@ -140,7 +149,7 @@ impl WindowShell {
                 Err(_) => {
                     let _ = this.update(cx, |this, cx| {
                         let loc = this.ui_locale();
-                        this.show_error_toast(s_bk::open_save_dialog_failed(loc), cx);
+                        this.show_error_toast(feedback::open_save_dialog_failed(loc), cx);
                     });
                     return;
                 }
@@ -170,6 +179,7 @@ impl WindowShell {
     fn prompt_import_backup_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let selection = self.overlays.backup_selection;
+        let request = WindowManager::profile_imports(cx).begin(self.app.workbench(), selection);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -177,39 +187,38 @@ impl WindowShell {
             prompt: Some(s_bk::import_dialog_prompt(loc).into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let paths = match rx.await {
-                Ok(Ok(Some(paths))) => paths,
+            let loaded: Result<_, fn(UiLocale) -> &'static str> = match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { read_bounded_file(&path) })
+                        .await
+                        .map_err(|err| {
+                            log::warn!("reading config backup failed: {err}");
+                            s_bk::read_backup_file_failed as fn(UiLocale) -> &'static str
+                        })
+                }
                 Ok(Ok(None)) => return,
                 Ok(Err(err)) => {
                     log::warn!("opening backup file picker failed: {err:#}");
-                    let _ = this.update(cx, |this, cx| {
-                        let loc = this.ui_locale();
-                        this.show_error_toast(s_bk::open_import_dialog_failed(loc), cx);
-                    });
-                    return;
+                    Err(s_bk::open_import_dialog_failed)
                 }
                 Err(_) => {
                     log::warn!("backup file picker channel closed");
-                    let _ = this.update(cx, |this, cx| {
-                        let loc = this.ui_locale();
-                        this.show_error_toast(s_bk::open_import_dialog_failed(loc), cx);
-                    });
-                    return;
+                    Err(s_bk::open_import_dialog_failed)
                 }
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { read_bounded_file(&path) })
-                .await;
             let _ = this.update_in(cx, |this, window, cx| match loaded {
-                Ok(bytes) => this.restore_selected_backup(&bytes, selection, window, cx),
-                Err(err) => {
-                    log::warn!("reading config backup failed: {err}");
-                    let loc = this.ui_locale();
-                    this.show_error_toast(s_bk::read_backup_file_failed(loc), cx);
+                Ok(bytes) => this.restore_selected_backup(&bytes, request, window, cx),
+                Err(message) => {
+                    if WindowManager::profile_imports(cx)
+                        .remaining(&request, this.app.workbench())
+                        .is_some()
+                    {
+                        this.show_error_toast(message(this.ui_locale()), cx);
+                    }
                 }
             });
         })
@@ -286,12 +295,9 @@ impl RenderOnce for BackupSection {
                 this.show_error_toast(s_str::clipboard_no_text(cur), cx);
                 return;
             };
-            this.restore_selected_backup(
-                raw.as_bytes(),
-                this.overlays.backup_selection,
-                window,
-                cx,
-            );
+            let request = WindowManager::profile_imports(cx)
+                .begin(this.app.workbench(), this.overlays.backup_selection);
+            this.restore_selected_backup(raw.as_bytes(), request, window, cx);
         }));
 
         surface_card(10., t)
@@ -299,18 +305,16 @@ impl RenderOnce for BackupSection {
             .child(
                 vstack(2.)
                     .w_full()
-                    .child(
-                        div()
-                            .text_size(t.text_md)
-                            .text_color(t.text)
-                            .child(s_bk::backup_section_title(loc)),
-                    )
-                    .child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(s_bk::backup_section_hint(loc)),
-                    ),
+                    .child(text_label(
+                        s_bk::backup_section_title(loc),
+                        t.text_md,
+                        t.text,
+                    ))
+                    .child(text_label(
+                        s_bk::backup_section_hint(loc),
+                        t.text_xs,
+                        t.text_faint,
+                    )),
             )
             .child(
                 hstack(8.)
@@ -341,12 +345,11 @@ impl RenderOnce for BackupSection {
                     )),
             )
             .when(m.app.workbench().is_presets_write_blocked(), |d| {
-                d.child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.danger)
-                        .child(s_bk::presets_protected(loc)),
-                )
+                d.child(text_label(
+                    s_bk::presets_protected(loc),
+                    t.text_xs,
+                    t.danger,
+                ))
             })
             .child(
                 hstack(6.)
@@ -388,12 +391,11 @@ impl RenderOnce for BackupSection {
                     .child(import_clipboard_btn),
             )
             .when(confirm_import_file || confirm_import_clipboard, |d| {
-                d.child(
-                    div()
-                        .text_size(t.text_xs)
-                        .text_color(t.danger)
-                        .child(s_bk::confirm_restore_warning(loc, selection)),
-                )
+                d.child(text_label(
+                    s_bk::confirm_restore_warning(loc, selection),
+                    t.text_xs,
+                    t.danger,
+                ))
             })
     }
 }

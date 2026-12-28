@@ -7,6 +7,7 @@ mod flow;
 mod grid;
 mod modals;
 mod tools;
+pub(super) use catalog::EpisodeIndex;
 pub(super) use tools::ToolChoices;
 use tools::render_slot;
 
@@ -38,6 +39,7 @@ use super::super::{IrisWindow, WindowShell};
 use super::canvas::CanvasSpec;
 use super::{ItemBindContext, WorkbenchRenderCtx, canvas, resolve_view_color};
 use crate::theme::ThemeTokens;
+use crate::ui::kit::text_label;
 
 /// Shared layout geometry & binding context threaded through declarative workbench rendering.
 #[derive(Clone, Copy)]
@@ -65,26 +67,8 @@ impl<'a> LayoutNodeCtx<'a> {
             model,
             rctx,
             item: None,
-            fill_parent: true,
-            allocated_w,
-            allocated_h,
-        }
-    }
-
-    /// Derives a root layout context for a mounted component slot view (`fill_parent: false`)
-    /// so slot `Flow` roots size to their own controls instead of stretching across a toolbar row.
-    pub(super) fn slot(
-        model: &'a Entity<WindowShell>,
-        rctx: &'a WorkbenchRenderCtx,
-        allocated_w: f32,
-        allocated_h: f32,
-    ) -> Self {
-        Self {
-            path: "",
-            model,
-            rctx,
-            item: None,
-            fill_parent: false,
+            // A mounted flow sizes to its controls inside the host toolbar.
+            fill_parent: !rctx.in_slot(),
             allocated_w,
             allocated_h,
         }
@@ -102,16 +86,12 @@ impl<'a> LayoutNodeCtx<'a> {
     pub(super) fn with_item(
         &self,
         item: Option<&'a ItemBindContext>,
-        fill_parent: bool,
         allocated_w: f32,
         allocated_h: f32,
     ) -> Self {
         Self {
             item,
-            fill_parent,
-            allocated_w,
-            allocated_h,
-            ..*self
+            ..self.child(true, allocated_w, allocated_h)
         }
     }
 }
@@ -205,8 +185,8 @@ pub(super) fn render_view_node(
             children,
         } => {
             let mut scoped = ctx.rctx.clone();
-            scoped.page_path = Some(ctx.path.to_owned());
-            scoped.page_id = None;
+            scoped.pages.path = Some(ctx.path.into());
+            scoped.pages.page_id = None;
             render_pages(
                 &LayoutNodeCtx {
                     rctx: &scoped,
@@ -225,7 +205,7 @@ pub(super) fn render_view_node(
             super::media::render(ctx.model, ctx.rctx, id, node, None, cx)
         }
         ViewNode::PlaybackList { .. } => {
-            let pages = ctx.rctx.page_target();
+            let pages = ctx.rctx.pages.clone();
             let guard = Rc::new(move |shell: &WindowShell| {
                 !shell.has_active_modal()
                     && shell
@@ -420,7 +400,7 @@ pub(super) fn render_auxiliary_view_node(
         } => {
             let elem_id = SharedString::from(format!(
                 "wb-aux-flow-{}-{}",
-                rctx.workbench_instance_id.0,
+                rctx.pages.instance.0,
                 id.as_deref().unwrap_or("root")
             ));
             let (container, style) = apply_flow_container_style(
@@ -438,8 +418,7 @@ pub(super) fn render_auxiliary_view_node(
                 .flex_1()
                 .size_full()
                 .when_some(bg, |d, color| d.bg(color));
-            let mut child_rctx = rctx.clone();
-            child_rctx.layout_direction = style.dir;
+            let child_rctx = rctx.with_direction(style.dir);
             let rendered = children
                 .iter()
                 .map(|c| {
@@ -453,7 +432,7 @@ pub(super) fn render_auxiliary_view_node(
             rctx,
             SharedString::from(format!(
                 "wb-aux-text-{}-{}",
-                rctx.workbench_instance_id.0,
+                rctx.pages.instance.0,
                 id.as_deref().unwrap_or("t")
             )),
             node,
@@ -480,11 +459,9 @@ pub(super) fn host_button(
     btn_id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     enabled: bool,
-    action: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
+    action: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
-    let click = action.clone();
-    let weak = model.downgrade();
     div()
         .id(btn_id)
         .min_w(px(0.))
@@ -500,6 +477,9 @@ pub(super) fn host_button(
         .flex()
         .items_center()
         .when(enabled, |d| {
+            let action = Rc::new(action);
+            let click = action.clone();
+            let weak = model.downgrade();
             d.cursor_pointer()
                 .focusable()
                 .tab_stop(true)
@@ -535,12 +515,11 @@ pub(super) fn render_empty_workbench_fallback(
         .justify_center()
         .gap(px(12.))
         .bg(t.window_bg)
-        .child(
-            div()
-                .text_size(t.text_md)
-                .text_color(t.text_muted)
-                .child(loc.pick("当前工作台页面为空", "This workbench page is empty")),
-        )
+        .child(text_label(
+            loc.pick("当前工作台页面为空", "This workbench page is empty"),
+            t.text_md,
+            t.text_muted,
+        ))
         .child(
             hstack(8.)
                 .child(host_button(
@@ -563,52 +542,11 @@ pub(super) fn render_empty_workbench_fallback(
         .into_any_element()
 }
 
-fn history_key(ctx: &mut WorkbenchRenderCtx, branch: &str) -> SharedString {
-    let scope = ctx.slot_scope.as_mut().expect("inside component");
-    scope.push('/');
-    scope.push_str(branch);
-    ctx.element_id("history", "pages")
-}
-
 // A provider can remount with exactly the same authored path. GPUI gives
 // each keyed state a distinct lifetime, including same-package remounts.
 fn cancel_unmounted_range(range: &mut iris_app::WorkbenchRangeState, generation: u64) -> bool {
     let scope = format!("mount-{generation}/");
     range.cancel_targets(|id| id.starts_with(&scope))
-}
-
-fn mount_history(
-    model: &Entity<WindowShell>,
-    ctx: &mut WorkbenchRenderCtx,
-    branch: &str,
-    host_path: &str,
-    window: &mut Window,
-    cx: &mut Context<IrisWindow>,
-    init: impl FnOnce() -> WorkbenchPages,
-) {
-    let key = history_key(ctx, branch);
-    let state = window.use_keyed_state(key, cx, |_, cx| {
-        let generation = cx.entity_id().as_u64();
-        let weak = model.downgrade();
-        cx.on_release(move |_, cx| {
-            let _ = weak.update(cx, |shell, cx| {
-                shell.app.plugins_mut().unmount_component(generation);
-                if let Some(wb) = shell.app.active_custom_workbench_mut()
-                    && cancel_unmounted_range(&mut wb.range, generation)
-                {
-                    shell.notify_ui(cx);
-                }
-            });
-        })
-        .detach();
-        Rc::new(RefCell::new(init()))
-    });
-    ctx.mount = Some(super::SlotMount {
-        component: None,
-        generation: state.entity_id().as_u64(),
-        pages: Rc::downgrade(state.read(cx)),
-        host_path: host_path.to_owned(),
-    });
 }
 
 fn media_cover(shell: &WindowShell, size: u16, t: ThemeTokens) -> AnyElement {
@@ -642,7 +580,6 @@ mod tests {
     use gpui::{Bounds, point, px};
 
     use super::flow::background_outside_video;
-    use super::grid::item_stable_key;
     use super::*;
 
     #[test]
@@ -709,18 +646,25 @@ mod tests {
         let mut item = ItemBindContext {
             visit_id: None,
             item_name: "Photos".into(),
-            source_plugin_id: Some("provider".into()),
-            source_id: Some("library".into()),
+            source_plugin_id: "provider".into(),
+            source_id: "library".into(),
             source_installation_id: Some("install-a".into()),
             entry_key: None,
             is_folder: true,
         };
-        let first = item_stable_key("sources", 0, &item);
+        let first = item.stable_key();
         item.source_installation_id = Some("install-b".into());
-        let second = item_stable_key("sources", 0, &item);
+        let second = item.stable_key();
         assert_ne!(first, second);
         assert!(first.contains("install-a:provider:library"));
         assert!(second.contains("install-b:provider:library"));
+        item.item_name = "相册".into();
+        assert_eq!(second, item.stable_key());
+        item.visit_id = Some(4);
+        let fixed = item.stable_key();
+        assert_ne!(second, fixed);
+        item.visit_id = Some(5);
+        assert_ne!(fixed, item.stable_key());
     }
 
     #[test]
@@ -768,17 +712,13 @@ mod tests {
         let root_ctx = WorkbenchRenderCtx {
             plugin_id: "host.workbench".into(),
             digest_hex: "00".repeat(32),
-            workbench_instance_id: iris_api::v2::Id(1),
+            pages: super::super::PageTarget::main(iris_api::v2::Id(1)),
             bundle: Arc::clone(&bundle),
             active_locale: "en".into(),
-            system_locale: None,
             tokens: ThemeTokens::resolve("graphite", None),
             fonts: crate::theme::ThemeFonts::builtin(),
             layout_direction: iris_api::LayoutDirection::Ltr,
             slot_scope: None,
-            mount: None,
-            page_path: None,
-            page_id: None,
             render_viewport: None,
         };
         let slot_ctx = root_ctx
@@ -795,7 +735,7 @@ mod tests {
         for ctx in [&root_ctx, &slot_ctx] {
             let button = |path: &str| {
                 let mut branch = ctx.clone();
-                branch.page_path = Some(path.into());
+                branch.pages.path = Some(path.into());
                 branch.element_id("host-back", "pages")
             };
             assert_ne!(button("/0"), button("/1"));
@@ -803,13 +743,13 @@ mod tests {
             assert_ne!(button("/page:one/0"), button("/page:two/0"));
         }
         let mut a = slot_ctx.clone();
-        a.page_path = Some("/0".into());
-        a.page_id = Some("detail".into());
+        a.pages.path = Some("/0".into());
+        a.pages.page_id = Some("detail".into());
         let mut b = a.clone();
-        b.page_path = Some("/1".into());
+        b.pages.path = Some("/1".into());
         assert_ne!(a.scoped_node_id("seek"), b.scoped_node_id("seek"));
-        b.page_path = a.page_path.clone();
-        b.page_id = Some("player".into());
+        b.pages.path = a.pages.path.clone();
+        b.pages.page_id = Some("player".into());
         assert_ne!(a.scoped_node_id("seek"), b.scoped_node_id("seek"));
         // Slot element and button IDs must never collide with host workbench or sibling slots.
         assert_ne!(
@@ -835,14 +775,14 @@ mod tests {
         );
         let mut mounted = slot_ctx.clone();
         let pages = Rc::new(RefCell::new(WorkbenchPages::default()));
-        mounted.mount = Some(super::super::SlotMount {
+        mounted.pages.mount = Some(Rc::new(super::super::SlotMount {
             component: None,
             generation: 7,
             pages: Rc::downgrade(&pages),
             host_path: String::new(),
-        });
+        }));
         let old = mounted.scoped_node_id("seek");
-        mounted.mount.as_mut().unwrap().generation = 70;
+        Rc::make_mut(mounted.pages.mount.as_mut().unwrap()).generation = 70;
         let new = mounted.scoped_node_id("seek");
         assert_ne!(old, new);
         let mut range = iris_app::WorkbenchRangeState::default();

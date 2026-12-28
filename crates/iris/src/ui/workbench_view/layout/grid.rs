@@ -1,9 +1,10 @@
 //! Virtualized `List` and `Grid` catalog renderers for custom declarative workbenches.
 
+use std::ops::Range;
+
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::{SourceEntryKind, ViewBinding, ViewNode};
 use iris_app::{
@@ -11,26 +12,27 @@ use iris_app::{
 };
 use iris_core::locale::UiLocale;
 
-use super::super::super::kit::vstack;
+use super::super::super::kit::{hstack, stable_element_id, text_label, vstack};
 use super::super::super::{IrisWindow, WindowShell};
 use super::super::ItemBindContext;
 use super::{LayoutNodeCtx, host_button, render_view_node};
 use crate::theme::ThemeTokens;
 
-/// Collects media sources (live + static `source_summaries` for `Dormant` plugins) for `ViewBinding::MediaSources`.
-fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
-    shell
-        .plugins()
-        .browsable_media_sources()
-        .into_iter()
+// Resolve source installation IDs and copy strings only for mounted items.
+fn media_source_items(
+    shell: &WindowShell,
+    sources: &[iris_app::PluginMediaSource<'_>],
+) -> Vec<ItemBindContext> {
+    sources
+        .iter()
         .map(|src| ItemBindContext {
-            item_name: src.name.to_owned(),
-            source_plugin_id: Some(src.plugin_id.to_owned()),
-            source_id: Some(src.id.to_owned()),
+            item_name: src.name.into(),
+            source_plugin_id: src.plugin_id.into(),
+            source_id: src.id.into(),
             source_installation_id: shell
                 .plugins()
                 .plugin_identity(src.plugin_id)
-                .map(|(id, _)| id.to_owned()),
+                .map(|(id, _)| id.into()),
             visit_id: None,
             entry_key: None,
             is_folder: true,
@@ -40,56 +42,113 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
 
 pub(super) fn catalog_item(visit: &CatalogVisit, row: &CatalogVisitEntry) -> ItemBindContext {
     ItemBindContext {
-        item_name: row.entry.name.clone(),
-        source_plugin_id: Some(visit.plugin_id.clone()),
-        source_id: Some(visit.source_id.clone()),
-        source_installation_id: Some(visit.provider_installation_id.clone()),
+        item_name: SharedString::from(&row.entry.name),
+        source_plugin_id: SharedString::from(&visit.plugin_id),
+        source_id: SharedString::from(&visit.source_id),
+        source_installation_id: Some(SharedString::from(&visit.provider_installation_id)),
         visit_id: Some(visit.visit_id),
         entry_key: Some(row.key.clone()),
         is_folder: row.entry.kind == SourceEntryKind::Folder,
     }
 }
 
-fn resolve_collection_visit_and_scroll(
+enum Collection<'a> {
+    Sources(&'a WindowShell, Vec<iris_app::PluginMediaSource<'a>>),
+    Entries(&'a CatalogVisit),
+}
+
+impl Collection<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sources(_, sources) => sources.len(),
+            Self::Entries(visit) => visit.entries.len(),
+        }
+    }
+
+    fn visit(&self) -> Option<&CatalogVisit> {
+        match self {
+            Self::Entries(visit) => Some(visit),
+            Self::Sources(..) => None,
+        }
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let visit = self.visit()?;
+        visit.entry_index(visit.selected_entry_id.as_ref()?)
+    }
+
+    fn items(self, range: Range<usize>) -> Vec<ItemBindContext> {
+        match self {
+            Self::Sources(shell, sources) => media_source_items(shell, &sources[range]),
+            Self::Entries(visit) => visit.entries[range]
+                .iter()
+                .map(|row| catalog_item(visit, row))
+                .collect(),
+        }
+    }
+}
+
+fn resolve_collection<'a>(
     ctx: &LayoutNodeCtx<'_>,
     kind: &'static str,
     id: &str,
     bind: ViewBinding,
     source: Option<&iris_api::CatalogSource>,
     columns: Option<usize>,
-    cx: &mut Context<IrisWindow>,
-) -> (Option<u64>, ScrollHandle, bool) {
+    cx: &'a mut Context<IrisWindow>,
+) -> Option<(Collection<'a>, ScrollHandle, bool)> {
     let fixed = source.and_then(|src| super::catalog::ensure_fixed(ctx, src, cx));
-    let m = ctx.model.read(cx);
-    let visit_id = (bind == ViewBinding::SourceEntries)
-        .then(|| {
-            if source.is_some() {
-                m.plugins().live_catalog_visit(fixed?).map(|v| v.visit_id)
-            } else {
-                ctx.rctx.page_target().visit(m).map(|v| v.visit_id)
-            }
-        })
-        .flatten();
-    let (scroll, reflow_keep_focus) = m.workbench_ui.collection_scroll(
+    let shell = ctx.model.read(cx);
+    let rows = match bind {
+        ViewBinding::MediaSources => {
+            Collection::Sources(shell, shell.plugins().browsable_media_sources())
+        }
+        ViewBinding::SourceEntries => Collection::Entries(if source.is_some() {
+            shell.plugins().live_catalog_visit(fixed?)?
+        } else {
+            ctx.rctx.pages.visit(shell)?
+        }),
+        _ => return None,
+    };
+    let (scroll, reflow) = shell.workbench_ui.collection_scroll(
         ctx.rctx.element_id(kind, id),
-        visit_id,
+        rows.visit().map(|v| v.visit_id),
         columns,
-        m.plugins().catalog_visits(),
+        shell.plugins().catalog_visits(),
     );
-    (visit_id, scroll, reflow_keep_focus)
+    Some((rows, scroll, reflow))
 }
 
 const LIST_GAP: f32 = 6.0;
 const LIST_VIRTUALIZE_THRESHOLD: usize = 64;
 
-fn list_window(total: usize, stride: f32, height: f32, scroll_y: f32) -> std::ops::Range<usize> {
-    const PREFETCH: usize = 8;
-    // A shorter collection or a taller viewport can leave the old scroll offset past the end.
-    let max_y = (spacer_height(total, stride, LIST_GAP) - height).max(0.0);
+// GPUI clamps stale and rubber-band offsets during layout, after we select
+// the rows to mount. Count both partially visible rows even with zero prefetch.
+fn viewport_rows(total: usize, stride: f32, gap: f32, height: f32, scroll_y: f32) -> Range<usize> {
+    let max_y = (spacer_height(total, stride, gap) - height).max(0.0);
     let top = scroll_y.max(0.0).min(max_y);
     let first = (top / stride).floor() as usize;
     let end = ((top + height) / stride).ceil() as usize;
-    first.saturating_sub(PREFETCH)..end.saturating_add(PREFETCH).min(total)
+    first.min(total)..end.min(total)
+}
+
+fn aligned_row_count(height: f32, stride: f32, gap: f32) -> u32 {
+    ((height + gap) / stride).floor().max(1.) as u32
+}
+
+fn list_window(total: usize, stride: f32, height: f32, scroll_y: f32) -> Range<usize> {
+    const PREFETCH: usize = 8;
+    let rows = viewport_rows(total, stride, LIST_GAP, height, scroll_y);
+    rows.start.saturating_sub(PREFETCH)..rows.end.saturating_add(PREFETCH).min(total)
+}
+
+fn collection_row(it: &ItemBindContext, index: usize, total: usize) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(it.stable_key()))
+        .flex_none()
+        .role(Role::ListItem)
+        .aria_position_in_set(index + 1)
+        .aria_size_of_set(total)
 }
 
 pub(super) fn render_list(
@@ -112,93 +171,58 @@ pub(super) fn render_list(
     let model = ctx.model;
     let t = ctx.rctx.tokens;
     let height = ctx.allocated_h.max(120.0);
-    let fixed_row_h = list_item_height(item_tpl, ctx.allocated_w, t);
-    let (visit_id, list_scroll, _) =
-        resolve_collection_visit_and_scroll(ctx, "list", id, bind, source.as_ref(), None, cx);
-    let (total, start_idx, items, top_spacer_h, bottom_spacer_h, pinned_row_h, loc, visit_footer) = {
-        let m = model.read(cx);
-        let loc = m.ui_locale();
-        let visit = visit_id.and_then(|vid| m.plugins().live_catalog_visit(vid));
-        let compute_window = |total: usize| -> (usize, usize, f32, f32, Option<f32>) {
-            if total > LIST_VIRTUALIZE_THRESHOLD
-                && let Some(row_h) = fixed_row_h
-            {
-                let stride = (row_h + LIST_GAP).max(1.0);
-                let range = list_window(total, stride, height, -f32::from(list_scroll.offset().y));
-                (
-                    range.start,
-                    range.end,
-                    spacer_height(range.start, stride, LIST_GAP),
-                    spacer_height(total - range.end, stride, LIST_GAP),
-                    Some(row_h),
-                )
-            } else {
-                (0, total, 0.0, 0.0, None)
-            }
-        };
-        match bind {
-            ViewBinding::MediaSources => {
-                let all = collect_media_source_items(m);
-                let total = all.len();
-                let (s, e, top_h, bot_h, row_h) = compute_window(total);
-                let slice = if s == 0 && e == total {
-                    all
-                } else {
-                    all[s..e].to_vec()
-                };
-                (total, s, slice, top_h, bot_h, row_h, loc, None)
-            }
-            ViewBinding::SourceEntries => {
-                let Some(visit) = visit else {
-                    return div()
-                        .id(ctx.rctx.element_id("list-empty", id))
-                        .flex_1()
-                        .p(px(16.))
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
-                        .child(loc.pick("暂无目录条目", "No catalog entries"))
-                        .into_any_element();
-                };
-                let total = visit.entries.len();
-                let (s, e, top_h, bot_h, row_h) = compute_window(total);
-                let entries: Vec<ItemBindContext> = visit.entries[s..e]
-                    .iter()
-                    .map(|row| catalog_item(visit, row))
-                    .collect();
-                let footer = build_visit_footer_state(visit);
-                (total, s, entries, top_h, bot_h, row_h, loc, footer)
-            }
-            _ => (0, 0, Vec::new(), 0.0, 0.0, None, loc, None),
-        }
+    let loc = model.read(cx).ui_locale();
+    let Some((collection, list_scroll, _)) =
+        resolve_collection(ctx, "list", id, bind, source.as_ref(), None, cx)
+    else {
+        return div()
+            .id(ctx.rctx.element_id("list-empty", id))
+            .flex_1()
+            .p(px(16.))
+            .text_size(t.text_sm)
+            .text_color(t.text_muted)
+            .child(loc.pick("暂无目录条目", "No catalog entries"))
+            .into_any_element();
     };
-
+    let total = collection.len();
+    let footer_el = collection
+        .visit()
+        .and_then(|v| render_visit_footer(ctx, v, loc));
+    let pinned_row_h = fixed_item_height(item_tpl, ctx.allocated_w, t)
+        .filter(|_| total > LIST_VIRTUALIZE_THRESHOLD);
+    let (range, top_spacer_h, bottom_spacer_h) = if let Some(row_h) = pinned_row_h {
+        let stride = (row_h + LIST_GAP).max(1.0);
+        let range = list_window(total, stride, height, -f32::from(list_scroll.offset().y));
+        let top = spacer_height(range.start, stride, LIST_GAP);
+        let bottom = spacer_height(total - range.end, stride, LIST_GAP);
+        (range, top, bottom)
+    } else {
+        (0..total, 0.0, 0.0)
+    };
+    let start_idx = range.start;
+    let selected = collection.selected_index();
+    let items = collection.items(range);
     let item_alloc_h = pinned_row_h.unwrap_or(height);
     let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len());
     for (offset, it) in items.iter().enumerate() {
         let idx = start_idx + offset;
-        let stable_key = item_stable_key(id, idx, it);
         let rendered_item = render_view_node(
-            &ctx.with_item(Some(it), true, ctx.allocated_w, item_alloc_h),
+            &ctx.with_item(Some(it), ctx.allocated_w, item_alloc_h),
             item_tpl,
             window,
             cx,
         );
         rows.push(
-            div()
-                .id(stable_key)
+            collection_row(it, idx, total)
                 .w_full()
                 .when_some(pinned_row_h, |d, h| d.h(px(h)).overflow_hidden())
-                .flex_none()
-                .role(Role::ListItem)
-                .aria_position_in_set(idx + 1)
-                .aria_size_of_set(total)
+                .when(it.entry_key.is_some(), |d| {
+                    d.aria_selected(selected == Some(idx))
+                })
                 .child(rendered_item)
                 .into_any_element(),
         );
     }
-
-    let footer_el =
-        visit_footer.map(|st| render_visit_footer(model, ctx.rctx.page_target(), st, loc, t));
 
     div()
         .id(ctx.rctx.element_id("list", id))
@@ -231,29 +255,26 @@ pub(super) fn render_list(
                         .text_size(t.text_sm)
                         .text_color(t.text_muted)
                         .child(prompt)
-                        .children(
-                            providers
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (pid, provider))| {
-                                    let label =
-                                        super::super::super::sidebar::format_add_provider_label(
-                                            loc,
-                                            provider.display_short_name(),
-                                        );
-                                    let cmd = provider.add_command_id;
-                                    host_button(
-                                        model,
-                                        t,
-                                        ("wb-provider-add", i),
-                                        label,
-                                        true,
-                                        move |shell, window, cx| {
-                                            shell.invoke_plugin_command(&pid, &cmd, window, cx);
-                                        },
-                                    )
-                                }),
-                        ),
+                        .children(providers.into_iter().map(|(pid, provider)| {
+                            let label = super::super::super::sidebar::format_add_provider_label(
+                                loc,
+                                provider.display_short_name(),
+                            );
+                            let cmd = provider.add_command_id;
+                            host_button(
+                                model,
+                                t,
+                                stable_element_id(
+                                    "wb-provider-add",
+                                    (&pid, &cmd, model.read(cx).plugins().plugin_identity(&pid)),
+                                ),
+                                label,
+                                true,
+                                move |shell, window, cx| {
+                                    shell.invoke_plugin_command(&pid, &cmd, window, cx);
+                                },
+                            )
+                        })),
                 );
             }
             d.child(
@@ -277,8 +298,8 @@ pub(super) fn render_list(
 }
 
 /// Virtualized `ViewNode::Grid` backed by [`iris_app::CatalogVisitManager`] and
-/// [`iris_api::GridMetrics::compute`] (6 cols @ 1140px -> 3 cols @ 564px), stable 3-part
-/// provenance keys, bounded stale-cursor `"继续加载"` prompt, and AccessKit list semantics.
+/// [`iris_api::GridMetrics::compute`] (6 cols @ 1140px -> 3 cols @ 564px), stable visit and
+/// playback identities, bounded stale-cursor `"继续加载"` prompt, and AccessKit list semantics.
 pub(super) fn render_grid(
     ctx: &LayoutNodeCtx<'_>,
     node: &ViewNode,
@@ -315,130 +336,85 @@ pub(super) fn render_grid(
         1,
         prefetch_rows,
     );
-    let col_w = probe_metrics.column_width.max(48.0);
+    let column_width = probe_metrics.column_width;
     let columns = probe_metrics.columns.max(1) as usize;
-    let (visit_id, grid_scroll, reflow_keep_focus) = resolve_collection_visit_and_scroll(
-        ctx,
-        "grid",
-        id,
-        bind,
-        source.as_ref(),
-        Some(columns),
-        cx,
-    );
-    let scroll_y = (-f32::from(grid_scroll.offset().y)).max(0.0);
-    let card_h = poster_card_height(item_tpl, col_w, t.text_sm)
-        .unwrap_or_else(|| (col_w * 1.5 + 34.0).clamp(96.0, 460.0));
+    let loc = model.read(cx).ui_locale();
+    let Some((collection, grid_scroll, reflow_keep_focus)) =
+        resolve_collection(ctx, "grid", id, bind, source.as_ref(), Some(columns), cx)
+    else {
+        return div()
+            .id(ctx.rctx.element_id("grid-empty", id))
+            .flex_1()
+            .p(px(16.))
+            .text_size(t.text_sm)
+            .text_color(t.text_muted)
+            .child(loc.pick("正在加载目录或暂无条目…", "Loading catalog or no items…"))
+            .into_any_element();
+    };
+    let visit = collection.visit();
+    let total_items = max_rows.map_or(collection.len(), |n| {
+        collection.len().min(n as usize * columns)
+    });
+    if total_items == 0 && max_rows.is_some() && visit.is_none_or(|v| v.error().is_none()) {
+        return div().into_any_element();
+    }
+    let total_rows = total_items.div_ceil(columns);
+    let mut scroll_y = -f32::from(grid_scroll.offset().y);
+    let card_h = grid_item_height(item_tpl, column_width.max(48.), t);
     let row_stride = (card_h + safe_gap).max(1.0);
-    let visible_rows = ((ctx.allocated_h / row_stride).ceil() as u32).clamp(1, 32);
-    let requested_first_row = (scroll_y / row_stride).floor().max(0.0) as u32;
-
-    let (
-        columns,
-        column_width,
-        total_items,
-        start_idx,
-        visible_items,
-        selected_key,
-        visit_footer,
-        empty_result,
-        loc,
-    ) = {
-        let m = model.read(cx);
-        let loc = m.ui_locale();
-        let visit = visit_id.and_then(|vid| m.plugins().live_catalog_visit(vid));
-        if bind != ViewBinding::SourceEntries {
-            let sources = collect_media_source_items(m);
-            let total = sources.len();
-            let metrics = iris_api::GridMetrics::compute(
-                ctx.allocated_w,
-                min_column_width,
-                safe_gap,
-                visible_rows,
-                prefetch_rows,
-            );
-            let (s, e) = metrics.visible_item_range(requested_first_row, total);
-            (
-                metrics.columns.max(1) as usize,
-                metrics.column_width,
-                total,
-                s,
-                sources[s..e].to_vec(),
-                None,
-                None,
-                false,
-                loc,
-            )
-        } else {
-            let Some(visit) = visit else {
-                return div()
-                    .id(ctx.rctx.element_id("grid-empty", id))
-                    .flex_1()
-                    .p(px(16.))
-                    .text_size(t.text_sm)
-                    .text_color(t.text_muted)
-                    .child(loc.pick("正在加载目录或暂无条目…", "Loading catalog or no items…"))
-                    .into_any_element();
-            };
-            let grid_win = visit.compute_grid_window(
-                ctx.allocated_w,
-                min_column_width,
-                safe_gap,
-                visible_rows,
-                prefetch_rows,
-                requested_first_row,
-                reflow_keep_focus,
-            );
-            if reflow_keep_focus && grid_win.first_visible_row != requested_first_row {
-                let target_y = -(grid_win.first_visible_row as f32 * row_stride);
-                grid_scroll.set_offset(gpui::point(px(0.), px(target_y)));
-            }
-            let total = max_rows.map_or(visit.entries.len(), |n| {
-                visit.entries.len().min(n as usize * columns)
-            });
-            if total == 0 && max_rows.is_some() && visit.error().is_none() {
-                return div().into_any_element();
-            }
-            let (s, e) = if max_rows.is_some() {
-                (0, total)
-            } else {
-                grid_win.visible_range
-            };
-            let slice: Vec<ItemBindContext> = visit.entries[s..e]
-                .iter()
-                .map(|row| catalog_item(visit, row))
-                .collect();
-            (
-                grid_win.metrics.columns.max(1) as usize,
-                grid_win.metrics.column_width,
-                total,
-                s,
-                slice,
-                visit.selected_entry_id.clone(),
-                build_visit_footer_state(visit)
-                    .filter(|_| max_rows.is_none() || visit.error().is_some()),
-                total == 0 && visit.is_exhausted(),
-                loc,
-            )
+    if reflow_keep_focus
+        && max_rows.is_none()
+        && let Some(visit) = visit
+    {
+        // Align the new position using complete rows only. The old offset can
+        // intersect two partial rows, neither of which fits after realigning.
+        let requested = (scroll_y / row_stride).floor() as u32;
+        let full_rows = aligned_row_count(ctx.allocated_h, row_stride, safe_gap);
+        let anchor = visit.compute_grid_window(
+            ctx.allocated_w,
+            min_column_width,
+            safe_gap,
+            full_rows,
+            prefetch_rows,
+            requested,
+            true,
+        );
+        if anchor.first_visible_row != requested
+            || anchor.focused_index.is_some()
+            || visit.scroll_anchor_entry_id.is_some()
+        {
+            scroll_y = anchor.first_visible_row as f32 * row_stride;
+            grid_scroll.set_offset(gpui::point(px(0.), px(-scroll_y)));
         }
-    };
-
-    // Virtualization top & bottom spacers so GPUI only mounts `visible_range` cards.
-    let start_row = start_idx / columns;
-    let total_rows = if total_items == 0 {
-        0
+    }
+    let (start_idx, end_idx) = if max_rows.is_some() {
+        (0, total_items)
     } else {
-        total_items.div_ceil(columns)
+        let visible = viewport_rows(
+            total_rows,
+            row_stride,
+            safe_gap,
+            ctx.allocated_h.max(120.),
+            scroll_y,
+        );
+        iris_api::GridMetrics::compute(
+            ctx.allocated_w,
+            min_column_width,
+            safe_gap,
+            visible.len() as u32,
+            prefetch_rows,
+        )
+        .visible_item_range(visible.start as u32, total_items)
     };
-    let rendered_end_idx = start_idx + visible_items.len();
-    let rendered_end_row = if rendered_end_idx == 0 {
-        0
-    } else {
-        rendered_end_idx.div_ceil(columns)
-    };
-    let top_spacer_h = spacer_height(start_row, row_stride, safe_gap);
+    let selected = collection.selected_index();
+    let footer_el = visit
+        .filter(|v| max_rows.is_none() || v.error().is_some())
+        .and_then(|v| render_visit_footer(ctx, v, loc));
+    let empty_result = total_items == 0 && visit.is_some_and(|v| v.is_exhausted());
+    let visible_items = collection.items(start_idx..end_idx);
+    let top_spacer_h = spacer_height(start_idx / columns, row_stride, safe_gap);
     let bottom_spacer_h = spacer_height(
-        total_rows.saturating_sub(rendered_end_row),
+        total_rows.saturating_sub(end_idx.div_ceil(columns)),
         row_stride,
         safe_gap,
     );
@@ -449,23 +425,16 @@ pub(super) fn render_grid(
         let mut cells: Vec<AnyElement> = Vec::with_capacity(chunk.len());
         for (col_idx, it) in chunk.iter().enumerate() {
             let abs_idx = start_idx + chunk_idx * columns + col_idx;
-            let stable_key = item_stable_key(id, abs_idx, it);
-            let is_selected = selected_key.is_some() && it.entry_key == selected_key;
             let card = render_view_node(
-                &ctx.with_item(Some(it), true, column_width, card_h),
+                &ctx.with_item(Some(it), column_width, card_h),
                 item_tpl,
                 window,
                 cx,
             );
             cells.push(
-                div()
-                    .id(stable_key)
+                collection_row(it, abs_idx, total_items)
                     .w(px(column_width))
-                    .flex_none()
-                    .role(Role::ListItem)
-                    .aria_position_in_set(abs_idx + 1)
-                    .aria_size_of_set(total_items)
-                    .aria_selected(is_selected)
+                    .aria_selected(selected == Some(abs_idx))
                     .child(card)
                     .into_any_element(),
             );
@@ -484,9 +453,6 @@ pub(super) fn render_grid(
                 .into_any_element(),
         );
     }
-
-    let footer_el =
-        visit_footer.map(|st| render_visit_footer(model, ctx.rctx.page_target(), st, loc, t));
 
     let grid = div()
         .id(ctx.rctx.element_id("grid", id))
@@ -531,47 +497,23 @@ pub(super) fn render_grid(
     }
 }
 
-struct VisitFooterState {
-    visit_id: u64,
-    generation: u64,
-    next_cursor: Option<String>,
-    show_load_more: bool,
-    error: Option<CatalogPaginationError>,
-}
-
-fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFooterState> {
-    let show_load_more = visit.should_show_load_more_prompt()
-        || (!visit.is_exhausted() && visit.next_cursor().is_some());
-    if !show_load_more && visit.error().is_none() {
+fn render_visit_footer(
+    ctx: &LayoutNodeCtx<'_>,
+    visit: &CatalogVisit,
+    loc: UiLocale,
+) -> Option<AnyElement> {
+    let error = visit.error();
+    let cursor = visit.next_cursor();
+    if error.is_none() && cursor.is_none() {
         return None;
     }
-    Some(VisitFooterState {
-        visit_id: visit.visit_id,
-        generation: visit.page_generation(),
-        next_cursor: visit.next_cursor().map(str::to_owned),
-        show_load_more,
-        error: visit.error().cloned(),
-    })
-}
-
-fn render_visit_footer(
-    model: &Entity<WindowShell>,
-    pages: super::super::PageTarget,
-    st: VisitFooterState,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> AnyElement {
-    let generation = st.generation;
-    let mut wrap = div()
-        .w_full()
-        .flex_none()
-        .py(px(10.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(8.));
-
-    if let Some(err) = st.error {
+    let model = ctx.model;
+    let t = ctx.rctx.tokens;
+    let pages = ctx.rctx.pages.clone();
+    let vid = visit.visit_id;
+    let generation = visit.page_generation();
+    let mut wrap = hstack(8.).w_full().flex_none().py(px(10.)).justify_center();
+    if let Some(err) = error {
         let msg = match err {
             CatalogPaginationError::NonAdvancingCursor { .. } => loc.pick(
                 "分页游标未推进，已停止自动翻页",
@@ -581,7 +523,7 @@ fn render_visit_footer(
                 "检测到重复分页游标，已停止翻页",
                 "Duplicate pagination cursor detected; stopped paging",
             ),
-            CatalogPaginationError::SourceFailed(ref detail) if !detail.trim().is_empty() => {
+            CatalogPaginationError::SourceFailed(detail) if !detail.trim().is_empty() => {
                 detail.as_str()
             }
             CatalogPaginationError::SourceFailed(_) => {
@@ -589,13 +531,12 @@ fn render_visit_footer(
             }
         }
         .to_owned();
-        let vid = st.visit_id;
         wrap = wrap
-            .child(div().text_size(t.text_xs).text_color(t.danger).child(msg))
+            .child(text_label(msg, t.text_xs, t.danger))
             .child(host_button(
                 model,
                 t,
-                SharedString::from(format!("wb-visit-retry-{vid}")),
+                stable_element_id("wb-visit-retry", (vid, generation)),
                 loc.pick("重试", "Retry"),
                 true,
                 move |shell, window, cx| {
@@ -610,15 +551,13 @@ fn render_visit_footer(
                     );
                 },
             ));
-    } else if st.show_load_more
-        && let Some(cursor) = st.next_cursor
-    {
-        let vid = st.visit_id;
+    } else if let Some(cursor) = cursor {
+        let cursor = cursor.to_owned();
         wrap = wrap.child(
             host_button(
                 model,
                 t,
-                SharedString::from(format!("wb-visit-load-more-{vid}")),
+                stable_element_id("wb-visit-load-more", (vid, generation, &cursor)),
                 loc.pick("继续加载", "Load More"),
                 true,
                 move |shell, window, cx| {
@@ -640,26 +579,14 @@ fn render_visit_footer(
             .text_size(t.text_sm),
         );
     }
-    wrap.into_any_element()
+    Some(wrap.into_any_element())
 }
 
-pub(super) fn item_stable_key(
-    container_id: &str,
-    idx: usize,
-    it: &ItemBindContext,
-) -> SharedString {
-    if let Some(key) = it.entry_key.as_ref() {
-        SharedString::from(format!(
-            "wb-entry-{container_id}-{}:{}:{}",
-            key.provider_installation_id, key.source_id, key.entry_id
-        ))
-    } else if let (Some(pid), Some(sid)) = (it.source_plugin_id.as_deref(), it.source_id.as_deref())
-    {
-        let installation = it.source_installation_id.as_deref().unwrap_or("");
-        SharedString::from(format!("wb-src-{container_id}-{installation}:{pid}:{sid}"))
-    } else {
-        SharedString::from(format!("wb-item-{container_id}-{idx}"))
-    }
+fn grid_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> f32 {
+    fixed_item_height(node, width, t)
+        .filter(|h| *h > 0.)
+        .or_else(|| poster_card_height(node, width, t.text_sm))
+        .unwrap_or_else(|| (width * 1.5 + 34.0).clamp(96.0, 460.0))
 }
 
 fn poster_card_height(node: &ViewNode, width: f32, text_size: gpui::Pixels) -> Option<f32> {
@@ -694,20 +621,18 @@ fn poster_card_height(node: &ViewNode, width: f32, text_size: gpui::Pixels) -> O
     }
 }
 
-fn list_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> Option<f32> {
+fn fixed_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> Option<f32> {
     use iris_api::{ButtonShape, FlowDirection};
     match node {
-        ViewNode::Button { image: Some(_), .. } => poster_card_height(node, width, t.text_sm),
         ViewNode::Button {
-            image: None,
             shape: Some(ButtonShape::Rect { height, .. }),
             ..
         } => Some(*height),
         ViewNode::Button {
-            image: None,
             shape: Some(ButtonShape::Circle { radius, .. }),
             ..
         } => Some(*radius * 2.0),
+        ViewNode::Button { image: Some(_), .. } => poster_card_height(node, width, t.text_sm),
         // Text and auto-sized button labels wrap after binding and localization.
         ViewNode::Text { .. } | ViewNode::Button { .. } => None,
         ViewNode::Flow {
@@ -745,7 +670,7 @@ fn list_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> Option<f32> 
                     let child_w = ((inner_w - gaps) / count).max(80.0);
                     let mut max_h = 0.0_f32;
                     for child in children {
-                        max_h = max_h.max(list_item_height(child, child_w, t)?);
+                        max_h = max_h.max(fixed_item_height(child, child_w, t)?);
                     }
                     Some(pad * 2.0 + max_h)
                 }
@@ -753,7 +678,7 @@ fn list_item_height(node: &ViewNode, width: f32, t: ThemeTokens) -> Option<f32> 
                     let gaps = g * children.len().saturating_sub(1) as f32;
                     let mut sum_h = 0.0_f32;
                     for child in children {
-                        sum_h += list_item_height(child, inner_w, t)?;
+                        sum_h += fixed_item_height(child, inner_w, t)?;
                     }
                     Some(pad * 2.0 + sum_h + gaps)
                 }
@@ -780,6 +705,20 @@ mod tests {
         assert_eq!(list_window(200, stride, 900., 0.), 0..42);
         assert_eq!(list_window(200, stride, 2160., 10_000.), 111..200);
         assert_eq!(list_window(65, stride, 2160., 10_000.), 0..65);
+    }
+
+    #[test]
+    fn grid_mounts_partial_rows_but_realigns_focus_using_whole_rows() {
+        assert_eq!(viewport_rows(84, 317., 12., 628., 157.), 0..3);
+        assert_eq!(viewport_rows(2, 44., 12., 430., 4650.), 0..2);
+        assert_eq!(viewport_rows(500, 44., 12., 2160., -40.), 0..50);
+        // At half a row, five rows intersect the view. Only three fit
+        // when aligning to a row boundary to reveal the focused item.
+        assert_eq!(viewport_rows(6, 32., 0., 120., 16.), 0..5);
+        let rows = aligned_row_count(120., 32., 0.);
+        assert_eq!(rows, 3);
+        let target = (6 - rows) as f32 * 32.;
+        assert!(viewport_rows(6, 32., 0., 120., target).contains(&5));
     }
 
     #[test]
@@ -850,12 +789,12 @@ mod tests {
         let wrong_full_width = poster_card_height(&poster_btn("a"), 400.0, t.text_sm).unwrap();
         assert_ne!(expected_child, wrong_full_width);
         assert_eq!(
-            list_item_height(&two_card_row, 440.0, t),
+            fixed_item_height(&two_card_row, 440.0, t),
             Some(20.0 + expected_child)
         );
 
         // When 2 * 80 + 20 = 180 > inner_w (200 - 40 = 160), row wraps onto multiple lines -> None.
-        assert_eq!(list_item_height(&two_card_row, 200.0, t), None);
+        assert_eq!(fixed_item_height(&two_card_row, 200.0, t), None);
 
         let text = |value, bind| ViewNode::Text {
             id: None,
@@ -875,12 +814,24 @@ mod tests {
             ),
             text(None, Some(ViewBinding::ItemName)),
         ] {
-            assert_eq!(list_item_height(&node, 160.0, t), None);
+            assert_eq!(fixed_item_height(&node, 160.0, t), None);
         }
         let mut button = poster_btn("label");
         if let ViewNode::Button { image, .. } = &mut button {
             *image = None;
         }
-        assert_eq!(list_item_height(&button, 160.0, t), None);
+        assert_eq!(fixed_item_height(&button, 160.0, t), None);
+        if let ViewNode::Button { shape, .. } = &mut button {
+            *shape = Some(iris_api::ButtonShape::Rect {
+                width: 160.,
+                height: 32.,
+                radius: None,
+            });
+        }
+        assert_eq!(grid_item_height(&button, 160., t), 32.);
+        assert_eq!(
+            grid_item_height(&two_card_row, 440., t),
+            20. + expected_child
+        );
     }
 }

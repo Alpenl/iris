@@ -13,6 +13,7 @@ use super::flac::{FlacStreamInfo, decode_flac_packet_rms, parse_streaminfo};
 use super::mp3::decode_mp3_packet_rms;
 use super::pcm::{PcmFormat, pcm_rms};
 use super::{CURVE_POINTS, record_bucket, sparse_probe_count};
+use crate::audio_container::read_mp4_box_header;
 
 const MAX_TOP_BOXES: usize = 128;
 const MAX_MOOV_BYTES: usize = 16 * 1024 * 1024;
@@ -120,42 +121,22 @@ fn read_moov(file: &mut File, file_len: u64) -> Option<Vec<u8>> {
     let mut pos = 0_u64;
     let mut saw_ftyp = false;
     for _ in 0..MAX_TOP_BOXES {
-        if pos + 8 > file_len {
-            break;
-        }
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        let mut hdr = [0u8; 8];
-        file.read_exact(&mut hdr).ok()?;
-        let raw_size = u64::from(u32::from_be_bytes(hdr[0..4].try_into().ok()?));
-        let kind = &hdr[4..8];
-        let (box_size, body_off) = if raw_size == 1 {
-            let mut ext = [0u8; 8];
-            file.read_exact(&mut ext).ok()?;
-            (u64::from_be_bytes(ext), pos + 16)
-        } else if raw_size == 0 {
-            (file_len - pos, pos + 8)
-        } else {
-            (raw_size, pos + 8)
-        };
-        if box_size < body_off - pos || pos.checked_add(box_size)? > file_len {
-            return None;
-        }
-        if kind == b"ftyp" {
+        let (kind, body_off, end) = read_mp4_box_header(file, pos, file_len)?;
+        if &kind == b"ftyp" {
             saw_ftyp = true;
-        } else if kind == b"moov" {
+        } else if &kind == b"moov" {
             if !saw_ftyp {
                 return None;
             }
-            let body_len = (pos + box_size - body_off) as usize;
+            let body_len = usize::try_from(end - body_off).ok()?;
             if body_len > MAX_MOOV_BYTES {
                 return None;
             }
             let mut buf = vec![0u8; body_len];
-            file.seek(SeekFrom::Start(body_off)).ok()?;
             file.read_exact(&mut buf).ok()?;
             return Some(buf);
         }
-        pos += box_size;
+        pos = end;
     }
     None
 }

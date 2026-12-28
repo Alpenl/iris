@@ -2,24 +2,28 @@
 //! `ThemeTokens`, `ThemeFonts`, `rebind_keys`, `always_on_top`, and UI repaint
 //! notifications, delegating all settings/theme/chrome-style logic to [`iris_app::AppModel`].
 
+use crate::ui::strings::feedback;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{Context, RenderImage, Window};
 use iris_app::{
-    GuardedPresetSwitchOutcome, MIN_WINDOW_SIZE, PresetSwitchOutcome, PresetSwitchRequest,
-    WorkbenchDomainChanges, WorkbenchEnterOutcome, WorkbenchExitReason, WorkbenchSyncSnapshot,
+    AppModel, GuardedPresetSwitchOutcome, MIN_WINDOW_SIZE, PresetSwitchOutcome,
+    PresetSwitchRequest, WorkbenchDomainChanges, WorkbenchEnterOutcome, WorkbenchExitReason,
+    WorkbenchSyncSnapshot,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
+use iris_core::portable_import::PortableProfileFile;
 use iris_core::preset::PresetCaptureScope;
 use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
-use super::chrome::{DirectoryPopup, is_normal_window};
-use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
+use super::state::{
+    AppearanceView, BuiltinDialog, DirectoryPopup, SettingsTab, is_normal_window, settings_keys,
+};
 use super::strings::{presets as p_str, settings as s_str};
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 use crate::platform;
@@ -483,6 +487,14 @@ impl WindowShell {
         }
     }
 
+    /// Follow changes to applied font values without displacing pending edits.
+    pub(super) fn with_font_sync<T>(&mut self, update: impl FnOnce(&mut AppModel) -> T) -> T {
+        let clean = settings_keys::clean_font_fields(&self.text_inputs, self.app.settings());
+        let result = update(&mut self.app);
+        settings_keys::sync_font_fields(&mut self.text_inputs, self.app.settings(), clean);
+        result
+    }
+
     /// Applies a [`WorkbenchSyncSnapshot`] broadcast from a sibling window without writing
     /// to disk or re-broadcasting, keeping global preferences/themes/keymaps synchronized
     /// while preserving window-local layout/geometry/pin state.
@@ -492,7 +504,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let was_private = self.settings().privacy_mode;
-        let changes = self.app.apply_workbench_sync_snapshot(snap);
+        let changes = self.with_font_sync(|app| app.apply_workbench_sync_snapshot(snap));
         self.apply_privacy_transition(was_private, cx);
         self.sync_shortcut_bindings(&changes, cx);
         self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
@@ -556,6 +568,8 @@ impl WindowShell {
     pub(super) fn apply_privacy_transition(&mut self, was_private: bool, cx: &mut Context<Self>) {
         if was_private != self.settings().privacy_mode {
             self.stop_slideshow();
+            // Paused media may not emit another position or track event.
+            self.sync_now_playing(true, cx);
             self.clear_history_previews(cx);
         }
     }
@@ -663,7 +677,7 @@ impl WindowShell {
         self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
-        self.text_inputs.clear_form_key_here(window);
+        self.clear_form_key_here(window, cx);
         settings_keys::clear_all(&mut self.text_inputs);
         self.focus.focus(window, cx);
         let outcome = self.app.reset_appearance(Instant::now());
@@ -689,10 +703,7 @@ impl WindowShell {
         });
         self.notify_ui(cx);
         let loc = self.ui_locale();
-        self.show_toast(
-            loc.pick("已恢复默认石墨外观", "Restored default Graphite appearance"),
-            cx,
-        );
+        self.show_toast(feedback::graphite_restored(loc), cx);
     }
 
     fn normal_window_size_u32(&self, window: &Window) -> Option<(u32, u32)> {
@@ -926,7 +937,7 @@ impl WindowShell {
     pub(super) fn cycle_sort(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
         let (next_sort, wb) = self.app.cycle_sort();
-        self.catalog_ui.dir_focus_index = None;
+        self.catalog_ui.dir_focus = None;
         if !self.catalog().is_favorite_scan_in_flight() {
             self.catalog_ui.favorite_scan = None;
         }
@@ -1006,7 +1017,6 @@ impl WindowShell {
         for pid in &outcome.cleared_sidebar_plugins {
             self.clear_plugin_sidebar_runtime(pid);
         }
-        let _ = settings_keys::clear_font_drafts(&mut self.text_inputs);
         for err in &outcome.command_errors {
             log::warn!("preset playback command failed: {err:#}");
         }
@@ -1050,9 +1060,9 @@ impl WindowShell {
             .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
         let size = self.current_window_size_for_preset(window.as_deref());
         let peers = WindowManager::peer_preset_streams(self.window_id, cx);
-        let result = self
-            .app
-            .try_switch_preset_guarded(&request, size, &peers, Instant::now());
+        let result = self.with_font_sync(|app| {
+            app.try_switch_preset_guarded(&request, size, &peers, Instant::now())
+        });
         if matches!(request, PresetSwitchRequest::Save { .. })
             && let Some(w) = window.as_deref_mut()
         {
@@ -1108,6 +1118,12 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             Ok(Outcome::Switched(outcome)) => {
+                if matches!(
+                    request,
+                    PresetSwitchRequest::Save { .. } | PresetSwitchRequest::Duplicate { .. }
+                ) {
+                    WindowManager::profile_imports(cx).saved(&[PortableProfileFile::Presets]);
+                }
                 let name = &outcome.active_preset_name;
                 let toast = match request {
                     PresetSwitchRequest::Reapply => p_str::reapplied_toast(loc, name),
@@ -1118,6 +1134,13 @@ impl WindowShell {
                 self.apply_preset_switch_outcome(*outcome, window, cx, Some(toast));
             }
             Ok(Outcome::Deleted(outcome)) => {
+                // Deleting an unbound preset leaves keymap.json untouched. The
+                // deletion result reports only a successfully removed binding.
+                WindowManager::profile_imports(cx).saved(if outcome.workbench.keymap_changed {
+                    &[PortableProfileFile::Presets, PortableProfileFile::Keymap]
+                } else {
+                    &[PortableProfileFile::Presets]
+                });
                 self.apply_workbench_changes(outcome.workbench, window.as_deref_mut(), cx);
                 if let Some(fallback) = outcome.fallback_switch {
                     self.apply_preset_switch_outcome(fallback, window, cx, None);
@@ -1148,8 +1171,7 @@ impl WindowShell {
         let size = self.current_window_size_for_preset(Some(window));
         let peers = WindowManager::peer_preset_streams(self.window_id, cx);
         let result = self
-            .app
-            .confirm_preset_switch(&prompt, size, &peers, Instant::now());
+            .with_font_sync(|app| app.confirm_preset_switch(&prompt, size, &peers, Instant::now()));
         self.finish_preset_request(&prompt.request, result, Some(window), cx);
     }
 
@@ -1210,6 +1232,7 @@ impl WindowShell {
         let win_size = self.current_window_size_for_preset(window);
         match self.app.update_preset_from_current(id, scope, win_size) {
             Ok(Some(wb)) => {
+                WindowManager::profile_imports(cx).saved(&[PortableProfileFile::Presets]);
                 self.apply_workbench_changes(wb, None, cx);
                 self.show_toast(p_str::updated_toast(loc, &existing.name), cx);
             }
@@ -1284,7 +1307,9 @@ impl WindowShell {
         self.reconcile_shortcut_edits(false, cx);
         self.refresh_dynamic_bindings(cx);
         let win_size = self.current_window_size_for_preset(window.as_deref());
-        let Some(outcome) = self.app.reconcile_plugin_presets(win_size, Instant::now()) else {
+        let Some(outcome) =
+            self.with_font_sync(|app| app.reconcile_plugin_presets(win_size, Instant::now()))
+        else {
             return;
         };
         let loc = self.ui_locale();

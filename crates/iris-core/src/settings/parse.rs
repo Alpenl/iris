@@ -1,11 +1,13 @@
 //! Parsing, validation, and sanitization helpers for `settings.conf`.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::fs_util;
 
-use super::FIELDS;
 use super::types::{ConfEnum, MAX_SUB_FONT_LEN, UiSize};
+use super::{FIELDS, Field, Settings};
 
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
@@ -13,22 +15,6 @@ pub(super) const WINDOW_POS: std::ops::RangeInclusive<f32> = -16384. ..=16384.;
 /// Bound settings reads before allocating so a replaced or damaged file cannot
 /// force an unbounded allocation during startup or a later save.
 pub(crate) const MAX_SETTINGS_FILE_BYTES: usize = 2 << 20;
-
-pub(super) fn validate_conf_text(text: &str) -> Result<(), String> {
-    for (idx, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, _)) = line.split_once('=') else {
-            return Err(format!("第 {} 行缺少 '=' 分隔符", idx + 1));
-        };
-        if k.trim().is_empty() {
-            return Err(format!("第 {} 行缺少配置键名", idx + 1));
-        }
-    }
-    Ok(())
-}
 
 fn is_valid_unknown_key(key: &str) -> bool {
     !key.is_empty()
@@ -38,19 +24,17 @@ fn is_valid_unknown_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub(super) fn read_conf(path: &Path) -> std::io::Result<String> {
-    match fs_util::retry_sharing_violation(|| {
-        fs_util::read_regular_utf8_bounded(path, MAX_SETTINGS_FILE_BYTES)
-    }) {
-        Ok(Some(text)) => Ok(text),
-        Ok(None) => Ok(String::new()),
-        Err(error) => Err(error),
-    }
+pub(super) fn read_conf(path: &Path) -> std::io::Result<(String, Option<fs_util::FileStamp>)> {
+    let (text, original) = fs_util::retry_sharing_violation(|| {
+        fs_util::read_stamped_utf8_bounded(path, MAX_SETTINGS_FILE_BYTES)
+    })?
+    .unzip();
+    Ok((text.unwrap_or_default(), original))
 }
 
 /// Spaces after '=' separate the key from the value. A trailing space can
 /// belong to an actual filename, so let path validation see it.
-pub(super) fn conf_value<'a>(key: &str, raw: &'a str) -> &'a str {
+fn conf_value<'a>(key: &str, raw: &'a str) -> &'a str {
     if key == "screenshot_dir" {
         raw.trim_start()
     } else {
@@ -58,52 +42,74 @@ pub(super) fn conf_value<'a>(key: &str, raw: &'a str) -> &'a str {
     }
 }
 
-/// Collect borrowed entries from syntactically validated text. Never silently
-/// truncate future data when an older build saves an unrelated preference.
-pub(super) fn preserved_unknown_entries(text: &str) -> Result<Vec<(&str, &str)>, &'static str> {
+/// Syntax errors reject the whole document. Lossy rewrites are blocked separately
+/// so that readable settings, including privacy options after a bad key, stay active.
+pub(super) struct Document<'a> {
+    pub settings: Option<Settings>,
+    pub unknown: Result<Vec<(&'a str, &'a str)>, &'static str>,
+}
+
+pub(super) fn document(text: &str) -> Result<Document<'_>, String> {
+    static INDEX: LazyLock<HashMap<&str, &Field>> =
+        LazyLock::new(|| FIELDS.iter().map(|field| (field.key, field)).collect());
     const MAX_UNKNOWN_ENTRIES: usize = 256;
-    const MAX_UNKNOWN_VALUE_BYTES: usize = 4096;
+    let mut settings = None;
+    let mut slots = HashMap::new();
     let mut entries: Vec<(&str, &str)> = Vec::new();
     let mut ui_size = None;
-    for line in text.lines() {
-        let line = line.trim_start();
+    let mut blocked = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((raw_k, raw_v)) = line.split_once('=') else {
-            continue;
+        let Some((key, raw_value)) = line.split_once('=') else {
+            return Err(format!("第 {} 行缺少 '=' 分隔符", idx + 1));
         };
-        let key = raw_k.trim();
-        let value = conf_value(key, raw_v);
-        if key == "screenshot_dir" && !super::Settings::valid_screenshot_dir(value) {
-            return Err("cannot preserve an invalid screenshot directory");
+        let key = key.trim_end();
+        if key.is_empty() {
+            return Err(format!("第 {} 行缺少配置键名", idx + 1));
         }
-        if matches!(
-            key,
-            "privacy_mode" | "telemetry_enabled" | "telemetry_errors"
-        ) && parse_bool(value).is_none()
-        {
-            // A malformed opt-out must never be silently replaced by the default.
-            return Err("cannot preserve an invalid privacy preference");
-        }
-        if key == "ui_size" {
-            ui_size = Some(value);
-            continue;
-        }
-        if FIELDS.iter().any(|field| field.key == key) {
-            continue;
-        }
-        if !is_valid_unknown_key(key) {
-            return Err("cannot preserve an unsupported settings key");
-        }
-        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
-            *slot = value;
-        } else if entries.len() == MAX_UNKNOWN_ENTRIES {
-            return Err("too many unknown settings to preserve");
-        } else {
-            entries.push((key, value));
+        let value = conf_value(key, raw_value);
+        if let Some(field) = INDEX.get(key) {
+            (field.load)(settings.get_or_insert_with(Settings::default), value);
+            match key {
+                "screenshot_dir" if !Settings::valid_screenshot_dir(value) => {
+                    blocked.get_or_insert("cannot preserve an invalid screenshot directory");
+                }
+                "privacy_mode" | "telemetry_enabled" | "telemetry_errors"
+                    if parse_bool(value).is_none() =>
+                {
+                    blocked.get_or_insert("cannot preserve an invalid privacy preference");
+                }
+                "ui_size" => ui_size = Some(value),
+                _ => {}
+            }
+        } else if blocked.is_none() {
+            if !is_valid_unknown_key(key) {
+                blocked = Some("cannot preserve an unsupported settings key");
+            } else if let Some(&i) = slots.get(key) {
+                entries[i] = (key, value);
+            } else if entries.len() == MAX_UNKNOWN_ENTRIES {
+                blocked = Some("too many unknown settings to preserve");
+            } else {
+                slots.insert(key, entries.len());
+                entries.push((key, value));
+            }
         }
     }
+    let unknown = match blocked {
+        Some(error) => Err(error),
+        None => preserved_entries(entries, ui_size),
+    };
+    Ok(Document { settings, unknown })
+}
+
+fn preserved_entries<'a>(
+    entries: Vec<(&'a str, &'a str)>,
+    ui_size: Option<&str>,
+) -> Result<Vec<(&'a str, &'a str)>, &'static str> {
+    const MAX_UNKNOWN_VALUE_BYTES: usize = 4096;
     // Only the last value of a repeated key is effective, even at capacity.
     if ui_size.is_some_and(|v| UiSize::from_conf(v).is_none()) {
         return Err("cannot preserve an unsupported interface size");

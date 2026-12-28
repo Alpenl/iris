@@ -2,6 +2,7 @@
 //! and grouped capability audit summary for installed plugins.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use iris_api::UiThemeSpec;
 use iris_api::v2::{Capability, Manifest};
@@ -278,7 +279,7 @@ pub struct CapabilityAuditGroup {
 /// Read-only community directory browse/filter state owned by [`PluginController`].
 #[derive(Clone, Debug, Default)]
 pub struct PluginDirectoryState {
-    pub registry: Option<PluginRegistry>,
+    pub registry: Option<Arc<PluginRegistry>>,
     pub loading: bool,
     pub last_error: Option<String>,
     pub category_filter: Option<RegistryKind>,
@@ -518,12 +519,10 @@ impl PluginController {
         entry_id: &str,
         host_version: &str,
     ) -> Result<PluginBatchOutcome, String> {
-        let entry = self
-            .directory
-            .registry
+        let registry = self.directory.registry.clone();
+        let entry = registry
             .as_ref()
             .and_then(|reg| reg.entries.iter().find(|e| e.id == entry_id))
-            .cloned()
             .ok_or_else(|| {
                 self.locale
                     .pick("未在目录中找到该插件条目", "Directory entry not found")
@@ -577,6 +576,7 @@ mod tests {
         .unwrap();
         let state = |i: &PluginInfo| dependency_status(&dep, Some(i));
         let mut plugin = PluginInfo {
+            activation: Default::default(),
             id:"vendor.notes".into(),enabled:false,status:PluginStatus::Disabled,
             runtime_state:RuntimeState::Disabled,runtime_auto_paused:false,
             installed:Some(serde_json::from_value(json!({
@@ -742,26 +742,24 @@ mod tests {
         let (mut ctrl, _wake) =
             super::PluginController::open_window(host, &[], "graphite", Instant::now());
         ctrl.set_locale(super::UiLocale::En);
-        ctrl.directory.registry = Some(PluginRegistry {
-            schema_version: 2,
-            updated_at: None,
-            entries: vec![RegistryEntry {
-                id: "example.future".into(),
-                name: "Future".into(),
-                name_en: None,
-                summary: "Needs newer host".into(),
-                summary_en: None,
-                kind: RegistryKind::Tool,
-                github_spec: "iris-plugins/iris-plugin-future".into(),
-                author: None,
-                tags: Vec::new(),
-                homepage: None,
-                min_iris_version: None,
-                api_version: Some("9.0.0".into()),
-                dependencies: vec![],
-                permissions_hint: Vec::new(),
-            }],
-        });
+        let mut registry = sample_registry();
+        registry.updated_at = None;
+        registry.entries.truncate(1);
+        let entry = &mut registry.entries[0];
+        entry.id = "example.future".into();
+        entry.kind = RegistryKind::Tool;
+        ctrl.directory.registry = Some(Arc::new(registry));
+        ctrl.set_plugin_directory_category(Some(RegistryKind::Tool));
+        let mut mirror = ctrl.export_github_mirror();
+        let revised = mirror.directory_registry.as_mut().unwrap();
+        Arc::make_mut(revised).entries[0].api_version = Some("9.0.0".into());
+        assert!(ctrl.apply_github_mirror(&mirror));
+        assert!(!ctrl.apply_github_mirror(&mirror));
+        assert_eq!(ctrl.filtered_directory_entries("").len(), 1);
+        assert_eq!(
+            ctrl.plugin_directory().category_filter,
+            Some(RegistryKind::Tool)
+        );
 
         let err = ctrl
             .install_registry_entry("example.future", "0.0.25")
@@ -797,6 +795,7 @@ mod tests {
             }))
             .expect("valid Manifest fixture");
             PluginInfo {
+                activation: Default::default(),
                 id: id.into(),
                 enabled: true,
                 status: PluginStatus::Ready,
@@ -883,6 +882,7 @@ mod tests {
             }
             let manifest: Manifest = serde_json::from_value(m_val).expect("valid Manifest");
             PluginInfo {
+                activation: Default::default(),
                 id: id.into(),
                 enabled,
                 status: PluginStatus::Ready,

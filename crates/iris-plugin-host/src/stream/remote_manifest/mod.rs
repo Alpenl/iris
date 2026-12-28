@@ -35,9 +35,7 @@ pub(crate) fn convert_fetched(
     fetched: Fetched,
     cancel: &HttpCancel,
 ) -> Result<Converted, ErrorCode> {
-    if cancel.is_cancelled() {
-        return Err(ErrorCode::Cancelled);
-    }
+    crate::check_cancelled(cancel)?;
     let _scratch = factory
         .ledger()
         .reserve(factory.owner(), &[(Resource::HostBytes, 32 << 20)])?;
