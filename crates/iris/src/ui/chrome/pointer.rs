@@ -17,11 +17,12 @@ use super::{
     DirectoryZone, WINDOWED_EDGE_HOVER_DWELL, finish_directory_hover_dwell, pointer_distance,
     should_wake_chrome, should_wake_cursor, step_directory_hover,
 };
+use crate::assets::Icon;
 use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::ellipsis_text;
-use crate::ui::kit::text_label;
+use crate::ui::kit::{Button, IconSize, icon};
 use crate::ui::state::ActivePointerDrag;
 use crate::ui::views::model_listener;
 
@@ -32,15 +33,12 @@ fn render_feedback_pill(
     model: &Entity<WindowShell>,
     id: &'static str,
     msg: SharedString,
-    is_toast: bool,
+    toast: Option<u64>,
     is_error: bool,
     loc: iris_core::locale::UiLocale,
     mono_font: SharedString,
     t: ThemeTokens,
 ) -> AnyElement {
-    let dot_color = if is_error { t.danger } else { t.accent };
-    let border_color = if is_error { t.danger } else { t.line };
-    let copy_msg = (is_toast && is_error).then(|| msg.to_string());
     let pill = div()
         .id(id)
         .max_w_full()
@@ -54,22 +52,21 @@ fn render_feedback_pill(
         .rounded(t.radius_lg)
         .bg(t.overlay)
         .border_1()
-        .border_color(border_color)
-        .when(is_toast, |d| {
-            d.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    if let Some(copy_text) = copy_msg.as_ref() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        let loc = this.ui_locale();
-                        this.show_toast(feedback::error_copied(loc), cx);
-                    } else {
-                        this.chrome.feedback.dismiss_toast();
-                        this.notify_ui(cx);
-                    }
-                }))
+        .border_color(t.line)
+        .when_some(toast, |d, seq| {
+            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(!is_error, |d| {
+                    d.cursor_pointer()
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            if this.chrome.feedback.clear_toast_if_seq(seq) {
+                                this.notify_ui(cx);
+                            }
+                        }))
+                })
         })
-        .child(div().flex_none().size(px(6.)).bg(dot_color))
+        .when(is_error, |d| {
+            d.child(icon(Icon::Info, IconSize::Sm, t.danger, t))
+        })
         .child(
             ellipsis_text(msg)
                 .flex_1()
@@ -77,12 +74,26 @@ fn render_feedback_pill(
                 .text_size(t.text_md)
                 .text_color(t.text),
         )
-        .when(is_error, |d| {
-            d.child(
-                text_label(loc.pick("点击复制", "Click to copy"), t.text_xs, t.text_dim)
-                    .flex_none()
-                    .whitespace_nowrap(),
-            )
+        .when_some(toast.filter(|_| is_error), |d, seq| {
+            let copy = loc.pick("复制详情", "Copy Details");
+            d.child(div().w(px(1.)).h(t.control_h_sm).bg(t.line_strong))
+                .child(
+                    Button::ghost(("feedback-copy", seq), t)
+                        .aria_label(copy)
+                        .stop_mouse_down(MouseButton::Left)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(t.text_sm)
+                        .text_color(t.text_muted)
+                        .child(copy)
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            let Some(details) = this.chrome.feedback.details_for(seq) else {
+                                return;
+                            };
+                            cx.write_to_clipboard(ClipboardItem::new_string(details.to_owned()));
+                            this.show_toast(feedback::error_copied(this.ui_locale()), cx);
+                        })),
+                )
         });
     div()
         .max_w(px(560.))
@@ -107,7 +118,7 @@ pub(in crate::ui) fn render_toast_overlay(
         model,
         "settings-toast-pill",
         msg,
-        is_toast,
+        is_toast.then_some(m.chrome.feedback.toast_seq),
         is_error,
         loc,
         mono_font,
@@ -127,7 +138,7 @@ pub(in crate::ui) fn render_toast_overlay(
 }
 
 /// Renders independent feedback layers:
-/// 1) Persistent status pill (`缓冲中…` / `加载中…`) that never gets clobbered by transient OSD.
+/// 1) Persistent status pill (`缓冲中` / `正在打开`) that never gets clobbered by transient OSD.
 /// 2) Transient OSD / Toast banner anchored according to `OsdAnchor`, with error-toast click-to-copy.
 pub(in crate::ui) fn render_top_pill(
     model: &Entity<WindowShell>,
@@ -143,19 +154,25 @@ pub(in crate::ui) fn render_top_pill(
         .feedback
         .active_toast()
         .or_else(|| {
-            m.playback().temporary_speed_boost_rate().map(|rate| {
-                (
-                    SharedString::from(crate::ui::strings::chrome::temp_speed_boost_hud(loc, rate)),
-                    false,
-                    false,
-                )
-            })
+            m.playback()
+                .temporary_speed_boost_rate()
+                .map(|rate| (SharedString::from(rate.label()), false, false))
         })
-        .or_else(|| m.chrome.feedback.active_osd());
+        .or_else(|| m.chrome.feedback.active_osd())
+        .or_else(|| {
+            m.photo_transfer.exporting().then(|| {
+                let status = if m.photo_transfer.export_cancelling() {
+                    feedback::cancelling_copy(loc)
+                } else {
+                    feedback::copying_photos(loc)
+                };
+                (status.into(), false, false)
+            })
+        });
     let status_msg = if m.playback_view().state().buffering {
-        Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
+        Some(SharedString::from(loc.pick("缓冲中", "Buffering")))
     } else if m.playback().loading_visible() {
-        Some(SharedString::from(loc.pick("加载中…", "Loading…")))
+        Some(SharedString::from(loc.pick("正在打开", "Opening")))
     } else {
         None
     };
@@ -208,7 +225,7 @@ pub(in crate::ui) fn render_top_pill(
             model,
             "top-feedback-pill",
             msg,
-            is_toast,
+            is_toast.then_some(m.chrome.feedback.toast_seq),
             is_error,
             loc,
             mono_font.clone(),
@@ -272,7 +289,6 @@ pub(in crate::ui) fn render_top_pill(
             .bg(t.overlay)
             .border_1()
             .border_color(t.line)
-            .child(div().flex_none().size(px(6.)).bg(t.accent))
             .child(
                 div()
                     .whitespace_nowrap()

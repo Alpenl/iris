@@ -10,7 +10,7 @@ use iris_core::player::AudioDevice;
 pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMode) -> &'static str {
     match mode {
         SidebarMode::Playlist => locale.pick("播放列表", "Playlist"),
-        SidebarMode::Browse => locale.pick("浏览", "Browse"),
+        SidebarMode::Browse => locale.pick("文件", "Files"),
     }
 }
 
@@ -65,17 +65,17 @@ pub(in crate::ui) fn pin_toggle_label(
 ) -> &'static str {
     use iris_core::settings::AlwaysOnTopMode;
     match mode {
-        AlwaysOnTopMode::Never => locale.pick("开启始终置顶", "Enable Always on Top"),
-        AlwaysOnTopMode::Always => locale.pick("关闭始终置顶", "Disable Always on Top"),
-        AlwaysOnTopMode::WhilePlaying => locale.pick("切为始终置顶", "Switch to Always on Top"),
+        AlwaysOnTopMode::Never => locale.pick("置顶", "Pin Window"),
+        AlwaysOnTopMode::Always => locale.pick("取消置顶", "Unpin Window"),
+        AlwaysOnTopMode::WhilePlaying => locale.pick("一直置顶", "Always Pin Window"),
     }
 }
 
 pub(in crate::ui) const fn frame_toggle_label(locale: UiLocale, frameless: bool) -> &'static str {
     if frameless {
-        locale.pick("恢复标准窗口", "Standard Window")
+        locale.pick("退出无边框", "Exit Frameless")
     } else {
-        locale.pick("无边框窗口", "Frameless Window")
+        locale.pick("无边框", "Frameless")
     }
 }
 
@@ -165,17 +165,6 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
     }
 }
 
-pub(in crate::ui) fn temp_speed_boost_hud(
-    locale: UiLocale,
-    rate: iris_core::settings::HoldSpeedBoostRate,
-) -> String {
-    format!(
-        "{} · {}",
-        locale.pick("临时倍速", "Speed Boost"),
-        rate.label()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use iris_api::v2::Capability;
@@ -193,14 +182,9 @@ mod tests {
 
         for playing in [true, false] {
             for (mode, next, zh, en) in [
-                (Never, Always, "开启始终置顶", "Enable Always on Top"),
-                (
-                    WhilePlaying,
-                    Always,
-                    "切为始终置顶",
-                    "Switch to Always on Top",
-                ),
-                (Always, Never, "关闭始终置顶", "Disable Always on Top"),
+                (Never, Always, "置顶", "Pin Window"),
+                (WhilePlaying, Always, "一直置顶", "Always Pin Window"),
+                (Always, Never, "取消置顶", "Unpin Window"),
             ] {
                 let settings = Settings {
                     always_on_top_mode: mode,

@@ -224,6 +224,7 @@ actions!(
         HideApp,
         CloseWindow,
         MinimizeWindow,
+        OpenNotes,
         ZoomWindow,
         SaveMarkdown,
         FindMarkdown,
@@ -749,7 +750,7 @@ impl WindowShell {
 
     /// Dormant commands remain wakeable. A disabled or replaced installation
     /// must not receive input accepted for a previous one.
-    pub(super) fn live_command_owner(&self, plugin_id: &str, command_id: &str) -> Option<&str> {
+    fn live_plugin(&self, plugin_id: &str) -> Option<(&iris_plugin_host::PluginInfo, &str)> {
         if self.plugins().is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
             return None;
         }
@@ -763,12 +764,22 @@ impl WindowShell {
         } else {
             info.installed.as_ref()?
         };
+        Some((info, installation.installation_id.as_str()))
+    }
+
+    pub(super) fn live_plugin_installation(&self, plugin_id: &str) -> Option<&str> {
+        self.live_plugin(plugin_id)
+            .map(|(_, installation)| installation)
+    }
+
+    pub(super) fn live_command_owner(&self, plugin_id: &str, command_id: &str) -> Option<&str> {
+        let (info, installation) = self.live_plugin(plugin_id)?;
         info.manifest
             .as_ref()?
             .commands
             .iter()
             .any(|cmd| cmd.id == command_id)
-            .then_some(installation.installation_id.as_str())
+            .then_some(installation)
     }
 
     pub(super) fn menu_plugin_command(
@@ -965,6 +976,13 @@ pub(super) fn bind_window_actions(
                 this.minimize_window(window, cx);
             },
         ))
+        .on_action(model_listener(model, |this, _: &OpenNotes, window, cx| {
+            if this.can_open_host_modal() {
+                this.overlays.close_menus();
+                this.open_notes(false, cx);
+                this.reconcile_input_focus(window, cx);
+            }
+        }))
         .on_action(|_: &ZoomWindow, window, _| platform::toggle_maximize(window))
 }
 
@@ -1042,31 +1060,35 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
 
     menus.push(Menu::new(locale.pick("播放", "Playback")).items([
         MenuItem::action(action_title(locale, "toggle_pause"), TogglePause),
-        MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
+        MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
+        MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
+        MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "next_highlight"), NextHighlight),
+        MenuItem::action(action_title(locale, "play_highlights"), PlayHighlights),
+        MenuItem::action(action_title(locale, "note_highlight"), NoteHighlight),
+        MenuItem::separator(),
         MenuItem::action(action_title(locale, "toggle_loop"), ToggleLoop),
         MenuItem::action(
             action_title(locale, "cycle_playback_mode"),
             CyclePlaybackMode,
         ),
-        MenuItem::separator(),
-        MenuItem::action(action_title(locale, "prev_chapter"), PrevChapter),
-        MenuItem::action(action_title(locale, "next_highlight"), NextHighlight),
-        MenuItem::action(action_title(locale, "play_highlights"), PlayHighlights),
-        MenuItem::action(action_title(locale, "note_highlight"), NoteHighlight),
-        MenuItem::action(action_title(locale, "next_chapter"), NextChapter),
-        MenuItem::separator(),
-        MenuItem::action(action_title(locale, "open_prev"), OpenPreviousMedia),
-        MenuItem::action(action_title(locale, "open_next"), OpenNextMedia),
+        MenuItem::action(action_title(locale, "toggle_mute"), ToggleMute),
     ]));
 
     let mut view_items = vec![
-        MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
-        MenuItem::action(action_title(locale, "cycle_preset"), CyclePreset),
-        MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
-        MenuItem::separator(),
         MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),
+        MenuItem::action(locale.pick("笔记", "Notes"), OpenNotes),
         MenuItem::action(chrome::media_info_label(locale), ToggleInfo),
         MenuItem::action(action_title(locale, "toggle_stats_hud"), ToggleStatsHud),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "cycle_aspect"), CycleAspect),
+        MenuItem::action(action_title(locale, "cycle_preset"), CyclePreset),
+        MenuItem::separator(),
+        MenuItem::action(action_title(locale, "open_palette"), OpenCommandPalette),
+        MenuItem::action(chrome::reset_appearance_label(locale), ResetAppearance),
     ];
     if !platform::IS_MACOS {
         view_items.push(MenuItem::action(
@@ -1077,12 +1099,6 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
             action_title(locale, "toggle_window_frame"),
             ToggleWindowFrame,
         ));
-    }
-    view_items.push(MenuItem::action(
-        action_title(locale, "cycle_aspect"),
-        CycleAspect,
-    ));
-    if !platform::IS_MACOS {
         view_items.push(MenuItem::separator());
         view_items.push(MenuItem::action(
             action_title(locale, "toggle_fullscreen"),

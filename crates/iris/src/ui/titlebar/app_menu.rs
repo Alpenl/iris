@@ -9,7 +9,7 @@ use iris_core::locale::UiLocale;
 use super::super::WindowShell;
 use super::super::kit::list_row::with_kb_focus_ring;
 use super::super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
-use super::super::kit::stable_element_id;
+use super::super::kit::{IconSize, icon, stable_element_id};
 use super::super::nav::MenuKey;
 use super::super::state::{AppMenuState, SettingsTab};
 use super::super::strings::{actions::action_title, chrome, settings::workspace as s_ws};
@@ -17,12 +17,17 @@ use super::super::views::model_listener;
 use super::COMPACT_GAP;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
+use gpui::prelude::FluentBuilder;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AppMenuAction {
     Dispatch(&'static str),
-    SettingsTab(SettingsTab),
-    SelectWorkbench { plugin_id: String, name: String },
+    ManagePlugins,
+    SelectWorkbench {
+        plugin_id: String,
+        name: String,
+        installation: String,
+    },
 }
 
 struct AppMenuRowSpec {
@@ -30,7 +35,7 @@ struct AppMenuRowSpec {
     glyph: Icon,
     label: SharedString,
     shortcut: Option<SharedString>,
-    active_accent: bool,
+    checked: bool,
 }
 
 const LEADING_MENU_ITEMS: &[Option<AppMenuAction>] = &[
@@ -43,11 +48,11 @@ const LEADING_MENU_ITEMS: &[Option<AppMenuAction>] = &[
 
 const TRAILING_MENU_ITEMS: &[Option<AppMenuAction>] = &[
     None,
-    Some(AppMenuAction::Dispatch("open_palette")),
+    Some(AppMenuAction::Dispatch("toggle_always_on_top")),
+    Some(AppMenuAction::Dispatch("toggle_window_frame")),
     Some(AppMenuAction::Dispatch("toggle_privacy_mode")),
-    Some(AppMenuAction::SettingsTab(SettingsTab::Shortcuts)),
-    Some(AppMenuAction::Dispatch("reset_appearance")),
     None,
+    Some(AppMenuAction::Dispatch("open_palette")),
     Some(AppMenuAction::Dispatch("open_settings")),
     Some(AppMenuAction::Dispatch("quit")),
 ];
@@ -57,7 +62,7 @@ fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
     if m.app.is_safe_mode() {
         items.extend([
             None,
-            Some(AppMenuAction::SettingsTab(SettingsTab::Plugins)),
+            Some(AppMenuAction::ManagePlugins),
             Some(AppMenuAction::Dispatch("relaunch_normal_mode")),
         ]);
     } else {
@@ -66,7 +71,11 @@ fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
         if !workbenches.is_empty() || active_workbench {
             items.push(None);
             for (plugin_id, name, _) in workbenches {
+                let Some(installation) = m.live_plugin_installation(plugin_id) else {
+                    continue;
+                };
                 items.push(Some(AppMenuAction::SelectWorkbench {
+                    installation: installation.to_owned(),
                     plugin_id: plugin_id.to_owned(),
                     name: name.to_owned(),
                 }));
@@ -84,13 +93,13 @@ fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
 fn app_menu_action_id(action: &AppMenuAction) -> String {
     match action {
         AppMenuAction::Dispatch(id) => (*id).to_owned(),
-        AppMenuAction::SettingsTab(tab) => format!("settings:{tab:?}"),
-        AppMenuAction::SelectWorkbench { plugin_id, .. } => format!("workbench:{plugin_id}"),
+        AppMenuAction::ManagePlugins => "manage-plugins".into(),
+        AppMenuAction::SelectWorkbench {
+            plugin_id,
+            installation,
+            ..
+        } => format!("workbench:{plugin_id}:{installation}"),
     }
-}
-
-fn app_menu_workbench_element_id(plugin_id: &str) -> ElementId {
-    stable_element_id("app-menu-workbench", plugin_id)
 }
 
 fn app_menu_selected_index(layout: &[Option<AppMenuAction>], menu: &AppMenuState) -> Option<usize> {
@@ -138,6 +147,14 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.app_menu_visible()
+            || !app_menu_layout(self)
+                .iter()
+                .flatten()
+                .any(|live| live == &action)
+        {
+            return;
+        }
         self.overlays.close_app_menu();
         self.reconcile_dock_hover(window, cx);
         self.wake_cursor(cx);
@@ -146,8 +163,8 @@ impl WindowShell {
             AppMenuAction::Dispatch(id) => {
                 self.dispatch_action_id(id, window, cx);
             }
-            AppMenuAction::SettingsTab(tab) => {
-                self.open_settings_tab(Some(tab), Some(window), cx);
+            AppMenuAction::ManagePlugins => {
+                self.open_settings_tab(Some(SettingsTab::Plugins), Some(window), cx);
                 self.notify_ui(cx);
             }
             AppMenuAction::SelectWorkbench { plugin_id, .. } => {
@@ -204,13 +221,13 @@ fn app_menu_row_spec(
     active_wb_plugin: Option<&str>,
     loc: UiLocale,
 ) -> AppMenuRowSpec {
-    let row = |id: &'static str, glyph, label: &'static str, hint: Option<&str>, active_accent| {
+    let row = |id: &'static str, glyph, label: &'static str, hint: Option<&str>, checked| {
         AppMenuRowSpec {
             id: id.into(),
             glyph,
             label: label.into(),
             shortcut: hint.and_then(|h| m.key_hint(h)),
-            active_accent,
+            checked,
         }
     };
     match action {
@@ -218,12 +235,8 @@ fn app_menu_row_spec(
             let on = m.settings().privacy_mode;
             row(
                 "app-menu-privacy-mode",
-                if on { Icon::Check } else { Icon::Info },
-                if on {
-                    loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
-                } else {
-                    loc.pick("隐私模式", "Privacy Mode")
-                },
+                Icon::Info,
+                loc.pick("隐私模式", "Privacy Mode"),
                 Some("toggle_privacy_mode"),
                 on,
             )
@@ -263,14 +276,14 @@ fn app_menu_row_spec(
                     Icon::Refresh,
                     s_ws::safe_mode_relaunch_normal_btn(loc),
                     false,
-                    true,
+                    false,
                 ),
                 "exit_custom_workbench" => (
                     "app-menu-exit-workbench",
                     Icon::Close,
-                    loc.pick("退出工作台", "Exit Workbench"),
+                    loc.pick("换回 Iris 界面", "Return to Iris"),
                     false,
-                    true,
+                    false,
                 ),
                 "open_palette" => (
                     "app-menu-palette",
@@ -279,12 +292,19 @@ fn app_menu_row_spec(
                     true,
                     false,
                 ),
-                "reset_appearance" => (
-                    "app-menu-reset-appearance",
-                    Icon::Refresh,
-                    chrome::reset_appearance_label(loc),
+                "toggle_always_on_top" => (
+                    "app-menu-pin",
+                    Icon::Pin,
+                    action_title(loc, id),
                     true,
-                    false,
+                    m.settings().always_on_top_mode == iris_core::settings::AlwaysOnTopMode::Always,
+                ),
+                "toggle_window_frame" => (
+                    "app-menu-frame",
+                    Icon::Frameless,
+                    action_title(loc, id),
+                    true,
+                    m.settings().window_frame == iris_core::settings::WindowFrame::Frameless,
                 ),
                 "open_settings" => (
                     "app-menu-settings",
@@ -293,42 +313,36 @@ fn app_menu_row_spec(
                     true,
                     false,
                 ),
-                _ => (
+                "quit" => (
                     "app-menu-quit",
                     Icon::Close,
                     action_title(loc, "quit"),
                     true,
                     false,
                 ),
+                _ => unreachable!("unregistered application menu item"),
             };
             row(elem_id, glyph, label, show_hint.then_some(*id), accent)
         }
-        AppMenuAction::SettingsTab(SettingsTab::Plugins) => row(
+        AppMenuAction::ManagePlugins => row(
             "app-menu-manage-plugins",
             Icon::Puzzle,
             s_ws::safe_mode_manage_plugins_btn(loc),
             None,
             false,
         ),
-        AppMenuAction::SettingsTab(_) => row(
-            "app-menu-shortcuts",
-            Icon::Sliders,
-            loc.pick("快捷键设置…", "Keyboard Shortcuts…"),
-            None,
-            false,
-        ),
-        AppMenuAction::SelectWorkbench { plugin_id, name } => {
+        AppMenuAction::SelectWorkbench {
+            plugin_id,
+            name,
+            installation,
+        } => {
             let is_active = active_wb_plugin == Some(plugin_id.as_str());
-            let label = match loc {
-                UiLocale::ZhHans => format!("工作台：{name}"),
-                UiLocale::En => format!("Workbench: {name}"),
-            };
             AppMenuRowSpec {
-                id: app_menu_workbench_element_id(plugin_id),
-                glyph: if is_active { Icon::Check } else { Icon::Puzzle },
-                label: label.into(),
+                id: stable_element_id("app-menu-workbench", (plugin_id, installation)),
+                glyph: Icon::Puzzle,
+                label: name.clone().into(),
                 shortcut: None,
-                active_accent: is_active,
+                checked: is_active,
             }
         }
     }
@@ -372,10 +386,13 @@ pub(in crate::ui) fn render_app_menu(
                     Some(spec.glyph),
                     spec.label,
                     spec.shortcut,
-                    spec.active_accent,
+                    false,
                     t,
                     cx,
-                ),
+                )
+                .when(spec.checked, |row| {
+                    row.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                }),
                 focused_idx == Some(idx),
                 t,
             )
@@ -423,6 +440,15 @@ mod tests {
                 "duplicate app menu action id: {id}"
             );
         }
+        for id in [
+            "toggle_always_on_top",
+            "toggle_window_frame",
+            "toggle_privacy_mode",
+            "open_palette",
+        ] {
+            assert!(seen.contains(id));
+        }
+        assert!(!seen.contains("reset_appearance"));
     }
 
     #[test]
@@ -430,6 +456,7 @@ mod tests {
         let selected = AppMenuAction::SelectWorkbench {
             plugin_id: "demo.workbench".into(),
             name: "Demo".into(),
+            installation: "original".into(),
         };
         let menu = AppMenuState {
             index: Some(2),
@@ -449,6 +476,13 @@ mod tests {
             Some(selected.clone()),
         ];
         assert_eq!(app_menu_selected_index(&after_insert, &menu), Some(3));
+
+        let replaced = vec![Some(AppMenuAction::SelectWorkbench {
+            plugin_id: "demo.workbench".into(),
+            name: "Demo".into(),
+            installation: "replacement".into(),
+        })];
+        assert_eq!(app_menu_selected_index(&replaced, &menu), None);
 
         let after_remove = vec![Some(AppMenuAction::Dispatch("new_window")), None];
         assert_eq!(app_menu_selected_index(&after_remove, &menu), None);

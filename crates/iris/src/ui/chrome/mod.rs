@@ -727,6 +727,7 @@ impl LayoutProbes {
 pub(in crate::ui) struct FeedbackState {
     toast: Option<SharedString>,
     toast_is_error: bool,
+    error_details: Option<SharedString>,
     toast_seq: u64,
     toast_for_media: bool,
     osd: Option<SharedString>,
@@ -736,6 +737,7 @@ pub(in crate::ui) struct FeedbackState {
 impl FeedbackState {
     pub(super) fn set_toast(&mut self, msg: SharedString, is_error: bool) -> u64 {
         self.toast_for_media = false;
+        self.error_details = None;
         self.toast = Some(msg);
         self.toast_is_error = is_error;
         self.toast_seq = self.toast_seq.wrapping_add(1);
@@ -745,11 +747,19 @@ impl FeedbackState {
     pub(super) fn clear_toast_if_seq(&mut self, seq: u64) -> bool {
         if self.toast_seq == seq {
             self.toast = None;
+            self.error_details = None;
             self.toast_is_error = false;
             true
         } else {
             false
         }
+    }
+
+    fn details_for(&self, seq: u64) -> Option<&str> {
+        if seq != self.toast_seq || !self.toast_is_error {
+            return None;
+        }
+        self.error_details.as_deref().or(self.toast.as_deref())
     }
 
     pub(super) fn dismiss_media_toast(&mut self) {
@@ -761,6 +771,7 @@ impl FeedbackState {
     pub(super) fn dismiss_toast(&mut self) {
         self.toast_for_media = false;
         self.toast = None;
+        self.error_details = None;
         self.toast_is_error = false;
         self.toast_seq = self.toast_seq.wrapping_add(1);
     }
@@ -2311,6 +2322,18 @@ impl WindowShell {
         self.push_toast(msg.into(), true, Duration::from_millis(3500), cx);
     }
 
+    pub(super) fn show_error_with_details(
+        &mut self,
+        title: &'static str,
+        details: String,
+        for_media: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_error_toast(title, cx);
+        self.chrome.feedback.error_details = Some(details.into());
+        self.chrome.feedback.toast_for_media = for_media;
+    }
+
     pub(super) fn show_media_toast(
         &mut self,
         msg: impl Into<SharedString>,
@@ -2382,11 +2405,11 @@ impl WindowShell {
         };
         self.apply_workbench_changes(wb, None, cx);
         let loc = self.ui_locale();
-        self.show_toast(
+        self.show_osd(
             if side == Side::Left {
-                loc.pick("侧栏移到左侧", "Sidebar moved to left")
+                loc.pick("侧栏在左", "Sidebar on left")
             } else {
-                loc.pick("侧栏移到右侧", "Sidebar moved to right")
+                loc.pick("侧栏在右", "Sidebar on right")
             },
             cx,
         );
@@ -3019,6 +3042,21 @@ mod tests {
             DirectoryHoverAction::None
         );
         assert!(!dwell.is_pending());
+    }
+
+    #[test]
+    fn error_copy_only_resolves_details_for_the_rendered_toast() {
+        let mut state = FeedbackState::default();
+        let first = state.set_toast("File unavailable".into(), true);
+        state.error_details = Some("Error -13".into());
+        assert_eq!(state.details_for(first), Some("Error -13"));
+        let second = state.set_toast("Try again".into(), true);
+        assert_eq!(state.details_for(first), None);
+        assert_eq!(state.details_for(second), Some("Try again"));
+        assert!(state.clear_toast_if_seq(second));
+        assert_eq!(state.details_for(second), None);
+        let info = state.set_toast("Saved".into(), false);
+        assert_eq!(state.details_for(info), None);
     }
 
     #[test]

@@ -12,25 +12,24 @@ use gpui::{
 use iris_app::sidebar_pages::{
     PlaylistEdit, PlaylistRowKey, PlaylistTarget, PlaylistView, PlaylistVirtualRow,
 };
-use iris_app::{ActiveSource, CatalogController};
+use iris_app::{ActiveSource, CatalogController, PluginController};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
-use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
+use iris_core::player::AspectMode;
+use iris_core::settings::WindowFrame;
 
 use super::WindowShell;
 use super::actions::MenuPluginCommand;
-use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
 use super::kit::{IconSize, ellipsis_text, hstack, icon, stable_element_id};
 use super::nav::MenuKey;
 use super::photo_transfer::CopyPhoto;
-use super::state::{ActiveOverlayLayer, PopoverKind};
+use super::state::ActiveOverlayLayer;
 use super::strings::actions::action_title;
-use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
 use crate::assets::Icon;
@@ -42,8 +41,10 @@ pub(super) use super::state::{ContextMenu, ContextTarget};
 #[derive(Clone, Debug, Hash)]
 enum ContextAction {
     Action(&'static str),
+    AspectMenu,
+    Back,
+    SetAspect(usize),
     Playlist(Box<PlaylistRowKey>, PlaylistEdit),
-    SetPlaybackMode(OnEof),
     CopyPhoto(CopyPhoto, u64),
     SetDesktopBackground(u64),
     TrashPhoto(u64),
@@ -52,9 +53,15 @@ enum ContextAction {
     AppendCatalogToQueue,
     QueueLocalFolder(PathBuf),
     OpenBookmark(PinnedBookmark),
-    OpenNotes(bool),
-    ToggleDirectory,
-    ToggleSidebarRowDensity,
+    OpenMediaNotes,
+    ToggleSidebarRowDensity(bool),
+    RemoveBookmark(PinnedBookmark),
+    PlayFolder {
+        uri: MediaUri,
+        title: String,
+        row: Option<Box<MediaUri>>,
+        view: Option<u64>,
+    },
     RevealLocal(PathBuf),
     PluginCommand(MenuPluginCommand),
     PluginSourceRefresh {
@@ -71,7 +78,6 @@ enum ContextAction {
         source_id: String,
         active: bool,
     },
-    OpenPresetsPopover,
     MinimizeWindow,
     ToggleMaximize,
     MediaOpen {
@@ -92,7 +98,7 @@ enum ContextAction {
         catalog_row: Option<Box<MediaUri>>,
         title: String,
         kind: Kind,
-        remove_revision: Option<u64>,
+        change: QueueChange,
     },
     MediaPinBookmark {
         uri: MediaUri,
@@ -102,6 +108,17 @@ enum ContextAction {
     MediaToggleFavorite(MediaUri),
     MediaResetProgress(MediaUri),
     CopyText(String),
+}
+
+#[derive(Clone, Debug, Hash)]
+enum QueueChange {
+    Add,
+    PlayNext(u64),
+    Remove(u64),
+}
+
+fn bookmark_confirm_key(bookmark: &PinnedBookmark) -> String {
+    format!("remove-bookmark-{}", super::kit::stable_ui_hash(bookmark))
 }
 
 impl ContextAction {
@@ -116,6 +133,7 @@ impl ContextAction {
 enum ContextEntry {
     Divider,
     Header(String),
+    Disabled(Icon, &'static str),
     Item {
         glyph: Option<Icon>,
         label: SharedString,
@@ -139,7 +157,13 @@ impl ContextEntry {
             label: label.into(),
             shortcut,
             active_accent,
-            checked: active_accent && matches!(action, ContextAction::SetPlaybackMode(_)),
+            checked: active_accent
+                && matches!(
+                    action,
+                    ContextAction::OpenBookmark(_)
+                        | ContextAction::ToggleSidebarRowDensity(_)
+                        | ContextAction::SetAspect(_)
+                ),
             action,
         }
     }
@@ -208,22 +232,78 @@ impl ContextEntry {
 
 impl ContextMenu {
     fn generation(&self, shell: &WindowShell) -> Option<u64> {
-        match self.target {
-            ContextTarget::Viewport => Some(shell.playback().load_generation()),
-            ContextTarget::SidebarFolder => Some(shell.catalog().dir_generation()),
+        let installation = match &self.target {
+            ContextTarget::PluginSource { plugin_id, .. }
+            | ContextTarget::Media {
+                uri: MediaUri::Plugin { plugin_id, .. },
+                ..
+            } => shell.live_plugin_installation(plugin_id),
+            ContextTarget::Playlist(key) => match key.uri() {
+                MediaUri::Plugin { plugin_id, .. } => shell.live_plugin_installation(plugin_id),
+                _ => None,
+            },
             _ => None,
-        }
+        };
+        Some(super::kit::stable_ui_hash((
+            shell.app.privacy_epoch(),
+            shell.playback().load_generation(),
+            shell.catalog().dir_generation(),
+            installation,
+        )))
     }
 
-    fn entries(&self, shell: &WindowShell, window: &Window, cx: &App) -> Vec<ContextEntry> {
-        build_context_entries(
+    fn entries(&self, shell: &WindowShell, window: &Window, _cx: &App) -> Vec<ContextEntry> {
+        let entries = build_context_entries(
             shell,
             &self.target,
-            cx.can_select_mixed_files_and_dirs(),
             crate::ui::state::is_window_maximized(window),
             window.scale_factor() as f64,
-        )
+        );
+        let parent = shell.overlays.context_submenu_parent.as_ref();
+        if let Some(index) = context_selected_index(&entries, parent, self.generation(shell))
+            && matches!(
+                entries[index],
+                ContextEntry::Item {
+                    action: ContextAction::AspectMenu,
+                    ..
+                }
+            )
+        {
+            return aspect_entries(shell.ui_locale(), shell.playback_view().state().aspect);
+        }
+        entries
     }
+}
+
+const ASPECT_MODES: [AspectMode; 5] = [
+    AspectMode::Original,
+    AspectMode::Ratio16x9,
+    AspectMode::Ratio4x3,
+    AspectMode::Ratio21x9,
+    AspectMode::FillCrop,
+];
+
+fn aspect_entries(loc: UiLocale, active: AspectMode) -> Vec<ContextEntry> {
+    let mut entries = vec![
+        ContextEntry::item(
+            None,
+            loc.pick("‹ 返回", "‹ Back"),
+            None,
+            false,
+            ContextAction::Back,
+        ),
+        ContextEntry::Divider,
+    ];
+    entries.extend(ASPECT_MODES.into_iter().enumerate().map(|(ix, mode)| {
+        ContextEntry::item(
+            None,
+            super::strings::chrome::aspect_label(loc, mode),
+            None,
+            mode == active,
+            ContextAction::SetAspect(ix),
+        )
+    }));
+    entries
 }
 
 fn context_selected_index(
@@ -256,6 +336,16 @@ pub(super) fn render_context_menu(
         .into_iter()
         .map(|entry| match entry {
             ContextEntry::Divider => menu_divider(t).into_any_element(),
+            ContextEntry::Disabled(glyph, label) => hstack(8.)
+                .h(t.row_h)
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .text_size(t.text_md)
+                .text_color(t.text_faint)
+                .child(icon(glyph, IconSize::Sm, t.text_faint, t))
+                .child(ellipsis_text(label))
+                .into_any_element(),
             ContextEntry::Header(name) => hstack(0.)
                 .w_full()
                 .flex_none()
@@ -279,6 +369,12 @@ pub(super) fn render_context_menu(
                 let selection = action.element_id(&label, generation);
                 let kb_focused = m.overlays.context_menu_selection.as_ref() == Some(&selection);
                 let menu = rendered_menu.clone();
+                let danger = matches!(
+                    action,
+                    ContextAction::RemoveBookmark(_)
+                        | ContextAction::TrashPhoto(_)
+                        | ContextAction::PluginSourceRemove { .. }
+                );
                 let row = menu_row(
                     selection.clone(),
                     glyph,
@@ -288,6 +384,10 @@ pub(super) fn render_context_menu(
                     t,
                     cx,
                 )
+                .when(danger, |d| d.text_color(t.danger))
+                .when(matches!(action, ContextAction::AspectMenu), |d| {
+                    d.child("›")
+                })
                 .when(checked, |d| {
                     d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
                 });
@@ -342,13 +442,12 @@ pub(super) fn render_context_menu(
 fn build_context_entries(
     m: &WindowShell,
     target: &ContextTarget,
-    can_select_mixed: bool,
     window_maximized: bool,
     scale_factor: f64,
 ) -> Vec<ContextEntry> {
     let mut entries = match target {
-        ContextTarget::Viewport => viewport_context_entries(m, can_select_mixed, scale_factor),
-        ContextTarget::SidebarFolder => sidebar_folder_context_entries(m, can_select_mixed),
+        ContextTarget::Viewport => viewport_context_entries(m, scale_factor),
+        ContextTarget::SidebarFolder => sidebar_folder_context_entries(m),
         ContextTarget::PluginSource {
             plugin_id,
             source_id,
@@ -363,66 +462,81 @@ fn build_context_entries(
             *configurable,
             *removable,
         ),
-        ContextTarget::Playlist(_) | ContextTarget::Media { .. } => {
-            media_context_entries(m.ui_locale(), m.catalog(), target, || m.app.playlist_view())
-        }
+        ContextTarget::Playlist(_) | ContextTarget::Media { .. } => media_context_entries(
+            m.ui_locale(),
+            m.catalog(),
+            m.plugins(),
+            target,
+            || m.app.playlist_view(),
+            m.app.current_favorite_target().as_ref(),
+            m.key_hint("toggle_favorite"),
+        ),
     };
+
+    if let Some(ContextEntry::Item {
+        action: ContextAction::RemoveBookmark(bookmark),
+        label,
+        ..
+    }) = entries.last_mut()
+        && m.is_confirming(&bookmark_confirm_key(bookmark))
+    {
+        *label = m
+            .ui_locale()
+            .pick("确认移除书签", "Confirm Remove Bookmark")
+            .into();
+    }
 
     // Only the current viewport is a supported plugin context. Browsed
     // files are never passed to a command as an implicit selection grant.
     if matches!(target, ContextTarget::Viewport) {
-        let contributions = m
-            .plugins()
-            .window()
-            .commands()
-            .into_iter()
-            .filter(|(_, _, spec)| spec.context_menu)
-            .filter_map(|(pid, name, spec)| {
-                let command = m.menu_plugin_command(pid, &spec.id)?;
+        let commands = m.plugins().window().commands();
+        let mut total = 0;
+        for group in commands.chunk_by(|a, b| a.0 == b.0) {
+            let mut count = 0;
+            for &(pid, name, spec) in group {
+                if !spec.context_menu {
+                    continue;
+                }
+                let Some(command) = m.menu_plugin_command(pid, &spec.id) else {
+                    continue;
+                };
+                if count == 0 {
+                    if total == 0 {
+                        entries.push(ContextEntry::Divider);
+                    }
+                    entries.push(ContextEntry::Header(name.to_string()));
+                }
                 let binding = m.key_hint(&command.shortcut_id());
-                Some((
-                    pid,
-                    name,
-                    ContextEntry::plugin_command(spec.title.clone(), command, binding),
-                ))
-            })
-            .take(32);
-        let mut last_plugin = None;
-        for (plugin, name, row) in contributions {
-            if last_plugin.is_none() {
-                entries.push(ContextEntry::Divider);
+                entries.push(ContextEntry::plugin_command(
+                    plugin_row_title(name, &spec.title).to_owned(),
+                    command,
+                    binding,
+                ));
+                total += 1;
+                count += 1;
+                if count == 3 || total == 32 {
+                    break;
+                }
             }
-            if last_plugin != Some(plugin) {
-                last_plugin = Some(plugin);
-                entries.push(ContextEntry::Header(name.to_string()));
+            if total == 32 {
+                break;
             }
-            entries.push(row);
         }
-        // Keep the settings and recovery actions accessible even with a custom theme.
-        // Frameless Windows also offers system actions while the header is out of view.
+        // In frameless mode the title bar may be hidden. Keep an escape
+        // route even on an empty viewport or when the gallery is active.
         let loc = m.ui_locale();
         let frameless = m.settings().window_frame == WindowFrame::Frameless;
-        entries.push(ContextEntry::Divider);
-        entries.extend(viewport_preset_escape_entries(
-            loc,
-            &m.settings().active_preset,
-            frameless,
-        ));
-        entries.push(ContextEntry::action(
-            m,
-            Some(Icon::Settings),
-            "open_settings",
-            false,
-        ));
-        entries.push(ContextEntry::action_labeled(
-            m,
-            Some(Icon::Sliders),
-            super::strings::chrome::reset_appearance_label(loc),
-            "reset_appearance",
-            frameless,
-        ));
-        if !platform::IS_MACOS && frameless && !m.is_fullscreen() {
+        if frameless {
             entries.push(ContextEntry::Divider);
+            entries.push(ContextEntry::action_labeled(
+                m,
+                Some(Icon::Frameless),
+                super::strings::chrome::frame_toggle_label(loc, true),
+                "toggle_window_frame",
+                false,
+            ));
+        }
+        if !platform::IS_MACOS && frameless && !m.is_fullscreen() {
             entries.push(ContextEntry::item(
                 Some(Icon::Minimize),
                 loc.pick("最小化", "Minimize"),
@@ -437,7 +551,7 @@ fn build_context_entries(
                     Icon::Maximize
                 }),
                 if window_maximized {
-                    loc.pick("还原窗口", "Restore Window")
+                    loc.pick("还原", "Restore")
                 } else {
                     loc.pick("最大化", "Maximize")
                 },
@@ -452,89 +566,21 @@ fn build_context_entries(
     entries
 }
 
-fn viewport_preset_escape_entries(
-    loc: UiLocale,
-    active_preset: &str,
-    frameless: bool,
-) -> Vec<ContextEntry> {
-    let mut out = Vec::new();
-    let non_default = active_preset != "default";
-    if non_default {
-        out.push(ContextEntry::item(
-            Some(Icon::Refresh),
-            super::strings::presets::return_default_preset_action(loc),
-            None,
-            true,
-            ContextAction::Action("preset:default"),
-        ));
-    }
-    if non_default || frameless {
-        out.push(ContextEntry::item(
-            Some(Icon::Layers),
-            super::strings::presets::switch_preset_action(loc),
-            None,
-            false,
-            ContextAction::OpenPresetsPopover,
-        ));
-    }
-    out
+fn plugin_row_title<'a>(name: &str, title: &'a str) -> &'a str {
+    title
+        .strip_prefix(name)
+        .and_then(|tail| tail.trim_start().strip_prefix([':', '：']))
+        .map(str::trim_start)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(title)
 }
 
-fn photo_context_entries(
-    loc: UiLocale,
-    fits_window: bool,
-    actual_size: bool,
-    filmstrip: Option<bool>,
-    slideshow: Option<bool>,
-    key_hint: impl Fn(&str) -> Option<SharedString>,
-) -> Vec<ContextEntry> {
-    let mut entries = Vec::with_capacity(4);
-    let mut add = |id: &'static str, icon, label: &'static str, active| {
-        entries.push(ContextEntry::item(
-            Some(icon),
-            label,
-            key_hint(id),
-            active,
-            ContextAction::Action(id),
-        ));
-    };
-    add(
-        "fit_image",
-        Icon::Fit,
-        loc.pick("适应窗口", "Fit to Window"),
-        fits_window,
-    );
-    add(
-        "toggle_image_size",
-        Icon::Photo,
-        loc.pick("原始大小 (1:1)", "Actual Size (1:1)"),
-        actual_size,
-    );
-    if let Some(on) = filmstrip {
-        add(
-            "toggle_filmstrip",
-            Icon::Filmstrip,
-            if on {
-                loc.pick("隐藏缩略图条", "Hide Filmstrip")
-            } else {
-                loc.pick("显示缩略图条", "Show Filmstrip")
-            },
-            on,
-        );
+fn photo_zoom_action(actual_size: bool) -> (Icon, &'static str) {
+    if actual_size {
+        (Icon::Fit, "fit_image")
+    } else {
+        (Icon::Photo, "toggle_image_size")
     }
-    if let Some(on) = slideshow {
-        add(
-            "toggle_slideshow",
-            if on { Icon::Pause } else { Icon::Play },
-            if on {
-                loc.pick("暂停幻灯片", "Pause Slideshow")
-            } else {
-                loc.pick("开始幻灯片", "Start Slideshow")
-            },
-            on,
-        );
-    }
-    entries
 }
 
 struct ViewportPlaybackMenuState {
@@ -543,25 +589,6 @@ struct ViewportPlaybackMenuState {
     is_live: bool,
     ab_start: Option<f64>,
     ab_end: Option<f64>,
-    effective_mode: OnEof,
-    in_queue: bool,
-}
-
-fn after_playback_context_entries(loc: UiLocale, current: OnEof) -> Vec<ContextEntry> {
-    let mut out = Vec::with_capacity(OnEof::ALL.len() + 1);
-    out.push(ContextEntry::Header(
-        loc.pick("播完后", "After Playback").to_string(),
-    ));
-    for mode in OnEof::ALL {
-        out.push(ContextEntry::item(
-            Some(playback_mode_icon(mode)),
-            on_eof_label(loc, mode),
-            None,
-            current == mode,
-            ContextAction::SetPlaybackMode(mode),
-        ));
-    }
-    out
 }
 
 fn viewport_playback_context_entries(
@@ -588,39 +615,38 @@ fn viewport_playback_context_entries(
         ContextAction::Action("toggle_pause"),
     )];
     if !state.is_live {
-        let mut push_act = |glyph, action_id: &'static str, active| {
-            out.push(ContextEntry::item(
-                glyph,
-                action_title(loc, action_id),
-                key_hint(action_id),
-                active,
-                ContextAction::Action(action_id),
-            ));
+        let step = match (state.ab_start, state.ab_end) {
+            (None, _) => loc.pick("设起点", "Set Start"),
+            (Some(_), None) => loc.pick("设终点", "Set End"),
+            (Some(_), Some(_)) => loc.pick("调整", "Adjust"),
         };
-        push_act(
+        out.push(ContextEntry::item(
             Some(Icon::Repeat),
-            "cycle_ab_loop",
-            state.ab_start.is_some(),
-        );
+            format!("{} · {step}", action_title(loc, "cycle_ab_loop")),
+            key_hint("cycle_ab_loop"),
+            false,
+            ContextAction::Action("cycle_ab_loop"),
+        ));
         if state.ab_start.is_some() || state.ab_end.is_some() {
-            push_act(None, "clear_ab_loop", false);
+            out.push(ContextEntry::item(
+                None,
+                action_title(loc, "clear_ab_loop"),
+                key_hint("clear_ab_loop"),
+                false,
+                ContextAction::Action("clear_ab_loop"),
+            ));
         }
-        if state.kind == Some(Kind::Video) {
-            push_act(None, "frame_back", false);
-            push_act(None, "frame_forward", false);
-        }
-        out.push(ContextEntry::Divider);
-        out.extend(after_playback_context_entries(loc, state.effective_mode));
     }
-    out.push(ContextEntry::Divider);
     out
 }
 
-fn viewport_context_entries(
-    m: &WindowShell,
-    can_select_mixed: bool,
-    scale_factor: f64,
-) -> Vec<ContextEntry> {
+fn separate(out: &mut Vec<ContextEntry>) {
+    if !matches!(out.last(), None | Some(ContextEntry::Divider)) {
+        out.push(ContextEntry::Divider);
+    }
+}
+
+fn viewport_context_entries(m: &WindowShell, scale_factor: f64) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let session = m.playback_view();
     let selected = !m.photo_open_failed() && !m.media_load_pending() && !session.is_failed();
@@ -636,57 +662,163 @@ fn viewport_context_entries(
                 .as_ref()
                 .and_then(|u| u.as_archive().map(|(archive, _)| archive.to_path_buf()))
         });
-    let pinned = m.settings().always_on_top_mode == iris_core::settings::AlwaysOnTopMode::Always;
+    let gallery = m.gallery_open();
+    let photo = !gallery && kind == Some(Kind::Photo);
+    let av = !gallery && matches!(kind, Some(Kind::Audio | Kind::Video));
 
     let mut out = viewport_playback_context_entries(
         loc,
         ViewportPlaybackMenuState {
-            kind,
+            kind: kind.filter(|_| av),
             paused: st.paused,
             is_live: st.is_live,
             ab_start: st.ab_start,
             ab_end: st.ab_end,
-            effective_mode: m.app.effective_playback_mode(),
-            in_queue: m.app.is_queue_active_for_current(),
         },
         |id| m.key_hint(id),
     );
 
-    if m.can_copy_photo() {
-        for (icon, label, action) in [
-            (
-                Icon::Photo,
-                loc.pick("复制图片", "Copy Image"),
-                CopyPhoto::Image,
-            ),
-            (
-                Icon::Layers,
-                loc.pick("复制文件", "Copy File"),
-                CopyPhoto::File,
-            ),
-        ] {
-            if matches!(action, CopyPhoto::Image) && !m.can_copy_photo_pixels() {
-                continue;
-            }
-            out.push(ContextEntry::item(
-                Some(icon),
-                label,
+    if (photo || gallery) && m.photo_transfer.exporting() {
+        out.push(if m.photo_transfer.export_cancelling() {
+            ContextEntry::Disabled(
+                Icon::Close,
+                loc.pick("正在取消复制照片", "Cancelling Photo Copy"),
+            )
+        } else {
+            ContextEntry::item(
+                Some(Icon::Close),
+                loc.pick("取消复制照片", "Cancel Photo Copy"),
                 None,
                 false,
-                ContextAction::CopyPhoto(action, m.playback().load_generation()),
+                ContextAction::CancelPhotoExport,
+            )
+        });
+        separate(&mut out);
+    }
+    if photo && m.photo_animated() {
+        let paused = m.photo_animation_paused();
+        out.push(ContextEntry::action_labeled(
+            m,
+            Some(if paused { Icon::Play } else { Icon::Pause }),
+            if paused {
+                loc.pick("播放动图", "Play Animation")
+            } else {
+                loc.pick("暂停动图", "Pause Animation")
+            },
+            "toggle_pause",
+            false,
+        ));
+        separate(&mut out);
+    }
+    if (photo || gallery) && m.can_copy_photo() {
+        if photo && m.can_copy_photo_pixels() {
+            out.push(ContextEntry::item(
+                Some(Icon::Photo),
+                loc.pick("复制图片", "Copy Image"),
+                None,
+                false,
+                ContextAction::CopyPhoto(CopyPhoto::Image, m.playback().load_generation()),
+            ));
+        }
+        out.push(ContextEntry::item(
+            Some(Icon::Layers),
+            loc.pick("复制文件", "Copy File"),
+            None,
+            false,
+            ContextAction::CopyPhoto(CopyPhoto::File, m.playback().load_generation()),
+        ));
+    }
+    if gallery && !m.photo_transfer.exporting() && m.can_export_photos() {
+        out.push(ContextEntry::item(
+            Some(Icon::Folder),
+            loc.pick("复制筛选结果到文件夹", "Copy Filtered Photos to Folder"),
+            None,
+            false,
+            ContextAction::ExportPhotos,
+        ));
+    }
+    if photo && m.photo_interactive() {
+        separate(&mut out);
+        let (glyph, id) = photo_zoom_action(m.photo_at_actual_size(scale_factor));
+        out.push(ContextEntry::action(m, Some(glyph), id, false));
+        if m.playback().can_rotate_or_flip() {
+            out.push(ContextEntry::action(
+                m,
+                Some(Icon::Rotate),
+                "rotate_cw",
+                false,
             ));
         }
     }
-    if m.can_set_desktop_background() {
+    if av && kind == Some(Kind::Video) {
         out.push(ContextEntry::item(
-            Some(Icon::Fullscreen),
-            loc.pick("设为桌面背景", "Set as Desktop Background"),
-            None,
+            Some(Icon::Aspect),
+            format!(
+                "{} · {}",
+                action_title(loc, "cycle_aspect"),
+                super::strings::chrome::aspect_label(loc, st.aspect)
+            ),
+            m.key_hint("cycle_aspect"),
             false,
-            ContextAction::SetDesktopBackground(m.playback().load_generation()),
+            ContextAction::AspectMenu,
         ));
+        if m.can_take_screenshot() {
+            out.push(ContextEntry::action(
+                m,
+                Some(Icon::Camera),
+                "take_screenshot",
+                false,
+            ));
+        }
     }
-    if m.can_trash_photo() {
+    if let Some(uri) = cur_uri.as_ref() {
+        separate(&mut out);
+        if !gallery && session.may_share_current_identity() {
+            let favorite = m.catalog().store().is_favorite(uri);
+            out.push(ContextEntry::action_labeled(
+                m,
+                Some(if favorite { Icon::StarFill } else { Icon::Star }),
+                favorite_label(loc, favorite),
+                "toggle_favorite",
+                false,
+            ));
+        }
+        if av && session.is_loaded() && !m.settings().privacy_mode {
+            out.push(ContextEntry::item(
+                Some(Icon::Bookmark),
+                loc.pick("记笔记", "Take Notes"),
+                None,
+                false,
+                ContextAction::OpenMediaNotes,
+            ));
+        }
+        out.push(ContextEntry::action(
+            m,
+            Some(Icon::Info),
+            "toggle_info",
+            m.overlays.info_open,
+        ));
+        if photo && m.can_set_desktop_background() {
+            out.push(ContextEntry::item(
+                Some(Icon::Fullscreen),
+                loc.pick("设为桌面背景", "Set as Desktop Background"),
+                None,
+                false,
+                ContextAction::SetDesktopBackground(m.playback().load_generation()),
+            ));
+        }
+        if let Some(path) = cur_local {
+            out.push(ContextEntry::item(
+                Some(Icon::Folder),
+                reveal_in_file_manager_label(loc),
+                None,
+                false,
+                ContextAction::RevealLocal(path),
+            ));
+        }
+    }
+    if (photo || gallery) && m.can_trash_photo() {
+        separate(&mut out);
         out.push(ContextEntry::item(
             Some(Icon::DeleteImage),
             action_title(loc, "photo_trash"),
@@ -695,176 +827,53 @@ fn viewport_context_entries(
             ContextAction::TrashPhoto(m.playback().load_generation()),
         ));
     }
-    if m.photo_transfer.exporting() {
-        let cancelling = m.photo_transfer.export_cancelling();
-        out.push(ContextEntry::item(
-            Some(Icon::Close),
-            if cancelling {
-                loc.pick("正在取消复制照片…", "Cancelling Photo Export…")
-            } else {
-                loc.pick("取消复制照片", "Cancel Photo Export")
-            },
-            None,
-            cancelling,
-            ContextAction::CancelPhotoExport,
-        ));
-    } else if (kind == Some(Kind::Photo) || m.gallery_open()) && m.can_export_photos() {
-        out.push(ContextEntry::item(
-            Some(Icon::Folder),
-            loc.pick("复制筛选结果到文件夹…", "Copy Filtered Photos to Folder…"),
-            None,
+    if !photo && !gallery {
+        separate(&mut out);
+        out.push(ContextEntry::action(
+            m,
+            Some(Icon::FolderOpen),
+            "open_file",
             false,
-            ContextAction::ExportPhotos,
         ));
-    }
-
-    if kind == Some(Kind::Photo) && !session.is_failed() {
-        if m.photo_animated() {
-            let paused = m.photo_animation_paused();
-            out.push(ContextEntry::action_labeled(
+        if !av {
+            out.push(ContextEntry::action(
                 m,
-                Some(if paused { Icon::Play } else { Icon::Pause }),
-                if paused {
-                    loc.pick("播放动图", "Play Animation")
-                } else {
-                    loc.pick("暂停动图", "Pause Animation")
-                },
-                "toggle_pause",
+                Some(Icon::Globe),
+                "open_url",
+                false,
+            ));
+            separate(&mut out);
+            out.push(ContextEntry::action(
+                m,
+                Some(Icon::Command),
+                "open_palette",
                 false,
             ));
         }
-        let playing = m.catalog_ui.slideshow.is_active();
-        out.extend(photo_context_entries(
-            loc,
-            m.photo_fits_window(),
-            m.photo_at_actual_size(scale_factor),
-            m.photo_filmstrip_available()
-                .then_some(m.settings().photo_filmstrip),
-            (playing || m.can_step_photo(1)).then_some(playing),
-            |id| m.key_hint(id),
-        ));
-        out.push(ContextEntry::Divider);
     }
-    if kind == Some(Kind::Video) {
-        let aspect_prefix = loc.pick("画面比例", "Aspect Ratio");
-        out.push(ContextEntry::action_labeled(
-            m,
-            Some(Icon::Aspect),
-            format!(
-                "{aspect_prefix} · {}",
-                super::strings::chrome::aspect_label(loc, st.aspect)
-            ),
-            "cycle_aspect",
-            false,
-        ));
-    }
-    if selected && m.playback().can_rotate_or_flip() && !m.gallery_open() {
-        out.push(ContextEntry::action(
-            m,
-            Some(Icon::Rotate),
-            "rotate_cw",
-            false,
-        ));
-    }
-    if m.can_take_screenshot() {
-        out.push(ContextEntry::action(
-            m,
-            Some(Icon::Camera),
-            "take_screenshot",
-            false,
-        ));
-    }
-    if cur_uri.is_some() {
-        out.push(ContextEntry::action_labeled(
-            m,
-            Some(Icon::Info),
-            m.info_label(),
-            "toggle_info",
-            m.overlays.info_open,
-        ));
-        out.push(ContextEntry::Divider);
-    }
-
-    out.push(ContextEntry::action(
-        m,
-        Some(Icon::FolderOpen),
-        "open_file",
-        false,
-    ));
-    if !can_select_mixed {
-        out.push(ContextEntry::action(
-            m,
-            Some(Icon::Folder),
-            "open_folder",
-            false,
-        ));
-    }
-    out.push(ContextEntry::action(
-        m,
-        Some(Icon::Globe),
-        "open_url",
-        false,
-    ));
-    out.push(ContextEntry::action(
-        m,
-        Some(Icon::Command),
-        "open_palette",
-        false,
-    ));
-    out.push(ContextEntry::item(
-        Some(Icon::Bookmark),
-        loc.pick("打开笔记", "Open Notes"),
-        None,
-        false,
-        ContextAction::OpenNotes(false),
-    ));
-    if selected && m.playback_view().is_loaded() && !m.settings().privacy_mode {
-        out.push(ContextEntry::item(
-            Some(Icon::Bookmark),
-            loc.pick("打开当前媒体笔记", "Open Current Media Notes"),
-            None,
-            false,
-            ContextAction::OpenNotes(true),
-        ));
-    }
-    let sidebar_icon = if m.page_open() || m.settings().directory_side == Side::Left {
-        Icon::PanelLeft
-    } else {
-        Icon::PanelRight
-    };
-    out.push(ContextEntry::item(
-        Some(sidebar_icon),
-        m.sidebar_toggle().1,
-        m.key_hint("toggle_directory"),
-        false,
-        ContextAction::ToggleDirectory,
-    ));
-    out.push(ContextEntry::action_labeled(
-        m,
-        Some(Icon::Pin),
-        super::strings::chrome::pin_toggle_label(loc, m.settings().always_on_top_mode),
-        "toggle_always_on_top",
-        pinned,
-    ));
-    let frameless = m.settings().window_frame == WindowFrame::Frameless;
-    out.push(ContextEntry::action_labeled(
-        m,
-        Some(Icon::Frameless),
-        super::strings::chrome::frame_toggle_label(loc, frameless),
-        "toggle_window_frame",
-        frameless,
-    ));
-    if let Some(p) = cur_local {
-        out.push(ContextEntry::Divider);
-        out.push(ContextEntry::item(
-            Some(Icon::Folder),
-            reveal_in_file_manager_label(loc),
-            None,
-            false,
-            ContextAction::RevealLocal(p),
-        ));
+    if matches!(out.last(), Some(ContextEntry::Divider)) {
+        out.pop();
     }
     out
+}
+
+fn queue_added_label(loc: UiLocale, added: usize) -> String {
+    match (loc, added) {
+        (_, 0) => loc
+            .pick("都已在播放列表里", "Already in the playlist")
+            .into(),
+        (UiLocale::ZhHans, _) => format!("已加入 {added} 项"),
+        (UiLocale::En, 1) => "Added 1 item".into(),
+        (UiLocale::En, _) => format!("Added {added} items"),
+    }
+}
+
+fn favorite_label(loc: UiLocale, favorite: bool) -> &'static str {
+    if favorite {
+        loc.pick("取消收藏", "Unfavorite")
+    } else {
+        loc.pick("收藏", "Favorite")
+    }
 }
 
 fn plugin_source_context_entries(
@@ -877,6 +886,14 @@ fn plugin_source_context_entries(
 ) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let mut out = Vec::new();
+    let Some(source) = m
+        .plugins()
+        .browsable_media_sources()
+        .into_iter()
+        .find(|src| src.plugin_id == plugin_id && src.id == source_id && src.name == source_name)
+    else {
+        return out;
+    };
     let is_active = m
         .catalog()
         .visible_plugin_source()
@@ -893,7 +910,7 @@ fn plugin_source_context_entries(
             },
         ));
     }
-    if configurable {
+    if configurable && source.configurable {
         out.push(ContextEntry::item(
             Some(Icon::Sliders),
             loc.pick("编辑", "Edit"),
@@ -906,7 +923,7 @@ fn plugin_source_context_entries(
             },
         ));
     }
-    if removable {
+    if removable && source.removable {
         if !out.is_empty() {
             out.push(ContextEntry::Divider);
         }
@@ -925,30 +942,9 @@ fn plugin_source_context_entries(
     out
 }
 
-fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Vec<ContextEntry> {
+fn sidebar_folder_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
     let loc = m.ui_locale();
     let mut out = Vec::new();
-    if !can_select_mixed {
-        out.push(ContextEntry::action(
-            m,
-            Some(Icon::Folder),
-            "open_folder",
-            false,
-        ));
-    }
-    out.push(ContextEntry::action(
-        m,
-        Some(Icon::FolderOpen),
-        "open_file",
-        false,
-    ));
-    out.push(ContextEntry::action(
-        m,
-        Some(Icon::Globe),
-        "open_url",
-        false,
-    ));
-
     let catalog = m.catalog();
     let source = catalog.visible_source();
     let local_folder = match source {
@@ -958,21 +954,17 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
     };
     let has_directory = local_folder.is_some() || catalog.visible_plugin_source().is_some();
     if has_directory || catalog.playable_count() > 0 {
-        out.push(ContextEntry::Divider);
         if has_directory {
-            out.push(ContextEntry::action(
+            out.push(ContextEntry::action_labeled(
                 m,
                 Some(Icon::Refresh),
+                loc.pick("刷新", "Refresh"),
                 "refresh_directory",
                 false,
             ));
         }
         if catalog.playable_count() > 0 {
-            let label = if source.is_none() {
-                loc.pick("将收藏加入播放队列", "Add Favorites to Queue")
-            } else {
-                loc.pick("加入当前目录全部媒体到队列", "Add Folder Media to Queue")
-            };
+            let label = loc.pick("全部加入队列", "Add All to Queue");
             out.push(ContextEntry::item(
                 Some(Icon::Plus),
                 label,
@@ -993,43 +985,22 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
     }
 
     let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
-    let privacy_mode = m.settings().privacy_mode;
-    out.push(ContextEntry::Divider);
+    separate(&mut out);
     out.push(ContextEntry::item(
         Some(Icon::Filmstrip),
-        if comfortable_rows {
-            loc.pick("切换为紧凑列表 (1×)", "Compact List (1×)")
-        } else {
-            loc.pick("切换为大封面列表 (2×)", "Large Cover List (2×)")
-        },
+        loc.pick("大封面", "Large Covers"),
         None,
         comfortable_rows,
-        ContextAction::ToggleSidebarRowDensity,
+        ContextAction::ToggleSidebarRowDensity(comfortable_rows),
     ));
-    out.push(ContextEntry::action_labeled(
-        m,
-        Some(if privacy_mode {
-            Icon::Check
-        } else {
-            Icon::Info
-        }),
-        if privacy_mode {
-            loc.pick("隐私模式（已开启）", "Privacy Mode (On)")
-        } else {
-            loc.pick("开启隐私模式", "Enable Privacy Mode")
-        },
-        "toggle_privacy_mode",
-        privacy_mode,
-    ));
-
     let bookmarks = catalog.bookmarks();
     if !bookmarks.is_empty() {
         out.push(ContextEntry::Divider);
         out.push(ContextEntry::Header(
-            loc.pick("切换常驻书签", "Switch Bookmark").to_string(),
+            loc.pick("书签", "Bookmarks").to_string(),
         ));
         let current = catalog.current_location_bookmark();
-        for bm in bookmarks.iter().take(8) {
+        for bm in bookmarks {
             out.push(ContextEntry::bookmark(bm, current == Some(bm)));
         }
     }
@@ -1038,34 +1009,89 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
 
 impl ContextTarget {
     pub(super) fn playlist_source(view: &PlaylistView<'_>, key: &PlaylistRowKey) -> Option<Self> {
-        matches!(view.source_target(key), Some(PlaylistTarget::Catalog(_)))
+        view.source_target(key)
+            .is_some()
             .then(|| Self::Playlist(key.clone()))
     }
+}
+
+// A playable folder may resolve to a media ID shared by other rows.
+// catalog_item_from_source_entry keeps its occurrence in folder_id.
+fn folder_source_row(uri: &MediaUri, folder_id: Option<&str>) -> Option<Box<MediaUri>> {
+    let MediaUri::Plugin {
+        plugin_id,
+        source_id,
+        entry_id,
+    } = uri
+    else {
+        return None;
+    };
+    let folder = folder_id.filter(|id| *id != entry_id.as_str())?;
+    Some(Box::new(MediaUri::Plugin {
+        plugin_id: plugin_id.clone(),
+        source_id: source_id.clone(),
+        entry_id: folder.to_owned(),
+    }))
 }
 
 fn media_context_entries<'a>(
     loc: UiLocale,
     catalog: &CatalogController,
+    plugins: &PluginController,
     target: &ContextTarget,
     playlist: impl FnOnce() -> PlaylistView<'a>,
+    current: Option<&MediaUri>,
+    favorite_key: Option<SharedString>,
 ) -> Vec<ContextEntry> {
     let queue = catalog.queue();
-    let (uri, title, kind, folder_id, playlist_row, catalog_row) = match target {
+    let (uri, title, kind, folder_id, playlist_row, catalog_row, history) = match target {
         ContextTarget::Playlist(key) => {
             // The playing list can outlive the folder currently open in Browse.
             let view = playlist();
-            let (name, kind, row) =
-                if let Some(PlaylistTarget::Catalog(item)) = view.source_target(key) {
-                    (item.name.as_str(), item.media_kind(), Some(item.row_uri()))
-                } else if let PlaylistVirtualRow::Queue { queue_index } = key.row()
-                    && view.matches_row(key)
-                    && let Some(item) = view.queue_item_by_index(queue_index)
-                {
+            if !view.matches_row(key) {
+                return Vec::new();
+            }
+            let (name, kind, row) = match key.row() {
+                PlaylistVirtualRow::Source { .. } => match view.source_target(key) {
+                    Some(PlaylistTarget::Catalog(item)) => {
+                        (item.name.as_str(), item.media_kind(), Some(item.row_uri()))
+                    }
+                    Some(PlaylistTarget::PluginEntry) => {
+                        let Some(item) = plugins.playlist().get(key.occurrence()) else {
+                            return Vec::new();
+                        };
+                        let kind = match item.kind {
+                            Some(iris_api::SourceEntryKind::Audio) => Kind::Audio,
+                            Some(iris_api::SourceEntryKind::Photo) => Kind::Photo,
+                            _ => Kind::Video,
+                        };
+                        (item.title.as_str(), Some(kind), None)
+                    }
+                    None => return Vec::new(),
+                },
+                PlaylistVirtualRow::Queue { queue_index } => {
+                    let Some(item) = view.queue_item_by_index(queue_index) else {
+                        return Vec::new();
+                    };
                     (item.title.as_str(), Some(item.kind), None)
-                } else {
-                    return Vec::new();
-                };
-            (key.uri(), name, kind, None, Some(key), row)
+                }
+                PlaylistVirtualRow::PlayedQueue { played_index } => {
+                    let Some(item) = view.played_queue_item(played_index) else {
+                        return Vec::new();
+                    };
+                    (item.title.as_str(), Some(item.kind), None)
+                }
+                _ => return Vec::new(),
+            };
+            let history = match key.row() {
+                PlaylistVirtualRow::PlayedQueue { .. } => true,
+                PlaylistVirtualRow::Source { source_index } => {
+                    view.current_source_index() == Some(source_index)
+                        || view.played_slots().contains(&source_index)
+                }
+                _ => false,
+            };
+            (key.uri(), name, kind, None, Some(key), row, history)
         }
         ContextTarget::Media {
             uri,
@@ -1081,13 +1107,22 @@ fn media_context_entries<'a>(
             {
                 return Vec::new();
             }
+            // A folder without an explicit ID opens at its entry ID. Keep
+            // bookmarks and new windows on that exact same destination.
+            let folder_id = match (kind, uri) {
+                (None, MediaUri::Plugin { entry_id, .. }) => {
+                    Some(folder_id.as_deref().unwrap_or(entry_id))
+                }
+                _ => folder_id.as_deref(),
+            };
             (
                 uri,
                 title.as_str(),
                 *kind,
-                folder_id.as_deref(),
+                folder_id,
                 None,
                 catalog_row.as_deref(),
+                catalog_row.is_none() && current == Some(uri) && kind.is_some(),
             )
         }
         _ => unreachable!("non-media context target"),
@@ -1095,32 +1130,172 @@ fn media_context_entries<'a>(
     let mut out = Vec::new();
     let is_fav = catalog.store().is_favorite(uri);
     let in_queue = queue.contains(uri);
-    let has_prog = catalog.store().watched_ratio(uri).is_some();
     let is_folder = kind.is_none();
+    let has_prog = !is_folder && catalog.store().watched_ratio(uri).is_some();
+    let folder_row = folder_source_row(uri, folder_id);
 
-    out.push(ContextEntry::item(
-        Some(if is_folder { Icon::Folder } else { Icon::Play }),
-        if is_folder {
-            loc.pick("进入此目录", "Open Folder")
-        } else {
-            loc.pick("立即打开播放", "Play Now")
-        },
-        None,
-        false,
-        match playlist_row {
-            Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Play),
-            None => ContextAction::MediaOpen {
+    let queue_row =
+        playlist_row.filter(|key| matches!(key.row(), PlaylistVirtualRow::Queue { .. }));
+    let playing = current == Some(uri);
+    let shareable = uri.may_share_identity();
+    let bookmark = is_folder
+        .then(|| {
+            catalog.bookmarks().iter().find(|b| {
+                if b.folder_id.as_deref() != folder_id {
+                    return false;
+                }
+                match (&b.uri, uri) {
+                    (
+                        MediaUri::Plugin {
+                            plugin_id: a,
+                            source_id: s,
+                            ..
+                        },
+                        MediaUri::Plugin {
+                            plugin_id: b,
+                            source_id: t,
+                            ..
+                        },
+                    ) => a == b && s == t,
+                    _ => &b.uri == uri,
+                }
+            })
+        })
+        .flatten();
+    if !history {
+        out.push(ContextEntry::item(
+            Some(if is_folder { Icon::Folder } else { Icon::Play }),
+            if is_folder {
+                loc.pick("打开", "Open")
+            } else {
+                loc.pick("播放", "Play")
+            },
+            None,
+            false,
+            match playlist_row {
+                Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Play),
+                None => ContextAction::MediaOpen {
+                    uri: uri.clone(),
+                    catalog_row: catalog_row.cloned().map(Box::new),
+                    title: title.to_owned(),
+                    is_folder,
+                    folder_id: folder_id.map(str::to_owned),
+                },
+            },
+        ));
+        if let Some(k) = kind {
+            let change = |change| ContextAction::MediaToggleQueue {
                 uri: uri.clone(),
                 catalog_row: catalog_row.cloned().map(Box::new),
                 title: title.to_owned(),
-                is_folder,
-                folder_id: folder_id.map(str::to_owned),
-            },
-        },
-    ));
+                kind: k,
+                change,
+            };
+            if shareable && (!playing || queue_row.is_none()) {
+                out.push(ContextEntry::item(
+                    Some(Icon::Play),
+                    loc.pick("下一项播放", "Play Next"),
+                    None,
+                    false,
+                    match queue_row {
+                        Some(key) => {
+                            ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::PlayNext)
+                        }
+                        None => change(QueueChange::PlayNext(queue.revision())),
+                    },
+                ));
+            }
+            if let Some(key) = queue_row {
+                if let Some(slot) = queue.slot_of(key.occurrence()) {
+                    for (delta, label) in [
+                        (-1, loc.pick("上移", "Move Up")),
+                        (1, loc.pick("下移", "Move Down")),
+                    ] {
+                        if slot
+                            .checked_add_signed(delta)
+                            .is_some_and(|next| next < queue.len())
+                        {
+                            out.push(ContextEntry::item(
+                                None,
+                                label,
+                                None,
+                                false,
+                                ContextAction::Playlist(
+                                    Box::new(key.clone()),
+                                    PlaylistEdit::MoveBy(delta),
+                                ),
+                            ));
+                        }
+                    }
+                }
+            } else if shareable {
+                let (glyph, label, edit) = if in_queue {
+                    (
+                        Icon::Close,
+                        loc.pick("移出队列", "Remove from Queue"),
+                        QueueChange::Remove(queue.revision()),
+                    )
+                } else {
+                    (
+                        Icon::Plus,
+                        loc.pick("加入队列", "Add to Queue"),
+                        QueueChange::Add,
+                    )
+                };
+                out.push(ContextEntry::item(
+                    Some(glyph),
+                    label,
+                    None,
+                    false,
+                    change(edit),
+                ));
+            }
+            separate(&mut out);
+        } else {
+            let view = catalog
+                .visible_source()
+                .and_then(|source| plugins.live_browse_view(source))
+                .filter(|_| {
+                    plugins
+                        .source_entry_for_target(folder_row.as_deref().unwrap_or(uri), uri)
+                        .is_some_and(|entry| {
+                            entry.kind == iris_api::SourceEntryKind::Folder && entry.is_playable()
+                        })
+                });
+            if matches!(uri, MediaUri::Local(_)) || view.is_some() {
+                out.push(ContextEntry::item(
+                    Some(Icon::Play),
+                    loc.pick("播放文件夹", "Play Folder"),
+                    None,
+                    false,
+                    ContextAction::PlayFolder {
+                        uri: uri.clone(),
+                        title: title.to_owned(),
+                        row: folder_row.clone(),
+                        view: view.map(|id| id.0),
+                    },
+                ));
+            }
+        }
+    }
+    if !shareable {
+        if matches!(out.last(), Some(ContextEntry::Divider)) {
+            out.pop();
+        }
+        return out;
+    }
+    if !is_folder {
+        out.push(ContextEntry::item(
+            Some(if is_fav { Icon::StarFill } else { Icon::Star }),
+            favorite_label(loc, is_fav),
+            favorite_key.filter(|_| playing),
+            false,
+            ContextAction::MediaToggleFavorite(uri.clone()),
+        ));
+    }
     out.push(ContextEntry::item(
         Some(Icon::Plus),
-        loc.pick("在新窗口中打开", "Open in New Window"),
+        loc.pick("在新窗口打开", "Open in New Window"),
         None,
         false,
         ContextAction::MediaOpenInNewWindow {
@@ -1130,105 +1305,31 @@ fn media_context_entries<'a>(
             folder_id: folder_id.map(str::to_owned),
         },
     ));
-
-    if let Some(k) = kind {
-        let queue_row =
-            playlist_row.filter(|key| matches!(key.row(), PlaylistVirtualRow::Queue { .. }));
-        // Click and Enter resolve by ID against the live menu. A background add
-        // must not turn Add into Remove, or retarget a removal to a new occurrence.
-        out.push(ContextEntry::item(
-            Some(if in_queue { Icon::Close } else { Icon::Plus }),
-            if in_queue {
-                loc.pick("从播放队列移除", "Remove from Queue")
-            } else {
-                loc.pick("加入播放队列", "Add to Queue")
-            },
-            queue_row.map(|_| {
-                gpui::SharedString::from(if crate::platform::IS_MACOS {
-                    "⌫"
-                } else {
-                    "Del"
-                })
-            }),
-            in_queue,
-            match queue_row {
-                Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Remove),
-                None => ContextAction::MediaToggleQueue {
-                    uri: uri.clone(),
-                    catalog_row: catalog_row.cloned().map(Box::new),
-                    title: title.to_owned(),
-                    kind: k,
-                    remove_revision: in_queue.then(|| queue.revision()),
-                },
-            },
-        ));
-        if let Some(key) = queue_row
-            && let Some(slot) = queue.slot_of(key.occurrence())
-        {
-            for (delta, label) in [
-                (-1, loc.pick("上移", "Move Up")),
-                (1, loc.pick("下移", "Move Down")),
-            ] {
-                if slot
-                    .checked_add_signed(delta)
-                    .is_some_and(|next| next < queue.len())
-                {
-                    out.push(ContextEntry::item(
-                        None,
-                        label,
-                        None,
-                        false,
-                        ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::MoveBy(delta)),
-                    ));
-                }
-            }
-        }
-        out.push(ContextEntry::item(
-            Some(if is_fav { Icon::StarFill } else { Icon::Star }),
-            if is_fav {
-                loc.pick("取消收藏", "Remove Favorite")
-            } else {
-                loc.pick("加入收藏", "Add to Favorites")
-            },
-            None,
-            is_fav,
-            ContextAction::MediaToggleFavorite(uri.clone()),
-        ));
-    } else {
-        if let Some(dir_path) = uri.as_local_path().map(std::path::Path::to_path_buf) {
+    if is_folder {
+        if let Some(dir_path) = uri.as_local_path() {
             out.push(ContextEntry::item(
                 Some(Icon::Plus),
-                loc.pick("加入播放队列", "Add Folder to Queue"),
+                loc.pick("全部加入队列", "Add All to Queue"),
                 None,
                 false,
-                ContextAction::QueueLocalFolder(dir_path),
+                ContextAction::QueueLocalFolder(dir_path.to_owned()),
             ));
         }
-        out.push(ContextEntry::item(
-            Some(Icon::Bookmark),
-            loc.pick("固定到常驻书签", "Pin Bookmark"),
-            None,
-            false,
-            ContextAction::MediaPinBookmark {
-                uri: uri.clone(),
-                title: title.to_owned(),
-                folder_id: folder_id.map(str::to_owned),
-            },
-        ));
+        separate(&mut out);
+        if bookmark.is_none() {
+            out.push(ContextEntry::item(
+                Some(Icon::Bookmark),
+                loc.pick("固定为书签", "Pin Bookmark"),
+                None,
+                false,
+                ContextAction::MediaPinBookmark {
+                    uri: folder_row.as_deref().unwrap_or(uri).clone(),
+                    title: title.to_owned(),
+                    folder_id: folder_id.map(str::to_owned),
+                },
+            ));
+        }
     }
-
-    if has_prog {
-        out.push(ContextEntry::item(
-            Some(Icon::Refresh),
-            loc.pick("清除播放进度记录", "Reset Playback Progress"),
-            None,
-            false,
-            ContextAction::MediaResetProgress(uri.clone()),
-        ));
-    }
-
-    out.push(ContextEntry::Divider);
-
     let reveal_path = match uri {
         MediaUri::Local(p) => Some(p.clone()),
         MediaUri::Archive { archive, .. } => Some(archive.clone()),
@@ -1250,11 +1351,45 @@ fn media_context_entries<'a>(
     };
     out.push(ContextEntry::item(
         Some(Icon::Link),
-        loc.pick("复制路径 / URI", "Copy Path / URI"),
+        if uri.as_local_path().is_some() {
+            loc.pick("复制路径", "Copy Path")
+        } else {
+            loc.pick("复制链接", "Copy Link")
+        },
         None,
         false,
         ContextAction::CopyText(copy_str),
     ));
+    if has_prog || queue_row.is_some() || bookmark.is_some() {
+        separate(&mut out);
+    }
+    if has_prog {
+        out.push(ContextEntry::item(
+            Some(Icon::Refresh),
+            loc.pick("清除观看进度", "Clear Watch Progress"),
+            None,
+            false,
+            ContextAction::MediaResetProgress(uri.clone()),
+        ));
+    }
+    if let Some(key) = queue_row {
+        out.push(ContextEntry::item(
+            Some(Icon::Close),
+            loc.pick("移出队列", "Remove from Queue"),
+            Some(if platform::IS_MACOS { "⌫" } else { "Del" }.into()),
+            false,
+            ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Remove),
+        ));
+    }
+    if let Some(bookmark) = bookmark {
+        out.push(ContextEntry::item(
+            Some(Icon::Close),
+            loc.pick("移除书签", "Remove Bookmark"),
+            None,
+            false,
+            ContextAction::RemoveBookmark(bookmark.clone()),
+        ));
+    }
     out
 }
 
@@ -1351,6 +1486,7 @@ impl WindowShell {
     }
 
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.overlays.context_submenu_parent = None;
         self.overlays.context_menu = None;
         self.overlays.context_menu_selection = None;
         self.wake_cursor(cx);
@@ -1371,7 +1507,13 @@ impl WindowShell {
         {
             return false;
         }
-        let Some(command) = MenuKey::parse(key, false) else {
+        if matches!(key, "left" | "escape") && self.overlays.context_submenu_parent.is_some() {
+            self.overlays.leave_context_submenu();
+            self.notify_ui(cx);
+            return true;
+        }
+        let Some(command) = MenuKey::parse(if key == "right" { "enter" } else { key }, false)
+        else {
             return false;
         };
         let entries = menu.entries(self, window, cx);
@@ -1391,6 +1533,9 @@ impl WindowShell {
             let Some(ContextEntry::Item { action, .. }) = entries.into_iter().nth(idx) else {
                 return false;
             };
+            if key == "right" && !matches!(action, ContextAction::AspectMenu) {
+                return true;
+            }
             self.execute_context_action(action, window, cx);
         } else {
             self.overlays.context_menu_selection = entries[idx].element_id(generation);
@@ -1406,21 +1551,63 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, ContextAction::AspectMenu) {
+            let Some(menu) = &self.overlays.context_menu else {
+                return;
+            };
+            let generation = menu.generation(self);
+            let rows = menu.entries(self, w, cx);
+            let parent = rows.iter().find(|entry| {
+                matches!(
+                    entry,
+                    ContextEntry::Item {
+                        action: ContextAction::AspectMenu,
+                        ..
+                    }
+                )
+            });
+            self.overlays.context_submenu_parent =
+                parent.and_then(|entry| entry.element_id(generation));
+            let choices = aspect_entries(self.ui_locale(), self.playback_view().state().aspect);
+            self.overlays.context_menu_selection = choices
+                .iter()
+                .find(|entry| matches!(entry, ContextEntry::Item { checked: true, .. }))
+                .and_then(|entry| entry.element_id(generation));
+            self.overlays.reset_menu_scroll();
+            self.notify_ui(cx);
+            return;
+        }
+        if let ContextAction::RemoveBookmark(bookmark) = &action
+            && !self.confirm_destructive(bookmark_confirm_key(bookmark), cx)
+        {
+            let label = self
+                .ui_locale()
+                .pick("确认移除书签", "Confirm Remove Bookmark")
+                .into();
+            if let Some(menu) = &self.overlays.context_menu {
+                self.overlays.context_menu_selection =
+                    Some(action.element_id(&label, menu.generation(self)));
+            }
+            return;
+        }
+        if matches!(action, ContextAction::Back) {
+            self.overlays.leave_context_submenu();
+            self.notify_ui(cx);
+            return;
+        }
         self.dismiss_context_menu(cx);
         match action {
+            ContextAction::SetAspect(index) => {
+                let out = self.app.playback_mut().set_aspect(ASPECT_MODES[index]);
+                self.apply_playback_action(out, cx);
+                self.notify_ui(cx);
+            }
+            ContextAction::AspectMenu | ContextAction::Back => {
+                unreachable!("navigation stays in the menu")
+            }
             ContextAction::Action(id) => {
                 self.notify_ui(cx);
-                if !matches!(
-                    id,
-                    "fit_image" | "toggle_image_size" | "toggle_filmstrip" | "toggle_slideshow"
-                ) || self.playback_view().kind() == Some(Kind::Photo)
-                {
-                    self.dispatch_action_id(id, w, cx);
-                }
-            }
-            ContextAction::SetPlaybackMode(mode) => {
-                self.notify_ui(cx);
-                self.apply_playback_mode_selection(mode, Some(w), cx);
+                self.dispatch_action_id(id, w, cx);
             }
             ContextAction::CopyPhoto(kind, generation) => {
                 self.notify_ui(cx);
@@ -1477,45 +1664,50 @@ impl WindowShell {
                 let added = self.app.extend_queue_from_catalog();
                 self.broadcast_queue_changed_now(Some(w), cx);
                 self.notify_ui(cx);
-                let msg = match loc {
-                    UiLocale::ZhHans => format!("已加入 {added} 个项目到播放队列"),
-                    UiLocale::En => format!("Added {added} item(s) to queue"),
-                };
+                let msg = queue_added_label(loc, added);
                 self.show_queue_update(msg, cx);
             }
             ContextAction::QueueLocalFolder(dir_path) => {
                 self.queue_local_folder_async(dir_path, cx);
             }
+            ContextAction::RemoveBookmark(bookmark) => self.remove_bookmark(&bookmark, cx),
+            ContextAction::PlayFolder {
+                uri, title, row, ..
+            } => {
+                match &uri {
+                    MediaUri::Local(path) => self.open_path(path, cx),
+                    MediaUri::Plugin {
+                        plugin_id,
+                        source_id,
+                        entry_id,
+                    } => self.open_plugin_item(
+                        iris_app::ResolveEntryParams {
+                            plugin_id,
+                            source_id,
+                            entry_id,
+                            title: Some(title),
+                            variant: None,
+                        },
+                        row,
+                        None,
+                        cx,
+                    ),
+                    _ => return,
+                }
+                self.dismiss_floating_sidebar_if_open(cx);
+            }
             ContextAction::OpenBookmark(bm) => {
                 self.notify_ui(cx);
                 self.open_bookmark(&bm, cx);
             }
-            ContextAction::OpenNotes(media) => self.open_notes(media, cx),
-            ContextAction::ToggleDirectory => {
-                self.toggle_directory_with_kb(false, w, cx);
-            }
-            ContextAction::ToggleSidebarRowDensity => {
-                let loc = self.ui_locale();
-                let (next, wb) = self.app.workbench_mut().toggle_sidebar_row_density();
+            ContextAction::OpenMediaNotes => self.open_notes(true, cx),
+            ContextAction::ToggleSidebarRowDensity(_) => {
+                let (_, wb) = self.app.workbench_mut().toggle_sidebar_row_density();
                 self.apply_workbench_changes(wb, Some(w), cx);
-                self.show_toast(
-                    match next {
-                        SidebarRowDensity::Comfortable => {
-                            loc.pick("侧栏列表：大封面 (2×)", "Sidebar List: Large Covers (2×)")
-                        }
-                        SidebarRowDensity::Compact => {
-                            loc.pick("侧栏列表：紧凑 (1×)", "Sidebar List: Compact (1×)")
-                        }
-                    },
-                    cx,
-                );
             }
             ContextAction::RevealLocal(p) => {
                 cx.reveal_path(&p);
                 self.notify_ui(cx);
-            }
-            ContextAction::OpenPresetsPopover => {
-                self.toggle_popover(PopoverKind::Presets, w, cx);
             }
             ContextAction::MinimizeWindow => {
                 self.minimize_window(w, cx);
@@ -1526,6 +1718,62 @@ impl WindowShell {
             }
         }
         self.reconcile_input_focus(w, cx);
+    }
+
+    // Browsing must not implicitly play the first entry or unpack a video from an archive.
+    fn browse_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        use iris_core::player::PreparedDirectory;
+        self.browse_local_source(cx);
+        let epoch = self.app.privacy_epoch();
+        let revision = self.catalog().dir_generation();
+        let generation = self.playback().load_generation();
+        cx.spawn(async move |this, cx| {
+            let directory = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = iris_core::library::safe_resolve_path(&path);
+                    if path.is_dir() {
+                        let scan = iris_core::library::scan_local_or_share(&path);
+                        Some(PreparedDirectory::Local(
+                            iris_core::catalog::LocalDirectory {
+                                folder: Some(path),
+                                entries: scan.entries,
+                                subfolders: scan.subfolders,
+                            }
+                            .into(),
+                        ))
+                    } else if iris_core::archive::is_archive(&path) {
+                        iris_core::archive::index_archive(&path)
+                            .ok()
+                            .map(|dir| PreparedDirectory::Archive(dir.into()))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.app.privacy_epoch() != epoch
+                    || this.catalog().dir_generation() != revision
+                    || this.playback().load_generation() != generation
+                {
+                    return;
+                }
+                let Some(directory) = directory else {
+                    this.show_toast(
+                        this.ui_locale()
+                            .pick("文件夹打不开", "Couldn’t open folder"),
+                        cx,
+                    );
+                    return;
+                };
+                this.app.catalog_mut().install_prepared_directory(directory);
+                this.app.rebuild_directory_rows();
+                this.refresh_gallery(cx);
+                this.ensure_filmstrip_thumbnails(cx);
+                this.notify_ui(cx);
+            });
+        })
+        .detach();
     }
 
     fn queue_local_folder_async(&mut self, dir_path: PathBuf, cx: &mut Context<Self>) {
@@ -1563,18 +1811,7 @@ impl WindowShell {
             self.open_media_uri(&q.uri, Some(q.title), cx);
         }
         self.notify_ui(cx);
-        let msg = if added == 0 {
-            loc.pick(
-                "该目录媒体已在播放队列中",
-                "Folder items are already in queue",
-            )
-            .to_owned()
-        } else {
-            match loc {
-                UiLocale::ZhHans => format!("已追加 {added} 个目录媒体到播放队列"),
-                UiLocale::En => format!("Added {added} folder item(s) to queue"),
-            }
-        };
+        let msg = queue_added_label(loc, added);
         self.show_queue_update(msg, cx);
     }
 
@@ -1639,17 +1876,16 @@ impl WindowShell {
                 self.notify_ui(cx);
                 if is_folder {
                     match &uri {
-                        MediaUri::Local(p) => self.open_path(p, cx),
+                        MediaUri::Local(p) => self.browse_folder(p.clone(), cx),
                         MediaUri::Archive { archive, entry } => {
                             self.open_archive_entry(archive, entry, cx);
                         }
                         MediaUri::Plugin {
                             plugin_id,
                             source_id,
-                            entry_id,
+                            ..
                         } => {
-                            let f = folder_id.or_else(|| Some(entry_id.clone()));
-                            self.browse_plugin_source(plugin_id, source_id, f, cx);
+                            self.browse_plugin_source(plugin_id, source_id, folder_id, cx);
                         }
                         MediaUri::HttpUrl(url) => {
                             self.open_direct_stream_url(url, Some(title), cx);
@@ -1695,27 +1931,42 @@ impl WindowShell {
                 catalog_row,
                 title,
                 kind,
-                remove_revision,
+                change,
             } => {
                 let loc = self.ui_locale();
-                if remove_revision.is_some() {
+                if matches!(change, QueueChange::Remove(_)) {
                     self.app.remove_queue_uri(&uri);
-                    self.show_queue_update(loc.pick("已从播放队列移除", "Removed from queue"), cx);
+                    self.show_queue_update(loc.pick("已移除", "Removed from queue"), cx);
                 } else {
                     let item = QueueItem::new(uri, title, kind);
-                    let added = match catalog_row {
-                        Some(row) => {
-                            self.app
-                                .insert_catalog_queue_item(item, &row, None, false)
-                                .0
-                                > 0
+                    let next = matches!(change, QueueChange::PlayNext(_));
+                    if let Some(row) = catalog_row
+                        && matches!(&item.uri, MediaUri::Plugin { .. })
+                        && !self.catalog().queue().contains(&item.uri)
+                    {
+                        // Record the live source grant before moving the queued occurrence.
+                        if self
+                            .app
+                            .insert_catalog_queue_item(item.clone(), &row, None, false)
+                            .0
+                            == 0
+                        {
+                            return;
                         }
-                        None => self.app.push_queue_item(item),
-                    };
-                    if !added {
+                    } else if !next && !self.app.push_queue_item(item.clone()) {
                         return;
                     }
-                    self.show_queue_update(loc.pick("已加入播放队列", "Added to queue"), cx);
+                    if next {
+                        self.app.insert_queue_next(item);
+                    }
+                    self.show_queue_update(
+                        if next {
+                            loc.pick("下一项播放", "Playing next")
+                        } else {
+                            loc.pick("已加入播放列表", "Added to queue")
+                        },
+                        cx,
+                    );
                 }
                 self.broadcast_queue_changed_now(Some(w), cx);
                 self.notify_ui(cx);
@@ -1728,6 +1979,10 @@ impl WindowShell {
                 self.pin_bookmark(title, uri, folder_id, cx);
             }
             ContextAction::MediaToggleFavorite(uri) => {
+                if self.app.current_favorite_target().as_ref() == Some(&uri) {
+                    self.toggle_favorite(cx);
+                    return;
+                }
                 self.app.toggle_favorite(&uri);
                 if !self.catalog().is_favorite_scan_in_flight() {
                     self.catalog_ui.favorite_scan = None;
@@ -1754,16 +2009,42 @@ impl WindowShell {
 mod tests {
     use iris_core::library::Kind;
     use iris_core::locale::UiLocale;
-    use iris_core::settings::OnEof;
 
     use super::{
-        ContextAction, ContextEntry, ViewportPlaybackMenuState, photo_context_entries,
-        viewport_playback_context_entries, viewport_preset_escape_entries,
+        ContextAction, ContextEntry, ViewportPlaybackMenuState, photo_zoom_action,
+        viewport_playback_context_entries,
     };
-    use crate::ui::controls::playback_mode_icon;
     use crate::ui::nav::MenuKey;
     use crate::ui::sidebar::playlist::{PlaylistFocusTarget, tests::TestPlaylistRig};
-    use crate::ui::strings::settings::media::on_eof_label;
+
+    #[test]
+    fn aspect_choices_follow_player_order_and_only_check_the_active_value() {
+        use super::{ASPECT_MODES, aspect_entries};
+        for (ix, aspect) in ASPECT_MODES.into_iter().enumerate() {
+            assert_eq!(aspect.next(), ASPECT_MODES[(ix + 1) % ASPECT_MODES.len()]);
+            let rows = aspect_entries(UiLocale::En, aspect);
+            assert!(matches!(
+                &rows[0],
+                ContextEntry::Item {
+                    action: ContextAction::Back,
+                    ..
+                }
+            ));
+            let checked: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    ContextEntry::Item {
+                        action: ContextAction::SetAspect(index),
+                        checked: true,
+                        ..
+                    } => Some(*index),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(checked, [ix]);
+            assert_ne!(rows[2].element_id(Some(7)), rows[2].element_id(Some(8)));
+        }
+    }
 
     #[test]
     fn pending_play_does_not_turn_into_pause_or_move_to_another_file() {
@@ -1776,8 +2057,6 @@ mod tests {
                     is_live: false,
                     ab_start: None,
                     ab_end: None,
-                    effective_mode: OnEof::Pause,
-                    in_queue: false,
                 },
                 |_| None,
             )
@@ -1817,7 +2096,15 @@ mod tests {
             folder_id: None,
         };
         let menu = |rig: &TestPlaylistRig| {
-            media_context_entries(UiLocale::En, &rig.catalog, &target, || rig.view(Some(&uri)))
+            media_context_entries(
+                UiLocale::En,
+                &rig.catalog,
+                &rig.plugins,
+                &target,
+                || rig.view(Some(&uri)),
+                Some(&uri),
+                None,
+            )
         };
         let cursor = |rows: &[ContextEntry], accepts: fn(&ContextAction) -> bool| {
             rows.iter()
@@ -1826,7 +2113,15 @@ mod tests {
                 .element_id(None)
                 .unwrap()
         };
-        let queue_action = |a: &ContextAction| matches!(a, ContextAction::MediaToggleQueue { .. });
+        let queue_action = |a: &ContextAction| {
+            matches!(
+                a,
+                ContextAction::MediaToggleQueue {
+                    change: super::QueueChange::Add | super::QueueChange::Remove(_),
+                    ..
+                }
+            )
+        };
         // Both pointer activation and Enter resolve the original selection against live rows.
         let resolves = |rows: &[ContextEntry], selection: &ElementId| {
             let index = context_selected_index(rows, Some(selection), None);
@@ -1840,6 +2135,16 @@ mod tests {
         };
         let empty = menu(&rig);
         let add = cursor(&empty, queue_action);
+        let play_next = cursor(&empty, |a| {
+            matches!(
+                a,
+                ContextAction::MediaToggleQueue {
+                    change: super::QueueChange::PlayNext(_),
+                    ..
+                }
+            )
+        });
+        assert_ne!(add, play_next);
         let favorite = cursor(&empty, |a| {
             matches!(a, ContextAction::MediaToggleFavorite(_))
         });
@@ -1859,6 +2164,7 @@ mod tests {
         );
         let replaced = menu(&rig);
         assert!(!resolves(&queued, &add));
+        assert!(!resolves(&queued, &play_next));
         assert!(!resolves(&empty, &remove));
         assert!(!resolves(&replaced, &remove));
         assert!(!resolves(&replaced, &favorite));
@@ -1885,10 +2191,24 @@ mod tests {
         assert!(rig.catalog.item_by_row_uri(key.uri()).is_none());
         let target = ContextTarget::playlist_source(&view, &key).unwrap();
         let entries = |rig: &TestPlaylistRig, target: &ContextTarget| {
-            media_context_entries(UiLocale::En, &rig.catalog, target, || {
-                rig.view(current.as_ref())
-            })
+            media_context_entries(
+                UiLocale::En,
+                &rig.catalog,
+                &rig.plugins,
+                target,
+                || rig.view(current.as_ref()),
+                current.as_ref(),
+                None,
+            )
         };
+        let now = PlaylistFocusTarget::Source(0).key(&view).unwrap();
+        assert!(matches!(
+            entries(&rig, &ContextTarget::Playlist(now)).first(),
+            Some(ContextEntry::Item {
+                action: ContextAction::MediaToggleFavorite(_),
+                ..
+            })
+        ));
         let rows = entries(&rig, &target);
         assert!(matches!(rows.first(), Some(ContextEntry::Item {
             action: ContextAction::Playlist(found, PlaylistEdit::Play), ..
@@ -1908,11 +2228,212 @@ mod tests {
             })
         };
         assert!(!edits(&rows));
+        assert!(matches!(
+            &rows[1],
+            ContextEntry::Item {
+                action: ContextAction::MediaToggleQueue {
+                    change: super::QueueChange::PlayNext(_),
+                    ..
+                },
+                ..
+            }
+        ));
         let queue = ContextTarget::Playlist(view.queue_key_at_slot(1).unwrap());
-        assert!(edits(&entries(&rig, &queue)));
+        let queued = entries(&rig, &queue);
+        assert!(edits(&queued));
+        assert!(matches!(
+            &queued[1],
+            ContextEntry::Item {
+                action: ContextAction::Playlist(_, PlaylistEdit::PlayNext),
+                ..
+            }
+        ));
+        assert!(matches!(
+            queued.last(),
+            Some(ContextEntry::Item {
+                action: ContextAction::Playlist(_, PlaylistEdit::Remove),
+                shortcut: Some(_),
+                ..
+            })
+        ));
         assert!(rig.catalog.move_queue_slot(1, 0));
         assert!(entries(&rig, &queue).is_empty());
         assert!(entries(&rig, &target).is_empty());
+    }
+
+    #[test]
+    fn current_row_offers_only_safe_information_actions_and_uses_the_live_favorite_key() {
+        use super::{ContextTarget, MediaUri, media_context_entries};
+        let (rig, current) = TestPlaylistRig::new("now-playing", &["A"], Some(0), &[]);
+        let rows = |uri: MediaUri| {
+            media_context_entries(
+                UiLocale::En,
+                &rig.catalog,
+                &rig.plugins,
+                &ContextTarget::Media {
+                    uri: uri.clone(),
+                    catalog_row: None,
+                    title: "A".into(),
+                    kind: Some(Kind::Video),
+                    folder_id: None,
+                },
+                || rig.view(Some(&uri)),
+                Some(&uri),
+                Some("F8".into()),
+            )
+        };
+        let current = rows(current.unwrap());
+        assert!(
+            matches!(&current[0], ContextEntry::Item {action: ContextAction::MediaToggleFavorite(_), shortcut: Some(key), ..} if key.as_ref() == "F8")
+        );
+        assert!(current.iter().any(|row| matches!(
+            row,
+            ContextEntry::Item {
+                action: ContextAction::CopyText(_),
+                ..
+            }
+        )));
+        assert!(!current.iter().any(|row| matches!(
+            row,
+            ContextEntry::Item {
+                action: ContextAction::MediaOpen { .. } | ContextAction::MediaToggleQueue { .. },
+                ..
+            }
+        )));
+        assert!(
+            rows(MediaUri::HttpUrl(
+                "https://example.org/?token=private".into()
+            ))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn two_folders_playing_the_same_media_keep_their_own_bookmark_identity() {
+        use super::{ContextTarget, MediaUri, media_context_entries};
+        let (mut rig, _) = TestPlaylistRig::new("folder-alias", &[], None, &[]);
+        let plugin = |id: &str| MediaUri::Plugin {
+            plugin_id: "demo".into(),
+            source_id: "source".into(),
+            entry_id: id.into(),
+        };
+        let rows = |rig: &TestPlaylistRig, folder: &str| {
+            media_context_entries(
+                UiLocale::En,
+                &rig.catalog,
+                &rig.plugins,
+                &ContextTarget::Media {
+                    uri: plugin("shared-video"),
+                    catalog_row: None,
+                    title: folder.into(),
+                    kind: None,
+                    folder_id: Some(folder.into()),
+                },
+                || rig.view(None),
+                None,
+                None,
+            )
+        };
+        let pin = rows(&rig, "first")
+            .into_iter()
+            .find_map(|row| match row {
+                ContextEntry::Item {
+                    action:
+                        ContextAction::MediaPinBookmark {
+                            uri,
+                            title,
+                            folder_id,
+                        },
+                    ..
+                } => Some((title, uri, folder_id)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pin.1, plugin("first"));
+        assert_eq!(pin.2.as_deref(), Some("first"));
+        let bookmark = rig.catalog.pin_bookmark(pin.0, pin.1, pin.2).unwrap();
+        assert!(
+            matches!(rows(&rig,"first").last(), Some(ContextEntry::Item {action: ContextAction::RemoveBookmark(found), ..}) if found == &bookmark)
+        );
+        assert!(!rows(&rig, "second").iter().any(|row| matches!(
+            row,
+            ContextEntry::Item {
+                action: ContextAction::RemoveBookmark(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn folder_browse_play_queue_and_bookmark_actions_are_distinct() {
+        use super::{ContextTarget, MediaUri, media_context_entries};
+        let (mut rig, _) = TestPlaylistRig::new("folder-actions", &["A"], None, &[]);
+        let uri = MediaUri::Local(rig.catalog.local_dir().folder().unwrap().to_owned());
+        let target = ContextTarget::Media {
+            uri: uri.clone(),
+            catalog_row: None,
+            title: "Folder".into(),
+            kind: None,
+            folder_id: None,
+        };
+        let rows = |rig: &TestPlaylistRig| {
+            media_context_entries(
+                UiLocale::En,
+                &rig.catalog,
+                &rig.plugins,
+                &target,
+                || rig.view(None),
+                None,
+                None,
+            )
+        };
+        let first = rows(&rig);
+        assert!(matches!(
+            &first[0],
+            ContextEntry::Item {
+                action: ContextAction::MediaOpen {
+                    is_folder: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &first[1],
+            ContextEntry::Item {
+                action: ContextAction::PlayFolder { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &first[3],
+            ContextEntry::Item {
+                action: ContextAction::QueueLocalFolder(_),
+                ..
+            }
+        ));
+        let pin = first
+            .iter()
+            .find(|row| {
+                matches!(
+                    row,
+                    ContextEntry::Item {
+                        action: ContextAction::MediaPinBookmark { .. },
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+            .element_id(None);
+        let bookmark = rig
+            .catalog
+            .pin_bookmark("Folder".into(), uri, None)
+            .unwrap();
+        let pinned = rows(&rig);
+        assert!(super::context_selected_index(&pinned, pin.as_ref(), None).is_none());
+        assert!(
+            matches!(pinned.last(), Some(ContextEntry::Item {action: ContextAction::RemoveBookmark(b), ..}) if *b == bookmark)
+        );
     }
 
     #[test]
@@ -2000,295 +2521,68 @@ mod tests {
     }
 
     #[test]
-    fn viewport_playback_menu_lists_all_five_after_playback_modes_with_active_check() {
-        for loc in [UiLocale::ZhHans, UiLocale::En] {
-            let expected_header = loc.pick("播完后", "After Playback");
-            for active_mode in OnEof::ALL {
-                let entries = viewport_playback_context_entries(
-                    loc,
-                    ViewportPlaybackMenuState {
-                        kind: Some(Kind::Video),
-                        paused: false,
-                        is_live: false,
-                        ab_start: None,
-                        ab_end: None,
-                        effective_mode: active_mode,
-                        in_queue: false,
-                    },
-                    |_| None,
-                );
-                assert!(
-                    entries
-                        .iter()
-                        .any(|e| matches!(e, ContextEntry::Header(h) if h == expected_header)),
-                    "missing after-playback header for {loc:?}"
-                );
-                // Legacy redundant cycle/loop items must not reappear.
-                assert!(!entries.iter().any(|e| matches!(
-                    e,
-                    ContextEntry::Item {
-                        action: ContextAction::Action("cycle_playback_mode" | "toggle_loop"),
-                        ..
-                    }
-                )));
-                let mode_items: Vec<_> = entries
-                    .iter()
-                    .filter_map(|e| match e {
+    fn playback_menu_only_offers_the_next_loop_step_and_clear_when_needed() {
+        for kind in [Kind::Video, Kind::Audio] {
+            for (a, b, step) in [
+                (None, None, "Set Start"),
+                (Some(1.), None, "Set End"),
+                (Some(1.), Some(5.), "Adjust"),
+            ] {
+                let menu = |is_live| {
+                    viewport_playback_context_entries(
+                        UiLocale::En,
+                        ViewportPlaybackMenuState {
+                            kind: Some(kind),
+                            paused: false,
+                            is_live,
+                            ab_start: a,
+                            ab_end: b,
+                        },
+                        |id| Some(id.to_string().into()),
+                    )
+                };
+                let rows = menu(false);
+                assert_eq!(rows.len(), if a.is_some() { 3 } else { 2 });
+                assert!(matches!(&rows[1], ContextEntry::Item {
+                    label, shortcut: Some(key), action: ContextAction::Action("cycle_ab_loop"), ..
+                } if label.ends_with(step) && key.as_ref() == "cycle_ab_loop"));
+                if a.is_some() {
+                    assert!(matches!(
+                        rows[2],
                         ContextEntry::Item {
-                            glyph,
-                            label,
-                            shortcut,
-                            active_accent,
-                            checked,
-                            action: ContextAction::SetPlaybackMode(mode),
-                        } => Some((
-                            *glyph,
-                            label.as_ref(),
-                            shortcut.as_ref(),
-                            *active_accent,
-                            *checked,
-                            *mode,
-                        )),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(mode_items.len(), OnEof::ALL.len());
-                for ((glyph, label, shortcut, active_accent, checked, mode), expected) in
-                    mode_items.into_iter().zip(OnEof::ALL)
-                {
-                    assert_eq!(mode, expected);
-                    assert_eq!(glyph, Some(playback_mode_icon(expected)));
-                    assert_eq!(label, on_eof_label(loc, expected));
-                    assert!(shortcut.is_none());
-                    assert_eq!(checked, expected == active_mode);
-                    assert_eq!(active_accent, expected == active_mode);
-                }
-            }
-        }
-
-        // Keyboard navigation skips the Divider and Header straight onto all 5 modes.
-        let entries = viewport_playback_context_entries(
-            UiLocale::ZhHans,
-            ViewportPlaybackMenuState {
-                kind: Some(Kind::Audio),
-                paused: true,
-                is_live: false,
-                ab_start: None,
-                ab_end: None,
-                effective_mode: OnEof::RepeatAll,
-                in_queue: false,
-            },
-            |_| None,
-        );
-        // Audio omits video-only frame stepping but retains all 5 after-playback modes.
-        assert!(!entries.iter().any(|e| matches!(
-            e,
-            ContextEntry::Item {
-                action: ContextAction::Action("frame_back" | "frame_forward"),
-                ..
-            }
-        )));
-        let selectable: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| e.is_selectable().then_some(i))
-            .collect();
-        // Play, A-B Loop, then the 5 OnEof modes.
-        assert_eq!(selectable.len(), 2 + OnEof::ALL.len());
-        let down = MenuKey::parse("down", false).unwrap();
-        assert_eq!(down, MenuKey::Down);
-        let after_ab = down.target(Some(selectable[1]), entries.len(), |i| {
-            entries[i].is_selectable()
-        });
-        assert_eq!(after_ab, Some(selectable[2]));
-        assert!(matches!(
-            &entries[selectable[2]],
-            ContextEntry::Item {
-                action: ContextAction::SetPlaybackMode(OnEof::Pause),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn viewport_playback_menu_supports_active_queue_pause_after_current_and_skips_live_and_photo() {
-        for loc in [UiLocale::ZhHans, UiLocale::En] {
-            let pause_after_current = loc.pick("本曲播完暂停", "Pause After Current");
-            for active_mode in [OnEof::Pause, OnEof::RepeatAll] {
-                let entries = viewport_playback_context_entries(
-                    loc,
-                    ViewportPlaybackMenuState {
-                        kind: Some(Kind::Video),
-                        paused: false,
-                        is_live: false,
-                        ab_start: None,
-                        ab_end: None,
-                        effective_mode: active_mode,
-                        in_queue: true,
-                    },
-                    |_| None,
-                );
-                let pause_item = entries
-                    .iter()
-                    .find_map(|e| match e {
-                        ContextEntry::Item {
-                            label,
-                            active_accent,
-                            checked,
-                            action: ContextAction::SetPlaybackMode(OnEof::Pause),
+                            action: ContextAction::Action("clear_ab_loop"),
                             ..
-                        } => Some((label.as_ref(), *active_accent, *checked)),
-                        _ => None,
-                    })
-                    .expect("Pause entry present");
-                assert_eq!(pause_item.0, pause_after_current);
-                assert_eq!(pause_item.1, active_mode == OnEof::Pause);
-                assert_eq!(pause_item.2, active_mode == OnEof::Pause);
+                        }
+                    ));
+                }
+                assert!(matches!(
+                    &menu(true)[..],
+                    [ContextEntry::Item {
+                        action: ContextAction::Action("toggle_pause"),
+                        ..
+                    }]
+                ));
             }
-        }
-
-        // Live streams expose only Play/Pause + trailing divider, no after-playback modes.
-        let live = viewport_playback_context_entries(
-            UiLocale::ZhHans,
-            ViewportPlaybackMenuState {
-                kind: Some(Kind::Video),
-                paused: false,
-                is_live: true,
-                ab_start: None,
-                ab_end: None,
-                effective_mode: OnEof::Pause,
-                in_queue: false,
-            },
-            |_| None,
-        );
-        assert!(!live.iter().any(|e| matches!(
-            e,
-            ContextEntry::Item {
-                action: ContextAction::SetPlaybackMode(_),
-                ..
-            } | ContextEntry::Header(_)
-        )));
-
-        // Photos and idle viewports are completely unaffected.
-        for kind in [Some(Kind::Photo), None] {
-            assert!(
-                viewport_playback_context_entries(
-                    UiLocale::ZhHans,
-                    ViewportPlaybackMenuState {
-                        kind,
-                        paused: false,
-                        is_live: false,
-                        ab_start: None,
-                        ab_end: None,
-                        effective_mode: OnEof::Next,
-                        in_queue: false,
-                    },
-                    |_| None,
-                )
-                .is_empty()
-            );
         }
     }
 
     #[test]
-    fn photo_menu_uses_current_view_and_live_bindings_and_omits_unavailable_actions() {
-        let entries = photo_context_entries(
-            UiLocale::ZhHans,
-            false,
-            true,
-            Some(true),
-            Some(false),
-            |id| (id == "toggle_image_size").then(|| "Alt+1".into()),
-        );
-        assert_eq!(entries.len(), 4);
-        for (entry, (expected, text, enabled)) in entries.iter().zip([
-            ("fit_image", "适应窗口", false),
-            ("toggle_image_size", "原始大小 (1:1)", true),
-            ("toggle_filmstrip", "隐藏缩略图条", true),
-            ("toggle_slideshow", "开始幻灯片", false),
-        ]) {
-            let ContextEntry::Item {
-                label,
-                action: ContextAction::Action(id),
-                active_accent,
-                shortcut,
-                ..
-            } = entry
-            else {
-                panic!("expected a photo action")
-            };
-            assert_eq!(*id, expected);
-            assert!(iris_core::keymap::find_action(id).is_some());
-            assert_eq!(label.as_ref(), text);
-            assert_eq!(*active_accent, enabled);
-            assert_eq!(
-                shortcut.as_ref().map(gpui::SharedString::as_str),
-                (expected == "toggle_image_size").then_some("Alt+1")
-            );
-        }
-        let single = photo_context_entries(UiLocale::En, true, false, None, None, |_| None);
-        assert_eq!(single.len(), 2);
-        assert!(matches!(
-            &single[0],
-            ContextEntry::Item {
-                active_accent: true,
-                action: ContextAction::Action("fit_image"),
-                ..
-            }
-        ));
-        let playing =
-            photo_context_entries(UiLocale::En, false, false, Some(false), Some(true), |_| {
-                None
-            });
-        assert!(
-            matches!(&playing[2], ContextEntry::Item {label, active_accent: false, ..} if label.as_ref() == "Show Filmstrip")
-        );
-        assert!(
-            matches!(&playing[3], ContextEntry::Item {label, active_accent: true, ..} if label.as_ref() == "Pause Slideshow")
-        );
+    fn photo_zoom_offers_one_destination_and_cancelling_is_not_selectable() {
+        assert_eq!(photo_zoom_action(true).1, "fit_image");
+        assert_eq!(photo_zoom_action(false).1, "toggle_image_size");
+        let row = ContextEntry::Disabled(crate::assets::Icon::Close, "Cancelling");
+        assert!(!row.is_selectable());
+        assert!(row.element_id(Some(9)).is_none());
     }
 
     #[test]
-    fn viewport_preset_escape_entries_cover_non_default_presets_and_frameless() {
-        assert!(viewport_preset_escape_entries(UiLocale::ZhHans, "default", false).is_empty());
-
-        let frameless_default = viewport_preset_escape_entries(UiLocale::En, "default", true);
-        assert_eq!(frameless_default.len(), 1);
-        assert!(matches!(
-            &frameless_default[0],
-            ContextEntry::Item {
-                label,
-                active_accent: false,
-                action: ContextAction::OpenPresetsPopover,
-                ..
-            } if label.as_ref() == "Switch Preset…"
-        ));
-
-        for non_standard in [false, true] {
-            let entries = viewport_preset_escape_entries(
-                UiLocale::ZhHans,
-                "plugin:hongguo:binge-16-9",
-                non_standard,
-            );
-            assert_eq!(entries.len(), 2);
-            assert!(matches!(
-                &entries[0],
-                ContextEntry::Item {
-                    label,
-                    active_accent: true,
-                    action: ContextAction::Action("preset:default"),
-                    ..
-                } if label.as_ref() == "退回默认预设"
-            ));
-            assert!(matches!(
-                &entries[1],
-                ContextEntry::Item {
-                    label,
-                    active_accent: false,
-                    action: ContextAction::OpenPresetsPopover,
-                    ..
-                } if label.as_ref() == "切换预设…"
-            ));
-        }
+    fn only_the_exact_plugin_name_is_redundant_under_a_group_header() {
+        assert_eq!(super::plugin_row_title("Demo", "Demo: Run"), "Run");
+        assert_eq!(super::plugin_row_title("示例", "示例：切换"), "切换");
+        assert_eq!(super::plugin_row_title("Demo", "Demo: "), "Demo: ");
+        assert_eq!(
+            super::plugin_row_title("Demo", "Demo tools: Run"),
+            "Demo tools: Run"
+        );
     }
 }

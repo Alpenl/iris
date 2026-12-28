@@ -45,6 +45,7 @@ pub(super) struct OverlayState {
     pub(super) popover_view: super::popover::PopoverView,
     pub(super) context_menu: Option<ContextMenu>,
     pub(super) context_menu_selection: Option<gpui::ElementId>,
+    pub(super) context_submenu_parent: Option<gpui::ElementId>,
     pub(in crate::ui) app_menu: Option<AppMenuState>,
     pub(super) palette_open: bool,
     pub(super) palette_selection: OnceCell<(usize, gpui::ElementId)>,
@@ -94,6 +95,7 @@ impl Default for OverlayState {
             popover_view: Default::default(),
             context_menu: None,
             context_menu_selection: None,
+            context_submenu_parent: None,
             app_menu: None,
             palette_open: false,
             palette_selection: OnceCell::new(),
@@ -304,7 +306,17 @@ impl OverlayState {
         self.close_popover();
         self.context_menu = None;
         self.context_menu_selection = None;
+        self.context_submenu_parent = None;
         self.app_menu = None;
+    }
+
+    pub(super) fn leave_context_submenu(&mut self) -> bool {
+        let Some(parent) = self.context_submenu_parent.take() else {
+            return false;
+        };
+        self.context_menu_selection = Some(parent);
+        self.reset_menu_scroll();
+        true
     }
 
     pub(super) fn close_variants_popover(&mut self) {
@@ -650,8 +662,10 @@ impl OverlayState {
                 unreachable!("the draft has its own Escape path")
             }
             Some(ActiveOverlayLayer::ContextMenu) => {
-                self.context_menu = None;
-                self.context_menu_selection = None;
+                if !self.leave_context_submenu() {
+                    self.context_menu = None;
+                    self.context_menu_selection = None;
+                }
                 EscapeStep::CloseContextMenu
             }
             Some(ActiveOverlayLayer::AppMenu) => {
@@ -701,5 +715,31 @@ impl OverlayState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use crate::ui::state::ContextTarget;
+
+    #[test]
+    fn escape_restores_parent_selection_before_closing_the_context_menu() {
+        let mut overlays = OverlayState::default();
+        let mut inputs = TextInputBuffers::default();
+        overlays.open_context_menu(ContextMenu {
+            child: None,
+            pos: gpui::point(gpui::px(10.), gpui::px(20.)),
+            target: ContextTarget::Viewport,
+        });
+        overlays.context_submenu_parent = Some("aspect".into());
+        overlays.context_menu_selection = Some("16-9".into());
+        overlays.dismiss_next_escape(&mut inputs, PluginFormLayer::None, false, false);
+        assert!(overlays.context_menu.is_some());
+        assert!(overlays.context_submenu_parent.is_none());
+        assert_eq!(overlays.context_menu_selection, Some("aspect".into()));
+        overlays.dismiss_next_escape(&mut inputs, PluginFormLayer::None, false, false);
+        assert!(overlays.context_menu.is_none());
+        assert!(overlays.context_menu_selection.is_none());
     }
 }

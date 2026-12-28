@@ -327,20 +327,18 @@ impl WindowShell {
             && self.playback_view().state().volume >= iris_core::settings::DEFAULT_MAX_VOLUME - 0.5;
         match self.app.adjust_volume_by(delta, Instant::now()) {
             Err(error) => {
-                let prefix = self.ui_locale().pick("操作失败", "Action failed");
-                self.show_toast(format!("{prefix} · {error}"), cx);
+                self.show_error_with_details(
+                    self.ui_locale().pick("没有成功，请重试", "Try again"),
+                    error.to_string(),
+                    false,
+                    cx,
+                );
             }
             Ok(wb) => {
                 self.apply_workbench_changes(wb, None, cx);
                 if at_default_ceiling {
                     let loc = self.ui_locale();
-                    self.show_osd(
-                        loc.pick(
-                            "音量 · 100%（音频菜单可开启 200% 增益）",
-                            "Volume · 100% (enable 200% boost in Audio menu)",
-                        ),
-                        cx,
-                    );
+                    self.show_osd(loc.pick("音量 100", "Volume 100"), cx);
                 }
             }
         }
@@ -393,20 +391,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
-        let osd = if self.app.is_queue_active_for_current() && mode == OnEof::Pause {
-            loc.pick(
-                "播放模式 · 本曲播完后暂停",
-                "Playback Mode · Pause After Current",
-            )
-            .to_owned()
-        } else {
-            format!(
-                "{} · {}",
-                loc.pick("播放模式", "Playback Mode"),
-                super::strings::settings::media::on_eof_label(loc, mode),
-            )
-        };
-        self.show_osd(osd, cx);
+        self.show_osd(super::strings::settings::media::on_eof_label(loc, mode), cx);
         if queue_changed {
             self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
         }
@@ -513,10 +498,10 @@ impl WindowShell {
             let loc = self.ui_locale();
             let msg = match loc {
                 iris_core::locale::UiLocale::ZhHans => {
-                    format!("已排队 1 个字幕文件（忽略其余 {ignored} 个）")
+                    format!("视频打开后加载 1 条字幕，跳过 {ignored} 个")
                 }
                 iris_core::locale::UiLocale::En => {
-                    format!("Queued 1 subtitle file (ignored {ignored} extra)")
+                    format!("One subtitle queued, skipped {ignored}")
                 }
             };
             self.show_toast(msg, cx);
