@@ -2479,6 +2479,61 @@ fn eof_batches_intervening_control_or_replacement_owns_a_paused_item() {
 }
 
 #[test]
+fn eof_batches_late_play_receipt_cannot_authorize_an_earlier_end() {
+    use SessionEvent::*;
+    expect_eof_across_batches(
+        || {
+            let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+            ctrl.session_mut().async_pause = true;
+            ctrl.session_mut().state.paused = true;
+            assert!(ctrl.toggle_pause().claimed_playback);
+            ctrl.session_mut()
+                .state
+                .track_submission(&Command::TogglePlayback, 9);
+            (
+                ctrl,
+                [
+                    Paused(false),
+                    Ended(true),
+                    CommandReply { id: 9, error: 0 },
+                    Paused(true),
+                ],
+            )
+        },
+        EofOutcome::SaveAndSettle,
+    );
+}
+
+#[test]
+fn eof_batches_stale_unpause_cannot_cancel_an_explicit_pause_in_flight() {
+    use SessionEvent::*;
+    for first in [true, false] {
+        expect_eof_across_batches(
+            || {
+                let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
+                ctrl.session_mut().async_pause = true;
+                assert!(!ctrl.toggle_pause().claimed_playback);
+                ctrl.session_mut()
+                    .state
+                    .track_submission(&Command::TogglePlayback, 7);
+                let mut updates = [
+                    Paused(true),
+                    Paused(false),
+                    CommandReply { id: 7, error: 0 },
+                    Paused(true),
+                    Ended(true),
+                ];
+                if first {
+                    updates.swap(0, 2);
+                }
+                (ctrl, updates)
+            },
+            EofOutcome::SaveAndSettle,
+        );
+    }
+}
+
+#[test]
 fn eof_batches_automatic_outro_seek_preserves_the_playing_intent() {
     use SessionEvent::*;
     expect_eof_across_batches(
