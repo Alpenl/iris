@@ -24,6 +24,7 @@ const SHARE_API_URL: &str = "https://h5.pipigx.com/ppapi/share/fetch_content";
 const RECOMMEND_API_URL: &str = "https://api.ippzone.com/index/recommend";
 const SEARCH_API_URL: &str = "https://api.ippzone.com/search/post";
 const COMMENTS_API_URL: &str = "https://api.ippzone.com/review/reviewsV2";
+const SUBCOMMENTS_API_URL: &str = "https://api.ippzone.com/review/flat_sub_reviews";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 256 * 1024;
 
@@ -221,8 +222,8 @@ impl Plugin {
         folder_id: String,
         cursor: Option<String>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let (post_id, rids) = if let Some(rest) = folder_id.strip_prefix("comments:") {
-            (rest.split(':').next().unwrap_or(""), Vec::new())
+        let (post_id, parent_review_id) = if let Some(rest) = folder_id.strip_prefix("comments:") {
+            (rest.split(':').next().unwrap_or(""), None)
         } else if let Some(rest) = folder_id.strip_prefix("comment:") {
             let mut parts = rest.splitn(2, ':');
             let post_id = parts.next().unwrap_or("");
@@ -230,19 +231,31 @@ impl Plugin {
             if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
                 return Ok(vec![source_error(request_id, "评论 ID 无效", SourceErrorKind::Config, None)]);
             }
-            (post_id, vec![rid.to_owned()])
+            (post_id, Some(rid))
         } else {
             return Ok(vec![source_error(request_id, "无法识别评论目录", SourceErrorKind::Config, None)]);
         };
         if post_id.is_empty() || !post_id.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(vec![source_error(request_id, "评论对应的帖子 ID 无效", SourceErrorKind::Config, None)]);
         }
-        let body = comments::comments_request(post_id, cursor.as_deref(), &rids);
+
+        // Top-level comments and a comment's flat replies are different Android API calls.
+        let (url, body) = if let Some(parent_id) = parent_review_id {
+            (
+                SUBCOMMENTS_API_URL,
+                comments::sub_comments_request(post_id, parent_id, cursor.as_deref()),
+            )
+        } else {
+            (
+                COMMENTS_API_URL,
+                comments::comments_request(post_id, cursor.as_deref()),
+            )
+        };
         Self::begin_http(
             host,
             state,
             request_id,
-            COMMENTS_API_URL,
+            url,
             "https://api.ippzone.com".to_owned(),
             "https://h5.ippzone.com/".to_owned(),
             body,
