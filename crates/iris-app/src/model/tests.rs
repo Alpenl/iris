@@ -2523,6 +2523,167 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     assert_eq!(np_update, Some(None));
 }
 
+#[test]
+fn preset_guard_refresh_tracks_live_loads_and_never_applies_the_switch() {
+    use crate::{GuardedPresetSwitchOutcome as Guard, PresetSwitchRequest as Request};
+    let dir = TempAppDir::new("preset-live-refresh");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let target = wave3::save_stream_preset(&mut app, false);
+    let mut peer = wave3::preset_peer(&dir, &app);
+    let now = Instant::now();
+    app.playback
+        .session_mut()
+        .play_plugin_item("iris.webdav", "nas", "one");
+    let files = || {
+        (
+            std::fs::read(dir.join("settings.conf")).ok(),
+            std::fs::read(dir.join("presets.json")).unwrap(),
+        )
+    };
+    let before = files();
+    let disabled = app.settings().disabled_plugins.clone();
+    let commands = app.playback.session().commands.clone();
+    let Guard::NeedsConfirmation(first) = app
+        .try_switch_preset_guarded(
+            &Request::Activate(target.clone()),
+            None,
+            &peer.active_preset_streams(),
+            now,
+        )
+        .unwrap()
+    else {
+        panic!("expected a local interruption")
+    };
+    app.playback.session_mut().state.paused = true;
+    app.playback.session_mut().state.time_pos += 5.;
+    let unchanged = app
+        .refresh_preset_switch(&first, Some((900., 650.)), &peer.active_preset_streams())
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &unchanged));
+
+    peer.playback
+        .session_mut()
+        .play_plugin_item("vendor.b", "songs", "two");
+    let peers = peer.active_preset_streams();
+    let both = app.refresh_preset_switch(&first, None, &peers).unwrap();
+    assert!(both.changed);
+    assert_eq!(both.affected().len(), 2);
+    assert!(both.affected().iter().any(|(_, pid)| pid == "vendor.b"));
+    assert!(
+        app.refresh_preset_switch(&first, None, &BTreeSet::new())
+            .is_none()
+    );
+    assert!(matches!(
+        app.confirm_preset_switch(&first, None, &peers, now),
+        Ok(Guard::Unavailable)
+    ));
+
+    // Reopening the exact same URI changes the consent even if the text is identical.
+    peer.playback.commit_media_open_generation();
+    let peers = peer.active_preset_streams();
+    let reopened = app.refresh_preset_switch(&both, None, &peers).unwrap();
+    assert_eq!(reopened.affected(), both.affected());
+    assert!(!Arc::ptr_eq(&both, &reopened));
+    assert!(reopened.changed);
+    assert!(!app.cancel_preset_switch(&both));
+    assert!(matches!(
+        app.confirm_preset_switch(&both, None, &peers, now),
+        Ok(Guard::Unavailable)
+    ));
+
+    peer.playback.session_mut().state.ended = true;
+    let remaining = app
+        .refresh_preset_switch(&reopened, None, &peer.active_preset_streams())
+        .unwrap();
+    assert_eq!(remaining.affected(), first.affected());
+    assert!(!remaining.changed);
+    assert!(!Arc::ptr_eq(&remaining, &first));
+    app.playback.session_mut().state.ended = true;
+    let none = app
+        .refresh_preset_switch(&remaining, None, &peer.active_preset_streams())
+        .unwrap();
+    assert!(none.affected().is_empty());
+    assert!(app.has_pending_preset_switch());
+
+    // A peer may start after the last refresh but before the button event.
+    peer.playback
+        .session_mut()
+        .play_plugin_item("vendor.b", "songs", "three");
+    let peers = peer.active_preset_streams();
+    let Guard::NeedsConfirmation(latest) =
+        app.confirm_preset_switch(&none, None, &peers, now).unwrap()
+    else {
+        panic!("new playback needs a fresh decision");
+    };
+    assert!(latest.changed);
+    assert_eq!(latest.affected().len(), 1);
+    assert_eq!(latest.affected()[0].1, "vendor.b");
+    assert_eq!(app.settings().active_preset, "default");
+    assert_eq!(app.settings().disabled_plugins, disabled);
+    assert_eq!(app.playback.session().commands, commands);
+    assert_eq!(files(), before);
+    assert!(matches!(
+        app.confirm_preset_switch(&latest, None, &peers, now),
+        Ok(Guard::Switched(_))
+    ));
+    assert_eq!(app.settings().active_preset, target);
+    assert!(app.refresh_preset_switch(&latest, None, &peers).is_none());
+    app.shutdown_plugins();
+}
+
+#[test]
+fn preset_guard_refresh_preserves_active_delete_until_decision_or_invalidation() {
+    use crate::{GuardedPresetSwitchOutcome as Guard, PresetSwitchRequest as Request};
+    let dir = TempAppDir::new("preset-delete-refresh");
+    let (mut app, _, _, _) = build_test_app_model(&dir);
+    let now = Instant::now();
+    app.workbench
+        .set_plugin_enabled_preference("iris.webdav", false);
+    let id = wave3::save_stream_preset(&mut app, true);
+    app.switch_preset(&id, None, now).unwrap();
+    app.playback
+        .session_mut()
+        .play_plugin_item("iris.webdav", "nas", "one");
+    let peers = BTreeSet::new();
+    let delete = Request::Delete(id.clone());
+    let Guard::NeedsConfirmation(first) = app
+        .try_switch_preset_guarded(&delete, None, &peers, now)
+        .unwrap()
+    else {
+        panic!("deleting the active preset would disable the provider");
+    };
+    app.playback.session_mut().state.ended = true;
+    let clear = app.refresh_preset_switch(&first, None, &peers).unwrap();
+    assert!(clear.affected().is_empty());
+    assert!(app.find_preset(&id).is_some());
+    assert_eq!(app.settings().active_preset, id);
+    assert!(app.cancel_preset_switch(&clear));
+
+    app.playback.session_mut().state.ended = false;
+    let Guard::NeedsConfirmation(current) = app
+        .try_switch_preset_guarded(&delete, None, &peers, now)
+        .unwrap()
+    else {
+        panic!("expected a new delete request");
+    };
+    assert!(app.refresh_preset_switch(&clear, None, &peers).is_none());
+    assert!(app.has_pending_preset_switch());
+    assert!(
+        app.workbench_mut()
+            .rename_custom_preset(&id, "Renamed", "")
+            .unwrap()
+    );
+    assert!(app.refresh_preset_switch(&current, None, &peers).is_none());
+    assert!(!app.has_pending_preset_switch());
+    assert!(matches!(
+        app.confirm_preset_switch(&current, None, &peers, now),
+        Ok(Guard::Unavailable)
+    ));
+    assert_eq!(app.find_preset(&id).unwrap().name, "Renamed");
+    assert_eq!(app.settings().active_preset, id);
+    app.shutdown_plugins();
+}
+
 fn save_test_preset(
     app: &mut AppModel<MockAppSession>,
     name: &str,

@@ -88,9 +88,13 @@ impl std::fmt::Debug for PresetPeerStops {
 
 pub(super) struct PendingPresetSwitch {
     prompt: Arc<PresetSwitchPrompt>,
+    from: String,
+    preview: PresetSwitchPreview,
+}
+
+struct PresetSwitchPreview {
     target: WorkspacePreset,
     installation: Option<PresetInstallation>,
-    from: String,
     affected: BTreeSet<PresetStream>,
 }
 
@@ -529,6 +533,37 @@ impl<S: SessionPort> AppModel<S> {
             .is_some()
     }
 
+    /// Refresh only the displayed request. Even if the last stream ends, the
+    /// user still decides whether to apply the preset or delete it.
+    pub fn refresh_preset_switch(
+        &mut self,
+        prompt: &Arc<PresetSwitchPrompt>,
+        window_size: Option<(f32, f32)>,
+        peer_streams: &BTreeSet<PresetStream>,
+    ) -> Option<Arc<PresetSwitchPrompt>> {
+        let pending = self
+            .pending_preset_switch
+            .as_deref()
+            .filter(|pending| Arc::ptr_eq(&pending.prompt, prompt))?;
+        let Some(preview) =
+            self.preview_preset_switch(&prompt.request, Some(pending), window_size, peer_streams)
+        else {
+            self.pending_preset_switch = None;
+            return None;
+        };
+        // The same window and provider may already be playing a new load.
+        let previous = &pending.preview.affected;
+        let changed = if preview.affected == *previous {
+            if preview.target.localized_name(self.active_locale) == prompt.target_name {
+                return Some(Arc::clone(prompt));
+            }
+            prompt.changed
+        } else {
+            !preview.affected.is_subset(previous)
+        };
+        Some(self.present_preset_switch(&prompt.request, preview, changed))
+    }
+
     pub fn confirm_preset_switch(
         &mut self,
         prompt: &Arc<PresetSwitchPrompt>,
@@ -551,19 +586,17 @@ impl<S: SessionPort> AppModel<S> {
         )
     }
 
-    fn evaluate_preset_switch(
-        &mut self,
+    fn preview_preset_switch(
+        &self,
         request: &PresetSwitchRequest,
-        approved: Option<Box<PendingPresetSwitch>>,
+        pending: Option<&PendingPresetSwitch>,
         window_size: Option<(f32, f32)>,
         peer_streams: &BTreeSet<PresetStream>,
-        now: Instant,
-    ) -> Result<GuardedPresetSwitchOutcome, String> {
-        use GuardedPresetSwitchOutcome as Outcome;
+    ) -> Option<PresetSwitchPreview> {
         use PresetSwitchRequest as Request;
 
         let current = &self.workbench.settings.active_preset;
-        let Some(target) = (match request {
+        let target = match request {
             Request::Activate(id) | Request::Duplicate { source_id: id, .. } => {
                 self.find_preset(id)
             }
@@ -579,22 +612,19 @@ impl<S: SessionPort> AppModel<S> {
                 *scope,
                 &self.capture_current_layout_snap(window_size),
             )),
-        }) else {
-            return Ok(Outcome::Unavailable);
-        };
+        }?;
         let installation = if let Some(pid) = parse_plugin_preset_id(&target.id) {
-            let Some(identity) = self.preset_installation(pid) else {
-                return Ok(Outcome::Unavailable);
-            };
-            Some(identity)
+            Some(self.preset_installation(pid)?)
         } else {
             None
         };
 
-        if approved.as_ref().is_some_and(|p| {
-            p.target != target || p.installation != installation || p.from != *current
+        if pending.is_some_and(|p| {
+            p.preview.target != target
+                || p.preview.installation != installation
+                || p.from != *current
         }) {
-            return Ok(Outcome::Unavailable);
+            return None;
         }
 
         let affected = match request {
@@ -608,30 +638,65 @@ impl<S: SessionPort> AppModel<S> {
             ),
             _ => self.affected_preset_streams(&target, peer_streams),
         };
-        if !affected.is_empty()
+        Some(PresetSwitchPreview {
+            target,
+            installation,
+            affected,
+        })
+    }
+
+    fn present_preset_switch(
+        &mut self,
+        request: &PresetSwitchRequest,
+        preview: PresetSwitchPreview,
+        changed: bool,
+    ) -> Arc<PresetSwitchPrompt> {
+        let prompt = Arc::new(PresetSwitchPrompt {
+            request: request.clone(),
+            changed,
+            target_name: preview.target.localized_name(self.active_locale).to_owned(),
+            streams: preview
+                .affected
+                .iter()
+                .map(|s| (s.window, s.plugin_id.clone()))
+                .collect(),
+        });
+        self.pending_preset_switch = Some(Box::new(PendingPresetSwitch {
+            prompt: Arc::clone(&prompt),
+            from: self.workbench.settings.active_preset.clone(),
+            preview,
+        }));
+        prompt
+    }
+
+    fn evaluate_preset_switch(
+        &mut self,
+        request: &PresetSwitchRequest,
+        approved: Option<Box<PendingPresetSwitch>>,
+        window_size: Option<(f32, f32)>,
+        peer_streams: &BTreeSet<PresetStream>,
+        now: Instant,
+    ) -> Result<GuardedPresetSwitchOutcome, String> {
+        use GuardedPresetSwitchOutcome as Outcome;
+        use PresetSwitchRequest as Request;
+
+        let Some(preview) =
+            self.preview_preset_switch(request, approved.as_deref(), window_size, peer_streams)
+        else {
+            return Ok(Outcome::Unavailable);
+        };
+        if !preview.affected.is_empty()
             && !approved
                 .as_ref()
-                .is_some_and(|p| affected.is_subset(&p.affected))
+                .is_some_and(|p| preview.affected.is_subset(&p.preview.affected))
         {
-            let prompt = Arc::new(PresetSwitchPrompt {
-                request: request.clone(),
-                changed: approved.is_some(),
-                target_name: target.localized_name(self.active_locale).to_owned(),
-                streams: affected
-                    .iter()
-                    .map(|s| (s.window, s.plugin_id.clone()))
-                    .collect(),
-            });
-            self.pending_preset_switch = Some(Box::new(PendingPresetSwitch {
-                prompt: Arc::clone(&prompt),
-                target,
-                installation,
-                from: current.clone(),
-                affected,
-            }));
+            let prompt = self.present_preset_switch(request, preview, approved.is_some());
             return Ok(Outcome::NeedsConfirmation(prompt));
         }
 
+        let PresetSwitchPreview {
+            target, affected, ..
+        } = preview;
         let local = self.plugins.window().window_id().0;
         let mut peer_stops: Vec<_> = affected
             .into_iter()
