@@ -1853,31 +1853,12 @@ impl PluginController {
 }
 
 fn backfill_page_titles(store: &mut Store, plugin: &str, page: &SourcePage) {
-    // Recent history is bounded. Pick at most one title per actual media URI,
-    // preferring a direct row in either order. Aliases only fill missing titles.
-    let mut titles = Vec::new();
-    for uri in store.recent() {
-        if let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = uri
-            && plugin_id == plugin
-            && source_id == &page.source_id
-            && let Some(row) = page
-                .entries
-                .iter()
-                .filter(|e| e.kind != SourceEntryKind::Folder || e.playable_folder)
-                .filter(|e| e.playback_id() == entry_id)
-                .min_by_key(|e| e.id != *entry_id)
-            && (row.id == *entry_id || store.recent_title(uri).is_none())
-        {
-            titles.push((row.playback_id(), row.name.as_str()));
-        }
-    }
-    if !titles.is_empty() {
-        store.backfill_plugin_recent_titles(plugin, &page.source_id, titles);
-    }
+    let titles = page
+        .entries
+        .iter()
+        .filter(|e| e.kind != SourceEntryKind::Folder || e.playable_folder)
+        .map(|e| (e.id.as_str(), e.playback_id(), e.name.as_str()));
+    store.backfill_plugin_recent_titles(plugin, &page.source_id, titles);
 }
 
 fn map_controlled_state_key_to_api(key: ControlledStateKey) -> AutoRuleStateKey {
@@ -2024,6 +2005,42 @@ mod start_tests {
 mod tests {
     use super::*;
     use iris_core::ownership::SessionOwnership;
+
+    #[test]
+    fn stale_alias_page_preserves_a_siblings_direct_recent_title() {
+        use serde_json::json;
+
+        let dir = crate::test_support::TempDir::new("recent-sibling-alias");
+        let uri = MediaUri::Plugin {
+            plugin_id: "demo.audio".into(),
+            source_id: "album".into(),
+            entry_id: "a".into(),
+        };
+        let mut stale = Store::load_from_dir(&dir.0);
+        stale.push_recent(&uri);
+        let mut sibling = Store::load_from_dir(&dir.0);
+        let page = |row: serde_json::Value| {
+            serde_json::from_value(json!({
+                "source_id":"album", "title":"Album", "entries":[row]
+            }))
+            .unwrap()
+        };
+        backfill_page_titles(
+            &mut sibling,
+            "demo.audio",
+            &page(json!({"kind":"audio","id":"a","name":"Direct A"})),
+        );
+        assert_eq!(sibling.recent_title(&uri), Some("Direct A"));
+        assert_eq!(stale.recent_title(&uri), None);
+        backfill_page_titles(
+            &mut stale,
+            "demo.audio",
+            &page(json!({"kind":"audio","id":"alias","playback_id":"a","name":"Alias A"})),
+        );
+        let saved = Store::load_from_dir(&dir.0);
+        assert_eq!(saved.recent_title(&uri), Some("Direct A"));
+        assert_eq!(stale.recent_title(&uri), Some("Direct A"));
+    }
 
     #[test]
     fn recent_titles_follow_media_across_reused_rows_and_pages() {

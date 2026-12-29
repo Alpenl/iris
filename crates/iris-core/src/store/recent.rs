@@ -149,12 +149,19 @@ fn set_title(titles: &mut HashMap<MediaUri, String>, uri: &MediaUri, title: &str
     true
 }
 
-fn prune_recent_titles(recent: &[MediaUri], titles: &mut HashMap<MediaUri, String>) {
+fn prune_recent_titles<T>(recent: &[MediaUri], titles: &mut HashMap<MediaUri, T>) {
     if titles.is_empty() {
         return;
     }
     let live: HashSet<_> = recent.iter().collect();
     titles.retain(|k, _| live.contains(k));
+}
+
+/// A sibling may supply a title before we acquire the records lock.
+#[derive(Debug)]
+pub(super) enum TitleUpdate {
+    Set(String),
+    FillMissing(String),
 }
 
 /// One locked disk read, kept separate from local edits until the write succeeds.
@@ -268,8 +275,12 @@ impl RecentStore {
             &mut file.items,
             self.pushes.iter().filter(|uri| !prune.contains(uri)),
         );
-        for (uri, title) in &self.title_updates {
+        for (uri, update) in &self.title_updates {
             if file.items.contains(uri) {
+                let title = match update {
+                    TitleUpdate::FillMissing(_) if file.titles.contains_key(uri) => continue,
+                    TitleUpdate::Set(title) | TitleUpdate::FillMissing(title) => title,
+                };
                 file.changed |= set_title(&mut file.titles, uri, title);
             }
         }
@@ -335,7 +346,9 @@ impl Store {
             let mut changed = false;
             if let Some(clean) = title.and_then(sanitize_recent_title) {
                 changed = set_title(&mut self.recent.titles, uri, &clean);
-                self.recent.title_updates.insert(uri.clone(), clean);
+                self.recent
+                    .title_updates
+                    .insert(uri.clone(), TitleUpdate::Set(clean));
             }
             prune_recent_titles(&self.recent.items, &mut self.recent.titles);
             if changed || self.recent.titles.len() != count {
@@ -360,51 +373,72 @@ impl Store {
         self.push_recent(&MediaUri::from(path));
     }
 
-    /// Backfills display titles for existing recent plugin entries when a catalog page loads
-    /// (without reordering recency or overwriting titles from unrelated sources).
+    /// Each page row supplies (row ID, playback ID, name). Prefer a direct row
+    /// in either order. An alias may only supply a missing title.
     pub fn backfill_plugin_recent_titles<'a>(
         &mut self,
         plugin_id: &str,
         source_id: &str,
-        entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+        entries: impl IntoIterator<Item = (&'a str, &'a str, &'a str), IntoIter: Clone>,
     ) -> bool {
-        // Index the bounded recent list, consuming only the first nonempty
-        // name for each matching item, even if it is unchanged or rejected.
-        let mut waiting = Vec::new();
+        let entries = entries.into_iter();
+        let mut changed = false;
+        let mut pending = false;
         for uri in &self.recent.items {
-            if let MediaUri::Plugin {
+            let MediaUri::Plugin {
                 plugin_id: pid,
                 source_id: sid,
                 entry_id,
             } = uri
-                && pid == plugin_id
-                && sid == source_id
-            {
-                waiting.push((entry_id.as_str(), uri));
-            }
-        }
-        if waiting.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for (id, name) in entries {
-            if id.is_empty() || name.trim().is_empty() {
-                continue;
-            }
-            let Some(i) = waiting.iter().position(|(key, _)| *key == id) else {
+            else {
                 continue;
             };
-            let (_, uri) = waiting.swap_remove(i);
-            if self.recent.titles.get(uri).is_none_or(|old| old != name)
-                && let Some(clean) = sanitize_recent_title(name)
-                && set_title(&mut self.recent.titles, uri, &clean)
-            {
-                self.recent.title_updates.insert(uri.clone(), clean);
-                changed = true;
+            if pid != plugin_id || sid != source_id || entry_id.is_empty() {
+                continue;
             }
+            let Some((row, id, name)) = entries
+                .clone()
+                .filter(|(_, id, name)| *id == entry_id.as_str() && !name.trim().is_empty())
+                .min_by_key(|(row, id, _)| row != id)
+            else {
+                continue;
+            };
+            // A direct row supersedes a pending alias even when their text matches.
+            let direct = row == id;
+            let promote = direct
+                && matches!(
+                    self.recent.title_updates.get(uri),
+                    Some(TitleUpdate::FillMissing(_))
+                );
+            if !promote
+                && self
+                    .recent
+                    .titles
+                    .get(uri)
+                    .is_some_and(|old| !direct || old == name)
+            {
+                continue;
+            }
+            let Some(clean) = sanitize_recent_title(name) else {
+                continue;
+            };
+            if set_title(&mut self.recent.titles, uri, &clean) {
+                changed = true;
+            } else if !promote {
+                continue;
+            }
+            let update = if direct {
+                TitleUpdate::Set(clean)
+            } else {
+                TitleUpdate::FillMissing(clean)
+            };
+            self.recent.title_updates.insert(uri.clone(), update);
+            pending = true;
         }
         if changed {
             self.recent.titles_changed();
+        }
+        if pending {
             self.save();
         }
         changed

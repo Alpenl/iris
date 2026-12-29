@@ -628,7 +628,7 @@ pub(super) struct RecentStore {
     titles_revision: u64,
     pub(super) pushes: Vec<MediaUri>,
     pub(super) removals: HashSet<MediaUri>,
-    pub(super) title_updates: HashMap<MediaUri, String>,
+    title_updates: HashMap<MediaUri, recent::TitleUpdate>,
     pub(super) refresh: bool,
     pub(super) write_guard: WriteGuard,
 }

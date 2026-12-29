@@ -977,6 +977,63 @@ fn recent_title_revisions_survive_reordering_and_detect_eviction_and_replacement
 }
 
 #[test]
+fn pending_recent_aliases_merge_against_locked_titles_and_surviving_rows() {
+    let dir = TestDir::new("recent-alias-retry-titles");
+    let path = dir.join("recent.tsv");
+    let uri = |id: &str| MediaUri::Plugin {
+        plugin_id: "demo.audio".into(),
+        source_id: "album".into(),
+        entry_id: id.into(),
+    };
+    let row = |id, title| {
+        format!(
+            "{}\t{}\tfuture\t{id}\n",
+            hex_str(&uri(id).to_uri_string()),
+            hex_str(title)
+        )
+    };
+    std::fs::write(&path, [row("a", ""), row("b", ""), row("c", "")].concat()).unwrap();
+    let mut stale = Store::load_from_dir(dir.path());
+    let mut sibling = Store::load_from_dir(dir.path());
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert!(stale.backfill_plugin_recent_titles(
+        "demo.audio",
+        "album",
+        [
+            ("alias-a", "a", "Alias A"),
+            ("alias-b", "b", "New B"),
+            ("alias-c", "c", "Alias C")
+        ],
+    ));
+    assert!(stale.is_dirty());
+    drop(lock);
+
+    sibling.backfill_plugin_recent_titles(
+        "demo.audio",
+        "album",
+        [("a", "a", "Direct A"), ("b", "b", "Old B")],
+    );
+    assert!(sibling.remove_recent(&uri("c")));
+    sibling.push_recent(&uri("d"));
+    // B now has a direct title, even though its text matches the pending alias.
+    stale.backfill_plugin_recent_titles("demo.audio", "album", [("b", "b", "New B")]);
+    assert!(!stale.is_dirty());
+    assert_eq!(stale.recent(), &[uri("d"), uri("a"), uri("b")]);
+    assert_eq!(stale.recent_title(&uri("a")), Some("Direct A"));
+    assert_eq!(stale.recent_title(&uri("b")), Some("New B"));
+    assert_eq!(stale.recent_title(&uri("c")), None);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!(
+            "{}\n{}{}",
+            hex_str(&uri("d").to_uri_string()),
+            row("a", "Direct A"),
+            row("b", "New B")
+        )
+    );
+}
+
+#[test]
 fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     let dir = TestDir::new("store-recent-titles");
     let bv1 = MediaUri::Plugin {
@@ -1009,7 +1066,7 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     assert!(!store.backfill_plugin_recent_titles(
         "community.bilibili",
         "history",
-        [("BV1EmykzjEU3", "Wrong Source Title")],
+        [("BV1EmykzjEU3", "BV1EmykzjEU3", "Wrong Source Title")],
     ));
     assert_eq!(store.recent_title(&bv2), None);
 
@@ -1017,7 +1074,11 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     assert!(store.backfill_plugin_recent_titles(
         "community.bilibili",
         "popular",
-        [("BV1EmykzjEU3", "  【4K】实拍\t演示\u{202E}\n视频  ")],
+        [(
+            "BV1EmykzjEU3",
+            "BV1EmykzjEU3",
+            "  【4K】实拍\t演示\u{202E}\n视频  "
+        )],
     ));
     assert_eq!(store.recent(), &[bv1.clone(), bv2.clone()]);
     assert_eq!(store.recent_display_name(&bv2), "【4K】实拍 演示 视频");
@@ -1027,7 +1088,10 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
         assert!(!store.backfill_plugin_recent_titles(
             "community.bilibili",
             "popular",
-            [("BV1EmykzjEU3", first), ("BV1EmykzjEU3", "Later duplicate")],
+            [
+                ("BV1EmykzjEU3", "BV1EmykzjEU3", first),
+                ("BV1EmykzjEU3", "BV1EmykzjEU3", "Later duplicate")
+            ],
         ));
     }
     assert_eq!(store.recent_display_name(&bv2), "【4K】实拍 演示 视频");
@@ -1037,7 +1101,7 @@ fn recent_titles_persist_sanitize_preserve_and_backfill_exact_source() {
     assert!(store.backfill_plugin_recent_titles(
         "community.bilibili",
         "recommend",
-        [("BV1nqyBzqEgd", "older title")],
+        [("BV1nqyBzqEgd", "BV1nqyBzqEgd", "older title")],
     ));
     assert!(store.is_dirty());
     drop(lock);
@@ -1421,7 +1485,7 @@ fn sibling_clear_drops_only_pre_clear_recent_edits_and_keeps_new_opens_and_progr
     assert!(sibling.backfill_plugin_recent_titles(
         "community.bilibili",
         "popular",
-        [("BV1EmykzjEU3", "Stale title")],
+        [("BV1EmykzjEU3", "BV1EmykzjEU3", "Stale title")],
     ));
     sibling.push_recent_with_title(&stale, Some("Stale"));
     assert!(sibling.remember(&stale, 32., 120., false));

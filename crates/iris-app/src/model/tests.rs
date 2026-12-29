@@ -3765,7 +3765,7 @@ fn favorite_titles_follow_opens_plugin_backfills_and_sibling_removals() {
         assert!(store.backfill_plugin_recent_titles(
             "org.test.demo",
             "source",
-            [("episode.mp4", "Page title")],
+            [("episode.mp4", "episode.mp4", "Page title")],
         ));
     });
     assert_eq!(app.catalog.items()[0].name, "Page title");
