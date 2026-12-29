@@ -2,7 +2,7 @@ use super::super::{
     WindowShell, actions::RatePhoto, state::BuiltinDialog, views::model_listener,
     window_manager::WindowManager,
 };
-use crate::ui::kit::text_label;
+use crate::ui::kit::{stable_element_id, stable_ui_hash, text_label};
 use crate::ui::strings::feedback;
 use crate::{
     assets::Icon,
@@ -464,27 +464,46 @@ pub(in crate::ui) fn photo_filters(
 struct AnnotationRenderCtx<'a> {
     model: &'a Entity<WindowShell>,
     shell: &'a WindowShell,
+    media: &'a MediaUri,
     loc: UiLocale,
     photo: bool,
     generation: u64,
     t: ThemeTokens,
 }
 
+impl AnnotationRenderCtx<'_> {
+    fn click(
+        &self,
+        action: impl Fn(&mut WindowShell, &mut gpui::Window, &mut Context<WindowShell>) + 'static,
+    ) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static {
+        let generation = self.generation;
+        model_listener(self.model, move |this, _, window, cx| {
+            if this.playback().load_generation() == generation {
+                action(this, window, cx);
+            }
+        })
+    }
+
+    fn marker_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: impl Fn(&mut WindowShell, &mut Context<WindowShell>) + 'static,
+    ) -> gpui::AnyElement {
+        chip_button(stable_element_id(id, self.generation), label, false, self.t)
+            .on_click(self.click(move |this, _, cx| action(this, cx)))
+            .into_any_element()
+    }
+}
+
 fn build_rating_buttons(
     rctx: &AnnotationRenderCtx<'_>,
     current_rating: u8,
 ) -> Vec<gpui::AnyElement> {
-    let (model, m, loc, photo, generation, t) = (
-        rctx.model,
-        rctx.shell,
-        rctx.loc,
-        rctx.photo,
-        rctx.generation,
-        rctx.t,
-    );
+    let (m, loc, photo, t) = (rctx.shell, rctx.loc, rctx.photo, rctx.t);
     (0u8..=5)
         .map(|rating| {
-            let id = ("rating", rating as usize);
+            let id = stable_element_id("rating", (rctx.generation, rating));
             let label = if rating == 0 && photo {
                 loc.pick("清除评分", "Clear rating").to_string()
             } else if rating == 0 {
@@ -510,10 +529,7 @@ fn build_rating_buttons(
                 chip_button(id, label, current_rating == rating, t)
             };
             button
-                .on_click(model_listener(model, move |this, _, window, cx| {
-                    if this.playback().load_generation() != generation {
-                        return;
-                    }
+                .on_click(rctx.click(move |this, window, cx| {
                     if photo {
                         this.rate_photo(&RatePhoto(rating), window, cx);
                     } else {
@@ -529,20 +545,13 @@ fn build_color_buttons(
     rctx: &AnnotationRenderCtx<'_>,
     current_color: Option<ColorLabel>,
 ) -> Vec<gpui::AnyElement> {
-    let (model, m, loc, photo, generation, t) = (
-        rctx.model,
-        rctx.shell,
-        rctx.loc,
-        rctx.photo,
-        rctx.generation,
-        rctx.t,
-    );
+    let (m, loc, photo, t) = (rctx.shell, rctx.loc, rctx.photo, rctx.t);
     COLOR_LABELS
         .iter()
         .copied()
         .enumerate()
         .map(|(i, color)| {
-            let id = ("color-label", i);
+            let id = stable_element_id("color-label", (rctx.generation, i));
             let name = color_label_opt_name(loc, color);
             let selected = current_color == color;
             let button = if !photo {
@@ -561,10 +570,7 @@ fn build_color_buttons(
             };
             button
                 .when(photo, |d| photo_button(m, "label", i, d))
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    if this.playback().load_generation() != generation {
-                        return;
-                    }
+                .on_click(rctx.click(move |this, _, cx| {
                     this.native_annotation(Some(StoreAnnotationEdit::Color { color }), cx);
                 }))
                 .into_any_element()
@@ -616,7 +622,8 @@ fn render_photo_annotations_panel(
             ]
             .map(|(action, id, label)| {
                 let enabled = m.app.can_replay_photo_edit(action);
-                photo_button(m, id, 0, chip_button(id, label, false, t))
+                let button = chip_button(stable_element_id(id, generation), label, false, t);
+                photo_button(m, id, 0, button)
                     .disabled_with_tip(
                         !enabled,
                         match action {
@@ -629,10 +636,8 @@ fn render_photo_annotations_panel(
                         },
                         m.act_tip(label, id),
                     )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        if this.playback().load_generation() == generation
-                            && this.app.can_replay_photo_edit(action)
-                        {
+                    .on_click(rctx.click(move |this, _, cx| {
+                        if this.app.can_replay_photo_edit(action) {
                             this.replay_photo_edit(action, cx);
                         }
                     }))
@@ -647,13 +652,16 @@ fn render_photo_annotations_panel(
                 m,
                 "photo_reject",
                 0,
-                chip_button("photo_reject", label, rejected, t),
+                chip_button(
+                    stable_element_id("photo_reject", (generation, rejected)),
+                    label,
+                    rejected,
+                    t,
+                ),
             )
             .tooltip(m.act_tip(label, "photo_reject"))
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.playback().load_generation() == generation {
-                    this.toggle_photo_rejection(Some(rejected), cx);
-                }
+            .on_click(rctx.click(move |this, _, cx| {
+                this.toggle_photo_rejection(Some(rejected), cx);
             }));
             let auto = m.app.photo_auto_advance();
             panel
@@ -691,40 +699,57 @@ fn render_photo_annotations_panel(
         .into_any_element()
 }
 
-fn render_marker_row(
-    model: &Entity<WindowShell>,
-    index: usize,
-    generation: u64,
-    marker: TimeMarker,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> gpui::Div {
-    let time = marker.position_ms as f64 / 1000.;
-    let edit_id = marker.id.clone();
-    let edit_pos = marker.position_ms;
-    let edit_label = marker.label.clone();
-    let edit_color = marker.color;
-    let remove_id = marker.id;
-    let seek_text = if let Some(color) = marker.color {
-        format!(
-            "{} · [{}] {}",
-            iris_core::player::format_time(time),
+// GPUI can carry a pending press across a redraw. A page slot can then show
+// another marker, even while the same media is still playing.
+fn marker_key(generation: u64, media: &MediaUri, marker: &TimeMarker) -> u64 {
+    stable_ui_hash((
+        generation,
+        media,
+        &marker.id,
+        marker.position_ms,
+        &marker.label,
+        marker.color.as_ref().map(std::mem::discriminant),
+    ))
+}
+
+fn render_marker_row(rctx: &AnnotationRenderCtx<'_>, marker: &TimeMarker) -> gpui::Div {
+    let (loc, t, generation) = (rctx.loc, rctx.t, rctx.generation);
+    let key = marker_key(generation, rctx.media, marker);
+    let id = |action| stable_element_id(action, key);
+    let on_marker =
+        |action: fn(&mut WindowShell, TimeMarker, &mut gpui::Window, &mut Context<WindowShell>)| {
+            let id = marker.id.clone();
+            rctx.click(move |this, w, cx| {
+                let Some(uri) = this.app.visible_annotation_uri() else {
+                    return;
+                };
+                let current = this
+                    .catalog()
+                    .store()
+                    .annotations(&uri)
+                    .and_then(|value| value.markers.get(&id))
+                    .filter(|m| marker_key(generation, &uri, m) == key)
+                    .cloned();
+                if let Some(marker) = current {
+                    action(this, marker, w, cx);
+                }
+            })
+        };
+    let time = iris_core::player::format_time(marker.position_ms as f64 / 1000.);
+    let seek_text = match marker.color {
+        Some(color) => format!(
+            "{time} · [{}] {}",
             color_label_name(loc, color),
             marker.label
-        )
-    } else {
-        format!(
-            "{} · {}",
-            iris_core::player::format_time(time),
-            marker.label
-        )
+        ),
+        None => format!("{time} · {}", marker.label),
     };
     hstack(4.)
         .w_full()
         .min_w(px(0.))
         .child(
             div()
-                .id(("marker-seek", index))
+                .id(id("marker-seek"))
                 .flex_1()
                 .min_w(px(0.))
                 .h(t.control_h_sm)
@@ -748,51 +773,36 @@ fn render_marker_row(
                         .min_w(px(0.))
                         .child(ellipsis_text(seek_text).flex_1()),
                 )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    if this.playback().load_generation() != generation {
-                        return;
-                    }
-                    let out = this.app.seek_absolute(time);
+                .on_click(on_marker(|this, marker, _, cx| {
+                    let out = this.app.seek_absolute(marker.position_ms as f64 / 1000.);
                     this.apply_playback_action(out, cx);
                 })),
         )
         .child(
-            chip_button(("marker-edit", index), loc.pick("编辑", "Edit"), false, t).on_click(
-                model_listener(model, move |this, _, w, cx| {
-                    if this.playback().load_generation() != generation {
-                        return;
-                    }
+            chip_button(id("marker-edit"), loc.pick("编辑", "Edit"), false, t).on_click(on_marker(
+                |this, marker, w, cx| {
                     this.open_builtin_dialog(
                         BuiltinDialog::EditTimeMarker {
-                            id: edit_id.clone(),
-                            position_ms: edit_pos,
-                            label: edit_label.clone(),
-                            color: edit_color,
+                            id: marker.id,
+                            position_ms: marker.position_ms,
+                            label: marker.label,
+                            color: marker.color,
                         },
                         w,
                         cx,
                     );
-                }),
-            ),
+                },
+            )),
         )
         .child(
-            chip_button(
-                ("marker-remove", index),
-                loc.pick("移除", "Remove"),
-                false,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.playback().load_generation() != generation {
-                    return;
-                }
-                this.native_annotation(
-                    Some(StoreAnnotationEdit::RemoveMarker {
-                        id: remove_id.clone(),
-                    }),
-                    cx,
-                );
-            })),
+            chip_button(id("marker-remove"), loc.pick("移除", "Remove"), false, t).on_click(
+                on_marker(|this, marker, _, cx| {
+                    this.native_annotation(
+                        Some(StoreAnnotationEdit::RemoveMarker { id: marker.id }),
+                        cx,
+                    );
+                }),
+            ),
         )
 }
 
@@ -802,20 +812,24 @@ fn render_media_markers_panel(
     ratings: Vec<gpui::AnyElement>,
     colors: Vec<gpui::AnyElement>,
 ) -> gpui::AnyElement {
-    let (model, m, loc, generation, t) =
-        (rctx.model, rctx.shell, rctx.loc, rctx.generation, rctx.t);
+    let (m, loc, generation, t) = (rctx.shell, rctx.loc, rctx.generation, rctx.t);
     let marker_count = value.markers.len();
     let has_chapters = !m.playback_view().state().chapters.is_empty();
     let pages = marker_count.div_ceil(8).max(1);
     let page = m.plugin_ui.marker_page_for(generation).min(pages - 1);
-    let mut all_markers: Vec<TimeMarker> = value.markers.values().cloned().collect();
+    let mut all_markers: Vec<_> = value.markers.values().collect();
     all_markers.sort_by(|a, b| a.position_ms.cmp(&b.position_ms).then(a.id.cmp(&b.id)));
     let marker_rows = all_markers
         .into_iter()
         .skip(page * 8)
         .take(8)
-        .enumerate()
-        .map(|(i, marker)| render_marker_row(model, i, generation, marker, loc, t));
+        .map(|marker| render_marker_row(rctx, marker));
+    let page_button = |id, label, target| {
+        rctx.marker_button(id, label, move |this, cx| {
+            this.plugin_ui.set_marker_page(generation, target);
+            this.notify_ui(cx);
+        })
+    };
     let header_text = match loc {
         UiLocale::ZhHans => format!("个人标记 · {marker_count} 个时间标记"),
         UiLocale::En => format!("Annotations · {marker_count} marker(s)"),
@@ -832,101 +846,56 @@ fn render_media_markers_panel(
                 .flex()
                 .flex_wrap()
                 .gap(px(4.))
-                .child(
-                    chip_button(
-                        "add-time-marker",
-                        loc.pick("标记当前时间", "Add Marker Here"),
-                        false,
-                        t,
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        if this.playback().load_generation() != generation {
-                            return;
-                        }
+                .child(rctx.marker_button(
+                    "add-time-marker",
+                    loc.pick("标记当前时间", "Add Marker Here"),
+                    |this, cx| {
                         let position =
                             (this.playback_view().state().time_pos.max(0.) * 1000.).round() as u64;
-                        let id = this.next_quick_marker_id(position);
+                        let marker = TimeMarker {
+                            id: this.next_quick_marker_id(position),
+                            position_ms: position,
+                            label: iris_core::player::format_time(position as f64 / 1000.),
+                            color: None,
+                        };
                         this.native_annotation(
-                            Some(StoreAnnotationEdit::UpsertMarker {
-                                marker: TimeMarker {
-                                    id,
-                                    position_ms: position,
-                                    label: iris_core::player::format_time(position as f64 / 1000.),
-                                    color: None,
-                                },
-                            }),
+                            Some(StoreAnnotationEdit::UpsertMarker { marker }),
                             cx,
                         );
-                    })),
-                )
+                    },
+                ))
                 .when(marker_count > 0 || has_chapters, |d| {
-                    d.child(
-                        chip_button(
-                            "copy-markers-md",
-                            loc.pick("复制 Markdown", "Copy Markdown"),
-                            false,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, _, cx| {
-                                if this.playback().load_generation() != generation {
-                                    return;
-                                }
-                                this.copy_markers_markdown(cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        chip_button(
-                            "copy-markers-ffmeta",
-                            loc.pick("复制 FFmetadata", "Copy FFmetadata"),
-                            false,
-                            t,
-                        )
-                        .on_click(model_listener(
-                            model,
-                            move |this, _, _, cx| {
-                                if this.playback().load_generation() != generation {
-                                    return;
-                                }
-                                this.copy_markers_ffmetadata(cx);
-                            },
-                        )),
-                    )
+                    d.child(rctx.marker_button(
+                        "copy-markers-md",
+                        loc.pick("复制 Markdown", "Copy Markdown"),
+                        WindowShell::copy_markers_markdown,
+                    ))
+                    .child(rctx.marker_button(
+                        "copy-markers-ffmeta",
+                        loc.pick("复制 FFmetadata", "Copy FFmetadata"),
+                        WindowShell::copy_markers_ffmetadata,
+                    ))
                 }),
         )
         .children(marker_rows)
         .when(pages > 1, |d| {
             d.child(
                 hstack(4.)
-                    .child(
-                        chip_button("marker-prev-page", loc.pick("上一页", "Prev"), false, t)
-                            .on_click(model_listener(model, move |this, _, _, cx| {
-                                if this.playback().load_generation() != generation {
-                                    return;
-                                }
-                                this.plugin_ui
-                                    .set_marker_page(generation, page.saturating_sub(1));
-                                this.notify_ui(cx);
-                            })),
-                    )
+                    .child(page_button(
+                        "marker-prev-page",
+                        loc.pick("上一页", "Prev"),
+                        page.saturating_sub(1),
+                    ))
                     .child(
                         div()
                             .text_size(t.text_sm)
                             .child(format!("{} / {pages}", page + 1)),
                     )
-                    .child(
-                        chip_button("marker-next-page", loc.pick("下一页", "Next"), false, t)
-                            .on_click(model_listener(model, move |this, _, _, cx| {
-                                if this.playback().load_generation() != generation {
-                                    return;
-                                }
-                                this.plugin_ui
-                                    .set_marker_page(generation, (page + 1).min(pages - 1));
-                                this.notify_ui(cx);
-                            })),
-                    ),
+                    .child(page_button(
+                        "marker-next-page",
+                        loc.pick("下一页", "Next"),
+                        (page + 1).min(pages - 1),
+                    )),
             )
         })
         .into_any_element()
@@ -945,6 +914,7 @@ pub(in crate::ui) fn render_personal_annotations(
     let rctx = AnnotationRenderCtx {
         model,
         shell: m,
+        media: &uri,
         loc: m.ui_locale(),
         photo,
         generation: m.playback().load_generation(),
@@ -965,7 +935,34 @@ pub(in crate::ui) fn render_personal_annotations(
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::unique_quick_marker_id;
+    use super::{ColorLabel, MediaUri, TimeMarker, marker_key, unique_quick_marker_id};
+
+    #[test]
+    fn marker_press_expires_on_page_replacement_media_change_or_edit() {
+        let media = MediaUri::Local("first.mp4".into());
+        let other = MediaUri::Local("second.mp4".into());
+        let mut marker = TimeMarker {
+            id: "first".into(),
+            position_ms: 200,
+            label: "Intro".into(),
+            color: None,
+        };
+        let pressed = marker_key(1, &media, &marker);
+        assert_ne!(pressed, marker_key(2, &media, &marker));
+        assert_ne!(pressed, marker_key(1, &other, &marker));
+        marker.id = "next-page".into();
+        assert_ne!(pressed, marker_key(1, &media, &marker));
+        marker.id = "first".into();
+        assert_eq!(pressed, marker_key(1, &media, &marker));
+        marker.position_ms += 1;
+        assert_ne!(pressed, marker_key(1, &media, &marker));
+        marker.position_ms -= 1;
+        marker.color = Some(ColorLabel::Red);
+        assert_ne!(pressed, marker_key(1, &media, &marker));
+        marker.color = None;
+        marker.label = "Renamed".into();
+        assert_ne!(pressed, marker_key(1, &media, &marker));
+    }
 
     #[test]
     fn quick_marker_id_adds_unique_suffix_when_position_already_marked() {
