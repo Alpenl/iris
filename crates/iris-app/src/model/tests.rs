@@ -4220,7 +4220,14 @@ fn missing_source_suggests_install_without_interrupting_playback() {
     let pid = "example.uninstalled";
     let action = app.plugins().source_setup_action(pid).unwrap();
     assert!(matches!(action, "安装插件" | "Install plugin"));
-    let out = app.resolve_plugin_uri(pid, "videos", "a", None, false, Instant::now());
+    let out = app.resolve_plugin_uri(
+        pid,
+        "videos",
+        "a",
+        None,
+        crate::MediaOpenIntent::Select,
+        Instant::now(),
+    );
     assert!(out.effects.iter().any(|effect| matches!(effect,
         crate::plugins::PluginSideEffect::ShowToast { message, is_error: true } if message.contains(action) && message.contains(pid)
     )));

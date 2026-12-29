@@ -431,6 +431,8 @@ pub struct QueueReplay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaOpenIntent {
     Select,
+    /// Return to an interrupted standalone source even if it has since been queued.
+    ReturnSource,
     ManualQueue,
     Replay(QueueReplay),
     /// A surface rejection only changes the renderer of an existing local photograph.
@@ -441,7 +443,7 @@ impl MediaOpenIntent {
     pub(crate) fn replay(self) -> Option<QueueReplay> {
         match self {
             Self::Replay(target) => Some(target),
-            Self::Select | Self::ManualQueue | Self::PhotoFallback => None,
+            Self::Select | Self::ReturnSource | Self::ManualQueue | Self::PhotoFallback => None,
         }
     }
 }

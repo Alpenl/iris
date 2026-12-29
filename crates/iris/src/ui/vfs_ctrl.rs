@@ -249,7 +249,7 @@ impl WindowShell {
                     source_id,
                     entry_id,
                     fallback_title,
-                    intent == MediaOpenIntent::ManualQueue,
+                    intent,
                     Instant::now(),
                 );
                 self.apply_plugin_outcome(out, None, cx);

@@ -676,7 +676,7 @@ impl CatalogController {
     }
 
     pub(crate) fn select_playlist_source(&mut self, uri: MediaUri) {
-        self.select_source(uri, SourceOrigin::Catalog);
+        self.select_source(uri, SourceOrigin::Explicit);
     }
 
     pub(crate) fn select_source(&mut self, uri: MediaUri, origin: SourceOrigin) {
@@ -704,12 +704,14 @@ impl CatalogController {
                 }
             }
         });
-        // Items arranged before the first open belong to that first activity.
-        // Starting another list keeps the old rows for explicit playback.
+        // The return point can identify an interrupted source even when no
+        // row was explicitly selected. Only a different activity retires its inserts.
         if !same_source
             && (self.selected_source.is_some()
-                || self.queue_return.is_some()
-                || self.queue.cursor().is_some())
+                || self.queue_return.as_ref().map_or_else(
+                    || self.queue.cursor().is_some(),
+                    |back| back.anchor != selected.uri,
+                ))
         {
             self.cut_ins.clear();
         }
@@ -748,7 +750,7 @@ impl CatalogController {
     /// Bind the explicit source choice to the current preparation, leaving
     /// the playing occurrence and any return point intact until Loaded.
     pub fn prepare_native_source(&mut self, uri: MediaUri) {
-        self.jobs.native_preparation = Some(NativePreparation::Directory(uri));
+        self.jobs.native_preparation = Some(NativePreparation::Source(uri));
         self.queue.prepare_selection(None);
     }
 
@@ -814,9 +816,11 @@ impl CatalogController {
         self.selected_source = None;
     }
 
-    fn preparing_source(&self, uri: &MediaUri) -> bool {
-        matches!(&self.jobs.native_preparation,
-            Some(NativePreparation::Directory(target)) if target == uri)
+    pub(crate) fn preparing_source(&self) -> Option<&MediaUri> {
+        match &self.jobs.native_preparation {
+            Some(NativePreparation::Source(target)) => Some(target),
+            _ => None,
+        }
     }
 
     pub(crate) fn preparing_manual_queue(&self) -> Option<&MediaUri> {
@@ -837,10 +841,10 @@ impl CatalogController {
         // The newest request owns navigation even for an identical URI.
         // Cancelling preparation reveals the decoder's still-live request.
         if self.jobs.native_preparation.is_some() {
-            self.preparing_source(uri)
+            self.preparing_source() == Some(uri)
         } else {
             matches!(self.opening_native(),
-                Some((_, target, NativeOpen::Source(SourceOrigin::Catalog))) if target == uri)
+                Some((_, target, NativeOpen::Source(SourceOrigin::Explicit))) if target == uri)
         }
     }
 
@@ -862,8 +866,8 @@ impl CatalogController {
         if self.preparing_manual_queue() == Some(uri) {
             return NativeOpen::ManualQueue;
         }
-        if self.preparing_source(uri) || self.explicitly_selected(uri) {
-            return NativeOpen::Source(SourceOrigin::Catalog);
+        if self.preparing_source() == Some(uri) || self.explicitly_selected(uri) {
+            return NativeOpen::Source(SourceOrigin::Explicit);
         }
         // A cut-in already pinned its own occurrence. Every other admission
         // must take the prepared selection, including a gap left during load.
@@ -911,7 +915,7 @@ impl CatalogController {
         uri: &MediaUri,
         replay: Option<QueueReplay>,
     ) -> bool {
-        !self.preparing_source(uri)
+        self.preparing_source() != Some(uri)
             && replay.is_none_or(|target| self.queue_replay_matches(uri, target))
             && self.owns_interrupted_open(uri, replay)
     }
@@ -928,7 +932,7 @@ impl CatalogController {
                 let origin = if plugins.playlist_position(Some(&selected.uri)).is_some() {
                     SourceOrigin::Playlist(plugins.playlist_revision())
                 } else {
-                    SourceOrigin::Catalog
+                    SourceOrigin::Explicit
                 };
                 self.commit_source(super::SourceSelection {
                     uri: selected.uri,
@@ -1045,12 +1049,43 @@ impl CatalogController {
             || (!self.opening_source(uri) && self.is_queue_active(Some(uri)))
     }
 
-    fn step_origin<'a>(&self, current: Option<&'a MediaUri>, delta: isize) -> StepOrigin<'a> {
+    pub(crate) fn returning_plugin_source(&self, plugins: &PluginController) -> Option<&MediaUri> {
+        if self.jobs.native_preparation.is_some() {
+            return None;
+        }
+        let back = self.queue_return.as_ref()?;
+        let occurrence = match back.source {
+            ReturnSource::Plugin { revision, index } => Some((revision, index)),
+            ReturnSource::Standalone | ReturnSource::Catalog { .. } => None,
+        };
+        plugins
+            .opening_source(&back.anchor, occurrence)
+            .then_some(&back.anchor)
+    }
+
+    fn step_origin<'a>(
+        &self,
+        plugins: &PluginController,
+        current: Option<&'a MediaUri>,
+        delta: isize,
+    ) -> StepOrigin<'a> {
         if let Some(uri) = current {
             if self.opening_manual_queue(uri) {
                 return StepOrigin::Queue;
             }
-            if self.opening_source(uri) {
+            let plugin_return = self.returning_plugin_source(plugins) == Some(uri);
+            if plugin_return || self.opening_source(uri) {
+                // A pending return already navigates from its anchor, but a
+                // cancelled return must leave the interrupted queue untouched.
+                if delta > 0 && self.queue_return_anchor() == Some(uri) && !self.cut_ins.is_empty()
+                {
+                    return StepOrigin::Insert(uri);
+                }
+                // Returning to a playlist follows its order even when the
+                // filtered directory also contains the same row.
+                if plugin_return {
+                    return StepOrigin::Source;
+                }
                 // A directory click may overlap the interrupted list or queue.
                 // A turn in a captured source can also point outside the visible directory.
                 return if self.current_slot(uri).is_some() || self.source_gap(uri).is_some() {
@@ -1091,7 +1126,7 @@ impl CatalogController {
         delta: isize,
         shuffle: bool,
     ) -> bool {
-        match self.step_origin(current, delta) {
+        match self.step_origin(plugins, current, delta) {
             StepOrigin::Insert(_) => return true,
             StepOrigin::Interruption => {
                 let ret = self.queue_return.as_ref().expect("interrupted source");
@@ -1167,7 +1202,7 @@ impl CatalogController {
         now: Instant,
     ) -> StepAction {
         let StepOptions { delta, wrap, .. } = opts;
-        match self.step_origin(current, delta) {
+        match self.step_origin(plugins, current, delta) {
             StepOrigin::Insert(uri) => self.begin_queue_cut_in(plugins, uri),
             StepOrigin::Interruption => self
                 .step_queue_cut_in(plugins, player, settings, opts, now)
@@ -1341,36 +1376,33 @@ impl CatalogController {
         plugins: &mut PluginController,
         player: &mut P,
         settings: &Settings,
-        back: super::QueueReturn,
         opts: StepOptions,
         now: Instant,
-    ) -> StepAction {
-        self.queue.select(None);
-        if !self.can_return(plugins, &back) {
-            return StepAction::EndOfList;
+    ) -> Option<StepAction> {
+        let back = self.queue_return.as_ref()?;
+        let valid = self.can_return(plugins, back);
+        let source = back.source;
+        let anchor = back.anchor.clone();
+        // Next has consumed the final row. Previous only requests a source
+        // open: its confirmation will release the still-playing cut-in.
+        if opts.delta > 0 || !valid {
+            self.queue_return = None;
+            self.queue.select(None);
+        }
+        if !valid {
+            return Some(StepAction::EndOfList);
         }
         if opts.delta > 0 {
-            if matches!(back.source, ReturnSource::Standalone) {
-                return StepAction::EndOfList;
+            if matches!(source, ReturnSource::Standalone) {
+                return Some(StepAction::EndOfList);
             }
-            let action = self.step_source(plugins, player, settings, Some(&back.anchor), opts, now);
+            let action = self.step_source(plugins, player, settings, Some(&anchor), opts, now);
             // A one-item source wraps to its anchor, never to the last cut-in item.
             if !matches!(action, StepAction::ReplayCurrent) {
-                return action;
+                return Some(action);
             }
         }
-        if self
-            .selected_source
-            .as_ref()
-            .is_none_or(|s| s.uri != back.anchor)
-        {
-            let origin = match back.source {
-                ReturnSource::Plugin { revision, .. } => SourceOrigin::Playlist(revision),
-                _ => SourceOrigin::Catalog,
-            };
-            self.select_source(back.anchor.clone(), origin);
-        }
-        match back.source {
+        Some(match source {
             ReturnSource::Plugin { index, .. } => {
                 let out = self.with_plugin_parts(|store, active_source| {
                     let ctx = PluginContext {
@@ -1385,16 +1417,16 @@ impl CatalogController {
                 StepAction::PluginPlaylist(out)
             }
             ReturnSource::Catalog { .. } => self
-                .play_source_view(Some(&back.anchor))
+                .play_source_view(Some(&anchor))
                 .and_then(|(_, items, pos)| items.get(pos?))
                 .cloned()
                 .map_or(StepAction::EndOfList, StepAction::OpenCatalogItem),
             ReturnSource::Standalone => StepAction::OpenMediaUri {
-                intent: MediaOpenIntent::Select,
-                title: self.store.recent_title(&back.anchor).map(str::to_owned),
-                uri: back.anchor,
+                intent: MediaOpenIntent::ReturnSource,
+                title: self.store.recent_title(&anchor).map(str::to_owned),
+                uri: anchor,
             },
-        }
+        })
     }
 
     pub(super) fn take_played_item(&mut self, index: usize) -> super::PlayedQueueItem {
@@ -1492,11 +1524,15 @@ impl CatalogController {
     }
 
     fn select_cut_in_item(&mut self, item: QueueItem) -> StepAction {
-        if let Some(ret) = self.queue_return.as_mut() {
+        // Turning back from a pending return can select the very row that
+        // is still playing. Its confirmation survives a cancelled retry.
+        if let Some(ret) = self.queue_return.as_mut()
+            && (ret.removed.is_some() || self.queue.cursor() != Some(&item.uri))
+        {
             ret.awaiting_load = true;
             ret.removed = None;
-            self.queue.select(Some(item.uri.clone()));
         }
+        self.queue.select(Some(item.uri.clone()));
         StepAction::OpenMediaUri {
             intent: MediaOpenIntent::Select,
             uri: item.uri,
@@ -1590,8 +1626,7 @@ impl CatalogController {
             }
             // At the start of the cut-in queue: return to the source anchor while leaving
             // `self.queue` intact so a subsequent `Next` re-enters the queue cleanly.
-            let back = self.queue_return.take()?;
-            return Some(self.resume_source(plugins, player, settings, back, opts, now));
+            return self.resume_source(plugins, player, settings, opts, now);
         }
         // Use the cut-in cursor for both preview and consumption. The player
         // may already be loading a different occurrence of a queued URI.
@@ -1635,8 +1670,7 @@ impl CatalogController {
         if let Some(next) = next {
             return Some(self.select_cut_in_item(next));
         }
-        let back = self.queue_return.take()?;
-        Some(self.resume_source(plugins, player, settings, back, opts, now))
+        self.resume_source(plugins, player, settings, opts, now)
     }
 
     /// Source item playback returns to after the queue that cut in runs out.
@@ -1658,16 +1692,13 @@ impl CatalogController {
         else {
             return StepAction::Noop;
         };
-        self.queue_return = self.build_queue_return(plugins, anchor);
-        self.queue.select(Some(first.uri.clone()));
+        if self.queue_return_anchor() != Some(anchor) {
+            self.queue_return = self.build_queue_return(plugins, anchor);
+        }
         if self.queue_return.is_none() {
             self.selected_source = None;
         }
-        StepAction::OpenMediaUri {
-            intent: MediaOpenIntent::Select,
-            uri: first.uri,
-            title: Some(first.title),
-        }
+        self.select_cut_in_item(first)
     }
 
     fn play_source_position(&self, uri: &MediaUri) -> Option<usize> {

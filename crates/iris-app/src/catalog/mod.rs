@@ -393,7 +393,7 @@ struct CatalogJobs {
 
 enum NativePreparation {
     Automatic,
-    Directory(MediaUri),
+    Source(MediaUri),
     ManualQueue,
 }
 
@@ -409,7 +409,8 @@ pub(crate) enum NativeOpen {
 #[derive(Clone, Copy)]
 pub(crate) enum SourceOrigin {
     Direct,
-    Catalog,
+    /// An explicit source row or a return to an interrupted standalone source.
+    Explicit,
     Playlist(u64),
 }
 

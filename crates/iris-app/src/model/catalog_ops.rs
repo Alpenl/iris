@@ -65,18 +65,23 @@ impl<S: SessionPort> AppModel<S> {
                 .is_some_and(|uri| self.catalog.preparing_manual_queue() == Some(uri))
     }
 
-    fn prepare_local_selection(&mut self, uri: Option<&MediaUri>, manual: bool) {
+    fn prepare_native_selection(&mut self, uri: Option<&MediaUri>, intent: MediaOpenIntent) {
         // Replacing the occurrence also retires its failed preview. Cancelling
         // the next request cannot restore a bare URI without that occurrence.
         if self.failed_queue_photo_selected() {
             self.playback.dismiss_failed_photo();
         }
-        self.catalog.prepare_native_queue_item(uri, manual);
+        if let (Some(uri), MediaOpenIntent::ReturnSource) = (uri, intent) {
+            self.catalog.prepare_native_source(uri.clone());
+        } else {
+            self.catalog
+                .prepare_native_queue_item(uri, intent == MediaOpenIntent::ManualQueue);
+        }
     }
 
     /// Cancels any in-flight plugin `resolve` request, remote probe, or local prepare generation.
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
-        self.prepare_local_selection(None, false);
+        self.prepare_native_selection(None, MediaOpenIntent::Select);
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
         self.playback
@@ -261,13 +266,16 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {
         self.plugins.clear_active_stream_meta();
-        self.prepare_local_selection(first.as_deref().map(MediaUri::from).as_ref(), false);
+        self.prepare_native_selection(
+            first.as_deref().map(MediaUri::from).as_ref(),
+            MediaOpenIntent::Select,
+        );
         self.playback.begin_local_load(first)
     }
 
     pub fn begin_local_uri_open(&mut self, uri: MediaUri, intent: MediaOpenIntent) -> u64 {
         self.plugins.clear_active_stream_meta();
-        self.prepare_local_selection(Some(&uri), intent == MediaOpenIntent::ManualQueue);
+        self.prepare_native_selection(Some(&uri), intent);
         self.playback.begin_uri_load(Some(uri), intent)
     }
 
@@ -276,8 +284,7 @@ impl<S: SessionPort> AppModel<S> {
         uri: &MediaUri,
         intent: MediaOpenIntent,
     ) -> (u64, HttpCancel, Arc<futures::lock::Mutex<()>>) {
-        self.catalog
-            .prepare_native_queue_item(Some(uri), intent == MediaOpenIntent::ManualQueue);
+        self.prepare_native_selection(Some(uri), intent);
         let generation = self.playback.begin_remote_load();
         let (cancel, slot) = self.catalog.begin_remote_load();
         (generation, cancel, slot)
@@ -315,16 +322,23 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     fn navigation_uri(&self) -> Option<MediaUri> {
-        // HTTP and plugin resolves have no pending local load. The latest
-        // queue click still owns turns from the start of preparation.
-        if let Some(uri) = self.catalog.preparing_manual_queue() {
+        // HTTP and plugin resolves have no pending local load. An explicit
+        // queue or source choice owns turns from the start of preparation.
+        if let Some(uri) = self
+            .catalog
+            .preparing_manual_queue()
+            .or_else(|| self.catalog.preparing_source())
+            .or_else(|| self.catalog.returning_plugin_source(&self.plugins))
+        {
             return Some(uri.clone());
         }
         let (uri, replay) = if let Some((uri, intent)) = self.playback.pending_local_open() {
             (uri.clone(), intent.replay())
-        } else if let Some(failed) = self.playback.failed_photo_uri() {
-            // Preparation failed before the session switched. Queue navigation
-            // starts at the selected item, just like photo-only navigation.
+        } else if let Some(failed) = self.playback.failed_photo_uri()
+            && self.catalog.queue_return_anchor() != Some(failed)
+        {
+            // An unreadable selection owns navigation. A failed return still
+            // shows the photo error, but leaves the cut-in in charge of playback.
             return Some(failed.clone());
         } else {
             let session = self.playback.session();

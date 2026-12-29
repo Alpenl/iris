@@ -716,6 +716,29 @@ impl PluginController {
         })
     }
 
+    /// A playlist ticket can resolve to a child with a different URI. Its
+    /// revision and row identify the return throughout resolve and admission.
+    pub(crate) fn opening_source(&self, uri: &MediaUri, occurrence: Option<(u64, usize)>) -> bool {
+        use super::PlaybackOrigin;
+        let (origin, same_uri) = if let Some((plugin, source, entry, intent)) = self.pending_entry()
+        {
+            let same = matches!(uri, MediaUri::Plugin { plugin_id, source_id, entry_id }
+                if plugin == plugin_id && source == source_id && entry == entry_id);
+            (&intent.origin, same)
+        } else if let Some((target, origin)) = self.current_opening() {
+            (origin, target == uri)
+        } else {
+            return false;
+        };
+        match origin {
+            PlaybackOrigin::Occurrence {
+                revision, index, ..
+            } => occurrence == Some((*revision, *index)) && self.playlist_revision() == *revision,
+            PlaybackOrigin::Selection { .. } => occurrence.is_none() && same_uri,
+            _ => false,
+        }
+    }
+
     fn pending_entry(&self) -> Option<(&str, &str, &str, &super::ResolveIntent)> {
         self.browse
             .pending_resolve

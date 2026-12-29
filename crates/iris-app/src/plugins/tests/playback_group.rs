@@ -686,17 +686,22 @@ fn browse_native_album(rig: &mut AppRig) {
     }
 }
 
+fn native_album_model(rig: &mut AppRig) -> crate::model::AppModel<super::support::FakePlayer> {
+    browse_native_album(rig);
+    let mut app = queue_model(rig);
+    app.catalog
+        .with_plugin_parts(|_, source| *source = rig.active_source.clone());
+    app.catalog.rebuild_rows(&app.plugins, None, None);
+    app
+}
+
 #[test]
 fn group_occurrences_retain_their_directory_rows_across_aliases_and_pages() {
     use crate::playback::SessionPort;
     use iris_core::media_uri::MediaUri;
 
     let (_server, mut rig, visit, key) = group_visit();
-    browse_native_album(&mut rig);
-    let mut app = queue_model(&mut rig);
-    app.catalog
-        .with_plugin_parts(|_, source| *source = rig.active_source.clone());
-    app.catalog.rebuild_rows(&app.plugins, None, None);
+    let mut app = native_album_model(&mut rig);
     let v = app.plugins.catalog_visits.visit(visit).unwrap();
     assert_eq!(v.playing_index("song-A", None), None);
     assert_eq!(v.playing_index("song-B", None), Some(2));
@@ -1566,7 +1571,11 @@ fn start_queued_plugin_row(
                 source_id,
                 entry_id,
                 Some(item.title),
-                manual,
+                if manual {
+                    crate::MediaOpenIntent::ManualQueue
+                } else {
+                    crate::MediaOpenIntent::Select
+                },
                 Instant::now(),
             );
             for effect in &out.effects {
@@ -1675,6 +1684,67 @@ fn native_cut_in_can_only_consume_an_item_after_it_loaded() {
 }
 
 #[test]
+fn previous_cut_in_return_plugin_source_keeps_its_identity_when_queued() {
+    use crate::{MediaOpenIntent, StepAction};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let (_server, mut rig, _, _) = group_visit();
+    let mut app = queue_model(&mut rig);
+    let resolve = |app: &mut crate::model::AppModel<super::support::FakePlayer>, intent| {
+        let now = Instant::now();
+        let out = app.resolve_plugin_uri(PLUGIN, "album", "song-A", None, intent, now);
+        for effect in &out.effects {
+            app.apply_plugin_media_side_effect(effect, now);
+        }
+    };
+    resolve(&mut app, MediaOpenIntent::Select);
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    let source = app.playback.session().uri.clone().unwrap();
+    assert!(app.plugins.playlist_position(Some(&source)).is_none());
+    let a = MediaUri::Local("cut.mp3".into());
+    assert!(app.push_queue_item(QueueItem::new(a.clone(), "A", Kind::Audio)));
+    assert_eq!(native_queue_open(&mut app, 1), (a.clone(), None));
+    assert!(app.advance_plugin_media().0);
+    app.playback.session_mut().uri = Some(a.clone());
+    app.finish_media_open();
+    assert!(app.push_queue_item(QueueItem::new(source.clone(), "Later", Kind::Audio)));
+    for cancel in [true, false] {
+        let StepAction::OpenMediaUri { uri, intent, .. } = app.step_media(-1, true, Instant::now())
+        else {
+            panic!("Previous should resolve the standalone plugin source");
+        };
+        assert_eq!(uri, source);
+        assert_eq!(intent, MediaOpenIntent::ReturnSource);
+        resolve(&mut app, intent);
+        if !cancel {
+            wait_for_queued_open(&mut app);
+        }
+        assert!(app.can_step_media(1));
+        let turn = app.step_media(1, true, Instant::now());
+        assert!(
+            matches!(&turn,
+            StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::Select, .. } if uri == &a),
+            "{turn:?}"
+        );
+        assert_eq!(app.catalog.queue().len(), 2);
+        assert!(app.catalog.queue_played().is_empty());
+        if cancel {
+            assert!(app.cancel_in_flight_media_loads());
+        }
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        assert_eq!(app.catalog.queue().cursor(), Some(&a));
+    }
+    confirm_queued_open(&mut app);
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    assert_eq!(native_queue_open(&mut app, 1), (a, None));
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    assert!(app.catalog.queue_played().is_empty());
+    app.shutdown_plugins();
+}
+
+#[test]
 fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
     use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
 
@@ -1735,8 +1805,14 @@ fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
         app.step_media(-1, true, Instant::now()),
         crate::StepAction::PluginPlaylist(_)
     ));
+    assert_eq!(native_queue_open(&mut app, 1), (first.clone(), None));
     wait_for_queued_open(&mut app);
+    assert_eq!(native_queue_open(&mut app, 1), (first.clone(), None));
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    assert_eq!(app.catalog.queue().cursor(), Some(&first));
     confirm_queued_open(&mut app);
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert!(app.catalog.queue().cursor().is_none());
     assert_eq!(
         app.plugins.playlist_position(Some(&source)),
         Some((PLUGIN, 2))
@@ -2878,48 +2954,152 @@ fn previous_after_removing_the_first_cut_in_and_shuffling_returns_to_source() {
     app.shutdown_plugins();
 }
 
+fn loaded_child(
+    queued: bool,
+    index: Option<usize>,
+) -> (
+    LoopbackMediaServer,
+    AppRig,
+    crate::model::AppModel<super::support::FakePlayer>,
+) {
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([{"kind":"audio","id":"row-1","name":"Parent","playback_id":"song-A",
+        "details":{"creator":"Parent artist","collection":"Parent collection"}}]),
+        Some("cursor02"),
+    );
+    let resolve = reply(HostCommand::ResolveStream {
+        request_id: Id(999_999_991),
+        media: Box::new(serde_json::from_value(json!({
+            "stream":{"source_id":"album","entry_id":"episode-1","title":"Child","kind":"audio",
+                "source":{"mode":"direct_http","primary":{
+                    "url":format!("{}/song",server.url),"origin_grant":"999999992"
+                }}},
+            "playlist_index":index,
+            "playlist":[
+                {"source_id":"album","entry_id":"episode-1","title":"Other occurrence","kind":"audio",
+                    "details":{"creator":"Other artist","collection":"Other collection"}},
+                {"source_id":"album","entry_id":"episode-1","title":"Current","kind":"audio",
+                    "details":{"creator":"Artist", "cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"}}}
+            ]
+        })).unwrap()),
+    });
+    let (mut rig, id) = first_page(
+        &server,
+        &first,
+        &[(br#""song-A""#, &resolve), (b"episode-", &resolve)],
+    );
+    let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
+    let key = visit.entries[0].key.clone();
+    let target = visit.entry_target(key.clone());
+    let mut app = queue_model(&mut rig);
+    if queued {
+        app.queue_visit_entry(id, &key, false);
+        play_queued_plugin_row(
+            &mut app,
+            crate::sidebar_pages::PlaylistVirtualRow::Queue { queue_index: 0 },
+        );
+    } else {
+        app.resolve_visit_entry(&target, None, Instant::now())
+            .unwrap();
+        wait_for_queued_open(&mut app);
+        confirm_queued_open(&mut app);
+    }
+    (server, rig, app)
+}
+
+fn play_native_cut_in(
+    app: &mut crate::model::AppModel<super::support::FakePlayer>,
+) -> iris_core::media_uri::MediaUri {
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let cut = MediaUri::Local("cut.mp3".into());
+    assert!(app.push_queue_item(QueueItem::new(cut.clone(), "Cut", Kind::Audio)));
+    assert_eq!(native_queue_open(app, 1), (cut.clone(), None));
+    assert!(app.advance_plugin_media().0);
+    app.playback.session_mut().uri = Some(cut.clone());
+    app.playback.session_mut().simulate_loaded();
+    app.finish_media_open();
+    cut
+}
+
+fn request_previous_occurrence(app: &mut crate::model::AppModel<super::support::FakePlayer>) {
+    let crate::StepAction::PluginPlaylist(out) = app.step_media(-1, true, Instant::now()) else {
+        panic!("Previous must resolve a plugin playlist occurrence");
+    };
+    for effect in &out.effects {
+        app.apply_plugin_media_side_effect(effect, Instant::now());
+    }
+    assert!(app.plugins.has_pending_resolve());
+}
+
+#[test]
+fn previous_during_cut_in_return_uses_plugin_group_despite_directory_filter() {
+    let (_server, mut rig, visit, key) = group_visit();
+    let mut app = native_album_model(&mut rig);
+    app.begin_playback_group(visit, &key, None, Instant::now());
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    let source = app.playback.session().uri.clone().unwrap();
+    assert_eq!(app.plugins.stream.playlist_current, Some(2));
+    let cut = play_native_cut_in(&mut app);
+    app.catalog.set_search_query("A2", Some(&cut));
+    assert_eq!(app.catalog.playable_count(), 1);
+    assert!(app.catalog.current_row_index(Some(&source)).is_some());
+
+    // The directory only shows A2, but the playing group still contains A1, B, A2.
+    request_previous_occurrence(&mut app);
+    assert!(app.can_step_media(-1));
+    wait_for_queued_open(&mut app);
+    assert!(app.can_step_media(-1));
+    request_previous_occurrence(&mut app);
+    wait_for_queued_open(&mut app);
+    confirm_queued_open(&mut app);
+    assert_eq!(app.plugins.stream.playlist_current, Some(1));
+    assert_eq!(app.catalog.queue().get(0).unwrap().uri, cut);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn previous_cut_in_return_tracks_child_occurrence_of_parent_ticket() {
+    use iris_core::media_uri::MediaUri;
+
+    let (_server, _rig, mut app) = loaded_child(false, Some(1));
+    let parent = app.playback.session().uri.clone().unwrap();
+    assert!(matches!(&parent, MediaUri::Plugin { entry_id, .. } if entry_id == "song-A"));
+    assert_eq!(
+        app.plugins.playlist_position(Some(&parent)),
+        Some((PLUGIN, 1))
+    );
+
+    let cut = play_native_cut_in(&mut app);
+    request_previous_occurrence(&mut app);
+    // Previous requests the child directly. Next must still re-enter the cut-in
+    // both while the plugin resolves it and after admission but before Loaded.
+    for admitted in [false, true] {
+        if admitted {
+            wait_for_queued_open(&mut app);
+            assert!(matches!(app.playback.session().uri.as_ref(),
+                Some(MediaUri::Plugin { entry_id, .. }) if entry_id == "episode-1"));
+        }
+        assert!(app.can_step_media(1));
+        assert_eq!(native_queue_open(&mut app, 1), (cut.clone(), None));
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&parent));
+        assert_eq!(app.catalog.queue().cursor(), Some(&cut));
+        assert_eq!(app.catalog.queue().len(), 1);
+        assert!(app.catalog.queue_played().is_empty());
+    }
+    confirm_queued_open(&mut app);
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert_eq!(app.plugins.stream.playlist_current, Some(1));
+    assert_eq!(native_queue_open(&mut app, 1), (cut, None));
+    app.shutdown_plugins();
+}
+
 #[test]
 fn resolved_child_inherits_only_its_current_playlist_occurrence() {
     for (queued, index) in [(false, Some(1)), (true, Some(1)), (true, None)] {
-        let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
-        let first = page(
-            json!([{"kind":"audio","id":"row-1","name":"Parent","playback_id":"song-A",
-            "details":{"creator":"Parent artist","collection":"Parent collection"}}]),
-            Some("cursor02"),
-        );
-        let resolve = reply(HostCommand::ResolveStream {
-            request_id: Id(999_999_991),
-            media: Box::new(serde_json::from_value(json!({
-                "stream":{"source_id":"album","entry_id":"episode-1","title":"Child","kind":"audio",
-                    "source":{"mode":"direct_http","primary":{
-                        "url":format!("{}/song",server.url),"origin_grant":"999999992"
-                    }}},
-                "playlist_index":index,
-                "playlist":[
-                    {"source_id":"album","entry_id":"episode-1","title":"Other occurrence","kind":"audio",
-                        "details":{"creator":"Other artist","collection":"Other collection"}},
-                    {"source_id":"album","entry_id":"episode-1","title":"Current","kind":"audio",
-                        "details":{"creator":"Artist", "cover":{"url":format!("{}/cover",server.url),"origin_grant":"999999992"}}}
-                ]
-            })).unwrap()),
-        });
-        let (mut rig, id) = first_page(&server, &first, &[(br#""song-A""#, &resolve)]);
-        let visit = rig.ctrl.catalog_visits.visit(id).unwrap();
-        let key = visit.entries[0].key.clone();
-        let target = visit.entry_target(key.clone());
-        let mut app = queue_model(&mut rig);
-        if queued {
-            app.queue_visit_entry(id, &key, false);
-            play_queued_plugin_row(
-                &mut app,
-                crate::sidebar_pages::PlaylistVirtualRow::Queue { queue_index: 0 },
-            );
-        } else {
-            app.resolve_visit_entry(&target, None, Instant::now())
-                .unwrap();
-            wait_for_queued_open(&mut app);
-            confirm_queued_open(&mut app);
-        }
+        let (_server, _rig, app) = loaded_child(queued, index);
         let meta = app.plugins.active_stream_meta().unwrap();
         assert_eq!(
             meta.resolved_child,

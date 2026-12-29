@@ -1095,10 +1095,16 @@ impl PluginController {
         }
     }
 
-    pub(crate) fn opening_origin(&self, uri: &MediaUri) -> Option<&super::PlaybackOrigin> {
+    pub(super) fn current_opening(&self) -> Option<(&MediaUri, &super::PlaybackOrigin)> {
         let opening = self.stream.opening.as_ref()?;
-        (&opening.uri == uri && opening.is_current(self.window.generation()))
-            .then_some(&opening.request.intent.origin)
+        opening
+            .is_current(self.window.generation())
+            .then_some((&opening.uri, &opening.request.intent.origin))
+    }
+
+    pub(crate) fn opening_origin(&self, uri: &MediaUri) -> Option<&super::PlaybackOrigin> {
+        let (target, origin) = self.current_opening()?;
+        (target == uri).then_some(origin)
     }
 
     /// A loadfile acknowledgement only starts the operation. Commit the selected item after

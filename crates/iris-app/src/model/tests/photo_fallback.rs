@@ -4,13 +4,7 @@ use super::*;
 use crate::{MediaOpenCommit, MediaOpenIntent};
 use iris_core::player::prepare;
 
-fn failed_cut_in_click(dir: &TempAppDir) -> (AppModel<Session>, [MediaUri; 4]) {
-    let mut app = build_headless_app(dir);
-    let [source, a, b, c] = ["source.png", "a.png", "b.jpg", "c.png"].map(|name| {
-        let path = dir.join(name);
-        std::fs::write(&path, if name == "b.jpg" { b"bad" } else { PNG_16X10 }).unwrap();
-        MediaUri::Local(path)
-    });
+fn play_photo_cut_in(app: &mut AppModel<Session>, source: &MediaUri, rows: &[&MediaUri]) {
     let now = Instant::now();
     let show = |app: &mut AppModel<Session>, uri: &MediaUri| {
         let generation = app.begin_local_uri_open(uri.clone(), MediaOpenIntent::Select);
@@ -24,17 +18,27 @@ fn failed_cut_in_click(dir: &TempAppDir) -> (AppModel<Session>, [MediaUri; 4]) {
             }
         ));
     };
-    show(&mut app, &source);
-    for uri in [&a, &b, &c] {
+    show(app, source);
+    for &uri in rows {
         assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Photo", Kind::Photo)));
     }
     assert!(matches!(app.step_media(1, true, now),
-        StepAction::OpenMediaUri { uri, .. } if uri == a));
-    show(&mut app, &a);
+        StepAction::OpenMediaUri { uri, .. } if &uri == rows[0]));
+    show(app, rows[0]);
+}
+
+fn failed_cut_in_click(dir: &TempAppDir) -> (AppModel<Session>, [MediaUri; 4]) {
+    let mut app = build_headless_app(dir);
+    let [source, a, b, c] = ["source.png", "a.png", "b.jpg", "c.png"].map(|name| {
+        let path = dir.join(name);
+        std::fs::write(&path, if name == "b.jpg" { b"bad" } else { PNG_16X10 }).unwrap();
+        MediaUri::Local(path)
+    });
+    play_photo_cut_in(&mut app, &source, &[&a, &b, &c]);
     let click = app.begin_local_uri_open(b.clone(), MediaOpenIntent::ManualQueue);
     let bad = prepare(b.as_local_path().unwrap(), None);
     assert!(matches!(
-        app.commit_prepared_local_open(click, bad, now),
+        app.commit_prepared_local_open(click, bad, Instant::now()),
         MediaOpenCommit::Failed { .. }
     ));
     assert_eq!(app.playback.failed_photo_uri(), Some(&b));
@@ -42,6 +46,54 @@ fn failed_cut_in_click(dir: &TempAppDir) -> (AppModel<Session>, [MediaUri; 4]) {
     assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
     assert_eq!(app.catalog.queue().cursor(), Some(&a));
     (app, [source, a, b, c])
+}
+
+#[test]
+fn failed_photo_return_keeps_next_on_the_playing_cut_in() {
+    let dir = TempAppDir::new("failed-photo-return");
+    let mut app = build_headless_app(&dir);
+    // The interrupted album has no neighbor. Only the queue can reach B.
+    let album = dir.join("album");
+    std::fs::create_dir(&album).unwrap();
+    let [source, a, b] =
+        [album.join("only.png"), dir.join("a.png"), dir.join("b.png")].map(|path| {
+            std::fs::write(&path, PNG_16X10).unwrap();
+            MediaUri::Local(path)
+        });
+    play_photo_cut_in(&mut app, &source, &[&a, &b]);
+    let file = dir.join("store").join("queue.json");
+    let before = std::fs::read(&file).unwrap();
+    let path = source.as_local_path().unwrap();
+    std::fs::write(path, b"bad").unwrap();
+    let StepAction::OpenCatalogItem(item) = app.step_media(-1, true, Instant::now()) else {
+        panic!("Previous should return to the original album");
+    };
+    assert_eq!(item.uri, source);
+    let job = app.begin_local_uri_open(item.uri.clone(), MediaOpenIntent::Select);
+    app.catalog.prepare_native_source(item.uri);
+    assert!(matches!(
+        app.commit_prepared_local_open(job, prepare(path, None), Instant::now()),
+        MediaOpenCommit::Failed { .. }
+    ));
+    assert_eq!(app.playback.failed_photo_uri(), Some(&source));
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    assert_eq!(app.catalog.queue().cursor(), Some(&a));
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    assert!(app.can_step_media(1));
+    let next = app.step_media(1, true, Instant::now());
+    assert!(
+        matches!(&next, StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::Select, .. } if uri == &b),
+        "{next:?}"
+    );
+    assert_eq!(app.catalog.queue_played().len(), 1);
+    assert_eq!(app.catalog.queue_played()[0].item.uri, a);
+    assert_eq!(app.catalog.queue().cursor(), Some(&b));
+    let saved = iris_core::store::QueueStore::load_from(&file);
+    assert_eq!(saved.items().len(), 1);
+    assert_eq!(saved.items()[0].uri, b);
+    app.playback.shutdown();
 }
 
 fn check_failed_photo_turn(reinsert: bool) {

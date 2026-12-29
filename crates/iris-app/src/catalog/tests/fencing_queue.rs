@@ -44,6 +44,10 @@ fn confirmed_queue_step(rig: &mut CatalogRig, cur: &MediaUri, opts: StepOptions)
         );
         rig.catalog
             .record_media_opened(Some(uri.clone()), false, None);
+    } else if let StepAction::OpenCatalogItem(item) = &action {
+        rig.catalog.select_playlist_source(item.uri.clone());
+        rig.catalog
+            .record_media_opened(Some(item.uri.clone()), false, None);
     }
     action
 }
@@ -474,7 +478,7 @@ fn photo_link_keeps_its_prefetch_key_and_queue_position_after_open() {
     catalog.prepare_native_source(b);
     assert!(matches!(
         catalog.reserve_native_item(&opened, None),
-        NativeOpen::Source(SourceOrigin::Catalog)
+        NativeOpen::Source(SourceOrigin::Explicit)
     ));
 }
 
@@ -1313,8 +1317,10 @@ fn restart_keeps_the_manual_list_but_only_current_arrangements_interrupt_the_sou
             assert!(matches!(confirmed_queue_step(&mut rig, cur, opts),
                 StepAction::OpenMediaUri { uri, .. } if &uri == expected));
         }
-        assert!(matches!(rig.step(Some(&b), previous),
+        assert!(matches!(confirmed_queue_step(&mut rig, &b, previous),
             StepAction::OpenCatalogItem(item) if item.uri == anchor));
+        assert!(rig.catalog.queue_return_anchor().is_none());
+        assert_eq!(rig.catalog.queue().cursor(), None);
         for (cur, expected) in [(&anchor, &b), (&b, &a)] {
             assert!(matches!(confirmed_queue_step(&mut rig, cur, NEXT),
                 StepAction::OpenMediaUri { uri, .. } if &uri == expected));
@@ -1954,6 +1960,232 @@ fn pending_directory_selection_steps_in_the_directory_before_loaded() {
     assert!(matches!(app.step_media(-1, true, now),
         StepAction::OpenMediaUri { uri, .. } if uri == manual));
     assert_eq!(std::fs::read(&file).unwrap(), before);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn previous_cut_in_return_pending_turn_honors_a_newer_manual_choice() {
+    use crate::MediaOpenIntent;
+
+    for (admitted, replaced) in [(false, false), (true, false), (false, true)] {
+        let (dir, data, _, mut app) = CatalogRig::new_app_model("queue-return-turn");
+        let now = Instant::now();
+        let source = MediaUri::Local(dir.0.join("source.mp4"));
+        let [a, b, c] = ["a.mp4", "b.mp4", "c.mp4"].map(|name| MediaUri::Local(data.join(name)));
+        std::fs::write(source.as_local_path().unwrap(), b"fixture").unwrap();
+        app.catalog.install_local_directory(LocalDirectory {
+            entries: library::scan_local_or_share(&dir.0).entries,
+            folder: Some(dir.0.clone()),
+            subfolders: Vec::new(),
+        });
+        load_local(&mut app, &source);
+        assert!(app.push_queue_item(QueueItem::new(a.clone(), "A", Kind::Video)));
+        assert!(matches!(app.step_media(1, true, now),
+            StepAction::OpenMediaUri { uri, .. } if uri == a));
+        load_local(&mut app, &a);
+        for uri in [&source, &b, &c] {
+            assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Later", Kind::Video)));
+        }
+        assert!(matches!(app.step_media(-1, true, now),
+            StepAction::OpenCatalogItem(item) if item.uri == source));
+        let job = app.begin_local_uri_open(source.clone(), MediaOpenIntent::Select);
+        app.catalog.prepare_native_source(source.clone());
+        if replaced {
+            assert_eq!(app.remove_queue_at(0).unwrap().uri, a);
+            let replacement = QueueItem::new(a.clone(), "Replacement", Kind::Video);
+            assert_eq!(
+                app.insert_queue_items(vec![replacement], Some(&source), false)
+                    .0,
+                1
+            );
+        }
+        let file = data.join("queue.json");
+        let before = std::fs::read(&file).unwrap();
+        if admitted {
+            admit_local(&mut app, job, &source, MediaOpenIntent::Select);
+            app.begin_local_uri_open(b.clone(), MediaOpenIntent::ManualQueue);
+            assert!(matches!(app.step_media(1, true, now),
+                StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::ManualQueue, .. } if uri == c));
+            assert!(app.cancel_in_flight_media_loads());
+        }
+        assert!(app.can_step_media(1));
+        assert!(matches!(app.step_media(1, true, now),
+            StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::Select, .. } if uri == a));
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        assert_eq!(app.catalog.queue().cursor(), Some(&a));
+        assert!(app.catalog.queue_played().is_empty());
+        assert_eq!(std::fs::read(file).unwrap(), before);
+        if !admitted {
+            // Neither request reached the decoder. Only the original A
+            // played; its replacement still needs its own confirmation.
+            assert!(app.cancel_in_flight_media_loads());
+            app.begin_local_uri_open(a.clone(), MediaOpenIntent::Select);
+            assert!(app.cancel_in_flight_media_loads());
+            if replaced {
+                assert!(matches!(app.step_media_with_mode(1, false, false, now),
+                    StepAction::OpenMediaUri { uri, title: Some(title), .. } if uri == a && title == "Replacement"));
+                assert!(app.catalog.queue_played().is_empty());
+            } else {
+                let next = app.step_media(1, true, now);
+                assert!(
+                    matches!(&next,
+                    StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::Select, .. } if uri == &source),
+                    "{next:?}"
+                );
+                assert_eq!(app.catalog.queue_played().len(), 1);
+                assert_eq!(app.catalog.queue_played()[0].item.uri, a);
+            }
+        }
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn previous_cut_in_return_distinguishes_the_http_source_from_a_new_queue_row() {
+    use crate::MediaOpenIntent;
+    use iris_core::player::SessionEvent;
+
+    let (_dir, data, _, mut app) = CatalogRig::new_app_model("queue-previous-http-alias");
+    let now = Instant::now();
+    let source = MediaUri::HttpUrl("https://example.org/source.mp4".into());
+    let a = MediaUri::Local(data.join("a.mp4"));
+    let probe = |app: &mut crate::AppModel<crate::test_support::FakePlayer>, intent| {
+        let _ = app.prepare_direct_remote_entry();
+        app.cancel_in_flight_media_loads();
+        app.save_current_progress_sync();
+        assert!(app.advance_plugin_media().0);
+        let (generation, ..) = app.begin_remote_stream_open(&source, intent);
+        generation
+    };
+    let load_http = |app: &mut crate::AppModel<crate::test_support::FakePlayer>, intent| {
+        let generation = probe(app, intent);
+        assert!(app.playback.accept_prepared_load(generation));
+        app.catalog.cancel_remote_load();
+        let player = app.playback.session_mut();
+        player.local_path = None;
+        player.uri = Some(source.clone());
+        player.loaded = false;
+        app.finish_native_open(intent.replay());
+        if intent == MediaOpenIntent::ReturnSource {
+            assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+            assert_eq!(app.catalog.queue().cursor(), Some(&a));
+        }
+        app.playback.session_mut().simulate_loaded();
+        app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+    };
+    load_http(&mut app, MediaOpenIntent::Select);
+    assert!(app.push_queue_item(QueueItem::new(a.clone(), "Cut", Kind::Video)));
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == a));
+    load_local(&mut app, &a);
+    assert!(app.push_queue_item(QueueItem::new(source.clone(), "Later", Kind::Video)));
+    let file = data.join("queue.json");
+    let before = std::fs::read(&file).unwrap();
+    let StepAction::OpenMediaUri { uri, intent, .. } = app.step_media(-1, true, now) else {
+        panic!("Previous should return to the HTTP source");
+    };
+    assert_eq!(uri, source);
+    assert_eq!(intent, MediaOpenIntent::ReturnSource);
+    let cancelled = probe(&mut app, intent);
+    assert!(app.can_step_media(1));
+    assert!(app.cancel_in_flight_media_loads());
+    assert!(!app.playback.accept_prepared_load(cancelled));
+    assert_eq!(app.catalog.queue().cursor(), Some(&a));
+    assert!(matches!(app.step_media(-1, true, now),
+        StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::ReturnSource, .. } if uri == source));
+    load_http(&mut app, intent);
+    assert_eq!(app.catalog.queue_return_anchor(), None);
+    assert_eq!(app.playlist_view().current_queue_index(), None);
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == a));
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(std::fs::read(file).unwrap(), before);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn previous_cut_in_return_cancelled_before_admission_retries_the_same_source() {
+    check_previous_cut_in_return(false);
+}
+
+#[test]
+fn previous_cut_in_return_decoder_failure_preserves_history() {
+    check_previous_cut_in_return(true);
+}
+
+fn check_previous_cut_in_return(fail_decoder: bool) {
+    use crate::MediaOpenIntent;
+    use iris_core::player::SessionEvent;
+
+    let (dir, data, _, mut app) = CatalogRig::new_app_model("queue-previous-return");
+    let now = Instant::now();
+    let source = MediaUri::Local(dir.0.join("source.mp4"));
+    let [a, b] = ["a.mp4", "b.mp4"].map(|name| MediaUri::Local(data.join(name)));
+    if fail_decoder {
+        std::fs::write(source.as_local_path().unwrap(), b"fixture").unwrap();
+        app.catalog.install_local_directory(LocalDirectory {
+            entries: library::scan_local_or_share(&dir.0).entries,
+            folder: Some(dir.0.clone()),
+            subfolders: Vec::new(),
+        });
+    }
+    load_local(&mut app, &source);
+    for uri in [&a, &b] {
+        assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Cut", Kind::Video)));
+    }
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == a));
+    load_local(&mut app, &a);
+    let file = data.join("queue.json");
+    let before = std::fs::read(&file).unwrap();
+    let previous = |app: &mut crate::AppModel<crate::test_support::FakePlayer>| {
+        assert!(app.can_step_media(-1));
+        let action = app.step_media(-1, true, now);
+        let intent = match action {
+            StepAction::OpenCatalogItem(item) if item.uri == source => MediaOpenIntent::Select,
+            StepAction::OpenMediaUri {
+                uri,
+                intent: MediaOpenIntent::ReturnSource,
+                ..
+            } if uri == source => MediaOpenIntent::ReturnSource,
+            other => panic!("Previous should return to the interrupted source, got {other:?}"),
+        };
+        assert_eq!(intent == MediaOpenIntent::Select, fail_decoder);
+        let job = app.begin_local_uri_open(source.clone(), intent);
+        if intent == MediaOpenIntent::Select {
+            app.catalog.prepare_native_source(source.clone());
+        }
+        job
+    };
+    let job = previous(&mut app);
+    if fail_decoder {
+        admit_local(&mut app, job, &source, MediaOpenIntent::Select);
+        app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
+    } else {
+        assert!(app.cancel_in_flight_media_loads());
+        assert_eq!(app.playback.accept_prepared_local_load(job), None);
+    }
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    assert_eq!(app.catalog.queue().cursor(), Some(&a));
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    if fail_decoder {
+        assert!(matches!(app.step_media(1, true, now),
+            StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::Select, .. } if uri == b));
+        assert_eq!(app.catalog.queue_played()[0].item.uri, a);
+    } else {
+        let retry = previous(&mut app);
+        admit_local(&mut app, retry, &source, MediaOpenIntent::ReturnSource);
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        app.playback.session_mut().simulate_loaded();
+        app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+        assert_eq!(app.catalog.queue_return_anchor(), None);
+        assert_eq!(app.catalog.queue().cursor(), None);
+        assert!(matches!(app.step_media(1, true, now),
+            StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::Select, .. } if uri == a));
+        assert_eq!(std::fs::read(file).unwrap(), before);
+    }
     app.shutdown_plugins();
 }
 

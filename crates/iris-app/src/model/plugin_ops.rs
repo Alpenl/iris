@@ -12,7 +12,7 @@ use iris_core::library::Kind;
 use iris_core::store::AnnotationEdit;
 
 use super::AppModel;
-use crate::playback::{NowPlayingSnapshot, SessionPort};
+use crate::playback::{MediaOpenIntent, NowPlayingSnapshot, SessionPort};
 use crate::plugins::{
     DialCancelReason, OpenUrlOutcome, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
     PluginController, PluginPlaybackMutation, PluginSideEffect, WorkbenchExitReason,
@@ -508,7 +508,7 @@ impl<S: SessionPort> AppModel<S> {
         source_id: &str,
         entry_id: &str,
         title: Option<String>,
-        manual_queue: bool,
+        intent: MediaOpenIntent,
         now: Instant,
     ) -> PluginBatchOutcome {
         let uri = iris_core::media_uri::MediaUri::Plugin {
@@ -523,7 +523,10 @@ impl<S: SessionPort> AppModel<S> {
             title,
             variant: None,
         };
-        if !manual_queue && !self.catalog.is_queue_active(Some(&uri)) {
+        let manual_queue = intent == MediaOpenIntent::ManualQueue;
+        if intent == MediaOpenIntent::ReturnSource
+            || (!manual_queue && !self.catalog.is_queue_active(Some(&uri)))
+        {
             return self.open_plugin_item(params, None, None, now);
         }
         let (intent, folder) = self
