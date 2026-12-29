@@ -1,6 +1,6 @@
 # Iris Next 工程文档
 
-**M0 验证与 M1 桌面开发并行。** [本地视频与无头复验](TESTING.md#m0-本地复验)、[构建和隔离运行](DEVELOPMENT.md#当前检出的快速开始)与[验收状态](ACCEPTANCE.md)分开查阅。本目录是 `codex/iris-next` 分支的工程依据。对照提交为 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73)。此处规定 Windows、macOS 和 Linux 桌面重写版的目标。已发布版本的下载与用法见[中文说明](../README.zh-CN.md)或 [English README](../README.md)。
+**桌面播放、资料管理和插件宿主正分批联测。** [本地视频与无头复验](TESTING.md#m0-本地复验)、[构建和隔离运行](DEVELOPMENT.md#当前检出的快速开始)与[验收状态](ACCEPTANCE.md)分开查阅。本目录是 `codex/iris-next` 分支的工程依据。对照提交为 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73)。此处规定 Windows、macOS 和 Linux 桌面重写版的目标。已发布版本的下载与用法见[中文说明](../README.zh-CN.md)或 [English README](../README.md)。
 
 ## 从一个用户动作开始
 
