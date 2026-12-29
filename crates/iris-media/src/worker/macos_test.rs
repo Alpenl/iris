@@ -30,7 +30,7 @@ fn measure(path: &Path, output: VideoOutput) -> Sample {
     let mut capture = Sample::default();
     let mut current = Observed::default();
     let mut lease = None;
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(24);
     while !current.state.ended {
         assert!(Instant::now() < deadline, "media failed to finish");
         while let Some(event) = client.wait_event(0.0) {
@@ -74,9 +74,19 @@ fn measure(path: &Path, output: VideoOutput) -> Sample {
         "too few updates to compare: {}",
         times.len()
     );
+    // The first render can allocate the target and prepare shaders.
+    // Keep that cost separate from long-tail variations after startup.
+    let frame_period = Duration::from_secs(1) / 30;
+    let over_budget = times[1..].iter().filter(|&&t| t > frame_period).count();
+    eprintln!(
+        "first={:?}, later max={:?}, later calls over 1/30 s={over_budget}/{}",
+        times[0],
+        times[1..].iter().max().unwrap(),
+        times.len() - 1
+    );
     times.sort_unstable();
     eprintln!(
-        "renderer {output:?}, size={:?}, hwdec={:?}, VO drops={:?}, decoder drops={:?}, renders={}, unique surfaces={}, render p50={:?} p95={:?} max={:?}",
+        "renderer {output:?}, size={:?}, hwdec={:?}, VO drops={:?}, decoder drops={:?}, renders={}, unique surfaces={}, render p50={:?} p95={:?} p99={:?} max={:?}",
         capture.size,
         capture.hardware,
         capture.drop_vo,
@@ -85,6 +95,7 @@ fn measure(path: &Path, output: VideoOutput) -> Sample {
         capture.surfaces.len(),
         times[times.len() / 2],
         times[times.len() * 95 / 100],
+        times[times.len() * 99 / 100],
         times.last().unwrap()
     );
     capture
@@ -113,7 +124,7 @@ fn synthetic_surface_delivery_and_explicit_hardware_probe() {
     assert_eq!(software.size, Some((1280, 720)));
     for (input, size) in [
         (path, (1280, 720)),
-        (encode(dir.path(), "3840x2160", 2), (3840, 2160)),
+        (encode(dir.path(), "3840x2160", 8), (3840, 2160)),
     ] {
         let native = measure(&input, VideoOutput::PreferSurface);
         assert_eq!(native.size, Some(size));

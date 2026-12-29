@@ -19,9 +19,9 @@
 | [release-cache-warm.yml](../.github/workflows/release-cache-warm.yml) | `main` 推送或手动，仅在主线检查缺失的目标缓存并按需预热。 | 不签名、不发布。与正式构建共享分组输入，缓存失效不得影响正确性。 |
 | [cleanup-pr-caches.yml](../.github/workflows/cleanup-pr-caches.yml) | PR 关闭后尝试清理该 PR 合并引用的缓存，需要 Actions 写权限。 | 不检出 PR 代码。只按经校验的 PR 号、引用与缓存 ID 操作。无权限或已删除可能跳过，不能把绿色当作已清空。 |
 
-Next 的 macOS 和 Windows 作业用 `test playback --workspace` 核对实际 libmpv 解码与控制。`linux-headless` 保留纯领域与应用测试。`linux-native` 在 Ubuntu 使用系统开发库同时构建 Wayland 和 X11 后端，检查动态链接、启动隔离、真实解码和播放控制。随后在两个独立 Xvfb 中运行[窗口探针](../scripts/probe_native_window.py)。一个直接连接 X11，另一个在 Xvfb 中启动 [Weston](https://manpages.ubuntu.com/manpages/noble/man1/weston.1.html)，播放器只连接其 Wayland 套接字。探针核对 GPUI 实际报告的后端、窗口可见状态、交给窗口的红蓝视频帧、键盘焦点和退出清理。后端不符、缺帧或超时均失败。
+Next 的 macOS 和 Windows 作业用 `test playback --workspace` 核对实际 libmpv 解码与控制。`linux-headless` 保留纯领域与应用测试。`linux-native` 在 Ubuntu 记录系统 libmpv 包版本和开发接口版本，使用系统开发库同时构建 Wayland 和 X11 后端，检查动态链接、启动隔离、真实解码和播放控制。随后在两个独立 Xvfb 中运行[窗口探针](../scripts/probe_native_window.py)。一个直接连接 X11，另一个在 Xvfb 中启动 [Weston](https://manpages.ubuntu.com/manpages/noble/man1/weston.1.html)，播放器只连接其 Wayland 套接字。探针核对 GPUI 实际报告的后端、窗口可见状态、交给窗口的红蓝视频帧、键盘焦点和退出清理。后端不符、缺帧或超时均失败。
 
-Windows 作业先查普通程序的 DLL 导入，再链接开发版探针。[macOS 实窗脚本](../scripts/probe_video.py)和 Windows 探针要求前台会话，常规 CI 不计这两项实窗证据。虚拟图形会话及帧缓冲区检查不覆盖屏幕合成结果、真实设备、输入法候选或读屏操作，也不能代签桌面与发行 SDK。复验边界见[本地测试](TESTING.md#m0-本地复验)。
+Windows 作业先查普通程序的 DLL 导入，再链接开发版探针。[macOS 实窗脚本](../scripts/probe_video.py)和 Windows 探针要求前台会话，常规 CI 不计这两项实窗证据。视频和插件 UI 驱动及已登记样本的变更选中平台构建。脚本单测只核对输入、检查器及具备工具时的离线脚本，实际窗口、硬件和 Deno 版本须留单独记录。虚拟图形会话及帧缓冲区检查不覆盖屏幕合成结果、真实设备、输入法候选或读屏操作，也不能代签桌面与发行 SDK。复验边界见[本地测试](TESTING.md#m0-本地复验)。
 
 [原桌面探针](../.github/actions/photo-desktop/action.yml)只供冻结版回放。Next Checks 未提供 `photo_desktop` 输入。可用的图形会话、读屏和真实外设仍需独立证明。新增、改名或删除工作流时，同步本表、调用方、触发条件、必需检查和验证脚本。
 

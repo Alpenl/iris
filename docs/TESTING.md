@@ -8,16 +8,52 @@
 2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
 3. 在有 `sandbox-exec` 的 macOS 上执行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，确认拒绝相邻文件和网络后才发送载荷，复验中断、超时、超限和进程回收。直接调用缺环境返回失败。其他平台运行普通单测只计可用项。这个试验未验证 Office 解析、正式隔离后端或 PPTX 是否进入范围。
 4. `python3 -B scripts/dev.py test playback --workspace` 在有 libmpv 的机器用合成 Y4M 验证红蓝像素、时钟、暂停、定位、音量、隐藏后恢复、片尾重播和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。同一命令还用[双音轨 MKV](../tests/probes/media/timeline.mkv)验证非零起点、变帧率、断段、切轨后立即定位、倍速、片尾与重播。另用 `cargo test --locked -p iris-media --lib` 验证纯音频时钟与迟到回执。上述命令无需可见桌面。
-5. macOS 14.4 及以上的可见桌面准备 [SDK](DEVELOPMENT.md#当前检出的快速开始) 和带 libx264、AAC 编码器的 FFmpeg。用开发特性单独编译再运行，不要在两步之间切换构建。普通程序不开放探针入口。
+5. 可见桌面按下列路径复验。准备[平台开发库与 SDK](DEVELOPMENT.md#当前检出的快速开始)。`--probe-video` 只用于开发构建。不要在编译和执行之间用普通构建覆盖二进制。
+
+**macOS 窗口与渲染**
+
+macOS 14.4 及以上的可见桌面准备带 libx264 和 AAC 编码器的 FFmpeg。先验证解码器、渲染调用和有界回收，再确认合成后的窗口。
 
 ```sh
+IRIS_TEST_REQUIRE_SURFACE=1 cargo test --locked -p iris-media -p iris-mpv -- --nocapture
 cargo build --locked -p iris --features devtools
-python3 -B scripts/probe_video.py --bin "${CARGO_TARGET_DIR:-target}/debug/iris"
+bin="${CARGO_TARGET_DIR:-target}/debug/iris"
+python3 -B scripts/probe_video.py --bin "$bin" --require-surface
+python3 -B scripts/probe_video.py --bin "$bin" --require-software
+python3 -B scripts/probe_video.py --bin "$bin" --simulate-surface-loss
+python3 -B scripts/probe_video.py --bin "$bin" --simulate-release-error
 ```
 
-驱动在临时目录生成 10 秒 H.264 和静音 AAC，验证合成窗口从红到蓝，系统无障碍树内的暂停按钮只触发一次、暂停时钟稳定、音量变为 37、缩放时叠层可见、Tab 与空格恢复播放、取消弹层归还焦点和同片重开后从红帧开始且音量不变。通过受测 GPUI 窗口的 `NSTextInputClient` 写入临时标记「时间」，检查 UTF-16 选区和候选矩形在窗内，提交中文再替换成 `00:06`，以 Enter 走真实定位命令。系统树必须出现具名输入框，提交和取消后移除该节点。最后人为延迟回收 325 毫秒，检查完成回执与临时目录。在本进程内通过 ScreenCaptureKit 只选指定可见窗口，仅返回中心 8×8 像素平均值，不保存图像。超时、不可见、事件重复、颜色不符或残留资料目录均失败。窗口接口注入不能证明用户使用真实输入法和辅助设备时的体验。实际读屏、中文候选选择、扬声器、跨屏、设备丢失、Windows 与 Linux 的两种图形会话仍需单独验证。
+- 显式硬件测试需要 VideoToolbox 和原生表面。比较 720p30 软件与原生调用，再看 8 秒 4K30 的首个调用、后续峰值、分位数、实际解码器、表面复用和引擎掉帧计数。指标在媒体线程采集，显示刷新、端到端延迟、色彩和跨屏另验。常规测试允许硬件不可用时回退，不能拿来证明已使用硬解。
+- [窗口驱动](../scripts/probe_video.py)只生成 10 秒 H.264 与双静音 AAC。ScreenCaptureKit 仅选本进程指定可见窗口，读取中心和上下各一块 8×8 的平均颜色，不保存图像。确认从红到蓝再到红，绿色在上、黄色在下，缩放后时间弹层能覆盖原生层。两次打开都核对后端。失效用例移除显示端等下一次交付失败，再手动重开验证软件输出。回收用例注入一次旧任务失败，验证后续可重试。关窗延迟 325 毫秒，回收用例延长至 3.2 秒并核对原生等待提示。
+- 系统树的按钮触发暂停。检查音量 37%、第二音轨、1.10 倍速和五秒跳转。通过受测窗口 `NSTextInputClient` 标记「时间」，检查 UTF-16 选区和候选矩形，提交中文后替换为 `00:06`，按 Enter 定位。核对具名输入框出现和移除、取消后焦点归还、恢复原速、Tab 与空格继续、原生进度满值及重播只触发一次。超时、错误诊断、事件缺失或重复、残留资料目录均失败。真实中文输入法选择、读屏操作、扬声器、跨屏及物理设备丢失仍需另测。
 
-M0-6h 的实播反例固定两条同名 FLAC 音轨，容器起点为 1.5 秒。内容在 2 至 3 秒没有样本，定位到 2.35 秒应观测到 3 秒的画面。从 5.4 秒换轨后立即回到 1.4 秒，必须同时看见目标轨、实际位置和对应亮度。前八次不改倍速，后八次交替 1.5 倍和原速。只等命令回复会误落到 3 秒。末帧约在 5.95 秒，即使容器报告 7.5 秒，收到结束事件后也应显示已结束并能重播。`python3 -B tests/probes/media/generate.py` 用带 libx264 和 FLAC 编码器的 FFmpeg 重建样片及交换轨序的副本，使用 ffprobe 和解码脉冲独立检查输入，不覆盖仓内样片。常规 Rust 测试直接读取固定样片，音频输出为 `null`。这条路径未验证正式转写、断点存储或导出服务。
+**Windows 和 Linux 实窗**
+
+以 `cargo build --locked -p iris --features devtools` 构建。在 Windows 前台会话把受测 DLL 目录加入进程 `PATH`，运行 `python -B scripts/probe_native_window.py --bin target/debug/iris.exe --session windows`。另在 Linux 的 X11 和 Wayland 会话分别执行下列命令。更改过 `CARGO_TARGET_DIR` 时使用实际程序路径。
+
+```sh
+python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-x11
+python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-wayland
+```
+
+[跨平台驱动](../scripts/probe_native_window.py)用本地 Y4M 和可见 GPUI 窗口核对实际图形后端、提交给窗口的红蓝帧、键盘、焦点与清理。CI 的 `--weston` 只用于独立的嵌套 Wayland 会话。缓冲区、虚拟显示、系统合成结果、硬件和真实辅助设备分列。
+
+**M0-6a 插件 UI**
+
+可见 macOS 桌面、Deno（需有 `transpile`）和开发特性用于下列固定实验。普通二进制没有这个入口。
+
+```sh
+cargo build --locked -p iris --features devtools --example plugin_ui_probe
+python3 -B scripts/probe_plugin_ui.py --bin "${CARGO_TARGET_DIR:-target}/debug/examples/plugin_ui_probe"
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_probe.py
+```
+
+[固定配置](../tests/probes/plugin_ui/plugin.json)重排三个槽位，不启动脚本引擎。扫描[单文件头](../tests/probes/plugin_ui/command.js)和拒权不执行脚本。[轻量 JSX](../tests/probes/plugin_ui/panel.jsx)离线编译后必须与配置生成相同控件，去掉名称即失败。第二个窗口用 Tab 聚焦后按空格，驱动收到唯一激活请求才运行该 JS，在原窗口再次检查命令、授权和视图身份。两窗各核对系统按钮、权限拒绝、恢复布局、相同编号重挂后的旧回调、焦点及关闭。只在试验进程执行固定样本。Deno、标准输入输出和样本布局均不定义产品运行时或插件协议。
+
+**M0-6h 轨道与时间轴**
+
+M0-6h 的实播反例固定两条同名 FLAC 音轨，容器起点为 1.5 秒。内容在 2 至 3 秒没有样本，定位到 2.35 秒应观测到 3 秒的画面。从 5.4 秒换轨后立即回到 1.4 秒，必须同时看见目标轨、实际位置和对应亮度。前八次不改倍速，后八次交替 1.5 倍和原速。只等命令回复会误落到 3 秒。末帧约在 5.95 秒，即使容器报告 7.5 秒，收到结束事件后也应显示已结束并能重播。`python3 -B tests/probes/media/generate.py` 用带 libx264 和 FLAC 编码器的 FFmpeg 重建样片及交换轨序的副本，使用 ffprobe 和解码脉冲独立检查输入，不覆盖仓内样片。常规 Rust 测试直接读取固定样片。播放中切轨和回切还通过 `lavfi astats` 异步读取 FLAC 解码脉冲，按时间区间比对真实采样值。使用 `null` 输出，不占用系统扬声器。这条路径未验证正式转写、断点存储或导出服务。
 
 M0-6c 运行 `python3 -B scripts/test_webdav_probe.py`。需要冻结 Git 对象、rustc 和本机 pdftoppm。对六项合成 DAV 207 目录，原样编译旧版分类与过滤片段，确认会漏掉 PDF。再用内存来源和临时注册表试验保留未知格式、移除查看器及拒绝相邻读取。测试查看器只从标准输入接收获准的合成 PDF，核对有后缀与无后缀两种页面的实际像素。直接命令缺环境即失败，常规发现模式在浅检出或缺渲染器时分项报告跳过。该对照不覆盖真实网络、旧插件整包或重写宿主。
 
