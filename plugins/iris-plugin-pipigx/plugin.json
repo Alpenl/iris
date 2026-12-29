@@ -63,6 +63,17 @@
           80,
           443
         ]
+      },
+      {
+        "host": "*.szsttkj.com",
+        "schemes": [
+          "http",
+          "https"
+        ],
+        "ports": [
+          80,
+          443
+        ]
       }
     ]
   },
