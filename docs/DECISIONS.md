@@ -1,5 +1,13 @@
 # 决策记录与路线图
 
+## Iris Next 生效决定
+
+2026-12-29 已确认[决策 0001](decisions/0001-iris-next.md)，在 `codex/iris-next` 上采用新的[产品范围](PRODUCT.md)与[架构](ARCHITECTURE.md)。Windows、macOS、Linux 同期交付。配置、JS 和 Wasm 共用公开契约，TS 与轻量 JSX 编译为 JS。结构化用户资料使用 SQLite。目标决策与工程文档从[这里](README.md)进入，交付状态按[验收表](ACCEPTANCE.md)核对。
+
+## 旧版决策档案
+
+下列章节记录基线及此前版本的结论。“当前”“已完成”和“待决”均对应当时的实现，不对重写版作承诺。旧限制的替代关系见决策 0001。
+
 来源：2026-11-20 的长期规划讨论稿、对其逐条复核（对照本机 mpv 0.42 头文件、GPUI 源码、仓库代码和 `Cargo.lock`）、2026-11-22 的播放器体验完善与控制面插件系统落地、2026-12-04 的宿主 UI 壳层收口（A1 + B2）、2026-12-06 的插件能力与壳层自由度解绑（#141 / #142），以及 2026-12-14 的 GPUI 0.3.0 升级与 Issue #269 插件生态与可定制工作台收口（API `0.0.3`）。这里只记录复核后成立、或明确拍板的结论；**每次决议背后的核心考量、候选方案对比与为什么这样取舍详见 [DISCUSSIONS.md](DISCUSSIONS.md)**；被复核否定的说法单独列在第 8 节，避免以后再被当成依据。
 
 状态：**已完成** / **进行中** / **计划**（已同意，未开始）/ **待决**（需要用户决定）。
@@ -14,7 +22,7 @@
 | 1.4 | 遵循**两层界面与插件哲学（#141 / #142）**：**本体默认界面**保持克制、高完成度与稳定交互（内置 6 套配色经 WCAG AA 单元测试守卫，空态隐藏纯媒体底栏，首启默认收起侧栏，7 标签设置中心与窄窗 `MoreMenu` 动态溢出）；**插件能力层**在不动摇底层安全前提下最大化视觉、壳层与控制自由度，取消家长式审美钳制（移除插件色板对比度/色相篡改与大面积叠层透明度封顶，仅保留 `window_bg |= 0xFF` 守护原生视频底层合成）。真正的硬边界严格收口在两处：① **宿主计算机 / OS / 用户数据 / 其他应用安全红线**（Wasmtime `pulley64` 零 JIT 沙箱、10 导入零 WASI、`Ledger` 防 DoS 账本、正交 `OriginGrant`/私网/TLS 校验、隔离 `CredentialVault`、只读媒体与私有 `TempRoot`、类型化 `MpvOp` 零注入、`HostConsent` 固定内置 `"graphite"`、`CopyToClipboard` 强制用户交互门禁）；② **加固的全局 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）逃生网**（禁用 `UiTheme` 插件、关闭弹窗、清空全部静态与时间轴叠层，并自动禁用持有大面积不透明视口遮罩 `w * h > 0.65 && fill && opacity > 0.75` 的非主题插件以防 `Tick`/`ViewTimer` 重绘死循环，同时视口右键常驻恢复入口）。外观由 `Theme`（`UiThemeSpec` + 仅含 3 项外观覆盖 `hide_dividers`/`floating_dock_max_width`/`dock_margin` 的 `UiShellSpec`）与用户正交布局设置 `WindowFrame`（`Standard` / `Frameless`）× `DockStyle`（`Standard` / `Floating`）× `FitWindowToVideoPreference` 分离驱动：`iris-app::EffectiveShellConfig::resolve` 仅按用户设置决定窗口结构，并叠加 `UiShellSpec` 外观覆盖；全仓遵循零历史兼容铁律与严格 `bounded_json::decode_exact` / `deny_unknown_fields` 契约，增量事件继续通过 opt-in `Manifest.subscribe_events` 显式订阅，通用声明式表单条件显隐（`visible_when`）、模态框次级动作与状态行（`secondary_actions`/`status`）及结构化源错误（`Notice::SourceError`）于 `API 0.0.2` 彻底取代宿主内针对特定插件的硬编码。 | 已落实 |
 | 1.5 | 不做多轨合成的非线性剪辑；mpv 是单管线前向播放，做不了。 | 方向已定 |
 | 1.6 | UI 发语义化命令 → 会话改状态 → 语义事件 → UI 重绘；UI 不直接使用 mpv 属性（渲染层仅持窄能力 `RenderHandle`）；坐标换算显式建模；机制和策略分开。 | 已收口到 `Session` / `RenderHandle` / `geometry.rs` / `input.rs` / `plugin_v2/` |
-| 1.7 | 当前不做：Lua/JS 脚本引擎、SQLite 媒体库、Linux 移植。外部扩展已演进为受控 Wasmtime 沙箱（详见 [PLUGIN_V2_DECISIONS.md](PLUGIN_V2_DECISIONS.md)），取消旧版无沙箱 Python/stdio 子进程模型。 | 已更新（见 `PLUGIN_V2_DECISIONS.md`） |
+| 1.7 | 旧版暂缓 Lua、JS、SQLite 媒体库和 Linux 移植，采用 [Wasmtime 沙箱](PLUGIN_V2_DECISIONS.md)，取消无沙箱 Python/stdio 模型。重写版纳入 JS、SQLite 与 Linux，继续排除无沙箱脚本。 | 已由[决策 0001](decisions/0001-iris-next.md)替代 |
 | 1.8 | 默认直角，支持小、标准、大、特大四档界面大小。标准档标题栏在 macOS 为 36pt、Windows 为 32px。`ThemeTokens` 和 `ThemeFonts` 统一控件外观。内置配色守卫 WCAG AA，插件保留原色、透明线与半透明表面，窗口背景保持不透明。`WindowFrame`（标准、无边框）与 `DockStyle`（标准、悬浮）独立选择。主题仅指定分隔线、悬浮控制栏最大宽度及边距三项外观提示，不改变窗口结构。窗口模式共用完整顶栏，边框开关固定在工作区与设置之间，侧栏按钮随侧栏方向排列。首页和停靠侧栏始终显示顶栏，单独观看媒体时无边框顶栏悬浮，移到上沿即可唤出。Windows 全屏播放时鼠标到达上沿也会显示同一顶栏，可最小化、退出全屏和关窗。macOS 全屏保留原生控制。切入无边框和收起停靠侧栏时，普通视频窗口按画面比例贴合一次，保持预设指定尺寸和用户的持续贴合偏好。照片的缩放比例按原始像素算，1:1 即 100%。 | 已在 Windows 10 实测，见 [测试记录](TESTING.md)。Windows 11 待复核。 |
 
 ## 2. 技术栈与依赖

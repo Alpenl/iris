@@ -17,6 +17,8 @@
 
 </div>
 
+> **Iris Next development branch.** The downloads, screenshots, supported platforms and privacy defaults below describe the released player. The [engineering guide](docs/README.md), [work plan](docs/TASKS.md) and [acceptance matrix](docs/ACCEPTANCE.md) track the planned desktop rewrite for Windows, macOS and Linux.
+
 ![Iris playing a video, with the playlist in the sidebar](docs/images/player-en.webp)
 
 Iris plays video and audio and shows photos on macOS and Windows. [libmpv](https://mpv.io) handles video and audio playback (and fallback decoding for unsupported stills), the interface is written in Rust with [GPUI](https://www.gpui.rs), and the picture is drawn in a native layer of its own. Sandboxed WebAssembly plugins add remote sources, themes and overlays.

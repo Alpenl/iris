@@ -17,6 +17,8 @@
 
 </div>
 
+> **此分支用于 Iris Next 重写。** 下方下载、界面、平台与隐私默认值对应已发布版本。Windows、macOS、Linux 桌面重写版的目标和进度请看[工程文档](docs/README.md)、[任务清单](docs/TASKS.md)和[验收表](docs/ACCEPTANCE.md)。
+
 ![Iris 正在播放视频，侧栏显示播放列表](docs/images/player-zh.webp)
 
 Iris 可以播放视频和音频，也可以看照片。[libmpv](https://mpv.io) 负责音视频播放以及不支持静态照片的回退解码，界面用 Rust 和 [GPUI](https://www.gpui.rs) 编写，画面在单独的原生图层里显示。远程来源、主题和画面叠层由 WebAssembly 沙箱里的插件提供。

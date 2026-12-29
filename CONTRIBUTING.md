@@ -1,5 +1,7 @@
 # 参与贡献
 
+在 `codex/iris-next` 分支参与桌面重写时，先看[工程文档](docs/README.md)与[开发约定](AGENTS.md)。提交时关联[任务编号](docs/TASKS.md)和[验收证据](docs/ACCEPTANCE.md)。下方旧版工具和发布行为只适用于对应基线。
+
 谢谢你愿意帮 Iris 变得更好。这一页只说怎么参与；具体规则以下面链接的文档为准，这里不重复。参与讨论请遵守[行为准则](CODE_OF_CONDUCT.md)。
 
 不写代码也能帮忙：在不同的显卡和系统上测试、回答 Discussions 里的问题、改进[文档网站](https://github.com/iris-plugins/iris-website)、做一个[主题](https://iris-plugins.github.io/iris-website/plugins/theme-quickstart/)。

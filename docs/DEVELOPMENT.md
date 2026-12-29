@@ -1,4 +1,75 @@
-# 本地开发与验收
+# Iris 桌面开发手册
+
+先按[产品范围](PRODUCT.md)和[功能清单](FEATURES.md)定位用户能完成的操作，再按[架构](ARCHITECTURE.md)确认状态所有者、依赖和平台边界。本文先列出当前检出可执行的命令，再说明 M0 起要实现的目标流程。进度以[任务书](TASKS.md)和[验收要求](ACCEPTANCE.md)为准。
+
+## 当前检出的快速开始
+
+在仓库根目录运行。基线 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 需要 Python 3.11 及以上版本和 [Rust 固定工具链](../rust-toolchain.toml)。Windows 可把 `python3` 换为 `python`。先确认环境和本次变更影响的范围，这组命令不编译播放器。
+
+```sh
+python3 -B scripts/dev.py doctor
+python3 -B scripts/dev.py check --dry-run
+python3 -B scripts/iris-plugin.py --help
+```
+
+当前桌面代码面向 macOS 和 Windows x64。按[构建说明](../README.md#build-from-source)准备 libmpv。macOS 本地可用 Homebrew 的 mpv，Windows MSVC 需要导入库及可加载的 DLL。Linux 是重写版首发目标，须完成平台接入和实机验证。以下命令使用当前包名，构建调试程序并检查版本，不需要正式账号或签名凭据。
+
+```sh
+cargo build --locked -p iris
+cargo run --locked -p iris -- --version
+```
+
+需要运行播放器时，先准备隔离测试资料和合成媒体。使用开发版控件预览可自动启动临时实例，见[打开控件预览](#打开控件预览)。本地开发库只用于开发验证，分发须走[受信构建](RELEASE.md)。提交前按变更运行 `python3 -B scripts/dev.py check`，并补齐专项测试和真实桌面操作。[现行检查说明](#选取检查)列出选择逻辑和 Windows 的动态库路径设置。
+
+## M0 起的目标开发流程
+
+下表描述目标命令。当前检出仍使用上面的 Python 与 Cargo 入口。工具实现、帮助输出及对应测试随阶段一起交付，不能把示意命令当作已经执行的验证。
+
+| 使用者 | 目标入口 | 要完成的工作 |
+| --- | --- | --- |
+| 本体维护者与 CI | `cargo xtask doctor`、`dev`、`check`、`test` | 共享环境检查、桌面启动、依赖与契约校验、受影响测试选择和完整矩阵。CI 负责原生环境、编排、凭据隔离和审批。 |
+| 打包与发行维护者 | `cargo xtask build-media`、`package`、`verify-release` | 按同一目标清单管理媒体配方、打包、验包和候选证据。正式发布另需明确授权。 |
+| 插件作者 | `iris create`、`dev`、`check`、`test`、`pack`、`publish` | 安装独立开发工具后在作者自己的工程中创建、隔离预览、验证、测试和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[插件指南](PLUGINS.md)。 |
+
+### 播放器与开发工具同机安装
+
+保留[播放器文件入口](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris/src/main.rs#L33-L48)的 `iris` 文件名。独立作者工具的实体文件名为 `iris-cli`，Windows 对应 `iris.exe` 与 `iris-cli.exe`。安装工具不得覆盖播放器。桌面启动器仅将上表明确列出的作者子命令分派给已安装的受信工具，找不到工具时提供安装说明。禁止把任意输入当作可执行命令。
+
+| 输入 | 分派结果 |
+| --- | --- |
+| `iris dev`，当前目录存在名为 `dev` 的文件或目录 | 打开该路径。文件路径优先。 |
+| `iris dev`，没有同名路径 | 转交作者工具。要消除歧义可直接使用 `iris-cli dev`。 |
+| `iris -- dev` 或 `iris -- -clip.mp4` | 双横线后的参数始终按路径处理。路径缺失时报告打开失败，不进入工具。 |
+| `iris --safe-mode` | 仍由播放器处理，安全模式不启动插件运行时。 |
+
+## 工程检查与复用
+
+- M0 在干净基线和重写工作树分开取证。替换旧检查器的依赖图、平台范围、存储和运行时约束时，保留线程登记、隐私、工具链、最低契约、确定性打包和旧端升级检查。禁止用放宽规则或增加过渡层掩盖依赖冲突。
+- 按目标和特性检查直接、传递依赖及循环。核心不得引入 GPUI、SQLite、mpv、插件引擎或账号网络客户端。应用层、插件宿主和导入器分别在没有 mpv 的环境验证。SDK 只依赖公开契约。改动公共契约时重新生成绑定、文档和夹具，检查生成差异、示例最低要求和已发布包行为。
+- 日常先运行受影响模块和反向依赖测试。公共契约、发行或范围不明时运行完整矩阵。夜间补充随机回放、资源回收和实窗测试。每条关键规则保留会失败的反例，例如非法依赖、迟到回调、已撤销句柄、无可访问名称的按钮和损坏的扩展包。失败输出须保留最小输入、种子、事件次序与复现命令。
+- UI 只读快照并提交意图，渲染中不改业务状态或同步访问磁盘与网络。生产任务登记执行角色、取消和回收路径。新增抽象须说明当前问题、可删除的重复机制及复用方，文件行数不单独决定拆分。
+
+### 主线资产的迁入条件
+
+| 主线来源 | 重写时如何使用 |
+| --- | --- |
+| [mpv 绑定](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris-mpv)、[图片管线](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris-core/src/photo)、[原生画面](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris/src/video)、[受管线程](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-base/src/rt/mod.rs) | 核对底层库、输入约束及平台差异。按平台复验色彩、设备重建、切换时序、资源预算和退出释放。 |
+| [字体、图标与资源](https://github.com/Alpenl/iris/tree/a0453e73/Resources)、[媒体和发行配方](https://github.com/Alpenl/iris/tree/a0453e73/scripts/release)、[差分重建](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-updater/src/delta.rs) | 保留来源、许可、补丁和摘要。实测完整包、差分、旧端和新安装身份。禁止复制真实用户资料或凭据。 |
+| [播放状态机](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/player/machine.rs)、[播放快照](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-app/src/playback/view.rs)、[账号](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris-app/src/account)、[诊断白名单](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-app/src/telemetry.rs#L345-L375) | 保留业务规则和失败用例，按新会话和资料边界重接。验证换片、跨窗口、换账号时旧结果失效和诊断脱敏。 |
+
+窗口组织、持久化、工作台与运行时耦合、插件业务特判、恢复索引和内部旧协议适配由新架构替换。旧资料仅由独立导入器只读处理。已发布包与旧更新通道仍须通过[发行验收](RELEASE.md)。
+
+## 自检与排障
+
+| 现象 | 优先检查 |
+| --- | --- |
+| `doctor` 成功，编译或启动仍找不到 mpv | 核对目标架构、开发库和运行库。Windows 在同一终端设置 DLL 搜索路径。环境检查不能证明动态加载成功。 |
+| `check --dry-run` 只列出文档检查或范围异常 | 确认工作树、暂存区和本地基准引用。需要分支对照时显式指定已有的 `--base`。正式验证去掉 `--dry-run`。 |
+| 插件校验给出 `UNVERIFIED` | 检查 Rust 校验器、Wasm 目标和构建环境，重新执行校验。未验证不能算通过。 |
+| 无头测试通过但窗口、读屏或像素数据缺失 | 按[测试说明](TESTING.md)确认图形会话、显示器、所测程序及权限。分别留存真实读屏、实窗与[性能](PERFORMANCE.md)证据。 |
+| 验收报告显示缺测或记录无效 | 对照提交、平台、构建参数、二进制摘要和运行标识，复查[证据生成过程](#复核当前版本的证据)。不要复用其他提交的成功记录。 |
+
+## 本地开发与验收
 
 在仓库根目录用 Python 3.11 及以上版本运行。Windows 可用 `python` 替换 `python3`。构建依赖与各平台安装方法见[测试说明](TESTING.md)。
 

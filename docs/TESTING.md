@@ -1,5 +1,82 @@
 # 测试与实测记录
 
+## 重写版自动检测与证据要求
+
+分隔线前规定重写版的检查方法。分隔线后的[主线测试与历史记录](#主线测试与历史记录)保留 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 收录的实测、命令和限制。历史结果只对记录中的版本和环境有效。下列检查是工程目标，实际可运行的命令见[开发手册](DEVELOPMENT.md)。
+
+从[产品功能组](PRODUCT.md)定位受影响的用户操作，再按同一任务编号在任务书和验收表之间查找。例如 `M0-1a` 的实施范围、依赖关系查任务书，独立预期、结果和复现证据查验收表。此处不复制签收状态。
+
+| 查阅入口 | 最关心的问题 |
+| --- | --- |
+| [M0 任务](TASKS.md#m0) · [验收](ACCEPTANCE.md#m0) | 旧版对照能否复跑，检查能否发现故意引入的错误？ |
+| [M1 任务](TASKS.md#m1) · [验收](ACCEPTANCE.md#m1) | 断网且关闭全部插件时，原生画面、声音、图片与双窗是否独立工作？ |
+| [M2 任务](TASKS.md#m2) · [验收](ACCEPTANCE.md#m2) | 资料与原件是否安全，交互和无障碍在实际桌面上是否可用？ |
+| [M3 任务](TASKS.md#m3) · [验收](ACCEPTANCE.md#m3) | 外部作者能否独立交付，已发包能否原样运行，停用后资源能否回收？ |
+| [M4 任务](TASKS.md#m4) · [验收](ACCEPTANCE.md#m4) | 账号、同步、诊断和反馈实际发送了什么，断网与撤销后还留下什么？ |
+| [M5 任务](TASKS.md#m5) · [验收](ACCEPTANCE.md#m5) | 经验证的候选文件能否实装、升级和回退？ |
+
+### 选择检查范围
+
+本地和 CI 共用范围判定、测试驱动和报告格式。记录判定依据、选中及排除的测试和原因，防止一个过滤条件误删所有用例。
+
+- **开发时**先做最小复现，固定独立预期。修改后重放同一输入，再查直接受影响的模块和反向依赖。修复缺陷时保留旧失败与新通过的两份证据。
+- **合并前**按目标平台和实际特性解析依赖图，覆盖直接依赖、传递依赖、生成物、测试与发行配置。公共契约变化、基准缺失或影响范围不明时全量检查。工具链或检查器本身改变时，先跑它们的正反样例。
+- **夜间**增加随机交错、长时播放、资源回收、真实窗口和跨平台回放。保留失败种子与最小复现。重试成功不抹掉原失败，必须说明原因及仍缺的证据。
+- **发行前**对同一候选提交的各目标最终文件按摘要逐个验证。覆盖三桌面、受支持社区真实包、旧资料只读导入、升级与断电恢复。缺少硬件和未跑的必需路径不能签收。交付步骤见[发行规范](RELEASE.md)。
+
+### 检查器也要接受测试
+
+沿用[主线双窗反向对照](https://github.com/Alpenl/iris/blob/a0453e73/docs/TESTING.md#L458-L474)的思路，在隔离夹具里只改变一个条件。正常输入应通过，反例必须在指定检查点失败并报告预期原因。编译器提前报错、测试零命中、缺少工具、超时或输出不完整都不能替代预期失败。反例不得进入正式构建。
+
+| 检查对象 | 可复现的反例和独立观察 |
+| --- | --- |
+| [架构边界](ARCHITECTURE.md) | 构造禁止的传递依赖、模块环或未登记线程。要求报告目标、特性和实际依赖路径或调用位置。另查渲染中写状态、前台阻塞和越权写入。类型和可见性可以约束写入口，业务归属仍需人工审查。 |
+| [公共契约](PLUGINS.md) | 重新生成 Rust、TS、清单约束与参考文档并检查差异。故意提高无关示例最低版本、移除可选能力或破坏旧包行为。分别验证最低宿主、原样已发包、源码构建、实际执行、更新与授权。不得靠删除失败包放行。 |
+| 并发与生命周期 | 故意只按媒体 ID 接收结束事件，重放下节的回切场景。另故意保留一个实体，检查关闭后仍存活的对象与所属窗口。任务、订阅、外部进程、解码器、纹理和句柄各有单独观测。 |
+| 视觉与辅助功能 | 移除按钮可访问名称、遮挡可点击区域或改变焦点归还位置。检查语义树、实际命中与键盘序列。截图相同不能覆盖这些失败。 |
+| [资料与隐私](PRIVACY.md) | 用损坏的副本、被撤销的句柄、过期登录回调和迟到同步结果检查磁盘及接收端。分别断言授权决定、实际传输、写回和剩余资源。权限扩大、跨资料写入、撤销后新交付及发行包开放测试权限均阻止合并。 |
+| 安装与恢复 | 在测试目录使用损坏的包、失配的差分基线和受控写入中断。检查最终产物摘要、实际启动版本、新旧资料和用户作品。签名不可信必须停止，用户取消后不能自动改为下载完整包。 |
+
+### 从用户操作到确定性回放
+
+使用临时资料、合成或获准的输入、隔离测试身份、可控时钟和模拟媒体、网络与存储。测试端单独保存期望值，不能调用被测逻辑重新算出预期。模拟用例记录随机种子、时钟推进、操作与回调次序、窗口、会话、任务及请求代次。只记录种子可能遗漏实际投递顺序。
+
+1. 同一窗口打开 A、切到 B、再打开 A。另一窗口修改偏好后，投递第一次 A 的结束事件。核对新 A 的播放位置、队列及另一窗口保存的偏好。旧回调不能使队列多前进一步或回退新设置。
+2. 播放音乐，打开 PDF，再旋转模型并撤销查看器权限。核对主会话继续播放且队列未改，焦点正确返回，未获准的外部资源没有被读取，相关进程与句柄已释放。
+3. 关闭全部插件，断网重启并依次打开本地视频、音频和图片。检查 JS、Wasm、WebView 和文档服务均未启动。仅凭屏幕上没有插件界面无法判断是否加载。
+
+复用原生绑定、图片处理、媒体配方和平台合成前，先验证各自输入限制、资源生命周期、版本及许可。迁移状态机、账号和诊断时保留原有错误保护与脱敏反例，在新的会话和资料边界重跑。可从[行为回放](https://github.com/Alpenl/iris/blob/a0453e73/scripts/behavior_walk.py)、[显示器走查](https://github.com/Alpenl/iris/blob/a0453e73/scripts/display_walk.py)、[真实插件校验](https://github.com/Alpenl/iris/blob/a0453e73/scripts/release/community_plugins.py)和[上一版更新器测试](https://github.com/Alpenl/iris/blob/a0453e73/scripts/release/verify_upgrade.py)提取输入与观察点。协议验证之后仍须实装和启动。
+
+### 实窗、读屏和性能
+
+M0 用隔离的主线与重写工作树分别取证。Windows 和 macOS 固定主线程序、素材、字体、窗口、缩放与输入次序。Linux 分别为 Wayland 和 X11 建立人工审定样本。[既有中英文截图](https://github.com/Alpenl/iris/tree/a0453e73/docs/images)只作风格参考。更新基准需保留前后差异、说明原因并经审查，禁止自动覆盖。
+
+- 比较空窗、视频、全屏、侧栏、命令面板、照片、音频、设置、窄窗和浮动窗口。关注橙色时间轴、紧凑排布、逻辑尺寸与原生画面遮挡。补查 824 逻辑像素宽窗口、398 集目录、中文输入、跨屏和大字体。
+- 分别记录截图、控件几何、焦点路径、语义树和实际呈现。Windows 验证 UIA 与 NVDA，macOS 验证 AX 与 VoiceOver，Linux 验证 AT-SPI 与 Orca。键盘、输入法、原生合成和实际朗读须在相应桌面环境复验。
+- 按[性能测量与判定](PERFORMANCE.md)固定机器及构建条件、负载、样本量、噪声与复测规则。单列后端就绪、帧回调和屏幕可见首帧。关闭全部插件、安装百个未激活插件、反复启停及重负载分别测量。崩溃、丢数据、越权、持续泄漏或无法恢复直接阻止签收。
+
+### Zed 源码对照与适用范围
+
+以下是选取测试方法时参考的固定版本。上游通过不代表 Iris 已覆盖同一行为。
+
+- [依赖约束](https://github.com/zed-industries/zed/blob/a83ce671/tooling/xtask/src/tasks/package_conformity.rs#L14-L68)与[项目专用 lint](https://github.com/zed-industries/zed/blob/a83ce671/tooling/lints/README.md#L24-L31)用于识别可明确判断的错误。先评估误报和工具链成本，不把文件长度或主观风格设为发布条件。
+- [按影响选测](https://github.com/zed-industries/zed/blob/a83ce671/.github/workflows/run_tests.yml#L75-L112)与[生成文件检查](https://github.com/zed-industries/zed/blob/a83ce671/.github/workflows/run_tests.yml#L820-L832)提供 CI 范围参考。[Wasm 接口范围](https://github.com/zed-industries/zed/blob/a83ce671/crates/extension_host/src/wasm_host/wit.rs#L52-L104)提示需分别验证稳定和开发能力。
+- [取消上一次请求](https://github.com/zed-industries/zed/blob/a83ce671/crates/client/src/client.rs#L2261-L2303)、[随机场景](https://github.com/zed-industries/zed/blob/a83ce671/crates/collab/tests/integration/random_project_collaboration_tests.rs#L36-L43)及[操作序列回放](https://github.com/zed-industries/zed/blob/a83ce671/crates/collab/tests/integration/randomized_test_helpers.rs#L256-L334)用于设计异步回归。除结果外，还要验证旧任务确实结束。
+- [Zed 锁定的 GPUI](https://github.com/zed-industries/zed/blob/a83ce671/Cargo.toml#L508)有[实体检查](https://github.com/zed-industries/gpui/blob/ae352876787d0f3ec39592b7ba8fc6186eb4700e/crates/gpui/src/app.rs#L1351-L1386)和[构建开关](https://github.com/zed-industries/gpui/blob/ae352876787d0f3ec39592b7ba8fc6186eb4700e/crates/gpui/build.rs#L16-L26)。[Iris 基准的 GPUI 0.3.0](https://github.com/Alpenl/iris/blob/a0453e73/Cargo.toml#L18)作为依赖只开 `test-support` 时泄漏断言为空操作。专项构建须开启 `GPUI_LEAK_DETECTION=1` 或 `leak-detection`，使用 `leak_detector_snapshot` 和 `assert_no_new_leaks`，以故意泄漏的反例确认检测生效。更换版本后重新核对。
+- [UI 审查清单](https://github.com/zed-industries/zed/blob/a83ce671/docs/src/development/ui-checklist.md)和[渲染基准](https://github.com/zed-industries/zed/blob/a83ce671/crates/benchmarks/benches/editor_render.rs#L69-L99)分别对应人工体验审查和局部性能测量。系统读屏、原生视频合成与窗口交互另取证。
+
+### 记录结果
+
+每份证据注明任务编号、功能组号、测试名、输入与摘要、实际命令、期望、实测、平台、提交、产物摘要、结论和复现路径。并发失败附操作序列与差异。标明无头模拟、实窗合成输入、真实设备或发行文件验证的边界。只共享经审查的合成样本和脱敏报告，禁止提交个人媒体、凭据和真实资料。
+
+结论区分通过、失败、缺少环境和经审查的不适用。缺少环境说明具体阻碍和待补项目。不适用需写明适用范围及审查依据。验收状态只在[验收表](ACCEPTANCE.md)维护。
+
+---
+
+## 主线测试与历史记录
+
+下文按原日期、提交和平台保留既有记录。历史命令需要对应的代码及依赖，当前运行入口以[开发手册](DEVELOPMENT.md)为准。
+
 ## 2026-12-27 键位、确认和窗口归属（#473 第三、四阶段）
 
 [动作目录](../crates/iris-core/src/keymap/catalog.rs) 有 100 项。[逐项预期](../crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。
@@ -1005,7 +1082,7 @@ Windows x64（`3840×2160 @ 175% DPI / 168 DPI`，Python `3.12.10`，Rust `1.100
 
 #### 2026-12-25 Windows 11 175% DPI 综合验收与缺陷收口（#350 / #353 / #259 / #269）
 
-Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基线 `aafeb4e3` 加本轮 4 项实机根因修复，Python `3.12.10`，Rust `1.100.0`，`libmpv v0.42.0-UNKNOWN` / `ffmpeg=8.0.1`，全部使用隔离临时配置且未改动个人配置与系统剪贴板；完整记录见 [15-platform-verification.md §11](plugin-workbench/15-platform-verification.md#11-2026-12-25-windows-11175-dpi-v0061-发布包核验与-350353259269-综合实窗验收) 与 [playback-verification.md](plugin-design-review/playback-verification.md#2026-12-25-windows-11-x64175-dpi实窗复测与-350353-联调修复)）：
+Windows 11 专业版 `10.0.26300` x64（`3840×2160 @ 175% DPI / 168 DPI`，基线 `aafeb4e3` 加本轮 4 项实机根因修复，Python `3.12.10`，Rust `1.100.0`，`libmpv v0.42.0-UNKNOWN` / `ffmpeg=8.0.1`，全部使用隔离临时配置且未改动个人配置与系统剪贴板；完整记录见 [15-platform-verification.md §11](plugin-workbench/15-platform-verification.md#11-2026-12-25-windows-11175-dpiv0061-发布包核验与-350353259269-综合实窗验收) 与 [playback-verification.md](plugin-design-review/playback-verification.md#2026-12-25-windows-11-x64175-dpi实窗复测与-350353-联调修复)）：
 
 - **已安装 Windows 正式包 v0.0.61 核验**（`iris.exe` `71,242,240` 字节，SHA-256 `9ed76bac0c35d5cbcdcff115c7eac560203dff88a6859ca9f3a6b29da3773b8a`）：`--version` 输出 `Iris 0.0.61`；`--check-plugin-runtime` 通过（`protocol=2`, `abi=2`, `api_version=0.1.4`, `engine=pulley64`, `debug=false`；`iris.guides` `1925.7 ms` / 缓存 `0.67 ms`，`iris.webdav` `5099.3 ms` / 缓存 `0.94 ms`）；`scripts/release/community_plugins.py "<installed>" 0.0.61` **6 / 6 全部通过**（`community.bilibili 0.2.5`、`hongguo.drama 0.3.4`、`community.youtube 0.0.8`、`community.baidupan 0.0.7`、`community.slate 0.1.4`、`community.aurora-glass 0.1.0`，均 `API 0.0.3 → 0.1.4 OK`）。
 - **本轮实机暴露并根因修复的 4 项 Windows / 集成缺陷**：
