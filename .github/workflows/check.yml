@@ -258,6 +258,7 @@ jobs:
               ("iris-app", "--lib"),
               ("iris-app", "--test", "playback_headless"),
               ("iris-app", "--test", "queue"),
+              ("iris-app", "--test", "chapters"),
           ):
               result = subprocess.run(
                   ["cargo", "test", "--locked", "-p", package, *target, "--", *LIBTEST_FORMAT],

@@ -158,9 +158,15 @@ class Commands(unittest.TestCase):
                     "two_windows_reject_each_others_frames_and_closed_results",
                     "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed",
                     "rapid_steps_follow_the_last_queued_target_without_predicting_the_clock",
-                    "frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video"]
+                    "frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video",
+                    "a_hold_restores_the_last_accepted_speed_once_even_if_paused_or_busy",
+                    "an_explicit_speed_or_a_new_load_supersedes_a_pending_restore",
+                    "a_rejected_restore_retries_the_original_target_once_and_never_replays_an_old_hold"]
+        chapters = ["reopening_a_file_revokes_chapter_and_loop_commands_even_with_identical_ordinals"]
         control = ["timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock",
                    "timeline::consecutive_relative_seeks_and_steps_use_real_frame_times",
+                   "timeline::chapters::consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof",
+                   "timeline::explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink",
                    "worker::transport::tests::frame_back_waits_for_both_seek_restart_and_its_own_reply",
                    "worker::transport::tests::forward_step_requires_a_pause_and_timeouts_revoke_late_replies",
                    "worker::transport::tests::a_timed_out_native_step_restores_pause_before_another_input",
@@ -169,10 +175,14 @@ class Commands(unittest.TestCase):
                    "worker::still::tests::cancelled_or_replaced_file_cannot_publish_a_late_frame",
                    "worker::still::tests::no_still_cover_for_animated_inputs_or_disguised_movies",
                    "worker::tests::playing_switches_reach_the_expected_decoded_audio",
+                   "worker::tests::initial_mute_and_gain_are_applied_before_loading",
                    "worker::tests::audio_only_requires_decoded_samples_and_an_output",
                    "worker::tests::decoded_peak_requires_a_fresh_marker_and_a_completed_seek",
                    "worker::transport::tests::switching_reads_the_route_even_when_no_new_sample_rate_notification_arrives",
                    "worker::transport::tests::paused_video_resyncs_once_and_waits_for_restore_before_seeking",
+                   "worker::transport::tests::paused_resync_ignores_an_unrelated_restart_and_waits_for_seek_completion",
+                   "worker::transport::tests::direct_selection_checks_the_actual_list_again_before_a_deferred_switch",
+                   "worker::transport::tests::a_selected_track_keeps_its_own_failure_identity_through_pause_and_resume",
                    "worker::transport::tests::in_flight_seek_precedes_selection_and_failed_restore_retires_the_client",
                    "worker::transport::tests::reconfiguration_must_match_the_track_clock_and_current_request",
                    "worker::transport::tests::missing_paused_pts_requires_new_format_and_timeout_revokes_the_read",
@@ -183,6 +193,7 @@ class Commands(unittest.TestCase):
                  "bad_input_and_immediate_close_release_the_worker",
                  "restoring_a_hidden_surface_repaints_a_paused_seek",
                  "local_playlists_cannot_open_other_inputs_implicitly"]
+        geometry = ["paused_transforms_redraw_real_pixels_without_moving_the_clock"]
         stills = ["replaced_png_keeps_each_loads_unpremultiplied_alpha",
                   "webp_alpha_survives_a_horizontal_exif_flip",
                   "jpeg_clockwise_exif_moves_red_to_top_and_blue_to_bottom",
@@ -193,9 +204,11 @@ class Commands(unittest.TestCase):
                    "a_directory_missing_file_or_address_is_not_a_local_file",
                    "mixed_batch_routes_every_item_in_order_and_reports_no_private_paths",
                    "a_package_alone_is_never_prepared_as_media"]
-        groups = {("iris-core", "lib"): core, ("iris-app", "playback_headless"): sessions,
+        groups = {("iris-core", "lib"): core,
+                  ("iris-app", "playback_headless"): sessions, ("iris-app", "chapters"): chapters,
                   ("iris-media", "lib"): control, ("iris-media", "playback"): media,
-                  ("iris-media", "still_images"): stills, ("iris", "startup"): startup}
+                  ("iris-media", "video_geometry"): geometry, ("iris-media", "still_images"): stills,
+                  ("iris", "startup"): startup}
         outputs = [libtest(*names) for names in groups.values()]
         with patch.object(subprocess, "run", side_effect=outputs) as run:
             self.assertEqual(dev.main(["test", "playback"]), 0)
@@ -217,6 +230,12 @@ class Commands(unittest.TestCase):
                 with (self.subTest(missing=missing),
                       patch.object(subprocess, "run", side_effect=outputs[:index] + [partial])):
                     self.assertEqual(dev.main(["test", "playback"]), 1)
+            # Even a single-case target can return the right count for a different test.
+            wrong = libtest(*names[:-1], names[-1] + "_other")
+            with (self.subTest(mismatched=names[-1]),
+                  patch.object(dev, "resolve_workspace_test_executables", return_value=binaries),
+                  patch.object(subprocess, "run", side_effect=outputs[:index] + [wrong])):
+                self.assertEqual(dev.main(["test", "playback", "--workspace"]), 1)
         for result, expected in [(libtest(), 1), (libtest(*core, "unrelated"), 1), (libtest(*core, code=101), 101)]:
             with patch.object(subprocess, "run", return_value=result):
                 self.assertEqual(dev.main(["test", "playback"]), expected)

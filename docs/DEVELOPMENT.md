@@ -79,7 +79,7 @@ cargo run --locked -p iris -- /path/to/clip.mp4
 
 用 PageUp 和 PageDown 在队列中切换。音视频按 L 切换单项循环，Shift+L 切换播完暂停、顺序、列表循环、单项循环和随机播放。图片可用左右键切换，画面聚焦时空格前进，滚轮缩放、拖动平移，0 适窗，Alt+I 切换实际大小。静态 JPEG、PNG、WebP 直接解码，输入上限 64 MiB，单边 8192 像素，最多 16 × 1024² 像素。此处不代表动态图片和超大图细节预览已验收。
 
-音视频用空格播放或暂停，左右键跳转 5 秒，按住 Shift 改为 30 秒。视频用逗号和句号逐帧后退和前进。上下键调节音量，Tab 切换焦点。可点击进度条和音量条，聚焦音量条后左右键改音量。有多条音轨时按 `A` 循环选择，底栏显示当前序号和总数。`[`、`]` 每次调整 0.10 倍，退格恢复原速。点击已播放时间或按 ⌘/Ctrl+G 打开跳转框，输入 `01:30`、`90`、`45%` 或 `-15` 等时间。Enter 提交，Esc 取消，焦点返回原控件。暂未接入旧资料、插件、网络来源和自动更新。实窗自动复验见[测试方法](TESTING.md#m0-本地复验)。
+音视频用空格播放或暂停，左右键跳转 5 秒，按住 Shift 改为 30 秒。视频用逗号和句号逐帧后退和前进。上下键调节音量，Tab 切换焦点。可点击进度条和音量条，聚焦音量条后左右键改音量。有多条音轨时按 `A` 循环选择，底栏显示当前序号和总数。`[`、`]` 默认每次调整 0.01 倍，可在倍速菜单更改步长，退格恢复原速。点击已播放时间或按 ⌘/Ctrl+G 打开跳转框，输入 `01:30`、`90`、`45%` 或 `-15` 等时间。Enter 提交，Esc 取消，焦点返回原控件。用 ⌘/Ctrl+N 新建独立窗口，⌘/Ctrl+W 关闭当前窗口，⌘/Ctrl+Q 退出应用。章节、A-B 循环、音轨设置、静音、画面旋转与本地文字反馈见[桌面操作](UI-CONTROLS.md#当前候选的桌面操作)。暂未接入旧资料、插件、网络来源和自动更新。实窗自动复验见[测试方法](TESTING.md#m0-本地复验)。
 
 macOS 优先使用原生画面层。初始化不成功会使用软件输出。播放中断开画面层时会提示手动重开，软件重开保留窗口音量。Windows 和 Linux 目前使用软件输出。文件时长与末帧位置不同的素材结束时，进度条走满，保留实际末帧时间。
 
@@ -156,10 +156,10 @@ python3 -B scripts/dev.py test playback
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
 - **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；手动执行 `cargo test` 或 `cargo run` 时，先把 DLL 目录加入当前 PowerShell 的 `PATH`。SDK 分设 `lib` 和 `bin` 时须包含同级 `bin`。默认单目录可执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
-- `test playback` 从 6 个目标精确选取 [46 项无头测试](TESTING.md#m0-本地复验)，覆盖会话隔离、连续定位与逐帧、音视频解码、静图像素和混投分派。加 `--dry-run` 查看各目标和完整用例名。加 `--workspace` 从本次 Cargo 构建取得对应测试程序，选测范围相同。零命中、漏项、多出用例、程序不匹配或执行失败均返回非零。
+- `test playback` 从 8 个目标精确选取 [57 项无头测试](TESTING.md#m0-本地复验)，覆盖会话隔离、连续定位与逐帧、音视频解码、静图像素和混投分派。加 `--dry-run` 查看各目标和完整用例名。加 `--workspace` 从本次 Cargo 构建取得对应测试程序，选测范围相同。零命中、漏项、多出用例、程序不匹配或执行失败均返回非零。
 - 旧版 `test photo`、照片实窗、旧控件预览、账号、V2 宿主和旧性能采集需要[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)与对应构建。不要把旧端记录作为本分支验收。
 
-Checks 在 macOS 和 Windows 运行 `test playback --workspace` 与启动检查。Linux 的 `linux-native` 检查桌面链接、动态库和启动，并运行 `test playback`。`linux-headless` 无需桌面 SDK，分别运行 `iris-core` 和 `iris-app` 的库单测，以及 `iris-app` 的 `playback_headless` 和 `queue` 集成测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。
+Checks 在 macOS 和 Windows 运行 `test playback --workspace` 与启动检查。Linux 的 `linux-native` 检查桌面链接、动态库和启动，并运行 `test playback`。`linux-headless` 无需桌面 SDK，分别运行 `iris-core` 和 `iris-app` 的库单测，以及 `iris-app` 的 `playback_headless`、`queue` 和 `chapters` 集成测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。
 
 ## 打开控件预览
 

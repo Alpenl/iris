@@ -5421,6 +5421,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertCountEqual(ast.literal_eval(targets[0]), [
             ("iris-core", "--lib"), ("iris-app", "--lib"),
             ("iris-app", "--test", "playback_headless"), ("iris-app", "--test", "queue"),
+            ("iris-app", "--test", "chapters"),
         ])
         for forbidden in ("--workspace", "mpv", "media-sdk", "apps/desktop", "apt-get", "continue-on-error"):
             self.assertNotIn(forbidden, linux)

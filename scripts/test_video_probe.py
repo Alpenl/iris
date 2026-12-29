@@ -5,13 +5,56 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import probe_native_window, probe_video
+    from . import probe_native_window, probe_photo_window, probe_video
 else:
-    import probe_native_window, probe_video
+    import probe_native_window, probe_photo_window, probe_video
 
 
 def sample(*rows):
     return "".join(f"iris-probe: {row}\n" for row in rows)
+
+
+class PhotoProbeTests(unittest.TestCase):
+    def test_window_pixels_and_cleanup_must_all_match_in_order(self):
+        # Fixed window samples, independent of the driver's expected palette.
+        frames = [
+            "single 255 0 0 255 0 255 0 0 255",
+            "batch 0 255 255 255 0 255 0 0 255",
+            "width 255 0 0 0 255 0 0 0 255",
+            "drag 0 255 0 255 255 0 0 255 255",
+            "zoom 0 0 255 255 255 0 255 255 0",
+            "actual 255 0 255 255 0 255 255 0 255",
+            "bottom 0 255 0 0 255 255 255 255 0",
+            "second 255 0 255 255 0 0 0 0 255",
+            "stale 255 0 255 255 0 0 0 0 255",
+            "back 0 255 0 0 255 255 255 255 0",
+            "reset 255 0 0 0 255 0 255 255 0",
+        ]
+        rows = ["photo " + row for row in frames] + ["shutdown finished"]
+        good = sample(*rows)
+        check = probe_photo_window.validate
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            check(0, good, "", root)
+            for index, row in enumerate(rows):
+                for replacement in ([], [row, row]):
+                    with self.subTest(row=row), self.assertRaises(RuntimeError):
+                        check(0, sample(*rows[:index], *replacement, *rows[index + 1:]), "", root)
+            for bad in (
+                good.replace("photo drag", "photo zoom"),
+                good.replace("photo stale 255", "photo stale 0"),
+                good.replace("photo back 0", "photo back -1"),
+                good.replace("photo single 255", "photo single 256"),
+                good + "iris-probe failed: late error\n",
+            ):
+                with self.assertRaises(RuntimeError):
+                    check(0, bad, "", root)
+            for code, text in ((1, ""), (0, "iris-next-dev: error"), (0, "iris-probe failed: timeout")):
+                with self.assertRaises(RuntimeError):
+                    check(code, good, text, root)
+            (root / "iris-next-dev-leftover").mkdir()
+            with self.assertRaises(RuntimeError):
+                check(0, good, "", root)
 
 
 class VideoProbeTests(unittest.TestCase):
@@ -19,8 +62,8 @@ class VideoProbeTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = "orientation 2 253 0 253 244 0"
         rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "AX volume 37", "AX position 3 to 1.5",
-                "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
-                marker, "speed reset", "keyboard resumed once", "retired AX cancel rejected", "cancel restored focus",
+                "default speed 102 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
+                marker, "speed reset", "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected", "cancel restored focus",
                 "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
                 "output iosurface", "delayed release", "shutdown finished"]
         good = sample(*rows)
@@ -52,6 +95,8 @@ class VideoProbeTests(unittest.TestCase):
                               ("audio 2/2 speed 120 volume 37 seek +5", "audio 1/2 speed 120 volume 37 seek +5"),
                               ("audio 2/2 speed 120 volume 37 seek +5", "audio 2/2 speed 110 volume 37 seek +5"),
                               ("audio 2/2 speed 120 volume 37 seek +5", "audio 2/2 speed 120 volume 42 seek +5"),
+                              ("default speed 102 reset 100", "default speed 120 reset 100"),
+                              ("hold right 300 restored 100", "hold right 300 restored 300"),
                               ("ended progress 100", "ended progress 79"), ("AX replayed once", "AX replayed twice"),
                               ("reopened 253 46 0", "reopened 2 0 255"), ("AX volume 37", "volume 37"),
                               ("AX position 3 to 1.5", "AX position 8"), ("paused once", "paused twice")]:
@@ -72,6 +117,40 @@ class VideoProbeTests(unittest.TestCase):
 class NativeWindowTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_two_windows_require_simultaneous_clocks_local_pause_and_post_close_progress(self):
+        rows = ["backend linux-wayland software", "new window focused", "both clocks advanced",
+                "second paused alone", "second advanced during first close",
+                "first released, second advanced", "quit both windows", "shutdown finished"]
+        validate = probe_native_window.validate
+        good = sample(*rows)
+        validate("linux-wayland", 0, good, "", self.root, two_windows=True)
+        for backend in ("macos native", "windows hardware", "linux-x11 software"):
+            validate(backend.split()[0], 0, good.replace("linux-wayland software", backend), "",
+                     self.root, two_windows=True)
+        for i, row in enumerate(rows):
+            for bad in (rows[:i] + rows[i+1:], rows[:i] + [row] + rows[i:]):
+                with self.subTest(row=row), self.assertRaises(RuntimeError):
+                    validate("linux-wayland", 0, sample(*bad), "", self.root, two_windows=True)
+        for wrong in (sample(*rows[::-1]), good.replace("linux-wayland", "macos"),
+                      good.replace("second paused alone", "both paused")):
+            with self.assertRaises(RuntimeError):
+                validate("linux-wayland", 0, wrong, "", self.root, two_windows=True)
+        with self.assertRaises(RuntimeError):
+            validate("linux-wayland", 0, good, "", self.root)
+        with self.assertRaises(RuntimeError):
+            validate("linux-wayland", 0, good, "iris-probe failed: late command", self.root, two_windows=True)
+        (self.root / "iris-next-dev-orphan").mkdir()
+        with self.assertRaisesRegex(RuntimeError, "unreleased"):
+            validate("linux-wayland", 0, good, "", self.root, two_windows=True)
+
+    def test_macos_dual_window_probe_uses_its_own_home_and_no_inherited_control(self):
+        env = probe_native_window.environment("macos", self.root, {"HOME": "/real", "IRIS_CONTROL": "private"})
+        self.assertEqual(Path(env["HOME"]), self.root)
+        self.assertNotIn("IRIS_CONTROL", env)
+        self.assertNotIn("XDG_SESSION_TYPE", env)
+        with patch.object(probe_native_window.sys, "platform", "darwin"), self.assertRaises(RuntimeError):
+            probe_native_window.run(Path("missing"), "macos", False)
 
     def test_wrong_backend_frame_focus_timeout_or_missing_shutdown_cannot_pass(self):
         rows = ["backend linux-wayland software", "red frame 253 46 0", "paused once", "blue frame 2 0 255",

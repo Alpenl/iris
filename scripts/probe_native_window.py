@@ -1,4 +1,4 @@
-"""M0-3c/d. Native Linux or Windows window and GPUI input smoke test.
+"""Native Linux and Windows smoke test and desktop dual-window playback trial.
 
 Checks decoded frames handed to a visible window. Actual display output and
 OS assistive technology require separate tests.
@@ -27,7 +27,7 @@ def environment(session, root, inherited):
     keys = ["LANG", "LC_ALL", "PATH", "SHELL", "USER"]
     if session == "windows":
         keys += ["SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "PROGRAMFILES", "PATHEXT"]
-    else:
+    elif session.startswith("linux-"):
         keys += ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]
         display = "DISPLAY" if session == "linux-x11" else "WAYLAND_DISPLAY"
         if not inherited.get(display):
@@ -39,7 +39,7 @@ def environment(session, root, inherited):
     env.update(HOME=str(root), TMPDIR=str(root), TMP=str(root), TEMP=str(root),
                USERPROFILE=str(root), LOCALAPPDATA=str(root), APPDATA=str(root),
                XDG_CACHE_HOME=str(root), XDG_CONFIG_HOME=str(root), XDG_DATA_HOME=str(root))
-    if session != "windows":
+    if session.startswith("linux-"):
         env.setdefault("XDG_RUNTIME_DIR", str(root))
         env["XDG_SESSION_TYPE"] = session.removeprefix("linux-")
     return env
@@ -103,15 +103,26 @@ def weston(root):
                     raise RuntimeError("Weston did not exit on request") from None
 
 
-def validate(session, returncode, output, diagnostics, root):
+def validate(session, returncode, output, diagnostics, root, *, two_windows=False):
     if returncode or "iris-probe failed:" in diagnostics or "iris-next-dev:" in diagnostics:
         raise RuntimeError(f"native probe failed (exit {returncode})")
     if any(root.glob("iris-next-dev-*")):
         raise RuntimeError("unreleased temporary profile")
     rows = [s.removeprefix("iris-probe: ") for s in output.splitlines() if s.startswith("iris-probe: ")]
-    if len(rows) != 8 or rows[0] not in (f"backend {session} hardware", f"backend {session} software"):
+    backends = (f"backend {session} hardware", f"backend {session} software")
+    if two_windows and session == "macos":
+        backends = ("backend macos native",)
+    if not rows or rows[0] not in backends:
         raise RuntimeError("wrong display, missing graphics device or incomplete evidence")
-    if rows[2] != "paused once" or rows[4:] != [
+    if two_windows:
+        if rows[1:] != [
+            "new window focused", "both clocks advanced", "second paused alone",
+            "second advanced during first close", "first released, second advanced",
+            "quit both windows", "shutdown finished",
+        ]:
+            raise RuntimeError("missing or out-of-order two-window playback, focus or cleanup")
+        return
+    if len(rows) != 8 or rows[2] != "paused once" or rows[4:] != [
         "time field caret queried", "keyboard focus restored", "resumed once", "shutdown finished",
     ]:
         raise RuntimeError("wrong focus, action count or shutdown sequence")
@@ -125,9 +136,9 @@ def validate(session, returncode, output, diagnostics, root):
             raise RuntimeError(f"incorrect {name} frame")
 
 
-def run(binary, session, nested):
-    host = "win32" if session == "windows" else "linux"
-    if sys.platform != host or (nested and session != "linux-wayland"):
+def run(binary, session, nested, *, two_windows=False):
+    host = {"windows": "win32", "macos": "darwin"}.get(session, "linux")
+    if sys.platform != host or (nested and session != "linux-wayland") or (host == "darwin" and not two_windows):
         raise RuntimeError("wrong host or session for requested native display")
     binary = binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="iris-display-") as temp:
@@ -138,22 +149,28 @@ def run(binary, session, nested):
             env = environment(session, root, inherited)
             if host == "linux":
                 env = linux_player_environment(binary, env, os.environ.get("MPV_LIB_DIR"))
+            if two_windows:
+                env["IRIS_PROBE_OUTPUT"] = "two-windows"
             result = subprocess.run([binary, "--probe-video", clip], env=env, cwd=root, timeout=35,
                                     text=True, encoding="utf-8", errors="replace", capture_output=True)
             for line in (result.stdout + "\n" + result.stderr).splitlines():
                 if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):
                     print(line, flush=True)
-            validate(session, result.returncode, result.stdout, result.stderr, root)
-        print(f"Verified {session} window, decoded frames, keyboard and cleanup")
+            validate(session, result.returncode, result.stdout, result.stderr, root, two_windows=two_windows)
+        if two_windows:
+            print(f"Verified {session} independent playback, focus, single-window closure and quit")
+        else:
+            print(f"Verified {session} window, decoded frames, keyboard and cleanup")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True, help="Iris built with --features iris/devtools")
-    parser.add_argument("--session", choices=["linux-x11", "linux-wayland", "windows"], required=True)
+    parser.add_argument("--session", choices=["linux-x11", "linux-wayland", "windows", "macos"], required=True)
+    parser.add_argument("--two-windows", action="store_true", help="Check independent playback and close (required on macOS)")
     parser.add_argument("--weston", action="store_true", help="launch a private Weston compositor on Xvfb")
     args = parser.parse_args()
     try:
-        run(args.bin, args.session, args.weston)
+        run(args.bin, args.session, args.weston, two_windows=args.two_windows)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))
