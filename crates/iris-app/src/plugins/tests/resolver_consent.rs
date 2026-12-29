@@ -130,6 +130,21 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
         }
     );
 
+    // Declining a plaintext origin must not preserve its credential switch for another request.
+    rig.ctrl
+        .invoke_command(test_context!(rig), "demo.resa", "auth_org", Instant::now());
+    rig.poll_until("plaintext origin", |r| r.ctrl.origin_summary().is_some());
+    let origin = rig.ctrl.origin_summary().unwrap();
+    let id = origin.id;
+    assert!(origin.plaintext);
+    assert!(!rig.ctrl.insecure_auth());
+    assert!(!rig.ctrl.toggle_insecure_auth(Id(id.0.wrapping_add(1))));
+    assert!(rig.ctrl.toggle_insecure_auth(id));
+    assert!(rig.ctrl.insecure_auth());
+    rig.ctrl.cancel_host_consent();
+    assert!(!rig.ctrl.insecure_auth());
+    assert!(!rig.ctrl.toggle_insecure_auth(id));
+
     // Authorize loopback origin on `demo.resa`, then resolve explicitly -> private identity!
     rig.authorize_loopback_origin("demo.resa", "auth_org");
 
@@ -619,4 +634,98 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
     assert!(out_match.domain.consent_changed);
     assert!(consent.review.is_none());
     assert!(!consent.is_busy(review_b.id));
+}
+
+#[test]
+fn a_local_upgrade_reviews_real_prior_scopes_and_cannot_reuse_an_old_choice() {
+    use crate::test_support::wasm_zip;
+    use serde_json::json;
+
+    let mut rig = AppRig::new("consent-same-id");
+    let pid = "demo.scopes";
+    let wasm = build_routed_wat(&[], &command_reply(vec![]));
+    let mut manifest = json!({
+        "id":pid, "name":"Scopes", "version":"0.0.1", "protocol":2, "abi":2,
+        "api_version":iris_api::PLUGIN_API_VERSION, "entry":"plugin.wasm",
+        "permissions":["read_local_files","net_http"],
+        "local_files":["~/.demo/one"],
+        "network":{"net_hosts":[{"host":"example.com","schemes":["https"],"ports":[443]}]}
+    });
+    rig.install_zip_dormant(pid, &wasm_zip(manifest.clone(), &wasm));
+    manifest["version"] = json!("0.0.2");
+    manifest["local_files"] = json!(["~/.demo/one", "~/.demo/two"]);
+    manifest["network"]["net_hosts"][0]["ports"] = json!([443, 8443]);
+    let path = rig.dir.0.join("update.irisplugin");
+    std::fs::write(&path, wasm_zip(manifest, &wasm)).unwrap();
+    rig.ctrl.review_package_path(path.clone());
+    rig.poll_until("update review", |r| r.ctrl.review_summary().is_some());
+    let first = rig.ctrl.review_summary().unwrap();
+    let old_id = first.id;
+    assert_eq!(
+        rig.ctrl.review_previous_manifest().unwrap().version,
+        "0.0.1"
+    );
+    let previous = first.previous.as_ref().unwrap();
+    assert_eq!(previous.local_files, ["~/.demo/one"]);
+    assert_eq!(previous.network.net_hosts[0].ports, [443]);
+    assert_eq!(first.manifest.local_files.len(), 2);
+    assert_eq!(first.manifest.network.net_hosts[0].ports, [443, 8443]);
+    assert!(!rig.ctrl.keep_identity());
+    assert!(rig.ctrl.toggle_keep_identity(old_id));
+    assert!(rig.ctrl.keep_identity());
+    rig.ctrl.cancel_host_consent();
+    rig.ctrl.review_package_path(path);
+    rig.poll_until("replacement review", |r| r.ctrl.review_summary().is_some());
+    let id = rig.ctrl.active_consent_id().unwrap();
+    assert_ne!(id, old_id);
+    assert!(!rig.ctrl.toggle_keep_identity(old_id));
+    assert!(!rig.ctrl.keep_identity());
+    assert!(rig.ctrl.toggle_keep_identity(id));
+    assert!(rig.ctrl.approve_host_consent().domain.consent_changed);
+    assert!(rig.ctrl.is_consent_busy(id));
+    assert!(!rig.ctrl.toggle_keep_identity(id));
+    assert!(!rig.ctrl.approve_host_consent().domain.consent_changed);
+    rig.poll_until("approved upgrade", |r| {
+        !r.ctrl.has_host_consent()
+            && r.ctrl
+                .list()
+                .iter()
+                .find(|p| p.id == pid)
+                .and_then(|p| p.installed.as_ref())
+                .is_some_and(|p| {
+                    p.local_files.len() == 2 && p.network.net_hosts[0].ports.contains(&8443)
+                })
+    });
+}
+
+#[test]
+fn expired_install_click_cannot_race_the_lifetime_sweep() {
+    let mut rig = AppRig::new("expired-review-click");
+    let path = rig.dir.0.join("fresh.irisplugin");
+    std::fs::write(
+        &path,
+        package_zip(
+            "demo.fresh",
+            &[],
+            &[],
+            &[],
+            None,
+            &build_routed_wat(&[], &command_reply(vec![])),
+        ),
+    )
+    .unwrap();
+    rig.ctrl.review_package_path(path);
+    rig.poll_until("new install", |r| r.ctrl.review_summary().is_some());
+    let id = rig.ctrl.active_consent_id().unwrap();
+    assert!(!rig.ctrl.toggle_keep_identity(id));
+    rig.ctrl.consent.review.as_mut().unwrap().created_at = Instant::now() - REVIEW_EXPIRY;
+    let out = rig.ctrl.approve_host_consent();
+    assert!(out.domain.consent_changed);
+    assert!(!rig.ctrl.is_consent_busy(id));
+    assert!(!rig.ctrl.has_host_consent());
+    assert!(
+        out.effects
+            .iter()
+            .any(|effect| matches!(effect, PluginSideEffect::ShowToast { is_error: true, .. }))
+    );
 }
