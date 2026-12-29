@@ -54,11 +54,16 @@ jobs:
             'x8.a:FeedSessionId' \
             'e7.b:RequestMetadata' \
             'd1.a:RequestExtra' \
-            'cn.xiaochuankeji.zuiyouLite.api.post.PostListService:PostListService'; do
+            'cn.xiaochuankeji.zuiyouLite.api.post.PostListService:PostListService' \
+            'cu.a:NetworkRetryInterceptor' \
+            'cu.b:NetworkInterceptorB' \
+            'cu.c:RequestCryptoInterceptor' \
+            'cu.d:ResponseCryptoInterceptor' \
+            'yt.f:OkHttpClientBuilder'; do
             cls="${spec%%:*}"; out="${spec##*:}"
             jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
           done
-          grep -RInE 'guestRegister|register_guest|loadRecommend|feedSession|session_id|next_cb|h_did|h_av|h_pipi|h_ts|X-Xc|NetCrypto|sign' review > review/source-hits.txt || true
+          grep -RInE 'guestRegister|register_guest|loadRecommend|feedSession|session_id|next_cb|h_did|h_av|h_pipi|h_ts|X-Xc|NetCrypto|decodeAES|encodeAES|application/xcp|sign' review > review/source-hits.txt || true
       - name: Install JDK for Ghidra
         uses: actions/setup-java@v4
         with:
