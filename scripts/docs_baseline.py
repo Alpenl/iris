@@ -13,6 +13,19 @@ import re
 BASELINE = Path(__file__).parent / "fixtures" / "iris-next-baseline.json"
 
 
+def pin_author_links(text: str, source: str) -> str:
+    """Prepare a copy for review. Do not rewrite a released crate or authorize publication."""
+    if not re.fullmatch(r"[0-9a-f]{40}", source):
+        raise ValueError("Expected a frozen source revision")
+
+    def pinned(match):
+        if match["ref"] not in ("main", source):
+            raise ValueError(f"Unexpected author guide revision: {match['ref']}")
+        return match["prefix"] + source + "/"
+
+    return re.sub(r"(?P<prefix>https://github\.com/Alpenl/iris/(?:blob|tree)/)(?P<ref>[^/\s]+)/", pinned, text)
+
+
 def check_baseline(features: str) -> None:
     """Match both legacy columns by name and feature, independent of ordering."""
     frozen = json.loads(BASELINE.read_text(encoding="utf-8"))
@@ -45,10 +58,19 @@ def check_baseline(features: str) -> None:
             missing, extra = expected - set(actual), set(actual) - expected
             if missing or extra:
                 raise ValueError(f"FEATURES {key} {kind} missing {sorted(missing)}, extra {sorted(extra)}")
-    # The document and notes extensions have no dedicated legacy action IDs.
-    for key in ("F08", "F21", "F27", "F28"):
-        if key not in rows or rows[key][1] != "移出":
-            raise ValueError(f"FEATURES {key} migrated feature must remain marked 移出")
+    # IDs without action names also have independent product commitments.
+    groups = {
+        "保留": (1, 2, 4, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 23, 31, 33, 34, 36, 44),
+        "重写": (3, 5, 7, 19, 22, 24, 25, 26, 30, 32, 35, 37, 38, 39, 40, 41, 42, 43, 45),
+        "移出": (8, 21, 27, 28),
+        "续用": (29,),
+    }
+    for expected, ids in groups.items():
+        for number in ids:
+            key = f"F{number:02}"
+            if key not in rows or rows[key][1] != expected:
+                label = "migrated feature" if expected == "移出" else "feature"
+                raise ValueError(f"FEATURES {key} changed {label} disposition: expected {expected}")
     disposition = Counter()
     for key, actions in frozen["actions"].items():
         disposition[rows[key][1]] += len(actions)

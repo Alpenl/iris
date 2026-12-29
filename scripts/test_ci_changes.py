@@ -1,7 +1,10 @@
 """Behavioral checks for the PR and local Checks selectors."""
 from importlib.util import module_from_spec, spec_from_file_location
+import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -89,7 +92,7 @@ class PathPolicyTests(unittest.TestCase):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
 
     def test_release_documents_run_the_tests_that_read_them(self):
-        for path in ("README.md", "README.zh-CN.md", "docs/DECISIONS.md", "CHANGELOG.md",
+        for path in ("README.md", "README.zh-CN.md", "docs/DECISIONS.md", "docs/GOVERNANCE.md", "CHANGELOG.md",
                      "scripts/release/release_notes.py"):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
@@ -179,7 +182,7 @@ class GitChangesTests(unittest.TestCase):
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(exist_ok=True, parents=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
 
     def commit(self):
         self.git("add", "-A")
@@ -201,6 +204,48 @@ class GitChangesTests(unittest.TestCase):
         extra = outputs if "--github-output" in args else ""
         self.assertEqual(self.output.read_text(encoding="utf-8"), before + extra)
         return reason
+
+    def test_only_one_valid_receipt_with_its_matching_registration_skips_platform_builds(self):
+        for name in ("iris_tasks.py", "docs_baseline.py", "run_evidence.py",
+                     "fixtures/iris-next-baseline.json", "fixtures/iris-next-acceptance.json"):
+            self.write("scripts/" + name, (SCRIPT.parent / name).read_text(encoding="utf-8"))
+        pages = {}
+        for name in ("FEATURES", "TASKS", "ACCEPTANCE"):
+            body = (changes.ROOT / "docs" / (name + ".md")).read_text(encoding="utf-8")
+            body = body.replace("- [x] <a ", "- [ ] <a ")
+            pages[name] = re.sub(r'(?m)^(\| <a id="m.*\|) [^|]* \|$', r"\1 待验 |", body)
+            self.write(f"docs/{name}.md", pages[name])
+        self.commit()
+        candidate = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=self.root, env=self.env, text=True,
+        ).strip()
+        summary = dict(schema=1, task="M0-4a", revision=candidate, base=candidate, dirty=False, scope="通用",
+                       artifact_sha256="f"*64, run_id="job", review_id="review", performed_by="a",
+                       reviewed_by="b", reviewed_on="2026-12-29",
+                       checks=[dict(id=k, status="passed", sha256="a"*64, matched=1) for k in ("local", "ci")])
+        for label, changeset, expected in (
+                ("same", {}, SCRIPTS), ("self-review", {"reviewed_by": "a"}, REBUILD),
+                ("stale", {"revision": "a"*40}, PLATFORMS), ("mixed", {}, PLATFORMS)):
+            with self.subTest(label=label):
+                self.git("switch", "-qc", label, candidate)
+                raw = json.dumps(summary | changeset)
+                rel = f"records/M0-4a/{hashlib.sha256(raw.encode()).hexdigest()}.json"
+                self.write("docs/" + rel, raw)
+                checklist = pages["TASKS"].replace('- [ ] <a id="m0-4a">', '- [x] <a id="m0-4a">')
+                self.write("docs/TASKS.md", checklist + ("\nExtra edit\n" if label == "mixed" else ""))
+                line, = (row for row in pages["ACCEPTANCE"].splitlines() if row.startswith('| <a id="m0-4a">'))
+                self.write("docs/ACCEPTANCE.md", pages["ACCEPTANCE"].replace(
+                    line, line.replace("待验 |", f"通过 [回执]({rel}) |")))
+                self.commit()
+                self.check(expected, "--base", candidate)
+                self.check(REBUILD, "--event", "push")
+                if label == "same":
+                    self.git("switch", "-q", "main")
+                    self.git("merge", "--no-ff", "-m", "register one result", label)
+                    self.check(SCRIPTS, "--event", "pull_request")
+                    self.write("unexpected", "uncommitted")
+                    self.check(PLATFORMS, "--event", "pull_request")
+                    (self.root / "unexpected").unlink()
 
     def test_pr_compares_merge_to_first_parent_and_all_other_events_rebuild(self):
         self.git("switch", "-qc", "topic")

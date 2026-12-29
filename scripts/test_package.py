@@ -2567,81 +2567,78 @@ class CheckProjectHelperTests(unittest.TestCase):
                 "iris-app [dev-dependencies] -> helper -> widget [build-dependencies] -> gpui", str(ctx.exception)
             )
 
-    def test_run_cargo_tree_falls_back_when_offline_cache_is_empty(self):
-        extra = ["-p", "iris-app", "-e", "normal,build,dev", "--target", "all"]
-        fake_cwd = Path("/tmp/fake-iris-root")
+    def test_run_cargo_tree_never_retries_online(self):
+        extra = check_project.IRIS_APP_TREE_ARGS
+        cmd = ["cargo", "tree", "--offline", "--locked", *extra]
+        with patch.object(check_project.subprocess, "run", return_value=subprocess.CompletedProcess(
+                cmd, 0, stdout="iris-app v0.0.2", stderr="")) as run:
+            self.assertEqual(check_project.run_cargo_tree(extra), "iris-app v0.0.2")
+            self.assertEqual(run.call_args.args[0], cmd)
+            self.assertEqual(run.call_count, 1)
+        for err in ("cache empty", "stale Cargo.lock"):
+            with self.subTest(err=err), patch.object(check_project.subprocess, "run",
+                    return_value=subprocess.CompletedProcess(cmd, 101, stdout="", stderr=err)) as run:
+                with contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaises(subprocess.CalledProcessError) as ctx:
+                    check_project.run_cargo_tree(extra)
+                self.assertIn("--prepare", log.getvalue())
+                self.assertEqual(ctx.exception.cmd, cmd)
+                self.assertEqual(run.call_count, 1)
+                self.assertIn(err, ctx.exception.stderr)
 
-        with patch.object(
-            check_project.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(
-                ["cargo", "tree", "--offline", "--locked", *extra],
-                0,
-                stdout="iris-app v0.0.2\n",
-                stderr="",
-            ),
-        ) as mocked:
-            out = check_project.run_cargo_tree(extra, cwd=fake_cwd)
-            self.assertEqual(out, "iris-app v0.0.2\n")
-            self.assertEqual(mocked.call_count, 1)
-            self.assertEqual(
-                mocked.call_args.args[0],
-                ["cargo", "tree", "--offline", "--locked", *extra],
-            )
-            self.assertEqual(mocked.call_args.kwargs["cwd"], fake_cwd)
+    def test_prepare_is_explicit_and_never_runs_checks(self):
+        with patch.object(sys, "argv", ["check-project.py", "--prepare"]), \
+                patch.object(check_project.subprocess, "run") as run:
+            check_project.main()
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[0].args[0][3:], check_project.IRIS_APP_TREE_ARGS)
+        self.assertIn("iris-plugin-sdk", run.call_args_list[1].args[0])
+        self.assertIn(check_project.SDK_FIXTURE_MANIFEST, run.call_args_list[2].args[0])
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][:3], ["cargo", "tree", "--locked"])
+            self.assertNotIn("--offline", call.args[0])
+            self.assertTrue(call.kwargs["check"])
 
-        with patch.object(
-            check_project.subprocess,
-            "run",
-            side_effect=[
-                subprocess.CompletedProcess(
-                    ["cargo", "tree", "--offline", "--locked", *extra],
-                    101,
-                    stdout="",
-                    stderr="error: attempting to make an HTTP request, but --offline was specified\n",
-                ),
-                subprocess.CompletedProcess(
-                    ["cargo", "tree", "--locked", *extra],
-                    0,
-                    stdout="iris-app v0.0.2\n└── iris-core v0.0.2\n",
-                    stderr="    Updating crates.io index\n",
-                ),
-            ],
-        ) as mocked:
-            out = check_project.run_cargo_tree(extra, cwd=fake_cwd)
-            self.assertEqual(out, "iris-app v0.0.2\n└── iris-core v0.0.2\n")
-            self.assertEqual(mocked.call_count, 2)
-            self.assertEqual(
-                [call.args[0] for call in mocked.call_args_list],
-                [
-                    ["cargo", "tree", "--offline", "--locked", *extra],
-                    ["cargo", "tree", "--locked", *extra],
-                ],
-            )
+    def test_only_the_frozen_webdav_path_may_retain_its_measured_edges(self):
+        src = check_project.ROOT / "crates/iris-plugin-webdav/src"
+        nodes, edges = check_project.extract_crate_module_edges(src)
+        known = {("config", "modal"), ("modal", "config")}
+        self.assertEqual(check_project.FROZEN_WEBDAV_CYCLE_EDGES, known)
+        cycles = check_project.tarjan_sccs(nodes, edges)
+        self.assertEqual(cycles, [["config", "modal"]])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(check_project, "ROOT", Path(tmp)):
+            root = Path(tmp) / "crates"
+            src = root / "iris-plugin-webdav/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("mod config;\nmod modal;\nmod new;\n")
+            (src / "config.rs").write_text("use crate::modal;\n")
+            (src / "modal.rs").write_text("use crate::config;\nuse crate::new;\n")
+            check_project.check_module_cycle_ratchet(root)
+            (src / "new.rs").write_text("use crate::modal;\n")
+            with self.assertRaisesRegex(AssertionError, "New cycle edges"):
+                check_project.check_module_cycle_ratchet(root)
+            (src / "modal.rs").write_text("pub fn show() {}\n")
+            with self.assertRaisesRegex(AssertionError, "Resolved cycle edges"):
+                check_project.check_module_cycle_ratchet(root)
+            with patch.object(check_project, "FROZEN_WEBDAV_CYCLE_EDGES", frozenset()):
+                check_project.check_module_cycle_ratchet(root)
+                (src / "modal.rs").write_text("use crate::config;\n")
+                with self.assertRaisesRegex(AssertionError, "New cycle edges"):
+                    check_project.check_module_cycle_ratchet(root)
 
-        with patch.object(
-            check_project.subprocess,
-            "run",
-            side_effect=[
-                subprocess.CompletedProcess(
-                    ["cargo", "tree", "--offline", "--locked", *extra],
-                    101,
-                    stdout="",
-                    stderr="offline failure",
-                ),
-                subprocess.CompletedProcess(
-                    ["cargo", "tree", "--locked", *extra],
-                    101,
-                    stdout="",
-                    stderr="error: the lock file Cargo.lock needs to be updated but --locked was passed\n",
-                ),
-            ],
-        ):
-            with self.assertRaises(subprocess.CalledProcessError) as ctx:
-                check_project.run_cargo_tree(extra, cwd=fake_cwd)
-            self.assertEqual(ctx.exception.returncode, 101)
-            self.assertEqual(ctx.exception.cmd, ["cargo", "tree", "--locked", *extra])
-            self.assertIn("--locked", ctx.exception.stderr)
+    def test_plugin_manifest_never_disables_cycle_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "plugins/bundled/iris-plugin-webdav"
+            src = pkg / "src"
+            src.mkdir(parents=True)
+            (pkg / "plugin.json").write_text("{}")
+            (src / "lib.rs").write_text("mod config;\nmod modal;\n")
+            (src / "config.rs").write_text("use crate::modal;\n")
+            (src / "modal.rs").write_text("pub fn show() {}\n")
+            check_project.check_rust_sources(root)
+            (src / "modal.rs").write_text("use crate::config;\n")
+            with self.assertRaisesRegex(AssertionError, "New cycle edges"):
+                check_project.check_rust_sources(root)
 
 
 class GuestPolicyDriftTests(unittest.TestCase):
@@ -4284,8 +4281,13 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
             selection = re.search(rf"(?m)^  {event}:\n    paths: \[(.+)\]$", policy_wf)
             self.assertIsNotNone(selection, event)
             patterns = re.findall(r"'([^']+)'", selection[1])
-            for filename in ("media-sdk.yml", "media-sdk-release.yml", "documentation.yml", "future.yaml"):
-                path = ".github/workflows/" + filename
+            for path in (
+                ".github/workflows/media-sdk.yml", ".github/workflows/media-sdk-release.yml",
+                ".github/workflows/documentation.yml", ".github/workflows/future.yaml",
+                "apps/desktop/Cargo.toml", "tools/import/Cargo.toml", "plugins/bundled/guides/plugin.json",
+                "sdk/typescript/package-lock.json", "build/media/linux.toml", "contracts/public.json",
+                "Resources/icon.svg", "resources/icon.svg", "scripts/test_verify_payload.py",
+            ):
                 self.assertTrue(any(fnmatchcase(path, pattern) for pattern in patterns), (event, path))
                 self.assertFalse(any(fnmatchcase(path, pattern[1:]) for pattern in patterns
                                      if pattern.startswith("!")), (event, path))

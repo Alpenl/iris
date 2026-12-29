@@ -239,6 +239,8 @@ class DocumentationTests(unittest.TestCase):
                 check_baseline(features.replace(f"| {key} | 移出", f"| {key} | 保留"))
         with self.assertRaisesRegex(ValueError, "disposition"):
             check_baseline(features.replace("| F01 | 保留", "| F01 | 重写"))
+        with self.assertRaisesRegex(ValueError, "F26"):
+            check_baseline(features.replace("| F26 | 重写", "| F26 | 保留"))
         check_baseline(features.replace("`toggle_pause` `seek_back`", "`seek_back` `toggle_pause`"))
 
     def test_exact_status_distinct_from_evidence(self):
@@ -265,7 +267,7 @@ class DocumentationTests(unittest.TestCase):
             ("| M5-1 | M0-4c", "| M5-1 | M0-5a", "desktop depends"),
             ("| M5-1 | M0-4c", "| M5-1 | M4-1d", "desktop depends"),
             ("| M0-5 | — | 全组 |", "| M0-5 | — | M0-4a |", "wrong scope"),
-            ("| M3-2i M3-2k M3-2l |", "| M3-2i M3-2k M3-2l M3-2c |", "independent scope"),
+            ("| M3-2f M3-2i M3-2k M3-2l M3-2m |", "| M3-2f M3-2i M3-2k M3-2l M3-2m M3-2c |", "independent scope"),
             ("| M0-1 | — | — |", "| M0-1 | — | — |\n| M0-1a | M0-1c | — |", "early desktop"),
             ("| M5-2 | 桌面联验 |", "| M5-2 | — |", "missing desktop gate"),
             ("| M5-2c | M5-2b |", "| M5-2c | — |", "release order"),
@@ -285,10 +287,13 @@ class DocumentationTests(unittest.TestCase):
         desktop = keys - independent
         pending = check_registers(*self.with_evidence(desktop))
         self.assertEqual(pending["F42"], {"M4-1b", "M4-1c", "M4-1d", "M4-1e"})
-        self.assertEqual(pending["F43"], {"M4-2c", "M4-2d", "M4-2e"})
-        self.assertEqual({f for f, missing in pending.items() if missing}, {"F42", "F43"})
+        self.assertEqual(pending["F43"], {"M4-2c", "M4-2d", "M4-2e", "M4-2f"})
+        self.assertEqual({f for f, missing in pending.items() if missing}, {"F28", "F42", "F43"})
         feedback_only = check_registers(*self.with_evidence(desktop | {"M4-2e"}))
-        self.assertEqual(feedback_only["F43"], {"M4-2c", "M4-2d"})
+        self.assertEqual(feedback_only["F43"], {"M4-2c", "M4-2d", "M4-2f"})
+        self.assertEqual(pending["F28"], {"M3-2f"})
+        with self.assertRaisesRegex(ValueError, "unmet prerequisites"):
+            check_registers(*self.with_evidence(desktop | {"M4-2f"}))
         early = check_registers(*self.with_evidence(desktop - {"M5-1c", "M5-1j", "M5-2a", "M5-2b", "M5-2c"}))
         self.assertEqual(early["F45"], {"M5-1c", "M5-1j"})
         self.assertFalse(pending["F45"])

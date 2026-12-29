@@ -18,16 +18,17 @@ crates/iris-updater/           独立更新及恢复
 crates/iris-base/              受管任务、取消、日志与脱敏
 contracts/                     公共契约源与兼容夹具
 sdk/{api,rust,typescript}/     iris-api、iris-plugin-sdk 和 TS 绑定
-tools/{cli,xtask,import}/      iris-cli、xtask 和 iris-import
+tools/{cli,import}/            iris-cli 和 iris-import
+scripts/                       Python 维护入口、选测、验收和发行编排
 plugins/bundled/  examples/    独立打包的随附插件与示例
 build/  tests/  docs/          构建配方、验收样本和文档站
-resources/  third_party/       主程序资源、第三方补丁与许可
+Resources/  third_party/       主程序资源、第三方补丁与许可
 ```
 
 以下是主工作区的直接包依赖约束。左列使用右列，横线表示无其他工作区常规依赖。编译依赖与运行时进程分开统计。独立进程可由同一包内不同可执行目标生成。
 
 ```text
-iris             iris-app, iris-media, iris-data, iris-plugin-host, iris-updater
+iris             iris-app, iris-media, iris-data, iris-plugin-host, iris-updater, iris-base
 iris-app         iris-core, iris-base
 iris-core        —
 iris-media       iris-core, iris-base, iris-mpv
@@ -39,11 +40,12 @@ iris-updater     iris-base
 iris-base        —
 iris-plugin-sdk  iris-api
 iris-cli         iris-api
-xtask            —
 iris-import      iris-data, iris-core, iris-base
 ```
 
-Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命名。模块与文件名用 `snake_case`。锁定的平台配方、源码补丁与许可分别归档，测试输入与运行输出分开。M0 开始检查已实现的包及其依赖。上图完整展开有 14 个 Rust 包，其中桌面入口及其直接和传递依赖合计 10 个。数量仅供估算，验收看职责、实际调用和允许的依赖方向。插件、示例和 TypeScript 工程独立构建。只有出现实际复用、编译或隔离需求才拆包，禁止为凑数量建空壳。若图与需求冲突，先说明实际调用者、删除的重复机制或必要的隔离，修改图和正反测试后再改变边界。
+按[决定 0006](decisions/0006-scope-and-verification.md)，表中列出允许的依赖，M0-3a 只建能跑通最小窗口、播放和无头测试的实际调用链。桌面入口可直接使用 `iris-base` 初始化脱敏日志与受管任务，领域请求默认经应用层。只有出现明确的复用、独立编译测试、发行或隔离需求才拆包。若需新增直接依赖，先列出真实调用者及理由，同步修改表格、依赖检查和正反例。不得预建空壳或保留两套包图。
+
+Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命名。模块与文件名用 `snake_case`。插件、示例和 TypeScript 工程独立构建。播放器进程的生产线程按角色登记。独立工具不引入播放器调度器，按实际并发需求检查任务上限、取消、退出回收与日志脱敏。锁定的平台配方、源码补丁与许可分别归档，构建输入保留精确路径和大小写，测试输入与运行输出分开。
 
 桌面入口负责组装和平台转换，界面不持有播放器、数据库或者插件的内部对象。应用层接收用户意图，依据领域规则判断和提交状态。跨边界通过少量类型化请求、结果和事件连接，具体媒体、资料和插件实现由装配层接入。纯计算直接调用。应用层应能以模拟时钟和结果在没有 GPUI、mpv、SQLite、账号网络与插件引擎的环境测试。公共 API 由契约生成，宿主负责与领域值转换。SDK 仅依赖公开接口。更新器只依赖基础设施。
 
@@ -87,9 +89,9 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 
 打开流程先分出目录、插件安装、媒体与配套文件，再按独立打开、附加、预览、播放或入队意图筛选。仅静态查看类型、后缀和受限特征，无需运行插件。混合投放字幕、媒体和 PDF 时保留用户的每个目标。字幕同名优先配对，只有可播放项按明确意图进入队列。独立查看 SRT 可以选择对应查看器。
 
-候选先满足平台、服务和可用性，再依次考虑本次选择、已保存的类型与意图偏好、原生三类查看器、唯一合适候选。其余列出选择。偏好须绑定来源和查看器 ID。既有候选消失或增权时说明原因，不向其他插件静默转交数据。源插件只列资源，由宿主决定是否可打开。安装 GLB 或 PDF 阅读器时，无需发布新版 WebDAV。
+候选先满足平台、服务和可用性，再依次考虑本次选择、已保存的类型与意图偏好、原生三类查看器、唯一合适候选。其余列出选择。偏好须绑定来源和查看器 ID。既有候选消失或增权时说明原因，不向其他插件静默转交数据。源插件只列资源，由宿主决定是否可打开。完成[首次交接](PLUGINS.md#首次切换的旧包交接)后，安装 PDF 或其他新查看器无需发布新版 WebDAV。
 
-各类内容共用收藏、历史、标签与基础搜索。当前查看器解释页内位置、帖子锚点和相机状态，宿主保管用户选择保存的定位。帖子和附件可各自收藏，附件换序不改标识。远程信息流默认只记录主动打开的内容，全文索引另选。多窗格按最后主动交互保存位置，旧标签关闭不覆盖。文档渲染复用同版本的可见页与分块，提供独立文本语义。PPTX 临时 PDF 仍指向原件，限制嵌套与资源开销。首个 3D 验收对象是自包含 GLB，先在隔离网页视图验证 WebGL，外部纹理逐项授权。
+各类内容共用收藏、历史、标签与基础搜索。当前查看器解释页内位置、帖子锚点和相机状态，宿主保管用户选择保存的定位。帖子和附件可各自收藏，附件换序不改标识。远程信息流默认只记录主动打开的内容，全文索引另选。多窗格按最后主动交互保存位置，旧标签关闭不覆盖。文档渲染复用同版本的可见页与分块，提供独立文本语义。若启用 PPTX，临时 PDF 仍指向原件，限制嵌套与资源开销。3D 路径独立验收，在隔离网页视图用自包含 GLB 验证 WebGL，外部纹理逐项授权。
 
 ### 内容定位与恢复
 
@@ -158,7 +160,7 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 
 ## 平台边界
 
-[M0-3e](TASKS.md#m0-3e) 只冻结原生播放、输入和无障碍下限。网页与原生组件的独立支持表由 M0-6d、M0-6e 分别验证，不等待可选后端才开始原生开发。各端先选择最低候选环境与日常回归设备，结合 M0-3c 原生画面、M0-3d 输入与读屏的实测结果确定下限，再锁定对应媒体 SDK 配方。下表列出需填报的内容，系统版本和硬件下限均待实测。不能把旧脚本的编译参数当作支持承诺。
+[M0-3e](TASKS.md#m0-3e) 只冻结原生播放、输入和无障碍下限。网页与原生组件的可行性由 M0-6d、M0-6e 分别验证，不等待可选后端才开始原生开发。各端先选择最低候选环境与日常回归设备，结合 M0-3c 原生画面、M0-3d 输入与读屏的实测结果确定下限，再锁定对应媒体 SDK 配方。下表列出需填报的内容，系统版本和硬件下限均待实测。不能把旧脚本的编译参数当作支持承诺。
 
 | 首发目标 | 下限与设备证据 |
 | --- | --- |
@@ -166,7 +168,7 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 | macOS arm64 和 x86_64 | 分架构记录最低系统版本、GPU、显示缩放与合成、输入法、AX 与真实读屏 |
 | Linux x86_64 | 参考发行版、最低系统库、图形栈和驱动。Wayland、X11 分别验证窗口合成、输入法、AT-SPI 与真实读屏 |
 
-每行记录测试责任人、机器与系统版本、采样条件、硬件解码与 HDR 支持、最低图形能力、软件回退及实测链接。另表记录 WebView 缺失和原生组件隔离。用禁用硬解、缺少网页环境和试启动失败等反例核对可用范围。可选能力失效应给出原因与回退入口，基础播放或首发必需能力缺失时保留阻断，不能以静默禁用代替交付。完整界面按[分阶段验证](UI-CONTROLS.md#ui-gallery-与分阶段验证)补齐。
+若 GPUI 阻断必要能力，先提供最小复现，再评估升级、上游修复或局部补丁，记录版本、原因、移除条件与三端复验。每行记录测试责任人、机器与系统版本、采样条件、硬件解码与 HDR 支持、最低图形能力、软件回退及实测链接。另表记录 WebView 缺失和原生组件隔离。用禁用硬解、缺少网页环境和试启动失败等反例核对可用范围。可选能力失效应给出原因与回退入口，基础播放或首发必需能力缺失时保留阻断，不能以静默禁用代替交付。完整界面按[分阶段验证](UI-CONTROLS.md#ui-gallery-与分阶段验证)补齐。
 
 Windows、macOS、Linux 共用业务模型、资料、播放规则、授权语义与 GPUI。平台分别处理窗口、合成、输入法、系统媒体键、文件选择、凭据、回调、读屏和安装。Wayland、X11 独立验证。设备能力、渠道准入与用户授权分别判断。单个贡献缺失不妨碍同包独立贡献。移动端留待桌面完成，Apple 移动端采用 SwiftUI、Android 采用 Compose 的方向，优先验证 libmpv，再按平台选播放后端。届时复核 [Apple 审核规则](https://developer.apple.com/app-store/review/guidelines/)与 [Google Play 动态代码规则](https://support.google.com/googleplay/android-developer/answer/9888379?hl=en)。现在不搭建移动工具链或复制桌面布局。
 
@@ -175,6 +177,8 @@ Windows、macOS、Linux 共用业务模型、资料、播放规则、授权语�
 ## 基线实现
 
 以下记录 a0453e73 的运行代码与平台经验。旧模块名、线程登记、Wasm ABI、文件格式和两平台历史结论只适用于该基线。替换某项实现时，同步迁移对应检查和现行说明，历史证据沿用原提交。
+
+**文档勘误 · 2026-12-29。** 以下两处基线概览原记接口 0.1.5、SDK 0.4.0。复核冻结源码的[接口常量](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-api/src/lib.rs#L66)及 [SDK 清单](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-plugin-sdk/Cargo.toml#L3)，该提交两者均为 0.0.9。历史发布记录与协议代次不变。
 
 ---
 
@@ -215,9 +219,9 @@ crates/
 - `crates/iris-mpv/src/{lib,event,render,sys}.rs`：纯手写 C 声明（`sys` 与 `Mpv::raw` 均为 `pub(crate)`，零常规依赖）与薄安全封装，不包含任何平台恢复或业务状态机。短属性名通过栈缓冲避免热路径堆分配。`Mpv::loadfile_with_options` 使用结构化节点传递单文件选项，不拼接 mpv 命令字符串；渲染层仅暴露 OpenGL 与 D3D11 共用的 `RenderHandle`。
 - `crates/iris-mpv/build.rs`：优先使用 `MPV_LIB_DIR`。Windows x64 MSVC 开发构建回退到工作区 `target/deps/mpv/mpv.lib`；macOS 按目标架构查找对应 Homebrew 目录。始终动态链接。
 - `crates/iris-api/src/`（根模块公共类型 vs `v2/` 协议子模块边界）：常规依赖仅 `serde`，零宿主 I/O 与零中文 UI 文案，保持无环子模块组织（根共享模块汇聚至 `v2/`）。
-  - **根模块（`lib.rs`、`workbench_view/{schema,validate,geometry}.rs` 及 `{i18n, integer, manifest, overlay, preset, source, svg, version, workbench, workbench_view}.rs`）**：承载不绑定单版线协议帧外壳的共享声明式值类型与纯校验函数，供宿主侧（`iris`、`iris-plugin-host`）与 Guest SDK 直接经 `iris_api::*` 复用，包括 `PROTOCOL_VERSION = 2`、接口版本控制与 SemVer 兼容规则（`PLUGIN_API_VERSION = "0.1.5"`、`ApiVersion`、`ApiCompatibility`、`check_api_compatibility`）、共享静态安全 SVG 子集校验器（`svg.rs`：`MAX_SVG_BYTES`、`validate_safe_svg`、`validate_safe_svg_str`，由 `iris-plugin-host`、`validate-manifest` 与工作台包加载器单一复用）、包内本地化契约（`i18n.rs`：`PluginLocalesSpec`、`LocaleCatalog`、BCP-47 与 CLDR 字形感知匹配 `resolve_locale_tag` 及严格非递归有界格式化 `format_message_strict`/`format_message_with_fallback`）、声明式自定义工作台视图与规范校验（`workbench_view.rs` + `workbench_view/{schema,validate,geometry}.rs`：`WorkbenchSpec`、`WorkbenchWindowSpec`、`AuxiliaryWindowSpec`、`WorkbenchViewDoc`、`ViewNode`、`RangeShape`/`ArcSpec` 弧形拖动数学、`GridMetrics` 虚拟化网格计算、`DecorClock`、`DecorNode` 纯非交互矢量图元、`validate_workbench_view`、`DerivedWorkbenchScope` 与 `WorkbenchDiagnostic`）、十进制/数值编码整数句柄（`integer.rs`：`Id`、`WireU64`，重导出于 `v2::*`）、命令与数据源声明规格（`CommandSpec`、`SourceProviderSpec` 含可选 `short_name` 与 `display_short_name()`、`is_bidi_control` 14 码位单一真源、`has_forbidden_encoded_path_chars`、`is_valid_id`、`is_safe_asset_path`、`is_reserved_official_id`、`validate_package_path` 及共享包配额常量 `PACKAGE_LIMIT`/`EXPANDED_LIMIT`/`WASM_LIMIT`/`ENTRY_LIMIT`）、媒体与远端资源值类型（`source.rs`：`RemoteResource` 重导出于 `v2::stream::RemoteResource`、`MediaKind`、`SourceEntryKind`、`SourceErrorKind`、`SourceManageAction`、`StreamVariant`）、视口矢量叠层节点（`OverlayNode` 含 `Polyline`/`Circle` 与样式字段、`TextAlign`）、单插件工作区预设规格（`preset.rs`：`PresetSpec`、`PresetLayoutSpec` 含正交 `PresetWindowFrame`/`PresetDockStyle`（`Standard`/`Floating`）与 `fit_window_to_video: Option<bool>`、`PresetPlaybackSpec`、`PresetThemeSpec`、`validate_preset_spec`，全量 `deny_unknown_fields`、每插件至多 1 个、结构上禁用跨插件启停或跨插件主题引用）以及参数化工作台组件树与 Theme/Shell v2 规格（`Widget` 含 `Row`/`Column`/`Card`/`Badge`/`Image` 及 7 类控件的声明式条件显隐 `visible_when: Option<FieldCondition>`、带可选远端 `thumbnail`/`secondary_action` 的 `ListItem`、连续拖拽 `Slider` 与 `PixelGrid`、`PluginModal` 含 `width`/`max_height`/`hide_footer`、`secondary_actions: Vec<ModalAction>` 与页脚 `status: Option<ModalStatus>`、`SidebarPanel`、`SidebarSection` 含 `collapsible`/`collapsed`、`SidebarTab::{Browse, Playlist}`、`UiThemeSpec`（`deny_unknown_fields`，含 `accent_text`、`danger`、`corner_radius_md`/`sm` 与仅含 3 项外观覆盖 `hide_dividers`/`floating_dock_max_width`/`dock_margin` 的 `shell: Option<UiShellSpec>`）、`validate_theme_spec`、`ThemeMode`、`ViewTimer`（`250..=300_000 ms`）、`Color`、`is_valid_hex_color`）。
+  - **根模块（`lib.rs`、`workbench_view/{schema,validate,geometry}.rs` 及 `{i18n, integer, manifest, overlay, preset, source, svg, version, workbench, workbench_view}.rs`）**：承载不绑定单版线协议帧外壳的共享声明式值类型与纯校验函数，供宿主侧（`iris`、`iris-plugin-host`）与 Guest SDK 直接经 `iris_api::*` 复用，包括 `PROTOCOL_VERSION = 2`、接口版本控制与 SemVer 兼容规则（`PLUGIN_API_VERSION = "0.0.9"`、`ApiVersion`、`ApiCompatibility`、`check_api_compatibility`）、共享静态安全 SVG 子集校验器（`svg.rs`：`MAX_SVG_BYTES`、`validate_safe_svg`、`validate_safe_svg_str`，由 `iris-plugin-host`、`validate-manifest` 与工作台包加载器单一复用）、包内本地化契约（`i18n.rs`：`PluginLocalesSpec`、`LocaleCatalog`、BCP-47 与 CLDR 字形感知匹配 `resolve_locale_tag` 及严格非递归有界格式化 `format_message_strict`/`format_message_with_fallback`）、声明式自定义工作台视图与规范校验（`workbench_view.rs` + `workbench_view/{schema,validate,geometry}.rs`：`WorkbenchSpec`、`WorkbenchWindowSpec`、`AuxiliaryWindowSpec`、`WorkbenchViewDoc`、`ViewNode`、`RangeShape`/`ArcSpec` 弧形拖动数学、`GridMetrics` 虚拟化网格计算、`DecorClock`、`DecorNode` 纯非交互矢量图元、`validate_workbench_view`、`DerivedWorkbenchScope` 与 `WorkbenchDiagnostic`）、十进制/数值编码整数句柄（`integer.rs`：`Id`、`WireU64`，重导出于 `v2::*`）、命令与数据源声明规格（`CommandSpec`、`SourceProviderSpec` 含可选 `short_name` 与 `display_short_name()`、`is_bidi_control` 14 码位单一真源、`has_forbidden_encoded_path_chars`、`is_valid_id`、`is_safe_asset_path`、`is_reserved_official_id`、`validate_package_path` 及共享包配额常量 `PACKAGE_LIMIT`/`EXPANDED_LIMIT`/`WASM_LIMIT`/`ENTRY_LIMIT`）、媒体与远端资源值类型（`source.rs`：`RemoteResource` 重导出于 `v2::stream::RemoteResource`、`MediaKind`、`SourceEntryKind`、`SourceErrorKind`、`SourceManageAction`、`StreamVariant`）、视口矢量叠层节点（`OverlayNode` 含 `Polyline`/`Circle` 与样式字段、`TextAlign`）、单插件工作区预设规格（`preset.rs`：`PresetSpec`、`PresetLayoutSpec` 含正交 `PresetWindowFrame`/`PresetDockStyle`（`Standard`/`Floating`）与 `fit_window_to_video: Option<bool>`、`PresetPlaybackSpec`、`PresetThemeSpec`、`validate_preset_spec`，全量 `deny_unknown_fields`、每插件至多 1 个、结构上禁用跨插件启停或跨插件主题引用）以及参数化工作台组件树与 Theme/Shell v2 规格（`Widget` 含 `Row`/`Column`/`Card`/`Badge`/`Image` 及 7 类控件的声明式条件显隐 `visible_when: Option<FieldCondition>`、带可选远端 `thumbnail`/`secondary_action` 的 `ListItem`、连续拖拽 `Slider` 与 `PixelGrid`、`PluginModal` 含 `width`/`max_height`/`hide_footer`、`secondary_actions: Vec<ModalAction>` 与页脚 `status: Option<ModalStatus>`、`SidebarPanel`、`SidebarSection` 含 `collapsible`/`collapsed`、`SidebarTab::{Browse, Playlist}`、`UiThemeSpec`（`deny_unknown_fields`，含 `accent_text`、`danger`、`corner_radius_md`/`sm` 与仅含 3 项外观覆盖 `hide_dividers`/`floating_dock_max_width`/`dock_margin` 的 `shell: Option<UiShellSpec>`）、`validate_theme_spec`、`ThemeMode`、`ViewTimer`（`250..=300_000 ms`）、`Color`、`is_valid_hex_color`）。
   - **`v2/` 协议子模块（`src/v2/{mod, manifest, wire, source, stream, task, task_result, enhance, crypto}.rs`）**：收敛 `ABI_VERSION = 2` 的宿主↔Guest 版本化线协议契约与配额常量（`MESSAGE_LIMIT`、`CHUNK_LIMIT`、`JSON_DEPTH_LIMIT`、`COMMAND_LIMIT`、`ErrorCode`），包括包清单与权限/网络规则（`Manifest` 含 `api_version: Option<String>`、`preset: Option<PresetSpec>`、`workbench: Option<WorkbenchSpec>`、`locales: Option<PluginLocalesSpec>`、`subtitle_transfer: Option<SubtitleTransferSpec>`、`component_slots: Vec<ComponentSlotSpec>`、`auto_rules: Vec<AutoRuleSpec>`、opt-in `subscribe_events` 与 `settings_command_id`，禁止顶层 `Manifest.chrome` / `presets`；`Capability` 新增 `ReadChapters` 与强制与原始网络互斥的 `SubtitleTranslate`；`NetworkDeclaration`、`HostRule`）、双向控制消息（`HostEvent` 含 `Init { protocol, abi, api_version, ... }`、带可选 `action: Option<String>` 的 `ModalSubmit`、opt-in `MediaClosed`/`MediaEnded`/`Seeked`/`WorkspaceChanged`/`QueueChanged`、`SourceEntryAction`、单元事件 `PresetActivated`/`PresetDeactivated` 及定向单播 `WorkbenchRegionRequest`/`SubtitleTranslateRequest`/`SubtitleTransferCompleted`；`HostCommand` 含完整类型化播放/音视频/队列/源控制、结构化 `SourceError { request_id, message, kind, focus_field }`、`SetStatuses`、`ShowOsd`、`FocusSidebar`、`CopyToClipboard`、`Log`、`SetTheme { theme }`、`SetPreset { preset }`、`ActivatePreset { active }`、`SetWorkbenchRegion`、`PublishSourceSummaries`、`ExecuteScopedSubtitleTransfer` 与 `SubmitTranslatedSubtitle`，`Generation`）、目录分页与富播放快照（`SourcePage` 含 `breadcrumbs`、`SourceEntry` 含 `badge`/`description`/`watched_ratio`/`actions`/`playable_folder`、轻量不透明 `SourceEntrySummary`、`PlaybackSnapshot`、`ResolvedMedia` 含 `start_position_secs`/`chapters`/`heat`/`skip`）、三模流契约（`DirectHttp` / `RandomAccess` / `VirtualHls`）、异步任务请求与结果载荷（`Task` 含 `StateList` 等）、媒体增强（含 `EnhancementResource::Blob` 内联字幕、`SubtitleTransferSpec`/`SubtitleTransferMode`、轨道、LUT、章节、标注）及密码学原语规格。
-- `crates/iris-plugin-sdk/src/{lib,client,json,ops,preset,window,ui,source,workbench_view,testing,guest}.rs` 与 `crates/iris-plugin-sdk/examples/validate-manifest.rs`（含 `validate-manifest/{decode,package_fs,hints}.rs`）：Wasm Guest 侧公开 SDK（Rust 包版本 `0.4.0`，宿主零反向依赖，线协议遵循 `PLUGIN_API_VERSION = "0.1.5"`），提供 `export_typed_plugin!` 导出宏、`client::{Host, WasmHost, ScopedBlob, Init, crypto}`（含 `Init.api_version` 与密码学便捷封装）、与 `iris-base` 逐行同步的有界 JSON 校验（`json.rs`）、有界在途异步任务路由与类型化任务辅助（`ops.rs` `PendingOps` 及 HTTP/WS/TCP/Auth/Artifact/Hash/StateList 构造器）、单插件预设构建与激活辅助（`preset.rs` `PresetBuilder::new(name)`/`PresetLayoutBuilder`（`window_frame`/`dock_style`/`fit_window_to_video`）/`PresetPlaybackBuilder`/`set_preset`/`activate_preset`/`deactivate_preset`）、4 窗口上限与 `Generation` 重置表（`window.rs` `WindowMap` / `WindowLease`）、声明式 UI 与控制命令构建器（`ui.rs` `ModalBuilder`（含 `*_when`、`secondary_action`、`status`）/`SidebarBuilder`/`SectionBuilder`/`StatusBadgeBuilder`（产出 `SetStatuses`）/`ToolbarButtonBuilder`/`OverlayBuilder` 及 `ui::playback`）、工作台装饰区与受限字幕翻译构建器（`workbench_view.rs` `DecorRegionBuilder`/`set_workbench_region`/`clear_workbench_region`/`ScopedSubtitleTransferBuilder`/`execute_scoped_subtitle_transfer`/`submit_translated_subtitle`）、带 40 KiB / 128 条分页预算的数据源与流构建器（`source.rs` `PageBuilder`/`SourceEntryBuilder`/`StreamBuilder`/`source_error`/`publish_source_summaries`）、非 wasm32 原生单测替身（`testing.rs` `MockHost`），以及供 `scripts/iris-plugin.py check|pack` 调用的与宿主共享同一 `iris-api` 校验规则的结构化规范校验器 `crates/iris-plugin-sdk/examples/validate-manifest.rs`。
+- `crates/iris-plugin-sdk/src/{lib,client,json,ops,preset,window,ui,source,workbench_view,testing,guest}.rs` 与 `crates/iris-plugin-sdk/examples/validate-manifest.rs`（含 `validate-manifest/{decode,package_fs,hints}.rs`）：Wasm Guest 侧公开 SDK（Rust 包版本 `0.0.9`，宿主零反向依赖，线协议遵循 `PLUGIN_API_VERSION = "0.0.9"`），提供 `export_typed_plugin!` 导出宏、`client::{Host, WasmHost, ScopedBlob, Init, crypto}`（含 `Init.api_version` 与密码学便捷封装）、与 `iris-base` 逐行同步的有界 JSON 校验（`json.rs`）、有界在途异步任务路由与类型化任务辅助（`ops.rs` `PendingOps` 及 HTTP/WS/TCP/Auth/Artifact/Hash/StateList 构造器）、单插件预设构建与激活辅助（`preset.rs` `PresetBuilder::new(name)`/`PresetLayoutBuilder`（`window_frame`/`dock_style`/`fit_window_to_video`）/`PresetPlaybackBuilder`/`set_preset`/`activate_preset`/`deactivate_preset`）、4 窗口上限与 `Generation` 重置表（`window.rs` `WindowMap` / `WindowLease`）、声明式 UI 与控制命令构建器（`ui.rs` `ModalBuilder`（含 `*_when`、`secondary_action`、`status`）/`SidebarBuilder`/`SectionBuilder`/`StatusBadgeBuilder`（产出 `SetStatuses`）/`ToolbarButtonBuilder`/`OverlayBuilder` 及 `ui::playback`）、工作台装饰区与受限字幕翻译构建器（`workbench_view.rs` `DecorRegionBuilder`/`set_workbench_region`/`clear_workbench_region`/`ScopedSubtitleTransferBuilder`/`execute_scoped_subtitle_transfer`/`submit_translated_subtitle`）、带 40 KiB / 128 条分页预算的数据源与流构建器（`source.rs` `PageBuilder`/`SourceEntryBuilder`/`StreamBuilder`/`source_error`/`publish_source_summaries`）、非 wasm32 原生单测替身（`testing.rs` `MockHost`），以及供 `scripts/iris-plugin.py check|pack` 调用的与宿主共享同一 `iris-api` 校验规则的结构化规范校验器 `crates/iris-plugin-sdk/examples/validate-manifest.rs`。
 - `crates/iris-base/src/{rt/,net/,bounded_json.rs,bounded_json/exact_check.rs,fs_util.rs,semver.rs,text.rs}`：`rt` 收纳统一的取消令牌 `CancelToken`（无锁原子轮询快路径 + 嵌套子令牌与跨对象 `link` + TCP `shutdown(Both)` / `mio::Waker` / `Condvar` 唤醒回调）、单调截止时间 `Deadline` 与受管 OS 线程注册表（`ThreadRole`、`budget`、`spawn_thread` / `spawn_thread_named`）；`net` 收纳跟随系统代理与 DNS 的有界 HTTP 客户端、共用本地回环 HTTP 监听/Range 响应与零网络解析 `fuzz_net` 入口；`text.rs` 提供宿主侧统一的 14 码位 Unicode Bidi 与控制字符校验原语（`is_bidi_format` / `has_control_or_bidi` / `has_disallowed_multiline_char`）；并承载无业务依赖的共用原语（严格有界 JSON `decode_exact`/`decode`、原子文件写与文件锁、严格 `SemVer`）。
 - `crates/iris-core/src/player/`：
   - `machine.rs` + `machine/reduce.rs` + `model.rs` + `backend.rs` + `inspect.rs`：不依赖 `libmpv` 即可独立单测的纯状态机 `PlayerMachine`、穷尽生命周期变体 `MediaSourceState::{Idle, Opening, Loaded, Failed}`（收拢 `entry_id`、`OpeningTransport` / `LoadedTransport` / `FailedTransport`、`in_flight_adds`、`deferred_local_subs`、`dirty`、`reattach_on_load`、`FailedEnhancements` 与 `eof_paused`，令非法标志位组合不可表达）、双字幕（`secondary-sid` / `secondary-sub-visibility`）、`sub-pos`、可读文本字幕轨判定（`Track.{external_path, is_text_codec, is_readable_text_subtitle()}`，明确排除 PGS/VobSub/DVD/DVB/XSUB 位图字幕）与有界实时 `sub-text` 观测（`MAX_SUB_TEXT_BYTES = 4 KiB`、`SessionEvent::SubTextChanged`、`PlaybackState.current_sub_text`，副字幕对应 `secondary-sub-text` 与 `secondary_sub_text`）、容器标签 `PlaybackState.tags`（歌名、歌手、专辑、内嵌歌词）、`audio-delay`、软音量增益 `volume_boost`（`volume-max` 100/150）与 `audio_pitch_correction` 状态控制、声明式副作用 `MpvOp` 与批次属性合并纯函数 `coalesce_updates`。

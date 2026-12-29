@@ -32,7 +32,7 @@ git rev-parse --verify 'refs/tags/v0.0.67^{commit}'
 | 主线增量 | 本地与远端跟踪引用只说明本机状态。另记实际核实时间、来源、热修复差异和每个新增发行的补验项 |
 | 重写交付 | 基准、候选、整合、登记修订以及每次受测文件和环境。参见[签收与重开](HARNESS.md#签收与重开) |
 
-旧版维护者在独立的 Windows、macOS 系统用户或干净虚拟机保管可离线重放的授权样本。固定合成素材、摘要、脚本、预期和环境。离线启动两次并验证第二实例、普通及便携安装、日志、凭据域、进程锁、系统注册与卸载。记录真实落点并脱敏，保留恢复方法，不能只记临时目录名。
+M0-1b 的操作清单与 M0-1d 的资料样本可并行准备，正式签收时须与 M0-1a 的源码、发行实物和测试环境记录逐项对应。旧版维护者在独立的 Windows、macOS 系统用户或干净虚拟机保管可离线重放的授权样本。固定合成素材、摘要、脚本、预期和环境。离线启动两次并验证第二实例、普通及便携安装、日志、凭据域、进程锁、系统注册与卸载。记录真实落点并脱敏，保留恢复方法，不能只记临时目录名。
 
 基线中 `IRIS_SETTINGS` 优先于 `IRIS_DATA_DIR`，覆盖会改变便携路径。Windows 设置覆盖变量还会改变单实例路径。`IRIS_TEST_VAULT` 仅适用于开发工具构建。正式安装用隔离系统和默认环境，测试替身另记。不同 Git 工作树不会自动隔离系统账号、资料和凭据。
 
@@ -46,6 +46,8 @@ python3 -B scripts/dev.py check --dry-run
 python3 -B scripts/iris-plugin.py --help
 ```
 
+首次联网准备时，可用 `python3 -B scripts/check-project.py --prepare` 准备锁定的依赖检查与 SDK 校验器所需 Cargo 缓存。普通检查缺缓存应报告缺项，不隐式重试联网。此步骤不代表已备齐完整构建所需工具链、媒体 SDK 或平台开发库。
+
 当前桌面代码面向 macOS 和 Windows x64。按[构建说明](../README.md#build-from-source)准备 libmpv。macOS 本地可用 Homebrew 的 mpv，Windows MSVC 需要导入库及可加载的 DLL。Linux 是重写版首发目标，须完成平台接入和实机验证。以下命令使用当前包名，构建调试程序并检查版本，不需要正式账号或签名凭据。
 
 ```sh
@@ -57,18 +59,18 @@ cargo run --locked -p iris -- --version
 
 ## M0 起的目标开发流程
 
-下表描述目标命令。当前检出仍使用上面的 Python 与 Cargo 入口。工具实现、帮助输出及对应测试随阶段一起交付，不能把示意命令当作已经执行的验证。
+按[决定 0006](decisions/0006-scope-and-verification.md)，主仓长期使用 Python 3.11+ 标准库维护编排，开发者、CI 和 Agent 共用 `python3 -B scripts/dev.py`。按需调用 Rust 语义检查或契约生成器，保留单一规则实现。下表分别标明当前入口和拟议命令，实际可用项看 `--help`。
 
-| 使用者 | 目标入口 | 要完成的工作 |
+| 使用者 | 入口 | 要完成的工作 |
 | --- | --- | --- |
-| 本体维护者与 CI | `cargo xtask doctor`、`dev`、`fmt`、`lint`、`check`、`test`、`verify` | 共享环境检查、桌面启动、依赖与契约校验、受影响测试选择和完整矩阵。CI 负责原生环境、编排、凭据隔离和审批。 |
-| 任务开发与独立复核 | `cargo xtask task`、`evidence`、`handoff` | 关联任务、反例、选测、交接与证据。人和 Agent 使用相同命令。 |
-| 打包与发行维护者 | `cargo xtask build-media`、`package`、`verify-release` | 按同一目标清单管理媒体配方、打包、验包和候选证据。正式发布另需明确授权。 |
-| 插件作者 | `iris create`、`dev`、`fmt`、`lint`、`check`、`test`、`pack`、`publish` | 安装独立开发工具后在作者自己的工程中创建、隔离预览、验证、测试和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[插件指南](PLUGINS.md)。 |
+| 本体维护者与 CI | 现有 `doctor`、`check`、`test` | 检查环境、选择适用检查、复现问题。CI 负责原生环境、编排、凭据隔离和审批。 |
+| 任务开发与独立复核 | 现有 `task ready` 和 `task <ID>`，可用 `--verify`、`--verify-receipt`、`--registration`，计划补充 `evidence`、`handoff` | 查询任务与反例，核对摘要。证据汇总和中断接手见[本地 Harness](HARNESS.md)。 |
+| 打包与发行维护者 | 现有 `scripts/release/` 脚本 | 复用媒体配方、打包、验包和候选证据。按[发行规则](RELEASE.md)单独授权发布。 |
+| 插件作者 | 拟议 `iris create`、`dev`、`fmt`、`lint`、`check`、`test`、`pack`、`publish` | 安装独立开发工具后在作者自己的工程中创建、隔离预览、验证、测试和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[插件指南](PLUGINS.md)。 |
 
 ### 播放器与开发工具同机安装
 
-保留[播放器文件入口](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris/src/main.rs#L33-L48)的 `iris` 文件名。独立作者工具的实体文件名为 `iris-cli`，Windows 对应 `iris.exe` 与 `iris-cli.exe`。安装工具不得覆盖播放器。桌面启动器仅将上表明确列出的作者子命令分派给已安装的受信工具，找不到工具时提供安装说明。禁止把任意输入当作可执行命令。
+保留[播放器文件入口](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris/src/main.rs#L33-L48)的 `iris` 文件名。独立作者工具使用 Rust 交付，无需主仓的 Python 维护环境。实体文件名为 `iris-cli`，Windows 对应 `iris.exe` 与 `iris-cli.exe`。安装工具不得覆盖播放器。桌面启动器仅将上表明确列出的作者子命令分派给已安装的受信工具，找不到工具时提供安装说明。禁止把任意输入当作可执行命令。
 
 | 输入 | 分派结果 |
 | --- | --- |
@@ -79,7 +81,7 @@ cargo run --locked -p iris -- --version
 
 ## 工程检查与复用
 
-M0 先封存主线工具与可运行样本，三端最小窗口和[扩展架构早期验证](TESTING.md#扩展架构早期验证)按所需能力并行。外部包失联时保留失败记录并继续验证独立的桌面场景。真实包仍须在兼容与发行验收中逐包核对。平台与媒体配方的支持下限用[实测矩阵](ARCHITECTURE.md#平台边界)确定。跨阶段检查统一从[架构验收](ARCHITECTURE-ACCEPTANCE.md)查找。
+M0 先封存主线工具与可运行样本，三端最小窗口和[扩展架构早期验证](TESTING.md#扩展架构早期验证)按所需能力并行。外部包不可取得时保留阻断记录并继续验证独立的桌面场景。作者未回复的处理见[旧包交接](PLUGINS.md#首次切换的旧包交接)。真实包仍须在兼容与发行验收中逐包核对。平台与媒体配方的支持下限用[实测矩阵](ARCHITECTURE.md#平台边界)确定。跨阶段检查统一从[架构验收](ARCHITECTURE-ACCEPTANCE.md)查找。
 
 - M0 在干净基线和重写工作树分开取证。替换旧检查器的依赖图、平台范围、存储和运行时约束时，保留线程登记、隐私、工具链、最低契约、确定性打包和旧端升级检查。禁止用放宽规则或增加过渡层掩盖依赖冲突。
 - 按目标和特性检查直接、传递依赖及循环。核心不得引入 GPUI、SQLite、mpv、插件引擎或账号网络客户端。应用层、插件宿主和导入器分别在没有 mpv 的环境验证。SDK 只依赖公开契约。改动公共契约时重新生成绑定、文档和夹具，检查生成差异、示例最低要求和已发布包行为。
@@ -91,7 +93,7 @@ M0 先封存主线工具与可运行样本，三端最小窗口和[扩展架构�
 | 主线来源 | 重写时如何使用 |
 | --- | --- |
 | [mpv 绑定](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris-mpv)、[图片管线](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris-core/src/photo)、[原生画面](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris/src/video)、[受管线程](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-base/src/rt/mod.rs) | 核对底层库、输入约束及平台差异。按平台复验色彩、设备重建、切换时序、资源预算和退出释放。 |
-| [字体、图标与资源](https://github.com/Alpenl/iris/tree/a0453e73/Resources)、[媒体和发行配方](https://github.com/Alpenl/iris/tree/a0453e73/scripts/release)、[差分重建](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-updater/src/delta.rs) | 保留来源、许可、补丁和摘要。实测完整包、差分、旧端和新安装身份。禁止复制真实用户资料或凭据。 |
+| [字体、图标与资源](https://github.com/Alpenl/iris/tree/a0453e73/Resources)、[媒体和发行配方](https://github.com/Alpenl/iris/tree/a0453e73/scripts/release)、[差分重建](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-updater/src/delta.rs) | 保留来源、许可、补丁和摘要。实测完整包和差分。旧版与 Next 分开核对更新入口及安装身份，迁入仅按用户选择并排安装。禁止复制真实用户资料或凭据。 |
 | [播放状态机](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/player/machine.rs)、[播放快照](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-app/src/playback/view.rs)、[账号](https://github.com/Alpenl/iris/tree/a0453e73/crates/iris-app/src/account)、[诊断白名单](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-app/src/telemetry.rs#L345-L375) | 保留业务规则和失败用例，按新会话和资料边界重接。验证换片、跨窗口、换账号时旧结果失效和诊断脱敏。 |
 
 窗口组织、持久化、工作台与运行时耦合、插件业务特判、恢复索引和内部旧协议适配由新架构替换。旧资料仅由独立导入器只读处理。已发布包与旧更新通道仍须通过[发行验收](RELEASE.md)。

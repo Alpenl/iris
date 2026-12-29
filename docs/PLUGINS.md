@@ -48,10 +48,10 @@ export async function open(view) {
 
 - **纯配置**使用 `plugin.json` 和可选资源，绑定现有模板、动作和语义控件。宿主直接校验解释，无须运行脚本。
 - **单文件 JS**使用静态文件头与约定入口。可展开为工程，保留标识、声明和行为。工程与单文件均只有一份可编辑的元数据。
-- **TypeScript 工程**把 TS 或 TSX 构建为 JS。轻量 JSX 与配置生成相同的原生语义控件。可打包符合沙箱限制的纯 JS 依赖，锁定版本。运行时不提供 Node.js 环境，不下载并执行远端代码。
+- **TypeScript 工程**把 TS 或 TSX 构建为 JS。轻量 JSX 用现有构建工具转换为 SDK 控件调用，与配置共用原生语义树、命令和授权。宿主不引入 TS 或 React 运行时。可打包符合沙箱限制的纯 JS 依赖，锁定版本。运行时不提供 Node.js 环境，不下载并执行远端代码。
 - **Rust/Wasm**适合解析和有界计算。JS 可以通过已声明的计算接口或服务配合 Wasm。开发者使用类型化 SDK，宿主处理底层通信。
 
-GPUI 承载原生控件、媒体画面和叠层。复杂页面可申请受限矩形 WebView。包内页面只在当前视图获得受限桥接，导航或来源变化时收回。外部网页无插件桥接。网页环境缺失只影响依赖该环境的贡献。3D 首先用隔离 WebView 中的 WebGL 验证自包含模型，外部纹理要单独授权。
+GPUI 承载原生控件、媒体画面和叠层。[M3-2m](ACCEPTANCE.md#m3-2m) 独立启用后，复杂页面才可申请受限矩形 WebView。包内页面只在当前视图获得受限桥接，导航或来源变化时收回。外部网页无插件桥接。网页环境缺失只影响依赖该环境的贡献。3D 首先用隔离 WebView 中的 WebGL 验证自包含模型，外部纹理要单独授权。
 
 新手先用单文件 JS。标准工程默认 TypeScript，只有 UI 模板默认开启轻量 JSX，同时提供配置和 Rust/Wasm 模板。简单模板无需全局安装 Node.js 或 npm。外部脚本拖入后先核对来源与声明，预览和安装分别确认。
 
@@ -95,7 +95,7 @@ export function run(iris) {
 }
 ```
 
-打开网盘中的 PPTX 时，查看器先查两项必需服务。宿主按方法、输入、处理位置、平台与授权筛选，再按本次选择、用户确认的默认或唯一合适候选绑定，否则请用户选定。缺转换器只影响演示文稿预览。缺 OCR 时仍可看静态页面。缺失、已停用、权限不足和设备不支持分别报告。
+启用 PPTX 静态预览后，打开网盘中的演示文稿时，查看器先查两项必需服务。宿主按方法、输入、处理位置、平台与授权筛选，再按本次选择、用户确认的默认或唯一合适候选绑定，否则请用户选定。缺转换器只影响演示文稿预览。缺 OCR 时仍可看静态页面。缺失、已停用、权限不足和设备不支持分别报告。
 
 1. 宿主固定本次提供者的安装身份、包摘要和实例代次。转换器只获得本次输入和有限临时输出。网盘凭据留在宿主。
 2. 查看器等转换完成，再请渲染器只读已验证的结果。收藏指向原件，临时 PDF 只作展示。两窗页码独立，关闭最后一个使用者后回收临时文件。
@@ -123,7 +123,7 @@ export function run(iris) {
 
 组件和资源包复用宿主的下载、校验、暂存与安装记录。组件按系统、架构、设备、运行环境独立试启动，常规升级等旧任务结束再切换，新增权限须重新确认。撤销立即生效，卸载前列出受影响的贡献与活跃任务。
 
-M0 用最小组件在三个桌面系统验证受限输入、输出、取消、超时、崩溃及回收。首发验收另用真实的 PPTX 转换组件，逐平台核对离线安装、签名、隔离、实际出页、升级、撤销和卸载后的临时文件与进程。模拟服务只能证明调用约定。缺少隔离时拒绝转换，PDF 仍可独立打开。该平台的 PPTX 保留未通过结论，不能用禁用入口代替首发验证。
+M0 用最小组件在三个桌面系统验证受限输入、输出、取消、超时、崩溃及回收。PPTX 按[产品范围](PRODUCT.md#桌面首发与独立启用)条件交付。启用前使用真实组件逐平台核对离线安装、签名、隔离、实际出页、升级、撤销和卸载后的临时文件与进程。模拟服务只能证明调用约定。缺少隔离时拒绝转换，PDF 仍可独立打开。
 
 控制消息暂按 64 KiB、二进制块暂按 1 MiB 设计，实际限制待测。共享内存与 GPU 共享按实测收益、设备、格式和同步能力启用。无法共享时按声明降级至分块图像、低清预览或明确不可用。
 
@@ -131,7 +131,7 @@ M0 用最小组件在三个桌面系统验证受限输入、输出、取消、�
 
 ## Next SDK 与作者工具
 
-`contracts/` 中的受限 JSON Schema、方法、作用域、权限、错误、代次、取消和副作用声明生成 Rust 和 TS 绑定、JS 提示、校验器、参考文档与测试夹具。行为说明引用可运行示例。模板依赖锁定的公开 SDK，支持离线依赖包。作者无需复制本体源码或手写通信协议。
+`contracts/` 中的受限 JSON Schema、方法、作用域、权限、错误、代次、取消和副作用声明生成 Rust 和 TS 绑定、JS 提示、校验器、参考文档与测试夹具。行为说明引用可运行示例。模板精确锁定已验证的公开 SDK 及工具链，支持离线依赖包。核对实际解析的版本和来源，避免按历史系列的大小猜测最新可用能力。作者无需复制本体源码或手写通信协议。
 
 独立开发工具提供以下拟议入口。播放器只分派明确的开发命令，已有路径优先，`--` 后始终按文件处理。
 
@@ -161,14 +161,14 @@ iris publish    预览待发布内容，确认后发布已验证的同一份包
 
 作者发行、目录展示、版本审核和设备授权分开管理。仓库分工见[开源治理](COMMUNITY.md#谁维护什么)。[Magpie 研究记录](references/MAGPIE.md)保存社区发现与责任划分的案例，另参考其[运行时设计](https://github.com/yetone/magpie/blob/17bf8e5ada3f059c21c0cf090eff81261860bf4a/docs/subsystems/plugin-runtime.md)中的服务依赖与按需激活。
 
-1. **发布与发现。** 作者在自己的仓库发布已校验的包、摘要、签名和说明。私钥不交给插件。公开目录要求开源，通过 GitHub 主题 `iris-plugin` 发现。作者可在 Iris 之外提供赞助与付费服务。单文件脚本可本地分享，无需公开发行。
+1. **发布与发现。** 作者在自己的仓库发布已校验的包、摘要、签名和说明。私钥不交给插件。公开目录要求开源。桌面首发维护基础目录、人工审核、手动与离线安装。自动发现另行启用。作者可在 Iris 之外提供赞助与付费服务。单文件脚本可本地分享，无需公开发行。
 2. **审核与精选。** 机器检查通过可展示，卡片标明真实来源、人工审核状态和适用范围。精选绑定具体版本与摘要。保留命名空间由可信发行来源核验。作者署名、仓库组织、包名或目录排名均不赋予权限。
 3. **安装与更新。** 先展示来源、下载大小、依赖与权限，再验证产物并独立确认启用。未验证脚本限本地审阅后受限启用，内容变化重新审查。自动更新须核对发布记录和来源连续性，保留用户固定版本与禁用状态。新增依赖、权限、用途或接收方需用户重新同意。仓库转移不得静默换源。
 4. **下架与撤销。** 移出目录不删除安装与数据。明确撤销某个版本、发布者或来源时停止受影响实例。只能回退到依然受信、可运行且数据兼容的版本。回退不能恢复已撤销的权限。离线时显示信任信息的更新时间。
 
 ### 社区发现与静态索引
 
-目标路径为作者自行发布开源项目，向 GitHub 仓库添加 Topic `iris-plugin`，等待下一轮[自动发现](AUTOMATION.md#自动维护任务)。无需向主仓或目录仓提交收录 PR。Git 版本标签、Issue 标签和名称前缀均不能触发收录。以下为待实施的公开目录规则。
+[M3-3d](ACCEPTANCE.md#m3-3d) 独立启用后，作者自行发布开源项目，向 GitHub 仓库添加 Topic `iris-plugin`，等待下一轮[自动发现](AUTOMATION.md#自动维护任务)。无需向主仓或目录仓提交收录 PR。Git 版本标签、Issue 标签和名称前缀均不能触发收录。以下为待实施的公开目录规则。
 
 1. **提取候选。** 读取公开、未归档的独立源仓库及其发行记录。区分原仓与分叉，避免同一作品重复占位。超过单次搜索上限时按创建区间等条件分片，用稳定仓库身份和插件 ID 去重，覆盖无 Star 的新仓库。对变更增量核查并定期全量对账。
 2. **静态核验。** 限量读取源码许可、声明、发行说明和已发布的 `.irisplugin`。核对来源与发行身份、ID、版本、签名、实际字节摘要、入口文件、最低宿主、API 能力、依赖、组件和权限。发现阶段不运行作者代码、构建脚本或安装钩子。新包缺项、身份冲突、保留名冒用、同版本换包或来源转移时隔离候选，记录可供作者复核的原因与申诉入口。
@@ -193,7 +193,7 @@ iris publish    预览待发布内容，确认后发布已验证的同一份包
 
 ### 版本与契约演进
 
-本体、SDK、插件和组件分别发行。项目自有发行编号沿用 `0.0.x`，已发布包和历史标识不可覆盖。最低宿主、公共 API、可选方法、服务契约代次与本地通信版本分别判断。`document.render@1` 的数字表示服务代次。新增可选操作先探测能力和授权，破坏性变化使用新代次。升级 SDK 不自动提高插件最低宿主要求。改动本体外观不要求插件重发。
+本体、API、SDK、插件和组件独立标识，分别发行。发布校验以实际依赖和能力为准，允许 API 与 SDK 版本不同。项目自有发行编号沿用 `0.0.x`，已发布包和历史标识不可覆盖。最低宿主、公共 API、可选方法、服务契约代次与本地通信版本分别判断。`document.render@1` 的数字表示服务代次。新增可选操作先探测能力和授权，破坏性变化使用新代次。升级 SDK 不自动提高插件最低宿主要求。改动本体外观不要求插件重发。
 
 | 级别 | 对作者的承诺 |
 | --- | --- |
@@ -213,9 +213,11 @@ iris publish    预览待发布内容，确认后发布已验证的同一份包
 
 | 结果 | 签收条件 |
 | --- | --- |
-| 原样兼容 | 原始发行字节通过安装、启用、授权和实际操作验证。另测源码与示例，不能用重编译结果替代。 |
+| 原样兼容 | 原始发行字节通过安装、启用、授权和实际操作验证。原件、来源和作者身份可核且无需迁移时，未回复不单独阻断。不能用重编译结果替代。 |
 | 协同迁移 | 原包失败记录保留。作者发布可核验的适配版本，复核安装身份、作品与附件、设置、禁用状态、权限重审、失败恢复及拒绝迁移后原资料可用。交接独立验收通过后方可签收此包的切换。 |
 | 尚未解决 | 缺包、承诺功能缺失、需要交接却失联或遭拒、不能安全恢复等，阻断该包及相关发行验收。不得删条目、改报不适用或跳过失败样本。 |
+
+可用锁定的候选 SDK 和作者适配候选提前联调，保留基线原包失败记录。候选验证不能代签作者发布与实装交接。旧 WebDAV 按[媒体分类](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-plugin-webdav/src/protocol.rs#L633-L662)筛选资源，无法直接承担未知格式的扩展验证。M0 使用受控来源。M3-2d 完成交接后，Next WebDAV 应列出获准的未知类型文件，按稳定身份和修订提供读取与续期，类型提示不能成为后缀白名单。此后由宿主匹配查看器，按[冻结挑战](TESTING.md#组合验证与独立作者挑战)检验新增格式。
 
 用户固定的旧版本未经确认不替换。不兼容时在新版暂停对应贡献，保留原安装和资料并告知可选路径。以 WebDAV 为例，旧连接可以帮助找回目录，登录须重新核验。适配版只接收宿主管理的账号引用，不继承旧凭据读取权限。首次协同迁移不引入常驻旧运行时或按包名放行。此后日常发版恢复原样验证，见[发行规范](RELEASE.md#独立版本与发行归属)。
 
@@ -302,11 +304,12 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.0.9`。清单�
 
 Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`，v0.0.60 是 `0.1.2`，v0.0.61 是 `0.1.4`。Iris v0.0.62 的宿主 API 为 `0.1.8`，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.8` 的插件。对应的 Rust 包版本为 `0.8.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
-API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
+Iris 0.0.67 基线的接口和 SDK 均为 `0.0.9`。使用已发布 Rust 包时显式指定 `iris-plugin-sdk = "=0.0.9"`，支持更早宿主时按[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)选择最低契约。基线工作流 `.github/workflows/plugin-sdk-publish.yml` 同步发布两个包。自有新版本只递增 `0.0.x` 的第三段，保留已发历史系列。Next 按[独立契约](#版本与契约演进)验收。
 
 ```text
 rustup target add wasm32-unknown-unknown
 python3 -B scripts/iris-plugin.py init ./my-plugin --id vendor.demo --name "示例插件" --template basic   # 支持 basic | source | theme | workbench
+cargo fetch --locked --manifest-path ./my-plugin/Cargo.toml        # Wasm 新工程首次显式准备依赖
 python3 -B scripts/iris-plugin.py check ./my-plugin                # 调用规范 Rust 校验器（validate-manifest；支持 --iris-bin 与 --allow-official）
 python3 -B scripts/iris-plugin.py pack ./my-plugin --dev-dir ./my-plugin/dist/dev  # 支持 --iris-bin / --validator / --require-verified
 python3 -B scripts/iris-plugin.py preview ./my-plugin --watch      # 一次性隔离预览并监听源码/资源变更自动防抖校验与热重载
@@ -319,7 +322,7 @@ python3 -B scripts/test-plugin-v2-examples.py --release            # 默认即�
 
 示例输出为 `target/plugin-v2/examples/*.irisplugin`，源代码见 [examples/plugins](../examples/plugins/README.md)（宿主回归测试用，写新插件请用上面的模板）。脚手架把生成时的同一份打包工具保存在 `.github/iris-plugin.py`。生成的发布工作流与本地打包都会在归档前检查清单字段和接口版本。升级接口时同步更新该脚本，确保 CI 能访问 `Cargo.toml` 声明的 SDK 路径或已发布依赖。宿主安装时仍会独立验证权限和内容。
 
-此分支的生成模板在 PR、手动运行和标签推送时构建独立校验器，对打包和最终归档均要求 `--require-verified`。只有标签推送进入独立发布作业。配置型项目的校验器源码放在 `.github/validator`，不进入插件包。若仅复制了脚手架脚本，创建时用 `--sdk-path` 指向配套 SDK，缺少材料时不能正式发布。既有模板需单独更新。本地 `pack --release` 选择构建模式，不能单凭该命令的退出码宣称已验证。
+此分支的生成模板在 PR、手动运行和标签推送时构建独立校验器，对打包和最终归档均要求 `--require-verified`。标签推送只验证候选。发布需选定与包版本匹配的 `v0.0.x` 标签，手动运行并明确选择 `publish_release=true`，核对已验摘要后交付。新模板固定工具链，Wasm 使用根目录的 `Cargo.lock`，配置项目使用 `.github/validator/Cargo.lock`，按 `--locked` 构建。配置型项目的校验器源码放在 `.github/validator`，不进入插件包。若仅复制了脚手架脚本，创建时用 `--sdk-path` 指向配套 SDK，缺少材料时不能正式发布。既有模板需单独更新。本地 `pack --release` 选择构建模式，不能单凭该命令的退出码宣称已验证。
 
 零第三方依赖 CLI `scripts/iris-plugin.py` 提供：
 - **项目脚手架（`init`）**：支持 `--template basic | source | theme | workbench`，内置 `MockHost` 单测、`rust-toolchain.toml` 与 GitHub Release 打包工作流；
@@ -349,7 +352,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 命令面板、快捷键与当前视口右键共用声明的命令；每插件最多 16 个右键项，菜单总共最多 32 个。清单支持可选 `settings_command_id`（必须指向 `commands` 中已声明的命令 ID），宿主将在「设置 → 插件 → 详情页」渲染「插件设置 / Settings」按钮一键触发该命令。
 
-**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.1.8"`）**：
+**接口版本控制、事件订阅与严格解码（以历史清单 `protocol: 2 / ABI: 2 / api_version: "0.1.8"` 为例）**：
 - **接口版本控制**。清单和社区目录声明最低接口版本，安装、审核、加载与自动更新统一调用 `iris_api::check_api_compatibility`。宿主通过 `HostEvent::Init` 提供自身 API 与授权集合，插件使用 `Init::supports` 判断可选操作。
 - **Opt-in 增量事件**：宿主仅向在清单 `subscribe_events` 中显式声明订阅的插件派发增量事件：`media_closed`（`HostEvent::MediaClosed`）、`media_ended`（`HostEvent::MediaEnded`）、`seeked`（`HostEvent::Seeked`）、`workspace_changed`（`HostEvent::WorkspaceChanged`）、`queue_changed`（`HostEvent::QueueChanged`）；`HostEvent::SourceEntryAction` 仅派发给在自身 `SourceEntry.actions` 中声明了该动作的插件；单元事件 `HostEvent::PresetActivated` / `HostEvent::PresetDeactivated` 仅在用户进入或退出该插件自身的预设模式时单播给所属插件（无需 `read_state`）；工作台区域重绘 `HostEvent::WorkbenchRegionRequest` 与受限字幕翻译 `HostEvent::SubtitleTranslateRequest` / `HostEvent::SubtitleTransferCompleted` 按需定向单播给目标插件。
 - **全量严格解码（`bounded_json::decode_exact` / `deny_unknown_fields`）**：宿主解析 `Manifest`（含 `theme`/`theme.shell`/`preset`/`workbench`/`locales`/`subtitle_transfer`/`component_slots`/`auto_rules`）、`WorkbenchViewDoc`、`LocaleCatalog` 与 `HostCommand` 全程严格拒绝重复键、超深嵌套、未知键与非法枚举值，不保留任何静默跳过或历史字段兼容垫片。新增功能必须保持已发布报文可解码。

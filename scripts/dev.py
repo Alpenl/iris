@@ -244,9 +244,12 @@ def main(argv=None) -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     dev_disk.register(commands)
     task = commands.add_parser("task", allow_abbrev=False, help="Read Iris Next task/feature context as JSON")
-    task.add_argument("id", help="Task (M3-2c) or feature (F40)")
-    task.add_argument("--verify", type=Path, metavar="JSON", help="Check one task evidence summary for review")
-    task.add_argument("--base", help="Expected full baseline commit for --verify")
+    task.add_argument("id", help="Task (M3-2c), feature (F40), or ready for unblocked work")
+    modes = task.add_mutually_exclusive_group()
+    modes.add_argument("--verify-receipt", type=Path, metavar="JSON", help="Preflight a public receipt on the tested revision")
+    modes.add_argument("--registration", action="store_true", help="Verify tested revision to current registration commit")
+    modes.add_argument("--verify", type=Path, metavar="JSON", help="Check one task evidence summary for review")
+    task.add_argument("--base", help="Expected baseline commit for evidence or receipt preflight")
     commands.add_parser("doctor", help="Check local prerequisites without building or installing")
     checks = commands.add_parser("check", help="Select local gates using the Checks path policy")
     checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
@@ -262,7 +265,7 @@ def main(argv=None) -> int:
     tests.add_argument("--mixed-media", action="store_true", help="Also test slideshows and mixed media with ffmpeg")
     tests.add_argument("--release", action="store_true", help="Use a release devtools binary for desktop tests")
     tests.add_argument("--allow-desktop-capture", action="store_true", help="Opt in on an isolated Windows desktop")
-    report = commands.add_parser("report", allow_abbrev=False, help="Validate available evidence and summarize remaining acceptance work")
+    report = commands.add_parser("report", allow_abbrev=False, help="Legacy A01–A15 and L-01–L-09 evidence report (not Iris Next sign-off)")
     report.add_argument("--format", choices=["markdown", "json"])
     report.add_argument("--output", type=Path, help="Write to this file (default stdout)")
     report.add_argument("--github-summary", action="store_true", help="Append Markdown to GITHUB_STEP_SUMMARY")
@@ -307,6 +310,7 @@ def main(argv=None) -> int:
                 raise ValueError("Desktop options require test photo --desktop")
             return focused_tests(args.scope, args.dry_run, args.workspace)
         if args.action == "report":
+            print("Legacy acceptance report only. Use task for Iris Next.", file=sys.stderr)
             from acceptance_report import report
             return report(args.output, args.format, args.github_summary,
                           require_plugins=args.require_plugins, require_photo=args.require_photo,

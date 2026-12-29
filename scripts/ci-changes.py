@@ -28,6 +28,7 @@ SCRIPT_INPUTS = {
     "README.md",
     "README.zh-CN.md",
     "docs/DECISIONS.md",
+    "docs/GOVERNANCE.md",
     "docs/PLUGIN_V2_ARCHITECTURE.md",
     "docs/TESTING.md",
     "scripts/benchmark-plugin-v2.py",
@@ -163,6 +164,38 @@ def diff_paths(*revisions: str) -> list[str]:
     ))
 
 
+def single_registration(paths: list[str], base: str, head: str) -> bool:
+    """Only a clean checkout of one verified C -> D record can omit platform builds."""
+    tables = {"docs/TASKS.md", "docs/ACCEPTANCE.md"}
+    if len(paths) != 3 or not tables.issubset(paths):
+        return False
+    path, = set(paths) - tables
+    match = re.fullmatch(r"docs/(records/(M[0-9]+-[0-9]+[a-z]+)/[0-9a-f]{64}\.json)", path)
+    if not match or head != commit("HEAD") or git("status", "--porcelain"):
+        return False
+    # No deletions, mode changes, symlinks or historical receipt replacements.
+    raw = git("diff", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv", base, head, "--")
+    modes = {name: (old, new, status) for old, new, _, _, status, name in
+             (line.split() for line in raw.decode("ascii").splitlines())}
+    expected = dict.fromkeys(tables, (":100644", "100644", "M"))
+    if modes != {**expected, path: (":000000", "100644", "A")}:
+        return False
+
+    from iris_tasks import check_approvals, is_registration, read_registers
+
+    rel, key = match.groups()
+
+    def registers(revision):
+        return [git("show", f"{revision}:docs/{name}.md").decode("utf-8") for name in ("TASKS", "ACCEPTANCE")]
+
+    current = registers(head)
+    if not is_registration(*registers(base), *current, key, rel):
+        return False
+    _, records = read_registers(git("show", f"{head}:docs/FEATURES.md").decode("utf-8"), *current)
+    check_approvals(ROOT, records)
+    return records[key].get("tested_revision") == base
+
+
 def select(event: str | None, base: str | None, head: str | None) -> Selection:
     if event is not None and event != "pull_request":
         return full_rebuild(f"Event {event!a} always runs the complete workflow.")
@@ -187,8 +220,12 @@ def select(event: str | None, base: str | None, head: str | None) -> Selection:
 
         failure = "Could not verify the official plugin input list."
         source = git("show", f"{head}:{PLUGIN_BUILDER}") if head else (ROOT / PLUGIN_BUILDER).read_bytes()
-        return classify(paths, official_crates(source))
-    except (OSError, subprocess.CalledProcessError, ValueError, SyntaxError):
+        crates = official_crates(source)
+        failure = "Could not verify the registration against its candidate."
+        if base and head and single_registration(paths, base, head):
+            return Selection(False, True, False, "Script checks. One matching receipt and registration.")
+        return classify(paths, crates)
+    except (OSError, subprocess.CalledProcessError, ImportError, ValueError, SyntaxError):
         return full_rebuild(failure)
 
 

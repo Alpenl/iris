@@ -9,6 +9,6 @@ description: 按 Iris Next 任务号或 F 编号定位规范、依赖、验收�
 
 按返回的 `references`、`scenarios` 与[文档索引](../../../docs/README.md)定位状态所有者和约束。说明哪些前置未完成、哪些样本可先做。独立启用项不代表已交付。
 
-涉及 M0 时按[旧端封存](../../../docs/DEVELOPMENT.md#旧端封存)核对四种身份。查询后继与场景，区分本项实测和复验需要的输入。
+涉及 M0 时按[旧端封存](../../../docs/DEVELOPMENT.md#旧端封存)核对四种身份。用 `task ready` 查就绪列表。按 `requires` 查签收前置，并沿 `recheck_targets` 与 `affected_tasks` 查询后继与场景，区分本项实测和复验需要的输入。
 
 实施前明确可观察结果和失败样本。用 `python3 -B scripts/dev.py check --dry-run` 核对实际改动范围，明确哪些检查需要 CI、实机或人工复核。未知编号、旧资料缺失或证据不一致时按[本地流程](../../../docs/HARNESS.md)报告具体缺口。

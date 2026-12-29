@@ -1,5 +1,7 @@
 # 0004 以独立作者和新会话检验扩展性与工程工具
 
+涉及首发范围、装配、工具入口和验收时，按后续[决定 0006](0006-scope-and-verification.md)执行。以下保留原决定。
+
 **2026-12-29 通过，适用于 `codex/iris-next`。** 沿用[决定 0001](0001-iris-next.md)的整体重写、[决定 0002](0002-open-source-maintenance.md)的授权边界和[决定 0003](0003-delivery-boundaries.md)的桌面交付范围。下表是本次审核确认的十二项取舍。实际进度只读[任务及依赖](../TASKS.md#开工与签收)与[验收记录](../ACCEPTANCE.md)。
 
 后续由[决定 0005](0005-change-and-recovery.md)细化验收、证据、变更与回退条件。

@@ -8,6 +8,7 @@ from importlib import import_module
 import json
 import os
 import re
+import runpy
 import shlex
 import subprocess
 import threading
@@ -51,12 +52,16 @@ KNOWN_FUTURE_INCOMPATIBILITIES = {
 }
 FUTURE_INCOMPAT_WARNING_RE = re.compile(r"(?m)^> warning(?:\[([^]]+)\])?: ([^\r\n]+)")
 
-# One-way ratchet for top-level module dependency cycles in non-guest crates under `crates/*/src`.
+# One-way ratchet for top-level module dependency cycles in all crates under `crates/*/src`.
 KNOWN_MODULE_CYCLE_EDGES: dict[str, frozenset[tuple[str, str]]] = {
     "iris-core": frozenset(),
     "iris-app": frozenset(),
     "iris-plugin-host": frozenset(),
 }
+
+# Frozen 0.0.67 config builds the form and modal reads config.secret_key.
+# Keep this exact legacy path under a shrinking cap until the source is replaced.
+FROZEN_WEBDAV_CYCLE_EDGES = frozenset({("config", "modal"), ("modal", "config")})
 
 # One-way ratchet for top-level submodule dependency cycles inside `crates/iris/src/ui/`.
 # New cycle edges fail immediately; resolved edges fail with a prompt to shrink this baseline.
@@ -514,8 +519,6 @@ def check_module_cycle_ratchet(
     """Enforce zero top-level module dependency cycles across `crates/*/src`."""
     seen_crates: set[str] = set()
     for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
-        if (crate_dir / "plugin.json").is_file():
-            continue
         src_dir = crate_dir / "src"
         if not src_dir.is_dir():
             continue
@@ -531,6 +534,9 @@ def check_module_cycle_ratchet(
             if u in scc_set and v in scc_set
         )
         expected = baseline.get(crate_name, frozenset())
+        legacy = baseline is KNOWN_MODULE_CYCLE_EDGES and crate_dir == ROOT / "crates/iris-plugin-webdav"
+        if legacy:
+            expected = FROZEN_WEBDAV_CYCLE_EDGES
         if cycle_edges != expected:
             added = cycle_edges - expected
             resolved = expected - cycle_edges
@@ -543,9 +549,8 @@ def check_module_cycle_ratchet(
             if added:
                 lines.append(f"  New cycle edges (forbidden): {_format_edges(added)}")
             if resolved:
-                lines.append(
-                    f"  Resolved cycle edges (remove from KNOWN_MODULE_CYCLE_EDGES): {_format_edges(resolved)}"
-                )
+                source = "FROZEN_WEBDAV_CYCLE_EDGES" if legacy else "KNOWN_MODULE_CYCLE_EDGES"
+                lines.append(f"  Resolved cycle edges (remove from {source}): {_format_edges(resolved)}")
             raise AssertionError("\n".join(lines))
 
     stale_crates = sorted(name for name, edges in baseline.items() if edges and name not in seen_crates)
@@ -884,35 +889,22 @@ def check_rust_sources(root: Path, *, read_raw=None, read_no_literals=None, read
     return paths
 
 
+def check_scaffold_pins(packages: dict, pins: dict):
+    for crate in ("iris-api", "iris-plugin-sdk"):
+        _require(pins.get(crate) == packages[crate]["version"],
+                 f"{crate} and its scaffold must agree on the Cargo version")
+
+
 def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
-    """Run `cargo tree --locked`, trying `--offline` first and falling back to online when uncached."""
-    offline_cmd = ["cargo", "tree", "--offline", "--locked", *extra_args]
-    offline = subprocess.run(
-        offline_cmd,
-        cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if offline.returncode == 0:
-        return offline.stdout
-    online_cmd = ["cargo", "tree", "--locked", *extra_args]
-    online = subprocess.run(
-        online_cmd,
-        cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if online.returncode != 0:
-        raise subprocess.CalledProcessError(
-            online.returncode, online_cmd, output=online.stdout, stderr=online.stderr or offline.stderr
-        )
-    return online.stdout
+    """Only --prepare may fetch missing Cargo dependencies."""
+    cmd = ["cargo", "tree", "--offline", "--locked", *extra_args]
+    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        with _STDERR_LOCK:
+            print(result.stderr, file=sys.stderr)
+            print("If dependencies are missing, run scripts/check-project.py --prepare first.", file=sys.stderr)
+        raise subprocess.CalledProcessError(result.returncode, cmd, output=result.stdout, stderr=result.stderr)
+    return result.stdout
 
 
 # Cargo's {p} prints the original package name even when a manifest renames the dependency.
@@ -1458,7 +1450,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--future-incompat-report", metavar="PATH", help="Only check the Cargo report")
     mode.add_argument("--python-unit-suite", metavar="FILE", help="Only run one scripts/test_*.py suite")
+    mode.add_argument("--prepare", action="store_true", help="Fetch locked dependencies for offline checks only")
     args = parser.parse_args()
+    if args.prepare:
+        for target in (IRIS_APP_TREE_ARGS, ["-p", "iris-plugin-sdk"], ["--manifest-path", SDK_FIXTURE_MANIFEST]):
+            subprocess.run(["cargo", "tree", "--locked", *target], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        return
+    os.environ["CARGO_NET_OFFLINE"] = "true"
+    os.environ["RUSTUP_AUTO_INSTALL"] = "0"
     if args.future_incompat_report is not None:
         if not args.future_incompat_report.strip():
             parser.error("--future-incompat-report requires a path")
@@ -1587,13 +1586,9 @@ def main():
         _require(api_match is not None, "crates/iris-api/src/lib.rs missing PLUGIN_API_VERSION")
         plugin_api_version = api_match.group(1)
 
-        cli_src = read_raw(ROOT / "scripts/iris-plugin.py")
-        cli_api_match = re.search(r'(?m)^PLUGIN_API_VERSION\s*=\s*"([^"]+)"', cli_src)
-        _require(cli_api_match is not None, "scripts/iris-plugin.py missing PLUGIN_API_VERSION")
-        _require(
-            cli_api_match.group(1) == plugin_api_version,
-            f"scripts/iris-plugin.py PLUGIN_API_VERSION ({cli_api_match.group(1)}) != iris-api ({plugin_api_version})",
-        )
+        cli = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
+        _require(cli["PLUGIN_API_VERSION"] == plugin_api_version,
+                 "scripts/iris-plugin.py PLUGIN_API_VERSION differs from iris-api")
 
         for manifest_path in sorted((ROOT / "examples/plugins").glob("*/plugin.json")):
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1601,10 +1596,6 @@ def main():
             _require(bool(pid) and not pid.startswith("iris."), f"{manifest_path}: invalid or reserved id `{pid}`")
             _require(bool(plugin_data.get("name", "").strip()), f"{manifest_path}: missing plugin name")
             _require(plugin_data.get("protocol") == plugin_data.get("abi") == 2, f"{manifest_path}: protocol/abi must be 2")
-            _require(
-                plugin_data.get("api_version") == plugin_api_version,
-                f"{manifest_path}: api_version `{plugin_data.get('api_version')}` != PLUGIN_API_VERSION `{plugin_api_version}`",
-            )
             _require("presets" not in plugin_data, f"{manifest_path}: legacy 'presets' field is forbidden; use singular 'preset'")
             entry = plugin_data.get("entry")
             if entry is not None:
@@ -1708,6 +1699,9 @@ def main():
             for key in ("version", "api_version"):
                 _require(re.fullmatch(r"0\.0\.[0-9]+", declared[key]),
                          f"{manifest}: {key} must remain below 0.1.0 unless explicitly authorized")
+            # The required CLI suite also checks actual feature use with the Rust validator.
+            _require(cli["compatible_api"](declared["api_version"]),
+                     f"{manifest}: unsupported minimum API {declared['api_version']}")
         for name in host_crates:
             _require(
                 pkgs[name]["version"] == ws_version,
@@ -1720,12 +1714,7 @@ def main():
                 isinstance(pkg_ver_spec, str),
                 f"Plugin-side crate {name} must declare explicit version instead of version.workspace = true",
             )
-        cli_sdk = re.search(r'(?m)^SDK_CRATE_VERSION\s*=\s*"([^"]+)"', cli_src)
-        _require(
-            cli_sdk is not None
-            and pkgs["iris-api"]["version"] == pkgs["iris-plugin-sdk"]["version"] == cli_sdk.group(1),
-            "iris-api, iris-plugin-sdk and the scaffold must agree on the Cargo version",
-        )
+        check_scaffold_pins(pkgs, cli["SCAFFOLD_PINS"])
         for name in (
             "iris-plugin-guides",
             "iris-plugin-webdav",
@@ -1747,11 +1736,6 @@ def main():
                 plugin_data.get("version") == pkgs[name]["version"],
                 f"{manifest_path}: version ({plugin_data.get('version')}) != {name} Cargo.toml ({pkgs[name]['version']})",
             )
-            _require(
-                plugin_data.get("api_version") == plugin_api_version,
-                f"{manifest_path}: api_version ({plugin_data.get('api_version')}) != PLUGIN_API_VERSION ({plugin_api_version})",
-            )
-
         check_devtools_gates(pkgs, ROOT)
 
         host_default_feats = pkgs["iris-plugin-host"]["features"].get("default", [])

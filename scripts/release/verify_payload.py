@@ -127,11 +127,15 @@ def source_manifest(root: Path) -> dict:
         *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
     }
     workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-    directories = {"crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
-                   *workspace["members"]}
+    directories = {
+        "crates", ":(icase)Resources", "scripts/release", "third_party", "examples/plugins/shared",
+        "apps", "build", "contracts", "sdk", "tools", "plugins/bundled", *workspace["members"],
+    }
     tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z", "--",
                                        *sorted(required | directories)], cwd=root)
     names = set(tracked.decode("utf-8").split("\0")) - {""}
+    if any(n.casefold().startswith("resources/") and not n.startswith("Resources/") for n in names):
+        raise ValueError("Wrong case in Git, expected Resources/")
     if missing := required - names:
         raise ValueError(f"missing required source inputs in Git: {sorted(missing)}")
     expected = {}

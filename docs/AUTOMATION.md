@@ -7,8 +7,8 @@
 | 文件 | 触发与实际作用 | 限制和下一步 |
 | --- | --- | --- |
 | [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 做[文档及任务离线检查](GOVERNANCE.md#本地检查)，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
-| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | 只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
-| [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包测试、媒体锁、依赖来源与许可检查。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
+| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
+| [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包与独立验包测试、媒体锁、依赖来源与许可检查。覆盖桌面清单和构建脚本、工具、契约、SDK、随附包、构建配方及资源目录。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
 | [media-sdk.yml](../.github/workflows/media-sdk.yml) | 被 Checks、媒体发行、应用发行和预热调用。按目标取受锁约束的库、测试运行库或从源码构建。 | 区分跳过、缓存命中和实际构建。平台配方、源码、构建环境和输出摘要一起记录。 |
 | [media-sdk-release.yml](../.github/workflows/media-sdk-release.yml) | `media-sdk-v*` 标签或手动。构建归档与锁，默认仅留候选。 | 独立审批环境 `media-sdk-release`。禁止覆盖现有草稿和同名资产。发布为非 latest 的预发布并回读。 |
@@ -27,18 +27,19 @@
 
 现有[文档工作流](../.github/workflows/documentation.yml)调用与[本地相同的测试](GOVERNANCE.md#本地检查)，覆盖任务依赖、冻结的动作和字段、复验节点及状态反例。运行通过只证明结构一致。按[交付决定](decisions/0003-delivery-boundaries.md)区分必需的贡献验证、受信发行检查与可单独启用的协作自动化。
 
-[独立插件生成器](../scripts/iris-plugin.py)生成的作者仓库工作流与主仓分开管理。PR 与手动运行只有读权限，构建匹配 SDK 的校验器，强制验包后复验归档与摘要。只有标签推送的独立交付作业取得写权限，核对标签、归档和已验摘要，不再构建。已有作者仓库须自行审阅更新模板，新规则不会回写外部仓库。
+[独立插件生成器](../scripts/iris-plugin.py)生成的作者仓库工作流与主仓分开管理。PR 与标签推送只构建候选。用锁定的工具链和依赖构建匹配 SDK 的校验器，强制验包后复验归档与摘要。只有手动指定 `v0.0.x` 标签并明确开启 `publish_release` 才允许独立交付作业取得写权限，核对标签、归档和本次已验摘要，不再构建。已有作者仓库须自行审阅更新模板，新规则不会回写外部仓库。
 
 | 代表性变更 | 基线判定 | 重写版要求 |
 | --- | --- | --- |
 | 只改任务、验收表或普通 Markdown | `docs_only` | 文档检查常开。索引、翻译及证据按[文档治理](GOVERNANCE.md)复核。 |
-| README、变更记录、DECISIONS、TESTING、旧插件架构、已登记脚本、文档基准[校验器](../scripts/docs_baseline.py)和[清单](../scripts/fixtures/iris-next-baseline.json)或单测 | `scripts_only` | 同时运行消费这些文件的校验器与反例，不能因扩展名跳过。 |
+| 仅新增一个合规回执并回填同号任务 | 经核实的 PR 或提交比较可选 `scripts_only` | 在干净 HEAD 比较两提交，核对受测提交为基准、同号勾选与证据、原始文件模式和登记表。混入其他改动、无法验证或本地未提交时不走该优化。主线推送与合并队列照常全测。 |
+| README、变更记录、GOVERNANCE、DECISIONS、TESTING、旧插件架构、已登记脚本、文档基准[校验器](../scripts/docs_baseline.py)和[清单](../scripts/fixtures/iris-next-baseline.json)或单测 | `scripts_only` | 同时运行消费这些文件的校验器与反例，不能因扩展名跳过。 |
 | 模板、未知路径、普通 Rust 源码 | 可能触发完整平台构建 | 能证明仅影响模板时验表单与链接。源码按目标、特性、直接及反向依赖选测，范围不明全测。 |
 | 构建输入、官方源包、分类器、Checks 自身 | 完整检查与官方包重建 | 已覆盖 `apps/`、`tools/`、`sdk/`、`contracts/`、`plugins/bundled/`。已知纯桌面控件仍走平台检查，未知生产输入保守重建。新增目录同改缓存、包登记和反例。 |
 | 公共契约、宿主权限、更新器、媒体配方、发行配置 | 依现行路径规则，部分只有脚本检查 | 受影响契约、全平台、旧资料、签名与升级、原样真实包按影响补齐。公共契约、正式候选或无法判定时全量。 |
 | 重命名、无变更、浅检出缺基准、读取失败 | 无法可靠列出时走完整路径 | 明示原因。不能默认为无需测试，缺少应有结果的检查不得通过。 |
 
-用 `python3 -B scripts/dev.py check --dry-run` 解释本地选择，用 `python3 -B scripts/ci-changes.py --base HEAD^ --head HEAD` 复查一笔已提交差异。完整命令见[开发手册](DEVELOPMENT.md)。今后将选测、构建矩阵和报告逐步交由同一套维护工具生成，迁移某条规则时删去重复实现。工作流负责任务依赖、平台、审批和产物，不在 YAML 中再实现一套业务判断。
+用 `python3 -B scripts/dev.py check --dry-run` 解释本地选择，用 `python3 -B scripts/ci-changes.py --base HEAD^ --head HEAD` 复查一笔已提交差异。完整命令见[开发手册](DEVELOPMENT.md)。空工作树且未指定基准时，输出表示保守选择全量检查，不代表工具已经执行重建。主仓保留 Python 维护工具，准备锁定依赖与离线检查分开，见[开发手册](DEVELOPMENT.md)。工作流负责任务依赖、平台、审批和产物，不在 YAML 中再实现一套业务判断。
 
 ### 目标检查和证据
 
@@ -49,7 +50,7 @@
 
 ## 发布资格与重跑
 
-[本分支资格脚本](../scripts/release/check-release-gate.py)只采信同仓 `main` 推送的指定 Checks 工作流与提交。整次运行须成功，在对应最新尝试中核对五个现有必需作业各一次且均成功。重写分支、合并队列、PR、手动与定时结果均不能替代。外层另验标签与主线历史。现有名单仍缺 Linux 桌面与完整发行材料，远端策略和三端正式资格保持待验。
+[本分支资格脚本](../scripts/release/check-release-gate.py)只采信同仓 `main` 推送的指定 Checks 工作流与提交。整次运行须成功，在对应最新尝试中核对五个现有必需作业各一次且均成功。重写分支、合并队列、PR、手动与定时结果均不能替代。外层另验标签与主线历史。现有名单仍缺 Linux 桌面与完整发行材料，远端策略和三端正式资格保持待验。按[决定 0006](decisions/0006-scope-and-verification.md)，Next 从同一目标清单生成构建、SDK、验包和必需作业矩阵。保留独立最低预期，删除 Linux x86_64、任一 macOS 架构或 Windows x64 必须报错。Linux 原生实窗、输入法、读屏、GPU 回退及 AppImage 另验 Wayland 与 X11，不能用 Ubuntu 工具任务代签。
 
 本分支的应用、媒体 SDK、插件 SDK 只在 `workflow_dispatch`、准确的发行标签和 `publish_release=true` 同时成立时请求交付。默认关闭。应用还需 `mode=release`、签名与公证材料齐全、受信主线检查成功。审批前核对本次生成的实际文件清单与摘要。另一次手动运行会重新构建，不能沿用之前的批准。
 
@@ -63,6 +64,10 @@
 | 标签移动、目标摘要不符、少平台、缺少适用签名、许可或对应源码 | 阻止公开交付。更换文件须重新验收。相同版本和相同摘要可查证已完成，不同摘要不得覆盖。 |
 | 媒体 SDK 变更 | PR 验证使用分支、关闭发布并产出候选锁。用 `python3 -B scripts/release/fetch-media-sdk.py validate --lock "$LOCK" --assets-dir "$ASSETS"` 离线复验配方与每个归档的字节。正式 SDK 资产另需授权与不可变标识。合入前验证锁对应的实物可取得，不能只验 JSON 格式。 |
 | API 与插件 SDK | 分开记录版本、包内容、最低需求与发布资格。外部消费者测试要确认 Cargo 实际选用了待测版本和来源，另跑已发布原包、示例、授权和原地升级。 |
+
+**媒体 SDK 取用规则。** 正常构建使用已批准的锁与校验过的实物。当前[取包脚本](../scripts/release/fetch-media-sdk.py)可离线核对本地归档，但锁新鲜时的普通下载路径依赖已发布文件，不能证明未发布的候选可从冷缓存启动。
+
+[M0-3c](ACCEPTANCE.md#m0-3c) 和 [M0-4d](ACCEPTANCE.md#m0-4d) 需打通候选路径。改配方时显式选择从源码构建，在同次无发布权限的运行内，按目标生成候选归档与候选锁。清空缓存后，先离线核对配方、目标、摘要及运行来源，再直接消费该归档进行原生构建和实播。错锁、错目标、混入其他运行、归档缺失或普通下载失败均须报告具体原因，不能静默换源。另行授权正式 SDK 交付后，合入前从正式入口重新下载，按候选锁逐份核对文件。
 
 插件 SDK 使用[消费者和索引检查](../scripts/release/plugin_sdk.py)确认锁定依赖来源与归档摘要。Cargo 从源码上传，申请身份前重新打包逐字节比较，发布后再核公开索引。API 已发、SDK 未发按[部分交付](RECOVERY.md#sdk插件与对应源码)处置。候选应用验包从 [Git 清单](../scripts/release/verify_payload.py)读取独立预期，干净环境复建另验。
 
@@ -84,7 +89,7 @@
 | [反馈表单](../.github/ISSUE_TEMPLATE/bug.yml)、[建议](../.github/ISSUE_TEMPLATE/feature.yml)、[跟踪条目](../.github/ISSUE_TEMPLATE/plan.yml) | 校验字段、检查已登记标签、建议模块与关联任务、提示缺少复现材料 | 私密报告走[专用渠道](../SECURITY.md)。归属、优先级、转仓与关闭由维护者判断。禁止按长期无活动自动关闭。 |
 | [PR](../.github/pull_request_template.md)与评审 | 提示标题、受影响的模块、文档、测试及实机缺口。对同一提交更新同一份报告，避免重复评论 | 按风险核对状态所有者、权限和数据，按 [贡献说明](../CONTRIBUTING.md) 区分关联与完成。自动任务不得伪造签收或代替作者说明。 |
 | 依赖、工具链与许可证 | 定期检查 Rust、JS、Actions、原生库与模型的更新、来源和许可。按兼容范围分组提出差异及回退路径 | 引入新来源、升级 GPUI 或媒体库、改变锁或扩大授权需对应维护者评审。禁止未经授权自动合并。 |
-| 插件生态与文档站 | 只读巡检报告失联、变更和过期项。另由受信作业按[发现规则](PLUGINS.md#社区发现与静态索引)自动展示合格条目 | 首次启用与变更收录策略须审批。审核、精选、撤销、变更维护者、部署及通知分别授权。失联不能登记为通过。 |
+| 插件生态与文档站 | 只读巡检报告失联、变更和过期项。另由受信作业按[发现规则](PLUGINS.md#社区发现与静态索引)自动展示合格条目 | 首次启用与变更收录策略须审批。审核、精选、撤销、变更维护者、部署及通知分别授权。缺原包或需要迁移却无法交接时继续阻断。可核实的原包已原样通过时，不因作者未回复而自动判失败。 |
 | 远端治理设置 | 生成期望与实测差异、记录采集日期和验证者。缺权限时如实列为未知。 | 分支及标签规则、必需检查、审批、环境、安装的应用与写权限只在明确授权下变更。 |
 
 ### 远端核对清单
@@ -102,7 +107,7 @@
 
 ## 自动维护任务
 
-以下是目标分工，可共用调度工具，按职责隔离工作区和身份。无需六个常驻服务或指定模型。Agent 处理需理解上下文的判断，脚本和 GitHub Actions 负责可重放的校验与构建。最终资格由受信规则计算，不能由模型输出一段“同意”放行。
+首发先运行基础 CI、人工目录审核和真实支持包复验。M0-5、M3-3b/d/e 按需独立启用，关闭时没有自动认领、回复、合并或对外收录，保留人工接手。以下是目标分工，可共用调度工具，按职责隔离工作区和身份。无需六个常驻服务或指定模型。Agent 处理需理解上下文的判断，脚本和 GitHub Actions 负责可重放的校验与构建。最终资格由受信规则计算，不能由模型输出一段“同意”放行。
 
 | 任务 | 首要触发和补查 | 输出与停止点 |
 | --- | --- | --- |

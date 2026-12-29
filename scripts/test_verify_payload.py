@@ -2,8 +2,10 @@
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -29,6 +31,57 @@ class VerifyPayload(unittest.TestCase):
                 payload.require_same("source", expected, changed)
         with patch.object(payload.subprocess, "check_output", return_value=b"Cargo.toml\0"):
             with self.assertRaisesRegex(ValueError, "required source inputs"):
+                payload.source_manifest(root)
+
+    def test_build_inputs_outside_cargo_members_survive_and_omissions_fail(self):
+        import package
+
+        root = self.root.resolve()
+        inputs = {
+            "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
+            "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+            *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
+        }
+        extra = {
+            "contracts/public.json", "sdk/typescript/package-lock.json", "build/linux/recipe.toml",
+            "plugins/bundled/demo/plugin.json", "Resources/icon.svg", "apps/desktop/build.rs", "tools/codegen/schema.json",
+        }
+        for name in inputs | extra:
+            f = root / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("[workspace]\nmembers = []\n" if name == "Cargo.toml" else name, encoding="utf-8")
+        # Keep the synthetic index separate even when invoked from a Git hook.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with patch.dict(os.environ, env, clear=True), patch.object(package, "ROOT", root):
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            for cache in ("sdk/typescript/node_modules", "tools/codegen/target", "build/__pycache__"):
+                (root / cache).mkdir(parents=True)
+                (root / cache / "scratch").touch()
+            expected = payload.source_manifest(root)
+            self.assertEqual(set(expected), inputs | extra)
+            payload.require_same("source", expected, package.application_inputs())
+            for name in extra:
+                with self.subTest(name=name):
+                    f = root / name
+                    data = f.read_bytes()
+                    f.unlink()
+                    with self.assertRaisesRegex(ValueError, "missing"):
+                        payload.require_same("source", expected, package.application_inputs())
+                    f.write_bytes(data)
+
+    def test_resource_spelling_must_be_portable(self):
+        import package
+
+        root = self.root.resolve()
+        (root / "resources").mkdir()
+        (root / "resources/icon.svg").touch()
+        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        with patch.object(package, "ROOT", root), self.assertRaisesRegex(RuntimeError, "Resources"):
+            package.application_inputs()
+        with patch.object(payload.subprocess, "check_output", return_value=b"resources/icon.svg\0"):
+            with self.assertRaisesRegex(ValueError, "Resources"):
                 payload.source_manifest(root)
 
     def setUp(self):

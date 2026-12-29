@@ -6,6 +6,12 @@ import subprocess
 import tomllib
 import unittest
 
+if __package__:
+    from .docs_baseline import pin_author_links
+else:
+    from docs_baseline import pin_author_links
+
+
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = ("README.md", "README.zh-CN.md")
 
@@ -109,10 +115,23 @@ class UserDocumentationTests(unittest.TestCase):
             with self.subTest(row=bad), self.assertRaises(ValueError):
                 check_sources(page.replace(row, bad))
 
+    def test_export_author_references_from_fixed_sources(self):
+        sha = BASELINE["source"]
+        for name in GUIDE["crates"]:
+            text = read(f"crates/{name}/README.md")
+            export = pin_author_links(text, sha)
+            self.assertNotRegex(export, r"github\.com/Alpenl/iris/(blob|tree)/main/")
+            self.assertIn(f"/blob/{sha}/", export)
+            self.assertEqual(export, pin_author_links(export, sha))
+            with self.assertRaisesRegex(ValueError, "revision"):
+                pin_author_links(export.replace(sha, "other-branch", 1), sha)
+        with self.assertRaises(ValueError):
+            pin_author_links("content", "main")
+
     def test_decision_index(self):
         index = read("docs/DECISIONS.md").split("## 旧版决策档案")[0]
         pages = list((ROOT / "docs/decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))
-        self.assertGreaterEqual(len(pages), 5)
+        self.assertGreaterEqual(len(pages), 6)
         self.assertEqual(len({p.name[:4] for p in pages}), len(pages))
         for path in pages:
             self.assertIn(f"](decisions/{path.name})", index)

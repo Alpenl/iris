@@ -36,6 +36,8 @@ PROTOCOL_VERSION = 2
 ABI_VERSION = 2
 PLUGIN_API_VERSION = "0.0.9"
 SDK_CRATE_VERSION = "0.0.9"
+API_CRATE_VERSION = "0.0.9"
+SCAFFOLD_PINS = {"iris-api": API_CRATE_VERSION, "iris-plugin-sdk": SDK_CRATE_VERSION}
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -564,8 +566,8 @@ def _copy_sdk_sources(target: Path, sdk: Path) -> None:
         if not manifest.is_file() or not (src / "src/lib.rs").is_file():
             raise ValueError(f"missing {name} source; pass --sdk-path /path/to/iris/crates/iris-plugin-sdk")
         package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
-        if (package.get("name"), package.get("version")) != (name, SDK_CRATE_VERSION):
-            raise ValueError(f"expected {name} {SDK_CRATE_VERSION} at {src}")
+        if (package.get("name"), package.get("version")) != (name, SCAFFOLD_PINS[name]):
+            raise ValueError(f"expected {name} {SCAFFOLD_PINS[name]} at {src}")
         # Never copy build artifacts or local config.
         for path in (manifest, src / "README.md", *(src / "src").rglob("*.rs")):
             files[Path(name) / path.relative_to(src)] = path
@@ -587,6 +589,29 @@ def _copy_sdk_sources(target: Path, sdk: Path) -> None:
         shutil.copyfile(src, dest)
 
 
+def _write_scaffold_lock(build: Path, sdk: Path) -> None:
+    """Reuse the standalone guest's registry pins without invoking Rust during init."""
+    fixture = sdk / "tests/fixtures/rust/Cargo.lock"
+    header, *entries = fixture.read_text(encoding="utf-8").split("[[package]]")
+    packages = {}
+    for entry in entries:
+        pkg = tomllib.loads(entry)
+        if "source" in pkg:
+            packages[(pkg["name"], pkg["version"])] = entry.strip()
+    # The generated workspace also includes both vendored crates, so Cargo
+    # resolves their dev dependencies, unlike the standalone guest fixture.
+    manifests = [build / "Cargo.toml", *(build / "vendor" / name / "Cargo.toml" for name in SCAFFOLD_PINS)]
+    for manifest in manifests:
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        if "package" in data:
+            name, version = data["package"]["name"], data["package"]["version"]
+            deps = sorted(set(data.get("dependencies", {})) | set(data.get("dev-dependencies", {})))
+            packages[name, version] = (f'name = "{name}"\nversion = "{version}"\ndependencies = [\n'
+                                       + "".join(f' "{dep}",\n' for dep in deps) + "]")
+    lock = header + "\n\n".join("[[package]]\n" + packages[key] for key in sorted(packages)) + "\n"
+    (build / "Cargo.lock").write_text(lock, encoding="utf-8", newline="\n")
+
+
 def _scaffold_config_validator(target: Path, sdk_path: Path | None) -> None:
     """Keep native validation tools confined to CI for declarative projects."""
     sdk = sdk_path or ROOT / "crates/iris-plugin-sdk"
@@ -605,6 +630,7 @@ def _scaffold_config_validator(target: Path, sdk_path: Path | None) -> None:
     (build / "rust-toolchain.toml").write_text(
         f'[toolchain]\nchannel = "{PINNED_TOOLCHAIN}"\nprofile = "minimal"\n', encoding="utf-8", newline="\n"
     )
+    _write_scaffold_lock(build, sdk)
 
 
 def _render_cargo_toml(crate_name: str, version: str, description: str) -> str:
@@ -997,8 +1023,9 @@ def _render_release_workflow(plugin_id: str, wasm: bool) -> str:
           rustup toolchain install {PINNED_TOOLCHAIN} --profile minimal
           rustup default {PINNED_TOOLCHAIN}
           rustup target add wasm32-unknown-unknown
-      - name: Run unit tests
-        run: cargo test
+""" if wasm else ""
+    tests = """      - name: Run unit tests
+        run: cargo test --offline --locked
 """ if wasm else ""
     return f"""name: Release Iris Plugin
 
@@ -1006,8 +1033,13 @@ on:
   pull_request:
   push:
     tags:
-      - "v*"
+      - "v0.0.*"
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the verified package for the selected v0.0.x tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -1021,9 +1053,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-{build}      - name: Build standalone SDK validator
+{build}      - name: Prepare locked dependencies
         working-directory: {workspace}
-        run: cargo build -p iris-plugin-sdk --example {VALIDATOR_EXAMPLE} --target-dir "$RUNNER_TEMP/validator"
+        run: cargo fetch --locked
+{tests}      - name: Build standalone SDK validator
+        working-directory: {workspace}
+        run: cargo build --offline --locked -p iris-plugin-sdk --example {VALIDATOR_EXAMPLE} --target-dir "$RUNNER_TEMP/validator"
       - name: Validate and package deterministic .irisplugin and SHA256SUMS
         id: verify
         shell: bash
@@ -1048,7 +1083,7 @@ jobs:
 
   publish:
     needs: package
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1063,7 +1098,7 @@ jobs:
           GH_TOKEN: ${{{{ github.token }}}}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v0[.]0[.](0|[1-9][0-9]*)$ ]]
           archive="{plugin_id}-$GITHUB_REF_NAME.irisplugin"
           printf '%s  %s\\n' "$EXPECTED" "$archive" | cmp - SHA256SUMS
           sha256sum -c SHA256SUMS
@@ -1144,8 +1179,8 @@ def cmd_init(args: argparse.Namespace) -> Path:
     validate_plugin_id(args.id)
     if not args.name.strip() or len(args.name.encode("utf-8")) > 256 or any(ord(c) < 32 for c in args.name):
         raise ValueError("--name must be a non-empty single-line string (<= 256 UTF-8 bytes)")
-    if not args.version.strip() or len(args.version.encode("utf-8")) > 64 or any(ord(c) < 32 for c in args.version):
-        raise ValueError("--version must be a non-empty single-line string (<= 64 UTF-8 bytes)")
+    if not _strict_version(args.version) or not args.version.startswith("0.0."):
+        raise ValueError("new projects require a 0.0.x version")
 
     target = Path(args.dir)
     if target.exists() and any(target.iterdir()) and not args.force:
@@ -1272,6 +1307,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
         encoding="utf-8",
         newline="\n",
     )
+    _write_scaffold_lock(target, args.sdk_path or ROOT / "crates/iris-plugin-sdk")
     (target / "src/lib.rs").write_text(lib_rs, encoding="utf-8", newline="\n")
     (target / ".gitignore").write_text("/target\n/dist\n", encoding="utf-8", newline="\n")
     return target
@@ -1368,6 +1404,8 @@ def _build_or_find_wasm(plugin_dir: Path, *, release: bool, no_build: bool) -> b
 
     lib_name = _cargo_lib_name(plugin_dir)
     cmd = ["cargo", "build", "--target", "wasm32-unknown-unknown"]
+    if (plugin_dir / "Cargo.lock").is_file() or (plugin_dir / "vendor/iris-plugin-sdk/Cargo.toml").is_file():
+        cmd.extend(["--offline", "--locked"])
     if release:
         cmd.append("--release")
     subprocess.run(cmd, cwd=plugin_dir, check=True)
@@ -1598,31 +1636,28 @@ def _build_checkout_validator() -> tuple[Path | None, str | None]:
     cargo = shutil.which("cargo")
     if cargo is None:
         return None, "no canonical validator: cargo is not on PATH"
-    failures = []
-    for network in (["--offline"], []):
-        proc = subprocess.run(
-            [cargo, "build", "--locked", *network, "--quiet", "-p", "iris-plugin-sdk", "--example",
-             VALIDATOR_EXAMPLE, "--message-format=json-render-diagnostics"],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        if proc.returncode != 0:
-            tail = proc.stderr.strip().splitlines()
-            failures.append(tail[-1] if tail else f"exit {proc.returncode}")
+    proc = subprocess.run(
+        [cargo, "build", "--locked", "--offline", "--quiet", "-p", "iris-plugin-sdk", "--example",
+         VALIDATOR_EXAMPLE, "--message-format=json-render-diagnostics"],
+        cwd=ROOT, capture_output=True, text=True, env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"),
+    )
+    if proc.returncode:
+        tail = proc.stderr.strip().splitlines()
+        detail = tail[-1] if tail else f"exit {proc.returncode}"
+        return None, (f"offline validator build failed: {detail}. If dependencies are missing, "
+                      "run scripts/check-project.py --prepare or pass --validator")
+    for line in proc.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
             continue
-        for line in proc.stdout.splitlines():
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if (message.get("reason") == "compiler-artifact"
-                    and message.get("target", {}).get("name") == VALIDATOR_EXAMPLE
-                    and message.get("executable")):
-                exe = Path(message["executable"])
-                _CHECKOUT_VALIDATOR["exe"] = exe
-                return exe, None
-        failures.append("cargo did not report the validator executable")
-        break
-    return None, "canonical validator build failed: " + "; ".join(failures)
+        if (message.get("reason") == "compiler-artifact"
+                and message.get("target", {}).get("name") == VALIDATOR_EXAMPLE
+                and message.get("executable")):
+            exe = Path(message["executable"])
+            _CHECKOUT_VALIDATOR["exe"] = exe
+            return exe, None
+    return None, "cargo did not report the validator executable"
 
 
 def _resolve_validator(
@@ -2221,7 +2256,7 @@ def build_parser() -> argparse.ArgumentParser:
              "(declarative workbench; no Rust toolchain needed)",
     )
     p_init.add_argument("--sdk-path", type=Path, default=None, help="Use the API and SDK sources from this checkout (path to crates/iris-plugin-sdk)")
-    p_init.add_argument("--version", default="0.0.1", help="Initial plugin semver version")
+    p_init.add_argument("--version", default="0.0.1", help="Initial plugin version (0.0.x)")
     p_init.add_argument("--author", default="", help="Optional plugin author name")
     p_init.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory")
 

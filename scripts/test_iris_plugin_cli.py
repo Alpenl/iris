@@ -113,7 +113,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 "--sdk-path",
                 str(sdk),
                 "--version",
-                "1.2.3",
+                "0.0.23",
                 "--author",
                 "Test Author",
             )
@@ -122,7 +122,7 @@ class IrisPluginCliTests(unittest.TestCase):
 
             manifest = json.loads((proj / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["id"], pid)
-            self.assertEqual(manifest["version"], "1.2.3")
+            self.assertEqual(manifest["version"], "0.0.23")
             self.assertEqual(manifest["api_version"], iris_plugin.PLUGIN_API_VERSION)
             self.assertEqual(manifest["protocol"], 2)
             self.assertEqual(manifest["abi"], 2)
@@ -145,7 +145,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertEqual(cargo["dependencies"]["iris-plugin-sdk"]["path"], "vendor/iris-plugin-sdk")
                 for crate in ("iris-api", "iris-plugin-sdk"):
                     vendored = tomllib.loads((proj / "vendor" / crate / "Cargo.toml").read_text(encoding="utf-8"))
-                    self.assertEqual(vendored["package"]["version"], iris_plugin.SDK_CRATE_VERSION)
+                    self.assertEqual(vendored["package"]["version"], iris_plugin.SCAFFOLD_PINS[crate])
                 self.assertTrue(iris_plugin.compatible_api(manifest["api_version"]))
                 self.assertEqual(cargo["lib"]["crate-type"], ["cdylib", "rlib"])
                 lib_rs = (proj / "src/lib.rs").read_text(encoding="utf-8")
@@ -173,7 +173,7 @@ class IrisPluginCliTests(unittest.TestCase):
             code_b, _, stderr_b = self._run_cli("pack", str(proj), "--out", str(out_b), "--no-build")
             self.assertEqual(code_b, 0, msg=f"second pack failed for {template}: {stderr_b}")
 
-            archive_name = f"{pid}-v1.2.3.irisplugin"
+            archive_name = f"{pid}-v0.0.23.irisplugin"
             bytes_a = (out_a / archive_name).read_bytes()
             bytes_b = (out_b / archive_name).read_bytes()
             self.assertEqual(bytes_a, bytes_b, "packed .irisplugin archives must be byte-for-byte deterministic")
@@ -301,6 +301,44 @@ class IrisPluginCliTests(unittest.TestCase):
                        capture_output=True, check=True)
         self.assertTrue((project / "dist/SHA256SUMS").is_file())
 
+    def test_init_refuses_other_versions_but_can_still_read_historical_packages(self):
+        for version in ("0.1.0", "1.2.3", "0.0.4-preview", "0.0.03"):
+            with self.subTest(version=version):
+                self.assertNotEqual(self._run_cli("init", str(self.root / version), "--template", "theme",
+                                    "--id", "vendor.demo", "--name", "Demo", "--version", version)[0], 0)
+                self.assertFalse((self.root / version).exists())
+        iris_plugin.validate_manifest({"id": "vendor.demo", "name": "Demo", "version": "1.2.3",
+                                       "protocol": 2, "abi": 2, "api_version": iris_plugin.PLUGIN_API_VERSION,
+                                       "entry": None, "permissions": ["ui_theme"], "theme": {}})
+
+    def test_scaffold_cargo_pins_and_manifest_minimum_are_independent(self):
+        packages = {"iris-api": {"version": "0.0.9"}, "iris-plugin-sdk": {"version": "0.0.10"}}
+        pins = {"iris-api": "0.0.9", "iris-plugin-sdk": "0.0.10"}
+        check_project.check_scaffold_pins(packages, pins)
+        for crate in pins:
+            with self.subTest(crate=crate), self.assertRaisesRegex(AssertionError, crate):
+                check_project.check_scaffold_pins(packages, pins | {crate: "0.0.8"})
+        plain = {"id": "vendor.demo", "name": "Demo", "version": "0.0.1", "protocol": 2, "abi": 2,
+                 "api_version": "0.0.3", "entry": None, "permissions": ["ui_theme"], "theme": {}}
+        iris_plugin.validate_manifest(plain)
+        with self.assertRaisesRegex(ValueError, "api_version"):
+            iris_plugin.validate_manifest(plain | {"theme": {"direction": "rtl"}})
+        with self.assertRaisesRegex(ValueError, "api_version"):
+            iris_plugin.validate_manifest(plain | {"api_version": "0.0.999999"})
+
+    def test_checkout_validator_has_no_network_retry(self):
+        with patch.dict(iris_plugin._CHECKOUT_VALIDATOR, clear=True), \
+                patch.object(iris_plugin.shutil, "which", return_value="cargo"), \
+                patch.object(iris_plugin.subprocess, "run",
+                             return_value=subprocess.CompletedProcess([], 101, "", "empty cache")) as run:
+            exe, reason = iris_plugin._build_checkout_validator()
+        self.assertIsNone(exe)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("--offline", run.call_args.args[0])
+        self.assertIn("--locked", run.call_args.args[0])
+        self.assertIn("empty cache", reason)
+        self.assertIn("--prepare", reason)
+
     def test_author_workflow_verifies_before_upload_and_separates_publishing(self):
         for template in iris_plugin.TEMPLATES:
             project = self.root / template
@@ -312,6 +350,8 @@ class IrisPluginCliTests(unittest.TestCase):
                 package, sep, publish = workflow.partition("\n  publish:\n")
                 self.assertTrue(sep)
                 self.assertIn("pull_request:", package)
+                for step in workflow.split("\n      - name: ")[1:]:
+                    self.assertIn("\n        run:", step.split("\n      - ", 1)[0])
                 self.assertIn("contents: read", package)
                 self.assertNotIn("contents: write", package)
                 self.assertIn("persist-credentials: false", package)
@@ -319,7 +359,13 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertLess(package.index('check "$archive" --require-verified'),
                                 package.index("actions/upload-artifact@"))
                 self.assertIn("needs: package", publish)
-                self.assertIn("github.event_name == 'push'", publish)
+                self.assertNotIn("github.event_name == 'push'", publish)
+                self.assertIn("github.event_name == 'workflow_dispatch'", publish)
+                self.assertIn("inputs.publish_release", publish)
+                self.assertIn("default: false", package)
+                self.assertIn("cargo build --offline --locked", package)
+                self.assertIn("cargo fetch --locked", package)
+                self.assertIn("^v0[.]0[.]", publish)
                 self.assertIn("github.ref_type == 'tag'", publish)
                 self.assertIn("contents: write", publish)
                 self.assertNotIn("checkout@", publish)
@@ -330,9 +376,26 @@ class IrisPluginCliTests(unittest.TestCase):
                     self.assertRegex(ref, r"@[0-9a-f]{40}$")
 
                 build = project if template in iris_plugin.WASM_TEMPLATES else project / ".github/validator"
+                lock = build / "Cargo.lock"
+                self.assertTrue(lock.is_file())
+                toolchain = tomllib.loads((build / "rust-toolchain.toml").read_text())
+                self.assertEqual(toolchain["toolchain"]["channel"], iris_plugin.PINNED_TOOLCHAIN)
+                if template in iris_plugin.WASM_TEMPLATES:
+                    self.assertIn("cargo test --offline --locked", package)
+                if template in ("basic", "theme"):
+                    # Use the checkout toolchain without asking rustup to add a guest target.
+                    cmd = ["cargo", "tree", "--offline", "--locked", "--manifest-path", build / "Cargo.toml"]
+                    subprocess.run(cmd, cwd=REPO, check=True, stdout=subprocess.DEVNULL)
+                    lock.unlink()
+                    self.assertNotEqual(subprocess.run(cmd, cwd=REPO, capture_output=True).returncode, 0)
+                    if template == "basic":
+                        with patch.object(iris_plugin.subprocess, "run") as run, self.assertRaises(FileNotFoundError):
+                            iris_plugin._build_or_find_wasm(project, release=True, no_build=False)
+                        self.assertIn("--locked", run.call_args.args[0])
+                        self.assertIn("--offline", run.call_args.args[0])
                 for crate in ("iris-api", "iris-plugin-sdk"):
                     manifest = tomllib.loads((build / "vendor" / crate / "Cargo.toml").read_text())
-                    self.assertEqual(manifest["package"]["version"], iris_plugin.SDK_CRATE_VERSION)
+                    self.assertEqual(manifest["package"]["version"], iris_plugin.SCAFFOLD_PINS[crate])
                 for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
                     self.assertTrue((build / "vendor" / license_name).is_file())
                 validator = Path("iris-plugin-sdk/examples/validate-manifest.rs")
@@ -1018,7 +1081,7 @@ class IrisPluginCliTests(unittest.TestCase):
         proj = self.root / "wb"
         with patch.object(iris_plugin, "_scaffold_sdk", side_effect=AssertionError("no SDK for workbench")):
             code, out, err = self._run_cli("init", str(proj), "--id", "vendor.dial", "--name", "Dial",
-                                           "--template", "workbench", "--version", "0.2.0")
+                                           "--template", "workbench", "--version", "0.0.2")
         self.assertEqual(code, 0, err)
         self.assertIn("vendor.dial", out)
         self.assertFalse((proj / "Cargo.toml").exists())
@@ -1047,7 +1110,7 @@ class IrisPluginCliTests(unittest.TestCase):
                                                  "assets/play.svg", "assets/player.json", "plugin.json"])
             archives.append(Path(packed["archive"]).read_bytes())
         self.assertEqual(archives[0], archives[1])
-        code, _, err = self._run_cli("check", str(self.root / "wb-a/vendor.dial-v0.2.0.irisplugin"))
+        code, _, err = self._run_cli("check", str(self.root / "wb-a/vendor.dial-v0.0.2.irisplugin"))
         self.assertEqual(code, 0, err)
 
     def test_unverified_is_explicit_when_validation_is_disabled_or_unavailable(self):

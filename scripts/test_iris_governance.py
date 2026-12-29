@@ -1,11 +1,16 @@
 """Offline change-control exercises. Mutations never rewrite the real registers."""
+from contextlib import redirect_stdout
 from datetime import date
+import io
+from types import SimpleNamespace
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import tempfile
+import subprocess
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import iris_tasks as tasks
@@ -78,14 +83,48 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(set(self.records["M0-3e"]["requires"]), {"M0-1a", "M0-3c", "M0-3d"})
         self.assertNotIn("M4-2a", self.records["M4-2b"]["requires"])
         self.assertEqual(set(self.records["M5-2a"]["requires"]), self.desktop - {"M5-2a", "M5-2b", "M5-2c"})
-        self.assertEqual(len(self.desktop), 93)
-        self.assertEqual(len(tasks.INDEPENDENT), 23)
+        self.assertEqual(len(self.desktop), 92)
+        self.assertEqual(len(tasks.INDEPENDENT), 26)
+
+    def test_delivery_and_retest_are_distinct(self):
+        for source, target in (("M2-1a", "M2-1f"), ("M2-1b", "M2-1f"), ("M2-1f", "M3-2b"),
+                               ("M2-2h", "M3-2a"), ("M2-2h", "M3-2b"), ("M2-1j", "M4-2a"),
+                               ("M2-1c", "M4-1b"), ("M2-1d", "M4-1b"), ("M2-1e", "M4-1b"),
+                               ("M1-2a", "M1-2c"), ("M1-1d", "M2-2b"), ("M1-1e", "M5-1e")):
+            with self.subTest(source=source, target=target):
+                self.assertIn(target, self.records[source]["affected_tasks"])
+        self.assertNotIn("M1-1d", self.records["M2-2b"]["requires"])
+        self.assertNotIn("M1-1d", self.records["M2-2b"]["blocked_by"])
+        for key in ("M0-6d", "M0-6e", "M3-2f", "M3-2m"):
+            self.assertNotIn("M1-1a", self.records[key]["affected_tasks"])
+        for k in ("M3-2m", "M3-2f", "M4-2f"):
+            self.assertTrue(self.records[k]["independent"])
+        self.assertIn("M0-6e", self.records["M3-2f"]["requires"])
+        self.assertNotIn("M3-2f", self.records["M3-2c"]["requires"])
+        self.assertIn("linux-x11", self.records["M0-6e"]["required_checks"])
+        self.assertEqual(self.records["M0-6f"]["scope"], "通用")
+
+    def test_prerequisite_and_recheck_floors(self):
+        for row, missing in (("M0-6", "M0-1a"), ("M3-2d", "M0-1c"), ("M3-2f", "M0-6e"),
+                             ("M3-2b", "M2-1f"), ("M4-1b", "M2-1e"), ("M4-2a", "M2-1j")):
+            pattern = rf"(?m)^\| {row} \| (.+?) \| — \|$"
+            def remove(match):
+                remaining = [k for k in match[1].split() if k != missing]
+                return f"| {row} | {' '.join(remaining) or '—'} | — |"
+            edited = re.sub(pattern, remove, self.checklist)
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "prerequisite"):
+                tasks.read_registers(self.features, edited, self.rows)
+        for replacement in ("M1-1d", "M7-9z", "M2-2b M2-2b", ""):
+            changed = self.checklist.replace("| M1-1d | M2-2b M2-2c |", "| M1-1d | " + replacement + " |")
+            with self.assertRaisesRegex(ValueError, "recheck"):
+                tasks.read_registers(self.features, changed, self.rows)
 
     def test_actual_approved_receipts_and_impact(self):
         pages = [(ROOT / "docs" / (n + ".md")).read_text(encoding="utf-8")
                  for n in ("FEATURES", "TASKS", "ACCEPTANCE")]
         _, actual = tasks.read_registers(*pages)
         tasks.check_approvals(ROOT, actual)
+        tasks.check_history(ROOT, actual)
         query = tasks.task_context(ROOT, "M3-2j", ("b" * 40, False))["tasks"][0]
         self.assertIn("M3-2h", query["affected_tasks"])
         self.assertIn("M5-2c", query["affected_tasks"])
@@ -106,7 +145,14 @@ class GovernanceTests(unittest.TestCase):
                        reviewed_by="reviewer", reviewed_on=date(2026, 12, 29).isoformat(),
                        checks=[dict(id=name, status="passed", matched=1, sha256="d"*64)
                                for name in row["required_checks"]])
-        if key in ("M5-2b", "M5-2c"):
+        if key == "M0-6d":
+            receipt["checks"].append(dict(id="linux-wayland", status="passed", matched=1, sha256="d"*64))
+        if key in {"M0-1a", "M0-1b", "M0-1d"}:
+            receipt["baseline_sha256"] = "7"*64
+        if key == "M0-6e":
+            receipt["pptx"] = "deferred"
+        if key in {"M5-1e", "M5-2a", "M5-2b", "M5-2c"}:
+            receipt.update(support_sha256="1"*64, enabled=[], coverage_sha256=sha256(b"{}").hexdigest())
             receipt["packages"] = dict.fromkeys(tasks.RELEASE_FILES, "e"*64)
         if key == "M3-2j":
             receipt["inputs"] = dict.fromkeys(tasks.CHALLENGE_INPUTS, "f"*64)
@@ -134,6 +180,150 @@ class GovernanceTests(unittest.TestCase):
         path.unlink()
         with self.assertRaisesRegex(ValueError, "missing"):
             tasks.check_approvals(self.root, {key: valid})
+
+    def test_consecutive_registrations_and_unrelated_changes(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                                            "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false",
+                                            *args], cwd=self.root, text=True).strip()
+
+        def commit():
+            git("add", "docs")
+            git("commit", "-qm", "fixture")
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q")
+        folder = self.root / "docs"
+        folder.mkdir()
+        checklist, results = folder / "TASKS.md", folder / "ACCEPTANCE.md"
+        checklist.write_text(self.checklist, encoding="utf-8")
+        results.write_text(self.rows, encoding="utf-8")
+        for name, page in (("FEATURES", self.features), ("ARCHITECTURE-ACCEPTANCE", self.scenarios)):
+            (folder / (name + ".md")).write_text(page, encoding="utf-8")
+        candidate = commit()
+        registered = {}
+        for key in ("M0-4a", "M0-4b"):
+            row = self.archive(key, base=candidate, revision=candidate)
+            registered[key] = row
+            tasks.check_approvals(self.root, {key: row})
+            pages = tasks.registration_pages(checklist.read_text(encoding="utf-8"),
+                                             results.read_text(encoding="utf-8"), key, row["evidence_links"][0])
+            checklist.write_text(pages[0], encoding="utf-8")
+            results.write_text(pages[1], encoding="utf-8")
+            head = commit()
+            args = SimpleNamespace(id=key, verify=None, registration=True, base=None)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                tasks.print_task(self.root, args, (head, False))
+            self.assertEqual(json.loads(output.getvalue())["evidence"], "registration_valid")
+        with self.assertRaises(ValueError):
+            tasks.check_registration(self.root, row | {"tested_revision": "0"*40}, head)
+        checklist.write_text(pages[0] + "unrelated change\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            tasks.check_registration(self.root, row, commit())
+        (folder / "extra.md").write_text("other", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "beyond"):
+            tasks.check_registration(self.root, row, commit())
+
+        tasks.check_history(self.root, registered)
+        removed = registered.pop("M0-4b")["evidence_links"][0]
+        (folder / removed).unlink()
+        results.write_text(self.rows, encoding="utf-8")
+        commit()
+        with self.assertRaisesRegex(ValueError, "lost historical receipt.*M0-4b"):
+            tasks.check_history(self.root, registered)
+
+    def test_history_integrity_and_read_only_recovery(self):
+        records = {k: r.copy() for k, r in self.records.items()}
+        key = "M0-1a"
+        records[key] = self.archive(key)
+        path = self.root / "docs" / records[key]["evidence_links"][0]
+        with self.assertRaisesRegex(ValueError, "unreferenced"):
+            tasks.check_history(self.root, {})
+        path.write_bytes(path.read_bytes() + b" ")
+        for name in ("FEATURES", "TASKS", "ACCEPTANCE", "ARCHITECTURE-ACCEPTANCE"):
+            (self.root / "docs" / (name + ".md")).write_bytes((ROOT / "docs" / (name + ".md")).read_bytes())
+        with patch.object(tasks, "read_registers", return_value=({}, records)):
+            self.assertEqual(tasks.task_context(self.root, "ready", ("a"*40, False))["tasks"], [])
+            for query in (key, "M0-4a"):
+                context = tasks.task_context(self.root, query, ("a"*40, False))
+                self.assertEqual(context["evidence"], "invalid")
+                self.assertTrue(context["tasks"][0]["affected_tasks"])
+                with self.assertRaisesRegex(ValueError, "invalid"):
+                    tasks.verify_evidence(context, {}, "a"*40)
+        records[key]["status"] = "待验"
+        with self.assertRaisesRegex(ValueError, "altered"):
+            tasks.check_approvals(self.root, records)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            tasks.check_approvals(self.root, records)
+
+    def test_common_source_conditional_pptx_and_release_identity(self):
+        a, b = "M0-1a", "M0-1b"
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            tasks.check_approvals(self.root, {a: self.archive(a), b: self.archive(b, baseline_sha256="8"*64)})
+        probe, sdk, converter = "M0-6e", "M3-2h", "M3-2f"
+        pair = {probe: self.archive(probe, pptx="included"), sdk: self.archive(sdk)}
+        with self.assertRaisesRegex(ValueError, "PPTX"):
+            tasks.check_approvals(self.root, pair)
+        tasks.check_approvals(self.root, pair | {converter: self.archive(converter)})
+        tasks.check_approvals(self.root, pair | {probe: self.archive(probe)})
+        with self.assertRaisesRegex(ValueError, "PPTX"):
+            tasks.check_approvals(self.root, {probe: self.archive(probe, pptx=None)})
+        keys = ("M5-1e", "M5-2a", "M5-2b", "M5-2c")
+        receipts = {k: self.archive(k) for k in keys}
+        tasks.check_approvals(self.root, receipts)
+        for k in keys:
+            for fields in (dict(revision="e"*40), dict(artifact_sha256="d"*64),
+                           dict(support_sha256="e"*64), dict(enabled=["M4-2e"]),
+                           dict(coverage_sha256="b"*64), dict(enabled=["M5-1e"])):
+                with self.subTest(k=k, field=list(fields)), self.assertRaises(ValueError):
+                    tasks.check_approvals(self.root, receipts | {k: self.archive(k, **fields)})
+
+    def test_complete_desktop_candidate_with_and_without_pptx(self):
+        prior = {k: self.archive(k) for k in self.desktop if not k.startswith("M5-")}
+        for decision, expected in (("deferred", []), ("included", ["M3-2f"])):
+            prior["M0-6e"] = self.archive("M0-6e", pptx=decision)
+            prior["M3-2f"] = self.archive("M3-2f")
+            for enabled in ([], ["M3-2f"]):
+                digest = tasks.coverage_digest(prior, enabled)
+                final = {k: self.archive(k, enabled=enabled, coverage_sha256=digest) for k in tasks.CANDIDATE}
+                with self.subTest(decision=decision, enabled=enabled):
+                    if enabled == expected:
+                        tasks.check_approvals(self.root, prior | final)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "PPTX scope mismatch"):
+                            tasks.check_approvals(self.root, prior | final)
+
+    def test_candidate_reopened_and_resigned_earlier_results(self):
+        key, final = "M2-1j", "M5-1e"
+        prior = {key: self.archive(key)}
+        receipt = self.archive(final, coverage_sha256=tasks.coverage_digest(prior, []))
+        tasks.check_approvals(self.root, prior | {final: receipt})
+        for changes in (dict(status="失败"), self.archive(key, review_id="different")):
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                tasks.check_approvals(self.root, {key: prior[key] | changes, final: receipt})
+
+    def test_enabled_delivery_and_platform_floor(self):
+        text, attachment = "M4-2e", "M4-2f"
+        optional = {k: self.archive(k) for k in (text, attachment)}
+        for enabled, valid in (([text], True), ([attachment], False), ([text, attachment], True),
+                               ([text, text], False), ([attachment, text], False)):
+            candidate = self.archive("M5-1e", enabled=enabled, coverage_sha256=tasks.coverage_digest(optional, enabled))
+            with self.subTest(enabled=enabled):
+                submitted = optional | {"M5-1e": candidate}
+                if valid:
+                    tasks.check_approvals(self.root, submitted)
+                else:
+                    with self.assertRaises(ValueError):
+                        tasks.check_approvals(self.root, submitted)
+        for key in ("M0-6d", "M3-2h"):
+            checks = [dict(id=k, status="passed", matched=1, sha256="e"*64)
+                      for k in ("local", "ci", "package")]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "platform|Missing checks"):
+                tasks.check_approvals(self.root, {key: self.archive(key, checks=checks)})
+        checks.append(dict(id="linux-wayland", status="passed", matched=1, sha256="e"*64))
+        tasks.check_approvals(self.root, {"M0-6d": self.archive("M0-6d", checks=checks)})
 
     def test_frozen_inputs_and_published_files(self):
         key = "M3-2j"

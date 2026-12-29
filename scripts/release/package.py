@@ -196,7 +196,7 @@ def _workspace_member_dirs():
     return dirs
 
 
-_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target", ".git"})
+_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target", ".git", "node_modules"})
 
 
 def _source_files(base):
@@ -236,7 +236,13 @@ def _application_input_paths():
     }
     # cargo vendor omits path dependencies. Keep their original paths so
     # [patch.crates-io] still resolves in the extracted application archive.
-    directories = ["crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared"]
+    # Use the actual spelling even on case-insensitive macOS and Windows volumes.
+    if any(p.name.casefold() == "resources" and p.name != "Resources" for p in ROOT.iterdir()):
+        raise RuntimeError("Use the canonical Resources/ directory for application resources")
+    directories = [
+        "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
+        "apps", "build", "contracts", "sdk", "tools", "plugins/bundled",
+    ]
     for member_dir in _workspace_member_dirs():
         if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
             directories.append(member_dir)

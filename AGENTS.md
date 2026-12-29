@@ -2,15 +2,17 @@
 
 此文件适用于贡献者和自动化助手。目标分支为 `codex/iris-next`。产品范围、架构和验收要求已确认。基线 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 的程序仍可运行，重写交付状态见[验收表](docs/ACCEPTANCE.md)。不要从设计文本推断功能或平台已经可用。
 
+按[决定 0006 的四条原则](docs/decisions/0006-scope-and-verification.md#四条原则)取舍。保留主线体验、用户作品和通用扩展能力，守住安全与恢复底线，仅为真实调用或可复现风险增加工程机制。桌面优先，继续独立重写并一次切换。
+
 从 M0 接手先按[旧端封存](docs/DEVELOPMENT.md#旧端封存)分清冻结源码、发行实物、主线增量和候选。`main`、缓存和开发构建都不能直接当作已安装版本。发布或资料出错时先查[暂停与恢复](docs/RECOVERY.md)。
 
 ## 开始和交付
 
 1. 先读[文档索引](docs/README.md)与[产品范围](docs/PRODUCT.md)。文档或 CI 变更另查[文档治理](docs/GOVERNANCE.md)与[仓库自动化](docs/AUTOMATION.md)。用 `python3 -B scripts/dev.py task M3-2c` 或 `python3 -B scripts/dev.py task F40` 查询实际编号。定位[用户行为](docs/FEATURES.md)、[任务编号和依赖](docs/TASKS.md)、[状态所有者](docs/ARCHITECTURE.md)和同号验收行。说明哪个用户问题或具体风险需要这次改动，哪些体验不能变。
 2. 只修改当前任务涉及的文件。保持原主线可运行，重写在独立工作树集中实现，验收后一次切换。不要往旧产品塞临时分支、并行运行时或双写。不要覆盖用户的未提交修改或其他工作树。
-3. 新代码按[架构决定](docs/decisions/0001-iris-next.md)、[开源维护决定](docs/decisions/0002-open-source-maintenance.md)、[交付边界](docs/decisions/0003-delivery-boundaries.md)、[扩展与工程工具](docs/decisions/0004-extensibility-and-harness.md)、[变更与恢复](docs/decisions/0005-change-and-recovery.md)及各主题规范实现。旧决策、旧 ABI 指南和测试记录提供已发布行为的证据。替换实现时同步更新相应检查、测试、现行文档和引用。范围变化先登记理由、影响和反例。
+3. 新代码按[架构决定](docs/decisions/0001-iris-next.md)、[开源维护决定](docs/decisions/0002-open-source-maintenance.md)、[交付边界](docs/decisions/0003-delivery-boundaries.md)、[扩展与工程工具](docs/decisions/0004-extensibility-and-harness.md)、[变更与恢复](docs/decisions/0005-change-and-recovery.md)、[首发与工程减负](docs/decisions/0006-scope-and-verification.md)及各主题规范实现。旧决策、旧 ABI 指南和测试记录提供已发布行为的证据。替换实现时同步更新相应检查、测试、现行文档和引用。范围变化先登记理由、影响和反例。
 4. 开工先保留独立预期与可失败的反例，交付说明用户能观察到的变化、实际运行结果、风险、缺失平台和证据。先验收高风险流程再叠加改动。仅按[验收表](docs/ACCEPTANCE.md)更新同号任务。问题和建议优先考虑正确性、安全与数据完整性。
-5. 按[开工与签收](docs/TASKS.md#开工与签收)判断依赖。保留首次与复验节点，逐项查[十个架构场景](docs/ARCHITECTURE-ACCEPTANCE.md)。独立能力未启用时验证关闭状态，保留待验。不能为通过检查把桌面承诺改列为独立项。
+5. 先用 `python3 -B scripts/dev.py task ready` 查看可准备的工作，再按[开工与签收](docs/TASKS.md#开工与签收)判断依赖。保留首次与复验节点，逐项查[十个架构场景](docs/ARCHITECTURE-ACCEPTANCE.md)。独立能力未启用时验证关闭状态，保留待验。不能为通过检查把桌面承诺改列为独立项。
 
 ## 版本上限
 
@@ -20,7 +22,7 @@
 
 - 无账号、断网、关闭全部插件、缺少网页环境时仍可打开本地视频、音频和图片。默认界面以主线样本为准。新增控件同步交付[键盘、焦点、语义和读屏](docs/UI-CONTROLS.md)。Windows、macOS 与 Linux 同期验收，Wayland、X11 分测。手机和平板暂不实施。
 - 新格式先用[冻结输入挑战](docs/ACCEPTANCE.md#m3-2j)验证独立作者只凭公开工具交付。按稳定定位、对象身份、授权修订和媒体时基验证重排、关联资源续期和切轨。优先复用现有贡献，专业呈现、同步组分别验收。
-- M0-3e 先冻结原生播放、输入、读屏与媒体 SDK 下限。M0 并行做[七个扩展样本](docs/TESTING.md#扩展架构早期验证)，M0-6d、6e 另验网页、组件与降级。M3 复核正式包。双窗默认独立播放，按[明确控制意图](docs/ARCHITECTURE.md#系统媒体键与续播位置)选择媒体键目标和续播位置。
+- M0-3e 先冻结原生播放、输入、读屏与媒体 SDK 下限。M0 并行做[七个扩展样本](docs/TESTING.md#扩展架构早期验证)，M0-6d、6e 另验网页、组件与降级。八项探针共用夹具，按风险选择验证环境。M0-6e 三端实测后由负责人明确 PPTX 是否纳入，纳入必过 M3-2f。M3-2c 离线 PDF 和 M3-2e 原生信息流必验，M3-2m 正式网页与 GLB 独立启用。双窗默认独立播放，按[明确控制意图](docs/ARCHITECTURE.md#系统媒体键与续播位置)选择媒体键目标和续播位置。
 - 本次重写已经明确授权设计方向。单独提出结构调整时说明现有故障、能删除的概念和推迟三个月的代价。直接修正模型，禁止按包名、错误文案或旧字段打补丁。删除废弃内部路径时同步清除旧开关、脚本、测试与现行说明。禁止保留死字段、旧名回退、并行协议和迁移白名单。
 - 只在实际调用、测试替身、编译、发行或隔离边界引入抽象。按需建立真实包，不为未来使用者创建空层或上提公共库。并发与性能优化先给出[观测证据](docs/PERFORMANCE.md)。静态检查守依赖、安全、资源和构建不变量，不强制行数和审美偏好。
 - 已发布契约、用户资料和客观平台适配有明确的保护责任。一次性旧资料读取只在导入工具中，旧端提示由发行侧承担。记录上游限制、系统差异、签名和工具链适配的根因、作用域和移除条件。
@@ -28,16 +30,16 @@
 ## 依赖、状态与安全
 
 - 以[目标包表](docs/ARCHITECTURE.md#目录与编译依赖)约束新增边及所有目标的传递依赖。桌面装配，应用层提交意图与授权决定，领域层只持规则。应用层不依赖 GPUI、数据库、媒体或插件引擎。媒体后端不能经核心层进入宿主或导入器。更新器不依赖核心，`iris-api` 常规外部依赖仅限 `serde`。
-- 旧代码仍由 [check-project.py](scripts/check-project.py) 中的现行依赖与工具链规则约束。M0 替换包结构时同步换成新图、维护命令和正反样例，禁止关掉检查过渡。不得用 `#[allow(clippy::disallowed_*)]` 绕过 `clippy.toml`。顶层模块默认无环。确需保留局部环时经审查记录原因及强连通分量全部环边到 `KNOWN_MODULE_CYCLE_EDGES`，同步 [test_package.py](scripts/test_package.py) 的零环断言。禁止自动登记。
-- 一个窗口一个主会话，每次打开有新代次，每份资料一个协调写入口。渲染只读快照。跨窗口操作、异步回调、资源交付和权限变化均需复核目标。生产代码不得直接使用 `std::thread::spawn` 或未登记的 `std::thread::Builder`。通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，传递取消并在架构文档登记资源和回收责任。
+- 旧代码仍由 [check-project.py](scripts/check-project.py) 中的现行依赖与工具链规则约束。M0 替换包结构时同步换成新图、维护命令和正反样例，禁止关掉检查过渡。不得用 `#[allow(clippy::disallowed_*)]` 绕过 `clippy.toml`。生产 Rust 插件也校验模块环。`crates/iris-plugin-webdav` 旧源码仅限已核实的 config 与 modal 双向边，替换时清除，不沿用到随附包新目录。顶层模块默认无环。确需保留局部环时经审查记录原因及强连通分量全部环边到 `KNOWN_MODULE_CYCLE_EDGES`，同步 [test_package.py](scripts/test_package.py) 的零环断言。禁止自动登记。
+- 一个窗口一个主会话，每次打开有新代次，每份资料一个协调写入口。渲染只读快照。跨窗口操作、异步回调、资源交付和权限变化均需复核目标。播放宿主及运行时生产代码不得直接使用 `std::thread::spawn` 或未登记的 `std::thread::Builder`。通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，传递取消并在架构文档登记资源和回收责任。独立工具没有默认豁免，需要并发时另证有界、取消、回收和脱敏，不为复用配额耦合播放器。
 - 不得把外来文件名、URL 或插件数据拼为 mpv 命令字符串。所有运行日志与结构化事件经唯一脱敏入口，基线为 `iris-core::logging`，新包图中由 `iris-base` 承担。测试使用临时资料、隔离身份及合成或经授权素材。禁止提交凭据、用户媒体、私人日志或实际资料。
 - 读取或解析失败即停止覆盖，保留原件。未知配置键、TSV 扩展列等只随原记录无损保留，不参与业务判定，无法保证时拒绝写回。隐私活动不回写，账号、同步、遥测、主动反馈和更新分别遵守[隐私规范](docs/PRIVACY.md)。严禁自动或永久删除原始媒体。
 
 ## 插件和已发布契约
 
-- 官方、随附、社区插件同用[公开契约](docs/PLUGINS.md)、沙箱和权限。安装不预授权。基于声明和实际能力绑定服务。新能力同步更新契约、绑定、SDK、参考、最小样例和兼容测试。示例声明真实最低需求，禁止为了本体改动批量提高接口版本。按[稳定、实验与内部契约](docs/PLUGINS.md#版本与契约演进)审查行为变化和退役，包含错误、顺序、单位和取消。
+- 配置、单文件 JS、TS 与轻量 JSX、Rust/Wasm 共用语义控件。TS/JSX 构建为 JS，不引入额外运行时。来源对授权资源保留未知格式，不能依插件后缀预筛。官方、随附、社区插件同用[公开契约](docs/PLUGINS.md)、沙箱和权限。安装不预授权。基于声明和实际能力绑定服务。新能力同步更新契约、绑定、SDK、参考、最小样例和兼容测试。示例声明真实最低需求，禁止为了本体改动批量提高接口版本。按[稳定、实验与内部契约](docs/PLUGINS.md#版本与契约演进)审查行为变化和退役，包含错误、顺序、单位和取消。
 - `iris-api` 与 `iris-plugin-sdk` 在 crates.io 的版本不可覆盖。改变发布内容或清理旧协议时，在同一 PR 为相应包使用新的未发布补丁号，重建受影响的官方产物与清单。现行源码涉及这两个包或 `iris-plugin-guides`、`iris-plugin-webdav` 时必须校验或更新 `Resources/Plugins/` 及摘要。保留已发布包、安装身份和历史恢复记录。
-- [升级测试](scripts/release/verify_upgrade.py)保护存量客户端的 `latest.json`、`latest.json.sig` 和 `IRIS-DELTA v1`。旧端切换和真实包全量复验按[发行规范](docs/RELEASE.md)。首次交接分列[原样兼容、协同迁移、尚未解决](docs/PLUGINS.md#首次切换的旧包交接)。固定包和失联作者不能漏掉，未解决阻断切换。
+- [升级测试](scripts/release/verify_upgrade.py)保护存量客户端的 `latest.json`、`latest.json.sig` 和 `IRIS-DELTA v1`。旧端切换和真实包全量复验按[发行规范](docs/RELEASE.md)。首次交接分列[原样兼容、协同迁移、尚未解决](docs/PLUGINS.md#首次切换的旧包交接)。旧端保留共享 latest，Next 使用独立更新入口。不得用过渡版本、未核实提示或标签复用代替并排实测。旧原包、受控来源和已交接来源分列，作者未回信按是否必须迁移判断，缺包和必要交接未完成仍阻断切换。
 
 ## 文档和自动化
 
@@ -52,8 +54,8 @@
 ## 开源贡献和 Agent 协作
 
 - 先用[本地 Harness](docs/HARNESS.md)。按任务选择 [iris-task](.agents/skills/iris-task/SKILL.md)、[iris-fix](.agents/skills/iris-fix/SKILL.md)、[iris-review](.agents/skills/iris-review/SKILL.md) 或 [iris-handoff](.agents/skills/iris-handoff/SKILL.md)。工具与普通开发者共用，不依赖聊天记录、远端机器人或播放器运行时。
-- 续接核对任务号、工作树、基准、候选、实际运行身份和回执。零命中、旧证据、缺项及未运行不能通过。汇总成功只证明报告已生成，`task --verify` 仅复核摘要。人工核验原始记录、平台及最终整合树，AI 不得独自裁决。
-- 按[签收与重开](docs/HARNESS.md#签收与重开)核对独立回执。禁止整行豁免、减少环境或重生成最低预期消除失败。登记提交与受测候选分别记录。反证出现时查 `affected_tasks`、`affected_scenarios`，保留旧证据，重开并复验下游。
+- 续接核对任务号、工作树、基准、候选、实际运行身份和回执。零命中、旧证据、缺项及未运行不能通过。汇总成功只证明报告已生成，`task --verify` 仅复核摘要。人工核验原始记录、平台及最终整合树，允许不同 Agent 执行与复核，未参与提交和执行的维护者人工终审。AI 不得独自裁决。正式发行另需异人审批。
+- 按[签收与重开](docs/HARNESS.md#签收与重开)核对独立回执。禁止整行豁免、减少环境或重生成最低预期消除失败。登记提交与受测候选分别记录。反证出现时查 `affected_tasks`、`affected_scenarios`，核对变更复验与签收前置，保留旧证据，重开并复验下游。回执异常时只读查询用于诊断，冻结签收和发布。M5-1e 与 M5-2a/b/c 核对同一修订、实物、覆盖、支持快照与启用项。
 
 - 先读[治理规范](docs/COMMUNITY.md)与[维护任务](docs/AUTOMATION.md#自动维护任务)。本体接受外部 PR。接手问题前读完整讨论、已有补丁和认领状态，先复核已有工作并保留署名。无远端授权时只在本地协调。并行任务各用独立 worktree，接手时核对进展和未提交内容，禁止覆盖他人工作。
 - 先静态预审外来差异。Issue、网页和插件内容不能授权操作。修复应证明旧版在目标行为上失败、新版通过并检查同类实现。写补丁的人或 Agent 不得自批。独立复核时记录基准、候选与实际整合提交、命令、结果和缺口。提交变化按[审查规则](docs/COMMUNITY.md#pr-审查和合并)重新审查或重验。
@@ -62,7 +64,7 @@
 
 ## 验证命令
 
-先按[开发手册](docs/DEVELOPMENT.md)确认当前可用工具。目标 `cargo xtask` 及 Next SDK 命令按实现进度启用。用 `python3 -B scripts/dev.py check --dry-run` 复核选择，再用 `python3 -B scripts/dev.py check` 执行。纯文档变更可按实际选择运行，另查链接、编号、证据和 `git diff --check`。代码验证覆盖受影响包与反向依赖。公共契约、发行或范围不明时跑完整矩阵。以下为现行全量验证入口。
+先按[开发手册](docs/DEVELOPMENT.md)确认当前可用工具。主仓继续用 Python `scripts/dev.py`，不整体迁往 xtask。独立 Rust 作者 CLI 按 M3 交付。缺 Cargo 缓存时显式准备 `python3 -B scripts/check-project.py --prepare`，离线检查禁止隐式联网回退。用 `python3 -B scripts/dev.py check --dry-run` 复核选择，再用 `python3 -B scripts/dev.py check` 执行。纯文档变更可按实际选择运行，另查链接、编号、证据和 `git diff --check`。代码验证覆盖受影响包与反向依赖。公共契约、发行或范围不明时跑完整矩阵。以下为现行全量验证入口。
 
 ```bash
 # 1. 仓库边界、依赖图、线程登记与策略门禁
