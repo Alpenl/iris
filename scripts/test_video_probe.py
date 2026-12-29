@@ -75,7 +75,7 @@ class NativeWindowTests(unittest.TestCase):
 
     def test_wrong_backend_frame_focus_timeout_or_missing_shutdown_cannot_pass(self):
         rows = ["backend linux-wayland software", "red frame 253 46 0", "paused once", "blue frame 2 0 255",
-                "keyboard focus restored", "resumed once", "shutdown finished"]
+                "time field caret queried", "keyboard focus restored", "resumed once", "shutdown finished"]
         good = sample(*rows)
         validate = probe_native_window.validate
         validate("linux-wayland", 0, good, "", self.root)
@@ -91,7 +91,8 @@ class NativeWindowTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 validate("linux-wayland", 0, good.replace("linux-wayland software", broken), "", self.root)
         for before, after in [("253 46 0", "2 0 255"), ("2 0 255", "256 0 90"), ("2 0 255", "0 0 0"),
-                              ("paused once", "paused twice"), ("keyboard focus restored", "only focused")]:
+                              ("paused once", "paused twice"), ("time field caret queried", "time field focused"),
+                              ("keyboard focus restored", "only focused")]:
             with self.assertRaises(RuntimeError):
                 validate("linux-wayland", 0, good.replace(before, after), "", self.root)
         for code, error in [(1, ""), (0, "iris-probe failed: timed out"), (0, "iris-next-dev: failed")]:

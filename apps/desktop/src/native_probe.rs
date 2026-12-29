@@ -23,7 +23,7 @@ enum Stage {
     Blue,
     Open,
     Toggle,
-    Editor,
+    Editor(Instant),
     Return,
     Resuming(Duration),
 }
@@ -121,15 +121,22 @@ impl Trial {
                     return Err("missing play button focus");
                 }
                 press("ctrl-g", window, cx)?;
-                self.stage = Stage::Editor;
+                self.stage = Stage::Editor(Instant::now());
             }
-            Stage::Editor => {
-                if !view
+            Stage::Editor(opened) => {
+                let field = view
                     .active_input(cx)
-                    .is_some_and(|field| field.focus.is_focused(window))
-                {
-                    return Err("missing time field focus");
+                    .filter(|field| field.focus.is_focused(window))
+                    .ok_or("missing time field focus")?;
+                // Wait for GPUI to ask the installed handler. Querying it here
+                // would hide a missing IME notification.
+                if !field.caret_queried {
+                    if opened.elapsed() >= Duration::from_secs(3) {
+                        return Err("no time field caret query after layout");
+                    }
+                    return Ok(false);
                 }
+                println!("iris-probe: time field caret queried");
                 press("escape", window, cx)?;
                 self.stage = Stage::Return;
             }

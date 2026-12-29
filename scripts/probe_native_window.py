@@ -109,9 +109,11 @@ def validate(session, returncode, output, diagnostics, root):
     if any(root.glob("iris-next-dev-*")):
         raise RuntimeError("unreleased temporary profile")
     rows = [s.removeprefix("iris-probe: ") for s in output.splitlines() if s.startswith("iris-probe: ")]
-    if len(rows) != 7 or rows[0] not in (f"backend {session} hardware", f"backend {session} software"):
+    if len(rows) != 8 or rows[0] not in (f"backend {session} hardware", f"backend {session} software"):
         raise RuntimeError("wrong display, missing graphics device or incomplete evidence")
-    if rows[2] != "paused once" or rows[4:] != ["keyboard focus restored", "resumed once", "shutdown finished"]:
+    if rows[2] != "paused once" or rows[4:] != [
+        "time field caret queried", "keyboard focus restored", "resumed once", "shutdown finished",
+    ]:
         raise RuntimeError("wrong focus, action count or shutdown sequence")
     for name, row in (("red", rows[1]), ("blue", rows[3])):
         match = re.fullmatch(name + r" frame (\d{1,3}) (\d{1,3}) (\d{1,3})", row)

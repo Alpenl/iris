@@ -15,6 +15,9 @@ pub(crate) struct TimeField {
     pub focus: FocusHandle,
     pub draft: Draft,
     layout: Option<(ShapedLine, Point<Pixels>)>,
+    ime_caret: Option<Bounds<Pixels>>,
+    #[cfg(all(feature = "devtools", not(target_os = "macos")))]
+    pub(crate) caret_queried: bool,
 }
 
 impl TimeField {
@@ -23,6 +26,9 @@ impl TimeField {
             focus: cx.focus_handle(),
             draft: Draft::default(),
             layout: None,
+            ime_caret: None,
+            #[cfg(all(feature = "devtools", not(target_os = "macos")))]
+            caret_queried: false,
         }
     }
 
@@ -132,13 +138,20 @@ impl TimeField {
                 rgb(ACCENT),
             ));
         }
-        if self.focus.is_focused(window) {
-            window.paint_quad(fill(
-                Bounds::new(point(origin.x + at, origin.y), size(px(1.), height)),
-                rgb(TEXT),
-            ));
-        }
+        let caret = self
+            .focus
+            .is_focused(window)
+            .then(|| Bounds::new(point(origin.x + at, origin.y), size(px(1.), height)));
         self.layout = Some((line, origin));
+        if let Some(bounds) = caret {
+            window.paint_quad(fill(bounds, rgb(TEXT)));
+            // GPUI queries the current input handler on the next frame. Wait
+            // for a laid-out caret, and don't enqueue work on each video tick.
+            if self.ime_caret != caret {
+                window.invalidate_character_coordinates();
+            }
+        }
+        self.ime_caret = caret;
     }
 }
 
@@ -385,10 +398,20 @@ impl EntityInputHandler for TimeField {
         let (line, origin) = self.layout.as_ref()?;
         let r = self.draft.bytes(units);
         let x = |index| (origin.x + line.x_for_index(index)).clamp(bounds.left(), bounds.right());
-        Some(Bounds::from_corners(
+        let rect = Bounds::from_corners(
             point(x(r.start), bounds.top()),
             point(x(r.end), bounds.bottom()),
-        ))
+        );
+        #[cfg(all(feature = "devtools", not(target_os = "macos")))]
+        if r.is_empty()
+            && rect.size.height > px(0.)
+            && self
+                .ime_caret
+                .is_some_and(|caret| caret.origin == rect.origin)
+        {
+            self.caret_queried = true;
+        }
+        Some(rect)
     }
 
     fn character_index_for_point(
