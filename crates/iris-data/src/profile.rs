@@ -35,10 +35,22 @@ pub struct Profile {
     root: PathBuf,
     id: u64,
     session: u64,
-    _lock: File,
+    _lock: ProfileLock,
     lock_stamp: FileStamp,
     identity_stamp: FileStamp,
     publishing: Mutex<()>,
+}
+
+/// Protect an acquired lock even if validation fails before Profile is built.
+/// On Unix a concurrent fork can hold a duplicate until exec. Closing our file
+/// alone would leave that duplicate owning the lock after the session ends.
+struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // Closing the file still provides the OS fallback if unlock fails.
+        let _ = self.0.unlock();
+    }
 }
 
 pub(crate) fn next_session() -> io::Result<u64> {
@@ -235,7 +247,10 @@ impl Profile {
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(error)) => return Err(error),
-            Ok(()) => return Err(ErrorKind::NotConnected.into()),
+            Ok(()) => {
+                lock.unlock()?;
+                return Err(ErrorKind::NotConnected.into());
+            }
         }
         FileStamp::verify(&name, Some(&original))?;
         FileStamp::verify(&identity, Some(&stamp))?;
@@ -284,11 +299,12 @@ impl Profile {
         } else {
             fs_util::lock_file(&lock_path)?
         };
+        let lock = ProfileLock(lock);
         let profile = Self {
             root,
             id,
             session: next_session()?,
-            lock_stamp: FileStamp::from_file(&lock, &lock.metadata()?)?,
+            lock_stamp: FileStamp::from_file(&lock.0, &lock.0.metadata()?)?,
             _lock: lock,
             identity_stamp,
             publishing: Mutex::new(()),
@@ -359,9 +375,18 @@ fn occupied_only_resolves_the_selected_locked_profile() {
     assert_eq!(Profile::occupied(&parent, false).unwrap(), expected);
     assert!(Profile::occupied(&parent, true).is_err());
     assert!(Profile::reopen(&parent, ProfileMode::Normal, false).is_err());
-    // A concurrently starting child can temporarily inherit a duplicated
-    // descriptor before exec. Unlock explicitly to test the free lease.
-    owner._lock.unlock().unwrap();
+    // Model a parallel spawn that still holds the file description between
+    // fork and exec. A passive duplicate must not prolong the owner's lease.
+    let inherited = owner._lock.0.try_clone().unwrap();
     drop(owner);
-    assert!(Profile::occupied(&parent, false).is_err());
+    assert_eq!(
+        Profile::occupied(&parent, false).unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    let next = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    drop(inherited);
+    assert_eq!(Profile::occupied(&parent, false).unwrap(), expected);
+    assert!(Profile::reopen(&parent, ProfileMode::Normal, false).is_err());
+    drop(next);
+    Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
 }
