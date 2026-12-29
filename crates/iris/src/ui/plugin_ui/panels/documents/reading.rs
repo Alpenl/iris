@@ -216,11 +216,11 @@ impl Document {
     pub(super) fn diagnostics(&self) -> String {
         let reader = self.info.local.as_ref().map(|file| &file.reader);
         format!(
-            r#"{},"tab":"{:?}","history":{},"more":{},"hits":{},"manual":{}"#,
+            r#"{},"tab":"{:?}","history":{},"hit":{},"hits":{},"manual":{}"#,
             self.notebook.diagnostics(),
             self.tab(),
             reader.map_or(0, |r| r.history.len()),
-            self.menu.is_some(),
+            reader.map_or(0, |r| r.hit.get()),
             reader
                 .filter(|r| r.tab == Tab::Transcript)
                 .map_or(0, |r| r.list.item_count()),
@@ -366,8 +366,14 @@ fn history_row(
                 )
             }),
     );
-    vstack(2.)
-        .id(stable_element_id("note-history", (id.0, &key)))
+    let row = vstack(2.);
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let row = match &choice {
+        NoteChoice::Playing(_) => d.measure("playing", row),
+        NoteChoice::Stored(None) => d.measure("general", row),
+        NoteChoice::Stored(Some(_)) => d.measure("recent", row),
+    };
+    row.id(stable_element_id("note-history", (id.0, &key)))
         .w_full()
         .flex_none()
         .py(px(7.))
@@ -423,7 +429,7 @@ pub(in crate::ui::plugin_ui) fn history_list(
         .text_color(t.text)
         .text_size(t.text_sm)
         .child(
-            div()
+            note_control!(d, "history-search", div())
                 .w_full()
                 .flex_none()
                 .p(px(8.))
@@ -616,16 +622,20 @@ pub(super) fn back_to_playback(
     let id = d.info.id;
     let label = format!("{} {}", s.ui_locale().pick("回到", "Back to"), clock(s));
     Some(
-        Button::ghost(("note-here", id.0), ThemeTokens::of(cx))
-            .px(px(5.))
-            .child(label)
-            .on_click(model_listener(model, move |s, _, _, cx| {
-                if let Some(r) = s.note_reader(id) {
-                    r.paused = false;
-                    r.target.set(None);
-                    s.notify_ui(cx);
-                }
-            })),
+        note_control!(
+            d,
+            "resume",
+            Button::ghost(("note-here", id.0), ThemeTokens::of(cx))
+        )
+        .px(px(5.))
+        .child(label)
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            if let Some(r) = s.note_reader(id) {
+                r.paused = false;
+                r.target.set(None);
+                s.notify_ui(cx);
+            }
+        })),
     )
 }
 
@@ -760,7 +770,7 @@ fn transcript(
         None,
     );
     let mut bar = hstack(6.).w_full().pt(px(5.)).pb(px(4.)).flex_none().child(
-        div()
+        note_control!(doc, "reader-search", div())
             .flex_1()
             .min_w_0()
             .child(render_text_field(model, search, Some(window), cx)),
@@ -836,23 +846,26 @@ fn transcript(
             t.text_muted,
         ));
         if total > 1 {
-            for (label, index) in [
-                ("↑", (current + total - 1) % total),
-                ("↓", (current + 1) % total),
+            for (label, index, _probe) in [
+                ("↑", (current + total - 1) % total, "hit-prev"),
+                ("↓", (current + 1) % total, "hit-next"),
             ] {
                 bar = bar.child(
-                    tool(format!("hit-{}-{label}", id.0), label, false, t).on_click(
-                        model_listener(model, move |s, _, _, cx| {
-                            if let Some(reader) = s.note_reader(id) {
-                                reader.hit.set(index);
-                                reader.list.scroll_to(ListOffset {
-                                    item_ix: index,
-                                    offset_in_item: px(0.),
-                                });
-                                s.notify_ui(cx);
-                            }
-                        }),
-                    ),
+                    note_control!(
+                        doc,
+                        _probe,
+                        tool(format!("hit-{}-{label}", id.0), label, false, t)
+                    )
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        if let Some(reader) = s.note_reader(id) {
+                            reader.hit.set(index);
+                            reader.list.scroll_to(ListOffset {
+                                item_ix: index,
+                                offset_in_item: px(0.),
+                            });
+                            s.notify_ui(cx);
+                        }
+                    })),
                 );
             }
         }
@@ -880,6 +893,8 @@ fn transcript(
         return children;
     }
     let row_model = model.clone();
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let controls = doc.controls.clone();
     let virtual_list = list.child(
         gpui::list(reader.list.clone(), move |position, _, _| {
             let Some(i) = hits
@@ -911,7 +926,23 @@ fn transcript(
             if let Some(summary) = row.summary.clone() {
                 body = body.child(text_label(summary, t.text_xs, t.text_muted));
             }
-            let mut item = hstack(8.)
+            let item = hstack(8.);
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let item = {
+                let controls = controls.clone();
+                let can_insert = row.line.is_some();
+                item.on_children_prepainted(move |bounds, window, _| {
+                    if position == 0
+                        && let Some(&time) = bounds.first()
+                    {
+                        controls.record("first-hit", time, window);
+                    }
+                    if can_insert && let Some(&button) = bounds.last() {
+                        controls.record("insert", button, window);
+                    }
+                })
+            };
+            let mut item = item
                 .id(stable_element_id(
                     "transcript-row",
                     (id.0, i, row.line, ms, &row.media),
