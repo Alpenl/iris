@@ -123,15 +123,17 @@ pub(in crate::ui) fn popup(
 
 pub(super) fn undo_bar(
     model: &Entity<WindowShell>,
-    id: &'static str,
-    message: &'static str,
+    id: impl Into<ElementId>,
+    message: impl Into<SharedString>,
     t: ThemeTokens,
     cx: &App,
     undo: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + 'static,
 ) -> Div {
-    let loc = model.read(cx).ui_locale();
+    let label = model.read(cx).ui_locale().pick("撤销", "Undo");
     hstack(8.)
         .flex_none()
+        .max_w_full()
+        .min_w_0()
         .px(px(10.))
         .py(px(4.))
         .border_t_1()
@@ -139,14 +141,23 @@ pub(super) fn undo_bar(
         .bg(t.panel)
         .child(
             ellipsis_text(message)
-                .flex_1()
+                .flex_auto()
                 .text_size(t.text_sm)
                 .text_color(t.text),
         )
         .child(
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(t.control_h_sm)
+                .bg(t.line_strong),
+        )
+        .child(
             Button::ghost(id, t)
+                .aria_label(label)
+                .stop_mouse_down(MouseButton::Left)
                 .px(px(6.))
-                .child(text_label(loc.pick("撤销", "Undo"), t.text_sm, t.accent))
-                .on_click(model_listener(model, move |s, _, w, cx| undo(s, w, cx))),
+                .child(text_label(label, t.text_sm, t.text))
+                .on_click_in_row(model_listener(model, move |s, _, w, cx| undo(s, w, cx))),
         )
 }

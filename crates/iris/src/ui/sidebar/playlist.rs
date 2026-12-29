@@ -30,6 +30,7 @@ use super::super::kit::{
     tip, vstack,
 };
 use super::super::state::ScrollbarTarget;
+use super::super::strings::feedback;
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeTokens};
@@ -801,6 +802,71 @@ impl WindowShell {
             self.catalog_ui.playlist_selection.reset(None);
         }
     }
+
+    pub(in crate::ui) fn schedule_queue_undo_expiry(
+        &mut self,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(8));
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |s, cx| {
+                if s.app.catalog_mut().dismiss_queue_undo(revision) {
+                    s.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn queue_edit_failed(&mut self, cx: &mut Context<Self>) {
+        self.show_error_toast(
+            self.queue_save_warning()
+                .unwrap_or_else(|| feedback::queue_edit_failed(self.ui_locale())),
+            cx,
+        );
+    }
+}
+
+/// The custom workbench replaces the sidebar. Both surfaces use the same
+/// window-local action, including its revision, expiry and error handling.
+pub(in crate::ui) fn queue_undo_bar(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<Div> {
+    let shell = model.read(cx);
+    let undo = shell.catalog().pending_queue_undo()?;
+    let revision = undo.revision;
+    let loc = shell.ui_locale();
+    let message = match undo.replacement_count {
+        Some(count) => SharedString::from(feedback::folder_queue_replaced(loc, count)),
+        None => SharedString::from(feedback::queue_cleared(loc)),
+    };
+    Some(super::undo_bar(
+        model,
+        ("queue-undo", revision),
+        message,
+        t,
+        cx,
+        move |this, w, cx| {
+            if this.has_active_modal() {
+                return;
+            }
+            match this.app.undo_queue_edit(revision) {
+                Ok(true) => {
+                    this.clamp_playlist_focus();
+                    this.broadcast_queue_changed_now(Some(w), cx);
+                }
+                Ok(false) => {}
+                Err(_) => this.queue_edit_failed(cx),
+            }
+            this.notify_ui(cx);
+        },
+    ))
 }
 
 pub(in crate::ui) fn mode_control(model: &Entity<WindowShell>, width: f32, cx: &App) -> Div {
@@ -933,22 +999,7 @@ pub(super) fn render_playlist_page(
                 .child(scrollbar),
         )
         .children(preview_card)
-        .when_some(m.catalog().pending_queue_clear(), |d, revision| {
-            d.child(super::undo_bar(
-                model,
-                "queue-undo",
-                loc.pick("已清空队列", "Queue cleared"),
-                t,
-                cx,
-                move |this, w, cx| {
-                    if this.app.undo_queue_clear(revision) {
-                        this.clamp_playlist_focus();
-                        this.broadcast_queue_changed_now(Some(w), cx);
-                    }
-                    this.notify_ui(cx);
-                },
-            ))
-        })
+        .children(queue_undo_bar(model, t, cx))
         .when_some(queue_warning, |d, warning| {
             d.child(
                 hstack(WARNING_GAP)
@@ -2190,22 +2241,15 @@ pub(in crate::ui) fn playlist_options(model: &Entity<WindowShell>, cx: &App) -> 
             )
             .text_color(t.danger)
             .on_click(model_listener(model, move |s, _, w, cx| {
-                if let Some(token) = s.app.clear_queue_with_undo(revision) {
-                    s.clamp_playlist_focus();
-                    s.broadcast_queue_changed_now(Some(w), cx);
-                    s.notify_ui(cx);
-                    cx.spawn(async move |weak, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_secs(8))
-                            .await;
-                        let _ = weak.update(cx, |s, cx| {
-                            if s.catalog().pending_queue_clear() == Some(token) {
-                                s.app.catalog_mut().dismiss_queue_clear(token);
-                                s.notify_ui(cx);
-                            }
-                        });
-                    })
-                    .detach();
+                match s.app.clear_queue_with_undo(revision) {
+                    Ok(Some(token)) => {
+                        s.clamp_playlist_focus();
+                        s.schedule_queue_undo_expiry(token, cx);
+                        s.broadcast_queue_changed_now(Some(w), cx);
+                        s.notify_ui(cx);
+                    }
+                    Ok(None) => {}
+                    Err(_) => s.queue_edit_failed(cx),
                 }
             })),
         )
