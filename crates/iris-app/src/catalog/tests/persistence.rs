@@ -60,6 +60,108 @@ fn shuffle_moves_keep_pending_saves_and_never_persist_the_round_order() {
     app.shutdown_plugins();
 }
 
+#[test]
+fn restored_shuffle_never_hides_cleanup_or_a_late_write_block() {
+    use iris_core::store::{QueueStore, QueueStoreError};
+    let (_dir, data, locations, app) = CatalogRig::new_app_model("queue-restored");
+    let path = data.join("queue.json");
+    let original = serde_json::json!({"version":1, "order":"shuffle", "items":[
+        {"uri":"a.mp4","title":" A  B ","kind":"video"},
+        {"uri":"b.mp4","title":"甲\u{a0}乙","kind":"video"},
+        {"uri":format!("{}.mp4","x".repeat(550)),"title":" ","kind":"video"}
+    ]});
+    std::fs::write(&path, original.to_string()).unwrap();
+    let mut catalog = super::open_catalog(&locations, &data);
+    assert_eq!(catalog.queue().get(0).unwrap().title, " A  B ");
+    assert!(catalog.move_queue_slot(0, 1));
+    assert_eq!(catalog.save_queue(), Ok(true));
+    let disk = QueueStore::load_from(&path);
+    assert_eq!(disk.items()[0].title, "A B");
+    assert_eq!(disk.items()[1].title, "甲 乙");
+    assert_eq!(disk.items()[2].title.len(), 512);
+
+    let mut catalog = super::open_catalog(&locations, &data);
+    assert!(catalog.move_queue_slot(1, 0));
+    let items = catalog.queue_items_snapshot();
+    let revision = catalog.queue().revision();
+    std::fs::write(&path, b"broken sibling data").unwrap();
+    assert!(catalog.replace_queue_checked(revision, items).is_err());
+    assert!(catalog.is_queue_write_blocked());
+    assert_eq!(catalog.save_queue(), Err(QueueStoreError::WriteBlocked));
+    assert_eq!(std::fs::read(path).unwrap(), b"broken sibling data");
+    app.shutdown_plugins();
+}
+
+#[test]
+fn private_shuffle_does_not_acknowledge_a_failed_public_save_or_leak_into_an_import() {
+    use iris_core::catalog::{QueueItem, QueueOrder};
+    use iris_core::library::Kind;
+    use iris_core::portable_import::PortableProfileFile;
+    use iris_core::store::{QueueStore, QueueStoreError};
+    let (_dir, data, _, mut app) = CatalogRig::new_app_model("queue-private-retry");
+    let path = data.join("queue.json");
+    let lock = path.with_extension("lock");
+    let row = |n| {
+        QueueItem::new(
+            MediaUri::Local(data.join(format!("{n}.mp4"))),
+            format!("Item {n}"),
+            Kind::Video,
+        )
+    };
+    let catalog = &mut app.catalog;
+    catalog.set_queue_order(QueueOrder::Shuffle);
+    catalog.insert_queue_items(vec![row(1), row(2)], None, false);
+    std::fs::create_dir(&lock).unwrap();
+    assert_eq!(catalog.save_queue(), Err(QueueStoreError::Io));
+    assert!(catalog.sync_queue_privacy(true));
+    catalog
+        .replace_queue_checked(catalog.queue().revision(), vec![row(3), row(4)])
+        .unwrap();
+    assert!(catalog.move_queue_slot(0, 1));
+    assert_eq!(catalog.save_queue(), Ok(false));
+    assert!(catalog.sync_queue_privacy(false));
+    assert_eq!(catalog.queue_save_error(), Some(QueueStoreError::Io));
+    std::fs::remove_dir(&lock).unwrap();
+    assert!(catalog.move_queue_slot(0, 1));
+    assert_eq!(catalog.save_queue(), Ok(true));
+    assert_eq!(QueueStore::load_from(&path).items(), [row(1), row(2)]);
+
+    for private in [false, true] {
+        if private {
+            assert!(catalog.sync_queue_privacy(true));
+        }
+        let new = if private {
+            vec![row(5), row(6)]
+        } else {
+            vec![row(7), row(8)]
+        };
+        let mut disk = QueueStore::load_from(&path);
+        let mut imported = disk.to_play_queue();
+        imported.clear();
+        imported.extend(new.clone());
+        disk.sync_from_queue(&imported).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            catalog
+                .reload_imported_stores(&data, &[PortableProfileFile::Queue], private)
+                .2
+        );
+        if private {
+            assert_ne!(catalog.queue().items(), new);
+            assert!(catalog.move_queue_slot(1, 0));
+            assert!(catalog.sync_queue_privacy(false));
+        }
+        assert_eq!(catalog.queue().items(), new);
+        assert!(catalog.move_queue_slot(1, 0));
+        assert_eq!(catalog.save_queue(), Ok(false));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        catalog.push_queue_item(row(9));
+        assert_eq!(catalog.save_queue(), Ok(true));
+        assert_eq!(QueueStore::load_from(&path).items().last(), Some(&row(9)));
+    }
+    app.shutdown_plugins();
+}
+
 fn hex_ascii(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }

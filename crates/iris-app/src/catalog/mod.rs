@@ -539,11 +539,12 @@ impl CatalogController {
         sort_order: SortOrder,
     ) -> Self {
         let favorites = Arc::clone(store.favorites());
-        let queue_store = store
+        let (queue_store, queue, synced) = store
             .backing_dir()
-            .map(|dir| QueueStore::load_from(&dir.join("queue.json")))
-            .unwrap_or_else(QueueStore::in_memory);
-        let queue = queue_store.to_play_queue();
+            .map(|dir| QueueStore::restore_from(&dir.join("queue.json")))
+            .unwrap_or_else(|| (QueueStore::default(), PlayQueue::new(), true));
+        let mut jobs = CatalogJobs::default();
+        jobs.flush.restore_queue(&queue, synced);
         Self {
             sidebar_mode,
             sidebar_mode_explicit: false,
@@ -567,7 +568,7 @@ impl CatalogController {
             favorite_uris: favorites,
             favorite_rows: Arc::default(),
             favorite_title_uris: HashSet::new(),
-            jobs: CatalogJobs::default(),
+            jobs,
             queue,
             cut_ins: HashSet::new(),
             queue_before_privacy: None,

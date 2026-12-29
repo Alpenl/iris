@@ -129,43 +129,47 @@ pub struct QueueStore {
 }
 
 impl QueueStore {
-    pub fn file_path() -> Option<PathBuf> {
-        fs_util::data_dir().map(|d| d.join("queue.json"))
-    }
-
-    pub fn in_memory() -> Self {
-        Self::default()
-    }
-
-    pub fn load() -> Self {
-        Self::file_path()
-            .map(|p| Self::load_from(&p))
-            .unwrap_or_default()
-    }
-
     pub fn load_from(path: &Path) -> Self {
+        let (mut store, _) = Self::read_validated(path);
+        crate::catalog::retain_first_by_key(&mut store.items, |item| &item.uri);
+        store
+    }
+
+    /// Rebuild the live queue and its persistence baseline together. The URI
+    /// index already keeps the first occurrence, so a second hash pass is
+    /// unnecessary. Only the returned, unedited queue can reuse this status.
+    pub fn restore_from(path: &Path) -> (Self, PlayQueue, bool) {
+        let (mut store, synced) = Self::read_validated(path);
+        let queue = store.to_play_queue();
+        if queue.len() != store.items.len() {
+            store.items = queue.items().to_vec();
+        }
+        (store, queue, synced)
+    }
+
+    // Validate every row before choosing the index used to keep the first URI.
+    // This intermediate list can contain duplicates and never leaves the two loaders.
+    fn read_validated(path: &Path) -> (Self, bool) {
+        let mut store = Self {
+            backing_path: Some(path.to_path_buf()),
+            ..Self::default()
+        };
         match read_queue_file(path) {
-            Ok((items, order, disk_version)) => Self {
-                items,
-                order,
-                backing_path: Some(path.to_path_buf()),
-                write_guard: WriteGuard::default(),
-                disk: if disk_version.is_some() {
-                    DiskBaseline::Local(disk_version)
-                } else {
-                    DiskBaseline::Missing
-                },
-            },
+            Ok(snapshot) => {
+                store.items = snapshot.items;
+                store.order = snapshot.order;
+                if snapshot.stamp.is_some() {
+                    store.disk = DiskBaseline::Local(snapshot.stamp);
+                }
+                (store, !snapshot.needs_cleanup)
+            }
             Err(err) => {
                 log::warn!(
                     "loading queue from {} failed ({err}); keeping file intact and blocking writes",
                     path.display()
                 );
-                Self {
-                    backing_path: Some(path.to_path_buf()),
-                    write_guard: WriteGuard::load_error(),
-                    ..Self::default()
-                }
+                store.write_guard = WriteGuard::load_error();
+                (store, false)
             }
         }
     }
@@ -272,9 +276,10 @@ impl QueueStore {
                 (None, Some(*known))
             }
             _ => {
-                let (rows, order, stamp) =
+                let mut snapshot =
                     read_queue_file(path).inspect_err(|_| self.write_guard.mark_load_error())?;
-                (Some((rows, order)), stamp)
+                crate::catalog::retain_first_by_key(&mut snapshot.items, |item| &item.uri);
+                (Some((snapshot.items, snapshot.order)), snapshot.stamp)
             }
         };
         let (baseline, written) = match snapshot {
@@ -329,7 +334,9 @@ impl QueueStore {
         let items = filter_persistable_items(queue.items().iter())?;
         // The target may differ from the file we loaded. Always validate it under its lock.
         let _lock = lock_queue(path)?;
-        let (_, _, original) = read_queue_file(path).map_err(|_| QueueStoreError::WriteBlocked)?;
+        let original = read_queue_file(path)
+            .map_err(|_| QueueStoreError::WriteBlocked)?
+            .stamp;
         write_persisted_queue(path, &items, queue.order(), original).map(|_| ())
     }
 }
@@ -341,7 +348,13 @@ impl super::Store {
     }
 }
 
-type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileStamp>);
+#[derive(Default)]
+struct ReadQueueSnapshot {
+    items: Vec<QueueItem>,
+    order: QueueOrder,
+    stamp: Option<FileStamp>,
+    needs_cleanup: bool,
+}
 
 pub(super) fn validate_persisted_bytes(bytes: &[u8]) -> Result<(), String> {
     decode_queue(bytes).map(|_| ()).map_err(|e| e.to_string())
@@ -358,11 +371,12 @@ fn read_queue_file(path: &Path) -> Result<ReadQueueSnapshot, QueueStoreError> {
     let Some((bytes, version)) = snapshot else {
         return Ok(ReadQueueSnapshot::default());
     };
-    let (items, order) = decode_queue(&bytes)?;
-    Ok((items, order, Some(version)))
+    let mut decoded = decode_queue(&bytes)?;
+    decoded.stamp = Some(version);
+    Ok(decoded)
 }
 
-fn decode_queue(bytes: &[u8]) -> Result<(Vec<QueueItem>, QueueOrder), QueueStoreError> {
+fn decode_queue(bytes: &[u8]) -> Result<ReadQueueSnapshot, QueueStoreError> {
     let persisted: PersistedQueue = bounded_json::decode(bytes, MAX_QUEUE_BYTES)?;
     if persisted.version != QUEUE_SCHEMA_VERSION {
         return Err(QueueStoreError::InvalidSchema);
@@ -371,6 +385,7 @@ fn decode_queue(bytes: &[u8]) -> Result<(Vec<QueueItem>, QueueOrder), QueueStore
         return Err(QueueStoreError::QuotaExceeded);
     }
     let mut items = Vec::with_capacity(persisted.items.len());
+    let mut needs_cleanup = false;
     for raw in persisted.items {
         if raw.uri.is_empty()
             || raw.uri.len() > MAX_URI_BYTES
@@ -378,7 +393,6 @@ fn decode_queue(bytes: &[u8]) -> Result<(Vec<QueueItem>, QueueOrder), QueueStore
             // The serializer preserves literal '%' in plain relative filenames.
             || (has_malformed_percent_escape(&raw.uri) && starts_with_known_scheme(&raw.uri))
             || has_forbidden_encoded_uri_char(&raw.uri)
-            || raw.title.chars().any(is_forbidden_export_char)
         {
             return Err(QueueStoreError::InvalidSchema);
         }
@@ -386,15 +400,26 @@ fn decode_queue(bytes: &[u8]) -> Result<(Vec<QueueItem>, QueueOrder), QueueStore
         if !is_persistable_uri(&uri) {
             return Err(QueueStoreError::InvalidSchema);
         }
-        let title = if raw.title.trim().is_empty() {
-            uri.display_name()
-        } else {
-            raw.title
-        };
+        // The common path validates controls, whitespace and the title budget
+        // in one pass. Never normalize a sibling window's baseline on read.
+        let mut title = raw.title;
+        if !is_clean_title(&title, MAX_TITLE_BYTES) {
+            if title.chars().any(is_forbidden_export_char) {
+                return Err(QueueStoreError::InvalidSchema);
+            }
+            if title.trim().is_empty() {
+                title = uri.display_name();
+            }
+            needs_cleanup = true;
+        }
         items.push(QueueItem::new(uri, title, raw.kind));
     }
-    crate::catalog::retain_first_by_key(&mut items, |item| &item.uri);
-    Ok((items, persisted.order))
+    Ok(ReadQueueSnapshot {
+        items,
+        order: persisted.order,
+        stamp: None,
+        needs_cleanup,
+    })
 }
 
 fn merge_window_edits(
@@ -730,13 +755,28 @@ mod tests {
             {"uri":"b.mp4","title":"Second","kind":"video"},
             {"uri":"a.mp4","title":"Other","kind":"audio"}
         ]});
-        let (items, _) = super::decode_queue(data.to_string().as_bytes()).unwrap();
+        let dir = TestDir::new("queue-duplicates");
+        let path = dir.join("queue.json");
+        std::fs::write(&path, data.to_string()).unwrap();
+        let (baseline, queue, synced) = QueueStore::restore_from(&path);
+        assert!(synced);
+        let items = queue.items();
+        assert_eq!(baseline.items(), items);
+        assert_eq!(QueueStore::load_from(&path).items(), items);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "First");
         assert_eq!(items[0].kind, Kind::Video);
         assert_eq!(items[1].title, "Second");
         data["items"][2]["title"] = "bad\nrow".into();
         assert!(super::validate_persisted_bytes(data.to_string().as_bytes()).is_err());
+        std::fs::write(&path, data.to_string()).unwrap();
+        let (mut blocked, empty, synced) = QueueStore::restore_from(&path);
+        assert!(!synced && blocked.is_write_blocked() && empty.is_empty());
+        assert_eq!(
+            blocked.sync_from_queue(&queue),
+            Err(QueueStoreError::WriteBlocked)
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), data.to_string());
     }
 
     #[test]

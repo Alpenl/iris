@@ -76,6 +76,20 @@ pub(super) struct StoreFlushState {
     slot: CoalescingJobSlot<u64>,
 }
 
+impl StoreFlushState {
+    pub(super) fn restore_queue(&mut self, queue: &PlayQueue, synced: bool) {
+        self.queue_sync = synced.then(|| Ok(queue.revision()));
+    }
+
+    // Reuse a known public snapshot across a change in runtime order or
+    // restoration of the public queue. Keep any pending error for the retry.
+    fn carry_queue_sync(&mut self, previous: u64, queue: &PlayQueue) {
+        if self.queue_sync == Some(Ok(previous)) {
+            self.restore_queue(queue, true);
+        }
+    }
+}
+
 impl CatalogController {
     pub fn is_store_flush_in_flight(&self) -> bool {
         self.jobs.flush.slot.is_active()
@@ -256,7 +270,9 @@ impl CatalogController {
             self.queue.invalidate_rows();
         } else if let Some((queue, cut_ins)) = self.queue_before_privacy.take() {
             self.cut_ins = cut_ins;
+            let previous = queue.revision();
             self.queue.replace(queue);
+            self.jobs.flush.carry_queue_sync(previous, &self.queue);
             // Previous / Next must not reinsert a private cut-in or playlist.
             self.queue_played.clear();
             self.queue_return = None;
@@ -287,7 +303,7 @@ impl CatalogController {
             .map_err(QueueReplaceError::Store)?;
         self.queue.replace(next);
         if !private {
-            self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
+            self.jobs.flush.restore_queue(&self.queue, true);
         }
         self.reset_queue_context();
         self.schedule_queue_rows(0, count);
@@ -302,10 +318,8 @@ impl CatalogController {
         if !self.queue.move_slot(from, to) {
             return false;
         }
-        if self.queue.order() == QueueOrder::Shuffle
-            && self.jobs.flush.queue_sync == Some(Ok(previous))
-        {
-            self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
+        if self.queue.order() == QueueOrder::Shuffle && self.queue_before_privacy.is_none() {
+            self.jobs.flush.carry_queue_sync(previous, &self.queue);
         }
         true
     }
@@ -324,7 +338,10 @@ impl CatalogController {
     /// Atomically persists pending `PlayQueue` changes to `queue.json` (fail-closed if corrupt).
     pub fn save_queue(&mut self) -> Result<bool, QueueStoreError> {
         let revision = self.queue.revision();
-        if self.queue_before_privacy.is_some() || self.jobs.flush.queue_sync == Some(Ok(revision)) {
+        if self.queue_before_privacy.is_some()
+            || (!self.queue_store.is_write_blocked()
+                && self.jobs.flush.queue_sync == Some(Ok(revision)))
+        {
             return Ok(false);
         }
         let res = self.queue_store.sync_from_queue(&self.queue);
@@ -623,14 +640,14 @@ impl CatalogController {
                 .backing_path()
                 .map(Path::to_owned)
                 .unwrap_or_else(|| dir.join(PortableProfileFile::Queue.file_name()));
-            let queue_store = QueueStore::load_from(&path);
-            let loaded_queue = queue_store.to_play_queue();
+            let (queue_store, loaded_queue, synced) = QueueStore::restore_from(&path);
             self.queue_store = queue_store;
-            self.jobs.flush.queue_sync = None;
             if self.queue_before_privacy.is_some() {
+                self.jobs.flush.restore_queue(&loaded_queue, synced);
                 self.queue_before_privacy = Some((loaded_queue, Default::default()));
             } else {
                 self.queue.replace(loaded_queue);
+                self.jobs.flush.restore_queue(&self.queue, synced);
                 self.reset_queue_context();
             }
             queue_changed = true;

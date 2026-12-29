@@ -51,8 +51,9 @@ disallowed-methods = [
     { path = "iris_core::store::Store::save_folder_skip", reason = "Use application folder preferences" },
     { path = "iris_core::store::Store::annotation_target", reason = "Use the application annotation workflow" },
     { path = "iris_core::store::AnnotationTarget::transact", reason = "Annotation transactions are background-only" },
-    { path = "iris_core::store::QueueStore::load", reason = "Use the application queue with its privacy and write protection checks" },
+    { path = "iris_core::store::QueueStore::restore_from", reason = "Use the application queue with its privacy and write protection checks" },
     { path = "iris_core::store::QueueStore::load_from", reason = "Use the application queue with its privacy and write protection checks" },
     { path = "iris_core::store::QueueStore::sync_from_queue", reason = "Use the application queue with its privacy and write protection checks" },
+    { path = "iris_core::store::QueueStore::sync_replacement", reason = "Use the application queue with its privacy and write protection checks" },
     { path = "iris_core::store::QueueStore::save_to", reason = "Use the application queue with its privacy and write protection checks" },
 ]
