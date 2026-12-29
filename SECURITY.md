@@ -23,7 +23,7 @@
 - 凭据库（macOS Keychain / Windows Credential Manager）与日志脱敏；
 - 外部输入进入 mpv 的路径（文件名、URL、插件消息）。
 
-某个插件自身的问题（例如插件代码泄露了自己的凭据），请到 [iris-plugins](https://github.com/iris-plugins) 下对应插件的仓库私下报告。
+某个插件自身的问题请通过发行者提供的私密渠道报告。可从插件详情、作者仓库或 [iris-plugins](https://github.com/iris-plugins) 核对来源。涉及 Iris 宿主或权限边界时，使用上方 Iris 私密入口。
 
 ## 支持的版本
 
@@ -35,4 +35,4 @@
 
 **Do not open a public issue, discussion or pull request.** File a private report via [Security → Report a vulnerability](https://github.com/Alpenl/iris/security/advisories/new) with the Iris version and platform, the impact (sandbox escape, privilege escalation, credential leak, package or update verification bypass) and reproduction steps. We acknowledge reports as soon as we can and publish an advisory with credit once a fix ships.
 
-In scope: the Wasm plugin sandbox and permission review, plugin package and update verification, the plugin network proxy and policy, client update signatures, the credential vault and log redaction, and how external input reaches mpv. Bugs inside a specific plugin go to that plugin's repository under [iris-plugins](https://github.com/iris-plugins). Only the latest release receives security fixes.
+Iris covers the Wasm plugin sandbox and permission review, plugin package and update verification, the plugin network proxy and policy, client update signatures, the credential vault and log redaction, and how external input reaches mpv. For issues confined to one plugin, use its publisher’s private reporting channel. Check the plugin details, author’s repository or [iris-plugins](https://github.com/iris-plugins) for the source. Report issues affecting the host or its permission boundaries privately to Iris. Only the latest release receives security fixes.

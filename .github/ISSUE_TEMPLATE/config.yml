@@ -11,4 +11,4 @@ contact_links:
     about: 还没成形的想法先在这里聊，想清楚了再开功能建议。
   - name: 插件问题与插件开发 / Plugins
     url: https://github.com/iris-plugins
-    about: 社区插件（哔哩哔哩、YouTube、主题等）的问题到对应插件仓库；插件开发讨论到 iris-plugins/.github 的 Discussions。
+    about: 单个插件的问题请到作者仓库反馈。这里可查已有插件，开发讨论见 iris-plugins/.github 的 Discussions。

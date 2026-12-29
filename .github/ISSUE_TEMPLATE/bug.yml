@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         中英文都可以。此处公开可见，请勿上传个人媒体、完整日志、账号或凭据。安全问题请按 SECURITY.md 私下报告。
-        社区插件（哔哩哔哩、YouTube、主题等）的问题请到 iris-plugins 下对应仓库反馈。
+        单个插件自身的问题请到该插件的作者仓库反馈。涉及宿主或多个插件、暂时无法判断归属的问题可在这里报告。
   - type: input
     id: version
     attributes:
