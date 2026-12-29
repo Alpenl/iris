@@ -2200,7 +2200,7 @@ impl WindowShell {
             Kind::Video => self
                 .video_preview
                 .cached_first_frame(item.uri.as_local_path()?),
-            Kind::Photo => self.catalog_ui.thumbs.get(&item.uri),
+            Kind::Photo => self.catalog_ui.thumbs.playlist_image(&item.uri),
             Kind::Audio => None,
         }
     }

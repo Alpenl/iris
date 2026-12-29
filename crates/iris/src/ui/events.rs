@@ -952,8 +952,9 @@ impl WindowShell {
     fn dispatch_thumbnail_batch(&mut self, cx: &mut Context<Self>) {
         for (job_id, uri) in self.catalog_ui.thumbs.pop_next_batch() {
             let edge = self.catalog_ui.thumbs.decode_edge(&uri);
+            let cached = self.catalog_ui.thumbs.preview_to_check(&uri);
             let task = cx.background_executor().spawn(async move {
-                let (version, decoded) = decode_thumbnail(&uri, |version| {
+                let (version, decoded) = decode_thumbnail(&uri, cached, |version| {
                     platform::decode_thumbnail_uri(&uri, edge, version)
                 });
                 (uri, version, decoded)

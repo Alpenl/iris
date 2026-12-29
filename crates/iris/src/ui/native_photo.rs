@@ -20,6 +20,7 @@ use iris_core::player::Prepared;
 
 use super::WindowShell;
 use super::photo_controls::{PhotoPeek, Reference};
+use super::state::ThumbnailResult;
 use crate::platform::{self, PhotoPixels};
 use crate::video::PhotoPlane;
 use iris_core::photo::{FileVersion, is_preview_format};
@@ -38,9 +39,15 @@ fn backing_version(uri: &MediaUri) -> Option<FileVersion> {
 // version once, keeping the worker slot bounded even during continuous edits.
 pub(super) fn decode_thumbnail(
     uri: &MediaUri,
+    cached: Option<ThumbnailResult>,
     mut decode: impl FnMut(Option<&FileVersion>) -> Option<Arc<gpui::RenderImage>>,
-) -> (Option<FileVersion>, Option<Arc<gpui::RenderImage>>) {
+) -> ThumbnailResult {
     let mut version = backing_version(uri);
+    if let Some((previous, image)) = cached
+        && previous == version
+    {
+        return (version, image);
+    }
     for _ in 0..2 {
         let image = decode(version.as_ref());
         let current = backing_version(uri);

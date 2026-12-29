@@ -108,7 +108,7 @@ fn thumbnail_retries_a_replacement_once_without_publishing_changed_pixels() {
     let uri = MediaUri::Local(path.clone());
     for edits in 0..=2 {
         let mut attempts = 0;
-        let (version, decoded) = decode_thumbnail(&uri, |current| {
+        let (version, decoded) = decode_thumbnail(&uri, None, |current| {
             assert_eq!(current, backing_version(&uri).as_ref());
             let image = platform::decode_thumbnail_uri(&uri, 240, current);
             attempts += 1;
@@ -123,7 +123,7 @@ fn thumbnail_retries_a_replacement_once_without_publishing_changed_pixels() {
     }
     let mut failures = 0;
     assert!(
-        decode_thumbnail(&uri, |_| {
+        decode_thumbnail(&uri, None, |_| {
             failures += 1;
             None
         })
@@ -131,6 +131,56 @@ fn thumbnail_retries_a_replacement_once_without_publishing_changed_pixels() {
         .is_none()
     );
     assert_eq!(failures, 1);
+}
+
+#[test]
+fn refocusing_a_playlist_photo_reuses_only_the_current_file_version() {
+    let album = Album::new("playlist-recheck");
+    let path = album.add("photo.png", 1);
+    let uri = MediaUri::Local(path.clone());
+    let other = MediaUri::Local(album.add("another.png", 3));
+    let mut thumbs = crate::ui::state::ThumbCache::default();
+    let mut focus = |expected_decodes| {
+        thumbs.focus_playlist(Some(other.clone()));
+        thumbs.focus_playlist(Some(uri.clone()));
+        assert!(thumbs.playlist_loading(&uri));
+        assert!(thumbs.playlist_image(&uri).is_none());
+        let (id, target) = thumbs.pop_next_batch().pop().unwrap();
+        assert_eq!(target, uri);
+        assert_eq!(thumbs.decode_edge(&uri), 240);
+        let mut decodes = 0;
+        let (version, image) = decode_thumbnail(&uri, thumbs.preview_to_check(&uri), |current| {
+            decodes += 1;
+            platform::decode_thumbnail_uri(&uri, 240, current)
+        });
+        assert_eq!(version, backing_version(&uri));
+        assert_eq!(decodes, expected_decodes);
+        assert!(thumbs.finish(id, target, version, image));
+        thumbs.focus_playlist(Some(uri.clone()));
+        assert!(!thumbs.playlist_loading(&uri));
+        assert!(thumbs.pop_next_batch().is_empty());
+        (thumbs.image_revision(), thumbs.playlist_image(&uri))
+    };
+
+    let (rev, first) = focus(1);
+    let first = first.unwrap();
+    let (same_rev, same) = focus(0);
+    assert_eq!(rev, same_rev);
+    assert!(Arc::ptr_eq(&first, &same.unwrap()));
+    album.replace(&path);
+    let (new_rev, replacement) = focus(1);
+    assert_ne!(rev, new_rev);
+    assert!(!Arc::ptr_eq(&first, &replacement.unwrap()));
+
+    // A failed decode is also scoped to one file version.
+    fs::write(&path, b"broken").unwrap();
+    assert!(focus(1).1.is_none());
+    assert!(focus(0).1.is_none());
+    fs::remove_file(&path).unwrap();
+    assert!(focus(1).1.is_none());
+    assert!(focus(0).1.is_none());
+    album.add("photo.png", 4);
+    assert!(focus(1).1.is_some());
 }
 
 #[test]
