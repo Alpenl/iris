@@ -1,6 +1,6 @@
-use super::{Error, Frame, Shared, Update};
+use super::{Error, Shared, Update, renderer::Renderer};
 use iris_core::{AudioTrack, Command, LoadId, State};
-use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value, render::SoftwareRenderer};
+use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value};
 use std::{
     path::Path,
     sync::{Arc, atomic::Ordering, mpsc::Receiver},
@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(test, target_os = "macos"))]
+mod macos_test;
 mod transport;
 use transport::Receipts;
 
@@ -159,13 +161,13 @@ impl Observed {
         }
     }
 
-    fn size(&self) -> Option<(u32, u32)> {
+    fn size(&self, (max_w, max_h): (u32, u32)) -> Option<(u32, u32)> {
         if !self.loaded || self.width <= 0 || self.height <= 0 {
             return None;
         }
-        // Bound software upload cost independently of decoded size and aspect.
+        // Bound presentation cost independently of decoded size and aspect.
         let (w, h) = (self.width as f64, self.height as f64);
-        let scale = 1.0_f64.min(1280.0 / w).min(720.0 / h);
+        let scale = 1.0_f64.min(f64::from(max_w) / w).min(f64::from(max_h) / h);
         Some((
             (w * scale).round().max(1.) as u32,
             (h * scale).round().max(1.) as u32,
@@ -206,16 +208,12 @@ pub(super) fn run(
         return Ok(());
     }
     // Drop order matters: detach the renderer and its callback before the client.
-    let mut renderer =
-        SoftwareRenderer::new(RenderHandle::new(Arc::clone(&client))).map_err(|_| Error::Render)?;
-    let pump = thread::current();
-    renderer.set_update_callback(move || pump.unpark());
+    let mut renderer = Renderer::new(RenderHandle::new(Arc::clone(&client)), shared.output)?;
+    let limit = renderer.limit();
     if shared.stop.is_cancelled() {
         return Ok(());
     }
-    client
-        .command_with_reply(1, &["loadfile", path, "replace"])
-        .map_err(|_| Error::Open)?;
+    renderer.load(&client, path)?;
     let mut deadline = Instant::now() + Duration::from_secs(15);
     let mut current = Observed::default();
     current.state.volume = volume;
@@ -223,7 +221,7 @@ pub(super) fn run(
     let mut was_visible = false;
     while !shared.stop.is_cancelled() {
         let before = (current.ready(), current.state);
-        let old_size = current.size();
+        let old_size = current.size(limit);
         let mut rejected = None;
         while let Some(event) = client.wait_event(0.0) {
             if shared.stop.is_cancelled() {
@@ -247,25 +245,13 @@ pub(super) fn run(
                 Error::Open
             });
         }
-        let update = renderer.update();
-        let size = current.size();
-        let frame = if let Some((width, height)) = size
-            && visible
-            && (update || !was_visible || size != old_size)
-        {
-            let bgra = renderer.render(width, height).map_err(|_| Error::Render)?;
-            current.has_frame = true;
-            Some(Frame {
-                width,
-                height,
-                bgra,
-            })
-        } else {
-            if update {
-                renderer.skip_frame().map_err(|_| Error::Render)?;
-            }
-            None
-        };
+        let size = current.size(limit);
+        let frame = renderer.present(
+            size.filter(|_| visible),
+            !was_visible || size != old_size,
+            Instant::now(),
+        )?;
+        current.has_frame |= frame.is_some();
         was_visible = visible;
         if current.ready()
             && (frame.is_some() || rejected.is_some() || before != (true, current.state))
@@ -281,7 +267,14 @@ pub(super) fn run(
         // Both callbacks and the command sender unpark this one worker.
         // Retain an opening deadline even when no event arrives.
         if rejected.is_none() {
-            thread::park_timeout(receipts.idle_wait());
+            // A paused image can become writable without another media event.
+            // Don't delay a concurrent audio reconfiguration waiting for it.
+            let idle = receipts.idle_wait();
+            thread::park_timeout(if renderer.pending() {
+                idle.min(Duration::from_millis(16))
+            } else {
+                idle
+            });
         }
     }
     Ok(())
@@ -365,12 +358,12 @@ mod tests {
             loaded: true,
             ..Observed::default()
         };
-        assert_eq!(input.size(), None);
+        assert_eq!(input.size((1280, 720)), None);
         input.width = i64::MAX;
         input.height = i64::MAX;
-        assert_eq!(input.size(), Some((720, 720)));
+        assert_eq!(input.size((1280, 720)), Some((720, 720)));
         input.height = 1;
-        assert_eq!(input.size(), Some((1280, 1)));
+        assert_eq!(input.size((1280, 720)), Some((1280, 1)));
         input.property("duration", Value::Double(f64::INFINITY));
         input.property("time-pos", Value::Double(f64::NAN));
         assert_eq!(input.state, State::default());

@@ -45,7 +45,13 @@ struct Clip(PathBuf);
 
 impl Clip {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("iris-mpv-sw-{}.y4m", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "iris-mpv-{}-{}.y4m",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut file = fs::File::create_new(&path).unwrap();
         let clip = Self(path);
         file.write_all(b"YUV4MPEG2 W64 H32 F10:1 Ip A1:1 C420jpeg\n")
@@ -186,4 +192,135 @@ fn hidden_surface_skips_then_cancels_with_an_outstanding_frame() -> Result<()> {
         skipped = loaded;
     }
     panic!("no pending frame after hiding the surface (loaded={loaded}, skipped={skipped})");
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use iris_mpv::render::{MacRenderer, SurfaceFrame};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    // CPU readback is for this test only. The program uses the surface directly.
+    #[link(name = "IOSurface", kind = "framework")]
+    unsafe extern "C" {
+        fn IOSurfaceLock(surface: *mut c_void, flags: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceUnlock(surface: *mut c_void, flags: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *const u8;
+        fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
+        fn IOSurfaceGetWidth(surface: *mut c_void) -> usize;
+        fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
+        fn IOSurfaceIncrementUseCount(surface: *mut c_void);
+        fn IOSurfaceDecrementUseCount(surface: *mut c_void);
+    }
+
+    fn colors(frame: &SurfaceFrame) -> [[u8; 4]; 2] {
+        let ptr = frame.as_ptr();
+        // SAFETY: The lease keeps the 65×32 BGRA surface alive and excludes
+        // reuse. Read the two pixels inside their actual row pitch while locked.
+        unsafe {
+            assert_eq!(IOSurfaceGetWidth(ptr), 65);
+            assert_eq!(IOSurfaceGetHeight(ptr), 32);
+            let stride = IOSurfaceGetBytesPerRow(ptr);
+            assert!(stride >= 65 * 4);
+            assert_eq!(IOSurfaceLock(ptr, 1, ptr::null_mut()), 0);
+            let base = IOSurfaceGetBaseAddress(ptr);
+            assert!(!base.is_null());
+            let samples = [8, 24].map(|y| base.add(y * stride + 32 * 4).cast::<[u8; 4]>().read());
+            assert_eq!(IOSurfaceUnlock(ptr, 1, ptr::null_mut()), 0);
+            samples
+        }
+    }
+
+    #[test]
+    fn mac_surface_or_software_if_acceleration_unavailable() -> Result<()> {
+        let mpv = player()?;
+        let weak = Arc::downgrade(&mpv);
+        let handle = RenderHandle::new(Arc::clone(&mpv));
+        let mut renderer = match MacRenderer::new(handle.clone()) {
+            Ok(renderer) => renderer,
+            Err(err) if std::env::var_os("IRIS_TEST_REQUIRE_SURFACE").is_none() => {
+                eprintln!("No accelerated surface ({err}), checking the software fallback");
+                let mut software = SoftwareRenderer::new(handle)?;
+                assert_eq!(software.render(65, 32)?.len(), 65 * 32 * 4);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        drop(handle);
+        assert!(renderer.render(0, 32).is_err());
+        assert!(renderer.render(4097, 1).is_err());
+        assert!(renderer.render(3840, 2161).is_err());
+        let (signal, updates) = mpsc::sync_channel(1);
+        renderer.set_update_callback(move || {
+            let _ = signal.try_send(());
+        });
+        let clip = Clip::new();
+        mpv.command_async(&["loadfile", clip.0.to_str().unwrap(), "replace"])?;
+        let mut saved = None;
+        let deadline = Instant::now() + Duration::from_secs(7);
+        let red = |[b, g, r, a]: [u8; 4]| r > 200 && g < 50 && b < 50 && a == 255;
+        let blue = |[b, g, r, a]: [u8; 4]| b > 200 && g < 50 && r < 50 && a == 255;
+        let mut drew = 0;
+        while Instant::now() < deadline {
+            while let Some(event) = mpv.wait_event(0.0) {
+                assert!(!matches!(
+                    event,
+                    Event::EndFile {
+                        reason: EndReason::Error,
+                        ..
+                    }
+                ));
+            }
+            if updates.recv_timeout(Duration::from_millis(30)).is_err() || !renderer.update() {
+                continue;
+            }
+            let frame = renderer.render(65, 32)?.expect("free slot");
+            drew += 1;
+            let [top, bottom] = colors(&frame);
+            if saved.is_none() && red(top) && blue(bottom) {
+                saved = Some(frame);
+                mpv.set_property_string_async("pause", "no")?;
+            } else if saved.is_some() && blue(top) && red(bottom) {
+                // Two occupied slots. Retain two more without consuming them.
+                let pending = renderer.render(65, 32)?.expect("third surface");
+                let last = renderer.render(65, 32)?.expect("fourth surface");
+                assert!(renderer.render(65, 32)?.is_none(), "must not grow the pool");
+                let in_use = pending.as_ptr();
+                // SAFETY: The pool retains this target throughout the two calls.
+                // Model a lease held by a compositor outside our own process.
+                unsafe { IOSurfaceIncrementUseCount(in_use) };
+                drop(pending);
+                assert!(renderer.render(65, 32)?.is_none());
+                unsafe { IOSurfaceDecrementUseCount(in_use) };
+                let reused = renderer.render(65, 32)?.expect("released slot");
+                assert_eq!(reused.as_ptr(), in_use);
+                drop(reused);
+                let resized = renderer.render(320, 180)?.expect("reallocated slot");
+                // SAFETY: The resized lease keeps this IOSurface alive.
+                unsafe {
+                    assert_eq!(IOSurfaceGetWidth(resized.as_ptr()), 320);
+                    assert_eq!(IOSurfaceGetHeight(resized.as_ptr()), 180);
+                }
+                assert!(renderer.render(320, 180)?.is_none());
+                drop((last, resized, frame));
+                drop(renderer);
+                drop(mpv);
+                assert!(weak.upgrade().is_none());
+                let [top, bottom] = colors(saved.as_ref().unwrap());
+                assert!(
+                    red(top) && blue(bottom),
+                    "leased frame overwritten during playback"
+                );
+                eprintln!(
+                    "Verified native GL pixels, orientation, {drew} draws, backpressure, reuse and release"
+                );
+                return Ok(());
+            }
+        }
+        panic!(
+            "missing native red/blue frames (first={}, draws={drew})",
+            saved.is_some()
+        );
+    }
 }

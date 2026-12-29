@@ -13,6 +13,11 @@ use std::sync::Arc;
 
 use crate::{Error, Mpv, Result, check, sys};
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{MacRenderer, SurfaceFrame};
+
 mod software;
 pub use software::SoftwareRenderer;
 

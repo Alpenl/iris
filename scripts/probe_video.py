@@ -26,16 +26,28 @@ def make_clip(path: Path) -> None:
     subprocess.run(command, check=True, timeout=30, stdout=subprocess.DEVNULL)
 
 
-def validate(returncode: int, output: str, diagnostics: str, profile: Path) -> None:
+def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode: str | None = None) -> None:
     if returncode or "iris-probe failed:" in diagnostics or "iris-next-dev:" in diagnostics:
         raise RuntimeError(f"video probe failed (exit {returncode})")
     if any(profile.glob("iris-next-dev-*")):
         raise RuntimeError("unreleased temporary profile")
     rows = [row.removeprefix("iris-probe: ") for row in output.splitlines()
             if row.startswith("iris-probe: ") and not row.startswith("iris-probe: tick ")]
-    expected = ["created", "red", "AXButton pressed", "paused once", "volume 37",
+    outputs = [row for row in rows if row.startswith("output ")]
+    if mode is None:
+        if outputs not in (["output iosurface"] * 2, ["output software"] * 2):
+            raise RuntimeError("unexpected or inconsistent video backend")
+    elif mode == "loss":
+        if outputs != ["output iosurface", "output software"]:
+            raise RuntimeError("missing native-to-software recovery")
+    elif mode not in ("iosurface", "software") or outputs != ["output " + mode] * 2:
+        raise RuntimeError("wrong video backend")
+    expected = ["created", "red", outputs[0], "AXButton pressed", "paused once", "volume 37",
                 "overlay", "native composition committed", "blue", "keyboard resumed once",
-                "cancel restored focus", "reopened", "delayed release", "shutdown finished"]
+                "cancel restored focus"]
+    if mode == "loss":
+        expected.append("injected surface loss")
+    expected += ["reopened", outputs[1], "delayed release", "shutdown finished"]
     if len(rows) != len(expected):
         raise RuntimeError("missing or duplicated window evidence")
     for name, row in zip(expected, rows, strict=True):
@@ -55,7 +67,7 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path) -> N
             raise RuntimeError(f"expected {name}")
 
 
-def run(binary: Path) -> None:
+def run(binary: Path, mode: str | None = None) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("the native window probe currently requires macOS 14.4+ and a visible desktop")
     binary = binary.resolve(strict=True)
@@ -65,6 +77,8 @@ def run(binary: Path) -> None:
         make_clip(clip)
         env = {key: os.environ[key] for key in ("LANG", "PATH", "LC_ALL", "SHELL", "USER") if key in os.environ}
         env.update(TMPDIR=str(home) + "/", HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+        if mode in ("software", "loss"):
+            env["IRIS_PROBE_OUTPUT"] = mode
         started = time.monotonic()
         result = subprocess.run([binary, "--probe-video", clip], cwd=home, env=env, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=35)
@@ -72,14 +86,22 @@ def run(binary: Path) -> None:
         for line in (result.stdout + "\n" + result.stderr).splitlines():
             if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):
                 print(line)
-        validate(result.returncode, result.stdout, result.stderr, home)
+        validate(result.returncode, result.stdout, result.stderr, home, mode)
         print(f"Verified macOS synthetic H.264 window and cleanup in {elapsed:.2f}s")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True, help="Iris built with --features devtools")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--require-surface", dest="mode", action="store_const", const="iosurface",
+                       help="Fail unless both opens actually present a native surface")
+    modes.add_argument("--require-software", dest="mode", action="store_const", const="software",
+                       help="Detach the native endpoint before playback and verify both software frames")
+    modes.add_argument("--simulate-surface-loss", dest="mode", action="store_const", const="loss",
+                       help="Inject a lost endpoint after playback and reopen in software")
+    args = parser.parse_args()
     try:
-        run(parser.parse_args().bin)
+        run(args.bin, args.mode)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

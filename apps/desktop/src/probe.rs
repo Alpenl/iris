@@ -16,6 +16,21 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+pub(crate) fn simulate(mode: &str) -> bool {
+    std::env::var_os("IRIS_PROBE_OUTPUT").as_deref() == Some(std::ffi::OsStr::new(mode))
+}
+
+fn record_output(view: &Desktop) {
+    println!(
+        "iris-probe: output {}",
+        if view.frame.is_some() {
+            "software"
+        } else {
+            "iosurface"
+        }
+    );
+}
+
 pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, file: PathBuf) {
     println!("iris-probe: created");
     Probe {
@@ -116,7 +131,7 @@ impl Probe {
                 "iris-probe: tick {} {phase:?} {} {} visible={} ax={}",
                 self.tick,
                 state.position.as_millis(),
-                view.frame.is_some(),
+                view.has_frame(),
                 window.is_visible(),
                 window.is_a11y_active()
             );
@@ -130,7 +145,7 @@ impl Probe {
         match self.stage {
             Stage::Red
                 if phase == Phase::Playing
-                    && view.frame.is_some()
+                    && view.has_frame()
                     && state.position >= Duration::from_millis(100) =>
             {
                 if let Some([r, g, b]) = self.color(window)? {
@@ -138,6 +153,7 @@ impl Probe {
                         return Err("expected red in composited window");
                     }
                     println!("iris-probe: red {r} {g} {b}");
+                    record_output(view);
                     self.stage = Stage::NativeButton;
                 }
             }
@@ -175,7 +191,7 @@ impl Probe {
                 send_key("cmd-g", window, cx)?;
                 self.stage = Stage::Overlay;
             }
-            Stage::Overlay if window.bounds().size.width <= px(725.) => {
+            Stage::Overlay if (px(715.)..=px(725.)).contains(&window.bounds().size.width) => {
                 if !macos_probe::input(window)? {
                     window.refresh();
                     return Ok(false);
@@ -290,17 +306,29 @@ impl Probe {
                     return Err("cancel moved playback or lost focus");
                 }
                 println!("iris-probe: cancel restored focus");
+                if simulate("loss") {
+                    self.root
+                        .update(cx, |view, cx| view.surface_lost(window, cx));
+                    let failed = self.root.read(cx);
+                    if failed.player.phase() != Phase::Failed
+                        || failed.has_frame()
+                        || !failed.open_focus.is_focused(window)
+                    {
+                        return Err("lost surface did not retire playback and return focus");
+                    }
+                    println!("iris-probe: injected surface loss");
+                }
                 self.root
                     .update(cx, |view, cx| view.open(self.file.clone(), window, cx));
                 let next = self.root.read(cx);
-                if next.player.phase() != Phase::Opening || next.frame.is_some() {
+                if next.player.phase() != Phase::Opening || next.has_frame() {
                     return Err("new load retained a stale frame");
                 }
                 self.stage = Stage::Restarted;
             }
             Stage::Restarted
                 if phase == Phase::Playing
-                    && view.frame.is_some()
+                    && view.has_frame()
                     && state.position > Duration::from_millis(120) =>
             {
                 if state.volume != 37 || state.position >= Duration::from_secs(5) {
@@ -311,6 +339,7 @@ impl Probe {
                         return Err("reopened window did not return to red");
                     }
                     println!("iris-probe: reopened {r} {g} {b}");
+                    record_output(view);
                     return Ok(true);
                 }
             }

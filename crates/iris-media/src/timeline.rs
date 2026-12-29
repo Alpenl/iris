@@ -36,11 +36,11 @@ fn frame_at(u: &Update, millis: u64, luma: u8) -> bool {
         return false;
     }
     // Sample away from the subtitle. Limited-range YUV is converted to BGRA.
-    u.frame.as_ref().is_some_and(|f| {
-        f.bgra
-            .get(..3)
-            .is_some_and(|rgb| rgb.iter().all(|&v| v.abs_diff(luma) < 10))
-    })
+    let Some(super::Frame::Bgra { bgra, .. }) = &u.frame else {
+        return false;
+    };
+    bgra.get(..3)
+        .is_some_and(|rgb| rgb.iter().all(|&v| v.abs_diff(luma) < 10))
 }
 
 #[test]

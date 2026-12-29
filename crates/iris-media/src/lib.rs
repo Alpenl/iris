@@ -14,16 +14,31 @@ use std::{
     thread::JoinHandle,
 };
 
+mod renderer;
 #[cfg(test)]
 mod timeline;
 mod worker;
 
+#[cfg(target_os = "macos")]
+pub use iris_mpv::render::SurfaceFrame;
+
+#[derive(Debug, Clone, Copy)]
+pub enum VideoOutput {
+    Software,
+    #[cfg(target_os = "macos")]
+    PreferSurface,
+}
+
 #[derive(Debug)]
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
+pub enum Frame {
     /// Packed BGRA for GPUI's single-frame image upload.
-    pub bgra: Vec<u8>,
+    Bgra {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    },
+    #[cfg(target_os = "macos")]
+    Surface(SurfaceFrame),
 }
 
 #[derive(Debug)]
@@ -39,6 +54,8 @@ pub enum Error {
     Open,
     Decoder,
     Render,
+    #[cfg(target_os = "macos")]
+    Surface,
     Busy,
     Closed,
     Worker,
@@ -47,6 +64,7 @@ pub enum Error {
 type Delivery = Result<Update, Error>;
 
 struct Shared {
+    output: VideoOutput,
     latest: Mutex<Option<Delivery>>,
     stop: CancelToken,
     visible: AtomicBool,
@@ -87,10 +105,23 @@ impl Playback {
         volume: u8,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
+        Self::start_with_output(id, path, volume, VideoOutput::Software, notify)
+    }
+
+    /// As with `start`, notifications may only post a wakeup. Native presentation
+    /// is optional. A client selecting it must also accept software frames.
+    pub fn start_with_output(
+        id: LoadId,
+        path: PathBuf,
+        volume: u8,
+        output: VideoOutput,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self, Error> {
         if !path.is_absolute() || path.to_str().is_none() {
             return Err(Error::Open);
         }
         let shared = Arc::new(Shared {
+            output,
             latest: Mutex::new(None),
             stop: CancelToken::new(),
             visible: AtomicBool::new(true),

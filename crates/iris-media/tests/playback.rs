@@ -27,10 +27,20 @@ fn clip() -> tempfile::TempDir {
 }
 
 fn color(frame: &Frame) -> [u8; 4] {
-    assert_eq!((frame.width, frame.height), (80, 48));
-    assert_eq!(frame.bgra.len(), 80 * 48 * 4);
-    let center = 4 * (80 * 24 + 40);
-    frame.bgra[center..center + 4].try_into().unwrap()
+    match frame {
+        Frame::Bgra {
+            width,
+            height,
+            bgra,
+        } => {
+            assert_eq!((*width, *height), (80, 48));
+            assert_eq!(bgra.len(), 80 * 48 * 4);
+            let center = 4 * (80 * 24 + 40);
+            bgra[center..center + 4].try_into().unwrap()
+        }
+        #[cfg(target_os = "macos")]
+        Frame::Surface(_) => panic!("software request returned native frame"),
+    }
 }
 
 fn wait_for(

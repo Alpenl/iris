@@ -6,6 +6,9 @@ pub(crate) mod macos_probe;
 #[cfg(all(feature = "devtools", target_os = "macos"))]
 pub(crate) mod macos_sample;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_surface;
+
 use gpui::{Application, TitlebarOptions, WindowOptions, point, px, size};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::rc::Rc;

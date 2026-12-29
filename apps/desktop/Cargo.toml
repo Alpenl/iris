@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-devtools = ["dep:objc", "dep:raw-window-handle", "dep:block2"]
+devtools = ["dep:raw-window-handle", "dep:block2"]
 
 [dependencies]
 iris-app = { path = "../../crates/iris-app" }
@@ -23,7 +23,7 @@ unicode-segmentation = "1.14"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos = { workspace = true, features = ["font-kit", "runtime_shaders"] }
 raw-window-handle = { version = "0.6", optional = true }
-objc = { version = "0.2", optional = true }
+objc = "0.2"
 block2 = { version = "0.6.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

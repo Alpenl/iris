@@ -17,11 +17,23 @@ def sample(*rows):
 class VideoProbeTests(unittest.TestCase):
     def test_evidence_is_ordered_complete_and_checks_real_colors_and_teardown(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        rows = ["created", "red 253 46 0", "AXButton pressed", "paused once", "volume 37",
+        rows = ["created", "red 253 46 0", "output iosurface", "AXButton pressed", "paused once", "volume 37",
                 "overlay 16 17 19", "native composition committed", "blue 2 0 255", "keyboard resumed once",
-                "cancel restored focus", "reopened 253 46 0", "delayed release", "shutdown finished"]
+                "cancel restored focus", "reopened 253 46 0", "output iosurface", "delayed release", "shutdown finished"]
         good = sample(*rows)
         probe_video.validate(0, good, "", root)
+        software = good.replace("output iosurface", "output software")
+        split = rows.index("reopened 253 46 0")
+        loss = sample(*rows[:split], "injected surface loss", rows[split], "output software", *rows[split+2:])
+        probe_video.validate(0, good, "", root, "iosurface")
+        probe_video.validate(0, software, "", root, "software")
+        probe_video.validate(0, loss, "", root, "loss")
+        for log, mode in [(good, "software"), (software, "iosurface"), (good, "loss"),
+                          (good.replace("iosurface", "unknown"), None), (loss, None),
+                          (good.replace("iosurface", "software", 1), "iosurface"),
+                          (loss.replace("output software", "output iosurface"), "loss")]:
+            with self.subTest(mode=mode), self.assertRaises(RuntimeError):
+                probe_video.validate(0, log, "", root, mode)
         for index, row in enumerate(rows):
             for mutated in [rows[:index] + rows[index + 1:], rows[:index] + [row] + rows[index:]]:
                 with self.subTest(row=row), self.assertRaises(RuntimeError):

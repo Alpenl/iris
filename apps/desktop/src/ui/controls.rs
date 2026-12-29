@@ -361,7 +361,18 @@ impl Render for Desktop {
             .bg(rgb(0x000000))
             .when_some(self.frame.clone(), |v, image| {
                 v.child(img(image).size_full().object_fit(ObjectFit::Contain))
-            })
+            });
+        #[cfg(target_os = "macos")]
+        let stage = stage.when_some(
+            self.surface.as_ref().and_then(|s| s.visible()),
+            |v, native| {
+                // This is presentation only. Keep clicks, scrolling and keyboard
+                // focus in GPUI, including when the time editor covers the video.
+                v.child(native.clone())
+                    .child(div().absolute().size_full().occlude())
+            },
+        );
+        let stage = stage
             .when(phase == Phase::Opening, |v| v.child("正在打开…"))
             .when_some(self.message, |v, message| {
                 v.child(
