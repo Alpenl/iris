@@ -240,6 +240,14 @@ pub(crate) fn snapshot_window(
     reply(path, windows::snapshot_window(window, path));
 }
 
+#[cfg(any(debug_assertions, feature = "devtools"))]
+pub(crate) fn snapshot_for_control(window: &gpui::Window, path: &str) {
+    snapshot_window(window, Path::new(path), |path, result| match result {
+        Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
+        Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
+    })
+}
+
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;

@@ -54,6 +54,7 @@ class Clip:
             state = dict(window_id=1 + (self.finished and self.fault == "wrong window"),
                          committed_generation=1 + (self.opened and self.fault != "old load")
                          + (self.finished and self.fault == "reopened"),
+                         queue_rows={str(i): dict(x=20, y=80 + 34 * i, w=200, h=34) for i in range(2)},
                          photo_native=False, media_ready=not (self.finished and self.fault == "loading"))
             return 0, prefix + json.dumps(state)
         if self.command == "state":
@@ -92,7 +93,7 @@ class PlaylistEndTests(unittest.TestCase):
         clip = Clip(directory / expected[-1], queue, fault)
         with patch.dict(check_end.__globals__, time=clip):
             report = check_end(clip, 100, clip.path, queue, expected)
-        self.assertEqual(clip.commands.count("double-click 100 256"), 1)
+        self.assertEqual(clip.commands.count("double-click 100 131"), 1)
         self.assertEqual(clip.commands.count("mpv set pause yes"), 1)
         self.assertEqual(clip.commands.count("mpv set pause no"), 1)
         self.assertEqual(sum(c.startswith("mpv seek ") for c in clip.commands), 1)

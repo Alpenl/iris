@@ -23,7 +23,7 @@ use super::kit::{
     form::{chip_button, toggle},
     hstack, stable_element_id, text_label, tip, vstack,
 };
-use super::state::ScrollbarTarget;
+use super::state::{GallerySelection, ScrollbarTarget};
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
@@ -61,16 +61,7 @@ enum GalleryMenu {
     Sort,
 }
 
-/// Keep a menu bound to the exact card and the file its thumbnail represents.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Selection {
-    revision: u64,
-    index: usize,
-    pub(super) uri: MediaUri,
-    version: Option<FileVersion>,
-}
-
-impl Selection {
+impl GallerySelection {
     pub(super) fn local_file(&self) -> Option<(PathBuf, FileVersion)> {
         let MediaUri::Local(path) = &self.uri else {
             return None;
@@ -218,13 +209,13 @@ impl Gallery {
 }
 
 impl WindowShell {
-    pub(super) fn gallery_selection(&self) -> Option<Selection> {
+    pub(super) fn gallery_selection(&self) -> Option<GallerySelection> {
         if !self.gallery_open() {
             return None;
         }
         let grid = &self.catalog_ui.gallery;
         let uri = grid.uris.get(grid.cursor)?;
-        Some(Selection {
+        Some(GallerySelection {
             revision: grid.revision,
             index: grid.cursor,
             uri: uri.clone(),
@@ -1146,14 +1137,14 @@ mod tests {
 
     #[test]
     fn file_actions_require_the_same_thumbnail_file_version_and_card() {
-        use super::Selection;
+        use super::GallerySelection;
         use iris_core::photo::{FileVersion, transfer::LocalPhoto};
 
         let dir = std::env::temp_dir().join(format!("iris-grid-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.canonicalize().unwrap().join("selected.png");
         std::fs::write(&path, b"sample").unwrap();
-        let mut selected = Selection {
+        let mut selected = GallerySelection {
             revision: 1,
             index: 2,
             uri: MediaUri::from(path.clone()),
@@ -1165,14 +1156,14 @@ mod tests {
         assert_eq!(original, path);
         assert_ne!(
             selected,
-            Selection {
+            GallerySelection {
                 index: 3,
                 ..selected.clone()
             }
         );
         assert_ne!(
             selected,
-            Selection {
+            GallerySelection {
                 revision: 2,
                 ..selected.clone()
             }
@@ -1181,7 +1172,7 @@ mod tests {
         assert!(LocalPhoto::capture(original, Some(&version)).is_err());
         assert_ne!(
             selected,
-            Selection {
+            GallerySelection {
                 version: FileVersion::read(&path),
                 ..selected.clone()
             }

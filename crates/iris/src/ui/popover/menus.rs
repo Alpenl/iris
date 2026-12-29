@@ -14,12 +14,13 @@ use super::{MenuNode, PopoverAction};
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
-use crate::ui::controls::{playback_mode_icon, speed_label};
+use crate::ui::controls::playback_mode_icon;
 use crate::ui::kit::form::StepAvailability;
 use crate::ui::kit::{IconSize, ellipsis_text, icon, tip};
 use crate::ui::plugin_ui::overlay::resolve_overlay_color;
 use crate::ui::plugin_ui::plugin_icon_svg;
 use crate::ui::state::PopoverKind;
+use crate::ui::strings::chrome::speed_label;
 use crate::ui::strings::settings::media::on_eof_label;
 use crate::ui::views::model_listener;
 

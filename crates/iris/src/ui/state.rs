@@ -108,10 +108,19 @@ impl DirectoryPopup {
     }
 }
 
+/// Keep a menu bound to the exact card and the file its thumbnail represents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GallerySelection {
+    pub(super) revision: u64,
+    pub(super) index: usize,
+    pub(super) uri: MediaUri,
+    pub(super) version: Option<FileVersion>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum ContextTarget {
     Viewport,
-    Gallery(super::photo_gallery::Selection),
+    Gallery(GallerySelection),
     Playlist(iris_app::sidebar_pages::PlaylistRowKey),
     PluginSource {
         plugin_id: String,

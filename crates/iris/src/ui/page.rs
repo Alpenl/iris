@@ -3,27 +3,18 @@
 use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
 
 use super::{
-    WindowShell, info,
+    WindowShell,
+    chrome::geometry::{NOTE_COLUMN_W, NOTE_NARROW_W, note_width},
+    info,
     kit::{IconSize, ellipsis_text, hstack, icon, vstack},
     plugin_ui::panels::{self, page::Column},
     viewport,
 };
 use crate::{assets::Icon, theme::ThemeTokens};
 
-const COLUMN_W: f32 = 260.;
-pub(super) const NARROW_W: f32 = 720.;
 const NARROW_PICTURE: (f32, f32) = (284., 160.);
 const PAD: f32 = 14.;
 const CAPTION_LINE: f32 = 21.;
-
-/// The editor and its overlays share the area left after placing the media column.
-pub(super) fn note_width(window_width: f32, has_media_column: bool) -> f32 {
-    if has_media_column && window_width >= NARROW_W {
-        window_width - COLUMN_W
-    } else {
-        window_width
-    }
-}
 
 /// The page with its media column, or `None` when no panel is expanded.
 pub(in crate::ui) fn render(
@@ -36,14 +27,17 @@ pub(in crate::ui) fn render(
     }
     let t = ThemeTokens::of(cx);
     let win_w = f32::from(window.viewport_size().width);
-    let narrow = win_w < NARROW_W;
+    let narrow = win_w < NOTE_NARROW_W;
     let column = model.read(cx).page_column();
     // Built first because the viewport needs the mutable context.
     let picture = column.is_some_and(|c| c.picture).then(|| {
         let (w, h) = if narrow {
             NARROW_PICTURE
         } else {
-            (COLUMN_W - 1., ((COLUMN_W - 1.) * 9. / 16.).round())
+            (
+                NOTE_COLUMN_W - 1.,
+                ((NOTE_COLUMN_W - 1.) * 9. / 16.).round(),
+            )
         };
         div()
             .flex()
@@ -148,7 +142,7 @@ fn media_column(
             .into_any_element();
     }
     vstack(0.)
-        .w(px(COLUMN_W))
+        .w(px(NOTE_COLUMN_W))
         .h_full()
         .flex_none()
         .border_l_1()

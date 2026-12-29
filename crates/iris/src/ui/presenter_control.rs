@@ -1014,7 +1014,7 @@ impl Render for PresenterControlWindow {
             );
         let speed_btn = text_button(
             "presenter-speed",
-            super::controls::speed_label(speed),
+            super::strings::chrome::speed_label(speed),
             t,
             cx,
         )

@@ -17,6 +17,18 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, OpenWindowSize};
 use crate::platform;
 use crate::ui::actions::VideoScale;
 
+pub(in crate::ui) const NOTE_COLUMN_W: f32 = 260.;
+pub(in crate::ui) const NOTE_NARROW_W: f32 = 720.;
+
+/// The editor and its overlays share the area left after placing the media column.
+pub(in crate::ui) fn note_width(window_width: f32, has_media_column: bool) -> f32 {
+    if has_media_column && window_width >= NOTE_NARROW_W {
+        window_width - NOTE_COLUMN_W
+    } else {
+        window_width
+    }
+}
+
 /// Logical pixel tolerance used to deduplicate State 1 (`DefaultCentered`) and State 2 (`LastCustom`).
 pub(super) const WINDOW_CYCLE_TOLERANCE: f32 = 8.0;
 

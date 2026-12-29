@@ -735,7 +735,7 @@ fn info_panel_viewport_metrics(
     };
     let window_w = f32::from(vp.width);
     let video_w = if m.page_open() {
-        super::page::note_width(window_w, m.page_column().is_some())
+        super::chrome::geometry::note_width(window_w, m.page_column().is_some())
     } else {
         (window_w - m.docked_sidebar_width(window_w)).max(0.)
     };
@@ -1655,7 +1655,8 @@ pub(super) fn render_stats_hud_overlay(
             .map(|d| match geom.bottom {
                 Some(bottom) => {
                     let width = f32::from(window.viewport_size().width);
-                    let right = width - super::page::note_width(width, m.page_column().is_some());
+                    let right = width
+                        - super::chrome::geometry::note_width(width, m.page_column().is_some());
                     d.bottom(px(bottom)).right(px(right + PAGE_MARGIN))
                 }
                 None => d.top(px(geom.default_top)).left(px(geom.side_margin)),

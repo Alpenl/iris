@@ -86,7 +86,7 @@ impl WindowShell {
         }
         Some(
             !self.panels.page.sidebar_hidden
-                && self.chrome.last_viewport_w >= crate::ui::page::NARROW_W,
+                && self.chrome.last_viewport_w >= crate::ui::chrome::geometry::NOTE_NARROW_W,
         )
     }
     /// Whether the area behind the sidebar button is open, and what pressing it does.
@@ -176,7 +176,7 @@ impl WindowShell {
         if let Some(open) = self.page_sidebar_open()
             && let Some(id) = self.page_mount()
         {
-            if self.chrome.last_viewport_w < crate::ui::page::NARROW_W {
+            if self.chrome.last_viewport_w < crate::ui::chrome::geometry::NOTE_NARROW_W {
                 let next = self
                     .panels
                     .docs

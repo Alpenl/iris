@@ -13,7 +13,7 @@ pub(in crate::ui) struct SettingsWindow {
     _subscriptions: Vec<gpui::Subscription>,
     appearance: Option<platform::WindowAppearanceState>,
     pinned: Option<bool>,
-    pub(super) reveal: Option<strings::settings::Setting>,
+    reveal: Option<strings::settings::Setting>,
 }
 
 impl SettingsWindow {
@@ -34,6 +34,20 @@ impl WindowShell {
     pub(super) fn is_settings_window(&self, window: &Window) -> bool {
         self.settings_window
             .is_some_and(|w| w.window_id() == window.window_handle().window_id())
+    }
+
+    pub(super) fn reveal_setting(
+        &self,
+        id: strings::settings::Setting,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = window.root::<SettingsWindow>().flatten() {
+            view.update(cx, |view, cx| {
+                view.reveal = Some(id);
+                cx.notify();
+            });
+        }
     }
 
     pub(super) fn show_settings_window(

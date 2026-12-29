@@ -21,13 +21,6 @@ use super::workbench_view::{
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
-pub(super) fn snapshot(window: &Window, path: &str) {
-    platform::snapshot_window(window, Path::new(path), |path, result| match result {
-        Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
-        Err(e) => eprintln!("[iris/control] snap failed: {e:#}"),
-    })
-}
-
 /// Per-window dispatch counts. Preview requests may be served from cache.
 #[derive(Default)]
 pub(super) struct TimelineActivity {
@@ -629,7 +622,7 @@ impl WindowShell {
                     eprintln!("[iris/control] close-window ok");
                 }
             }
-            "snap" => snapshot(window, arg),
+            "snap" => platform::snapshot_for_control(window, arg),
             "resize" => {
                 let mut it = arg.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
                 if let (Some(w), Some(h)) = (it.next(), it.next()) {

@@ -953,17 +953,7 @@ impl WindowShell {
     ) {
         self.navigate_settings(hit.target(), kb_focused, Some(window), cx);
         match hit {
-            Hit::Setting(e) => {
-                if let Some(view) = window
-                    .root::<super::settings_window::SettingsWindow>()
-                    .flatten()
-                {
-                    view.update(cx, |view, cx| {
-                        view.reveal = Some(e.id);
-                        cx.notify();
-                    });
-                }
-            }
+            Hit::Setting(e) => self.reveal_setting(e.id, window, cx),
             Hit::Shortcut(_) => {
                 self.set_form_value(settings_keys::SHORTCUT_FILTER, hit.title(self.ui_locale()));
                 self.notify_ui(cx);

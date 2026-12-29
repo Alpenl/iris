@@ -19,6 +19,7 @@ use super::super::views::model_listener;
 use super::anchor_wrap;
 use crate::assets::Icon;
 use crate::theme::ThemeTokens;
+use crate::ui::strings::chrome::speed_label;
 
 pub(super) fn render_plugin_toolbar_slot(
     model: &Entity<WindowShell>,
@@ -132,16 +133,6 @@ pub(in crate::ui) const fn playback_mode_icon(mode: OnEof) -> Icon {
         OnEof::RepeatAll => Icon::Repeat,
         OnEof::Loop => Icon::RepeatOne,
         OnEof::Shuffle => Icon::Shuffle,
-    }
-}
-
-/// `1.0×`, `1.5×`, `1.25×`: at least one decimal, a second one only when it says something.
-pub(in crate::ui) fn speed_label(speed: f64) -> String {
-    let hundredths = (speed * 100.).round() as i64;
-    if hundredths % 10 == 0 {
-        format!("{speed:.1}×")
-    } else {
-        format!("{speed:.2}×")
     }
 }
 

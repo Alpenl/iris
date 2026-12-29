@@ -17,11 +17,11 @@ use super::{ICON_INDENT, MenuNode, PopoverAction, PopoverSection, menus};
 use crate::assets::Icon;
 use crate::ui::WindowShell;
 use crate::ui::actions::ContentIntent;
-use crate::ui::controls::{DockOverflowControl, DockVisibility, speed_label};
+use crate::ui::controls::{DockOverflowControl, DockVisibility};
 use crate::ui::kit::form::{StepAvailability, segmented, stepper_for};
 use crate::ui::kit::{Button, ButtonSize, ButtonVariant, IconSize, ellipsis_text, hbetween, icon};
 use crate::ui::state::{ChapterTarget, PopoverKind};
-use crate::ui::strings::chrome::{chapter_title, media_info_label, track_name};
+use crate::ui::strings::chrome::{chapter_title, media_info_label, speed_label, track_name};
 use crate::ui::views::model_listener;
 
 pub(super) fn more_nodes(m: &WindowShell, window: &Window, cx: &App) -> Vec<MenuNode> {
@@ -543,7 +543,7 @@ fn tool_nodes(
         PopoverAction::dismiss("toggle_info"),
     ));
     // Windows title bars have no room for these; macOS uses its own full screen button.
-    if cfg!(target_os = "windows") && kind.is_some() && cx.displays().len() > 1 {
+    if crate::platform::IS_WINDOWS && kind.is_some() && cx.displays().len() > 1 {
         for (action, label) in [
             (
                 "fullscreen_display_1",

@@ -7,6 +7,16 @@ use iris_core::locale::UiLocale;
 
 use iris_core::player::AudioDevice;
 
+/// `1.0×`, `1.5×`, `1.25×`: at least one decimal, a second one only when it says something.
+pub(in crate::ui) fn speed_label(speed: f64) -> String {
+    let hundredths = (speed * 100.).round() as i64;
+    if hundredths % 10 == 0 {
+        format!("{speed:.1}×")
+    } else {
+        format!("{speed:.2}×")
+    }
+}
+
 pub(in crate::ui) const fn sidebar_mode_label(locale: UiLocale, mode: SidebarMode) -> &'static str {
     match mode {
         SidebarMode::Playlist => locale.pick("播放列表", "Playlist"),

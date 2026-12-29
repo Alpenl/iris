@@ -17,7 +17,7 @@ use iris_core::library::Kind;
 use iris_core::settings::DEFAULT_MAX_VOLUME;
 
 pub(in crate::ui) use dock::{DockOverflowControl, DockVisibility};
-pub(in crate::ui) use fields::{playback_mode_icon, speed_label};
+pub(in crate::ui) use fields::playback_mode_icon;
 
 use super::WindowShell;
 use super::kit::{Button, tip};

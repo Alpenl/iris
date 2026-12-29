@@ -561,7 +561,7 @@ impl WindowManager {
                 // Capture the child itself. The player may be fully occluded by Settings.
                 if cx
                     .update_window(handle, |_, window, _| {
-                        super::debug_cmd::snapshot(window, path)
+                        crate::platform::snapshot_for_control(window, path)
                     })
                     .is_err()
                 {
