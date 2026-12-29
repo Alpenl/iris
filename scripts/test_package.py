@@ -1487,6 +1487,23 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
         inputs = package.application_inputs()
         self.assertFalse(any("IconConcepts" in path for path in inputs))
 
+    def test_workspace_member_cannot_redirect_source_collection_into_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["apps/desktop"]\n')
+            (root / "apps").mkdir()
+            (root / "out").mkdir()
+            (root / "out/Cargo.toml").touch()
+            (root / "out/private.mkv").touch()
+            try:
+                (root / "apps/desktop").symlink_to(root / "out", target_is_directory=True)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows requires permission to create directory symlinks")
+                raise
+            with patch.object(package, "ROOT", root), self.assertRaisesRegex(RuntimeError, "apps/desktop"):
+                package.application_inputs()
+
     def test_application_source_passes_offline_cargo_metadata_and_excludes_build_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory)
@@ -1504,12 +1521,21 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 self.assertEqual((source_root / renderer / name).read_bytes(),
                                  (package.ROOT / renderer / name).read_bytes())
             self.assertFalse((source_root / "docs").exists())
-            for path in ("CHANGELOG.md", "examples/registry.json", "tests/fixtures/preview/alpha.jxl",
+            for path in ("CHANGELOG.md", "examples/registry.json", "scripts/iris-plugin.py",
+                         "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
+                         "tests/fixtures/preview/alpha.jxl",
                          "tests/fixtures/preview/plain.jxl", "tests/fixtures/preview/right.dng"):
                 with self.subTest(path=path):
                     self.assertTrue((source_root / path).is_file())
                     self.assertEqual((source_root / path).read_bytes(), (package.ROOT / path).read_bytes())
             self.assertFalse((source_root / "examples/plugins/cinema-ui").exists())
+            # Load the recovery tools and their frozen inputs without the original checkout on PYTHONPATH.
+            for script in ("plugin_rollback", "community_plugins", "verify_upgrade"):
+                with self.subTest(script=script):
+                    subprocess.run([sys.executable, "-E", "-B", f"scripts/release/{script}.py", "--help"],
+                                   cwd=source_root, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([sys.executable, "-E", "-B", "-S", "-c", "from legacy_snapshot import inputs\ninputs()"],
+                           cwd=source_root / "scripts", check=True)
 
             metadata = json.loads(
                 subprocess.run(
@@ -1550,6 +1576,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 "Resources/IconConcepts/draft.svg",
                 "Resources/Icons/ok.svg",
                 "scripts/release/package.py",
+                "scripts/fixtures/unrelated.json",
                 "scripts/release/__pycache__/package.pyc",
                 "scripts/release/stale.pyc",
                 "examples/plugins/ws-member/Cargo.toml",
@@ -1558,6 +1585,10 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 "examples/plugins/ws-member/__pycache__/tmp.pyc",
                 "examples/plugins/ws-member/.DS_Store",
                 "examples/plugins/non-member/plugin.json",
+                "out/local.mkv",
+                "tests/probes/media/unrelated.mkv",
+                "tests/probes/media/out/local.mkv",
+                "tests/fixtures/preview/unrelated.jpg",
                 "third_party/local/target/debug/build.out",
                 "third_party/local/.git/config",
             ):

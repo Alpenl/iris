@@ -190,9 +190,11 @@ def _workspace_member_dirs():
             candidates = [candidate]
         for candidate in candidates:
             resolved = candidate.resolve()
-            if not resolved.is_relative_to(root_resolved):
+            if not candidate.is_relative_to(ROOT) or not resolved.is_relative_to(root_resolved):
                 raise RuntimeError(f"Workspace member escapes repository root: {member}")
-            rel = resolved.relative_to(root_resolved).as_posix()
+            rel = candidate.relative_to(ROOT).as_posix()
+            if root_resolved / rel != resolved:
+                raise RuntimeError(f"Workspace member redirects source collection: {member}")
             if rel != "." and rel not in dirs:
                 dirs.append(rel)
     return dirs
@@ -232,15 +234,20 @@ def _application_input_paths():
             "tests/fixtures/preview/plain.jxl",
             "tests/fixtures/preview/alpha.jxl",
             "tests/fixtures/preview/right.dng",
+            "tests/probes/media/timeline.mkv",
+            "tests/probes/media/generate.py",
             "scripts/build-official-plugins.py",
+            "scripts/iris-plugin.py",
+            "scripts/legacy_snapshot.py",
+            "scripts/docs_baseline.py",
+            "scripts/run_evidence.py",
+            "scripts/fixtures/iris-next-baseline.json",
+            "scripts/fixtures/iris-legacy-release.json",
         )
         if (ROOT / name).is_file() and (ROOT / name).resolve() == ROOT.resolve() / name
     }
     # cargo vendor omits path dependencies. Keep their original paths so
     # [patch.crates-io] still resolves in the extracted application archive.
-    # Use the actual spelling even on case-insensitive macOS and Windows volumes.
-    if any(p.name.casefold() == "resources" and p.name != "Resources" for p in ROOT.iterdir()):
-        raise RuntimeError("Use the canonical Resources/ directory for application resources")
     directories = [
         "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
         "apps", "build", "contracts", "sdk", "tools", "plugins/bundled",
@@ -249,8 +256,15 @@ def _application_input_paths():
         if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
             directories.append(member_dir)
     for directory in directories:
-        base = ROOT / directory
-        if base.is_dir() and not base.is_symlink():
+        # Check each component on disk, including on case-insensitive volumes.
+        base = ROOT
+        for part in Path(directory).parts:
+            if any(p.name.casefold() == part.casefold() and p.name != part for p in base.iterdir()):
+                raise RuntimeError(f"Use the canonical {directory}/ source directory")
+            base /= part
+            if base.is_symlink() or not base.is_dir():
+                break
+        else:
             files.update(_source_files(base))
     return sorted(files)
 

@@ -1,5 +1,8 @@
 """The old release is exercised online by the non-publishing Release build."""
 
+from contextlib import redirect_stdout
+import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -61,10 +64,15 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing or unlisted"):
                 upgrade.run_previous(path, path, "0.0.9", "0.0.10")
 
-    def test_requires_one_nonempty_run_and_every_target_with_matching_evidence(self):
+    @staticmethod
+    def successful_targets():
         records = [{"target": p, "full": f"Iris-0.0.10-{p}.zip", "delta": None, "compared_files": None}
                    for p in upgrade.PLATFORMS]
         records.append(dict(records[-1], target="inno", full="Iris-0.0.10-windows-x86_64-setup.exe"))
+        return records
+
+    def test_requires_one_nonempty_run_and_every_target_with_matching_evidence(self):
+        records = self.successful_targets()
         summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out\n"
 
         def output(rows):
@@ -72,7 +80,9 @@ class UpgradeTests(unittest.TestCase):
 
         good = output(records)
         self.assertEqual(upgrade.checked_results(good, {}, "0.0.10"), records)
-        for invalid in (summary, good + good, good.replace("1 passed", "0 passed"), output(records[:-1]),
+        for invalid in (summary, good + good, good + summary, good + "test result: FAILED. 1 failed\n",
+                        good.replace('"target":', '"target": "other", "target":', 1),
+                        good.replace("1 passed", "0 passed"), output(records[:-1]),
                         output(records[1:] + [records[0]]), good.replace("arm64.zip", "other.zip")):
             with self.assertRaises(ValueError):
                 upgrade.checked_results(invalid, {}, "0.0.10")
@@ -85,10 +95,43 @@ class UpgradeTests(unittest.TestCase):
         records[0].update(compared_files=100)
         self.assertEqual(upgrade.checked_results(output(records), deltas, "0.0.10"), records)
 
+    def test_report_cannot_name_inputs_replaced_during_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, assets, client = root / "previous", root / "current", root / "client.rs"
+            base.mkdir()
+            assets.mkdir()
+            client.write_bytes(b"synthetic check")
+            for path, version in ((base, "0.0.9"), (assets, "0.0.10")):
+                manifest = {"version": version, "assets": [{"name": "Iris.zip"}]}
+                (path / "latest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                (path / "latest.json.sig").write_bytes(b"synthetic signature")
+            with (redirect_stdout(io.StringIO()), patch.object(upgrade, "CLIENT", client),
+                  patch.object(upgrade, "git", return_value=""),
+                  patch.object(upgrade, "unpack_prior", return_value="c" * 40) as unpack,
+                  patch.object(upgrade.subprocess, "run") as run):
+                run.return_value.stdout = (
+                    "IRIS_UPGRADE_OK " + json.dumps(self.successful_targets())
+                    + "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n"
+                )
+                report = upgrade.run_previous(base, assets, "0.0.9", "0.0.10")
+                self.assertEqual(unpack.call_args.args[-1], client.read_bytes())
+                for key, path in (("prior_manifest_sha256", base / "latest.json"),
+                                  ("target_manifest_sha256", assets / "latest.json"), ("client_test_sha256", client)):
+                    self.assertEqual(report[key], hashlib.sha256(path.read_bytes()).hexdigest())
+                for path in (base / "latest.json", assets / "latest.json", client,
+                             base / "latest.json.sig", assets / "latest.json.sig"):
+                    original = path.read_bytes()
+                    run.return_value.check_returncode.side_effect = lambda: path.write_bytes(original + b" ")
+                    with self.subTest(path=path.relative_to(root)), self.assertRaisesRegex(ValueError, "changed"):
+                        upgrade.run_previous(base, assets, "0.0.9", "0.0.10")
+                    path.write_bytes(original)
+
     def test_old_client_isolated_from_ci_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "latest.json").write_text('{"assets": [{"name": "Iris.zip"}]}', encoding="utf-8")
+            (path / "latest.json.sig").write_bytes(b"synthetic signature")
             with (patch.object(upgrade, "unpack_prior", return_value="c" * 40),
                   patch.dict(upgrade.os.environ, {"GH_TOKEN": "no", "IRIS_UPDATE_SIGNING_KEY": "no",
                                                   "IRIS_SETTINGS": "no", "RUSTC_WRAPPER": "no"}),

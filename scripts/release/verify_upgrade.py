@@ -9,9 +9,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from run_evidence import parse_evidence_json
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIENT = ROOT / "crates/iris-updater/tests/support/previous_client.rs"
@@ -41,7 +45,7 @@ def migration_notice(prior: str, version: str, notes: str) -> dict:
             "notes": notes.strip(), "assets": []}
 
 
-def unpack_prior(version: str, workspace: Path) -> str:
+def unpack_prior(version: str, workspace: Path, client: bytes) -> str:
     semver(version)
     commit = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}")
     # Build only ancestral repository sources, never code supplied by a release ZIP.
@@ -58,7 +62,7 @@ def unpack_prior(version: str, workspace: Path) -> str:
     if not module.is_file() or module.is_symlink():
         raise ValueError("prior updater has no compatible manifest module")
     with module.open("ab") as stream:
-        stream.write(b"\n" + CLIENT.read_bytes())
+        stream.write(b"\n" + client)
     return commit
 
 
@@ -81,9 +85,11 @@ def expected_deltas(doc: dict, prior: str, version: str) -> dict[str, str]:
 
 def checked_results(output: str, deltas: dict[str, str], version: str) -> list[dict]:
     markers = re.findall(r"^IRIS_UPGRADE_OK (.*)$", output, re.MULTILINE)
-    if len(markers) != 1 or "test result: ok. 1 passed; 0 failed; 0 ignored;" not in output:
+    summaries = re.findall(r"^test result: (.*)$", output, re.MULTILINE)
+    if (len(markers) != 1 or len(summaries) != 1
+            or not summaries[0].startswith("ok. 1 passed; 0 failed; 0 ignored;")):
         raise ValueError("expected exactly one successful old-client test")
-    results = json.loads(markers[0])
+    results = parse_evidence_json(markers[0])
     if not isinstance(results, list) or [r["target"] for r in results] != [*PLATFORMS, "inno"]:
         raise ValueError("old-client run did not verify all installation types")
     for row in results:
@@ -101,15 +107,20 @@ def checked_results(output: str, deltas: dict[str, str], version: str) -> list[d
 def run_previous(base: Path, assets: Path, prior: str, version: str) -> dict:
     if semver(prior) >= semver(version):
         raise ValueError("target must be newer than the prior release")
-    manifest = json.loads((assets / "latest.json").read_bytes())
+    prior_manifest, target_manifest = base / "latest.json", assets / "latest.json"
+    inputs = {target_manifest: target_manifest.read_bytes()}
+    manifest = parse_evidence_json(inputs[target_manifest])
     if not isinstance(manifest.get("assets"), list) or not manifest["assets"]:
         raise ValueError("a migration notice cannot serve as a full update")
     deltas = expected_deltas(manifest, prior, version)
     if set(deltas.values()) != {p.name for p in assets.glob("*.delta.zip")}:
         raise ValueError("missing or unlisted update deltas")
+    # The previous updater verifies both signatures. Bind its report to the same inputs.
+    for path in (prior_manifest, base / "latest.json.sig", assets / "latest.json.sig", CLIENT):
+        inputs[path] = path.read_bytes()
     with tempfile.TemporaryDirectory(prefix="iris-upgrade-") as folder:
         workspace = Path(folder) / "source"
-        commit = unpack_prior(prior, workspace)
+        commit = unpack_prior(prior, workspace, inputs[CLIENT])
         # Do not pass GH_TOKEN, signing material, extra Cargo wrappers or the user's
         # profile overrides to a previous version's build scripts or test binary.
         keep = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR",
@@ -126,14 +137,16 @@ def run_previous(base: Path, assets: Path, prior: str, version: str) -> dict:
         print(result.stdout, flush=True)
         result.check_returncode()
         results = checked_results(result.stdout, deltas, version)
+    if any(path.read_bytes() != original for path, original in inputs.items()):
+        raise ValueError("old-client inputs changed during upgrade replay")
     return {
         "schema": 1, "kind": "previous-updater", "verified_at": datetime.now(timezone.utc).isoformat(),
         "source_commit": git("rev-parse", "HEAD"), "source_dirty": bool(git("status", "--porcelain")),
         "run_id": os.getenv("GITHUB_RUN_ID"), "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
         "prior_commit": commit, "prior_version": prior, "version": version,
-        "client_test_sha256": hashlib.sha256(CLIENT.read_bytes()).hexdigest(),
-        "prior_manifest_sha256": hashlib.sha256((base / "latest.json").read_bytes()).hexdigest(),
-        "target_manifest_sha256": hashlib.sha256((assets / "latest.json").read_bytes()).hexdigest(),
+        "client_test_sha256": hashlib.sha256(inputs[CLIENT]).hexdigest(),
+        "prior_manifest_sha256": hashlib.sha256(inputs[prior_manifest]).hexdigest(),
+        "target_manifest_sha256": hashlib.sha256(inputs[target_manifest]).hexdigest(),
         "targets": results,
     }
 
@@ -187,7 +200,7 @@ def main() -> None:
     if args.report and args.report.exists():
         parser.error("use a new path for the upgrade report")
     if args.command == "verify":
-        prior = json.loads((args.previous_dir / "latest.json").read_bytes())["version"]
+        prior = parse_evidence_json((args.previous_dir / "latest.json").read_bytes())["version"]
         report = run_previous(args.previous_dir, args.assets_dir, prior, args.version)
     else:
         if bool(args.from_version) != bool(args.version):

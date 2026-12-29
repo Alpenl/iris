@@ -124,18 +124,30 @@ def source_manifest(root: Path) -> dict:
     required = {
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
         "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+        "scripts/iris-plugin.py", "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
+        "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py",
+        "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
         *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
     }
-    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    members = manifest["workspace"]["members"]
     directories = {
-        "crates", ":(icase)Resources", "scripts/release", "third_party", "examples/plugins/shared",
-        "apps", "build", "contracts", "sdk", "tools", "plugins/bundled", *workspace["members"],
+        "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
+        "apps", "build", "contracts", "sdk", "tools", "plugins/bundled",
     }
-    tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z", "--",
-                                       *sorted(required | directories)], cwd=root)
+    paths = required | set(members) | {f":(icase){d}" for d in directories}
+    tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z", "--", *sorted(paths)], cwd=root)
     names = set(tracked.decode("utf-8").split("\0")) - {""}
-    if any(n.casefold().startswith("resources/") and not n.startswith("Resources/") for n in names):
-        raise ValueError("Wrong case in Git, expected Resources/")
+    for directory in directories:
+        prefix = directory + "/"
+        if any(n.casefold().startswith(prefix.casefold()) and not n.startswith(prefix) for n in names):
+            raise ValueError(f"Wrong case in Git, expected {prefix}")
+    # Cargo vendor does not provide workspace members or local patches.
+    required.update((Path(m) / "Cargo.toml").as_posix() for m in members if not any(c in m for c in "*?["))
+    for patches in manifest.get("patch", {}).values():
+        for dependency in patches.values():
+            if isinstance(dependency, dict) and "path" in dependency:
+                required.add((Path(dependency["path"]) / "Cargo.toml").as_posix())
     if missing := required - names:
         raise ValueError(f"missing required source inputs in Git: {sorted(missing)}")
     expected = {}

@@ -1,5 +1,6 @@
 """Check native distribution verification without installing or mounting anything."""
 
+from contextlib import contextmanager
 import hashlib
 import io
 import os
@@ -24,14 +25,28 @@ class VerifyPayload(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         expected = payload.source_manifest(root)
         payload.require_same("source", expected, package.application_inputs())
-        for name in ("CHANGELOG.md", "examples/registry.json", "tests/fixtures/preview/right.dng"):
+        for missing in ("Cargo.lock", "tests/probes/media/timeline.mkv", "scripts/iris-plugin.py",
+                        "apps/desktop/Cargo.toml", "third_party/gpui_renderer_d3d11/Cargo.toml"):
+            index = b"".join(name.encode() + b"\0" for name in expected if name != missing)
+            with self.subTest(missing=missing), patch.object(payload.subprocess, "check_output", return_value=index):
+                with self.assertRaisesRegex(ValueError, f"required source inputs.*{missing}"):
+                    payload.source_manifest(root)
+        for name in ("CHANGELOG.md", "examples/registry.json", "tests/fixtures/preview/right.dng",
+                     "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py", "scripts/iris-plugin.py"):
             changed = dict(expected)
             del changed[name]
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing"):
                 payload.require_same("source", expected, changed)
-        with patch.object(payload.subprocess, "check_output", return_value=b"Cargo.toml\0"):
-            with self.assertRaisesRegex(ValueError, "required source inputs"):
-                payload.source_manifest(root)
+
+    @contextmanager
+    def synthetic_index(self, root):
+        # Keep the synthetic index separate even when invoked from a Git hook.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0")
+        with patch.dict(os.environ, env, clear=True):
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            yield
 
     def test_build_inputs_outside_cargo_members_survive_and_omissions_fail(self):
         import package
@@ -45,23 +60,34 @@ class VerifyPayload(unittest.TestCase):
         extra = {
             "contracts/public.json", "sdk/typescript/package-lock.json", "build/linux/recipe.toml",
             "plugins/bundled/demo/plugin.json", "Resources/icon.svg", "apps/desktop/build.rs", "tools/codegen/schema.json",
+            "scripts/iris-plugin.py", "tests/probes/media/generate.py", "tests/probes/media/timeline.mkv",
+            "crates/iris-media/tests/clockwise.jpg",
+            "scripts/legacy_snapshot.py", "scripts/run_evidence.py", "scripts/docs_baseline.py",
+            "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
         }
-        for name in inputs | extra:
+        unrelated = {"out/local.mkv", "tests/probes/media/debug.mkv", "tests/probes/media/out/local.mkv",
+                     "scripts/fixtures/unrelated.json"}
+        for name in inputs | extra | unrelated:
             f = root / name
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("[workspace]\nmembers = []\n" if name == "Cargo.toml" else name, encoding="utf-8")
-        # Keep the synthetic index separate even when invoked from a Git hook.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        with patch.dict(os.environ, env, clear=True), patch.object(package, "ROOT", root):
-            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        with self.synthetic_index(root), patch.object(package, "ROOT", root):
             for cache in ("sdk/typescript/node_modules", "tools/codegen/target", "build/__pycache__"):
                 (root / cache).mkdir(parents=True)
                 (root / cache / "scratch").touch()
             expected = payload.source_manifest(root)
             self.assertEqual(set(expected), inputs | extra)
             payload.require_same("source", expected, package.application_inputs())
+            destination = root / "out"
+            package.application_source(destination)
+            archive = destination / "source.tar.gz"
+            staged = destination / "iris-source"
+            package.source_archive(staged, archive, 0)
+            payload.verify_app_source(archive, expected)
+            (staged / "tests/probes/media/timeline.mkv").unlink()
+            package.source_archive(staged, archive, 0)
+            with self.assertRaisesRegex(ValueError, "missing=.*tests/probes/media/timeline.mkv"):
+                payload.verify_app_source(archive, expected)
             for name in extra:
                 with self.subTest(name=name):
                     f = root / name
@@ -71,18 +97,21 @@ class VerifyPayload(unittest.TestCase):
                         payload.require_same("source", expected, package.application_inputs())
                     f.write_bytes(data)
 
-    def test_resource_spelling_must_be_portable(self):
+    def test_source_directory_spelling_must_be_portable(self):
         import package
 
-        root = self.root.resolve()
-        (root / "resources").mkdir()
-        (root / "resources/icon.svg").touch()
-        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
-        with patch.object(package, "ROOT", root), self.assertRaisesRegex(RuntimeError, "Resources"):
-            package.application_inputs()
-        with patch.object(payload.subprocess, "check_output", return_value=b"resources/icon.svg\0"):
-            with self.assertRaisesRegex(ValueError, "Resources"):
-                payload.source_manifest(root)
+        for spelling in ("resources", "Apps", "Build", "Contracts", "SDK", "Tools", "Plugins/bundled", "plugins/Bundled"):
+            directory = "Resources" if spelling == "resources" else spelling.lower()
+            with self.subTest(spelling=spelling), tempfile.TemporaryDirectory(dir=self.root) as work:
+                root = Path(work).resolve()
+                wrong = root / spelling
+                wrong.mkdir(parents=True)
+                (wrong / "input").touch()
+                (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+                with patch.object(package, "ROOT", root), self.assertRaisesRegex(RuntimeError, directory):
+                    package.application_inputs()
+                with self.synthetic_index(root), self.assertRaisesRegex(ValueError, f"Wrong case in Git, expected {directory}/"):
+                    payload.source_manifest(root)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -5,8 +5,13 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import legacy_snapshot
+from run_evidence import parse_evidence_json
 
 REGISTRY = "https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json"
 BASELINE = Path(__file__).resolve().parents[2] / "examples/registry.json"
@@ -26,7 +31,12 @@ def version(value):
     return tuple(map(int, value.split(".")))
 
 
-def check_entry(entry, binary, host_version, directory):
+def same_json(left, right):
+    # Preserve JSON types in nested contracts. Python compares True, 1 and 1.0 as equal.
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def check_entry(entry, binary, host_version, directory, *, frozen=None):
     try:
         pid, repo = entry["id"], entry["github_spec"]
     except (KeyError, TypeError) as error:
@@ -37,7 +47,9 @@ def check_entry(entry, binary, host_version, directory):
     if not isinstance(api_version, str):
         raise ValueError(f"{pid}: registry entry must declare api_version")
     version(api_version)
-    min_iris_version = entry.get("min_iris_version") or "0.0.0"
+    min_iris_version = entry.get("min_iris_version")
+    if min_iris_version is None:
+        min_iris_version = "0.0.0"
     if not isinstance(min_iris_version, str):
         raise ValueError(f"{pid}: invalid min_iris_version")
     try:
@@ -54,6 +66,8 @@ def check_entry(entry, binary, host_version, directory):
         raise ValueError(f"{pid}: expected one versioned archive")
     digest, name, release = matches[0]
     version(release)
+    if frozen is not None and frozen["tag"] == f"v{release}" and digest != frozen["sha256"]:
+        raise ValueError(f"{pid}: checksum differs from the frozen release for v{release}")
     data = fetch(f"{base}/{name}", 64 << 20)
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{pid}: SHA256SUMS mismatch")
@@ -61,14 +75,14 @@ def check_entry(entry, binary, host_version, directory):
     archive.write_bytes(data)
     result = subprocess.run([str(binary), "--check-plugin-archive", str(archive)],
                             stdout=subprocess.PIPE, timeout=90)
-    report = json.loads(result.stdout)
+    report = parse_evidence_json(result.stdout)
     if result.returncode or report["ok"] is not True or (report["plugin_id"], report["version"]) != (pid, release):
         raise ValueError(f"{pid}: host rejected release or identity mismatch: {report!r}")
     with zipfile.ZipFile(archive) as package:
-        manifest = json.loads(package.read("plugin.json"))
+        manifest = parse_evidence_json(package.read("plugin.json"))
     if manifest.get("api_version") != api_version:
         raise ValueError(f"{pid}: registry and archive API differ")
-    if manifest.get("dependencies", []) != entry.get("dependencies", []):
+    if not same_json(manifest.get("dependencies", []), entry.get("dependencies", [])):
         raise ValueError(f"{pid}: registry and archive dependencies differ")
     print(f"{pid} {release} API {api_version} -> {report['api_version']} OK", flush=True)
 
@@ -89,11 +103,9 @@ def verified_entries(candidate, live):
         if key in ids:
             raise ValueError(f"Duplicate registry entry: {key}")
         ids.add(key)
-    # The public inventory is authoritative for *which* releases must be tested.
-    # No parsing, conversion or publishing of an older directory by the host.
     if (not isinstance(live, dict) or type(live.get("schema_version")) is not int
             or not 0 < live["schema_version"] <= candidate["schema_version"]
-            or live.get("entries") != entries):
+            or not same_json(live.get("entries"), entries)):
         raise ValueError("Candidate entries must match the entire live community directory")
     return entries
 
@@ -103,11 +115,17 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("version")
     args = parser.parse_args()
-    entries = verified_entries(json.loads(BASELINE.read_text(encoding="utf-8")),
-                               json.loads(fetch(REGISTRY, 512 << 10)))
+    _, pins = legacy_snapshot.inputs()
+    frozen = pins["community"]
+    entries = verified_entries(parse_evidence_json(BASELINE.read_bytes()),
+                               parse_evidence_json(fetch(REGISTRY, 512 << 10)))
+    # The candidate and public directory can change together. Neither can retire a commitment.
+    missing = frozen.keys() - {entry["id"] for entry in entries}
+    if not frozen or missing:
+        raise ValueError(f"Missing frozen community packages: {sorted(missing)}")
     with tempfile.TemporaryDirectory() as tmp:
         for entry in entries:
-            check_entry(entry, args.binary.resolve(), args.version, Path(tmp))
+            check_entry(entry, args.binary.resolve(), args.version, Path(tmp), frozen=frozen.get(entry["id"]))
 
 
 if __name__ == "__main__":
