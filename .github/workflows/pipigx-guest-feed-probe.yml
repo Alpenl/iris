@@ -1,0 +1,289 @@
+name: Probe Pipi anonymous guest registration and recommendation
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-guest-feed-probe.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract native library
+        shell: bash
+        run: unzip -p pipigx.apk lib/arm64-v8a/libnet_crypto.so > libnet_crypto.so
+      - name: Install Java and Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Create anonymous guest probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > pom.xml <<'POM'
+          <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>local.pipi</groupId><artifactId>pipi-guest-feed-probe</artifactId><version>1.0</version>
+            <properties><maven.compiler.source>17</maven.compiler.source><maven.compiler.target>17</maven.compiler.target><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
+            <dependencies>
+              <dependency><groupId>com.github.zhkl0228</groupId><artifactId>unidbg-android</artifactId><version>0.9.9</version></dependency>
+              <dependency><groupId>com.github.zhkl0228</groupId><artifactId>unidbg-unicorn2</artifactId><version>0.9.9</version></dependency>
+            </dependencies>
+            <build><plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>exec-maven-plugin</artifactId><version>3.3.0</version><configuration><mainClass>local.pipi.GuestFeedProbe</mainClass></configuration></plugin></plugins></build>
+          </project>
+          POM
+          mkdir -p src/main/java/local/pipi
+          cat > src/main/java/local/pipi/GuestFeedProbe.java <<'JAVA'
+          package local.pipi;
+
+          import com.github.unidbg.AndroidEmulator;
+          import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
+          import com.github.unidbg.linux.android.AndroidResolver;
+          import com.github.unidbg.linux.android.dvm.AbstractJni;
+          import com.github.unidbg.linux.android.dvm.DalvikModule;
+          import com.github.unidbg.linux.android.dvm.DvmClass;
+          import com.github.unidbg.linux.android.dvm.VM;
+          import com.github.unidbg.linux.android.dvm.BaseVM;
+          import com.github.unidbg.linux.android.dvm.DvmObject;
+          import com.github.unidbg.linux.android.dvm.VaList;
+          import com.github.unidbg.linux.android.dvm.VarArg;
+          import com.github.unidbg.linux.android.dvm.array.ByteArray;
+          import com.github.unidbg.linux.android.dvm.StringObject;
+          import com.github.unidbg.memory.Memory;
+          import com.github.unidbg.arm.backend.Unicorn2Factory;
+          import java.io.File;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.UUID;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public final class GuestFeedProbe {
+              static String field(String json, String key) {
+                  Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                  Matcher m = p.matcher(json);
+                  if (!m.find()) return "";
+                  return m.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
+              }
+              static String numeric(String json, String key) {
+                  Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?[0-9]+)").matcher(json);
+                  return m.find() ? m.group(1) : "0";
+              }
+              static String post(VM vm, DvmClass crypto, String path, long mid, String json) throws Exception {
+                  String url = "https://api.ippzone.com" + path;
+                  ByteArray encrypted = crypto.callStaticJniMethodObject(
+                      emulatorRef, "encodeAES([B)[B",
+                      new ByteArray(vm, json.getBytes(StandardCharsets.UTF_8)));
+                  if (encrypted == null) throw new IllegalStateException("encodeAES returned null for " + path);
+                  byte[] enc = encrypted.getValue();
+                  StringObject protocol = crypto.callStaticJniMethodObject(
+                      emulatorRef, "getProtocolKey()Ljava/lang/String;");
+                  StringObject signature = crypto.callStaticJniMethodObject(
+                      emulatorRef, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
+                      new StringObject(vm, url), encrypted);
+                  if (protocol == null || signature == null) throw new IllegalStateException("protocol/signature missing");
+                  HttpURLConnection c = (HttpURLConnection) new URL(url + "?sign=" + signature.getValue()).openConnection();
+                  c.setRequestMethod("POST");
+                  c.setConnectTimeout(30000);
+                  c.setReadTimeout(30000);
+                  c.setDoOutput(true);
+                  c.setRequestProperty("Content-Type", "application/xcp");
+                  c.setRequestProperty("X-Xc-Proto-Req", protocol.getValue());
+                  c.setRequestProperty("Request-Type", "text/json");
+                  c.setRequestProperty("User-Agent", "okhttp/3.12.2 Zuiyou_lite/2.99.425 (Android/35)");
+                  c.setRequestProperty("X-Xc-Agent", "av=2.99.425,dt=0");
+                  c.setRequestProperty("ZYP", "mid=" + mid);
+                  c.setRequestProperty("Accept", "application/json, text/plain, */*");
+                  c.setRequestProperty("Accept-Encoding", "identity");
+                  try (OutputStream out = c.getOutputStream()) { out.write(enc); }
+                  int status = c.getResponseCode();
+                  String contentType = c.getHeaderField("Content-Type");
+                  String responseProtocol = c.getHeaderField("X-Xc-Proto-Res");
+                  InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
+                  byte[] response;
+                  try (ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                      if (in != null) {
+                          byte[] chunk = new byte[8192]; int n;
+                          while ((n = in.read(chunk)) >= 0) buffer.write(chunk, 0, n);
+                      }
+                      response = buffer.toByteArray();
+                  }
+                  c.disconnect();
+                  byte[] clear = response;
+                  if (responseProtocol != null && !responseProtocol.isEmpty()) {
+                      crypto.callStaticJniMethod(emulatorRef, "setProtocolKey(Ljava/lang/String;)V", new StringObject(vm, responseProtocol));
+                      boolean xcp = contentType != null && contentType.contains("application/xcp");
+                      ByteArray decoded = crypto.callStaticJniMethodObject(
+                          emulatorRef, "decodeAES([BZ)[B", new ByteArray(vm, response), xcp);
+                      if (decoded != null) clear = decoded.getValue();
+                  }
+                  String result = new String(clear, StandardCharsets.UTF_8);
+                  System.out.println("HTTP_PATH=" + path);
+                  System.out.println("HTTP_STATUS=" + status);
+                  System.out.println("HTTP_CONTENT_TYPE=" + contentType);
+                  System.out.println("HTTP_RESPONSE_BYTES=" + response.length);
+                  System.out.println("HTTP_RET=" + numeric(result, "ret"));
+                  System.out.println("HTTP_MSG=" + field(result, "msg"));
+                  return result;
+              }
+
+              private static AndroidEmulator emulatorRef;
+
+              public static void main(String[] args) throws Exception {
+                  emulatorRef = AndroidEmulatorBuilder.for64Bit()
+                      .addBackendFactory(new Unicorn2Factory(true))
+                      .setProcessName("cn.xiaochuankeji.zuiyouLite")
+                      .build();
+                  try {
+                      Memory memory = emulatorRef.getMemory();
+                      memory.setLibraryResolver(new AndroidResolver(23));
+                      VM vm = emulatorRef.createDalvikVM(new File("pipigx.apk"));
+                      vm.setJni(new AbstractJni() {
+                          @Override public boolean callStaticBooleanMethodV(BaseVM v, DvmClass c, String s, VaList a) {
+                              if ("android/os/Debug->isDebuggerConnected()Z".equals(s)) return false;
+                              return super.callStaticBooleanMethodV(v, c, s, a);
+                          }
+                          @Override public void callStaticVoidMethodV(BaseVM v, DvmClass c, String s, VaList a) {
+                              if ("cn/xiaochuankeji/tieba/common/debug/AppLogReporter->reportAppRuntime(Ljava/lang/String;Ljava/lang/String;)V".equals(s)) return;
+                              super.callStaticVoidMethodV(v, c, s, a);
+                          }
+                          @Override public int callStaticIntMethodV(BaseVM v, DvmClass c, String s, VaList a) {
+                              if ("android/os/Process->myPid()I".equals(s)) return 12345;
+                              return super.callStaticIntMethodV(v, c, s, a);
+                          }
+                          @Override public DvmObject<?> callStaticObjectMethodV(BaseVM v, DvmClass c, String s, VaList a) {
+                              if ("com/izuiyou/common/base/BaseApplication->getAppContext()Landroid/content/Context;".equals(s)) {
+                                  return v.resolveClass("cn/xiaochuankeji/zuiyouLite/app/AppController").newObject(null);
+                              }
+                              return super.callStaticObjectMethodV(v, c, s, a);
+                          }
+                          @Override public DvmObject<?> callObjectMethod(BaseVM v, DvmObject<?> o, String s, VarArg a) {
+                              if (s.endsWith("->getPackageName()Ljava/lang/String;")) return new StringObject(v, "cn.xiaochuankeji.zuiyouLite");
+                              if (s.endsWith("->getClass()Ljava/lang/Class;")) return o.getObjectType();
+                              if (s.equals("java/lang/Class->getSimpleName()Ljava/lang/String;")) {
+                                  String n = ((DvmClass)o).getName(); int i = Math.max(n.lastIndexOf('/'), n.lastIndexOf('.'));
+                                  return new StringObject(v, i >= 0 ? n.substring(i + 1) : n);
+                              }
+                              if (s.endsWith("->getPackageManager()Landroid/content/pm/PackageManager;")) return v.resolveClass("android/content/pm/PackageManager").newObject(null);
+                              if (s.endsWith("->getApplicationContext()Landroid/content/Context;")) return o;
+                              if (s.endsWith("->getFilesDir()Ljava/io/File;")) {
+                                  File dir = new File("target/pipi-files"); dir.mkdirs();
+                                  return v.resolveClass("java/io/File").newObject(dir);
+                              }
+                              return super.callObjectMethod(v, o, s, a);
+                          }
+                          @Override public DvmObject<?> callObjectMethodV(BaseVM v, DvmObject<?> o, String s, VaList a) {
+                              if (s.endsWith("->getPackageName()Ljava/lang/String;")) return new StringObject(v, "cn.xiaochuankeji.zuiyouLite");
+                              if (s.endsWith("->getClass()Ljava/lang/Class;")) return v.resolveClass("cn/xiaochuankeji/zuiyouLite/app/AppController");
+                              if (s.equals("java/lang/Class->getSimpleName()Ljava/lang/String;")) {
+                                  String n = ((DvmClass)o).getName(); int i = Math.max(n.lastIndexOf('/'), n.lastIndexOf('.'));
+                                  return new StringObject(v, i >= 0 ? n.substring(i + 1) : n);
+                              }
+                              if (s.endsWith("->getPackageManager()Landroid/content/pm/PackageManager;")) return v.resolveClass("android/content/pm/PackageManager").newObject(null);
+                              if (s.endsWith("->getApplicationContext()Landroid/content/Context;")) return o;
+                              if (s.endsWith("->getFilesDir()Ljava/io/File;")) {
+                                  File dir = new File("target/pipi-files"); dir.mkdirs();
+                                  return v.resolveClass("java/io/File").newObject(dir);
+                              }
+                              return super.callObjectMethodV(v, o, s, a);
+                          }
+                      });
+                      DvmClass crypto = vm.resolveClass("com/izuiyou/network/NetCrypto");
+                      DalvikModule dm = vm.loadLibrary(new File("libnet_crypto.so"), false);
+                      dm.callJNI_OnLoad(emulatorRef);
+                      crypto.callStaticJniMethod(emulatorRef, "native_init()V");
+                      System.out.println("NATIVE_INIT_OK");
+
+                      String uuid = UUID.randomUUID().toString();
+                      String localDid = UUID.randomUUID().toString().replace("-", "");
+                      long timestamp = System.currentTimeMillis();
+                      String guestBody = "{"
+                          + "\"uuid\":\"" + uuid + "\","
+                          + "\"h_av\":\"5.99.425\",\"h_pipi\":\"2.99.425\","
+                          + "\"h_dt\":0,\"h_os\":35,\"h_app\":\"zuiyou_lite\","
+                          + "\"h_model\":\"Pixel 6\",\"youth_mode\":0,"
+                          + "\"h_did\":\"" + localDid + "\",\"h_nt\":1,\"h_m\":0,"
+                          + "\"h_ch\":\"none\",\"h_ts\":" + timestamp + ","
+                          + "\"token\":\"\",\"h_abi\":\"arm64\","
+                          + "\"android_id\":\"0123456789abcdef\"}";
+                      System.out.println("GUEST_UUID_CREATED=true");
+                      String guest = post(vm, crypto, "/account/register_guest", 0, guestBody);
+                      String midText = numeric(guest, "mid");
+                      long mid = 0;
+                      try { mid = Long.parseLong(midText); } catch (Exception ignored) {}
+                      String token = field(guest, "token");
+                      String didAction = field(guest, "did_action");
+                      String pw = field(guest, "pw");
+                      System.out.println("GUEST_MID_PRESENT=" + (mid > 0));
+                      System.out.println("GUEST_TOKEN_PRESENT=" + !token.isEmpty());
+                      System.out.println("GUEST_TOKEN_LENGTH=" + token.length());
+                      System.out.println("GUEST_PW_PRESENT=" + !pw.isEmpty());
+                      System.out.println("GUEST_DID_ACTION_PRESENT=" + !didAction.isEmpty());
+                      System.out.println("GUEST_DID_ACTION_LENGTH=" + didAction.length());
+                      if (mid <= 0 || token.isEmpty()) {
+                          System.out.println("RECOMMEND_SKIPPED=guest registration did not return mid/token");
+                          return;
+                      }
+                      String requestDid = didAction.isEmpty() ? localDid : didAction;
+                      String session = UUID.randomUUID().toString();
+                      String recBody = "{"
+                          + "\"filter\":\"all\",\"auto\":0,\"tab\":\"推荐\",\"direction\":\"down\","
+                          + "\"c_types\":[211,213,1,2,111,101,103,104,105,215,401,501,220,27],"
+                          + "\"audio\":1,\"buss_name\":\"global_rec\","
+                          + "\"h_ua\":\"Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36\","
+                          + "\"manufacturer\":\"Google\",\"scenes_type\":1,\"output_volume\":0.5,"
+                          + "\"h_av\":\"5.99.425\",\"h_pipi\":\"2.99.425\",\"h_dt\":0,\"h_os\":35,"
+                          + "\"h_app\":\"zuiyou_lite\",\"h_model\":\"Pixel 6\",\"youth_mode\":0,"
+                          + "\"h_did\":\"" + requestDid + "\",\"h_nt\":1,\"h_m\":" + mid + ","
+                          + "\"h_ch\":\"none\",\"h_ts\":" + System.currentTimeMillis() + ","
+                          + "\"token\":\"" + token + "\",\"h_abi\":\"arm64\","
+                          + "\"android_id\":\"0123456789abcdef\",\"session_id\":\"" + session + "\","
+                          + "\"from_page\":\"other\",\"cur_page\":\"other\"}";
+                      String rec = post(vm, crypto, "/index/recommend", mid, recBody);
+                      String recData = field(rec, "data");
+                      int arrayCount = 0;
+                      Matcher arrays = Pattern.compile("\\[[^\\]]*\\]").matcher(rec);
+                      while (arrays.find()) arrayCount++;
+                      int postIds = 0;
+                      Matcher postMatcher = Pattern.compile("\\\"(post_id|pid)\\\"\\s*:").matcher(rec);
+                      while (postMatcher.find()) postIds++;
+                      System.out.println("RECOMMEND_DATA_FIELD_PRESENT=" + !recData.isEmpty());
+                      System.out.println("RECOMMEND_ARRAY_COUNT=" + arrayCount);
+                      System.out.println("RECOMMEND_POST_ID_FIELDS=" + postIds);
+                      System.out.println("RECOMMEND_RESPONSE_HAS_VIDEO_URL=" + (rec.contains(".mp4") || rec.contains("video_url")));
+                      System.out.println("RECOMMEND_RESPONSE_HAS_IMAGE_URL=" + (rec.contains("file.ippzone") || rec.contains("image_url")));
+                      System.out.println("RECOMMEND_RESULT_REDACTED=" + rec.replaceAll("(?i)(\"token\"\\s*:\\s*\")[^\"]*(\")", "$1[REDACTED]$2"));
+                  } finally {
+                      emulatorRef.close();
+                  }
+              }
+          }
+          JAVA
+      - name: Execute official guest bootstrap and feed request
+        shell: bash
+        run: |
+          set -o pipefail
+          mvn -B -DskipTests compile exec:java 2>&1 | tee pipigx-guest-feed-probe.txt
+      - name: Upload redacted probe output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-guest-feed-probe
+          path: pipigx-guest-feed-probe.txt
+          retention-days: 3
