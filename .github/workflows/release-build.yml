@@ -8,14 +8,13 @@ on:
       version:
         description: Authorized workspace version (0.0.x)
         required: true
-        default: '0.0.43'
       mode:
         description: Local skips Apple notarization and Windows signing. Release requires official signing credentials.
         type: choice
         options: [local, release]
         default: local
       publish_release:
-        description: Publish built packages to GitHub Releases
+        description: Request separate approval to publish a signed candidate from its matching tag
         type: boolean
         default: false
 permissions:
@@ -61,34 +60,32 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
-          HAS_WIN_PFX: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 != '' }}
-          HAS_MAC_P12: ${{ secrets.IRIS_MAC_P12_BASE64 != '' }}
-          HAS_APPLE_ID: ${{ secrets.IRIS_APPLE_ID != '' }}
-          HAS_APPLE_PW: ${{ secrets.IRIS_APPLE_APP_PASSWORD != '' }}
-          HAS_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID != '' }}
         run: |
           set -euo pipefail
           CARGO_VER="$(python3 -B -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
-          if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF:-}" == refs/tags/v0.0.* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
-            if [[ "$VERSION" != "$CARGO_VER" ]]; then
-              echo "Tag version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
-              exit 1
-            fi
-            if [[ "$HAS_WIN_PFX" == "true" && "$HAS_MAC_P12" == "true" && "$HAS_APPLE_ID" == "true" && "$HAS_APPLE_PW" == "true" && "$HAS_TEAM_ID" == "true" ]]; then
-              MODE="release"
-            else
-              MODE="local"
-            fi
-            PUBLISH="true"
-          else
+            MODE=local
+            PUBLISH=false
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             VERSION="$INPUT_VERSION"
-            if [[ "$VERSION" != "$CARGO_VER" ]]; then
-              echo "Input version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
-              exit 1
-            fi
             MODE="$INPUT_MODE"
             PUBLISH="${INPUT_PUBLISH:-false}"
+          else
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^0\.0\.(0|[1-9][0-9]*)$ || "$VERSION" != "$CARGO_VER" ]]; then
+            echo "Expected the workspace version in the 0.0.x series" >&2
+            exit 1
+          fi
+          if [[ "$MODE" == release ]]; then
+            if [[ "$GITHUB_REPOSITORY" != Alpenl/iris || "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+              echo "Signed candidates require the exact release tag in Alpenl/iris" >&2
+              exit 1
+            fi
+          elif [[ "$MODE" != local || "$PUBLISH" != false ]]; then
+            echo "Publication requires explicit release mode" >&2
+            exit 1
           fi
           SHA="$(git rev-parse HEAD)"
           # Only save shared release caches on main; tag-scoped caches cannot be read by future tags.
@@ -103,23 +100,28 @@ jobs:
             echo "sha=$SHA"
             echo "save_cache=$SAVE_CACHE"
           } >> "$GITHUB_OUTPUT"
-      # Publishing requires an update key, a matching tag on main, and trusted green Checks.
+      # Signing requires a matching tag on main and trusted green Checks.
       # If Checks are still running, rerun this workflow after completion; there is no bypass.
       - name: Enforce release gate
-        if: steps.meta.outputs.publish == 'true'
+        if: steps.meta.outputs.mode == 'release'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_WINDOWS: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 != '' && secrets.IRIS_WINDOWS_PFX_PASSWORD != '' && secrets.IRIS_TIMESTAMP_URL != '' }}
+          HAS_MAC: ${{ secrets.IRIS_MAC_P12_BASE64 != '' && secrets.IRIS_MAC_P12_PASSWORD != '' && secrets.IRIS_MAC_KEYCHAIN_PASSWORD != '' && secrets.IRIS_MAC_SIGN_IDENTITY != '' }}
+          HAS_NOTARY: ${{ secrets.IRIS_APPLE_ID != '' && secrets.IRIS_APPLE_APP_PASSWORD != '' && secrets.IRIS_APPLE_TEAM_ID != '' }}
           HAS_UPDATE_KEY: ${{ secrets.IRIS_UPDATE_SIGNING_KEY != '' }}
           VERSION: ${{ steps.meta.outputs.version }}
           SHA: ${{ steps.meta.outputs.sha }}
         run: |
           set -euo pipefail
-          if [[ "$HAS_UPDATE_KEY" != "true" ]]; then
-            echo "IRIS_UPDATE_SIGNING_KEY is required for publishing" >&2
+          if [[ "$HAS_WINDOWS" != true || "$HAS_MAC" != true || "$HAS_NOTARY" != true || "$HAS_UPDATE_KEY" != true ]]; then
+            echo "Signed candidates require Windows signing, Apple signing and notarization, and the update key" >&2
             exit 1
           fi
-          python3 -B scripts/release/plugin_rollback.py --version "$VERSION"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/published-tags"
+          python3 -B scripts/release/plugin_rollback.py --version "$VERSION" --published-tags "$RUNNER_TEMP/published-tags"
           if ! TAG_SHA=$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}") || [[ "$TAG_SHA" != "$SHA" ]]; then
             echo "Tag v$VERSION must exist and point to $SHA (for a manual run, start this workflow from the tag)" >&2
             exit 1
@@ -344,9 +346,9 @@ jobs:
       version: ${{ needs.resolve.outputs.version }}
       mode: ${{ needs.resolve.outputs.mode }}
     secrets:
-      IRIS_WINDOWS_PFX_BASE64: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 }}
-      IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
-      IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
+      IRIS_WINDOWS_PFX_BASE64: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_WINDOWS_PFX_BASE64 || '' }}
+      IRIS_WINDOWS_PFX_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_WINDOWS_PFX_PASSWORD || '' }}
+      IRIS_TIMESTAMP_URL: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_TIMESTAMP_URL || '' }}
   package-macos-arm64:
     needs: [resolve, official-plugins, rust-source, media-macos-arm64, compile-macos-arm64]
     uses: ./.github/workflows/release-package.yml
@@ -355,17 +357,14 @@ jobs:
       runner: macos-15
       version: ${{ needs.resolve.outputs.version }}
       mode: ${{ needs.resolve.outputs.mode }}
-      mac_continuity_sha256: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && vars.IRIS_MAC_CONTINUITY_SHA256 || '' }}
     secrets:
-      IRIS_MAC_CONTINUITY_P12_BASE64: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_P12_BASE64 || '' }}
-      IRIS_MAC_CONTINUITY_PASSWORD: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_PASSWORD || '' }}
-      IRIS_MAC_P12_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
-      IRIS_MAC_P12_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
-      IRIS_MAC_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
-      IRIS_APPLE_ID: ${{ secrets.IRIS_APPLE_ID }}
-      IRIS_APPLE_APP_PASSWORD: ${{ secrets.IRIS_APPLE_APP_PASSWORD }}
-      IRIS_APPLE_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
-      IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
+      IRIS_MAC_P12_BASE64: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_P12_BASE64 || '' }}
+      IRIS_MAC_P12_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_P12_PASSWORD || '' }}
+      IRIS_MAC_KEYCHAIN_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_KEYCHAIN_PASSWORD || '' }}
+      IRIS_APPLE_ID: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_APPLE_ID || '' }}
+      IRIS_APPLE_APP_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_APPLE_APP_PASSWORD || '' }}
+      IRIS_APPLE_TEAM_ID: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_APPLE_TEAM_ID || '' }}
+      IRIS_MAC_SIGN_IDENTITY: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_SIGN_IDENTITY || '' }}
   package-macos-x86_64:
     needs: [resolve, official-plugins, rust-source, media-macos-x86_64, compile-macos-x86_64]
     uses: ./.github/workflows/release-package.yml
@@ -374,19 +373,16 @@ jobs:
       runner: macos-15-intel
       version: ${{ needs.resolve.outputs.version }}
       mode: ${{ needs.resolve.outputs.mode }}
-      mac_continuity_sha256: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && vars.IRIS_MAC_CONTINUITY_SHA256 || '' }}
     secrets:
-      IRIS_MAC_CONTINUITY_P12_BASE64: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_P12_BASE64 || '' }}
-      IRIS_MAC_CONTINUITY_PASSWORD: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'local' && secrets.IRIS_MAC_CONTINUITY_PASSWORD || '' }}
-      IRIS_MAC_P12_BASE64: ${{ secrets.IRIS_MAC_P12_BASE64 }}
-      IRIS_MAC_P12_PASSWORD: ${{ secrets.IRIS_MAC_P12_PASSWORD }}
-      IRIS_MAC_KEYCHAIN_PASSWORD: ${{ secrets.IRIS_MAC_KEYCHAIN_PASSWORD }}
-      IRIS_APPLE_ID: ${{ secrets.IRIS_APPLE_ID }}
-      IRIS_APPLE_APP_PASSWORD: ${{ secrets.IRIS_APPLE_APP_PASSWORD }}
-      IRIS_APPLE_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID }}
-      IRIS_MAC_SIGN_IDENTITY: ${{ secrets.IRIS_MAC_SIGN_IDENTITY }}
+      IRIS_MAC_P12_BASE64: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_P12_BASE64 || '' }}
+      IRIS_MAC_P12_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_P12_PASSWORD || '' }}
+      IRIS_MAC_KEYCHAIN_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_KEYCHAIN_PASSWORD || '' }}
+      IRIS_APPLE_ID: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_APPLE_ID || '' }}
+      IRIS_APPLE_APP_PASSWORD: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_APPLE_APP_PASSWORD || '' }}
+      IRIS_APPLE_TEAM_ID: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_APPLE_TEAM_ID || '' }}
+      IRIS_MAC_SIGN_IDENTITY: ${{ needs.resolve.outputs.mode == 'release' && secrets.IRIS_MAC_SIGN_IDENTITY || '' }}
   replay-upgrade:
-    if: needs.resolve.outputs.publish == 'false'
+    if: needs.resolve.outputs.mode == 'local'
     needs: resolve
     runs-on: ubuntu-24.04
     steps:
@@ -409,17 +405,14 @@ jobs:
           path: ${{ runner.temp }}/upgrade-replay.json
           if-no-files-found: error
           retention-days: 7
-  publish:
-    if: needs.resolve.outputs.publish == 'true'
+  candidate:
+    if: needs.resolve.outputs.mode == 'release'
     needs: [resolve, rust-source, package-windows-x86_64, package-macos-arm64, package-macos-x86_64]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    outputs:
+      digest: ${{ steps.files.outputs.digest }}
     env:
       IRIS_VERSION: ${{ needs.resolve.outputs.version }}
-      IRIS_MODE: ${{ needs.resolve.outputs.mode }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -441,7 +434,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IRIS_MAC_CONTINUITY_SHA256: ${{ needs.resolve.outputs.mode == 'local' && vars.IRIS_MAC_CONTINUITY_SHA256 || '' }}
         run: |
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
@@ -519,11 +511,6 @@ jobs:
             echo "- **Signed Update Manifest**: \`latest.json\` + \`latest.json.sig\` (Ed25519 signature, SHA-256 digests & verified incremental \`.delta.zip\` updates)"
             echo ""
             echo "Corresponding source archives for each target (\`*.corresponding-source.tar.gz\` for the LGPL media libraries, \`*.rust-corresponding-source.tar.gz\`, \`*.iris-corresponding-source.tar.gz\`) are attached to this release. Third-party license notices, pinned upstream media revisions (\`sources.lock.json\`), build metadata, and the source archive digests (\`CORRESPONDING-SOURCE.txt\`) are embedded in each package's \`compliance/\` directory; full reproducible build recipes live in \`scripts/release/\` at tag \`${TAG}\`."
-            if [[ "$IRIS_MODE" == "local" ]]; then
-              echo ""
-              echo "> [!NOTE]"
-              python3 -B scripts/release/release_notes.py "$IRIS_VERSION" --macos-local-note "$RUNNER_TEMP/release-downloads"
-            fi
           } > "$NOTES"
           DELTAS_META="$RUNNER_TEMP/deltas-meta.json"
           python3 -B scripts/release/build-delta.py release \
@@ -573,11 +560,56 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --version "$IRIS_VERSION" --sha "$RELEASE_SHA" \
             --assets-dir "$RUNNER_TEMP/release-assets" --notes-file "$RUNNER_TEMP/release-notes.md" \
             --sums-file "$RUNNER_TEMP/SHA256SUMS.txt" > "$RUNNER_TEMP/release-subjects.txt"
+      - name: Record the exact signed files for review
+        id: files
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/candidate"
+          mv "$RUNNER_TEMP"/{release-assets,release-subjects.txt,release-notes.md,SHA256SUMS.txt} "$RUNNER_TEMP/candidate/"
+          python3 -B scripts/release/check-release-gate.py candidate "$RUNNER_TEMP/candidate" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signed-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.mode == 'release'
+    needs: [resolve, candidate]
+    runs-on: ubuntu-24.04
+    environment: iris-release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: read
+    env:
+      IRIS_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: signed-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify independent approval, unchanged signed files and trusted Checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          python3 -B scripts/release/check-release-gate.py approval --environment iris-release \
+            --tag "v$IRIS_VERSION" --digest "$DIGEST" "$RUNNER_TEMP/candidate"
+          python3 -B scripts/release/check-release-gate.py checks --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
       - name: Generate release asset provenance attestation
         id: release-provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-checksums: ${{ runner.temp }}/release-subjects.txt
+          subject-checksums: ${{ runner.temp }}/candidate/release-subjects.txt
       - name: Verify this run's release provenance bundle
         shell: bash
         env:
@@ -587,7 +619,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$BUNDLE"
-          gh attestation verify "$RUNNER_TEMP/release-assets/latest.json" --bundle "$BUNDLE" \
+          gh attestation verify "$RUNNER_TEMP/candidate/release-assets/latest.json" --bundle "$BUNDLE" \
             --repo "$GITHUB_REPOSITORY" --source-digest "$RELEASE_SHA" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml" \
             --format json > "$RUNNER_TEMP/verified-provenance.json"
@@ -606,9 +638,9 @@ jobs:
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
-          ASSETS="$RUNNER_TEMP/release-assets"
-          NOTES="$RUNNER_TEMP/release-notes.md"
+          ASSETS="$RUNNER_TEMP/candidate/release-assets"
+          NOTES="$RUNNER_TEMP/candidate/release-notes.md"
           python3 -B scripts/release/publish_release.py publish \
             --repo "$GITHUB_REPOSITORY" --version "$IRIS_VERSION" --sha "$RELEASE_SHA" \
-            --assets-dir "$ASSETS" --notes-file "$NOTES" --sums-file "$RUNNER_TEMP/SHA256SUMS.txt" \
+            --assets-dir "$ASSETS" --notes-file "$NOTES" --sums-file "$RUNNER_TEMP/candidate/SHA256SUMS.txt" \
             --verified-provenance "$RUNNER_TEMP/verified-provenance.json"

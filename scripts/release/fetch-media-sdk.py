@@ -291,6 +291,18 @@ def fetch_prebuilt(
     return True
 
 
+def verify_candidate_archives(lock: dict, assets_dir: Path) -> None:
+    """Check the bytes from a read-only build without following future publication URLs."""
+    validate_prebuilt_lock(lock)
+    for target in TARGETS:
+        archive = assets_dir / f"media-sdk-{target}.tar.gz"
+        pin = lock["targets"].get(target)
+        if (not pin or archive.is_symlink() or not archive.is_file()
+                or not 0 < archive.stat().st_size <= MAX_ARCHIVE_BYTES
+                or file_sha256(archive) != pin["sha256"]):
+            raise RuntimeError(f"Missing or inconsistent candidate SDK archive for {target}")
+
+
 def build_lock_document(
     release_tag: str,
     repo: str,
@@ -335,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_val = sub.add_parser("validate", help="Validate prebuilt media SDK lock syntax, pins, and freshness")
     p_val.add_argument("--lock", type=Path, default=PREBUILT_LOCK)
+    p_val.add_argument("--assets-dir", type=Path, help="Also check the exact local candidate archives")
 
     p_fetch = sub.add_parser("fetch", help="Download verified prebuilt SDK if fresh, else signal fallback")
     p_fetch.add_argument("--target", required=True, choices=TARGETS)
@@ -363,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+        if args.assets_dir:
+            verify_candidate_archives(lock, args.assets_dir)
         print(f"Prebuilt media SDK lock valid ({len(lock['targets'])} target(s), tag={lock['release_tag'] or 'unpinned'})")
         return 0
     if args.command == "fetch":

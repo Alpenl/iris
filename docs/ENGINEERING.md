@@ -6,6 +6,8 @@
 
 现有检出使用[开发手册](DEVELOPMENT.md#选取检查)中的 Python 与 Cargo。Rust 已有 [rustfmt](../rustfmt.toml)、[Clippy](../Cargo.toml) 与 [Iris 工程检查](../scripts/check-project.py)。文档与任务共用[登记表解析](../scripts/iris_tasks.py)。[工作流检查](AUTOMATION.md)与[作者模板](../scripts/iris-plugin.py)使用各自的验证环境。
 
+现有脚本同时检查 `apps/`、`tools/`、`sdk/`、`contracts/` 与 `plugins/bundled/` 中的 Rust 输入。新增包核对登记和依赖图，同时核对 CI 选测、缓存键及重建路径。以未登记的包、目录外的生产输入、全跳过的必需套件对照已登记包与实际通过的用例。过渡期仍以现有包图为准，新增路径的扫描不能证明目标依赖图已落地。
+
 下表是将要交付的统一命令，尚不可按已实现使用。维护者前缀为 `cargo xtask`，独立作者使用 `iris-cli`，经[入口分派](DEVELOPMENT.md#播放器与开发工具同机安装)也可用 `iris`。
 
 | 目标动作 | 负责范围 | CI 与失败语义 |

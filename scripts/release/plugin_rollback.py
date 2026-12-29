@@ -45,10 +45,28 @@ def verify_archive(entry, data):
         raise ValueError("official manifest identity mismatch")
 
 
-def build_index(version, read=tagged_file, current=ROOT / "Resources/Plugins"):
-    match = re.fullmatch(r"0\.0\.(\d+)", version)
+def historical_tags(version, changelog, published=None):
+    """Never turn an absent local Git reference into a skipped release."""
+    match = re.fullmatch(r"0\.0\.([1-9]\d*)", version)
     if not match or int(match[1]) <= FIRST:
         raise ValueError("expected the next Iris release version")
+    limit = int(match[1])
+
+    def prior(tags):
+        selected = [tag for tag in tags if re.fullmatch(r"v0\.0\.[1-9]\d*", tag)
+                    and FIRST <= int(tag[5:]) < limit]
+        if f"v0.0.{FIRST}" not in selected or len(selected) != len(set(selected)):
+            raise ValueError("missing first release or duplicate release history")
+        return set(selected)
+
+    tags = prior(re.findall(r"^## \[(v0\.0\.\d+)\](?:\s|$)", changelog, re.MULTILINE))
+    if published is not None and tags != prior(published):
+        raise ValueError("published history differs from the changelog")
+    return sorted(tags, key=lambda tag: int(tag[5:]))
+
+
+def build_index(version, read=tagged_file, current=ROOT / "Resources/Plugins", *, published=None):
+    tags = historical_tags(version, (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), published)
     pins = {}
     def add_distribution(tag, load, *, historical):
         index = json.loads(load("index.json"))
@@ -67,8 +85,7 @@ def build_index(version, read=tagged_file, current=ROOT / "Resources/Plugins"):
             if historical:
                 pins[key] = item
 
-    for patch in range(FIRST, int(match[1])):
-        tag = f"v0.0.{patch}"
+    for tag in tags:
         add_distribution(tag, lambda name, tag=tag: read(tag, name), historical=True)
     # The candidate must not collide with an immutable installed object. Its
     # own bytes only become recovery pins after it has shipped.
@@ -85,8 +102,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True, help="Iris version being prepared, excluding its own tag")
     parser.add_argument("--write", action="store_true")
+    parser.add_argument("--published-tags", type=Path, help="One stable published release tag per line")
     args = parser.parse_args()
-    expected = build_index(args.version)
+    published = args.published_tags.read_text(encoding="utf-8").splitlines() if args.published_tags else None
+    expected = build_index(args.version, published=published)
     if args.write:
         INDEX.write_bytes(expected)
     check_index(expected)

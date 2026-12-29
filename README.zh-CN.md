@@ -17,7 +17,7 @@
 
 </div>
 
-> **此分支用于 Iris Next 重写。** 下方下载、界面、平台与隐私默认值对应已发布版本。Windows、macOS、Linux 桌面重写版的目标和进度请看[工程文档](docs/README.md)、[任务清单](docs/TASKS.md)和[验收表](docs/ACCEPTANCE.md)。
+> **此分支用于 Iris Next 重写。** 本文介绍 [Iris 0.0.67](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97) 的 macOS 与 Windows 版。下载链接指向最新发行版，版本可能不同。Windows、macOS、Linux 桌面重写版的目标和进度请看[工程文档](docs/README.md)、[任务清单](docs/TASKS.md)和[验收表](docs/ACCEPTANCE.md)。
 
 ![Iris 正在播放视频，侧栏显示播放列表](docs/images/player-zh.webp)
 
@@ -59,7 +59,7 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
 - **[系统视频缩略图](docs/SYSTEM-THUMBNAILS.md)** 默认关闭。在「设置 → 常规 → 基础设置」中为访达或 Windows 资源管理器开启，无需更改默认播放器。Windows 需使用安装版。
 - **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
-- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或公开 GitHub 仓库安装，安装前先由你确认权限。
+- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从目录或公开 GitHub 仓库手动安装时，先由你确认所需权限。[随附插件](#写插件和主题)首次安装时的授权方式另有说明。
 - **[隐私](https://iris-plugins.github.io/iris-website/guide/privacy/)**：不改动你的媒体文件。隐私模式不记录历史，密码存在系统凭据库，设置可以备份成文件。
 
 界面支持简体中文和英文。
@@ -120,13 +120,15 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 
 ## 写插件和主题
 
-主题只是一个 JSON 文件。插件用 Rust 编写，在 [Wasmtime](https://wasmtime.dev) 沙箱里运行，只有用户允许的权限。
+主题是一个 JSON 文件。Rust 插件在 [Wasmtime](https://wasmtime.dev) 沙箱里运行。
+
+首次安装随附的构图辅助线（`iris.guides`）和 WebDAV（`iris.webdav`）插件时，Iris 会自动授予各自清单声明的全部权限。更新时如有新增权限，须经你确认。
 
 - [做一个主题](https://iris-plugins.github.io/iris-website/plugins/theme-quickstart/) · [主题模板](https://github.com/iris-plugins/iris-theme-template)
 - [写一个 Rust 插件](https://iris-plugins.github.io/iris-website/plugins/rust-quickstart/) · [插件模板](https://github.com/iris-plugins/iris-plugin-template)
 - [收录到社区目录](https://iris-plugins.github.io/iris-website/plugins/publish/)
 
-社区插件都在 [iris-plugins](https://github.com/iris-plugins) 组织里。
+[目录样例](examples/registry.json)收录了 [iris-plugins](https://github.com/iris-plugins) 组织和独立作者的仓库，例如 [leesing/iris-theme-aurora-glass](https://github.com/leesing/iris-theme-aurora-glass)。每项的 `github_spec` 标明了来源仓库。
 
 ## 求助与参与
 
@@ -172,12 +174,12 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.5，仅依赖 serde）
-├── iris-plugin-sdk/       Wasm 插件开发 SDK（API 0.1 系列）
+├── iris-api/              宿主与插件共用的协议类型（包版本 0.0.9，protocol 2 / ABI 2，仅依赖 serde）
+├── iris-plugin-sdk/       Wasm 插件开发 SDK（包版本 0.0.9）
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides）
 examples/
-├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.3）
+├── registry.json          社区目录样例（schema_version = 2，各条目声明 api_version = 0.0.3 / 0.0.9）
 └── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
     ├── slate-minimal/     纯声明式极简无边框 Theme v2 + 单工作区预设示例
     ├── daylight-studio/   纯声明式浅色 Theme v2 + 细线 SVG 图标包示例
@@ -196,7 +198,7 @@ scripts/                   项目检查与构建工具
 
 </details>
 
-设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [面板和多行文本](docs/PLUGIN_PANELS.md) · [插件 API 0.1 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [面板和多行文本](docs/PLUGIN_PANELS.md) · [已发布插件 API 兼容表](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

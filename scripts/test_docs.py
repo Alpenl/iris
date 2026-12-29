@@ -1,4 +1,6 @@
-"""Offline checks for Markdown links and the Iris engineering registers."""
+"""Offline checks for Markdown and HTML links and the Iris engineering registers."""
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 import posixpath
 import re
@@ -29,43 +31,89 @@ def prose(text):
         yield number, line
 
 
-def anchors(text):
-    names = set()
-    for _, line in prose(text):
-        names.update(re.findall(r'<a (?:id|name)="([^"]+)"', line))
-        heading = re.match(r"^#{1,6}\s+(.+)", line)
-        if heading:
-            title = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", heading[1]).strip().lower()
-            slug = re.sub(r"[^\w -]", "", title).replace(" ", "-")
-            name = slug
-            i = 0
-            while name in names:
-                i += 1
-                name = f"{slug}-{i}"
-            names.add(name)
-    return names
+class HTMLReferences(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        for key, value in attrs:
+            if not value:
+                continue
+            if key == "id" or (tag, key) == ("a", "name"):
+                self.ids.add(value)
+            if (tag, key) in {("img", "src"), ("a", "href")}:
+                self.links.append((self.getpos()[0], value.strip()))
+
+
+def references(text, *, markdown):
+    """Check the repository's inline Markdown subset and literal HTML."""
+    page = HTMLReferences()
+    if markdown:
+        # Preserve source line numbers for multiline tags and links after examples.
+        lines = [""] * len(text.splitlines())
+        for number, line in prose(text):
+            lines[number - 1] = line
+        text = "\n".join(lines)
+        text = re.sub(r"<!--.*?-->|<(pre|code)\b[^>]*>.*?</\1>",
+                      lambda m: "\n" * m[0].count("\n"), text, flags=re.S | re.I)
+        lines = text.splitlines()
+        for number, line in enumerate(lines, 1):
+            heading = re.match(r"^ {0,3}#{1,6}\s+(.+)", line)
+            if heading:
+                title = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", heading[1])
+                title = re.sub(r"<[^>]*>", "", title)
+                title = re.sub(r"\s+#+\s*$", "", title).strip().lower()
+                slug = re.sub(r"[^\w -]", "", unescape(title)).replace(" ", "-")
+                name = slug
+                i = 0
+                while name in page.ids:
+                    i += 1
+                    name = f"{slug}-{i}"
+                page.ids.add(name)
+            line = re.sub(r"(\x60+).*?\1", "", line)
+            lines[number - 1] = line
+            for dest in re.findall(r"""\]\(\s*(<[^>]+>|[^\s()]+)(?:\s+["'][^"']*["'])?\s*\)""", line):
+                page.links.append((number, unescape(dest.strip("<>"))))
+        text = "\n".join(lines)
+    page.feed(text)
+    page.close()
+    return page
 
 
 def link_errors(pages, files):
-    ids = {path: anchors(text) for path, text in pages.items()}
-    for page, text in pages.items():
-        for number, line in prose(text):
-            line = re.sub(r"(\x60+)[^\x60]*?\1", "", line)
-            for dest in re.findall(r"\]\((<[^>]+>|[^\s()]+)\)", line):
-                dest = dest.strip("<>")
-                if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", dest):
+    refs = {path: references(text, markdown=path.endswith(".md")) for path, text in pages.items()}
+    counts = {}
+    for page, refs_for_page in refs.items():
+        for number, dest in sorted(refs_for_page.links, key=lambda item: item[0]):
+            if re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", dest):
+                continue
+            rel, _, fragment = dest.partition("#")
+            rel, fragment = unquote(rel.partition("?")[0]), unquote(fragment)
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(page), rel)) if rel else page
+            if target not in files:
+                yield f"{page}:{number} missing target {dest}"
+                continue
+            if not fragment or (target in refs and fragment in refs[target].ids):
+                continue
+            lines = re.fullmatch(r"L(\d+)(?:-L(\d+))?", fragment)
+            if lines:
+                if target not in counts:
+                    if target in pages:
+                        counts[target] = len(pages[target].splitlines())
+                    else:
+                        # Open only tracked destinations. Directories have no source lines.
+                        try:
+                            with (ROOT / target).open(encoding="utf-8") as source:
+                                counts[target] = sum(1 for _ in source)
+                        except (OSError, UnicodeError):
+                            counts[target] = 0
+                if 1 <= int(lines[1]) <= int(lines[2] or lines[1]) <= counts[target]:
                     continue
-                rel, _, fragment = unquote(dest).partition("#")
-                target = posixpath.normpath(posixpath.join(posixpath.dirname(page), rel)) if rel else page
-                if target not in files:
-                    yield f"{page}:{number} missing target {dest}"
-                elif fragment and target in ids:
-                    lines = re.fullmatch(r"L(\d+)(?:-L(\d+))?", fragment)
-                    if lines:
-                        if 1 <= int(lines[1]) <= int(lines[2] or lines[1]) <= len(pages[target].splitlines()):
-                            continue
-                    if fragment not in ids[target]:
-                        yield f"{page}:{number} missing anchor {dest}"
+            elif target not in refs:
+                continue
+            yield f"{page}:{number} missing anchor {dest}"
 
 
 def check_registers(*args):
@@ -96,7 +144,7 @@ class DocumentationTests(unittest.TestCase):
             if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(ROOT):
                 continue
             cls.files.add(name)
-            if name.endswith(".md"):
+            if name.endswith((".md", ".html", ".htm")):
                 cls.pages[name] = path.read_text(encoding="utf-8")
         cls.files.update(parent.as_posix() for f in list(cls.files) for parent in Path(f).parents)
         cls.registers = tuple(cls.pages[f"docs/{key}.md"] for key in ("FEATURES", "TASKS", "ACCEPTANCE"))
@@ -112,7 +160,7 @@ class DocumentationTests(unittest.TestCase):
             tasks = tasks.replace("- [ ] " + marker, "- [x] " + marker)
             prefix = "| " + marker
             record = next(line for line in rows.splitlines() if line.startswith(prefix))
-            rows = rows.replace(record, record.replace("待验 |", "通过 [历史失败与修复](README.md) |"))
+            rows = rows.replace(record, record.replace("待验 |", f"通过 [历史失败与修复](records/{key}/{'a'*64}.json) |"))
         return features, tasks, rows
 
     def test_local_links(self):
@@ -140,7 +188,7 @@ class DocumentationTests(unittest.TestCase):
             if workflow != "release-policy":
                 self.assertRegex(triggers, r"  push:\n    branches: \[.*codex/iris-next.*\]")
             if workflow == "documentation":
-                for suite in ("test_docs", "test_iris_tasks"):
+                for suite in ("test_docs", "test_iris_tasks", "test_iris_governance", "test_user_docs"):
                     self.assertIn(f"--python-unit-suite scripts/{suite}.py", text)
 
     def test_registers(self):
@@ -195,10 +243,11 @@ class DocumentationTests(unittest.TestCase):
 
     def test_exact_status_distinct_from_evidence(self):
         link = "[历史失败与修复](README.md)"
-        for state in ("通过", "经审查不适用"):
-            self.assertTrue(signed_off("sample", state + " " + link))
-            with self.assertRaisesRegex(ValueError, "missing evidence"):
-                signed_off("sample", state)
+        self.assertTrue(signed_off("sample", "通过 " + link))
+        with self.assertRaisesRegex(ValueError, "missing evidence"):
+            signed_off("sample", "通过")
+        with self.assertRaisesRegex(ValueError, "invalid status"):
+            signed_off("sample", "经审查不适用 " + link)
         for state in ("待验", "缺少环境", "失败", "部分通过"):
             self.assertFalse(signed_off("sample", state + " " + link))
         for result in ("通过率 0% " + link, "通过 但仍待验 " + link, "通过 " + link + " 失败",
@@ -240,12 +289,12 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual({f for f, missing in pending.items() if missing}, {"F42", "F43"})
         feedback_only = check_registers(*self.with_evidence(desktop | {"M4-2e"}))
         self.assertEqual(feedback_only["F43"], {"M4-2c", "M4-2d"})
-        early = check_registers(*self.with_evidence(desktop - {"M5-1c", "M5-2a", "M5-2b", "M5-2c"}))
-        self.assertEqual(early["F45"], {"M5-1c"})
+        early = check_registers(*self.with_evidence(desktop - {"M5-1c", "M5-1j", "M5-2a", "M5-2b", "M5-2c"}))
+        self.assertEqual(early["F45"], {"M5-1c", "M5-1j"})
         self.assertFalse(pending["F45"])
         self.assertFalse(any(check_registers(*self.with_evidence(keys)).values()))
         full_features, full_tasks, full_rows = self.with_evidence(keys)
-        with self.assertRaisesRegex(ValueError, "independent.*M4-2c"):
+        with self.assertRaisesRegex(ValueError, "invalid status.*M4-2c"):
             check_registers(full_features, full_tasks, re.sub(
                 r'(M4-2c \| .*?)\| 通过 ', r'\1| 经审查不适用 ', full_rows))
         for missing in ("M0-1c", "M5-1c", "M4-2b"):
@@ -276,9 +325,52 @@ class DocumentationTests(unittest.TestCase):
         before = row.rsplit("|", 2)[0]
         with self.assertRaisesRegex(ValueError, "status differs"):
             check_registers(features, tasks, rows.replace(row, before + "| 待验 |"))
-        check_registers(features, tasks, rows.replace(row, before + "| 通过 [记录](receipt.md) |"))
+        check_registers(features, tasks, rows.replace(row, before + f"| 通过 [记录](records/{key}/{'b'*64}.json) |"))
 
     def test_link_checker_distinguishes_examples(self):
         pages = {"guide.md": "# Start\n[ok](#start)\n[bad](#gone)\n[bad](lost.md)\n~~~\n[example](absent)\n~~~"}
         errors = list(link_errors(pages, set(pages)))
         self.assertEqual(errors, ["guide.md:3 missing anchor #gone", "guide.md:4 missing target lost.md"])
+
+    def test_html_and_markdown_references(self):
+        pages = {
+            "docs/page.md": (
+                "# Run `iris`\n# Run `iris`\n"
+                "<a href='#run-iris-1'>duplicate</a>\n"
+                "<img alt='ok'\n  SRC='../images/a%20b.png?raw=1'>\n"
+                '<img src="gone.png">\n'
+                '<a class="doc" href="demo.html#section">demo</a>\n'
+                "[missing](demo.html#absent)\n"
+                "<span id='manual'></span>\n"
+                '<a class="doc" name="previous"></a>\n'
+                "[ok](#manual) [ok](#previous) [ok](#run-iris)\n"
+                "[broken](#not-here)\n"
+                "<!-- <a id='not-here'></a><img src='comment.png'> -->\n"
+                "`<img src='example.png'>` [site](//example.org/logo)\n"
+                "<img src='https://example.org/logo'> <img src='//example.org/logo'>\n"
+                "~~~html\n<img src='fence.png'>\n~~~"
+            ),
+            "docs/demo.html": (
+                "<h1 id='section'>Demo</h1>\n"
+                "<a href='page.md#manual'>ok</a>\n"
+                "<a href='page.md#missing'>bad</a>\n"
+                "<img src='../images/missing.png'>"
+            ),
+        }
+        self.assertEqual(list(link_errors(pages, set(pages) | {"images/a b.png"})), [
+            "docs/page.md:6 missing target gone.png",
+            "docs/page.md:8 missing anchor demo.html#absent",
+            "docs/page.md:12 missing anchor #not-here",
+            "docs/demo.html:3 missing anchor page.md#missing",
+            "docs/demo.html:4 missing target ../images/missing.png",
+        ])
+
+    def test_line_links_to_tracked_source(self):
+        name = "Cargo.toml"
+        last = len((ROOT / name).read_text(encoding="utf-8").splitlines())
+        links = ["L1", f"L1-L{last}", f"L{last}", "L0", "L2-L1", f"L{last + 1}", f"L1-L{last + 1}"]
+        page = "\n".join(f"[source]({name}#{fragment})" for fragment in links)
+        self.assertEqual(list(link_errors({"guide.md": page}, {"guide.md", name})), [
+            f"guide.md:{number} missing anchor {name}#{fragment}"
+            for number, fragment in enumerate(links[3:], 4)
+        ])

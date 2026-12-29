@@ -2,7 +2,7 @@
 
 [结论和重构计划](README.md) · [验收矩阵](ACCEPTANCE.md) · [下卷和本次立项](DISCUSSION-2.md) · [97 项评审](ACTIONS.md)
 
-> **历史讨论，供追溯。** 本卷是最初归档的 71 条消息与三份附录。后续复核与本次执行顺序见下卷和计划。提案、实验证据、待验证风险须分别看待。源码行号沿用原讨论工作树，公开仓库中的文件可能不同。
+> **历史讨论，供追溯。** 本卷是最初归档的 71 条消息与三份附录。后续复核与本次执行顺序见下卷和计划。提案、实验证据、待验证风险须分别看待。源码行号沿用原讨论工作树，公开仓库中的文件可能不同。原工作树 `native.rs` 的空间占用（第 387 行）和取消拖动（第 486 行）分别链接到基准提交 `69760eb4c356` 的布局计算与取消函数，供对照。
 
 2026 年 12 月 27 日　16:45:19 至 18:41:44（UTC+8）
 
@@ -1719,7 +1719,7 @@ Drag {
 
 拖动时更新预览，释放时提交。
 
-取消时通过 [cancel_panel_drag](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L486) 恢复原始布局。
+取消时通过 [cancel_panel_drag](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376) 恢复原始布局。
 
 这个模式非常值得推广。
 
@@ -2962,7 +2962,7 @@ p.resize(dx, dy);
 
 ### 规则四：取消拖动时恢复原来的面板配置
 
-见 [native.rs:486](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L486)。
+见 [native.rs:486](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)。
 
 ```rust
 self.panels.deck.put(drag.id, drag.initial);
@@ -4625,7 +4625,7 @@ Zed 有两处做法特别适合 Iris。一处是把选中面板和调整尺寸�
 - [PanelLayout::resize](../../crates/iris/src/ui/kit/dock_panel.rs#L82) 根据偏好尺寸计算变化。
 - [PanelDeck::put](../../crates/iris/src/ui/kit/dock_panel.rs#L154) 更新布局，同时调整面板顺序。
 - [PanelDeck::layout](../../crates/iris/src/ui/kit/dock_panel.rs#L282) 优先满足最后激活的面板。
-- [cancel_panel_drag](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L486) 通过重新放置原始布局取消拖动。
+- [cancel_panel_drag](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376) 通过重新放置原始布局取消拖动。
 
 问题出在它们组合之后。
 
@@ -6008,7 +6008,7 @@ iris/
 现有拖动主要集中在三个位置。
 
 - [panels.rs](../../crates/iris/src/ui/plugin_ui/panels.rs#L446)
-- [panels/native.rs](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L486)
+- [panels/native.rs](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)
 - [chrome/pointer.rs](../../crates/iris/src/ui/chrome/pointer.rs#L340)
 
 现有主要问题是拖动过程中已经开始修改正式布局，取消时再尝试恢复。
@@ -7732,7 +7732,7 @@ WebDAV
 | 在此取消 | 342 / 300 / 258 | 258 / 300 / 342 | 同一环境下恢复按下前状态 |
 | 另起一次，向左 20 松手 | 未测完整提交路径 | 238 / 320 / 342 | 松手时看见什么，松手后还是什么 |
 
-**复核边界。** 从当前 [dock_panel.rs](../../crates/iris/src/ui/kit/dock_panel.rs#L14) 提取纯布局代码和它的 5 个单测，配最小容器调用现有 [取消函数](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L486)，按现有预览顺序调用 resize 和 put，交叉核对矩形与占位。5 个原测试通过。整数宽度 764 至 1200 的同一组输入中，765 至 982 出现反向移动，765 至 983 取消后宽度分配变化。宽 1200 时，初始 342 / 516 / 342，左移 1 后 341 / 517 / 342，取消正常。没有执行完整 GPUI 事件、系统窗口、存盘或多平台测试。区间仅适用于这组偏好和顺序。
+**复核边界。** 从当前 [dock_panel.rs](../../crates/iris/src/ui/kit/dock_panel.rs#L14) 提取纯布局代码和它的 5 个单测，配最小容器调用现有 [取消函数](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)，按现有预览顺序调用 resize 和 put，交叉核对矩形与占位。5 个原测试通过。整数宽度 764 至 1200 的同一组输入中，765 至 982 出现反向移动，765 至 983 取消后宽度分配变化。宽 1200 时，初始 342 / 516 / 342，左移 1 后 341 / 517 / 342，取消正常。没有执行完整 GPUI 事件、系统窗口、存盘或多平台测试。区间仅适用于这组偏好和顺序。
 
 这里有两件可独立出现的事。
 
@@ -7868,7 +7868,7 @@ WebDAV
 
 | 触发 | 现行依据 | 建议验收口径 |
 |---|---|---|
-| 打开、切换、调整停靠面板 | [空间占用](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L387) | 没有独立尺寸请求时，外窗位置和大小不变。折叠条仍占位。最后一块占位消失后恢复贴合资格，按当前画面重新判断，不能重放旧目标 |
+| 打开、切换、调整停靠面板 | [空间占用](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L322-L367) | 没有独立尺寸请求时，外窗位置和大小不变。折叠条仍占位。最后一块占位消失后恢复贴合资格，按当前画面重新判断，不能重放旧目标 |
 | 视频持续贴合、音乐封面贴合 | [plan_window_fit](../../crates/iris/src/ui/chrome/geometry.rs#L908) | 有面板占位或自定义工作台时暂停。普通悬浮层不单独阻止贴合，手势期间另行保护。封面适配前的普通窗口可恢复。连续同尺寸事件不能引起反复伸缩 |
 | 新视频首次打开尺寸 | [plan_open_window_size](../../crates/iris/src/ui/chrome/geometry.rs#L764) | 同一次视频加载最多一次。默认不额外调节。50%、100%、150%、200% 以视频物理像素和显示缩放换算，按目标窗口计算占位并限制到工作区。最大化和全屏时跳过普通比例调整。首开全屏另走全屏请求。尺寸由预设控制或自定义工作台时尊重现有约束 |
 | 进入无边框或收起停靠侧栏 | [单次贴合](../../crates/iris/src/ui/chrome/geometry.rs#L733)、[控件约定](../../docs/UI-CONTROLS.md#L98) | 绑定这次加载。允许等解码尺寸，也可带着停靠面板算一次，不改变持续贴合设置。换片、离开模式、手动调窗、进入全屏或最大化后丢弃旧意图 |
@@ -8203,7 +8203,7 @@ python3 -B scripts/test-window-ipc.py --bin target/debug/iris
 ### B　用一个真实缺陷闭环
 
 1. 分隔线先做 P01 至 P07，另用 L02 验证 D3。P01 的 900 宽样例已经有隔离复核结果，后续在仓库里应直接调用生产路径。观察真实手柄，避免重新实现一份生产算法用于测试。对需要改生产逻辑的 D3，先复核实际净高和占位输入。
-2. 只在已有 [布局](../../crates/iris/src/ui/kit/dock_panel.rs#L154)、[手势](../../crates/iris/src/ui/plugin_ui/panels.rs#L446)、[取消](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L486)、[窗口几何](../../crates/iris/src/ui/chrome/geometry.rs#L908) 对应问题处收口。不要以此为由重写窗口管理。试点验证行为约束能否减少改动所需的上下文。
+2. 只在已有 [布局](../../crates/iris/src/ui/kit/dock_panel.rs#L154)、[手势](../../crates/iris/src/ui/plugin_ui/panels.rs#L446)、[取消](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)、[窗口几何](../../crates/iris/src/ui/chrome/geometry.rs#L908) 对应问题处收口。不要以此为由重写窗口管理。试点验证行为约束能否减少改动所需的上下文。
 3. 在 [dev.py](../../scripts/dev.py#L29) 的 TEST_GROUPS 增加一个 panels 分组，同时含最相关的窗口测试。候选本地命令为「python3 -B scripts/dev.py test panels」，CI 复用「python3 -B scripts/dev.py test panels --workspace」。目前这两条命令都不存在。
 4. 在完整平台测试后复用工作区产物，仅补跑小组并核对关键用例。沿用 [照片分组的 macOS 入口](../../.github/workflows/check.yml#L419) 和 [Windows 入口](../../.github/workflows/check.yml#L640)。不凭路径推断是否跳过这些小测试。保留既有平台与触发条件，不宣称仅有文档改动的 PR 已执行 Rust 或桌面测试。
 5. [test-panel-windows.py](../../scripts/test-panel-windows.py#L67) 承担真实拖动。现有 [panel-state](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L135) 的宽高来自布局条目，需要用已绘制边界核对实际手柄。优先复用已有输出，确实不足才在开发测试环境补最少数据。窗口焦点和贴合复用 [窗口交互脚本](../../scripts/test-window-interactions.py)。

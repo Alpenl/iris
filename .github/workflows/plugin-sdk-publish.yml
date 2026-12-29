@@ -4,6 +4,11 @@ on:
     tags:
       - 'plugin-sdk-v*'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Request separate approval to publish the matching plugin SDK tag to crates.io
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -13,52 +18,35 @@ concurrency:
   group: plugin-sdk-publish
   cancel-in-progress: false
 jobs:
-  publish:
+  candidate:
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.crate-version.outputs.version }}
-    runs-on: ubuntu-24.04
-    # crates.io Trusted Publishing trusts this repository, workflow file and environment;
-    # no long-lived token is stored. Add required reviewers on the environment to gate uploads.
-    environment: crates-io
-    permissions:
-      contents: read
-      id-token: write
+      digest: ${{ steps.files.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Read and validate crate versions
+          fetch-depth: 0
+      - name: Check workspace versions and source
         id: crate-version
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' > "$RUNNER_TEMP/iris-sdk-version"
-          import sys, tomllib
-          versions = {
-              name: tomllib.load(open(f"crates/{name}/Cargo.toml", "rb"))["package"]["version"]
-              for name in ("iris-api", "iris-plugin-sdk")
-          }
-          if versions["iris-api"] != versions["iris-plugin-sdk"]:
-              sys.exit(f"crate versions must match: {versions}")
-          print(versions["iris-plugin-sdk"])
-          PY
-          version="$(cat "$RUNNER_TEMP/iris-sdk-version")"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Tag and crate versions must match
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
         env:
-          EXPECTED_VERSION: ${{ steps.crate-version.outputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          expected_tag="plugin-sdk-v${EXPECTED_VERSION}"
-          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
-            echo "tag $GITHUB_REF_NAME does not match $expected_tag" >&2
-            exit 1
+          version="$(python3 -B scripts/release/plugin_sdk.py version)"
+          if [[ "$GITHUB_REF" == refs/tags/* || "$INPUT_PUBLISH" == true ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/plugin-sdk-v$version" ]] || { echo "Expected plugin-sdk-v$version" >&2; exit 1; }
           fi
+          if [[ "$INPUT_PUBLISH" == true ]]; then
+            [[ "$GITHUB_REPOSITORY" == Alpenl/iris ]]
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Test
         run: cargo test --locked -p iris-api -p iris-plugin-sdk
-      - name: Check published SDK consumers with the candidate API available
+      - name: Check historical SDK consumers (older API requirements may not select the candidate)
         shell: bash
         run: |
           set -euo pipefail
@@ -81,92 +69,116 @@ jobs:
             cargo generate-lockfile --manifest-path "$work/Cargo.toml"
             cargo check --locked --manifest-path "$work/Cargo.toml"
           done
+      - name: Build a consumer against both packaged candidates and check the resolved API
+        id: files
+        shell: bash
+        env:
+          VERSION: ${{ steps.crate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          packages="$RUNNER_TEMP/candidate"
+          work="$RUNNER_TEMP/iris-candidate-consumer"
+          mkdir -p "$packages" "$work/src"
+          cargo package --locked -p iris-api -p iris-plugin-sdk
+          for name in iris-api iris-plugin-sdk; do
+            cp "target/package/$name-$VERSION.crate" "$packages/"
+            tar -xzf "$packages/$name-$VERSION.crate" -C "$work"
+          done
+          cat > "$work/Cargo.toml" <<TOML
+          [package]
+          name = "iris-candidate-consumer"
+          version = "0.0.0"
+          edition = "2021"
+
+          [dependencies]
+          iris-plugin-sdk = { path = "iris-plugin-sdk-$VERSION" }
+
+          [patch.crates-io]
+          iris-api = { path = "iris-api-$VERSION" }
+          TOML
+          echo 'pub use iris_plugin_sdk::api::v2::HostEvent;' > "$work/src/lib.rs"
+          cargo generate-lockfile --manifest-path "$work/Cargo.toml"
+          python3 -B scripts/release/plugin_sdk.py candidate --lock "$work/Cargo.lock"
+          cargo check --locked --manifest-path "$work/Cargo.toml"
+          python3 -B scripts/release/check-release-gate.py candidate "$packages" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: plugin-sdk-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    needs: candidate
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: plugin-sdk-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify approval, exact crate contents and immutable registry versions
+        id: registry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/check-release-gate.py approval --environment crates-io \
+            --tag "plugin-sdk-v$VERSION" --digest "$DIGEST" "$RUNNER_TEMP/candidate"
+          # Cargo publishes from source. Compare its package bytes before requesting a token.
+          cargo package --locked --no-verify -p iris-api -p iris-plugin-sdk
+          for name in iris-api iris-plugin-sdk; do
+            cmp "target/package/$name-$VERSION.crate" "$RUNNER_TEMP/candidate/$name-$VERSION.crate"
+          done
+          python3 -B scripts/release/plugin_sdk.py pending --packages "$RUNNER_TEMP/candidate" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/release/check-release-gate.py tag --repo "$GITHUB_REPOSITORY" --tag "plugin-sdk-v$VERSION" --sha "$GITHUB_SHA"
       - name: Exchange the GitHub OIDC token for a short-lived crates.io token
+        if: steps.registry.outputs.pending != ''
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      - name: Publish versions not yet on crates.io
+      - name: Publish only missing versions
+        if: steps.registry.outputs.pending != ''
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          PENDING: ${{ steps.registry.outputs.pending }}
         run: |
-          set -euo pipefail
-          # crates.io versions are immutable: upload only crates whose current version is missing.
-          pending=$(python3 - <<'PY'
-          import json, tomllib, urllib.error, urllib.request
-          out = []
-          for name in ("iris-api", "iris-plugin-sdk"):
-              version = tomllib.load(open(f"crates/{name}/Cargo.toml", "rb"))["package"]["version"]
-              req = urllib.request.Request(
-                  f"https://crates.io/api/v1/crates/{name}/{version}",
-                  headers={"User-Agent": "iris-plugin-sdk-publish (github actions)"},
-              )
-              try:
-                  urllib.request.urlopen(req, timeout=30)
-              except urllib.error.HTTPError as err:
-                  if err.code != 404:
-                      raise
-                  out.append(f"-p {name}")
-          print(" ".join(out))
-          PY
-          )
-          if [ -z "$pending" ]; then
-            echo "Every crate version is already on crates.io; nothing to publish."
-            exit 0
-          fi
-          echo "Publishing: $pending"
-          # shellcheck disable=SC2086
-          cargo publish --locked $pending
-
+          case "$PENDING" in
+            "iris-api iris-plugin-sdk") cargo publish --locked -p iris-api -p iris-plugin-sdk ;;
+            "iris-plugin-sdk") cargo publish --locked -p iris-plugin-sdk ;;
+            *) exit 1 ;;
+          esac
+      - name: Record an existing release without claiming a new upload
+        if: steps.registry.outputs.pending == ''
+        run: echo "Both immutable versions already match. No upload requested." >> "$GITHUB_STEP_SUMMARY"
   verify-independent-consumer:
     name: Verify an independent published consumer
-    needs: publish
+    needs: [candidate, publish]
     runs-on: ubuntu-24.04
-    # crates.io can take a short time to expose a newly uploaded version through
-    # the sparse index. Keep the retry here so the release receipt proves that a
-    # clean external project can resolve both published crates, instead of only
-    # proving that the in-tree workspace builds.
     steps:
-      - name: Wait for both crates to be available
-        shell: bash
-        env:
-          PLUGIN_SDK_VERSION: ${{ needs.publish.outputs.version }}
-        run: |
-          set -euo pipefail
-          version="$PLUGIN_SDK_VERSION"
-          if [[ -z "$version" ]]; then
-            echo "The publish job did not provide a crate version" >&2
-            exit 1
-          fi
-          export IRIS_API_VERSION="$version"
-          export IRIS_PLUGIN_SDK_VERSION="$version"
-          for attempt in $(seq 1 30); do
-            if python3 - <<'PY'
-          import json
-          import os
-          import urllib.request
-
-          for name, version in (("iris-api", os.environ["IRIS_API_VERSION"]),
-                                ("iris-plugin-sdk", os.environ["IRIS_PLUGIN_SDK_VERSION"])):
-              with urllib.request.urlopen(
-                  f"https://crates.io/api/v1/crates/{name}/{version}", timeout=20
-              ) as response:
-                  payload = json.load(response)
-              if payload["version"]["num"] != version:
-                  raise RuntimeError(f"{name} returned an unexpected version")
-          PY
-            then
-              exit 0
-            fi
-            echo "crates.io has not exposed both versions yet (attempt ${attempt}/30)"
-            sleep 10
-          done
-          echo "Timed out waiting for the published crates" >&2
-          exit 1
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: plugin-sdk-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Wait for both exact checksums in the public sparse index
+        run: python3 -B scripts/release/plugin_sdk.py wait --packages "$RUNNER_TEMP/candidate"
       - name: Build a clean external plugin project
         shell: bash
         env:
-          PLUGIN_SDK_VERSION: ${{ needs.publish.outputs.version }}
+          PLUGIN_SDK_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           version="$PLUGIN_SDK_VERSION"
@@ -182,8 +194,8 @@ jobs:
           crate-type = ["cdylib"]
 
           [dependencies]
-          iris-api = "${version}"
-          iris-plugin-sdk = "${version}"
+          iris-api = "=${version}"
+          iris-plugin-sdk = "=${version}"
           TOML
           cat > "$work/src/lib.rs" <<'RS'
           // Both published packages must agree on the public command types.
@@ -192,4 +204,5 @@ jobs:
           }
           RS
           cargo generate-lockfile --manifest-path "$work/Cargo.toml"
+          python3 -B scripts/release/plugin_sdk.py published --lock "$work/Cargo.lock" --packages "$RUNNER_TEMP/candidate"
           cargo check --manifest-path "$work/Cargo.toml" --locked

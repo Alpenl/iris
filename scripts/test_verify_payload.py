@@ -16,6 +16,21 @@ import verify_payload as payload
 
 
 class VerifyPayload(unittest.TestCase):
+    def test_git_source_inventory_does_not_trust_packager(self):
+        import package
+
+        root = Path(__file__).resolve().parents[1]
+        expected = payload.source_manifest(root)
+        payload.require_same("source", expected, package.application_inputs())
+        for name in ("CHANGELOG.md", "examples/registry.json", "tests/fixtures/preview/right.dng"):
+            changed = dict(expected)
+            del changed[name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing"):
+                payload.require_same("source", expected, changed)
+        with patch.object(payload.subprocess, "check_output", return_value=b"Cargo.toml\0"):
+            with self.assertRaisesRegex(ValueError, "required source inputs"):
+                payload.source_manifest(root)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

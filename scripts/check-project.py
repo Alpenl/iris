@@ -28,6 +28,8 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_package.py",
     "scripts/test_iris_plugin_cli.py",
     "scripts/test_plugin_ui_harness.py",
+    "scripts/test_iris_governance.py",
+    "scripts/test_user_docs.py",
 }
 
 
@@ -306,12 +308,30 @@ def is_standalone_test_file(path: Path, rel: Path) -> bool:
     )
 
 
-def is_under(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
+NEXT_PACKAGE_ROOTS = ("apps", "tools", "sdk", "contracts", "plugins/bundled")
+SOURCE_ROOTS = ("crates", "examples", "scripts", "build", *NEXT_PACKAGE_ROOTS)
+SDK_FIXTURE_MANIFEST = "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml"
+
+
+def project_sources(root: Path, pattern: str):
+    """Use the same source roots for Rust policies and Cargo membership."""
+    for directory in SOURCE_ROOTS:
+        base = root / directory
+        if not base.is_dir():
+            continue
+        for current, subdirs, files in os.walk(base):
+            subdirs[:] = sorted(set(subdirs) - {"target", "node_modules", ".git", "__pycache__"})
+            for name in sorted(files):
+                if Path(name).match(pattern):
+                    yield Path(current) / name
+
+
+def check_workspace_manifests(root: Path, packages: dict):
+    """An unregistered local package cannot evade the workspace dependency rules."""
+    on_disk = {path.relative_to(root).as_posix() for path in project_sources(root, "Cargo.toml")}
+    on_disk.discard(SDK_FIXTURE_MANIFEST)
+    members = {Path(pkg["manifest_path"]).relative_to(root).as_posix() for pkg in packages.values()}
+    _require(on_disk == members, f"Workspace manifest mismatch: {sorted(on_disk ^ members)}")
 
 
 TOP_MOD_DECL_RE = re.compile(r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|\{)")
@@ -840,6 +860,30 @@ def check_disallowed_lint_suppressions(rel: Path, raw_text: str, *, sanitized: s
     )
 
 
+def check_rust_sources(root: Path, *, read_raw=None, read_no_literals=None, read_prod=None) -> list[Path]:
+    paths = list(project_sources(root, "*.rs"))
+    for path in paths:
+        rel = path.relative_to(root)
+        posix = rel.as_posix()
+        raw = read_raw(path) if read_raw else path.read_text(encoding="utf-8")
+        sanitized = read_no_literals(path) if read_no_literals else strip_comments_and_literals(raw)
+        check_disallowed_lint_suppressions(rel, raw, sanitized=sanitized)
+        if posix.startswith(("crates/iris/src/ui/", "apps/desktop/src/ui/")) and "target_os" in raw:
+            _require(not re.search(r"\btarget_os\b", strip_comments(raw)), f"{rel} scatters target_os cfg in UI layer")
+        if is_standalone_test_file(path, rel):
+            continue
+        if (posix.startswith(("crates/iris/src/", "apps/desktop/src/")) and posix not in CONTROL_ENTRIES
+                and "IRIS_CONTROL" in raw):
+            check_control_gate(posix, raw)
+        prod = read_prod(path) if read_prod else strip_cfg_test_items(sanitized)
+        check_lock_poisoning(rel, raw, prod_code=prod)
+        check_thread_spawns(rel, raw, prod_code=prod)
+    for directory in NEXT_PACKAGE_ROOTS:
+        if (root / directory).is_dir():
+            check_module_cycle_ratchet(root / directory, baseline={}, prod_code_reader=read_prod)
+    return paths
+
+
 def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
     """Run `cargo tree --locked`, trying `--offline` first and falling back to online when uncached."""
     offline_cmd = ["cargo", "tree", "--offline", "--locked", *extra_args]
@@ -1297,6 +1341,25 @@ def discover_python_unit_suites(root: Path) -> list[str]:
     )
 
 
+class _SuiteResult(unittest.TextTestResult):
+    # testsRun counts skipped methods, while skipped can also count whole
+    # classes and individual subtests. Subtracting the two is not meaningful.
+    executed = False
+
+    def addSuccess(self, test):
+        self.executed = True
+        super().addSuccess(test)
+
+    def addSubTest(self, test, subtest, err):
+        self.executed = True
+        super().addSubTest(test, subtest, err)
+
+    def stopTestRun(self):
+        super().stopTestRun()
+        if self.wasSuccessful() and not (self.executed or self.expectedFailures):
+            raise RuntimeError(f"No unittest cases executed ({len(self.skipped)} skipped)")
+
+
 def _run_selected_suite(unit_suite: str):
     # Match python -m unittest scripts/test_name.py, including relative imports.
     sys.path[0] = str(ROOT)
@@ -1308,7 +1371,7 @@ def _run_selected_suite(unit_suite: str):
         # Python 3.11's unittest CLI exits successfully for an empty suite.
         if not suite.countTestCases():
             raise RuntimeError(f"No unittest cases found in {unit_suite}")
-        result = unittest.TextTestRunner().run(suite)
+        result = unittest.TextTestRunner(resultclass=_SuiteResult).run(suite)
     except SystemExit as exc:
         raise RuntimeError(f"{unit_suite} exited before unittest finished") from exc
     if not result.wasSuccessful():
@@ -1457,54 +1520,24 @@ def main():
         official_fut = pool.submit(_check_official_plugins_bundle, ROOT)
         suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
 
-        # 1. Python syntax across scripts/ and examples/
-        for directory in ("scripts", "examples"):
-            base = ROOT / directory
-            if base.is_dir():
-                for script in sorted(base.rglob("*.py")):
-                    ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+        # 1. Python syntax across project source roots
+        for script in project_sources(ROOT, "*.py"):
+            ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
 
-        # 2. Boundary checks: clippy.toml libmpv rules, disallowed suppressions, UI target_os
+        # 2. Clippy boundaries, UI platform isolation, lock poisoning & registered OS threads
         iris_src = ROOT / "crates/iris/src"
         ui_dir = iris_src / "ui"
 
         check_clippy_disallowed_configs(ROOT)
 
-        for crate_dir in sorted(p for p in (ROOT / "crates").iterdir() if p.is_dir()):
-            for subdir_name in ("src", "tests"):
-                subdir = crate_dir / subdir_name
-                if not subdir.is_dir():
-                    continue
-                for path in sorted(subdir.rglob("*.rs")):
-                    rel = path.relative_to(ROOT)
-                    posix = rel.as_posix()
-                    if (posix.startswith("crates/iris/src/") and posix not in CONTROL_ENTRIES
-                            and "IRIS_CONTROL" in read_raw(path) and not is_standalone_test_file(path, rel)):
-                        check_control_gate(posix, read_raw(path))
-                    if any(posix == prefix or posix.startswith(prefix) for prefix in DISALLOWED_LINT_EXEMPT_PREFIXES):
-                        continue
-                    check_disallowed_lint_suppressions(rel, read_raw(path), sanitized=read_no_literals(path))
+        rust_paths = check_rust_sources(
+            ROOT, read_raw=read_raw, read_no_literals=read_no_literals, read_prod=read_prod,
+        )
 
-        for path in sorted(ui_dir.rglob("*.rs")):
-            rel = path.relative_to(ROOT)
-            code = read_no_comments(path)
-            _require(not re.search(r"\btarget_os\b", code), f"{rel} scatters `target_os` cfg in UI layer")
-
-        # 3. Module cycles, lock poisoning, registered OS thread spawns & guest policy sync
+        # 3. Module cycles & guest policy sync
         check_module_cycle_ratchet(ROOT / "crates", prod_code_reader=read_prod)
         check_ui_submodule_cycles(ui_dir, prod_code_reader=read_prod)
         check_vendored_d3d11_patch(ROOT)
-
-        crates_rs = sorted((ROOT / "crates").rglob("*.rs"))
-        example_plugins_rs = sorted((ROOT / "examples/plugins").rglob("*.rs"))
-        for path in sorted([*crates_rs, *example_plugins_rs]):
-            rel = path.relative_to(ROOT)
-            if not is_standalone_test_file(path, rel):
-                raw = read_raw(path)
-                prod = read_prod(path)
-                check_lock_poisoning(rel, raw, prod_code=prod)
-                if is_under(path, ROOT / "crates"):
-                    check_thread_spawns(rel, raw, prod_code=prod)
 
         core_library_text = read_raw(ROOT / "crates/iris-core/src/library.rs")
         check_webdav_media_extensions(
@@ -1626,7 +1659,7 @@ def main():
         )
         _require(not (ROOT / "crates/iris-core/src/plugin").exists(), "Legacy plugin runtime must not return")
         _require(not list((ROOT / "examples/plugins").rglob("*.py")), "Python plugin examples must not return")
-        for path in crates_rs:
+        for path in rust_paths:
             code = read_no_comments(path)
             _require("BuiltinPlugin" not in code, f"{path}: native builtin plugin bypass")
             _require(not re.search(r"Module::deserialize|\.deserialize_file\(", code), f"{path}: forbidden machine-code cache")
@@ -1670,7 +1703,7 @@ def main():
         for name, package in pkgs.items():
             _require(re.fullmatch(r"0\.0\.[0-9]+", package["version"]),
                      f"{name} must remain below 0.1.0 unless explicitly authorized")
-        for manifest in [*ROOT.glob("examples/plugins/*/plugin.json"), *ROOT.glob("crates/*/plugin.json")]:
+        for manifest in project_sources(ROOT, "plugin.json"):
             declared = json.loads(manifest.read_text(encoding="utf-8"))
             for key in ("version", "api_version"):
                 _require(re.fullmatch(r"0\.0\.[0-9]+", declared[key]),
@@ -1803,18 +1836,7 @@ def main():
         bad_app = forbidden_in(app_deps, {"iris-mpv", "iris"})
         _require(not bad_app, f"iris-app must stay headless and mpv-free, found {bad_app}")
 
-        crates_on_disk = {
-            p.name for p in (ROOT / "crates").iterdir() if p.is_dir() and (p / "Cargo.toml").is_file()
-        }
-        workspace_non_example_crates = {
-            Path(p["manifest_path"]).parent.name
-            for p in pkgs.values()
-            if is_under(Path(p["manifest_path"]), ROOT / "crates")
-        }
-        _require(
-            crates_on_disk == workspace_non_example_crates,
-            f"Unregistered crates/ directories: {crates_on_disk ^ workspace_non_example_crates}",
-        )
+        check_workspace_manifests(ROOT, pkgs)
 
         # 7. Rust toolchain version sync across CI workflows & standalone fixtures
         tc_text = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
@@ -1826,7 +1848,7 @@ def main():
             all(p["rust_version"] in allowed_msrv for p in pkgs.values()),
             "Workspace package rust-version must match the pinned toolchain",
         )
-        fixture_manifest = ROOT / "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml"
+        fixture_manifest = ROOT / SDK_FIXTURE_MANIFEST
         if fixture_manifest.is_file():
             with fixture_manifest.open("rb") as fh:
                 fixture_pkg = tomllib.load(fh).get("package", {})

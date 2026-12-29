@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,6 +119,30 @@ def verify_dmg(dmg: Path, archive: Path) -> None:
         mount.rmdir()
 
 
+def source_manifest(root: Path) -> dict:
+    """Build the verifier's inventory from Git, independently of the packager's file walk."""
+    required = {
+        "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
+        "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+        *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
+    }
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    directories = {"crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
+                   *workspace["members"]}
+    tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z", "--",
+                                       *sorted(required | directories)], cwd=root)
+    names = set(tracked.decode("utf-8").split("\0")) - {""}
+    if missing := required - names:
+        raise ValueError(f"missing required source inputs in Git: {sorted(missing)}")
+    expected = {}
+    for name in sorted(names):
+        path = root / name
+        if path.resolve() != root.resolve() / name or not path.is_file():
+            raise ValueError(f"missing or redirected source input: {name}")
+        expected[name] = sha256(path)
+    return expected
+
+
 def verify_app_source(archive: Path, expected: dict) -> None:
     actual = {}
     with tarfile.open(archive, "r|gz") as source:
@@ -152,8 +177,6 @@ def verify_sources(dist: Path, stem: str, expected: dict, media_lock: bytes) -> 
 
 
 def main() -> None:
-    import package
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--version", required=True)
@@ -162,7 +185,8 @@ def main() -> None:
     if not re.fullmatch(r"0\.0\.[0-9]+", args.version):
         parser.error("expected release version 0.0.x")
     stem = f"Iris-{args.version}-{args.target}"
-    verify_sources(args.dist, stem, package.application_inputs(), Path(__file__).with_name("sources.lock.json").read_bytes())
+    verify_sources(args.dist, stem, source_manifest(Path(__file__).resolve().parents[2]),
+                   Path(__file__).with_name("sources.lock.json").read_bytes())
     if args.target.startswith("macos-"):
         verify_dmg(args.dist / (stem + ".dmg"), args.dist / (stem + ".zip"))
 

@@ -1,5 +1,13 @@
 {
   "source": "a0453e7320117f7a67bff1612b89a83cf6a1cd97",
+  "guide": {
+    "player": "0.0.67",
+    "crates": {"iris-api": "0.0.9", "iris-plugin-sdk": "0.0.9"},
+    "schema": 2,
+    "apis": ["0.0.3", "0.0.9"],
+    "independent": ["leesing/iris-theme-aurora-glass"],
+    "bundled": ["iris.guides", "iris.webdav"]
+  },
   "actions_source": "crates/iris-core/src/keymap/catalog.rs#L165-L467",
   "settings_source": "crates/iris-core/src/settings/mod.rs#L198-L451",
   "ownership_source": "d11cefe6:docs/FEATURES.md",

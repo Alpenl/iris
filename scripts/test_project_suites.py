@@ -60,7 +60,10 @@ class ProjectSuiteTests(unittest.TestCase):
                 self.assertNotIn("unexpected import", proc.stderr)
 
     def test_normal_gate_rejects_empty_discovery_and_renamed_baselines(self):
-        required = ("test_package.py", "test_iris_plugin_cli.py", "test_plugin_ui_harness.py")
+        required = (
+            "test_package.py", "test_iris_plugin_cli.py", "test_plugin_ui_harness.py",
+            "test_iris_governance.py", "test_user_docs.py",
+        )
         empty = self.project()
         self.assertNotEqual(empty.returncode, 0)
         self.assertIn("(none)", empty.stdout)
@@ -123,17 +126,85 @@ class ProjectSuiteTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(failure, proc.stderr)
 
-    def test_explicit_platform_skip_is_reported(self):
+    def test_no_executed_cases_is_not_success(self):
+        for skip in (
+            '@unittest.skip("different platform")\ndef test_skip(self): pass',
+            '@classmethod\ndef setUpClass(cls): raise unittest.SkipTest("different platform")\n'
+            'def test_skip(self): pass',
+            'def test_skip(self):\n    with self.subTest(platform=1): self.skipTest("unavailable")',
+        ):
+            with self.subTest(skip=skip):
+                self.write("test_platform.py", "import unittest\nclass PlatformTests(unittest.TestCase):\n"
+                           + textwrap.indent(skip, "    "))
+                proc = self.project("--python-unit-suite", "scripts/test_platform.py")
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("No unittest cases executed", proc.stderr)
+                self.assertNotIn("OK (skipped", proc.stderr)
+
+    def test_explicit_platform_skips_are_reported_alongside_executed_cases(self):
         self.write("test_platform.py", """
             import unittest
             class PlatformTests(unittest.TestCase):
                 @unittest.skip("different platform")
                 def test_platform(self):
                     self.fail("should not run")
+                def test_portable(self):
+                    with self.subTest(platform=1):
+                        self.skipTest("unavailable")
+                    with self.subTest(platform=2):
+                        self.assertTrue(True)
         """)
         proc = self.project("--python-unit-suite", "scripts/test_platform.py")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("skipped=1", proc.stderr)
+        self.assertIn("skipped=2", proc.stderr)
+
+    def test_new_source_roots_enforce_existing_rust_policies(self):
+        for name in ("apps/desktop", "tools/import", "sdk/api", "contracts/guest", "plugins/bundled/guides"):
+            source = self.root / name / "src/lib.rs"
+            source.parent.mkdir(parents=True)
+            for snippet, expected in (
+                ("std::thread::spawn(|| {});", "unregistered OS thread"),
+                ("state.lock().unwrap();", "unwraps a lock"),
+                ("#[allow(clippy::disallowed_types)] fn bypass() {}", "suppresses"),
+            ):
+                with self.subTest(source=name, snippet=snippet):
+                    source.write_text(snippet, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, expected) as error:
+                        check_project.check_rust_sources(self.root)
+                    self.assertIn(str(source.relative_to(self.root)), str(error.exception))
+            source.write_text("#[cfg(test)] fn test() { state.lock().unwrap(); }", encoding="utf-8")
+            check_project.check_rust_sources(self.root)
+
+    def test_new_desktop_sources_keep_platform_and_module_boundaries(self):
+        src = self.root / "apps/desktop/src"
+        (src / "ui").mkdir(parents=True)
+        ui = src / "ui/mod.rs"
+        ui.write_text('#[cfg(target_os = "linux")] fn bad() {}', encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "target_os"):
+            check_project.check_rust_sources(self.root)
+        ui.write_text("use crate::state::Window;", encoding="utf-8")
+        (src / "lib.rs").write_text("mod ui;\nmod state;", encoding="utf-8")
+        state = src / "state.rs"
+        state.write_text("use crate::ui::Button;", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "New cycle edges"):
+            check_project.check_rust_sources(self.root)
+        state.write_text("pub struct Window;", encoding="utf-8")
+        check_project.check_rust_sources(self.root)
+
+    def test_unregistered_packages_do_not_escape_workspace_checks(self):
+        known = self.root / "crates/iris/Cargo.toml"
+        known.parent.mkdir(parents=True)
+        known.write_text('[package]\nname = "iris"\n', encoding="utf-8")
+        packages = {"iris": {"manifest_path": str(known)}}
+        for name in ("apps/desktop", "sdk/api", "tools/cli", "contracts/guest", "plugins/bundled/a"):
+            manifest = self.root / name / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('[package]\nname = "extra"\n', encoding="utf-8")
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(AssertionError, name):
+                    check_project.check_workspace_manifests(self.root, packages)
+                manifest.unlink()
+        check_project.check_workspace_manifests(self.root, packages)
 
     def test_report_mode_is_exclusive_and_never_falls_back_to_normal_checks(self):
         report = self.root / "report.json"

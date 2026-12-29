@@ -1,7 +1,10 @@
 """Read Iris Next registers for the CLI and the offline documentation checks."""
 from collections import Counter, defaultdict
+from datetime import date
 from graphlib import CycleError, TopologicalSorter
+from hashlib import sha256
 import json
+from pathlib import Path
 import re
 import sys
 
@@ -15,7 +18,7 @@ else:
 
 TASK = r"M\d+-\d+[a-z]+"
 FEATURE = r"F\d{2,}"
-# Decisions 0003 and 0004. Adding a group or changing a classification must not silently
+# Decisions 0003–0005. Adding a group or changing a classification must not silently
 # remove a desktop commitment from the release gate.
 INDEPENDENT = {
     *(f"M0-5{letter}" for letter in "abcdefghi"),
@@ -29,10 +32,40 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def acceptance_floor():
+    """Independent commitments from the last reviewed revision and decision 0005."""
+    path = Path(__file__).with_name("fixtures") / "iris-next-acceptance.json"
+    return parse_evidence_json(path.read_text(encoding="utf-8"))
+
+
+def check_minimums(records, assignments):
+    floor = acceptance_floor()
+    expected = [(key, scope) for scope, keys in floor["scopes"].items() for key in keys]
+    require(len(expected) == len(records) and dict(expected).keys() == records.keys(),
+            "ACCEPTANCE missing or duplicate task in scope baseline")
+    for key, scope in expected:
+        require(records[key]["scope"] == scope, f"ACCEPTANCE changed scope: {key} needs {scope}")
+    require(floor["features"].keys() == assignments.keys(), "FEATURES coverage baseline differs")
+    for feature, keys in floor["features"].items():
+        require(keys and assignments[feature] == keys[0]
+                and set(keys) <= records.keys()
+                and all(feature in records[k]["features"] for k in keys), f"FEATURES wrong coverage: {feature}")
+    # A prerequisite may be indirect. Do not require redundant direct edges.
+    ancestors = {}
+    graph = {k: row["requires"] for k, row in records.items()}
+    for k in TopologicalSorter(graph).static_order():
+        ancestors[k] = set(graph[k]).union(*(ancestors[p] for p in graph[k]))
+    for key, parents in floor["requires"].items():
+        missing = set(parents) - ancestors.get(key, set())
+        require(not missing, f"TASKS missing prerequisite: {key} {sorted(missing)}")
+    for k, row in records.items():
+        row["affected_tasks"] = sorted(other for other, upstream in ancestors.items() if k in upstream)
+
+
 def signed_off(key, result):
     """Evidence text is not part of the status. Explanations live in linked records."""
     status, _, evidence = result.partition(" ")
-    closed = status in {"通过", "经审查不适用"}
+    closed = status == "通过"
     require(closed or status in {"待验", "失败", "缺少环境", "部分通过"},
             f"ACCEPTANCE invalid status: {key}")
     if closed:
@@ -102,7 +135,9 @@ def dependency_graph(tasks, keys):
 
 def check_scenarios(page, desktop):
     """Each architecture scenario reuses desktop evidence before the final review."""
+    required = acceptance_floor()["scenarios"]
     expected = {f"V{i:02}" for i in range(1, 11)}
+    require(required.keys() == expected, "Missing scenario baseline")
     for row in page.splitlines():
         if not row.startswith("| V"):
             continue
@@ -110,13 +145,14 @@ def check_scenarios(page, desktop):
         key = cells[0]
         require(len(cells) == 5 and all(cells) and key in expected, f"Invalid or duplicate scenario: {key}")
         expected.remove(key)
-        if key in {"V04", "V10"}:
-            require("[M3-2j](ACCEPTANCE.md#m3-2j)" in cells[-1].split(),
-                    f"Missing independent plugin scenario evidence: {key}")
+        observed = set()
         for link in cells[-1].split():
             match = re.fullmatch(r"\[(" + TASK + r")\]\(ACCEPTANCE\.md#([^)]+)\)", link)
             require(match and match[1] in desktop and not match[1].startswith("M5-2")
                     and match[1].lower() == match[2], f"Invalid scenario evidence: {key} {link}")
+            require(match[1] not in observed, f"Duplicate scenario evidence: {key}")
+            observed.add(match[1])
+        require(set(required[key]) <= observed, f"Missing scenario evidence: {key}")
     require(not expected, f"Missing architecture scenarios: {sorted(expected)}")
 
 
@@ -192,17 +228,20 @@ def read_registers(features, tasks, acceptance):
         labels = covered + (["复验", *sorted(reviews[key])] if reviews[key] else [])
         require(cells[1] == (" ".join(labels) or "—"), f"ACCEPTANCE wrong coverage: {key}")
         closed = signed_off(key, cells[-1])
-        require(key not in independent or not cells[-1].startswith("经审查不适用"),
-                f"ACCEPTANCE independent task requires real verification: {key}")
+        links = re.findall(r"\]\(([^\s()]+)\)", cells[-1])
+        if closed:
+            require(links and re.fullmatch(rf"records/{key}/[0-9a-f]{{64}}\.json", links[0]),
+                    f"ACCEPTANCE first evidence must be a task-specific receipt: {key}")
         require(closed == done, f"ACCEPTANCE status differs from TASKS: {key}")
         require(cells[4] in CHECKS, f"ACCEPTANCE unknown scope: {key}")
         records[key].update(
             features=sorted(covered + list(reviews[key])), first=covered, requires=sorted(graph[key]),
             independent=key in independent, action=cells[2], expected=cells[3], scope=cells[4],
-            status=cells[-1].split()[0], required_checks=["local", "ci", *CHECKS[cells[4]]],
+            status=cells[-1].split()[0], evidence_links=links, required_checks=["local", "ci", *CHECKS[cells[4]]],
         )
         results[key] = closed
     require(checklist.keys() == results.keys(), f"ACCEPTANCE missing: {sorted(checklist.keys() - results.keys())}")
+    check_minimums(records, assignments)
     complete = {key for key, done in results.items() if done}
     for key in complete:
         require(graph[key] <= complete, f"ACCEPTANCE unmet prerequisites: {key} {sorted(graph[key] - complete)}")
@@ -223,6 +262,61 @@ CHECKS = {
     "通用": (), "旧端": ("windows", "macos"), "桌面": DESKTOP,
     "包": ("package",), "联机": ("service",), "发行": (*DESKTOP, "release"),
 }
+CHALLENGE_INPUTS = {"host", "sdk", "webdav", "author_tools", "public_reference"}
+RELEASE_FILES = {"windows-x64-installer", "windows-x64-zip", "linux-x64-appimage",
+                 "macos-arm64-dmg", "macos-arm64-zip", "macos-x64-dmg", "macos-x64-zip"}
+
+
+def check_approvals(root, records):
+    """Inspect archived public summaries, without borrowing the current HEAD as their tested revision."""
+    approved = {}
+    for key, row in records.items():
+        if row["status"] != "通过":
+            continue
+        links = row["evidence_links"]
+        require(links and re.fullmatch(rf"records/{key}/[0-9a-f]{{64}}\.json", links[0]),
+                f"ACCEPTANCE wrong receipt path: {key}")
+        rel = links[0]
+        path = root / "docs" / rel
+        require(path.resolve() == root.resolve() / "docs" / rel and path.is_file(),
+                f"ACCEPTANCE missing or redirected record: {key}")
+        raw = path.read_bytes()
+        require(sha256(raw).hexdigest() == path.stem, f"ACCEPTANCE altered receipt: {key}")
+        record = parse_evidence_json(raw.decode("utf-8"))
+        require(isinstance(record, dict) and record.get("scope") == row["scope"],
+                f"ACCEPTANCE receipt scope mismatch: {key}")
+        base, revision = record.get("base"), record.get("revision")
+        require(all(isinstance(v, str) and COMMIT.fullmatch(v) for v in (base, revision)),
+                f"ACCEPTANCE missing revision: {key}")
+        verify_evidence({"query": key, "revision": revision, "dirty": False, "tasks": [row]}, record, base)
+        fields = {"schema", "task", "base", "revision", "dirty", "scope", "checks", "artifact_sha256",
+                  "run_id", "review_id", "performed_by", "reviewed_by", "reviewed_on"}
+        if key == "M3-2j":
+            fields.add("inputs")
+        if key in {"M5-2b", "M5-2c"}:
+            fields.add("packages")
+        require(record.keys() <= fields and all(
+                c.keys() == {"id", "status", "matched", "sha256"}
+                and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", c["id"]) for c in record["checks"]),
+                f"ACCEPTANCE unexpected public receipt content: {key}")
+        for field in ("run_id", "review_id", "performed_by", "reviewed_by"):
+            value = record.get(field)
+            require(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", value),
+                    f"ACCEPTANCE missing public reference: {key} {field}")
+        require(record["performed_by"].casefold() != record["reviewed_by"].casefold(),
+                f"ACCEPTANCE self review: {key}")
+        reviewed = record.get("reviewed_on")
+        require(isinstance(reviewed, str) and date.fromisoformat(reviewed).isoformat() == reviewed,
+                f"ACCEPTANCE invalid review date: {key}")
+        require(isinstance(record.get("artifact_sha256"), str) and DIGEST.fullmatch(record["artifact_sha256"]),
+                f"ACCEPTANCE missing artifact manifest: {key}")
+        approved[key] = record
+        row["tested_revision"] = revision
+        row["review_id"] = record["review_id"]
+    if "M5-2c" in approved:
+        require("M5-2b" in approved and all(approved["M5-2b"][k] == approved["M5-2c"][k]
+                for k in ("revision", "artifact_sha256", "packages")),
+                "ACCEPTANCE published release differs from approved candidate")
 
 
 def task_context(root, key, source):
@@ -232,6 +326,7 @@ def task_context(root, key, source):
     pending, records = read_registers(page("FEATURES"), page("TASKS"), page("ACCEPTANCE"))
     scenarios = page("ARCHITECTURE-ACCEPTANCE")
     check_scenarios(scenarios, records.keys() - INDEPENDENT)
+    check_approvals(root, records)
     require(key in records or key in pending, f"Unknown task or feature: {key}")
     selected = []
     for task, record in records.items():
@@ -243,7 +338,18 @@ def task_context(root, key, source):
                 number, goal, action, expected, _ = (s.strip() for s in line.strip("|").split("|"))
                 details[number] = {"goal": goal, "action": action, "expected": expected}
         record["scenarios"] = details
+        if task == "M3-2j":
+            record["required_digests"] = {"inputs": sorted(CHALLENGE_INPUTS)}
+        elif task in {"M5-2b", "M5-2c"}:
+            record["required_digests"] = {"packages": sorted(RELEASE_FILES)}
+        if task == "M0-1a":
+            fixture = Path(__file__).with_name("fixtures") / "iris-next-baseline.json"
+            record["baseline_source"] = parse_evidence_json(fixture.read_text(encoding="utf-8"))["source"]
         record["references"] = [f"docs/{name}.md#{task.lower()}" for name in ("TASKS", "ACCEPTANCE")]
+        record["affected_scenarios"] = sorted(
+            line.split("|")[1].strip() for line in scenarios.splitlines()
+            if line.startswith("| V") and any(f"[{k}](ACCEPTANCE.md#" in line
+                                              for k in record["affected_tasks"]))
         selected.append(record)
     return {"schema": 1, "query": key, "revision": source[0], "dirty": source[1], "tasks": selected,
             "evidence": "not_checked", "manual_review_required": True}
@@ -272,6 +378,12 @@ def verify_evidence(context, receipt, base):
         require(isinstance(digest, str) and DIGEST.fullmatch(digest), f"Missing digest: {name}")
     missing = set(context["tasks"][0]["required_checks"]) - observed
     require(not missing, f"Missing checks: {sorted(missing)}")
+    if key == "M3-2j" or key in {"M5-2b", "M5-2c"}:
+        field, keys = (("inputs", CHALLENGE_INPUTS) if key == "M3-2j" else ("packages", RELEASE_FILES))
+        digests = receipt.get(field)
+        require(isinstance(digests, dict) and keys == digests.keys()
+                and all(isinstance(v, str) and DIGEST.fullmatch(v) for v in digests.values()),
+                f"Missing or invalid {field} digest: {key}")
 
 
 def print_task(root, args, source):

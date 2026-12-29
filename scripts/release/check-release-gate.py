@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Require trusted Checks results and an unchanged release tag."""
+"""Verify trusted Checks, candidate files, independent approval and the release tag."""
 import argparse
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -104,6 +107,40 @@ def tag(repo, name, sha, fetch):
         data = fetch(f"repos/{repo}/git/tags/{target}")
 
 
+def candidate_digest(directory):
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError("Invalid candidate entry")
+        if path.is_file():
+            with path.open("rb") as stream:
+                files[path.relative_to(directory).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not files:
+        raise ValueError("Missing candidate files")
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def independent_approval(environment, expected_tag, env, fetch):
+    # Approval history is scoped to a run, not an attempt. Never reuse it after a rerun.
+    repo, run_id = env["GITHUB_REPOSITORY"], env["GITHUB_RUN_ID"]
+    if (repo != "Alpenl/iris" or env["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+            or env["GITHUB_REF"] != f"refs/tags/{expected_tag}" or env["GITHUB_RUN_ATTEMPT"] != "1"
+            or not re.fullmatch("[1-9][0-9]*", run_id) or not re.fullmatch("[1-9][0-9]*", env["GITHUB_ACTOR_ID"])
+            or not re.fullmatch("[0-9a-f]{40}", env["GITHUB_SHA"])):
+        raise ValueError("Expected a fresh manual dispatch on the exact release tag")
+    reviews = fetch(f"repos/{repo}/actions/runs/{run_id}/approvals")
+    if not isinstance(reviews, list) or len(reviews) != 1:
+        raise ValueError("Expected one independent environment approval for this run")
+    review = reviews[0]
+    reviewer = review["user"]
+    if (review["state"] != "approved" or [item["name"] for item in review["environments"]] != [environment]
+            or reviewer["type"] != "User" or type(reviewer["id"]) is not int or reviewer["id"] < 1
+            or reviewer["id"] == int(env["GITHUB_ACTOR_ID"])
+            or not reviewer["login"] or reviewer["login"].casefold() == env["GITHUB_ACTOR"].casefold()):
+        raise ValueError("Missing independent approval for the requested environment")
+    return tag(repo, expected_tag, env["GITHUB_SHA"], fetch)
+
+
 def main(argv: list[str] | None = None, fetch=gh_api) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -113,13 +150,28 @@ def main(argv: list[str] | None = None, fetch=gh_api) -> int:
         command.add_argument("--sha", required=True)
         if name == "tag":
             command.add_argument("--tag", required=True)
+    command = commands.add_parser("candidate")
+    command.add_argument("directory", type=Path)
+    command = commands.add_parser("approval")
+    command.add_argument("--environment", required=True)
+    command.add_argument("--tag", required=True)
+    command.add_argument("--digest", required=True)
+    command.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
-        print("error: SHA must be 40 lowercase hexadecimal characters", file=sys.stderr)
-        return 1
     try:
-        passed, reason = (checks(args.repo, args.sha, fetch) if args.command == "checks"
-                          else tag(args.repo, args.tag, args.sha, fetch))
+        if args.command == "candidate":
+            print(f"digest={candidate_digest(args.directory)}")
+            return 0
+        if args.command == "approval":
+            if candidate_digest(args.directory) != args.digest:
+                raise ValueError("Candidate files differ from the verified build")
+            passed, reason = independent_approval(args.environment, args.tag, os.environ, fetch)
+        elif not re.fullmatch(r"[0-9a-f]{40}", args.sha):
+            raise ValueError("SHA must be 40 lowercase hexadecimal characters")
+        elif args.command == "checks":
+            passed, reason = checks(args.repo, args.sha, fetch)
+        else:
+            passed, reason = tag(args.repo, args.tag, args.sha, fetch)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

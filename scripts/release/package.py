@@ -223,9 +223,16 @@ def _application_input_paths():
             "rust-toolchain.toml",
             "LICENSE-MIT",
             "LICENSE-APACHE",
+            "CHANGELOG.md",
+            "examples/registry.json",
+            "tests/fixtures/preview/README.md",
+            "tests/fixtures/preview/generate.py",
+            "tests/fixtures/preview/plain.jxl",
+            "tests/fixtures/preview/alpha.jxl",
+            "tests/fixtures/preview/right.dng",
             "scripts/build-official-plugins.py",
         )
-        if (ROOT / name).is_file()
+        if (ROOT / name).is_file() and (ROOT / name).resolve() == ROOT.resolve() / name
     }
     # cargo vendor omits path dependencies. Keep their original paths so
     # [patch.crates-io] still resolves in the extracted application archive.

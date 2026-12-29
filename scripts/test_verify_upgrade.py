@@ -12,6 +12,21 @@ import verify_upgrade as upgrade
 
 
 class UpgradeTests(unittest.TestCase):
+    def test_notice_is_separate_from_full_and_delta_replay(self):
+        notes = "Install separately. Keep your current profile."
+        notice = upgrade.migration_notice("0.0.67", "0.0.70", notes)
+        self.assertEqual(notice, {"schema": 1, "version": "0.0.70", "tag": "v0.0.70", "notes": notes,
+                                  "html_url": "https://github.com/Alpenl/iris/releases/tag/v0.0.70", "assets": []})
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "latest.json").write_text(json.dumps(notice), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "cannot serve"):
+                upgrade.run_previous(root, root, "0.0.67", "0.0.70")
+        for version, text in (("0.0.67", notes), ("0.0.66", notes), ("0.1.0", notes),
+                              ("v0.0.70", notes), ("0.0.70", " ")):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                upgrade.migration_notice("0.0.67", version, text)
+
     def test_dry_run_selects_a_stable_numeric_pair(self):
         releases = [{"tag_name": name, "draft": draft, "prerelease": prerelease}
                     for name, draft, prerelease in [
@@ -38,10 +53,10 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.expected_deltas({"deltas": rows}, "0.0.9", "0.0.10")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
-            (path / "latest.json").write_text(json.dumps({"deltas": [row]}), encoding="utf-8")
+            (path / "latest.json").write_text(json.dumps({"assets": [{"name": "Iris.zip"}], "deltas": [row]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "missing or unlisted"):
                 upgrade.run_previous(path, path, "0.0.9", "0.0.10")
-            (path / "latest.json").write_text("{}", encoding="utf-8")
+            (path / "latest.json").write_text('{"assets": [{"name": "Iris.zip"}]}', encoding="utf-8")
             (path / row["name"]).touch()
             with self.assertRaisesRegex(ValueError, "missing or unlisted"):
                 upgrade.run_previous(path, path, "0.0.9", "0.0.10")
@@ -73,7 +88,7 @@ class UpgradeTests(unittest.TestCase):
     def test_old_client_isolated_from_ci_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
-            (path / "latest.json").write_text("{}", encoding="utf-8")
+            (path / "latest.json").write_text('{"assets": [{"name": "Iris.zip"}]}', encoding="utf-8")
             with (patch.object(upgrade, "unpack_prior", return_value="c" * 40),
                   patch.dict(upgrade.os.environ, {"GH_TOKEN": "no", "IRIS_UPDATE_SIGNING_KEY": "no",
                                                   "IRIS_SETTINGS": "no", "RUSTC_WRAPPER": "no"}),

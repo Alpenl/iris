@@ -17,7 +17,7 @@
 
 </div>
 
-> **Iris Next development branch.** The downloads, screenshots, supported platforms and privacy defaults below describe the released player. The [engineering guide](docs/README.md), [work plan](docs/TASKS.md) and [acceptance matrix](docs/ACCEPTANCE.md) track the planned desktop rewrite for Windows, macOS and Linux.
+> **Iris Next development branch.** This guide describes [Iris 0.0.67](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97) for macOS and Windows. The download link opens the latest release, which may differ. For the planned Windows, macOS and Linux rewrite, see the [engineering guide](docs/README.md), [work plan](docs/TASKS.md) and [acceptance matrix](docs/ACCEPTANCE.md).
 
 ![Iris playing a video, with the playlist in the sidebar](docs/images/player-en.webp)
 
@@ -59,7 +59,7 @@ On macOS, check the release notes for the signing method. When you first switch 
 - **[Library](https://iris-plugins.github.io/iris-website/en/guide/sidebar/)**: a queue across folders and remote sources, M3U import and export, favorites, bookmarks, and built-in WebDAV for a NAS.
 - **System video thumbnails** are off by default. Enable them in Settings → General → Basic for Finder or Windows Explorer without changing your default player. Windows requires the Setup installer.
 - **[Your own setup](https://iris-plugins.github.io/iris-website/en/guide/appearance/)**: six built-in themes, four interface sizes, workspace presets, and shortcut schemes for [Iris, mpv, PotPlayer and IINA](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/).
-- **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or a public GitHub repository. You review the permissions first.
+- **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: For manual installs from the directory or a public GitHub repository, you review and confirm the requested permissions first. [Bundled plugins](#write-a-plugin-or-theme) have a different first-install policy.
 - **[Privacy](https://iris-plugins.github.io/iris-website/en/guide/privacy/)**: Iris never modifies your media. Privacy mode stops recording history, passwords stay in the system keychain, and settings can be backed up to a file.
 
 The interface is available in English and Simplified Chinese.
@@ -120,13 +120,15 @@ See [all shortcuts](https://iris-plugins.github.io/iris-website/en/guide/shortcu
 
 ## Write a plugin or theme
 
-A theme is a single JSON file. Plugins are written in Rust and run in a [Wasmtime](https://wasmtime.dev) sandbox with only the permissions the user grants.
+A theme is a single JSON file. Rust plugins run in a [Wasmtime](https://wasmtime.dev) sandbox.
+
+On first install, Iris automatically grants all declared permissions to the bundled composition guides (`iris.guides`) and WebDAV (`iris.webdav`) plugins. Updates that add permissions require your approval.
 
 - [Make a theme](https://iris-plugins.github.io/iris-website/en/plugins/theme-quickstart/) · [theme template](https://github.com/iris-plugins/iris-theme-template)
 - [Write a Rust plugin](https://iris-plugins.github.io/iris-website/en/plugins/rust-quickstart/) · [plugin template](https://github.com/iris-plugins/iris-plugin-template)
 - [Add it to the community directory](https://iris-plugins.github.io/iris-website/en/plugins/publish/)
 
-Community plugins live in the [iris-plugins](https://github.com/iris-plugins) organization.
+The [sample directory](examples/registry.json) lists repositories from [iris-plugins](https://github.com/iris-plugins) and independent authors, including [leesing/iris-theme-aurora-glass](https://github.com/leesing/iris-theme-aurora-glass). Check each entry’s `github_spec` for its source.
 
 ## Get help and take part
 
@@ -172,20 +174,24 @@ crates/
 ├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
 │                          manifest verification, SHA-256 staging, and in-place replacement
 │  # Plugin API and official plugins
-├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.5)
-├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (API 0.1 series)
+├── iris-api/              Shared protocol types (crate 0.0.9, protocol 2 / ABI 2, serde only)
+├── iris-plugin-sdk/       Guest SDK for Wasm plugins (crate 0.0.9)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
-examples/plugins/          Host regression fixtures (themes and SDK examples)
+examples/
+├── registry.json          Community directory sample (schema_version = 2, api_version = 0.0.3 / 0.0.9 by entry)
+└── plugins/               Host regression fixtures (themes and SDK examples)
 docs/                      Architecture, decisions and plugin specifications
 scripts/                   Project checks and build tooling
 ```
+
+Official plugins have their own versions. See the [bundled package index](Resources/Plugins/index.json) for versions and checksums.
 
 Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `iris-core` → `iris-base`. `iris-app` also uses `iris-updater`, which depends only on `iris-base`. `iris-mpv` is used by `iris-core` and by the video layer in `iris`. Only `iris` uses GPUI, and no host crate depends on the guest SDK. `scripts/check-project.py` checks the dependency graph in CI. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full rules.
 
 </details>
 
-Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Dockable panels and text areas](docs/PLUGIN_PANELS.md) · [Plugin API 0.1 guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
+Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Dockable panels and text areas](docs/PLUGIN_PANELS.md) · [Released plugin API compatibility matrix](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
 
 ## License
 

@@ -43,6 +43,8 @@ class PathPolicyTests(unittest.TestCase):
             ([f".agents/skills/iris-{role}/SKILL.md" for role in ("task", "fix", "review", "handoff")], SCRIPTS),
             ([".agents/skills/iris-task/extra.py"], PLATFORMS),
             (["scripts/fixtures/iris-next-baseline.json", "docs/FEATURES.md"], SCRIPTS),
+            (["scripts/fixtures/iris-next-acceptance.json"], SCRIPTS),
+            (["scripts/test_iris_governance.py", "scripts/test_user_docs.py"], SCRIPTS),
             (["scripts/docs_baseline.py", "crates/iris/src/main.rs"], PLATFORMS),
             (["scripts/ci-changes.py", "scripts/fixtures/iris-next-baseline.json"], REBUILD),
             (["scripts/release/verify_upgrade.py", "scripts/release/verify_payload.py"], SCRIPTS),
@@ -59,15 +61,30 @@ class PathPolicyTests(unittest.TestCase):
                 self.assertEqual(changes.classify(paths, self.crates)[:3], expected)
 
         for path in [
-            ".md", "docs/picture.png", "docs.md.txt", "examples/plugins/README.md",
-            "fake\nREADME.md", "docs/multi\rline.md", "docs/a.md\n",
+            "docs/picture.png", "examples/plugins/README.md", "docs/multi\rline.md", "docs/a.md\n",
             "scripts/test_.py", "scripts/test_near-miss.py", "scripts/tests/test_nested.py",
             "scripts/test_foo.py\n", "scripts/test_测试.py",
             "scripts/fixtures/iris-next-baseline.json.bak", "scripts/fixtures/new.json",
             ".github/pull_request_template.md", "scripts/new.py", "scripts/check-project.py.bak",
             "scripts/release/build-media.py", ".github/workflows/media-sdk.yml",
-            "crates/iris-api-extra/src/lib.rs", "Resources/PluginsOld/index.json",
         ]:
+            with self.subTest(path=path):
+                self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
+
+    def test_next_and_unknown_production_inputs_require_rebuild(self):
+        for path in (
+            "contracts/public.json", "sdk/api/src/lib.rs", "sdk/typescript/index.ts",
+            "plugins/bundled/guides/plugin.json", "apps/desktop/Cargo.toml", "tools/xtask/src/main.rs",
+            "crates/iris-api-extra/src/lib.rs", "Resources/PluginsOld/index.json",
+            "new-root/file.rs", "new-root/build.recipe", "unknown",
+            ".md", "docs.md.txt", "fake\nREADME.md",
+        ):
+            with self.subTest(path=path):
+                result = changes.classify(["docs/guide.md", "scripts/test_docs.py", "crates/iris/src/main.rs", path],
+                                          self.crates)
+                self.assertEqual(result[:3], REBUILD)
+                self.assertIn(ascii(path), result.reason)
+        for path in ("crates/iris/src/ui/button.rs", "apps/desktop/src/ui/button.rs"):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
 
@@ -102,10 +119,37 @@ class PathPolicyTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 changes.paths_z(raw)
         paths = changes.paths_z(b"docs/a.md\0src/\xff.rs\0")
-        self.assertEqual(changes.classify(paths, self.crates)[:3], PLATFORMS)
+        self.assertEqual(changes.classify(paths, self.crates)[:3], REBUILD)
         self.assertEqual(changes.classify(changes.paths_z(b"docs/\xff.md\0"), self.crates)[:3], PLATFORMS)
         with patch.object(changes, "git", side_effect=subprocess.CalledProcessError(1, "git diff")):
             self.assertEqual(changes.select(None, None, None)[:3], REBUILD)
+
+
+class CacheInputsTests(unittest.TestCase):
+    def test_next_dependencies_and_wasm_sources_invalidate_only_affected_keys(self):
+        hashes = runpy.run_path(str(SCRIPT.with_name("ci-deps-hash.py")))["compute_hashes"]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("rust-toolchain.toml", "Cargo.toml", "Cargo.lock"):
+            (root / name).touch()
+        for path, expected in (
+            ("apps/desktop/Cargo.toml", {"deps_hash"}),
+            ("tools/cli/Cargo.toml", {"deps_hash"}),
+            ("sdk/api/Cargo.toml", {"deps_hash", "wasm_deps_hash", "wasm_fixtures_hash"}),
+            ("plugins/bundled/guides/Cargo.toml", {"deps_hash", "wasm_deps_hash", "wasm_fixtures_hash"}),
+            ("sdk/api/src/lib.rs", {"wasm_fixtures_hash"}),
+            ("contracts/public.json", {"wasm_fixtures_hash"}),
+            ("plugins/bundled/guides/src/lib.rs", {"wasm_fixtures_hash"}),
+            ("apps/desktop/src/ui/button.rs", set()),
+            ("sdk/target/generated.rs", set()),
+            ("sdk/typescript/node_modules/example/index.ts", set()),
+        ):
+            with self.subTest(path=path):
+                before = hashes(root)
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('[dependencies]\nserde = "1"\n', encoding="utf-8")
+                after = hashes(root)
+                self.assertEqual({k for k in before if before[k] != after[k]}, expected)
 
 
 class GitChangesTests(unittest.TestCase):
@@ -217,7 +261,8 @@ class GitChangesTests(unittest.TestCase):
         self.write("scripts/check-project.py", "# new script\n")
         self.check(SCRIPTS, "--local")
         self.write("crates/new/src/main.rs", "new\n")
-        self.check(PLATFORMS, "--local")
+        self.check(REBUILD, "--local")
+        (self.root / "crates/new/src/main.rs").unlink()
         self.write("crates/iris-fixture/src/lib.rs", "unstaged\n")
         index = self.root / ".git/index"
         before = index.read_bytes()
@@ -239,7 +284,7 @@ class GitChangesTests(unittest.TestCase):
         self.check(PLATFORMS, "--base", "HEAD^")
         self.write("README.md\ndocs_only=true", "new\n")
         self.commit()
-        self.check(PLATFORMS, "--base", "HEAD^")
+        self.check(REBUILD, "--base", "HEAD^")
 
 
 if __name__ == "__main__":

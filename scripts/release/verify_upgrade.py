@@ -30,6 +30,17 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def migration_notice(prior: str, version: str, notes: str) -> dict:
+    """Only for an isolated old-client rehearsal. No signing or release path."""
+    if (semver(version) <= semver(prior) or not all(v.startswith("0.0.") for v in (prior, version))
+            or not notes.strip()):
+        raise ValueError("expected a newer 0.0.x migration notice with installation instructions")
+    tag = f"v{version}"
+    return {"schema": 1, "version": version, "tag": tag,
+            "html_url": f"https://github.com/Alpenl/iris/releases/tag/{tag}",
+            "notes": notes.strip(), "assets": []}
+
+
 def unpack_prior(version: str, workspace: Path) -> str:
     semver(version)
     commit = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}")
@@ -90,7 +101,10 @@ def checked_results(output: str, deltas: dict[str, str], version: str) -> list[d
 def run_previous(base: Path, assets: Path, prior: str, version: str) -> dict:
     if semver(prior) >= semver(version):
         raise ValueError("target must be newer than the prior release")
-    deltas = expected_deltas(json.loads((assets / "latest.json").read_bytes()), prior, version)
+    manifest = json.loads((assets / "latest.json").read_bytes())
+    if not isinstance(manifest.get("assets"), list) or not manifest["assets"]:
+        raise ValueError("a migration notice cannot serve as a full update")
+    deltas = expected_deltas(manifest, prior, version)
     if set(deltas.values()) != {p.name for p in assets.glob("*.delta.zip")}:
         raise ValueError("missing or unlisted update deltas")
     with tempfile.TemporaryDirectory(prefix="iris-upgrade-") as folder:
@@ -151,6 +165,10 @@ def download(repo: str, version: str, path: Path, prior: str | None = None) -> N
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    notice = commands.add_parser("notice-preview", help="print an unsigned, non-installable migration fixture")
+    notice.add_argument("--from-version", required=True)
+    notice.add_argument("--version", required=True)
+    notice.add_argument("--notes-file", type=Path, required=True)
     replay = commands.add_parser("replay", help="verify two public releases (defaults to latest two stable tags)")
     replay.add_argument("--repo", default="Alpenl/iris")
     replay.add_argument("--from-version")
@@ -162,6 +180,10 @@ def main() -> None:
     for command in (verify, replay):
         command.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.command == "notice-preview":
+        fixture = migration_notice(args.from_version, args.version, args.notes_file.read_text(encoding="utf-8"))
+        print(json.dumps(fixture, ensure_ascii=False, indent=2))
+        return
     if args.report and args.report.exists():
         parser.error("use a new path for the upgrade report")
     if args.command == "verify":

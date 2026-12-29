@@ -44,7 +44,8 @@ def _sha256_json(payload: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-_SKIP_BUILD_DIRS = frozenset({"target", "__pycache__", ".git"})
+_SKIP_BUILD_DIRS = frozenset({"target", "node_modules", "__pycache__", ".git"})
+WASM_INPUT_DIRS = ("contracts", "sdk", "plugins/bundled")
 
 
 def _normalized_file_sha256(path: Path) -> str:
@@ -68,12 +69,12 @@ def _wasm_fixture_input_digests(root: Path, *, covered_paths: set[str]) -> dict[
         "crates/iris-plugin-sdk/src",
         "crates/iris-plugin-sdk/tests/fixtures",
         "examples/plugins",
+        *WASM_INPUT_DIRS,
     ), covered_paths))
     return digests
 
 
-def _tree_digests(root: Path, directories: tuple[str, ...], covered_paths: set[str]) -> dict[str, str]:
-    digests = {}
+def _source_files(root: Path, directories: tuple[str, ...]):
     for rel_dir in directories:
         base = root / rel_dir
         if not base.is_dir() or base.is_symlink():
@@ -88,12 +89,16 @@ def _tree_digests(root: Path, directories: tuple[str, ...], covered_paths: set[s
                 if fname == ".DS_Store" or fname.endswith(".pyc"):
                     continue
                 p = dp / fname
-                rel = p.relative_to(root).as_posix()
-                if rel in covered_paths:
-                    continue
                 if not p.is_symlink() and p.is_file():
-                    digests[rel] = _normalized_file_sha256(p)
-    return digests
+                    yield p
+
+
+def _tree_digests(root: Path, directories: tuple[str, ...], covered_paths: set[str]) -> dict[str, str]:
+    return {
+        rel: _normalized_file_sha256(path)
+        for path in _source_files(root, directories)
+        if (rel := path.relative_to(root).as_posix()) not in covered_paths
+    }
 
 
 def compute_hashes(root: Path = ROOT) -> dict[str, str]:
@@ -113,12 +118,16 @@ def compute_hashes(root: Path = ROOT) -> dict[str, str]:
         for path in sorted(root.glob(pattern)):
             rel = path.relative_to(root).as_posix()
             member_manifests[rel] = _normalize_manifest(path)
+    for path in _source_files(root, ("apps", "tools", *WASM_INPUT_DIRS)):
+        if path.name == "Cargo.toml":
+            member_manifests[path.relative_to(root).as_posix()] = _normalize_manifest(path)
 
     wasm_manifests = {
         rel: manifest
         for rel, manifest in member_manifests.items()
         if rel in ("crates/iris-api/Cargo.toml", "crates/iris-plugin-sdk/Cargo.toml")
         or rel.startswith("examples/plugins/")
+        or any(rel.startswith(f"{directory}/") for directory in WASM_INPUT_DIRS)
     }
     wasm_external = _external_lock_entries(fixture_lock_path) if fixture_lock_path.is_file() else []
     if fixture_toml_path.is_file():

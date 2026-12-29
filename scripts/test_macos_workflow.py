@@ -1,4 +1,4 @@
-"""Check the macOS release note against synthetic package metadata."""
+"""Exercise release workflow inputs and macOS notes with synthetic metadata."""
 
 from contextlib import nullcontext
 import hashlib
@@ -92,28 +92,103 @@ class MacSigningNoteTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "release metadata runs on Ubuntu under bash")
 class WorkflowMetadataTests(unittest.TestCase):
-    def test_manual_run_on_tag_honors_inputs_and_only_tag_push_auto_publishes(self):
-        root = package.ROOT
-        workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
-        lines = workflow.split("id: meta", 1)[1].split("run: |", 1)[1].splitlines(keepends=True)
-        script = textwrap.dedent("".join(takewhile(lambda line: not line.strip() or line.startswith(" " * 10), lines)))
-        version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-        tag = f"refs/tags/v{version}"
-        for credentials in ("false", "true"):
-            for event, ref, publish, expected in [
-                ("workflow_dispatch", "refs/heads/main", "false", ("local", "false")),
-                ("workflow_dispatch", tag, "false", ("local", "false")),
-                ("workflow_dispatch", tag, "true", ("local", "true")),
-                ("push", tag, "", ("release" if credentials == "true" else "local", "true")),
+    def workflow_script(self, name, marker):
+        workflow = (package.ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8")
+        lines = workflow.split(marker, 1)[1].split("run: |", 1)[1].splitlines(keepends=True)
+        return textwrap.dedent("".join(takewhile(lambda line: not line.strip() or line.startswith(" " * 10), lines)))
+
+    def test_signed_candidates_stop_before_checks_if_any_signing_group_is_missing(self):
+        script = self.workflow_script("release-build", "name: Enforce release gate")
+        complete = dict(HAS_WINDOWS="true", HAS_MAC="true", HAS_NOTARY="true", HAS_UPDATE_KEY="true")
+        for key in complete:
+            with self.subTest(missing=key):
+                run = subprocess.run(["bash", "-c", script], env={**complete, key: "false"},
+                                     capture_output=True, text=True)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("Signed candidates require", run.stderr)
+
+    def test_sdk_dry_runs_and_wrong_publish_refs(self):
+        version = tomllib.loads((package.ROOT / "crates/iris-api/Cargo.toml").read_text())["package"]["version"]
+        for workflow, marker, name in [("media-sdk-release", "id: meta", "media-sdk-v12"),
+                                       ("plugin-sdk-publish", "id: crate-version", f"plugin-sdk-v{version}")]:
+            script = self.workflow_script(workflow, marker)
+            for event, ref, publish, ok in [
+                ("push", "refs/tags/" + name, "", True),
+                ("workflow_dispatch", "refs/heads/codex/iris-next", "false", True),
+                ("workflow_dispatch", "refs/tags/" + name, "false", True),
+                ("workflow_dispatch", "refs/heads/codex/iris-next", "true", False),
+                ("workflow_dispatch", "refs/tags/" + name + "-wrong", "true", False),
             ]:
-                with self.subTest(event=event, ref=ref, publish=publish, credentials=credentials), \
-                        tempfile.TemporaryDirectory() as directory:
+                with self.subTest(workflow=workflow, ref=ref, publish=publish), tempfile.TemporaryDirectory() as directory:
                     output = Path(directory) / "output"
                     env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
                                GITHUB_REF=ref, GITHUB_REF_NAME=ref.split("/")[-1], INPUT_PUBLISH=publish,
-                               INPUT_MODE="local", INPUT_VERSION=version)
-                    env.update({key: credentials for key in (
-                        "HAS_WIN_PFX", "HAS_MAC_P12", "HAS_APPLE_ID", "HAS_APPLE_PW", "HAS_TEAM_ID")})
-                    subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
-                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                    self.assertEqual((values["mode"], values["publish"]), expected)
+                               GITHUB_REPOSITORY="Alpenl/iris", INPUT_TAG=name)
+                    run = subprocess.run(["bash", "-c", script], cwd=package.ROOT, env=env, capture_output=True, text=True)
+                    self.assertEqual(run.returncode == 0, ok, run.stderr)
+                    if ok:
+                        self.assertNotIn("publish=true", output.read_text())
+                    else:
+                        self.assertFalse(output.exists())
+
+    def test_media_draft_or_listing_error_stops_before_create(self):
+        script = self.workflow_script("media-sdk-release", "name: Verify approval and publish")
+        # Exercise the release listing decision in isolation. Every external operation is a stub.
+        stub = """
+        sha256sum() { return 0; }
+        python3() { return 0; }
+        gh() {
+          if [[ "$1" == api && "$2" == --paginate ]]; then
+            [[ "$LISTING" != error ]] || return 1
+            echo "$LISTING"
+          else
+            echo "$1 $2" >> "$RUNNER_TEMP/operations"
+            return 1
+          fi
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "candidate/media-sdk-release").mkdir(parents=True)
+            operations = Path(directory) / "operations"
+            for listing in ("media-sdk-v13", "error", "media-sdk-v12"):
+                with self.subTest(listing=listing):
+                    env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=directory, SDK_TAG="media-sdk-v13",
+                               GITHUB_REPOSITORY="Alpenl/iris", DIGEST="0" * 64, LISTING=listing)
+                    run = subprocess.run(["bash", "-c", stub + script], env=env, capture_output=True)
+                    self.assertNotEqual(run.returncode, 0)
+                    if listing == "media-sdk-v12":
+                        self.assertEqual(operations.read_text().strip(), "release create")
+                    else:
+                        self.assertFalse(operations.exists())
+
+    def test_only_explicit_signed_dispatch_on_matching_tag_can_request_publication(self):
+        root = package.ROOT
+        script = self.workflow_script("release-build", "id: meta")
+        version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+        tag = f"refs/tags/v{version}"
+        for event, ref, mode, publish, expected in [
+            ("workflow_dispatch", "refs/heads/codex/iris-next", "local", "false", ("local", "false")),
+            ("workflow_dispatch", "refs/heads/main", "local", "false", ("local", "false")),
+            ("workflow_dispatch", tag, "local", "false", ("local", "false")),
+            ("workflow_dispatch", tag, "local", "true", None),
+            ("workflow_dispatch", "refs/heads/codex/iris-next", "release", "true", None),
+            ("workflow_dispatch", "refs/heads/main", "release", "false", None),
+            ("workflow_dispatch", tag + "1", "release", "true", None),
+            ("workflow_dispatch", tag, "release", "false", ("release", "false")),
+            ("workflow_dispatch", tag, "release", "true", ("release", "true")),
+            ("push", tag, "", "", ("local", "false")),
+        ]:
+            with self.subTest(event=event, ref=ref, mode=mode, publish=publish), \
+                    tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
+                           GITHUB_REF=ref, GITHUB_REF_NAME=ref.split("/")[-1], INPUT_PUBLISH=publish,
+                           GITHUB_REPOSITORY="Alpenl/iris", INPUT_MODE=mode, INPUT_VERSION=version)
+                run = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertFalse(output.exists())
+                    continue
+                self.assertEqual(run.returncode, 0, run.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual((values["mode"], values["publish"]), expected)

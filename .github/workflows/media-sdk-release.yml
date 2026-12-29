@@ -8,11 +8,10 @@ on:
       tag:
         description: Prebuilt media SDK release tag (must match media-sdk-v*)
         required: true
-        default: 'media-sdk-v1'
       publish_release:
-        description: Publish built archives to a non-latest GitHub Release
+        description: Request separate approval to publish a new prerelease on this exact tag
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
 env:
@@ -26,7 +25,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      publish: ${{ steps.meta.outputs.publish }}
       sha: ${{ steps.meta.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -43,12 +41,14 @@ jobs:
           INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF:-}" == refs/tags/media-sdk-v* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             SDK_TAG="$GITHUB_REF_NAME"
-            PUBLISH="true"
           else
             SDK_TAG="$INPUT_TAG"
-            PUBLISH="${INPUT_PUBLISH:-false}"
+          fi
+          if [[ "$INPUT_PUBLISH" == true && ( "$GITHUB_REPOSITORY" != Alpenl/iris || "$GITHUB_REF" != "refs/tags/$SDK_TAG" ) ]]; then
+            echo "Publication requires a matching media SDK tag in Alpenl/iris" >&2
+            exit 1
           fi
           if [[ ! "$SDK_TAG" =~ ^media-sdk-v[0-9A-Za-z._-]+$ ]]; then
             echo "Invalid prebuilt media SDK tag: $SDK_TAG (must match ^media-sdk-v[0-9A-Za-z._-]+$)" >&2
@@ -63,7 +63,6 @@ jobs:
           SHA="$(git rev-parse HEAD)"
           {
             echo "tag=$SDK_TAG"
-            echo "publish=$PUBLISH"
             echo "sha=$SHA"
           } >> "$GITHUB_OUTPUT"
   media:
@@ -83,15 +82,13 @@ jobs:
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       force_source_build: true
-  publish:
+  candidate:
     needs: [resolve, media]
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    outputs:
+      digest: ${{ steps.files.outputs.digest }}
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SDK_TAG: ${{ needs.resolve.outputs.tag }}
-      PUBLISH_RELEASE: ${{ needs.resolve.outputs.publish }}
       SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -109,7 +106,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="$RUNNER_TEMP/media-sdk-release"
+          STAGE="$RUNNER_TEMP/candidate/media-sdk-release"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
           for target in macos-arm64 macos-x86_64 windows-x86_64; do
@@ -126,7 +123,7 @@ jobs:
             --assets-dir "$STAGE" \
             --output "$STAGE/media-sdk-prebuilt.lock.json"
           python3 -B scripts/release/fetch-media-sdk.py validate \
-            --lock "$STAGE/media-sdk-prebuilt.lock.json"
+            --lock "$STAGE/media-sdk-prebuilt.lock.json" --assets-dir "$STAGE"
           (
             cd "$STAGE"
             python3 -B - <<'PY' > SHA256SUMS.txt
@@ -140,7 +137,7 @@ jobs:
           PY
             sha256sum -c SHA256SUMS.txt
           )
-          NOTES="$RUNNER_TEMP/release-notes.md"
+          NOTES="$RUNNER_TEMP/candidate/release-notes.md"
           {
             echo "## Prebuilt LGPL Media SDK (${SDK_TAG})"
             echo ""
@@ -163,31 +160,54 @@ jobs:
             cat "$STAGE/media-sdk-prebuilt.lock.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Record the verified archives, lock and notes
+        id: files
+        shell: bash
+        run: python3 -B scripts/release/check-release-gate.py candidate "$RUNNER_TEMP/candidate" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: media-sdk-prebuilt-lock-${{ needs.resolve.outputs.tag }}
-          overwrite: true
-          path: |
-            ${{ runner.temp }}/media-sdk-release/media-sdk-prebuilt.lock.json
-            ${{ runner.temp }}/media-sdk-release/SHA256SUMS.txt
+          name: media-sdk-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
-      - name: Publish non-latest GitHub Release
-        if: needs.resolve.outputs.publish == 'true'
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    needs: [resolve, candidate]
+    runs-on: ubuntu-24.04
+    environment: media-sdk-release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: media-sdk-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify approval and publish the unchanged candidate as a new prerelease only
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TAG: ${{ needs.resolve.outputs.tag }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
         run: |
           set -euo pipefail
-          STAGE="$RUNNER_TEMP/media-sdk-release"
-          NOTES="$RUNNER_TEMP/release-notes.md"
-          if gh release view "$SDK_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$SDK_TAG" "$STAGE"/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$SDK_TAG" --prerelease --latest=false --notes-file "$NOTES" --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$SDK_TAG" "$STAGE"/* \
-              --target "$SOURCE_SHA" \
-              --prerelease \
-              --latest=false \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Iris Media SDK ${SDK_TAG}" \
-              --notes-file "$NOTES"
+          STAGE="$RUNNER_TEMP/candidate/media-sdk-release"
+          (cd "$STAGE" && sha256sum -c SHA256SUMS.txt)
+          python3 -B scripts/release/check-release-gate.py approval --environment media-sdk-release \
+            --tag "$SDK_TAG" --digest "$DIGEST" "$RUNNER_TEMP/candidate"
+          # Include drafts. A failed listing must not be treated as an unused tag.
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$SDK_TAG" <<< "$existing"; then
+            echo "Existing release or draft for $SDK_TAG. Inspect its assets before choosing another tag." >&2
+            exit 1
           fi
+          gh release create "$SDK_TAG" "$STAGE"/* \
+            --verify-tag --prerelease --latest=false --repo "$GITHUB_REPOSITORY" \
+            --title "Iris Media SDK ${SDK_TAG}" --notes-file "$RUNNER_TEMP/candidate/release-notes.md"
+          python3 -B scripts/release/check-release-gate.py tag --repo "$GITHUB_REPOSITORY" --tag "$SDK_TAG" --sha "$GITHUB_SHA"
+          gh release download "$SDK_TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/readback"
+          diff -qr "$STAGE" "$RUNNER_TEMP/readback"

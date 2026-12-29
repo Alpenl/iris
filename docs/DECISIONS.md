@@ -2,6 +2,8 @@
 
 ## Iris Next 生效决定
 
+2026-12-29 通过[决定 0005](decisions/0005-change-and-recovery.md)。明确基线封存、不可整项豁免、文档发布与更正、原生平台下限、重复导入、格式边界、旧端支持与联合恢复。
+
 2026-12-29 通过[决定 0004](decisions/0004-extensibility-and-harness.md)。采用冻结宿主、SDK 和来源的独立作者验证，明确[本地 Harness](HARNESS.md)、四个首批 Skills、[检查与格式化工具](ENGINEERING.md)和自动修复边界。
 
 2026-12-29 通过[决定 0003](decisions/0003-delivery-boundaries.md)。按[任务依赖](TASKS.md#开工与签收)分开核验桌面与独立启用能力。首次切换保护旧包与资料，以[架构场景](ARCHITECTURE-ACCEPTANCE.md)复核跨模块效果。

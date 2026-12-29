@@ -7,8 +7,34 @@
 ```sh
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_governance.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_user_docs.py
 python3 -B scripts/dev.py task M3-2c
 ```
+
+## 旧端封存
+
+[M0-1a](ACCEPTANCE.md#m0-1a) 从固定源码开始。在仓库根只读核对，缺少引用时如实登记，不用相近版本替代。
+
+```sh
+git rev-parse --verify 'a0453e7320117f7a67bff1612b89a83cf6a1cd97^{commit}'
+git show a0453e7320117f7a67bff1612b89a83cf6a1cd97:rust-toolchain.toml
+git rev-parse HEAD
+git worktree list
+git status --short --branch
+git rev-parse --verify 'refs/tags/v0.0.67^{commit}'
+```
+
+| 身份 | 分别存什么 |
+| --- | --- |
+| 旧端源码 | [冻结提交](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)的 0.0.67、锁、工具链、媒体配方、官方包和补丁摘要。独立检出，保留复建方法 |
+| 实际发行 | 标签解析到的提交、正式下载来源、归档、安装形式、版本、签名核验与文件摘要。缺实物先备样，保留待验 |
+| 主线增量 | 本地与远端跟踪引用只说明本机状态。另记实际核实时间、来源、热修复差异和每个新增发行的补验项 |
+| 重写交付 | 基准、候选、整合、登记修订以及每次受测文件和环境。参见[签收与重开](HARNESS.md#签收与重开) |
+
+旧版维护者在独立的 Windows、macOS 系统用户或干净虚拟机保管可离线重放的授权样本。固定合成素材、摘要、脚本、预期和环境。离线启动两次并验证第二实例、普通及便携安装、日志、凭据域、进程锁、系统注册与卸载。记录真实落点并脱敏，保留恢复方法，不能只记临时目录名。
+
+基线中 `IRIS_SETTINGS` 优先于 `IRIS_DATA_DIR`，覆盖会改变便携路径。Windows 设置覆盖变量还会改变单实例路径。`IRIS_TEST_VAULT` 仅适用于开发工具构建。正式安装用隔离系统和默认环境，测试替身另记。不同 Git 工作树不会自动隔离系统账号、资料和凭据。
 
 ## 当前检出的快速开始
 

@@ -51,6 +51,7 @@ SCRIPT_INPUTS = {
     ".agents/skills/iris-review/SKILL.md",
     ".agents/skills/iris-handoff/SKILL.md",
     "scripts/fixtures/iris-next-baseline.json",
+    "scripts/fixtures/iris-next-acceptance.json",
     "scripts/check-windows-installer.py",
     "scripts/ci-deps-hash.py",
     "scripts/control-client.py",
@@ -113,7 +114,8 @@ def official_crates(source: bytes) -> tuple[str, ...]:
 def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
     if not paths:
         return full_rebuild("No changed files detected.")
-    rebuild_dirs = (".cargo/", "Resources/Plugins/", *(f"crates/{name}/" for name in crates))
+    rebuild_dirs = (".cargo/", "Resources/Plugins/", "contracts/", "sdk/", "plugins/bundled/",
+                    *(f"crates/{name}/" for name in crates))
     script = other = None
     for path in paths:
         if path in REBUILD_FILES or path.startswith(rebuild_dirs):
@@ -123,8 +125,13 @@ def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
             script = script or path
         elif path.isprintable() and re.fullmatch(r"(?:docs/.*|[^/]+)\.md", path):
             continue
-        else:
+        elif (path.startswith(("scripts/", ".agents/", ".github/", "docs/", "examples/plugins/"))
+              or (path.startswith(("crates/iris/src/", "apps/desktop/src/ui/")) and path.endswith(".rs"))):
             other = other or path
+        else:
+            # Newly introduced production inputs (including apps and tools)
+            # cannot skip the rebuild until their impact is known.
+            return full_rebuild(f"Unknown build impact at {path!a}.")
     if other:
         return Selection(False, False, False, f"Full checks. {other!a} needs the platform builds.")
     if script:

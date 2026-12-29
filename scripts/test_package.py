@@ -17,7 +17,7 @@ import tempfile
 import tomllib
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 import zipfile
 
@@ -29,6 +29,7 @@ sys.path.insert(0, str(RELEASE_DIR))
 import package  # noqa: E402
 import community_plugins  # noqa: E402
 import plugin_rollback  # noqa: E402
+import plugin_sdk  # noqa: E402
 from release_notes import changes_for_version  # noqa: E402
 
 _payload_spec = spec_from_file_location("verify_payload", RELEASE_DIR / "verify_payload.py")
@@ -100,6 +101,17 @@ class OfficialPluginVerificationTests(unittest.TestCase):
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.embedded.iterdir()}
 
+    def test_rollback_uses_verified_release_history_with_gaps(self):
+        page = "## [v0.0.43]\n## [v0.0.45]\n## [v0.0.46]\n"
+        prior = ["v0.0.43", "v0.0.45"]
+        tags = plugin_rollback.historical_tags
+        self.assertEqual(tags("0.0.46", page, prior[::-1] + ["media-sdk-v1"]), prior)
+        for published in ([], prior[:1], prior[1:], prior + ["v0.0.44"], prior * 2):
+            with self.subTest(published=published), self.assertRaises(ValueError):
+                tags("0.0.46", page, published)
+        with self.assertRaises(FileNotFoundError):
+            plugin_rollback.build_index("0.0.44", Mock(side_effect=FileNotFoundError()))
+
     def test_release_recovery_pins_are_exact_and_cover_prior_builds(self):
         for path in (self.root / "crates").glob("*/plugin.json"):
             manifest = json.loads(path.read_bytes())
@@ -146,6 +158,7 @@ class OfficialPluginVerificationTests(unittest.TestCase):
         workflow = (RELEASE_DIR.parents[1] / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
         gate = workflow.split("- name: Enforce release gate", 1)[1].split("\n  official-plugins:", 1)[0]
         self.assertIn('scripts/release/plugin_rollback.py --version "$VERSION"', gate)
+        self.assertIn('--published-tags "$RUNNER_TEMP/published-tags"', gate)
         self.assertNotIn("--write", gate)
 
     def test_verification_compares_independent_output_and_preserves_stale_embedded_bytes(self):
@@ -1491,7 +1504,11 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 self.assertEqual((source_root / renderer / name).read_bytes(),
                                  (package.ROOT / renderer / name).read_bytes())
             self.assertFalse((source_root / "docs").exists())
-            self.assertFalse((source_root / "examples/registry.json").exists())
+            for path in ("CHANGELOG.md", "examples/registry.json", "tests/fixtures/preview/alpha.jxl",
+                         "tests/fixtures/preview/plain.jxl", "tests/fixtures/preview/right.dng"):
+                with self.subTest(path=path):
+                    self.assertTrue((source_root / path).is_file())
+                    self.assertEqual((source_root / path).read_bytes(), (package.ROOT / path).read_bytes())
             self.assertFalse((source_root / "examples/plugins/cinema-ui").exists())
 
             metadata = json.loads(
@@ -3531,6 +3548,125 @@ class ReleaseGateScriptTests(unittest.TestCase):
         self.mod = module_from_spec(spec)
         spec.loader.exec_module(self.mod)
 
+    def test_candidate_jobs_cannot_approve_or_publish(self):
+        workflows = RELEASE_DIR.parents[1] / ".github/workflows"
+        for filename, environment in [("release-build", "iris-release"),
+                                      ("media-sdk-release", "media-sdk-release"),
+                                      ("plugin-sdk-publish", "crates-io")]:
+            with self.subTest(workflow=filename):
+                workflow = (workflows / (filename + ".yml")).read_text(encoding="utf-8")
+                inputs = workflow.split("permissions:", 1)[0]
+                self.assertIn("publish_release:", inputs)
+                self.assertIn("default: false", inputs.split("publish_release:", 1)[1])
+                before, publish = workflow.split("\n  publish:\n", 1)
+                self.assertNotIn(": write", before)
+                self.assertNotIn("environment:", before)
+                self.assertIn("check-release-gate.py candidate", before)
+                self.assertIn("github.event_name == 'workflow_dispatch' && inputs.publish_release", publish)
+                self.assertIn(f"environment: {environment}", publish)
+                self.assertIn("actions: read", publish)
+                self.assertIn(f"check-release-gate.py approval --environment {environment}", publish)
+                self.assertIn("needs.candidate.outputs.digest", publish)
+                candidate = before.split("\n  candidate:\n", 1)[1]
+                self.assertNotIn("overwrite: true", candidate)
+                artifact = re.search(r"name: ([\w-]+-candidate-\$\{\{ github.run_attempt \}\})", candidate)
+                self.assertIsNotNone(artifact)
+                self.assertIn(artifact[0], publish)
+                self.assertNotIn("--clobber", workflow)
+                if filename == "plugin-sdk-publish":
+                    self.assertNotIn("id-token:", before)
+                    self.assertNotIn("crates-io-auth-action", before)
+                    self.assertLess(publish.index("check-release-gate.py approval"), publish.index("crates-io-auth-action"))
+                elif filename == "media-sdk-release":
+                    self.assertNotIn("gh release edit", workflow)
+                    self.assertNotIn("gh release upload", workflow)
+                    self.assertIn("--verify-tag", publish)
+                    self.assertLess(publish.index("check-release-gate.py approval"), publish.index("gh release create"))
+
+    def test_publication_requires_this_runs_review_and_exact_candidate(self):
+        env = dict(GITHUB_REPOSITORY=self.REPO, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=self.SHA,
+                   GITHUB_RUN_ID="183", GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="author", GITHUB_ACTOR_ID="10",
+                   GITHUB_REF="refs/tags/v0.0.43")
+        user = dict(type="User", id=20, login="reviewer")
+        approval = dict(state="approved", environments=[{"name": "iris-release"}], user=user)
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            file = Path(directory) / "asset"
+            file.write_bytes(b"verified archive")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.mod.main(["candidate", directory]), 0)
+            digest = out.getvalue().strip().removeprefix("digest=")
+            self.assertRegex(digest, "^[a-f0-9]{64}$")
+
+            def run(reviews, *, sha=self.SHA, **changes):
+                paths = []
+                def fetch(path):
+                    paths.append(path)
+                    return {f"repos/{self.REPO}/actions/runs/183/approvals": reviews,
+                            f"repos/{self.REPO}/git/ref/tags/v0.0.43": {"object": {"type": "commit", "sha": sha}}}[path]
+                with patch.dict(os.environ, dict(env, **changes), clear=True), contextlib.redirect_stdout(io.StringIO()):
+                    result = self.mod.main(["approval", "--tag", "v0.0.43", "--environment", "iris-release",
+                                            "--digest", digest, directory], fetch=fetch)
+                return result, len(paths)
+
+            self.assertEqual(run([approval]), (0, 2))
+            for reviews in ([], {}, [approval, approval], [dict(approval, state="rejected")],
+                            [dict(approval, environments=[{"name": "crates-io"}])],
+                            [dict(approval, user=dict(user, type="Bot"))], [dict(approval, user=dict(user, id=10))],
+                            [dict(approval, user=dict(user, login="AUTHOR"))]):
+                with self.subTest(reviews=reviews):
+                    self.assertEqual(run(reviews), (1, 1))
+            for changes in ({"GITHUB_REF": "refs/heads/codex/iris-next"}, {"GITHUB_REPOSITORY": "other/iris"},
+                            {"GITHUB_EVENT_NAME": "push"}, {"GITHUB_RUN_ATTEMPT": "2"}):
+                self.assertEqual(run([approval], **changes), (1, 0))
+            self.assertEqual(run([approval], sha="0" * 40), (1, 2))
+            file.write_bytes(b"changed archive")
+            self.assertEqual(run([approval]), (1, 0))
+            file.write_bytes(b"verified archive")
+            file.rename(file.with_name("other"))
+            self.assertEqual(run([approval]), (1, 0))
+            file.with_name("other").unlink()
+            self.assertEqual(run([approval]), (1, 0))
+
+    def test_plugin_sdk_registry_requires_matching_immutable_packages(self):
+        api, sdk = "iris-api", "iris-plugin-sdk"
+        expected = {api: "a" * 64, sdk: "b" * 64}
+        rows = {name: [dict(name=name, vers="0.0.1", yanked=False, cksum="c" * 64)] for name in expected}
+
+        def pending():
+            return plugin_sdk.pending("0.0.9", expected, rows.__getitem__)
+
+        self.assertEqual(pending(), [api, sdk])
+        for name in (api, sdk):
+            rows[name].append(dict(name=name, vers="0.0.9", yanked=False, cksum=expected[name]))
+            self.assertEqual(pending(), [sdk] if name == api else [])
+        for name in (api, sdk):
+            for changes in (dict(yanked=True), dict(cksum="e" * 64), dict(name="another")):
+                with self.subTest(name=name, changes=changes), patch.dict(rows[name][-1], changes), self.assertRaises(ValueError):
+                    pending()
+        rows[api].pop()
+        with self.assertRaisesRegex(ValueError, "partial"):
+            pending()
+        rows[api].clear()
+        with self.assertRaisesRegex(ValueError, "Invalid index"):
+            pending()
+
+    def test_plugin_sdk_consumer_rejects_unused_patch_or_another_registry_version(self):
+        api = dict(name="iris-api", version="0.0.9")
+        sdk = dict(name="iris-plugin-sdk", version="0.0.9", dependencies=["iris-api"])
+        remote = dict(api, source="registry+https://github.com/rust-lang/crates.io-index", checksum="a" * 64)
+        plugin_sdk.verify_consumer([api, sdk], "0.0.9")
+        for packages in ([remote, sdk], [api, sdk, remote], [api, dict(sdk, dependencies=[])],
+                         [dict(api, version="0.0.8"), sdk]):
+            with self.assertRaises(ValueError):
+                plugin_sdk.verify_consumer(packages, "0.0.9")
+        remote_sdk = dict(sdk, source=remote["source"], checksum="b" * 64)
+        expected = {row["name"]: row["checksum"] for row in (remote, remote_sdk)}
+        plugin_sdk.verify_consumer([remote, remote_sdk], "0.0.9", expected)
+        for changed in (api, dict(remote, checksum="c" * 64), dict(remote, source="other")):
+            with self.assertRaises(ValueError):
+                plugin_sdk.verify_consumer([changed, remote_sdk], "0.0.9", expected)
+
     def run_data(self, **changes):
         return dict({"id": 46398733205, "run_attempt": 2, "event": "push",
                      "status": "completed", "conclusion": "success", "head_sha": self.SHA, "head_branch": "main",
@@ -3790,6 +3926,20 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
             build_media=self.build_media,
         )
         return assets_dir, doc
+
+    def test_media_consumer_verifies_local_candidate_before_publication(self):
+        folder, lock = self.make_valid_assets_and_lock()
+        with patch.object(fetch_media_sdk, "_download_verified", side_effect=AssertionError("network")):
+            fetch_media_sdk.verify_candidate_archives(lock, folder)
+            entry = folder / "media-sdk-macos-arm64.tar.gz"
+            entry.write_bytes(b"different")
+            with self.assertRaisesRegex(RuntimeError, "macos-arm64"):
+                fetch_media_sdk.verify_candidate_archives(lock, folder)
+            entry.unlink()
+            with self.assertRaisesRegex(RuntimeError, "macos-arm64"):
+                fetch_media_sdk.verify_candidate_archives(lock, folder)
+        workflow = (RELEASE_DIR.parents[1] / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8")
+        self.assertIn('--lock "$STAGE/media-sdk-prebuilt.lock.json" --assets-dir "$STAGE"', workflow)
 
     def test_validate_prebuilt_lock_accepts_unpinned_and_pinned(self):
         unpinned = {
@@ -5044,7 +5194,6 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             ("release-package.yml", package_wf, "notary-diagnostics-${{ inputs.target }}"),
             ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-sdk-${{ inputs.target }}"),
             ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-failure-${{ inputs.target }}"),
-            ("media-sdk-release.yml", (root / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8"), "media-sdk-prebuilt-lock-${{ needs.resolve.outputs.tag }}"),
             ("official-plugins-build.yml", (root / ".github/workflows/official-plugins-build.yml").read_text(encoding="utf-8"), "official-plugins-linux-amd64"),
             ("check.yml", check_wf, "verified-official-plugins"),
             ("check.yml", check_wf, "v2-wasm-fixtures"),
@@ -5075,10 +5224,11 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertGreater(win_import_idx, finalize_idx)
         self.assertGreater(mac_import_idx, finalize_idx)
         self.assertIn("IRIS_VERIFIED_OFFICIAL_PLUGINS:", package_wf)
-        # The public release gate must exercise the live community registry for
-        # both signed and local/ad-hoc packages. A local package is still
-        # published and must not bypass the compatibility check merely because
-        # code-signing credentials are unavailable.
+        for job in (win_pkg, mac_pkg):
+            for line in job.splitlines():
+                if "secrets.IRIS_" in line:
+                    self.assertIn("needs.resolve.outputs.mode == 'release' &&", line)
+        # Compatibility also runs for local candidates that cannot be published.
         community_idx = package_wf.find("Validate live community releases with the packaged application")
         sidecar_idx = package_wf.find("Verify source sidecars", community_idx)
         self.assertGreaterEqual(community_idx, 0)
@@ -5086,18 +5236,24 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         community_block = package_wf[community_idx:sidecar_idx]
         self.assertIn("community_plugins.py", community_block)
         self.assertNotIn("if: inputs.mode == 'release'", community_block)
-        # Per-target package upload omits the shared rust-corresponding-source tarball; publish fetches it once.
+        # Per-target package upload omits the shared rust-corresponding-source tarball. Candidate assembly fetches it once.
         self.assertNotIn("rust-corresponding-source.tar.gz", package_wf)
         publish_job = job_block(workflow, "publish")
-        self.assertIn("name: verified-rust-source", publish_job)
-        self.assertIn("SHARED_RUST_SOURCE=", publish_job)
+        candidate_job = job_block(workflow, "candidate")
+        self.assertIn("name: verified-rust-source", candidate_job)
+        self.assertIn("SHARED_RUST_SOURCE=", candidate_job)
+        self.assertIn("if: needs.resolve.outputs.mode == 'release'", candidate_job)
+        self.assertIn("needs: [resolve, candidate]", publish_job)
+        self.assertNotIn("IRIS_UPDATE_SIGNING_KEY", publish_job)
+        self.assertLess(candidate_job.index("verify_upgrade.py verify"), candidate_job.index("publish_release.py subjects"))
+        self.assertLess(candidate_job.index("publish_release.py subjects"), candidate_job.index("check-release-gate.py candidate"))
         self.assertIn(
             "permissions:\n      contents: write\n      id-token: write\n      attestations: write",
             publish_job,
         )
         ordered_steps = [
-            "verify_upgrade.py verify",
-            "publish_release.py subjects",
+            "check-release-gate.py approval",
+            "check-release-gate.py checks",
             "uses: actions/attest@",
             "gh attestation verify",
             "check-release-gate.py tag",
@@ -5105,7 +5261,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         ]
         positions = [publish_job.index(step) for step in ordered_steps]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn("subject-checksums: ${{ runner.temp }}/release-subjects.txt", publish_job)
+        self.assertIn("subject-checksums: ${{ runner.temp }}/candidate/release-subjects.txt", publish_job)
         self.assertIn("BUNDLE: ${{ steps.release-provenance.outputs.bundle-path }}", publish_job)
         self.assertIn('--bundle "$BUNDLE"', publish_job)
         self.assertIn('--source-digest "$RELEASE_SHA"', publish_job)

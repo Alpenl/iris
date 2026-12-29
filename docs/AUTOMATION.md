@@ -1,6 +1,6 @@
 # Iris 仓库自动化与 GitHub Actions
 
-本文区分检出的配置、已接受的工程要求和待验证的仓库设置。基线提交 `7df65582` 已增加只读文档检查，保留原有构建、签名与发布流程。变更以 Git 为依据，工作流执行看具体运行，远端规则看仓库设置。任一项都不能替代另两项。
+本文区分当前分支工作流、已接受的工程要求和待验证的仓库设置。旧标签使用当时的配置，主线行为以目标提交为准。工作流执行看具体运行，远端规则看仓库设置。
 
 ## 当前工作流清单
 
@@ -11,9 +11,9 @@
 | [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包测试、媒体锁、依赖来源与许可检查。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
 | [media-sdk.yml](../.github/workflows/media-sdk.yml) | 被 Checks、媒体发行、应用发行和预热调用。按目标取受锁约束的库、测试运行库或从源码构建。 | 区分跳过、缓存命中和实际构建。平台配方、源码、构建环境和输出摘要一起记录。 |
-| [media-sdk-release.yml](../.github/workflows/media-sdk-release.yml) | `media-sdk-v*` 标签或手动。源码构建、生成预编译锁，可写入预发布。 | **手动默认发布**。标签引用强制发布，已有资源可被覆盖。仅验证时选分支并显式关闭 `publish_release`。 |
-| [plugin-sdk-publish.yml](../.github/workflows/plugin-sdk-publish.yml) | `plugin-sdk-v*` 标签或手动。核对并发布 API 与 SDK，使用 `crates-io` 环境和短期身份。 | **手动入口有实际发布能力**。基线要求两包版本相同。发布前需独立核对包内容、候选依赖及真实消费者。 |
-| [release-build.yml](../.github/workflows/release-build.yml) | `v0.0.*` 标签或手动。解析版本、复核提交、编排媒体、官方包、编译、打包、验证与公开发布。 | 标签路径在平台凭据不全时可选 local 且仍请求发布。进入正式渠道之前须落实[发行规范](RELEASE.md)的签名及原样交付要求。 |
+| [media-sdk-release.yml](../.github/workflows/media-sdk-release.yml) | `media-sdk-v*` 标签或手动。构建归档与锁，默认仅留候选。 | 独立审批环境 `media-sdk-release`。禁止覆盖现有草稿和同名资产。发布为非 latest 的预发布并回读。 |
+| [plugin-sdk-publish.yml](../.github/workflows/plugin-sdk-publish.yml) | `plugin-sdk-v*` 标签或手动。测试实际候选归档和消费端，默认不上传。 | `crates-io` 环境审批后核对不可变版本。仅缺包时申请短期身份。末尾验证公开包及独立消费者。现有双包同号限制在 Next 独立发版前解除。 |
+| [release-build.yml](../.github/workflows/release-build.yml) | `v0.0.*` 标签只构建 local。手动可申请匹配标签的 release 签名候选。 | 仅手动显式请求且通过 `iris-release` 审批可公开交付。缺签名材料阻断正式路径。Linux 桌面待补。 |
 | [release-compile.yml](../.github/workflows/release-compile.yml) | 被应用发行与预热调用，按目标和特性编译 Rust 产物。 | 编译主机架构和目标架构分别记录。缓存不证明签名、安装或运行结果。 |
 | [release-package.yml](../.github/workflows/release-package.yml) | 被应用发行调用，负责各平台产物、社区包验证与交付材料。 | 编译后仍要在目标架构验包，例如 ARM 上交叉编译的 Intel 应用。 |
 | [release-cache-warm.yml](../.github/workflows/release-cache-warm.yml) | `main` 推送或手动，仅在主线检查缺失的目标缓存并按需预热。 | 不签名、不发布。与正式构建共享分组输入，缓存失效不得影响正确性。 |
@@ -34,7 +34,7 @@
 | 只改任务、验收表或普通 Markdown | `docs_only` | 文档检查常开。索引、翻译及证据按[文档治理](GOVERNANCE.md)复核。 |
 | README、变更记录、DECISIONS、TESTING、旧插件架构、已登记脚本、文档基准[校验器](../scripts/docs_baseline.py)和[清单](../scripts/fixtures/iris-next-baseline.json)或单测 | `scripts_only` | 同时运行消费这些文件的校验器与反例，不能因扩展名跳过。 |
 | 模板、未知路径、普通 Rust 源码 | 可能触发完整平台构建 | 能证明仅影响模板时验表单与链接。源码按目标、特性、直接及反向依赖选测，范围不明全测。 |
-| 构建输入、官方源包、分类器、Checks 自身 | 完整检查与官方包重建 | 迁入 `apps/`、`sdk/`、`contracts/`、`plugins/bundled/` 时同步选测与缓存输入。不能沿用只认识旧目录的列表。 |
+| 构建输入、官方源包、分类器、Checks 自身 | 完整检查与官方包重建 | 已覆盖 `apps/`、`tools/`、`sdk/`、`contracts/`、`plugins/bundled/`。已知纯桌面控件仍走平台检查，未知生产输入保守重建。新增目录同改缓存、包登记和反例。 |
 | 公共契约、宿主权限、更新器、媒体配方、发行配置 | 依现行路径规则，部分只有脚本检查 | 受影响契约、全平台、旧资料、签名与升级、原样真实包按影响补齐。公共契约、正式候选或无法判定时全量。 |
 | 重命名、无变更、浅检出缺基准、读取失败 | 无法可靠列出时走完整路径 | 明示原因。不能默认为无需测试，缺少应有结果的检查不得通过。 |
 
@@ -51,7 +51,9 @@
 
 [本分支资格脚本](../scripts/release/check-release-gate.py)只采信同仓 `main` 推送的指定 Checks 工作流与提交。整次运行须成功，在对应最新尝试中核对五个现有必需作业各一次且均成功。重写分支、合并队列、PR、手动与定时结果均不能替代。外层另验标签与主线历史。现有名单仍缺 Linux 桌面与完整发行材料，远端策略和三端正式资格保持待验。
 
-正式发行标签可能直接触发公开交付。只有候选授权时不得用现行发布路径试跑。Next 须先在隔离环境证明全签名、检查通过且无发布授权时仍停在候选，见 [M5-1g](ACCEPTANCE.md#m5-1g)。
+本分支的应用、媒体 SDK、插件 SDK 只在 `workflow_dispatch`、准确的发行标签和 `publish_release=true` 同时成立时请求交付。默认关闭。应用还需 `mode=release`、签名与公证材料齐全、受信主线检查成功。审批前核对本次生成的实际文件清单与摘要。另一次手动运行会重新构建，不能沿用之前的批准。
+
+发布作业从本次候选下载原件并重算摘要，重查标签和[环境审批历史](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)。目前要求首次尝试、对应环境、唯一明确通过记录，审批人为不同于发起人的用户。缺记录、身份不符、重新运行或文件变化均阻断。审批人另查产品授权、实际作者与操作人分离、实装、撤销和退回路径。脚本不能证明上述业务事实。远端环境限制、审批人配置、令牌权限和真实写入效果仍待核实。按 [M5-1g](ACCEPTANCE.md#m5-1g) 在隔离环境演练。
 
 | 情况 | 处理 |
 | --- | --- |
@@ -59,8 +61,10 @@
 | 已授权的正式发行 | 绑定同仓 `main` 上的 `push`、目标 SHA、Checks 文件、运行 ID 和最新尝试。核对整次成功，目标清单中全部必需作业各一次成功。包括三桌面及相应材料，缺项禁止签收。 |
 | 失败后重试 | 遵循 [AGENTS.md](../AGENTS.md) 在原运行重跑失败项。GitHub 可能只重跑失败项和依赖它的作业。按[指定尝试查询](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)复核，不能拼接尝试或另开手动运行顶替。若最新尝试不完整，停止打标并报告缺项。下一个符合条件的主线提交可重新取证。 |
 | 标签移动、目标摘要不符、少平台、缺少适用签名、许可或对应源码 | 阻止公开交付。更换文件须重新验收。相同版本和相同摘要可查证已完成，不同摘要不得覆盖。 |
-| 媒体 SDK 变更 | PR 验证使用分支、关闭发布并产出候选锁。正式 SDK 资产另需授权与不可变标识。合入前验证锁对应的实物可取得，不能只验 JSON 格式。 |
+| 媒体 SDK 变更 | PR 验证使用分支、关闭发布并产出候选锁。用 `python3 -B scripts/release/fetch-media-sdk.py validate --lock "$LOCK" --assets-dir "$ASSETS"` 离线复验配方与每个归档的字节。正式 SDK 资产另需授权与不可变标识。合入前验证锁对应的实物可取得，不能只验 JSON 格式。 |
 | API 与插件 SDK | 分开记录版本、包内容、最低需求与发布资格。外部消费者测试要确认 Cargo 实际选用了待测版本和来源，另跑已发布原包、示例、授权和原地升级。 |
+
+插件 SDK 使用[消费者和索引检查](../scripts/release/plugin_sdk.py)确认锁定依赖来源与归档摘要。Cargo 从源码上传，申请身份前重新打包逐字节比较，发布后再核公开索引。API 已发、SDK 未发按[部分交付](RECOVERY.md#sdk插件与对应源码)处置。候选应用验包从 [Git 清单](../scripts/release/verify_payload.py)读取独立预期，干净环境复建另验。
 
 [重跑说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)和[并发语义](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency)决定哪些结果仍有效。PR 可取消已过期运行。不能只靠 `cancel-in-progress: false` 推断每次主线提交都取得了完整结果。发版时暂停并行合并，核对选中的运行与文件。
 
