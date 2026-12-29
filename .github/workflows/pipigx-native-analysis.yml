@@ -47,6 +47,7 @@ jobs:
           chmod +x jadx/bin/jadx
           for spec in \
             'cn.xiaochuankeji.zuiyouLite.api.account.AccountService:AccountService' \
+            'com.izuiyou.network.NetCrypto:NetCrypto' \
             'cn.xiaochuankeji.zuiyouLite.json.account.GuestRegisterJson:GuestRegisterJson' \
             'x8.a:FeedSessionId' \
             'e7.b:RequestMetadata' \
