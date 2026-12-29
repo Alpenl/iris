@@ -1480,6 +1480,50 @@ fn load_local(app: &mut crate::AppModel<crate::test_support::FakePlayer>, uri: &
 }
 
 #[test]
+fn sparse_cut_ins_follow_display_slots_and_wrap_forward_past_saved_rows() {
+    for order in [
+        QueueOrder::Sequential,
+        QueueOrder::RepeatAll,
+        QueueOrder::Shuffle,
+    ] {
+        let mut rig = CatalogRig::new("sparse-cut-ins");
+        let row = |uri: &MediaUri| QueueItem::new(uri.clone(), "Same", Kind::Video);
+        let saved: Vec<_> = (0..24)
+            .map(|n| row(&MediaUri::Local(rig.dir.0.join(format!("{n}.mp4")))))
+            .collect();
+        rig.catalog.insert_queue_items(saved.clone(), None, false);
+        assert_eq!(rig.catalog.save_queue(), Ok(true));
+        rig.catalog = super::open_catalog(&rig.locations_file(), &rig.data_dir());
+        rig.catalog.set_queue_order(order);
+        let [source, a, b, c] =
+            ["source", "a", "b", "c"].map(|id| MediaUri::Local(rig.dir.0.join(id)));
+        assert!(rig.catalog.push_queue_item(row(&a)));
+        assert!(matches!(confirmed_queue_step(&mut rig, &source, NEXT),
+            StepAction::OpenMediaUri { uri, .. } if uri == a));
+
+        // Keep A playing at the tail. The visible slots are B ... C ... A,
+        // regardless of their base indices or this round's permutation.
+        for (uri, slot) in [(&b, 5), (&c, 15)] {
+            assert!(rig.catalog.push_queue_item(row(uri)));
+            let tail = rig.catalog.queue().len() - 1;
+            assert!(rig.catalog.move_queue_slot(tail, slot));
+        }
+        let prev = StepOptions { delta: -1, ..NEXT };
+        for (from, opts, to) in [(&a, prev, &c), (&c, NEXT, &a), (&a, NEXT, &b)] {
+            assert!(
+                rig.catalog
+                    .can_step_media(&rig.plugins, Some(from), opts.delta, false)
+            );
+            assert!(matches!(confirmed_queue_step(&mut rig, from, opts),
+                StepAction::OpenMediaUri { uri, .. } if &uri == to));
+        }
+        assert!(!rig.catalog.can_step_media(&rig.plugins, Some(&b), 1, false));
+        assert!(matches!(rig.step(Some(&b), NEXT), StepAction::EndOfList));
+        assert_eq!(rig.catalog.queue().items(), saved);
+    }
+}
+
+#[test]
 fn saved_queue_row_opened_during_a_cut_in_stays_manual() {
     use crate::catalog::{PhotoFilter, PhotoRatingFilter};
 

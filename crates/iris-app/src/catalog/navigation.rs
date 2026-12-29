@@ -1100,10 +1100,10 @@ impl CatalogController {
                 }
                 if delta < 0 {
                     return self.queue_played.len() > ret.played_base
-                        || self.previous_queued_item().is_some()
-                        || self.can_return(plugins, ret);
+                        || self.can_return(plugins, ret)
+                        || self.previous_queued_item().is_some();
                 }
-                if self.next_cut_in_item(ret).is_some() {
+                if self.next_cut_in_start(ret).is_some() {
                     return true;
                 }
                 if !self.can_return(plugins, ret) {
@@ -1504,33 +1504,33 @@ impl CatalogController {
         }
     }
 
-    fn next_cut_in_item(&self, ret: &super::QueueReturn) -> Option<&QueueItem> {
+    /// Next wraps once, so its search has a result exactly when a scheduled
+    /// row survives consumption. The controls only need to know that it exists.
+    fn next_cut_in_start(&self, ret: &super::QueueReturn) -> Option<&QueueItem> {
         let uri = self.queue.cursor()?;
         let removed = ret.removed.is_some();
-        // A second Next before admission, or after failure, can retry this
-        // row. If it was removed, continue at its gap without consuming it.
+        // Retry an unconfirmed row. A removed occurrence instead continues at
+        // its gap, and any new row with the same URI is a valid successor.
         if ret.awaiting_load && !removed {
             return self.queue.get(self.scheduled_position(uri)?);
         }
-        self.cut_in_target(Some(uri), 1)
-            .filter(|next| removed || &next.uri != uri)
+        let consumed = usize::from(!removed && self.cut_ins.contains(uri));
+        if self.cut_ins.len() == consumed {
+            return None;
+        }
+        self.queue.step_with_order(uri, 1, true)
     }
 
-    /// The saved queue supplies display order and removal gaps. Only rows
-    /// explicitly scheduled for this activity participate in a cut-in.
-    fn cut_in_target(&self, current: Option<&MediaUri>, delta: isize) -> Option<&QueueItem> {
-        let first = match current {
-            None => self.queue.first_for_step(delta)?,
-            Some(uri) if delta < 0 && self.queue.order() != QueueOrder::Shuffle => {
-                self.queue.step(uri, delta, false)?
-            }
-            Some(uri) => self.queue.step_with_order(uri, delta, delta > 0)?,
-        };
+    /// Search in display order, including the start row. Only Next wraps.
+    fn cut_in_target<'a>(&'a self, first: &'a QueueItem, delta: isize) -> Option<&'a QueueItem> {
+        if self.cut_ins.contains(&first.uri) {
+            return Some(first);
+        }
         let start = self.queue.slot_of(self.queue.position_of(&first.uri)?)?;
         let order = self.queue.shuffle_order();
         let len = self.queue.len();
         let count = if delta < 0 { start + 1 } else { len };
-        (0..count).find_map(|offset| {
+        (1..count).find_map(|offset| {
             let slot = if delta < 0 {
                 start - offset
             } else {
@@ -1548,7 +1548,13 @@ impl CatalogController {
         if self.queue_return.as_ref()?.removed.is_some() {
             return None;
         }
-        self.cut_in_target(Some(self.queue.cursor()?), -1)
+        let uri = self.queue.cursor()?;
+        let first = if self.queue.order() == QueueOrder::Shuffle {
+            self.queue.step_with_order(uri, -1, false)?
+        } else {
+            self.queue.step(uri, -1, false)?
+        };
+        self.cut_in_target(first, -1)
     }
 
     /// 插队: `Next` on a source item plays the queue first, consuming each queued item it
@@ -1590,7 +1596,10 @@ impl CatalogController {
         // Use the cut-in cursor for both preview and consumption. The player
         // may already be loading a different occurrence of a queued URI.
         let ret = self.queue_return.as_ref()?;
-        let next = self.next_cut_in_item(ret).cloned();
+        let next = self
+            .next_cut_in_start(ret)
+            .and_then(|row| self.cut_in_target(row, 1))
+            .cloned();
         let done = if ret.awaiting_load {
             None
         } else if let Some(row) = &ret.removed {
@@ -1641,7 +1650,12 @@ impl CatalogController {
         plugins: &PluginController,
         anchor: &MediaUri,
     ) -> StepAction {
-        let Some(first) = self.cut_in_target(None, 1).cloned() else {
+        let Some(first) = self
+            .queue
+            .first_for_step(1)
+            .and_then(|row| self.cut_in_target(row, 1))
+            .cloned()
+        else {
             return StepAction::Noop;
         };
         self.queue_return = self.build_queue_return(plugins, anchor);
