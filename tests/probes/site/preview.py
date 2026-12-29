@@ -50,6 +50,14 @@ def digest(text):
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+def release_text(name):
+    # These pages describe the shipped SDK, even while a later candidate
+    # is in the worktree. Keep the original review hashes and line ranges.
+    if name.startswith("crates/"):
+        return legacy.git(docs.ROOT, "cat-file", "blob", f"{docs.BASELINE['source']}:{name}").decode()
+    return docs.read(name)
+
+
 def sources():
     governance = docs.read("docs/GOVERNANCE.md")
     docs.check_sources(governance)
@@ -57,7 +65,7 @@ def sources():
             "recheck the old site snapshot and its entry points")
     selected = {}
     for name, (numbers, expected) in SELECTION.items():
-        text = docs.read(name)
+        text = release_text(name)
         if name in docs.GUIDES:
             require(not docs.problems(name, text), f"release guide mismatch in {name}")
         if name == "CHANGELOG.md":

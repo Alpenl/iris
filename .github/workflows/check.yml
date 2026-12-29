@@ -273,7 +273,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 42
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -348,6 +348,17 @@ jobs:
           for session in linux-x11 linux-wayland; do
             timeout --kill-after=10s 200s python3 -B tests/probes/mpris/run.py \
               --bin target/debug/iris --session "$session" || status=1
+          done
+          exit "$status"
+      - name: Verify gallery focus, zoom and retired controls on Linux
+        shell: bash
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          python3 -B tests/probes/linux_gallery/test_run.py
+          status=0
+          for session in linux-x11 linux-wayland; do
+            timeout --kill-after=10s 180s python3 -B tests/probes/linux_gallery/run.py --bin target/debug/iris --session "$session" || status=1
           done
           exit "$status"
       - name: Build the development-only native window probe

@@ -229,6 +229,27 @@ cargo test --offline --locked -p iris --features devtools --bin iris -- ui::plug
 
 首条测试应执行一次，第二条应执行两次，零匹配视为未测。分别检查安装前替换输入、信任不能转移、显式预览和撤销后拒绝执行。这组演练不授予发布资格。
 
+#### 离线查看器与逐页授权
+
+在已经备好离线依赖及 Wasm 目标的完整检出中复核[示例](../crates/iris-plugin-sdk/examples/viewer/src/lib.rs)。以下命令的摘要只用于同次本地构建。跨机器使用时，另从构建端记录核对原件。每次使用独立的空目录，临时测试签名与实际发行无关。
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+viewer=crates/iris-plugin-sdk/examples/viewer
+out="$(mktemp -d "${TMPDIR:-/tmp}/iris-viewer-pkg.XXXXXXXX")"
+cargo build --locked --offline -p iris-plugin-sdk --example validate-manifest
+cargo build --locked --offline --target wasm32-unknown-unknown --release --manifest-path "$viewer/Cargo.toml"
+python3 -B scripts/iris-plugin.py pack "$viewer" --release --no-build --require-verified \
+  --validator "$CARGO_TARGET_DIR/debug/examples/validate-manifest" --out "$out"
+export IRIS_VIEWER_FIXTURE_PACKAGE="$out/example.viewer-v0.0.1.irisplugin"
+export IRIS_VIEWER_SHA256="$(awk 'NR == 1 {print $1}' "$out/SHA256SUMS")"
+export IRIS_WASM_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-viewer.XXXXXXXX")"
+cargo test --locked --offline -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_viewer_fixture
+cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --exact ui::plugins::offline::installation::tests::signed_viewer_fixture_reads_and_turns_one_page
+```
+
+两条测试各执行一次。核对当前页、前后页定位、单窗撤权不影响另一窗、整包撤权后拒绝晚到结果并释放所有相关会话。另测真实来源和桌面焦点。Linux 还应在独立 X11 与 Wayland 会话分别运行 `python3 -B tests/probes/linux_gallery/run.py --bin target/debug/iris --session linux-x11` 和相同命令的 `linux-wayland` 版本，核对缩放、胶片条、重排和失效节点。
+
 #### 离线挑片与撤权
 
 [挑片示例](../examples/plugins/culling/plugin.json)使用普通 SDK。先核对本地示例代码和编译输入，在临时目录打包、校验并记录原始摘要。对已取得的归档，应另从受信记录核实摘要，不能使用待验包自报的值。

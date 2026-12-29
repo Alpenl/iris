@@ -44,10 +44,16 @@ def signed_fixture(root, binary, notes):
 
 class SourceTests(unittest.TestCase):
     def test_missing_frozen_sources_never_enable_a_preview(self):
-        selected = preview.sources()
         with patch.object(preview.legacy, "git", side_effect=ValueError("missing object")):
             with self.assertRaisesRegex(ValueError, "missing object"):
-                preview.inspect_inputs(selected)
+                preview.sources()
+
+    def test_a_candidate_cannot_replace_a_released_author_document(self):
+        with patch.object(preview.legacy, "git", return_value=docs.read("crates/iris-api/README.md").encode()) as frozen:
+            with self.assertRaisesRegex(ValueError, "unreviewed excerpt in crates/iris-api"):
+                preview.sources()
+            frozen.assert_called_once_with(docs.ROOT, "cat-file", "blob",
+                                           docs.BASELINE["source"] + ":crates/iris-api/README.md")
 
     def test_document_mutations_do_not_enter_the_preview(self):
         for name, before, after in (
@@ -62,8 +68,6 @@ class SourceTests(unittest.TestCase):
             ("README.md", "en/guide/install/", "en/guide/gone/"),
             ("SECURITY.md", "advisories/new", "advisories/new?redirect=elsewhere"),
             ("CHANGELOG.md", "Choosing a new playback", "Unreleased playback"),
-            ("crates/iris-api/README.md", "tree/main/", "tree/v0.0.59/"),
-            ("crates/iris-plugin-sdk/README.md", "target wire API 0.0.9", "target wire API 0.0.8"),
             ("docs/GOVERNANCE.md", "../README.md)", "../docs/TASKS.md)"),
         ):
             with self.subTest(name=name, before=before, after=after):
@@ -78,9 +82,9 @@ class SourceTests(unittest.TestCase):
 class PreviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.selected = preview.sources()
         if preview.legacy.git(docs.ROOT, "cat-file", "-e", docs.BASELINE["source"], optional=True) is None:
             raise unittest.SkipTest("missing frozen checkout, run the full probe with local release objects")
+        cls.selected = preview.sources()
         cls.report = preview.inspect_inputs(cls.selected)
 
     def setUp(self):
@@ -149,6 +153,22 @@ class PreviewTests(unittest.TestCase):
 
         with patch.object(preview.legacy, "git", wrong_example):
             with self.assertRaisesRegex(ValueError, "study example"):
+                preview.inspect_inputs(self.selected)
+
+    def test_frozen_author_guide_mutations_are_rejected(self):
+        for name, before, after in (
+            ("crates/iris-api/README.md", "tree/main/", "tree/v0.0.59/"),
+            ("crates/iris-plugin-sdk/README.md", "target wire API 0.0.9", "target wire API 0.0.8"),
+        ):
+            with self.subTest(name=name):
+                read = preview.release_text
+                altered = read(name).replace(before, after)
+                self.assertNotEqual(altered, read(name))
+                with patch.object(preview, "release_text", lambda path: altered if path == name else read(path)):
+                    with self.assertRaisesRegex(ValueError, "unreviewed excerpt in " + name):
+                        preview.sources()
+        with patch.object(preview.legacy, "git", side_effect=ValueError("missing object")):
+            with self.assertRaisesRegex(ValueError, "missing object"):
                 preview.inspect_inputs(self.selected)
 
     def test_unreviewed_text_outside_selected_paragraphs_is_never_exported(self):

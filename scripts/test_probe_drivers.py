@@ -10,7 +10,7 @@ class ProbeDrivers(unittest.TestCase):
         # Two drivers import a sibling named run. Launch them separately so
         # neither can silently test the module imported by the first suite.
         probes = Path(__file__).resolve().parents[1] / "tests" / "probes"
-        for name in ("capture", "mpris", "platform"):
+        for name in ("capture", "mpris", "platform", "linux_gallery"):
             with self.subTest(probe=name):
                 run = subprocess.run(
                     [sys.executable, "-B", str(probes / name / "test_run.py")],
