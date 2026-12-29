@@ -1,0 +1,67 @@
+name: Inspect Pipi guest registration API source
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-guest-register.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: account-api
+            target: h7.a
+          - id: guest-model
+            target: cn.xiaochuankeji.zuiyouLite.json.account.GuestRegisterJson
+          - id: device-helper
+            target: x8.b
+          - id: device-store
+            target: x8.d
+          - id: network-crypto
+            target: com.izuiyou.network.NetCrypto
+          - id: network-headers
+            target: cu.a
+          - id: network-request-interceptor
+            target: cu.c
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile selected class
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx3G
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          jadx/bin/jadx -r -j 8 --single-class "${{ matrix.target }}" --single-class-output review/"${{ matrix.id }}".java pipigx.apk || true
+          if [ -f review/"${{ matrix.id }}".java ]; then
+            grep -nE -C 8 'guest|register|device|token|mid|did|POST|GET|Request|/api|url|subscribe|BaseResponse' review/"${{ matrix.id }}".java > review/hits.txt || true
+            cat review/hits.txt
+          fi
+          tar -czf review.tar.gz review
+      - name: Upload source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-guest-register-${{ matrix.id }}
+          path: review.tar.gz
+          retention-days: 3
