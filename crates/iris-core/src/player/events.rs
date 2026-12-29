@@ -288,7 +288,7 @@ impl Session {
                     Ok(())
                 }
                 MpvOp::SyncVideoSize => {
-                    self.apply_video_size(self.mpv.video_output_size());
+                    self.apply_video_size(self.mpv.video_output().size);
                     Ok(())
                 }
                 MpvOp::SyncVideoParams => {
@@ -338,13 +338,8 @@ impl Session {
                     Ok(())
                 }
                 MpvOp::LogLoaded => {
-                    let video_codec = self
-                        .mpv
-                        .get_property_string("video-format")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| self.mpv.get_property_string("video-codec").ok())
-                        .unwrap_or_default();
+                    // The same load batch already refreshed the decoder and codec
+                    // together. Do not re-enter the mpv core just to log them.
                     let audio_codec = self
                         .mpv
                         .get_property_string("audio-codec-name")
@@ -361,7 +356,7 @@ impl Session {
                             "height": height,
                             "duration_s": self.machine.state.duration,
                             "hwdec": self.machine.state.hwdec,
-                            "video_codec": video_codec,
+                            "video_codec": self.machine.state.video_codec,
                             "audio_codec": audio_codec,
                             "is_live": self.machine.state.is_live,
                         }),
@@ -428,34 +423,20 @@ impl Session {
     }
 
     fn sync_video_params(&mut self) {
-        self.apply_video_size(self.mpv.video_output_size());
-        let i64_prop = |name: &str| {
-            self.mpv
-                .get_property_string(name)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-        };
-        if let Some(r) = i64_prop("video-out-params/rotate") {
+        let output = self.mpv.video_output();
+        self.apply_video_size(output.size);
+        if let Some(r) = output.rotation {
             self.machine.state.rotation = r;
         }
-        if let Some(r) = i64_prop("video-dec-params/rotate") {
+        if let Ok(source) = self.mpv.get_property_string("video-dec-params/rotate")
+            && let Ok(r) = source.parse::<i64>()
+        {
             self.visual.source_rotation = r.rem_euclid(360) as u16;
         }
         if let Ok(hw) = self.mpv.get_property_string("hwdec-current") {
             self.machine.state.hwdec = hw;
         }
-        if let Some(codec) = self
-            .mpv
-            .get_property_string("video-format")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                self.mpv
-                    .get_property_string("video-codec")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-        {
+        if let Some(codec) = self.query_video_codec() {
             self.machine.state.video_codec = codec;
         }
     }

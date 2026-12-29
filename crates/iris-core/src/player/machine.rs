@@ -814,6 +814,7 @@ impl PlayerMachine {
         self.state.duration = 0.;
         self.state.video_size = (0, 0);
         self.state.video_codec.clear();
+        self.state.hwdec.clear();
         self.state.rotation = 0;
         self.state.tracks.clear();
         self.tracks_complete = false;

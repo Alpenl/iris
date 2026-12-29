@@ -1718,6 +1718,8 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
         machine.state.secondary_sub = "2".into();
         machine.state.current_sub_text = Some("Hello".into());
         machine.state.video_size = (1920, 1080);
+        machine.state.video_codec = "h264".into();
+        machine.state.hwdec = "videotoolbox".into();
         machine.state.rotation = 90;
         machine.state.tracks.push(Track {
             id: 1,
@@ -1763,6 +1765,8 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
         assert!(machine.state.secondary_sub.is_empty());
         assert_eq!(machine.state.current_sub_text, None);
         assert_eq!(machine.state.video_size, (0, 0));
+        assert!(machine.state.video_codec.is_empty());
+        assert!(machine.state.hwdec.is_empty());
         assert_eq!(machine.state.rotation, 0);
         assert!(machine.state.tracks.is_empty());
         assert!(machine.state.chapters.is_empty());
@@ -1774,6 +1778,17 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
         assert_eq!(machine.state.speed, 1.5);
         assert_eq!(machine.state.eq_brightness, 9);
     };
+
+    let mut switching = PlayerMachine::new(CommandReceipts::new());
+    populate(&mut switching, 3);
+    switching.begin_load(
+        4,
+        identity("file:///sound.wav", Kind::Audio),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert_clean_per_media(&switching);
 
     let mut idle_machine = PlayerMachine::new(CommandReceipts::new());
     populate(&mut idle_machine, 1);

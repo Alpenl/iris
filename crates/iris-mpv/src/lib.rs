@@ -14,7 +14,7 @@ pub mod render;
 mod reply;
 pub(crate) mod sys;
 
-pub use event::{EndReason, Event, Format, RawFrame, Value};
+pub use event::{EndReason, Event, Format, RawFrame, Value, VideoOutput};
 pub use render::RenderHandle;
 
 #[derive(Debug, Clone)]
@@ -477,9 +477,9 @@ impl Mpv {
         Ok(v)
     }
 
-    /// Read both display dimensions atomically. Independent sub-property
+    /// Read display dimensions and rotation atomically. Independent sub-property
     /// reads can straddle a video reconfiguration.
-    pub fn video_output_size(&self) -> Option<(i64, i64)> {
+    pub fn video_output(&self) -> VideoOutput {
         let mut node = sys::mpv_node {
             u: sys::mpv_node_u { int64: 0 },
             format: sys::MPV_FORMAT_NONE,
@@ -494,14 +494,14 @@ impl Mpv {
             )
         };
         if code < 0 {
-            return None;
+            return VideoOutput::default();
         }
         // SAFETY: successful get_property transfers ownership to this caller.
         // Extract only copied integers and release the node exactly once.
         unsafe {
-            let size = event::display_size(&node);
+            let output = event::video_output(&node);
             sys::mpv_free_node_contents(&raw mut node);
-            size
+            output
         }
     }
 
@@ -729,10 +729,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn headless_mpv_screenshot_raw_video_decodes_bgra_frame() -> Result<()> {
-        use std::time::{Duration, Instant};
-
+    fn headless_video(options: &[(&str, &str)]) -> Result<Mpv> {
         let mut mpv = Mpv::create()?;
         for (k, v) in [
             ("vo", "null"),
@@ -744,7 +741,10 @@ mod tests {
             ("config", "no"),
             ("access-references", "no"),
             ("keep-open", "yes"),
-        ] {
+        ]
+        .into_iter()
+        .chain(options.iter().copied())
+        {
             mpv.set_option(k, v)?;
         }
         for opt in ["osc", "load-scripts"] {
@@ -755,27 +755,62 @@ mod tests {
             }
         }
         mpv.initialize()?;
+        Ok(mpv)
+    }
 
+    fn paused_frame(mpv: &Mpv, clip: &str) -> Result<super::RawFrame> {
+        use std::time::{Duration, Instant};
+
+        mpv.loadfile_with_options(clip, "replace", &[("pause", "yes")])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match mpv.screenshot_raw_video() {
+                Err(_) if Instant::now() < deadline => {
+                    let _ = mpv.wait_event(0.02);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn headless_video_output_matches_individual_rotation_and_dimensions() -> Result<()> {
+        let mpv = headless_video(&[("vf", "format=rotate=90")])?;
+        let clip = format!(
+            "memory://YUV4MPEG2 W32 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(768)).repeat(20)
+        );
+        paused_frame(&mpv, &clip)?;
+        let output = mpv.video_output();
+        let read = |key| {
+            mpv.get_property_string(key)
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let w = read("video-out-params/dw");
+        let h = read("video-out-params/dh");
+        let rotation = read("video-out-params/rotate");
+        assert_eq!(output.size, Some((w, h)));
+        assert_eq!(output.rotation, Some(rotation));
+        // A VO without rotation support receives already-transposed frames.
+        assert!(matches!((w, h, rotation), (16, 32, 0) | (32, 16, 90)));
+        Ok(())
+    }
+
+    #[test]
+    fn headless_mpv_screenshot_raw_video_decodes_bgra_frame() -> Result<()> {
+        let mpv = headless_video(&[])?;
         // 16x16 YUV420 synthetic clip (10 fps, 2 seconds).
         let clip = format!(
             "memory://YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
             format!("FRAME\n{}", "x".repeat(384)).repeat(20)
         );
-        mpv.loadfile_with_options(&clip, "replace", &[("pause", "yes")])?;
+        let frame = paused_frame(&mpv, &clip)?;
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let frame = loop {
-            match mpv.screenshot_raw_video() {
-                Ok(frame) => break frame,
-                Err(err) if Instant::now() < deadline => {
-                    let _ = mpv.wait_event(0.02);
-                    let _ = err;
-                }
-                Err(err) => return Err(err),
-            }
-        };
-
-        assert_eq!(mpv.video_output_size(), Some((16, 16)));
+        let output = mpv.video_output();
+        assert_eq!(output.size, Some((16, 16)));
+        assert_eq!(output.rotation, Some(0));
         assert_eq!(frame.width, 16);
         assert_eq!(frame.height, 16);
         assert_eq!(frame.stride, 16 * 4);
@@ -787,32 +822,10 @@ mod tests {
     #[test]
     fn headless_mpv_screenshot_raw_video_preserves_bgra_channel_order_with_scale_filter()
     -> Result<()> {
-        use std::time::{Duration, Instant};
-
-        let mut mpv = Mpv::create()?;
-        for (k, v) in [
-            ("vo", "null"),
-            ("ao", "null"),
-            ("aid", "no"),
-            ("sid", "no"),
-            ("hwdec", "no"),
-            ("idle", "yes"),
-            ("config", "no"),
-            ("access-references", "no"),
-            ("keep-open", "yes"),
+        let mpv = headless_video(&[
             ("hr-seek", "no"),
             ("vf", "scale=w=240:h=-2:flags=fast_bilinear"),
-        ] {
-            mpv.set_option(k, v)?;
-        }
-        for opt in ["osc", "load-scripts"] {
-            match mpv.set_option(opt, "no") {
-                Ok(()) => {}
-                Err(e) if e.code == -5 => {}
-                Err(e) => return Err(e),
-            }
-        }
-        mpv.initialize()?;
+        ])?;
 
         // Pure red YUV420 (C420jpeg: Y=76, Cb=85, Cr=255) written to a temp file so binary bytes pass cleanly.
         let mut y4m = Vec::from(b"YUV4MPEG2 W32 H16 F10:1 Ip A1:1 C420jpeg\n".as_slice());
@@ -828,24 +841,7 @@ mod tests {
             std::thread::current().id()
         ));
         std::fs::write(&path, &y4m).expect("write temp y4m");
-        let load_res = mpv.loadfile_with_options(
-            path.to_str().expect("utf-8 temp path"),
-            "replace",
-            &[("pause", "yes")],
-        );
-        let res = (|| -> Result<super::RawFrame> {
-            load_res?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match mpv.screenshot_raw_video() {
-                    Ok(frame) => return Ok(frame),
-                    Err(_) if Instant::now() < deadline => {
-                        let _ = mpv.wait_event(0.02);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        })();
+        let res = paused_frame(&mpv, path.to_str().expect("utf-8 temp path"));
         let _ = std::fs::remove_file(&path);
         let frame = res?;
         assert_eq!(frame.width, 240);

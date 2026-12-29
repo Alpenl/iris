@@ -383,12 +383,25 @@ pub(crate) unsafe fn node_int(result: &sys::mpv_node, field: &[u8]) -> Option<i6
     None
 }
 
+/// Output dimensions before rotation and the independent output rotation in degrees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoOutput {
+    pub size: Option<(i64, i64)>,
+    pub rotation: Option<i64>,
+}
+
 /// # Safety
 /// `node` must be a live libmpv property result.
-pub(crate) unsafe fn display_size(node: &sys::mpv_node) -> Option<(i64, i64)> {
-    // SAFETY: both fields belong to the same live, immutable node.
-    let (w, h) = unsafe { (node_int(node, b"dw")?, node_int(node, b"dh")?) };
-    (w > 0 && h > 0).then_some((w, h))
+pub(crate) unsafe fn video_output(node: &sys::mpv_node) -> VideoOutput {
+    // SAFETY: all fields belong to the same live, immutable node.
+    unsafe {
+        VideoOutput {
+            size: node_int(node, b"dw")
+                .zip(node_int(node, b"dh"))
+                .filter(|&(w, h)| w > 0 && h > 0),
+            rotation: node_int(node, b"rotate"),
+        }
+    }
 }
 
 /// # Safety
@@ -570,17 +583,26 @@ mod tests {
     }
 
     #[test]
-    fn display_size_requires_both_positive_fields_in_one_node() {
-        let mut keys = [c"dw".as_ptr().cast_mut(), c"dh".as_ptr().cast_mut()];
-        for (len, w, h, expected) in [
-            (1, 1280, 720, None),
-            (2, 0, 720, None),
-            (2, 1280, -1, None),
-            (2, 1280, 720, Some((1280, 720))),
+    fn video_output_requires_a_positive_pair_and_reads_rotation_independently() {
+        let mut keys = [c"dw", c"dh", c"rotate"].map(|k| k.as_ptr().cast_mut());
+        let size = Some((1280, 720));
+        for (len, w, h, angle, expected_size, expected_rotation) in [
+            (1, 1280, 720, Some(90), None, None),
+            (2, 1280, 720, Some(90), size, None),
+            (3, 1280, 720, None, size, None),
+            (3, 0, 720, Some(90), None, Some(90)),
+            (3, 1280, -1, Some(0), None, Some(0)),
+            (3, 1280, 720, Some(-90), size, Some(-90)),
         ] {
-            let mut values = [w, h].map(|int64| sys::mpv_node {
-                u: sys::mpv_node_u { int64 },
-                format: sys::MPV_FORMAT_INT64,
+            let mut values = [Some(w), Some(h), angle].map(|value| sys::mpv_node {
+                u: sys::mpv_node_u {
+                    int64: value.unwrap_or_default(),
+                },
+                format: if value.is_some() {
+                    sys::MPV_FORMAT_INT64
+                } else {
+                    sys::MPV_FORMAT_NONE
+                },
             });
             let mut list = sys::mpv_node_list {
                 num: len,
@@ -594,7 +616,9 @@ mod tests {
                 format: sys::MPV_FORMAT_NODE_MAP,
             };
             // SAFETY: both arrays are live with at least len slots and valid keys.
-            assert_eq!(unsafe { super::display_size(&node) }, expected);
+            let output = unsafe { super::video_output(&node) };
+            assert_eq!(output.size, expected_size);
+            assert_eq!(output.rotation, expected_rotation);
         }
     }
 

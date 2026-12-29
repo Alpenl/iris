@@ -882,11 +882,7 @@ impl Session {
         if full || self.kind() == Some(Kind::Video) {
             stats.video_fps = prop_f64("estimated-vf-fps").or_else(|| prop_f64("container-fps"));
             if stats.video_codec.is_empty() {
-                stats.video_codec = ["video-format", "video-codec"]
-                    .into_iter()
-                    .map(prop_str)
-                    .find(|s| !s.trim().is_empty())
-                    .unwrap_or_default();
+                stats.video_codec = self.query_video_codec().unwrap_or_default();
             }
             if stats.video_stream_bitrate.is_none() {
                 stats.video_stream_bitrate = prop_pos_f64("current-tracks/video/demux-bitrate");
@@ -901,6 +897,13 @@ impl Session {
                 stats.video_colormatrix = prop_str("video-params/colormatrix");
             }
         }
+    }
+
+    pub(super) fn query_video_codec(&self) -> Option<String> {
+        ["video-format", "video-codec"]
+            .into_iter()
+            .filter_map(|name| self.mpv.get_property_string(name).ok())
+            .find(|s| !s.trim().is_empty())
     }
 
     fn source_pixel_size(&self) -> (i64, i64) {
