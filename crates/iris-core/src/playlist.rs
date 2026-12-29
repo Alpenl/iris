@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use iris_base::net::http_client::validate_stream_url;
 
@@ -68,41 +68,10 @@ impl From<io::Error> for PlaylistError {
     }
 }
 
-/// Single validated entry extracted from a local `.m3u` / `.m3u8` playlist.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlaylistEntry {
-    Local {
-        path: PathBuf,
-        title: Option<String>,
-        kind: Kind,
-    },
-    Remote {
-        url: url::Url,
-        title: Option<String>,
-    },
-}
-
-impl PlaylistEntry {
-    /// Converts this validated playlist entry into a [`QueueItem`] for `PlayQueue`.
-    pub fn into_queue_item(self) -> QueueItem {
-        let (uri, title, kind) = match self {
-            Self::Local { path, title, kind } => (MediaUri::from(path), title, kind),
-            Self::Remote { url, title } => {
-                let kind = library::stream_kind(&url);
-                (MediaUri::HttpUrl(url.into()), title, kind)
-            }
-        };
-        let label = title
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| uri.display_name());
-        QueueItem::new(uri, label, kind)
-    }
-}
-
 /// Result of parsing a local `.m3u` / `.m3u8` playlist.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedPlaylist {
-    pub entries: Vec<PlaylistEntry>,
+    pub entries: Vec<QueueItem>,
     pub skipped_count: usize,
 }
 
@@ -181,21 +150,17 @@ pub fn parse_local_playlist(
             skipped_count += 1;
             continue;
         }
-        let title = title.and_then(|raw| sanitize_single_line_title(raw, MAX_TITLE_BYTES));
         let entry = if strip_prefix_ci(line, "http://").is_some()
             || strip_prefix_ci(line, "https://").is_some()
         {
-            validate_stream_url(line)
-                .ok()
-                .map(|url| PlaylistEntry::Remote { url, title })
-        } else {
-            resolve_local_entry(line, base_dir).map(|(path, kind)| PlaylistEntry::Local {
-                path,
-                title,
-                kind,
+            validate_stream_url(line).ok().map(|url| {
+                let kind = library::stream_kind(&url);
+                (MediaUri::HttpUrl(url.into()), kind)
             })
+        } else {
+            resolve_local_entry(line, base_dir)
         };
-        let Some(entry) = entry else {
+        let Some((uri, kind)) = entry else {
             skipped_count += 1;
             continue;
         };
@@ -204,7 +169,10 @@ pub fn parse_local_playlist(
                 limit: MAX_PLAYLIST_ENTRIES,
             });
         }
-        entries.push(entry);
+        let title = title
+            .and_then(|raw| sanitize_single_line_title(raw, MAX_TITLE_BYTES))
+            .unwrap_or_else(|| uri.display_name());
+        entries.push(QueueItem::new(uri, title, kind));
     }
 
     Ok(ParsedPlaylist {
@@ -308,9 +276,8 @@ fn format_local_export_path<'a>(path: &'a Path, base_dir: Option<&Path>) -> Opti
     {
         return None;
     }
-    // Directory scans classify symlinks by the link name, but import checks
-    // the resolved target's extension. Validate the emitted line as on import
-    // and keep the link's spelling in the playlist.
+    // Validate as on import, including decoder changes across symlinks,
+    // but keep the original link spelling in the exported playlist.
     resolve_local_entry(&text, base_dir.unwrap_or_else(|| Path::new(".")))?;
     Some(text)
 }
@@ -324,13 +291,7 @@ fn has_unc_prefix(line: &str) -> bool {
     matches!(line.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
 }
 
-fn resolve_local_entry(line: &str, base_dir: &Path) -> Option<(PathBuf, Kind)> {
-    let path = resolve_local_entry_path(line, base_dir)?;
-    let kind = library::kind_of(&path)?;
-    Some((path, kind))
-}
-
-fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
+fn resolve_local_entry(line: &str, base_dir: &Path) -> Option<(MediaUri, Kind)> {
     if line.is_empty() || has_unc_prefix(line) || line.contains("://") {
         return None;
     }
@@ -338,15 +299,22 @@ fn resolve_local_entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let candidate = Path::new(line);
-    if candidate.is_absolute() {
-        return Some(library::safe_resolve_path(candidate));
-    }
-    let joined = if !cfg!(windows) && line.contains('\\') {
-        base_dir.join(line.replace('\\', "/"))
+    let path = if candidate.is_absolute() {
+        Cow::Borrowed(candidate)
+    } else if !cfg!(windows) && line.contains('\\') {
+        Cow::Owned(base_dir.join(line.replace('\\', "/")))
     } else {
-        base_dir.join(candidate)
+        Cow::Owned(base_dir.join(candidate))
     };
-    Some(library::safe_resolve_path(&joined))
+    let path = library::resolve_media_path(&path);
+    // A playlist on a mapped drive can contain thousands of relative
+    // paths. Keep both import and export validation lexical on slow shares.
+    let kind = if library::is_slow_network_path(&path) {
+        library::kind_of(&path)
+    } else {
+        library::queue_file_kind(&path)
+    }?;
+    Some((MediaUri::from(path), kind))
 }
 
 fn is_hls_manifest_tag(line: &str) -> bool {
@@ -453,14 +421,14 @@ fn normalized_title(raw: &str, max_bytes: usize) -> Option<Cow<'_, str>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES, ParsedPlaylist, PlaylistEntry, PlaylistError,
-        is_playlist_path, parse_local_playlist, parse_local_playlist_file, serialize_m3u8,
+        MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES, ParsedPlaylist, PlaylistError, is_playlist_path,
+        parse_local_playlist, parse_local_playlist_file, serialize_m3u8,
     };
     use crate::catalog::QueueItem;
     use crate::library::Kind;
     use crate::media_uri::MediaUri;
     use crate::test_util::TestDir;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     #[test]
     fn unchanged_titles_follow_unicode_and_byte_limits() {
@@ -520,29 +488,26 @@ mod tests {
         let expected_ost = crate::library::safe_resolve_path(&ost);
         assert_eq!(
             parsed.entries[0],
-            PlaylistEntry::Local {
-                path: expected_ep1,
-                title: Some("Opening Episode".into()),
-                kind: Kind::Video,
-            }
+            QueueItem::new(
+                MediaUri::Local(expected_ep1),
+                "Opening Episode",
+                Kind::Video
+            )
         );
         assert_eq!(
             parsed.entries[1],
-            PlaylistEntry::Local {
-                path: expected_ost,
-                title: Some("Theme Song".into()),
-                kind: Kind::Audio,
-            }
+            QueueItem::new(MediaUri::Local(expected_ost), "Theme Song", Kind::Audio)
         );
         assert_eq!(
             parsed.entries[2],
-            PlaylistEntry::Remote {
-                url: "https://cdn.example.com/live/ch1.m3u8".parse().unwrap(),
-                title: Some("Remote Stream".into()),
-            }
+            QueueItem::new(
+                MediaUri::HttpUrl("https://cdn.example.com/live/ch1.m3u8".into()),
+                "Remote Stream",
+                Kind::Video,
+            )
         );
 
-        let q_audio = parsed.entries[3].clone().into_queue_item();
+        let q_audio = &parsed.entries[3];
         assert_eq!(q_audio.kind, Kind::Audio);
         assert_eq!(q_audio.title, "Audio URL");
     }
@@ -590,11 +555,11 @@ mod tests {
         assert_eq!(parsed.skipped_count, 26);
         assert_eq!(
             parsed.entries[0],
-            PlaylistEntry::Local {
-                path: crate::library::safe_resolve_path(&good),
-                title: None,
-                kind: Kind::Video,
-            }
+            QueueItem::new(
+                MediaUri::Local(crate::library::safe_resolve_path(&good)),
+                "clip.mp4",
+                Kind::Video,
+            )
         );
     }
 
@@ -614,11 +579,8 @@ mod tests {
         assert_eq!(reloaded.entries.len(), expected);
         #[cfg(unix)]
         {
-            assert_eq!(
-                parsed.entries[0].clone().into_queue_item().uri,
-                items[1].uri
-            );
-            assert_eq!(reloaded.entries[0].clone().into_queue_item(), items[1]);
+            assert_eq!(parsed.entries[0].uri, items[1].uri);
+            assert_eq!(reloaded.entries[0], items[1]);
         }
     }
 
@@ -698,10 +660,7 @@ mod tests {
         let parsed = parse_local_playlist(playlist.as_bytes(), Path::new(".")).unwrap();
         assert_eq!(parsed.skipped_count, 0);
         assert_eq!(parsed.entries.len(), entries.len());
-        assert_eq!(
-            parsed.entries.last().cloned().unwrap().into_queue_item(),
-            entries[2000]
-        );
+        assert_eq!(parsed.entries, entries);
     }
 
     #[test]
@@ -724,7 +683,7 @@ mod tests {
                 "Intro\r\n#EXT-X-TARGETDURATION:10",
                 Kind::Video,
             ),
-            QueueItem::new(MediaUri::Local(nested_abs.clone()), "Track 1", Kind::Audio),
+            QueueItem::new(MediaUri::Local(nested_abs), "Track 1", Kind::Audio),
             QueueItem::new(
                 MediaUri::HttpUrl("https://media.example.com/live/stream.m3u8".into()),
                 "Live Channel",
@@ -763,29 +722,13 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(
             entries[0],
-            PlaylistEntry::Local {
-                path: hash_clip_abs,
-                title: Some("Intro #EXT-X-TARGETDURATION:10".into()),
-                kind: Kind::Video,
-            }
+            QueueItem::new(
+                MediaUri::Local(hash_clip_abs),
+                "Intro #EXT-X-TARGETDURATION:10",
+                Kind::Video,
+            )
         );
-        assert_eq!(
-            entries[1],
-            PlaylistEntry::Local {
-                path: nested_abs,
-                title: Some("Track 1".into()),
-                kind: Kind::Audio,
-            }
-        );
-        assert_eq!(
-            entries[2],
-            PlaylistEntry::Remote {
-                url: "https://media.example.com/live/stream.m3u8"
-                    .parse()
-                    .unwrap(),
-                title: Some("Live Channel".into()),
-            }
-        );
+        assert_eq!(entries[1..], items[1..3]);
     }
 
     #[test]
@@ -826,7 +769,7 @@ mod tests {
         assert_eq!(parsed.skipped_count, 0);
         assert_eq!(parsed.entries.len(), count);
         for (entry, item) in parsed.entries.into_iter().zip(items) {
-            assert_eq!(entry.into_queue_item().uri, item.uri);
+            assert_eq!(entry.uri, item.uri);
         }
     }
 
@@ -858,6 +801,13 @@ mod tests {
         let parsed = parse_local_playlist_file(&dest).unwrap();
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(parsed.skipped_count, 0);
+        // The link and target need different demuxer suffixes.
+        assert_eq!(
+            parsed.entries[0].uri,
+            MediaUri::Local(base.join("video.mkv"))
+        );
+        assert_eq!(parsed.entries[0].title, "link.mp4");
+        assert_eq!(parsed.entries[1], items[1]);
     }
 
     #[test]
@@ -874,11 +824,11 @@ mod tests {
         assert_eq!(parsed.skipped_count, 0);
         assert_eq!(
             parsed.entries,
-            vec![PlaylistEntry::Local {
-                path: crate::library::safe_resolve_path(&clip),
-                title: None,
-                kind: Kind::Video,
-            }]
+            [QueueItem::new(
+                MediaUri::Local(crate::library::safe_resolve_path(&clip)),
+                "scene.mp4",
+                Kind::Video,
+            )]
         );
     }
 
@@ -889,17 +839,19 @@ mod tests {
         {
             assert_eq!(parsed.skipped_count, 0);
             assert_eq!(parsed.entries.len(), 1);
-            assert!(matches!(
-                &parsed.entries[0],
-                PlaylistEntry::Local { path, kind: Kind::Video, .. }
-                    if path == &PathBuf::from(r"C:\Videos\clip.mp4")
-            ));
+            assert_eq!(
+                parsed.entries[0],
+                QueueItem::new(
+                    MediaUri::Local(r"C:\Videos\clip.mp4".into()),
+                    "clip.mp4",
+                    Kind::Video
+                )
+            );
         }
         #[cfg(not(windows))]
         {
             assert!(parsed.entries.is_empty());
             assert_eq!(parsed.skipped_count, 1);
-            let _ = PathBuf::new();
         }
     }
 }

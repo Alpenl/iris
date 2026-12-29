@@ -306,6 +306,21 @@ impl WindowShell {
         );
     }
 
+    fn finish_queue_add(
+        &mut self,
+        added: usize,
+        auto_open: Option<QueueItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if added > 0 {
+            self.broadcast_queue_changed_now(None, cx);
+        }
+        if let Some(q) = auto_open {
+            self.open_media_uri(&q.uri, Some(q.title), cx);
+        }
+        self.notify_ui(cx);
+    }
+
     fn add_queue_items(
         &mut self,
         input: QueueInput<'_>,
@@ -319,12 +334,11 @@ impl WindowShell {
         };
         let before = view.queue_key_at_slot(slot);
         let anchor = before.as_ref().map(PlaylistRowKey::uri);
-        let queue = self.catalog().queue();
-        let queued = match &input {
-            QueueInput::Catalog(item, _) => queue.position_of(&item.uri).is_some(),
-            QueueInput::Paths(items) => {
-                !items.is_empty() && items.iter().all(|i| queue.position_of(&i.uri).is_some())
-            }
+        // The live drop anchor was just checked. A nonempty batch of resolved
+        // paths can add zero rows only if every URI was already present.
+        let duplicate_if_empty = match &input {
+            QueueInput::Catalog(item, _) => self.catalog().queue().contains(&item.uri),
+            QueueInput::Paths(items) => !items.is_empty(),
         };
         let (added, auto_open) = match input {
             QueueInput::Catalog(item, row) => {
@@ -333,15 +347,11 @@ impl WindowShell {
             }
             QueueInput::Paths(items) => self.app.insert_queue_items(items, anchor, idle),
         };
-        if added > 0 {
-            self.broadcast_queue_changed_now(None, cx);
-        }
-        if let Some(q) = auto_open {
-            self.open_media_uri(&q.uri, Some(q.title), cx);
-        }
-        self.notify_ui(cx);
+        self.finish_queue_add(added, auto_open, cx);
         let msg = match (self.ui_locale(), added) {
-            (loc, 0) if queued => loc.pick("已在播放队列中", "Already in queue").to_owned(),
+            (loc, 0) if duplicate_if_empty => {
+                loc.pick("已在播放队列中", "Already in queue").to_owned()
+            }
             (loc, 0) => loc
                 .pick("没有可加入队列的媒体", "No playable media to queue")
                 .to_owned(),
@@ -383,26 +393,13 @@ impl WindowShell {
             return;
         }
         let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
-        let out = self.app.import_playlist_items(items, skipped, idle);
-        self.broadcast_queue_changed_now(None, cx);
-        if let Some(q) = out.auto_open {
-            self.open_media_uri(&q.uri, Some(q.title), cx);
-        }
-        self.notify_ui(cx);
-        let msg = if out.skipped > 0 {
-            match loc {
-                UiLocale::ZhHans => {
-                    format!("已导入 {} 个项目（跳过 {} 项）", out.added, out.skipped)
-                }
-                UiLocale::En => {
-                    format!("Imported {} item(s) ({} skipped)", out.added, out.skipped)
-                }
-            }
-        } else {
-            match loc {
-                UiLocale::ZhHans => format!("已导入 {} 个项目到播放队列", out.added),
-                UiLocale::En => format!("Imported {} item(s) to queue", out.added),
-            }
+        let (added, auto_open) = self.app.insert_queue_items(items, None, idle);
+        self.finish_queue_add(added, auto_open, cx);
+        let msg = match (loc, skipped) {
+            (UiLocale::ZhHans, 0) => format!("已导入 {added} 个项目到播放队列"),
+            (UiLocale::En, 0) => format!("Imported {added} item(s) to queue"),
+            (UiLocale::ZhHans, _) => format!("已导入 {added} 个项目（跳过 {skipped} 项）"),
+            (UiLocale::En, _) => format!("Imported {added} item(s) ({skipped} skipped)"),
         };
         self.show_queue_update(msg, cx);
     }

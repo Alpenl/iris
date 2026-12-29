@@ -5,20 +5,9 @@ use std::path::{Path, PathBuf};
 
 use iris_core::catalog::QueueItem;
 use iris_core::fs_util;
-use iris_core::playlist::{
-    PlaylistEntry, PlaylistError, parse_local_playlist_file, write_m3u8_file,
-};
-use iris_core::store::QueueStore;
+use iris_core::playlist::{PlaylistError, parse_local_playlist_file, write_m3u8_file};
 
 use super::CatalogController;
-
-/// Result of importing parsed `.m3u` / `.m3u8` playlist entries into [`CatalogController`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaylistImportOutcome {
-    pub added: usize,
-    pub skipped: usize,
-    pub auto_open: Option<QueueItem>,
-}
 
 /// Result of exporting the current queue to a local `.m3u8` file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,21 +16,10 @@ pub struct PlaylistExportOutcome {
     pub skipped: usize,
 }
 
-/// Converts parsed [`PlaylistEntry`] items into deduplicable [`QueueItem`]s.
-pub fn playlist_entries_to_queue_items(entries: Vec<PlaylistEntry>) -> Vec<QueueItem> {
-    entries
-        .into_iter()
-        .map(PlaylistEntry::into_queue_item)
-        .collect()
-}
-
 /// Reads and parses a local `.m3u` / `.m3u8` file off the UI thread (never via `libmpv`).
 pub fn load_playlist_from_path(path: &Path) -> Result<(Vec<QueueItem>, usize), PlaylistError> {
     let parsed = parse_local_playlist_file(path)?;
-    Ok((
-        playlist_entries_to_queue_items(parsed.entries),
-        parsed.skipped_count,
-    ))
+    Ok((parsed.entries, parsed.skipped_count))
 }
 
 /// Picks a valid initial directory for the native `.m3u8` save dialog.
@@ -68,10 +46,6 @@ pub fn export_queue_to_m3u8_file(
 }
 
 impl CatalogController {
-    pub fn queue_store(&self) -> &QueueStore {
-        &self.queue_store
-    }
-
     pub fn is_queue_write_blocked(&self) -> bool {
         self.queue_store.is_write_blocked()
     }

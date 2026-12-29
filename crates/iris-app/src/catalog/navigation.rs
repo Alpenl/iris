@@ -11,7 +11,7 @@ use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, MediaFilter, QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{self, Entry, Kind};
 use iris_core::media_uri::MediaUri;
-use iris_core::player::{RemoteMediaRequest, resolve_media_path};
+use iris_core::player::RemoteMediaRequest;
 use iris_core::settings::Settings;
 
 use super::{
@@ -156,7 +156,7 @@ pub fn resolve_queue_folder(path: &Path) -> Vec<QueueItem> {
 }
 
 fn append_queue_path(items: &mut Vec<QueueItem>, path: &Path, folder_only: bool) {
-    let path = resolve_media_path(path);
+    let path = library::resolve_media_path(path);
     if library::is_archive(&path) && path.is_file() {
         if let Ok(dir) = iris_core::archive::index_archive(&path) {
             items.extend(dir.entries.into_iter().map(|entry| {
@@ -174,10 +174,7 @@ fn append_queue_path(items: &mut Vec<QueueItem>, path: &Path, folder_only: bool)
                 .into_iter()
                 .map(|entry| QueueItem::new(MediaUri::Local(entry.path), entry.name, entry.kind)),
         );
-    } else if let Some(kind) = library::kind_of(&path)
-        && path.metadata().ok().is_none_or(|meta| meta.is_file())
-    {
-        // Keep offline media, but never queue a known directory as a file.
+    } else if let Some(kind) = library::queue_file_kind(&path) {
         let uri = MediaUri::Local(path);
         let title = uri.display_name();
         items.push(QueueItem::new(uri, title, kind));
@@ -513,14 +510,6 @@ impl CatalogController {
                 .iter()
                 .map(|item| item.uri.clone()),
         );
-    }
-
-    pub fn extend_queue_with_idle_check(
-        &mut self,
-        items: Vec<QueueItem>,
-        player_idle: bool,
-    ) -> (usize, Option<QueueItem>) {
-        self.insert_queue_items(items, None, player_idle)
     }
 
     pub(crate) fn insert_queue_items(

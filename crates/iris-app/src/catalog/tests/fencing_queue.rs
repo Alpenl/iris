@@ -319,7 +319,7 @@ fn remote_playlist_titles_do_not_reclassify_streams_when_opened() {
         let parsed =
             iris_core::playlist::parse_local_playlist(text.as_bytes(), std::path::Path::new("."))
                 .unwrap();
-        let item = parsed.entries.into_iter().next().unwrap().into_queue_item();
+        let item = parsed.entries.into_iter().next().unwrap();
         assert_eq!(item.kind, expected);
         let MediaUri::HttpUrl(url) = &item.uri else {
             panic!("expected HTTP item")
@@ -382,13 +382,21 @@ fn queue_drop_skips_media_named_folders_while_multi_open_expands_them() {
     std::fs::write(&clip, b"clip").unwrap();
     let queued_folder = crate::catalog::resolve_queue_folder(&folder);
     let paths = vec![folder, offline.clone(), clip.clone()];
+    let queued = resolve_queue_paths(paths.clone());
     assert_eq!(
-        resolve_queue_paths(paths.clone()),
+        queued,
         [
             QueueItem::new(MediaUri::Local(offline), "offline.mp4", Kind::Video),
             QueueItem::new(MediaUri::Local(clip.clone()), "clip.mp4", Kind::Video),
         ]
     );
+    let playlist = dir.0.join("mix.m3u8");
+    std::fs::write(
+        &playlist,
+        "#EXTINF:-1,Folder\nseries.mp4\noffline.mp4\nclip.mp4\n",
+    )
+    .unwrap();
+    assert_eq!(load_playlist_from_path(&playlist).unwrap(), (queued, 1));
 
     let opened = iris_core::player::prepare_queue(paths).unwrap();
     assert_eq!(opened.target(), Some(episode.as_path()));
@@ -399,6 +407,25 @@ fn queue_drop_skips_media_named_folders_while_multi_open_expands_them() {
     assert_eq!(entries[1].size, 4);
     let favorite = crate::catalog::fav_uri_to_catalog_item((MediaUri::Local(clip), None));
     assert_eq!(favorite, CatalogItem::from_local_entry(&entries[1]));
+}
+
+#[cfg(unix)]
+#[test]
+fn playlist_roundtrip_keeps_photo_link_and_target_as_distinct_queue_entries() {
+    let dir = crate::test_support::TempDir::new("playlist-photo-link");
+    let file = dir.0.join("real.png");
+    let alias = dir.0.join("alias.png");
+    std::fs::write(&file, b"photo").unwrap();
+    std::os::unix::fs::symlink(&file, &alias).unwrap();
+    let dropped = resolve_queue_paths(vec![alias, file]);
+    let playlist = dir.0.join("photos.m3u8");
+    let exported = export_queue_to_m3u8_file(&dropped, &playlist).unwrap();
+    assert_eq!(exported.exported, 2);
+    let (imported, skipped) = load_playlist_from_path(&playlist).unwrap();
+    assert_eq!(skipped, 0);
+    let mut queue = PlayQueue::new();
+    assert_eq!(queue.extend(imported), 2);
+    assert_eq!(queue.items(), dropped);
 }
 
 #[cfg(unix)]
@@ -538,7 +565,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
 
     let resolved = resolve_queue_paths(vec![local_a.clone()]);
     assert_eq!(resolved.len(), 1);
-    let (added, auto_open) = rig.catalog.extend_queue_with_idle_check(resolved, true);
+    let (added, auto_open) = rig.catalog.insert_queue_items(resolved, None, true);
     assert_eq!(added, 1);
     assert_eq!(auto_open.as_ref().map(|q| &q.uri), Some(&u1));
 
@@ -1070,12 +1097,12 @@ fn queue_import_reports_unsaved_changes_and_recovers_after_removal() {
             Kind::Video,
         )
     };
-    let batch = app.import_playlist_items((0..2001).map(entry).collect(), 0, false);
-    assert_eq!(batch.added, 2001);
+    let (added, _) = app.insert_queue_items((0..2001).map(entry).collect(), None, false);
+    assert_eq!(added, 2001);
     assert_eq!(app.catalog.queue_save_error(), None);
     let original = std::fs::read(&path).unwrap();
     let limit = iris_core::store::MAX_QUEUE_ITEMS;
-    app.import_playlist_items((2001..=limit).map(entry).collect(), 0, false);
+    app.insert_queue_items((2001..=limit).map(entry).collect(), None, false);
     assert_eq!(app.catalog.queue().len(), limit + 1);
     assert_eq!(
         app.catalog.queue_save_error(),
@@ -1136,10 +1163,9 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
     assert_eq!(skipped, 2);
     assert_eq!(loaded_items.len(), 3);
 
-    let import_out = app.import_playlist_items(loaded_items, skipped, true);
-    assert_eq!(import_out.added, 3);
-    assert_eq!(import_out.skipped, 2);
-    assert!(import_out.auto_open.is_some());
+    let (added, auto_open) = app.insert_queue_items(loaded_items, None, true);
+    assert_eq!(added, 3);
+    assert!(auto_open.is_some());
 
     // Add a tokenized HTTP URL (session-only) and switch queue order, then flush on shutdown.
     let secret_uri =
@@ -1241,8 +1267,7 @@ fn restart_keeps_the_manual_list_but_only_current_arrangements_interrupt_the_sou
         let row = |uri| QueueItem::new(uri, "Same title", Kind::Video);
         let other = MediaUri::Local(rig.dir.0.join("first.mp4"));
         let saved = [row(anchor.clone()), row(other.clone())];
-        rig.catalog
-            .extend_queue_with_idle_check(saved.to_vec(), false);
+        rig.catalog.insert_queue_items(saved.to_vec(), None, false);
         rig.catalog.set_queue_order(order);
         assert_eq!(rig.catalog.save_queue(), Ok(true));
         let file = rig.data_dir().join("queue.json");

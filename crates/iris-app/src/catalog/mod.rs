@@ -47,8 +47,8 @@ pub use photo_prefetch::{
     PhotoPrefetchSlot, compute_photo_prefetch_plan,
 };
 pub use playlist::{
-    PlaylistExportOutcome, PlaylistImportOutcome, default_playlist_export_dir,
-    export_queue_to_m3u8_file, load_playlist_from_path, playlist_entries_to_queue_items,
+    PlaylistExportOutcome, default_playlist_export_dir, export_queue_to_m3u8_file,
+    load_playlist_from_path,
 };
 pub use sync::{
     CompletedFavoriteScan, FavoriteScanJob, LocalRefreshOutcome, LocalRefreshTicket,

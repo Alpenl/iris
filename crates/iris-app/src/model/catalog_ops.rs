@@ -18,8 +18,8 @@ use iris_core::settings::OnEof;
 use super::AppModel;
 use crate::catalog::{
     BookmarkAction, CompletedCaptureSort, CompletedFavoriteScan, LocalRefreshOutcome,
-    LocalRefreshTicket, NativeOpen, PlaylistImportOutcome, StepAction, StepOptions,
-    StoreFlushIntent, TrashedPhotoOutcome, default_playlist_export_dir,
+    LocalRefreshTicket, NativeOpen, StepAction, StepOptions, StoreFlushIntent, TrashedPhotoOutcome,
+    default_playlist_export_dir,
 };
 use crate::playback::{LocalOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
@@ -903,20 +903,6 @@ impl<S: SessionPort> AppModel<S> {
         let result = self.catalog.insert_queue_items(items, before, idle);
         self.save_queue_change(result.0 > 0);
         result
-    }
-
-    pub fn import_playlist_items(
-        &mut self,
-        items: Vec<QueueItem>,
-        skipped: usize,
-        idle: bool,
-    ) -> PlaylistImportOutcome {
-        let (added, auto_open) = self.insert_queue_items(items, None, idle);
-        PlaylistImportOutcome {
-            added,
-            skipped,
-            auto_open,
-        }
     }
 
     pub fn default_playlist_export_dir(&self) -> PathBuf {

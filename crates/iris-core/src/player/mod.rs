@@ -62,7 +62,6 @@ pub use model::{
 };
 pub use prepare::{
     Prepared, PreparedDirectory, UnreadablePhoto, prepare, prepare_archive, prepare_queue,
-    resolve_media_path,
 };
 pub use preview::{
     MAX_FIRST_FRAME_CACHE, MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame,

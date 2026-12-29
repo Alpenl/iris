@@ -4809,16 +4809,16 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     assert!(app.is_queue_active_for_current());
     let (_, mode_queue_changed) = app.set_playback_mode(OnEof::RepeatAll);
     assert!(mode_queue_changed);
-    let imported = app.import_playlist_items(
+    let (added, _) = app.insert_queue_items(
         vec![QueueItem::new(
             MediaUri::HttpUrl("https://cdn.example/private.mp4".into()),
             "Imported",
             Kind::Video,
         )],
-        0,
+        None,
         false,
     );
-    assert_eq!(imported.added, 1);
+    assert_eq!(added, 1);
     assert_eq!(app.catalog().queue().len(), 4);
     assert!(
         !queue_file.exists(),

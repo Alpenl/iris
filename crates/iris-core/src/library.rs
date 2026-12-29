@@ -533,6 +533,36 @@ pub fn safe_resolve_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Use the directory entry as the media identity, just like a folder scan.
+/// Keep resolving the parent (e.g. macOS /var), directories and archives.
+pub fn resolve_media_path(input: &Path) -> PathBuf {
+    let resolved = safe_resolve_path(input);
+    if input != resolved
+        && same_media_decoder(input, &resolved)
+        && !is_slow_network_path(input)
+        && !is_slow_network_path(&resolved)
+        && input.is_symlink()
+        && resolved.is_file()
+        && let Some(name) = input.file_name()
+    {
+        let parent = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        return safe_resolve_path(parent).join(name);
+    }
+    resolved
+}
+
+/// Keep offline queue entries, but never treat a known directory as media.
+pub fn queue_file_kind(path: &Path) -> Option<Kind> {
+    let kind = kind_of(path)?;
+    path.metadata()
+        .ok()
+        .is_none_or(|meta| meta.is_file())
+        .then_some(kind)
+}
+
 impl ScanResult {
     fn push_folder(&mut self, name: &OsStr, path: PathBuf) {
         self.subfolders.push(FolderEntry {

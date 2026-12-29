@@ -351,31 +351,10 @@ impl Prepared {
     }
 }
 
-/// Use the directory entry as the media identity, just like a folder scan.
-/// Keep resolving the parent (e.g. macOS /var), directories and archives.
-pub fn resolve_media_path(input: &Path) -> PathBuf {
-    let resolved = library::safe_resolve_path(input);
-    if input != resolved
-        && library::same_media_decoder(input, &resolved)
-        && !library::is_slow_network_path(input)
-        && !library::is_slow_network_path(&resolved)
-        && input.is_symlink()
-        && resolved.is_file()
-        && let Some(name) = input.file_name()
-    {
-        let parent = input
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        return library::safe_resolve_path(parent).join(name);
-    }
-    resolved
-}
-
 /// Resolves `path` to its folder listing (or read-only archive index) and photo header
 /// metadata without blocking on slow network share `canonicalize` or full per-file `stat` scans.
 pub fn prepare(path: &Path, cached: Option<Arc<LocalDirectory>>) -> Result<Prepared> {
-    let path = resolve_media_path(path);
+    let path = library::resolve_media_path(path);
     let meta = match std::fs::metadata(&path) {
         Ok(meta) => meta,
         Err(error) if library::kind_of(&path) == Some(Kind::Photo) => {
@@ -552,7 +531,7 @@ pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
     let single = paths.len() == 1;
     let mut entries = Vec::new();
     for path in paths {
-        let path = resolve_media_path(&path);
+        let path = library::resolve_media_path(&path);
         let Ok(metadata) = path.metadata() else {
             continue;
         };
