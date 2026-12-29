@@ -147,6 +147,20 @@ class ProfileUIATests(unittest.TestCase):
         offsets = [dialog.index(line) for line in checks]
         self.assertEqual(offsets, sorted(offsets))
 
+    def test_refresh_rechecks_identity_after_a_retired_inventory_button(self):
+        body = probe.helper().split("function Test-ProfilePluginPage", 1)[1]
+        query = body.split("Wait-Iris 'plugin-inventory'", 1)[1].split("$null = Get-ProfileDialog", 1)[0]
+        checks = ["Assert-IrisOwner $window", "$window.FindAll", "if ($items.Count -gt 1)",
+                  "$owner = $item.Current.ProcessId", "if ($null -eq $owner) { return }",
+                  "if ($owner -ne $player.Id) { throw 'wrong owner' }", "$item.GetRuntimeId()",
+                  "if ($identity -and $identity -cne $old)", "ElementNotAvailableException"]
+        offsets = [query.index(line) for line in checks]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertNotIn("Invoke-", query)
+        self.assertNotIn("Send-", query)
+        self.assertNotIn("Find-IrisNode 'plugins-refresh'", query)
+        self.assertLess(body.index("Assert-IrisOwner $ready"), body.index("$messages ="))
+
     def test_non_windows_fails_before_creating_a_player(self):
         with patch.object(probe.sys, "platform", "darwin"), patch.object(subprocess, "Popen") as launch:
             with self.assertRaisesRegex(RuntimeError, "Windows"):

@@ -150,10 +150,21 @@ PROFILE = r"""
     function Test-ProfilePluginPage($old) {
         # In normal mode a local inventory scan replaces the page. Its
         # loading state has no refresh button. Never invoke the file picker.
+        $refreshId = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, 'plugins-refresh')
         $ready = Wait-Iris 'plugin-inventory' {
+            Assert-IrisOwner $window
+            $items = $window.FindAll($scope, $refreshId)
+            if ($items.Count -gt 1) { throw 'ambiguous refresh button' }
+            if ($items.Count -eq 0) { return }
             try {
-                $item = Find-IrisNode 'plugins-refresh'
-                if ($item -and ($item.GetRuntimeId() -join '.') -cne $old) { $item }
+                # A replaced page can retire the button between FindAll and
+                # Current. Never act on that peer or accept another owner.
+                $item = $items[0]
+                $owner = $item.Current.ProcessId
+                if ($null -eq $owner) { return }
+                if ($owner -ne $player.Id) { throw 'wrong owner' }
+                $identity = $item.GetRuntimeId() -join '.'
+                if ($identity -and $identity -cne $old) { $item }
             } catch [System.Windows.Automation.ElementNotAvailableException] {}
         }
         $null = Get-ProfileDialog '插件中心'

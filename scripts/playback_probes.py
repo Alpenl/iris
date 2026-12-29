@@ -17,6 +17,20 @@ VIDEO_MODES = {
 }
 
 
+def failure(driver: str, status: int, diagnostics: str) -> str:
+    """Never print arbitrary subprocess text, paths or UI labels in a failure."""
+    message = f"{driver} exited with status {status}"
+    if driver != "profile_uia":
+        return message
+    stage = re.fullmatch(r"(save|private|resume) UIA failed \(UIA "
+                         r"(window|resume|foreground|palette-search|profile-dialog|"
+                         r"query-results|plugin-inventory|shutdown) line ([1-9][0-9]{0,3}) "
+                         r"[A-Za-z]{1,60}\)", diagnostics.strip())
+    if not stage:
+        return message
+    return f"{message} ({stage[1]}, {stage[2]}, line {stage[3]})"
+
+
 def probes(session: str, weston: bool):
     """Use the same display for single-window input and independent playback."""
     display = ["--session", session]

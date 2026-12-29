@@ -7,8 +7,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 if __package__:
+    from . import probe_feedback_uia as feedback
     from . import probe_windows_uia as probe
 else:
+    import probe_feedback_uia as feedback
     import probe_windows_uia as probe
 
 
@@ -136,7 +138,178 @@ M2_ROWS = """\
 M2_OBSERVATIONS = OBSERVATIONS.replace("42 nodes removed", M2_ROWS + "42 nodes removed")
 
 
+def local_observations(private):
+    """Independent ordered examples from the public controls on a clean launch."""
+    play = "transport ControlType.Button 播放 focus=True"
+    launcher = "open-palette ControlType.Button 命令面板 focus=True"
+    palette = "dialog ControlType.Window 命令面板 background=hidden"
+    account_button = "palette-account ControlType.Button 账号与同步 focus=True"
+    account = "dialog ControlType.Window 账号与同步 background=hidden"
+    search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
+    opened = [palette, search, "text guest sync", account_button, account]
+    pause = "palette-local-recording ControlType.Button 暂停本窗口的错误计数 focus=True"
+    resume = "palette-local-recording ControlType.Button 恢复本窗口的错误计数 focus=True"
+    back = [palette, account_button, launcher]
+    rows = ["transport ControlType.Button 暂停 focus=True", play]
+    if private:
+        rows += ["launch-mode ControlType.StatusBar 隐私窗口（实验） observed",
+                 launcher, *opened, "local private"]
+    else:
+        rows += [
+            launcher, *opened, "local recording", search, "text 本机诊断", pause, resume, account,
+            "local paused", *back, *opened, "local paused", search, "text 本机诊断", resume, pause, account,
+            "local recording", "retired pause-recording rejected", *back, *opened, "local recording",
+        ]
+    rows += [
+        search, "text 离线反馈", "palette-feedback ControlType.Button 离线反馈 focus=True",
+        "dialog ControlType.Window 帮助与离线反馈 background=hidden",
+        "feedback-field ControlType.Edit 反馈内容 focus=True", "local empty feedback",
+        launcher, "retired account-feedback rejected",
+    ]
+    rows += [palette] if private else [*opened, "local recording"]
+    rows += [
+        search, "text 插件中心", "palette-plugins ControlType.Button 插件中心 focus=True",
+        "dialog ControlType.Window 插件中心 background=hidden",
+    ]
+    close = "plugins-close ControlType.Button 关闭插件中心 focus=True"
+    if private:
+        rows += ["plugin-scope ControlType.StatusBar 隐私窗口只使用内置功能，不显示普通资料的插件和授权。", close]
+    else:
+        rows += [
+            "plugin-scope ControlType.StatusBar 还没有插件。无需安装插件也能打开本地视频、音频和图片。",
+            "plugins-browse ControlType.Button 选择本地插件目录 JSON 文件 focus=True",
+            "plugins-examples ControlType.Button 隔离示例 focus=True",
+        ]
+    rows += ["plugins-refresh ControlType.Button 刷新插件状态 focus=True", close,
+             "dialog ControlType.Window 插件中心 background=hidden"]
+    if not private:
+        rows += ["plugins-offline-open ControlType.Button 选择离线插件包，核验独立签名审批后再确认安装或更新 focus=True"]
+    rows += ["local private inventory" if private else "local offline inventory", launcher, play, "nodes removed"]
+    return "".join(f"42 {row}\n" for row in rows)
+
+
 class WindowsUIATests(unittest.TestCase):
+    def test_local_tree_rejects_missing_reordered_or_cross_window_observations(self):
+        for private in (False, True):
+            output = local_observations(private)
+            probe.validate_local(42, output, private=private)
+            rows = output.splitlines()
+            for i, row in enumerate(rows):
+                for replacement in ([], [row, row], ["43" + row[2:]]):
+                    with self.subTest(private=private, i=i), self.assertRaises(RuntimeError):
+                        probe.validate_local(42, "\n".join(rows[:i] + replacement + rows[i + 1:]), private=private)
+            for other in (local_observations(not private), OBSERVATIONS, M2_OBSERVATIONS,
+                          output.replace("background=hidden", "background=visible"),
+                          output.replace("focus=True", "focus=False"), output.replace("ControlType.Edit", "ControlType.Text"),
+                          output.replace("local empty feedback", "unreviewed private contents")):
+                with self.assertRaises(RuntimeError) as error:
+                    probe.validate_local(42, other, private=private)
+                self.assertNotIn("unreviewed private contents", str(error.exception))
+        for before, after in (
+            ("local paused", "local recording"),
+            ("恢复本窗口的错误计数", "暂停本窗口的错误计数"),
+            ("retired pause-recording rejected", "retired pause-recording accepted"),
+            ("plugins-offline-open", "plugins-install-review"),
+        ):
+            with self.subTest(before=before), self.assertRaises(RuntimeError):
+                probe.validate_local(42, local_observations(False).replace(before, after), private=False)
+
+    def test_local_helper_only_acts_on_the_owned_account_and_launcher(self):
+        for private in (False, True):
+            script = probe.local_helper(private=private)
+            self.assertNotRegex(script, r"(?i)SendKeys|SendInput|RootElement|FocusedElement|SetForegroundWindow|"
+                                        r"GetDesktopWindow|CopyFromScreen|Clipboard|Start-Process|Invoke-WebRequest")
+            self.assertIn("GetForegroundWindow() == hwnd", script)
+            self.assertIn("Assert-IrisOwner $button", script)
+            self.assertIn("使用统计未启用。自动错误摘要未启用。", script)
+            self.assertIn("本机诊断不记录。", script)
+            self.assertIn("Get-IrisTab 'plugins-offline-open'", script)
+            self.assertIn("Test-LocalButtons $inventory 'plugins-refresh plugins-close'", script)
+            self.assertNotIn("Test-LocalButtons $window", script)
+            self.assertIn("Test-IrisRetired 'pause-recording'", script)
+            allowed = script.partition("function Invoke-LocalButton")[2].partition("function ")[0]
+            self.assertIn("'palette-account'", allowed)
+            self.assertIn("$privateMode", allowed)
+            self.assertNotRegex(allowed, r"'plugins-|feedback-|palette-sources|palette-feed'")
+            self.assertLess(len(script.encode("utf-16-le")) // 2, 32000)
+        with patch.object(feedback.profile, "PROFILE", "    function Get-ProfileDialog"):
+            with self.assertRaises(RuntimeError):
+                probe.local_helper(private=False)
+
+    def test_local_windows_are_disposable_and_fail_before_starting_a_later_scenario(self):
+        for fault in (None, "timeout", "foreground", "cross-window", "leaked", "restart"):
+            with self.subTest(fault=fault):
+                self._exercise_local(fault)
+
+    def _exercise_local(self, fault):
+        players, roots = [], []
+
+        def start(command, **kwargs):
+            private = bool(players)
+            self.assertLess(len(players), 2)
+            self.assertFalse(any(root.exists() for root in roots))
+            root = kwargs["cwd"]
+            self.assertNotIn(root, roots)
+            roots.append(root)
+            clip = root / "Iris 红 蓝 #1.y4m"
+            self.assertTrue(clip.read_bytes().startswith(b"YUV4MPEG2 "))
+            self.assertEqual(command, [self.binary, "--private-window", clip] if private else [self.binary, clip])
+            for name in ("HOME", "USERPROFILE", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA"):
+                self.assertEqual(Path(kwargs["env"][name]), root)
+            self.assertFalse(any(key.startswith("IRIS_") for key in kwargs["env"]))
+            player = MagicMock(pid=42 + len(players))
+            player.poll.return_value = None if fault in ("timeout", "foreground") else 0
+            player.wait.return_value = 0
+            players.append(player)
+            return player
+
+        def execute(command, **kwargs):
+            private = len(players) == 2
+            self.assertEqual(command[0], self.binary.parent / "System32/WindowsPowerShell/v1.0/powershell.exe")
+            self.assertEqual(command[-1], probe.local_helper(private=private))
+            self.assertLess(len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2, 32767)
+            self.assertEqual(kwargs["env"]["IRIS_UIA_PID"], str(players[-1].pid))
+            self.assertEqual(kwargs["env"]["IRIS_UIA_M2"], "1")
+            self.assertEqual(kwargs["cwd"], roots[-1])
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if fault == "foreground":
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="sensitive-sample")
+            if fault == "leaked":
+                (roots[-1] / "iris-next-dev-left").mkdir()
+            output = local_observations(private)
+            if private and fault != "cross-window":
+                output = output.replace("42 ", "43 ")
+            return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+        ambient = {"SYSTEMROOT": str(self.binary.parent), "IRIS_UIA_PID": "1", "IRIS_DATA_DIR": "sensitive-sample"}
+        with patch.dict(probe.os.environ, ambient), patch.object(probe.sys, "platform", "win32"), \
+             patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+             patch.object(subprocess, "Popen", side_effect=start), patch.object(subprocess, "run", side_effect=execute), \
+             patch.object(feedback, "run") as restart, patch("builtins.print") as printed:
+            if fault == "restart":
+                restart.side_effect = RuntimeError("failed draft recheck")
+            if fault:
+                with self.assertRaises(RuntimeError) as error:
+                    probe.run(self.binary, local_accessibility=True)
+                self.assertNotIn("sensitive-sample", str(error.exception))
+                printed.assert_not_called()
+            else:
+                probe.run(self.binary, local_accessibility=True)
+                printed.assert_called_once()
+            if fault in (None, "restart"):
+                restart.assert_called_once_with(self.binary)
+            else:
+                restart.assert_not_called()
+        self.assertFalse(any(root.exists() for root in roots))
+        self.assertEqual(len(players), 2 if fault in (None, "restart", "cross-window") else 1)
+        for player in players:
+            if fault in ("timeout", "foreground"):
+                player.kill.assert_called_once_with()
+            else:
+                player.kill.assert_not_called()
+            player.wait.assert_called()
+
     def test_requires_own_tree_in_order_and_fresh_control_results(self):
         probe.validate(42, OBSERVATIONS)
         rows = OBSERVATIONS.splitlines()

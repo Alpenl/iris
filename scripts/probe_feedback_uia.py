@@ -66,6 +66,15 @@ COMMON = r"""
         }
     }
 
+    function Test-FeedbackNote($page, $id, $expected) {
+        $note = Find-IrisNode $id $page
+        if (!$note -or $note.Current.ControlType -ne $types::Text -or $note.Current.IsKeyboardFocusable -or
+            ![string]::Equals($note.Current.Name, $expected, [StringComparison]::Ordinal)) {
+            throw 'missing local guidance'
+        }
+        [Console]::WriteLine(('{0} note {1}' -f $player.Id, $id))
+    }
+
     function Assert-FeedbackPrivate($body) {
         # A stale status or help text can expose a draft even without a button.
         # Inspect only descendants of our active HWND. Never emit their text.
@@ -102,8 +111,16 @@ COMMON = r"""
         if ($value.IsReadOnly -eq $editing) { throw 'unexpected edit authority' }
         if ($null -eq $body) {
             # Public help targets must be readable without copying or visiting.
-            foreach ($part in '源码与公开问题', '发行说明', '插件组织', '安全问题请私密报告') {
+            foreach ($part in '源码与公开问题', '发行说明', '插件组织', '安全问题请私密报告',
+                     '无需登录', '不自动补交', 'Shift+Tab', 'F6', 'Esc', '4,000', '2 MiB', '静态 PNG',
+                     '先查看旧稿', 'iris-feedback.txt', 'iris-feedback.zip', '同名文件不会被覆盖') {
                 if (!$value.Value.Contains($part)) { throw 'missing help channel' }
+            }
+            $lines = $value.Value -split '\r?\n'
+            foreach ($url in 'https://github.com/Alpenl/iris', 'https://github.com/Alpenl/iris/issues',
+                     'https://github.com/Alpenl/iris/releases', 'https://github.com/iris-plugins',
+                     'https://github.com/Alpenl/iris/security/advisories/new') {
+                if ($lines -cnotcontains $url) { throw 'incorrect help address' }
             }
         } elseif (![string]::Equals([string]$value.Value, $body, [StringComparison]::Ordinal)) {
             throw 'wrong content'
@@ -120,6 +137,28 @@ COMMON = r"""
         }
         if (($ids -join ' ') -cne $choices) { throw 'wrong feedback authority' }
         [Console]::WriteLine(('{0} choices {1}' -f $player.Id, ($ids -join ' ')))
+        if ($editing) {
+            Test-FeedbackNote $page 'feedback-local' '无需登录。仅在本机处理，不发送、不自动补交。在编辑框按回车预览。'
+            $hint = if ($privateMode) { '仅保留在本窗口。关闭后清除本次文字与截图。需要保留请先导出。' }
+                    else { '预览后可手动保存文字草稿。关闭会丢弃未保存的内容，临时资料退出时清除。' }
+            Test-FeedbackNote $page 'feedback-retention' $hint
+        } elseif ($title -ceq '反馈预览') {
+            Test-FeedbackNote $page 'feedback-output' '仅导出以上文字到 iris-feedback.txt。'
+            if ($choices -ceq 'edit copy draft export') {
+                Test-FeedbackNote $page 'feedback-revision' '已存在文字草稿。请先查看，返回预览后可选择替换。'
+            } elseif (Find-IrisNode 'feedback-revision' $page) { throw 'retained old draft warning' }
+            if ($choices -cin 'edit copy save export', 'edit copy replace export') {
+                Test-FeedbackNote $page 'feedback-save-note' '草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。'
+            } elseif (Find-IrisNode 'feedback-save-note' $page) { throw 'unexpected save guidance' }
+        } elseif ($title -ceq '本机文字草稿') {
+            Test-FeedbackNote $page 'feedback-draft-note' '恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。'
+        } elseif ($title -ceq '本机诊断') {
+            Test-FeedbackNote $page 'feedback-services' '使用统计服务未启用。自动错误摘要服务未启用。'
+            Test-FeedbackNote $page 'feedback-services-note' '只有下方的类别、代码和次数可由你手动附加。'
+        } elseif ($null -eq $body) {
+            Test-FeedbackNote $page 'feedback-link-note' '用方向键或翻页键阅读。网址按钮只复制，不打开网页或转交反馈。'
+            [Console]::WriteLine(('{0} help offline channels' -f $player.Id))
+        }
         if ($privateMode) { Assert-FeedbackPrivate $body }
         return $item
     }
@@ -133,6 +172,21 @@ COMMON = r"""
         Invoke-Feedback 'help-feedback' '帮助与反馈'
         $guide = Get-ProfileDialog '帮助与入门'
         $null = Get-ProfileSearch $guide
+        # One readable tip on first entry, on an empty peer and after restart.
+        $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Text)
+        $tips = 0
+        Assert-IrisOwner $guide
+        foreach ($label in $guide.FindAll($scope, $condition)) {
+            Assert-IrisOwner $label
+            $name = [string]$label.Current.Name
+            if (!$name.Contains('拖入文件或文件夹')) { continue }
+            foreach ($part in '时间跳转', 'Tab', 'F6', 'Esc', '本机预览和导出') {
+                if (!$name.Contains($part)) { throw 'missing guide action' }
+            }
+            $tips++
+        }
+        if ($tips -ne 1) { throw 'unexpected guide count' }
+        [Console]::WriteLine(('{0} guide local navigation' -f $player.Id))
         Invoke-Feedback 'palette-feedback' '离线反馈' $true
         $field = Get-FeedbackEdit '' $stored
         if ($stored) { Get-FeedbackStatus '本机有已保存的文字草稿，可先查看再恢复。' }
@@ -146,8 +200,8 @@ COMMON = r"""
         }
     }
 
-    function Get-FeedbackDraft($text) {
-        Invoke-Feedback 'feedback-draft' '查看文字草稿'
+    function Get-FeedbackDraft($text, $tab = $false) {
+        Invoke-Feedback 'feedback-draft' '查看文字草稿' $tab
         $null = Get-FeedbackPage '本机文字草稿' 'back delete restore' '已保存的原文' $text
     }
 
@@ -186,6 +240,11 @@ CHANGE = r"""
     $field = Get-FeedbackEdit '' $false
     Invoke-Feedback 'feedback-help' '关于与报告渠道'
     $null = Get-FeedbackPage '关于与报告渠道' 'back source releases plugin-source security' '项目与安全报告地址' $null
+    $null = Get-IrisTab 'feedback-back' '返回'
+    $null = Get-IrisTab 'feedback-source' '复制源码网址'
+    $null = Get-IrisTab 'feedback-releases' '复制发行说明网址'
+    $null = Get-IrisTab 'feedback-plugin-source' '复制插件组织网址'
+    $null = Get-IrisTab 'feedback-security' '复制私密安全报告网址'
     Send-IrisKey 27
     $field = Get-FeedbackEdit '' $false
     Invoke-Feedback 'feedback-preview' '预览反馈'
@@ -247,8 +306,21 @@ CHANGE = r"""
     $field = Open-Feedback $true
     Test-IrisRetired 'first-close' { $oldClose.Invoke() }
     Test-IrisRetired 'first-field' { $oldField.SetValue('过期文字') }
-    $null = Get-FeedbackEdit '' $true
+    $field = Get-FeedbackEdit '' $true
+    # Discovery alone cannot authorize a replacement. Tab past Copy without
+    # invoking it. Esc returns to the exact review, then the original editor.
+    Test-IrisText $field '未保存的临时文字'
+    Test-FeedbackReview '未保存的临时文字' 'edit copy draft export'
+    $null = Get-IrisTab 'feedback-edit' '返回修改'
+    $null = Get-IrisTab 'feedback-copy' '复制文字'
+    Get-FeedbackDraft '合成反馈乙' $true
+    $priorRestore = (Find-IrisNode 'feedback-restore').GetCurrentPattern($invoke)
+    Send-IrisKey 27
+    $null = Get-FeedbackPage '反馈预览' 'edit copy replace export' '导出文字' '未保存的临时文字'
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '未保存的临时文字' $true
     Get-FeedbackDraft '合成反馈乙'
+    Test-IrisRetired 'prior-restore' { $priorRestore.Invoke() }
     Invoke-Feedback 'feedback-restore' '用草稿替换当前文字'
     $field = Get-FeedbackEdit '合成反馈乙' $true
     Test-IrisText $field '合成反馈丙'
@@ -302,6 +374,9 @@ PRIVATE = r"""
 DELETE = r"""
     $field = Open-Feedback $true
     Test-IrisText $field '合成临时反馈'
+    Test-FeedbackReview '合成临时反馈' 'edit copy draft export'
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '合成临时反馈' $true
     Get-FeedbackDraft '合成反馈丙'
     $oldDelete = (Find-IrisNode 'feedback-delete').GetCurrentPattern($invoke)
     $null = Get-IrisTab 'feedback-back' '返回'
@@ -345,6 +420,20 @@ def expected(stage):
     def page(title, name, choices, role="body ControlType.Document"):
         rows = [f"dialog ControlType.Window {title} background=hidden",
                 f"feedback-{role} {name} focus=True", f"choices {choices}"]
+        if title == "帮助与离线反馈":
+            rows.extend(["note feedback-local", "note feedback-retention"])
+        elif title == "反馈预览":
+            rows.append("note feedback-output")
+            if choices == "edit copy draft export":
+                rows.append("note feedback-revision")
+            elif choices in ("edit copy save export", "edit copy replace export"):
+                rows.append("note feedback-save-note")
+        elif title == "本机文字草稿":
+            rows.append("note feedback-draft-note")
+        elif title == "本机诊断":
+            rows.extend(["note feedback-services", "note feedback-services-note"])
+        elif title == "关于与报告渠道":
+            rows.extend(["note feedback-link-note", "help offline channels"])
         if stage == "private":
             rows.append("ordinary text hidden")
         return rows
@@ -359,7 +448,7 @@ def expected(stage):
     help_button = button("help-feedback", "帮助与反馈")
     open_page = [help_button, "dialog ControlType.Window 帮助与入门 background=hidden",
                  "palette-search ControlType.Edit 搜索命令和设置 focus=True",
-                 button("palette-feedback", "离线反馈")]
+                 "guide local navigation", button("palette-feedback", "离线反馈")]
     open_saved = [*open_page, *edit(True), "status 本机有已保存的文字草稿，可先查看再恢复。"]
     draft = [button("feedback-draft", "查看文字草稿"), *page("本机文字草稿", "已保存的原文", "back delete restore")]
     pause = button("transport", "播放")
@@ -371,6 +460,9 @@ def expected(stage):
         rows += [
             *open_page, *edit(), cancel, *edit(), button("feedback-help", "关于与报告渠道"),
             *page("关于与报告渠道", "项目与安全报告地址", "back source releases plugin-source security"),
+            button("feedback-back", "返回"), button("feedback-source", "复制源码网址"),
+            button("feedback-releases", "复制发行说明网址"), button("feedback-plugin-source", "复制插件组织网址"),
+            button("feedback-security", "复制私密安全报告网址"),
             *edit(), preview, "status 请先填写反馈内容。", *edit(), "status 请使用单行文字，最多 4,000 字",
             "limit rejected", "text 合成反馈甲", preview, cancel, preview, *edit(), "key released",
             preview, *review("save "), button("feedback-edit", "返回修改"), *edit(),
@@ -378,7 +470,10 @@ def expected(stage):
             "retired save rejected", button("feedback-save", "保存文字草稿"), saved,
             *review("replace "), *edit(True), "text 未保存的临时文字", cancel, help_button,
             button("new-window", "新建窗口"), "peer activated", *open_saved,
-            "retired first-close rejected", "retired first-field rejected", *edit(True), *draft,
+            "retired first-close rejected", "retired first-field rejected", *edit(True),
+            "text 未保存的临时文字", preview, *review("draft "),
+            button("feedback-edit", "返回修改"), button("feedback-copy", "复制文字"), *draft,
+            *review("replace "), *edit(True), *draft, "retired prior-restore rejected",
             button("feedback-restore", "用草稿替换当前文字"), *edit(True), "text 合成反馈丙",
             preview, *review("replace "), "retired first-replace rejected",
             button("feedback-replace", "替换已存文字草稿"), saved, *review("replace "),
@@ -394,7 +489,8 @@ def expected(stage):
         ]
     elif stage == "delete":
         rows += [
-            *open_saved, "text 合成临时反馈", *draft,
+            *open_saved, "text 合成临时反馈", button("feedback-preview", "预览反馈"),
+            *review("draft "), *edit(True), *draft,
             button("feedback-back", "返回"), button("feedback-delete", "删除已存草稿"),
             "status 已删除本机文字草稿。", *edit(), help_button, *open_page, *edit(),
             "retired delete rejected", help_button,
@@ -443,20 +539,29 @@ def window(binary, root, env, fixture, stage):
 def check_draft(fixture, generation, author):
     # The ordinary app has exited. Check the single synthetic draft, including
     # the tombstone left by explicit deletion. Never log the file or owner ID.
+    def unique_fields(pairs):
+        # A later author:null must not mask an earlier copy of the draft.
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError
+        return record
+
     closed = profile._snapshot(fixture)
     name = Path("iris-next/feedback-draft.json")
     if name not in closed or closed[name][-1] is None:
         raise RuntimeError("missing feedback draft")
     with (fixture / name).open("rb") as stream:
         data = stream.read(24 * 1024 + 1)
+    if len(data) > 24 * 1024:
+        raise RuntimeError("oversized feedback draft")
     try:
-        record = json.loads(data)
-    except ValueError:
+        record = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
         raise RuntimeError("invalid feedback draft") from None
-    if (len(data) > 24 * 1024 or not isinstance(record, dict)
+    if (not isinstance(record, dict)
             or set(record) != {"version", "profile", "generation", "author"}
             or any(type(record[key]) is not int for key in ("version", "profile", "generation"))
-            or record["version"] != 1 or record["profile"] <= 0 or record["generation"] != generation
+            or record["version"] != 1 or not 0 < record["profile"] < 2**64 or record["generation"] != generation
             or record["author"] != author):
         raise RuntimeError("unexpected feedback draft contents")
     return record["profile"], closed

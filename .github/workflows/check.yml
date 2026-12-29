@@ -328,6 +328,17 @@ jobs:
               --session "$session" --bin target/debug/iris || status=1
           done
           exit "$status"
+      - name: Check MPRIS ownership against real Iris windows
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          status=0
+          for session in linux-x11 linux-wayland; do
+            timeout --kill-after=10s 200s python3 -B tests/probes/mpris/run.py \
+              --bin target/debug/iris --session "$session" || status=1
+          done
+          exit "$status"
       - name: Build the development-only native window probe
         run: cargo build --locked -p iris --features iris/devtools
       - name: Verify X11 window, frames and keyboard in a private X server

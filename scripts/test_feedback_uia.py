@@ -17,11 +17,80 @@ def transcript(stage, pid=42):
 
 
 class FeedbackUIATests(unittest.TestCase):
+    def test_guide_and_offline_help_require_visible_content_without_using_the_urls(self):
+        code = probe.helper("change")
+        for part in ("拖入文件或文件夹", "时间跳转", "本机预览和导出", "Shift+Tab",
+                     "无需登录", "不自动补交", "iris-feedback.txt", "iris-feedback.zip",
+                     "https://github.com/Alpenl/iris/issues", "https://github.com/Alpenl/iris/releases",
+                     "https://github.com/Alpenl/iris/security/advisories/new", "https://github.com/iris-plugins"):
+            with self.subTest(part=part):
+                self.assertIn(part, code)
+        self.assertNotRegex(code, r"(?i)Invoke-WebRequest|Start-Process|WebClient|ShellExecute")
+        for stage in ("change", "private", "delete"):
+            output = transcript(stage)
+            self.assertEqual(output.count("42 guide local navigation\n"), output.count("42 palette-feedback "))
+            self.assertEqual(output.count("42 note feedback-local\n"), output.count("42 feedback-field "))
+            self.assertNotIn("https://", output)
+        self.assertIn("42 help offline channels\n", transcript("change"))
+        self.assertIn("42 note feedback-link-note\n", transcript("change"))
+        self.assertIn("42 note feedback-save-note\n", transcript("change"))
+        self.assertNotIn("42 note feedback-save-note\n", transcript("private"))
+        self.assertIn("42 note feedback-services-note\n", transcript("private"))
+
+    def test_help_actions_are_reachable_by_tab_without_copying(self):
+        code = probe.helper("change").partition("Invoke-Feedback 'feedback-help'")[2]
+        output = transcript("change").partition("42 help offline channels\n")[2]
+        for action, label in (("back", "返回"), ("source", "复制源码网址"), ("releases", "复制发行说明网址"),
+                              ("plugin-source", "复制插件组织网址"), ("security", "复制私密安全报告网址")):
+            step = f"Get-IrisTab 'feedback-{action}' '{label}'"
+            before, found, code = code.partition(step)
+            self.assertTrue(found, step)
+            self.assertNotIn("Invoke-Feedback", before)
+            self.assertNotIn("Get-IrisFocus", before)
+            line = f"42 feedback-{action} ControlType.Button {label} focus=True\n"
+            self.assertTrue(output.startswith(line), line)
+            output = output[len(line):]
+        self.assertTrue(code.lstrip().startswith("Send-IrisKey 27"))
+
+    def test_existing_draft_is_read_before_replace_and_back_retains_unsaved_text(self):
+        code = probe.helper("change").partition("peer activated")[2]
+        steps = [
+            "Test-IrisText $field '未保存的临时文字'",
+            "Test-FeedbackReview '未保存的临时文字' 'edit copy draft export'",
+            "Get-IrisTab 'feedback-edit' '返回修改'",
+            "Get-IrisTab 'feedback-copy' '复制文字'",
+            "Get-FeedbackDraft '合成反馈乙' $true",
+            "Send-IrisKey 27",
+            "Get-FeedbackPage '反馈预览' 'edit copy replace export' '导出文字' '未保存的临时文字'",
+            "Send-IrisKey 27",
+            "Get-FeedbackEdit '未保存的临时文字' $true",
+            "Get-FeedbackDraft '合成反馈乙'",
+            "Test-IrisRetired 'prior-restore'",
+            "Invoke-Feedback 'feedback-restore'",
+        ]
+        for step in steps:
+            before, found, code = code.partition(step)
+            self.assertTrue(found, step)
+            self.assertNotIn("Invoke-Feedback 'feedback-copy'", before)
+        output = transcript("change")
+        unseen = "42 choices edit copy draft export\n"
+        self.assertEqual(output.count(unseen), 1)
+        self.assertIn("42 note feedback-revision\n", output)
+        self.assertLess(output.index(unseen), output.index("42 retired prior-restore rejected"))
+        for wrong in ("save", "replace", "delete"):
+            with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
+                probe.validate(42, "change", output.replace(unseen, unseen.replace("draft", wrong)))
+
     def test_draft_delete_requires_tabbing_past_back_on_the_owned_dialog(self):
         code = probe.helper("delete")
+        self.assertIn("Test-FeedbackReview '合成临时反馈' 'edit copy draft export'", code)
+        self.assertIn("Get-FeedbackEdit '合成临时反馈' $true", code)
         self.assertLess(code.index("Get-IrisTab 'feedback-back' '返回'"),
                         code.index("Invoke-Feedback 'feedback-delete' '删除已存草稿' $true"))
         body = transcript("delete")
+        self.assertLess(body.index("42 choices edit copy draft export\n"), body.index("42 note feedback-revision\n"))
+        self.assertLess(body.index("42 note feedback-revision\n"), body.index("42 feedback-draft "))
+        self.assertNotIn("replace", body)
         back = "42 feedback-back ControlType.Button 返回 focus=True\n"
         self.assertEqual(body.count(back), 1)
         with self.assertRaises(RuntimeError):
@@ -215,6 +284,25 @@ class FeedbackUIATests(unittest.TestCase):
             draft.write_text(body, encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 probe.check_draft(root, 2, "合成反馈丙")
+
+    def test_deletion_evidence_cannot_hide_extra_text_or_revision_fields(self):
+        root = self.binary.parent
+        folder = root / "iris-next"
+        folder.mkdir()
+        draft = folder / "feedback-draft.json"
+        record = '{"version":1,"profile":82,"generation":3,"author":null}'
+        for case, data in (
+            ("retained", record.replace('"author"', '"author":"sensitive-sample","author"').encode()),
+            ("revision", record.replace('"generation"', '"generation":2,"generation"').encode()),
+            ("owner", record.replace("82", str(1 << 64)).encode()),
+            ("encoding", record.encode("utf-16")),
+            ("nested", b'[' * 2048 + b']' * 2048),
+        ):
+            draft.write_bytes(data)
+            with self.subTest(case=case):
+                with self.assertRaises(RuntimeError) as caught:
+                    probe.check_draft(root, 3, None)
+                self.assertNotIn("sensitive-sample", str(caught.exception))
 
     def test_non_windows_fails_before_reading_profiles(self):
         with patch.object(probe.sys, "platform", "linux"), patch.object(subprocess, "Popen") as launch:

@@ -232,6 +232,8 @@ class Commands(unittest.TestCase):
                  "restoring_a_hidden_surface_repaints_a_paused_seek",
                  "local_playlists_cannot_open_other_inputs_implicitly"]
         geometry = ["paused_transforms_redraw_real_pixels_without_moving_the_clock"]
+        decoding = ["interlaced_raw_video_keeps_the_same_paused_load_through_software_fallback",
+                    "auto_deinterlace_follows_the_linked_decoder_and_preserves_the_paused_video"]
         stills = ["replaced_png_keeps_each_loads_unpremultiplied_alpha",
                   "webp_alpha_survives_a_horizontal_exif_flip",
                   "jpeg_clockwise_exif_moves_red_to_top_and_blue_to_bottom",
@@ -255,7 +257,8 @@ class Commands(unittest.TestCase):
                   ("iris-app", "playback_headless"): sessions, ("iris-app", "chapters"): chapters,
                   ("iris-app", "queue"): queue, ("iris-mpv", "software"): software,
                   ("iris-media", "lib"): control, ("iris-media", "playback"): media,
-                  ("iris-media", "video_geometry"): geometry, ("iris-media", "still_images"): stills,
+                  ("iris-media", "video_geometry"): geometry, ("iris-media", "video_decoding"): decoding,
+                  ("iris-media", "still_images"): stills,
                   ("iris", "startup"): startup}
         outputs = [libtest(*names) for names in groups.values()]
         with patch.object(subprocess, "run", side_effect=outputs) as run:

@@ -3,6 +3,9 @@
 Use an idle desktop. The probe stops on foreground loss. Its ten-second red/blue
 clip and optional silent chapter track are synthetic. These UIA actions do not
 exercise a hardware keyboard, IME, screen reader, or compositor.
+
+--local-accessibility uses the devtools build with disposable ordinary and
+private windows. It also runs the existing isolated feedback restart probe.
 """
 import argparse
 import os
@@ -486,6 +489,193 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
 """
 
 
+LOCAL = r"""
+    function Invoke-LocalButton($button) {
+        Assert-IrisOwner $button
+        $id = $button.Current.AutomationId
+        if (!$button.Current.HasKeyboardFocus -or
+            $id -cnotin 'open-palette', 'palette-account', 'palette-local-recording', 'palette-feedback', 'palette-plugins' -or
+            ($privateMode -and $id -ceq 'palette-local-recording')) { throw 'unexpected local action' }
+        Invoke-IrisButton $button
+    }
+
+    function Open-LocalAccount($launcher) {
+        Invoke-LocalButton $launcher
+        $page = Get-ProfileDialog '命令面板'
+        $account = Get-ProfileResult $page 'guest sync' 'palette-account' '账号与同步'
+        Invoke-LocalButton $account
+        return Get-ProfileDialog '账号与同步'
+    }
+
+    function Test-LocalNotice($page, $state, $filtered = $false) {
+        $script:stage = 'account-notice'
+        $summary = switch ($state) {
+            'recording' { '本机诊断记录中，本窗口错误计数 0。' }
+            'paused' { '本机诊断已暂停，本窗口错误计数 0。' }
+            'private' { '本机诊断不记录。' }
+        }
+        $guest = if ($privateMode) { '隐私窗口不使用普通窗口的账号，也不会同步活动。你可以打开本地文件。' }
+                 else { '访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。WebDAV 仅支持确认后的匿名只读访问。' }
+        $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Text)
+        $found = 0
+        Assert-IrisOwner $page
+        foreach ($node in $page.FindAll($scope, $condition)) {
+            Assert-IrisOwner $node
+            $name = [string]$node.Current.Name
+            if ($name -notmatch '本机诊断|使用统计|自动错误摘要') { continue }
+            $lines = $name -split '\r?\n'
+            if ($node.Current.IsKeyboardFocusable -or $lines.Count -ne 3 -or $lines[0] -cne $guest -or
+                $lines[1] -cne '使用统计未启用。自动错误摘要未启用。' -or $lines[2] -cne $summary) {
+                throw 'incorrect diagnostic notice'
+            }
+            $found++
+        }
+        if ($found -ne 1) { throw 'ambiguous account notice' }
+        if ($filtered) {
+            $query = (Find-IrisNode 'palette-search' $page).GetCurrentPattern($valuePattern).Current
+            if ($query.Value -cne '本机诊断' -or (Find-IrisNode 'palette-feedback' $page)) { throw 'query lost' }
+        } else {
+            foreach ($id in 'palette-plugins', 'palette-sources', 'palette-local-recording') {
+                if ([bool](Find-IrisNode $id $page) -eq $privateMode) { throw 'wrong local authority' }
+            }
+        }
+        [Console]::WriteLine(('{0} local {1}' -f $player.Id, $state))
+    }
+
+    function Close-LocalAccount() {
+        Send-IrisKey 27
+        $page = Get-ProfileDialog '命令面板'
+        $null = Get-IrisFocus 'palette-account' '账号与同步' $false $page
+        $query = (Find-IrisNode 'palette-search' $page).GetCurrentPattern($valuePattern).Current
+        if ($query.Value -cne 'guest sync' -or (Find-IrisNode 'palette-local-recording')) { throw 'wrong return' }
+        Send-IrisKey 27
+        return Get-ProfileReturn
+    }
+
+    function Test-LocalButtons($page, $expected) {
+        Assert-IrisOwner $page
+        $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Button)
+        $ids = foreach ($button in $page.FindAll($scope, $condition)) {
+            Assert-IrisOwner $button
+            $info = $button.Current
+            if (!$info.IsKeyboardFocusable -or !$info.IsEnabled -or !$info.Name) { throw 'invalid action' }
+            $info.AutomationId
+        }
+        if (($ids -join ' ') -cne $expected) { throw 'unexpected actions' }
+    }
+
+    $valuePattern = [System.Windows.Automation.ValuePattern]::Pattern
+    $pause = Pause-IrisTrack
+    if ($privateMode) { Test-IrisStatus 'launch-mode' '隐私窗口（实验）' }
+    elseif (Find-IrisNode 'launch-mode') { throw 'wrong launch mode' }
+    $launcher = Get-IrisFocus 'open-palette' '命令面板' $true
+    $page = Open-LocalAccount $launcher
+    if ($privateMode) {
+        Test-LocalNotice $page 'private'
+    } else {
+        # The toggle remounts the palette. Check natural focus, then close
+        # both pages and reopen to distinguish the real state from a label.
+        $stop = '暂停本窗口的错误计数'
+        $start = '恢复本窗口的错误计数'
+        Test-LocalNotice $page 'recording'
+        $old = Get-ProfileResult $page '本机诊断' 'palette-local-recording' $stop
+        Invoke-LocalButton $old
+        $null = Get-IrisFocus 'palette-local-recording' $start $false
+        $page = Get-ProfileDialog '账号与同步'
+        Test-LocalNotice $page 'paused' $true
+        $launcher = Close-LocalAccount
+        $page = Open-LocalAccount $launcher
+        Test-LocalNotice $page 'paused'
+        $resume = Get-ProfileResult $page '本机诊断' 'palette-local-recording' $start
+        Invoke-LocalButton $resume
+        $null = Get-IrisFocus 'palette-local-recording' $stop $false
+        $page = Get-ProfileDialog '账号与同步'
+        Test-LocalNotice $page 'recording' $true
+        Test-IrisRetired 'pause-recording' { $null = $old.GetCurrentPropertyValue($element::NameProperty) }
+        $launcher = Close-LocalAccount
+        $page = Open-LocalAccount $launcher
+        Test-LocalNotice $page 'recording'
+    }
+
+    # Account and Help enter the same editor, but must return to different
+    # launchers. Only inspect the empty draft here. No save or copy action.
+    $feedback = Get-ProfileResult $page '离线反馈' 'palette-feedback' '离线反馈'
+    Invoke-LocalButton $feedback
+    $page = Get-ProfileDialog '帮助与离线反馈'
+    $field = Wait-Iris 'empty-feedback' {
+        if (Find-IrisNode 'feedback-stop' $page) { return }
+        $editor = Find-IrisNode 'feedback-field' $page
+        if ($editor -and $editor.Current.HasKeyboardFocus) { $editor }
+    }
+    $value = $field.GetCurrentPattern($valuePattern).Current
+    if ($page.Current.AutomationId -cne 'feedback-dialog' -or $field.Current.ControlType -ne $types::Edit -or
+        $field.Current.Name -cne '反馈内容' -or !$field.Current.IsKeyboardFocusable -or
+        $value.IsReadOnly -or $value.Value -cne '' -or (Find-IrisNode 'palette-search')) { throw 'wrong feedback' }
+    $script:focused = $field
+    Write-IrisNode $field ('focus=' + $field.Current.HasKeyboardFocus)
+    Test-LocalButtons $page 'feedback-cancel feedback-help feedback-pick feedback-errors feedback-preview'
+    [Console]::WriteLine(('{0} local empty feedback' -f $player.Id))
+    Send-IrisKey 27
+    $launcher = Get-ProfileReturn
+    if ((Find-IrisNode 'feedback-dialog') -or (Find-IrisNode 'feedback-field')) { throw 'feedback still present' }
+    Test-IrisRetired 'account-feedback' { $null = $field.GetCurrentPropertyValue($element::NameProperty) }
+
+    # Private windows have only the read-only command-palette route. The
+    # ordinary launch must expose package review, never a preapproved install.
+    if ($privateMode) {
+        Invoke-LocalButton $launcher
+        $page = Get-ProfileDialog '命令面板'
+    } else {
+        $page = Open-LocalAccount $launcher
+        Test-LocalNotice $page 'recording'
+    }
+    $plugins = Get-ProfileResult $page '插件中心' 'palette-plugins' '插件中心'
+    Invoke-LocalButton $plugins
+    $null = Test-ProfilePluginPage ''
+    $null = Get-IrisTab 'plugins-close' '关闭插件中心'
+    # The native title bar can expose its own buttons. Count actions only
+    # inside the one remaining modal dialog, never across the entire HWND.
+    $inventory = Get-ProfileDialog '插件中心'
+    if ($privateMode) {
+        Test-LocalButtons $inventory 'plugins-refresh plugins-close'
+        [Console]::WriteLine(('{0} local private inventory' -f $player.Id))
+    } else {
+        $null = Get-IrisTab 'plugins-offline-open' '选择离线插件包，核验独立签名审批后再确认安装或更新'
+        Test-LocalButtons $inventory 'plugins-browse plugins-examples plugins-refresh plugins-close plugins-offline-open'
+        [Console]::WriteLine(('{0} local offline inventory' -f $player.Id))
+    }
+    Send-IrisKey 27
+    $null = Get-ProfileReturn
+    $pause = Get-IrisFocus 'transport' '播放' $true
+"""
+
+
+def local_helper(*, private):
+    # The profile probe already derives its helper from UIA. Reuse just its
+    # read-only dialog, search and inventory checks, not its profile scenario.
+    if __package__:
+        from . import probe_profile_uia as profile
+    else:
+        import probe_profile_uia as profile
+    helper = profile.helper()
+    if helper.count(profile.PROFILE) != 1:
+        raise RuntimeError("unrecognized profile helper")
+
+    def functions(begin, end):
+        marker, stop = "    function " + begin, "    function " + end
+        if profile.PROFILE.count(marker) != 1 or profile.PROFILE.count(stop) != 1:
+            raise RuntimeError("unrecognized profile functions")
+        body, separator, _ = profile.PROFILE.partition(marker)[2].partition(stop)
+        if not separator:
+            raise RuntimeError("misordered profile functions")
+        return marker + body
+
+    checks = functions("Get-ProfileDialog", "Test-ProfileSettings")
+    checks += functions("Test-ProfilePluginPage", "Test-ProfilePlugins")
+    mode = "$privateMode = " + ("$true" if private else "$false")
+    return helper.replace(profile.PROFILE, checks + mode + LOCAL)
+
+
 def validate(pid, output, *, m2=False):
     pause = "transport ControlType.Button 暂停 focus=True"
     play = "transport ControlType.Button 播放 focus=True"
@@ -547,6 +737,65 @@ def validate(pid, output, *, m2=False):
             second, pause, play, "retired chapter rejected", one, clear,
         ])
     expected.append("nodes removed")
+    _compare(pid, output, expected)
+
+
+def validate_local(pid, output, *, private):
+    def focus(name, label, role="Button"):
+        return f"{name} ControlType.{role} {label} focus=True"
+
+    def dialog(label):
+        return f"dialog ControlType.Window {label} background=hidden"
+
+    play = focus("transport", "播放")
+    launcher = focus("open-palette", "命令面板")
+    panel = dialog("命令面板")
+    search = focus("palette-search", "搜索命令和设置", "Edit")
+    account = focus("palette-account", "账号与同步")
+    page = dialog("账号与同步")
+    open_account = [panel, search, "text guest sync", account, page]
+    close_account = [panel, account, launcher]
+    expected = [focus("transport", "暂停"), play]
+    if private:
+        expected += ["launch-mode ControlType.StatusBar 隐私窗口（实验） observed"]
+    expected += [launcher, *open_account]
+    if private:
+        expected += ["local private"]
+    else:
+        toggle = "palette-local-recording"
+        pause = focus(toggle, "暂停本窗口的错误计数")
+        resume = focus(toggle, "恢复本窗口的错误计数")
+        expected += [
+            "local recording", search, "text 本机诊断", pause, resume, page, "local paused",
+            *close_account, *open_account, "local paused", search, "text 本机诊断", resume, pause, page,
+            "local recording", "retired pause-recording rejected", *close_account, *open_account, "local recording",
+        ]
+    expected += [
+        search, "text 离线反馈", focus("palette-feedback", "离线反馈"), dialog("帮助与离线反馈"),
+        focus("feedback-field", "反馈内容", "Edit"), "local empty feedback", launcher,
+        "retired account-feedback rejected",
+    ]
+    expected += [panel] if private else [*open_account, "local recording"]
+    expected += [search, "text 插件中心", focus("palette-plugins", "插件中心"), dialog("插件中心")]
+    close = focus("plugins-close", "关闭插件中心")
+    scope = "plugin-scope ControlType.StatusBar "
+    if private:
+        expected += [scope + "隐私窗口只使用内置功能，不显示普通资料的插件和授权。", close]
+    else:
+        expected += [
+            scope + "还没有插件。无需安装插件也能打开本地视频、音频和图片。",
+            focus("plugins-browse", "选择本地插件目录 JSON 文件"), focus("plugins-examples", "隔离示例"),
+        ]
+    expected += [focus("plugins-refresh", "刷新插件状态"), close, dialog("插件中心")]
+    if private:
+        expected += ["local private inventory"]
+    else:
+        expected += [focus("plugins-offline-open", "选择离线插件包，核验独立签名审批后再确认安装或更新"),
+                     "local offline inventory"]
+    _compare(pid, output, [*expected, launcher, play, "nodes removed"])
+
+
+def _compare(pid, output, expected):
     rows = output.splitlines()
     if len(rows) != len(expected):
         raise RuntimeError("missing or duplicated Windows UIA observations")
@@ -555,15 +804,36 @@ def validate(pid, output, *, m2=False):
             raise RuntimeError(f"unexpected Windows UIA observation {index}")
 
 
-def run(binary: Path, *, m2=False):
+def run(binary: Path, *, m2=False, local_accessibility=False):
     if sys.platform != "win32":
         raise RuntimeError("Windows UIA requires a visible Windows desktop")
     binary = binary.resolve(strict=True)
+    if local_accessibility:
+        if m2:
+            raise RuntimeError("run M2 and local accessibility separately")
+        if __package__:
+            from . import probe_feedback_uia as feedback
+        else:
+            import probe_feedback_uia as feedback
+        for private in (False, True):
+            _window(binary, m2=False, private=private)
+        feedback.run(binary)
+        print("Verified Windows UIA guest diagnostics, feedback return and offline plugin controls")
+        return
+    _window(binary, m2=m2)
+    print("Verified Windows UIA controls, focus, text, playback, retired nodes and cleanup")
+    if m2:
+        print("Verified M2 Tab order, audio controls, queue shortcuts and chapter navigation")
+
+
+def _window(binary, *, m2, private=None):
+    local = private is not None
+    script = local_helper(private=private) if local else UIA
     with tempfile.TemporaryDirectory(prefix="iris-uia-") as temp:
         root = Path(temp).resolve()
         clip = root / "Iris 红 蓝 #1.y4m"
         write_clip(clip)
-        inputs = [clip]
+        inputs = ["--private-window", clip] if private else [clip]
         if m2:
             chapters = root / "Iris 章节 #2.mka"
             write_chapters(chapters)
@@ -574,12 +844,12 @@ def run(binary: Path, *, m2=False):
         player = subprocess.Popen([binary, *inputs], cwd=root, env=env, **streams)
         try:
             helper_env = dict(env, IRIS_UIA_PID=str(player.pid))
-            if m2:
+            if m2 or local:
                 helper_env["IRIS_UIA_M2"] = "1"
             report = subprocess.run(
-                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", UIA],
+                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", script],
                 cwd=root, env=helper_env, stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, timeout=75 if m2 else 40,
+                creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, timeout=75 if m2 or local else 40,
                 encoding="utf-8", errors="replace",
             )
             if report.returncode or report.stderr:
@@ -589,7 +859,10 @@ def run(binary: Path, *, m2=False):
                 raise RuntimeError(f"Windows UIA helper failed (exit {report.returncode})")
             if player.wait(timeout=3):
                 raise RuntimeError("Iris failed during Windows UIA probe")
-            validate(player.pid, report.stdout, m2=m2)
+            if local:
+                validate_local(player.pid, report.stdout, private=private)
+            else:
+                validate(player.pid, report.stdout, m2=m2)
             if any(root.glob("iris-next-dev-*")):
                 raise RuntimeError("unreleased temporary profile")
         except subprocess.TimeoutExpired:
@@ -598,18 +871,18 @@ def run(binary: Path, *, m2=False):
             if player.poll() is None:
                 player.kill()
                 player.wait(timeout=5)
-    print("Verified Windows UIA controls, focus, text, playback, retired nodes and cleanup")
-    if m2:
-        print("Verified M2 Tab order, audio controls, queue shortcuts and chapter navigation")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True, help="Iris Next executable")
-    parser.add_argument("--m2", action="store_true", help="also verify Tab, volume, queue and chapters")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--m2", action="store_true", help="also verify Tab, volume, queue and chapters")
+    mode.add_argument("--local-accessibility", action="store_true",
+                      help="verify guest diagnostics, offline feedback, restart and plugin controls (devtools)")
     args = parser.parse_args()
     try:
-        run(args.bin, m2=args.m2)
+        run(args.bin, m2=args.m2, local_accessibility=args.local_accessibility)
     except RuntimeError as error:
         sys.exit(str(error))
     except (OSError, subprocess.SubprocessError) as error:

@@ -30,6 +30,20 @@ def native(session, *, two=False):
                   "iris-probe: shutdown finished", summary)
 
 
+class FailureSummary(unittest.TestCase):
+    def test_report_only_recognized_uia_phases_and_never_raw_child_text(self):
+        from playback_probes import failure
+
+        line = "private UIA failed (UIA plugin-inventory line 69 RuntimeException)"
+        base = "profile_uia exited with status 1"
+        self.assertEqual(failure("profile_uia", 1, line + "\r\n"),
+                         base + " (private, plugin-inventory, line 69)")
+        for text in ["path/to/private", line + "\nmore", line.replace("plugin-inventory", "private-name"),
+                     line.replace("69", "123456"), line.replace("private", "external")]:
+            self.assertEqual(failure("profile_uia", 1, text), base)
+        self.assertEqual(failure("gallery_uia", 1, line), "gallery_uia exited with status 1")
+
+
 class Sessions(unittest.TestCase):
     def setUp(self):
         self.log = self.enterContext(contextlib.redirect_stdout(io.StringIO()))

@@ -22,6 +22,10 @@
 
 ## 安装和体积
 
+隔离演练以 `scripts/release/next_install.py identity` 固定目标、渠道和安装形式。添加“打开方式”须显式传入扩展名，可重复指定 `--open-with mp4 --open-with png`。默认不注册。核对标记、路径和命令后才能清理该渠道仍持有的入口。用户改变的关联和同名第三方入口必须保留。
+
+`iris --update-status` 只读本机随包策略。对照外部取得的构建摘要可用 `iris --update-status --assembly "$assembly" --build-sha256 "$digest"`。核对恢复记录时应从受审安装身份提供 `--control "$control" --channel "$channel" --install-type "$kind" --repository "$repository"`。这些查询不下载、不切换版本，也不提供正式签名证明。
+
 每个目标提供一个标准功能组合。下载页按系统与架构首推一个包，保留全部下载入口。
 
 | 首发目标 | 首选安装 | 其他形式及实装检查 |
@@ -53,7 +57,7 @@
 
 ### 社区包核对
 
-在含冻结提交与旧发行标签的检出目录，运行 `python3 -B tests/probes/community/replay.py` 核对随附与社区目录的历史来源。标签缺失单列缺证，不能据此撤包。回放仅使用本地 Git 对象，远端归档、签名、作者身份、运行兼容与迁移授权分别复核。
+在含冻结提交与旧发行标签的检出目录，运行 `python3 -B tests/probes/community/replay.py` 核对随附与社区目录的历史来源。标签缺失单列缺证，不能据此撤包。另用 `python3 -B scripts/test_community_topics.py` 在本地重放分页、改名、换源、签名、撤下和缓存恢复。合成主题及签名不会触发收录或发布。历史回放仅使用本地 Git 对象，远端归档、签名、作者身份、运行兼容与迁移授权分别复核。
 
 - [社区包检查脚本](../scripts/release/community_plugins.py)逐项比对[候选目录](../examples/registry.json)和在线目录，再按[冻结记录](../scripts/fixtures/iris-legacy-release.json)核对六个社区包 ID。两份目录同时漏掉已冻结的包也会阻断。脚本核对目录声明的最低宿主，逐包下载最新发行的 `SHA256SUMS` 和归档，验证摘要并调用受测宿主的 `--check-plugin-archive`。同一 ID 的版本命中冻结标签时，归档摘要还须匹配冻结值。重复 JSON 键、目录与包内声明的 API 或依赖不一致（含类型差异）均会阻断。
 - 最新包通过检查不能证明历史原件仍可取得或兼容。按 [M0-1c](ACCEPTANCE.md#m0-1c) 留存原件、来源、版本和摘要，按[首次切换的旧包交接](PLUGINS.md#首次切换的旧包交接)逐包登记原样兼容、协同迁移或尚未解决。日常更新复验已发原包。[M5-1e](ACCEPTANCE.md#m5-1e) 在最低宿主与候选宿主上实测安装、授权和实际操作，另验已安装包原地升级与用户固定版本。协同迁移需一起验证 SDK、主题、模板、官方与社区包、目录、资料和文档，保留原包失败记录。

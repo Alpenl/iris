@@ -97,6 +97,9 @@ TEST_GROUPS = {
           "local_playlists_cannot_open_other_inputs_implicitly"]),
         ("iris-media", ["--test", "video_geometry"],
          ["paused_transforms_redraw_real_pixels_without_moving_the_clock"]),
+        ("iris-media", ["--test", "video_decoding"],
+         ["interlaced_raw_video_keeps_the_same_paused_load_through_software_fallback",
+          "auto_deinterlace_follows_the_linked_decoder_and_preserves_the_paused_video"]),
         ("iris-media", ["--test", "still_images"],
          ["replaced_png_keeps_each_loads_unpremultiplied_alpha",
           "webp_alpha_survives_a_horizontal_exif_flip",
@@ -310,7 +313,7 @@ def focused_tests(scope: str, dry_run: bool, workspace: bool = False) -> int:
 
 def playback_desktop(args) -> int:
     """Run the requested display only. Never select a window for a headless check."""
-    from playback_probes import probes, verify
+    from playback_probes import failure, probes, verify
 
     if args.scope != "playback" or not args.session or not args.bin or args.desktop or args.workspace:
         raise ValueError("Use test playback --session SESSION --bin DEVTOOLS_BINARY without --desktop or --workspace")
@@ -333,7 +336,7 @@ def playback_desktop(args) -> int:
         result = subprocess.run(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, encoding="utf-8", errors="replace")
         if result.returncode:
-            raise RuntimeError(f"{driver} exited with status {result.returncode}")
+            raise RuntimeError(failure(driver, result.returncode, result.stderr))
         for line in verify(driver, options, markers, result.stdout, result.stderr):
             print(line, flush=True)
     return 0
