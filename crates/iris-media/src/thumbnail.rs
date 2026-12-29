@@ -25,7 +25,7 @@ pub struct Thumbnail {
     pub bgra: Vec<u8>,
 }
 
-type Decoder = fn(&[u8]) -> Result<Option<Pixels>, Error>;
+type Decoder = fn(&[u8], &CancelToken) -> Result<Option<Pixels>, Error>;
 
 pub(super) fn supported_extension(ext: &OsStr) -> bool {
     ["png", "jpg", "jpeg", "jpe", "jfif", "webp"]
@@ -86,7 +86,12 @@ pub(super) fn read_pixels(
     let count = revision.len().min(header.len() as u64) as usize;
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
-    let Some(decode) = decoder(&header[..count]) else {
+    let decoder = if grant.is_some_and(super::dng::accepts) {
+        super::dng::signature(&header[..count]).then_some(super::dng::tile as Decoder)
+    } else {
+        decoder(&header[..count])
+    };
+    let Some(decode) = decoder else {
         return Ok(None);
     };
     file.rewind().map_err(|_| Error::Open)?;
@@ -99,7 +104,7 @@ pub(super) fn read_pixels(
         verify(path, revision, stop)?;
     }
     checkpoint(stop)?;
-    let pixels = decode(&bytes)?;
+    let pixels = decode(&bytes, stop)?;
     drop(bytes);
     checkpoint(stop)?;
     Ok(pixels)
@@ -129,7 +134,10 @@ fn read(
     reduce: bool,
 ) -> Result<Option<Thumbnail>, Error> {
     checkpoint(stop)?;
-    if !path.is_absolute() || !path.extension().is_some_and(supported_extension) {
+    if !path.is_absolute()
+        || !(path.extension().is_some_and(supported_extension)
+            || (reduce && super::dng::accepts(path)))
+    {
         return Err(Error::Open);
     }
     let mut file = open_regular_file(path)

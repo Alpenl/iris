@@ -60,6 +60,8 @@ pub struct Update {
     /// Stamp from the file handle that supplied a decoded, oriented still.
     /// Does not grant access to a pathname or any other load.
     pub still_revision: Option<iris_base::fs_util::FileStamp>,
+    /// Oriented sensor dimensions only when the displayed pixels come from an embedded JPEG.
+    pub embedded_sensor: Option<(u32, u32)>,
     /// Latest snapshot for this load. Never merged across clocks or loads.
     pub timeline: Option<Arc<TimelineInfo>>,
     /// Observed decoder input for the current track, independent of frame coalescing.
@@ -77,6 +79,7 @@ pub struct Update {
 pub enum Error {
     Open,
     ImageLimit,
+    ImageProfile,
     Decoder,
     Audio,
     Render,
@@ -338,6 +341,7 @@ mod receipt_tests {
                 id,
                 state: State::default(),
                 still_revision: None,
+                embedded_sensor: None,
                 timeline: None,
                 source_color: None,
                 output: Default::default(),

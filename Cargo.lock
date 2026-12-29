@@ -2909,9 +2909,11 @@ dependencies = [
  "iris-base",
  "iris-core",
  "iris-mpv",
+ "moxcms",
  "png",
  "serde_json",
  "tempfile",
+ "tiff",
  "zune-jpeg",
 ]
 

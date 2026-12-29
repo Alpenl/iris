@@ -14,7 +14,9 @@ test-audio-clock = []
 serde_json.workspace = true
 gif = "0.14"
 image-webp = "0.2"
+moxcms = { version = "0.8", default-features = false }
 png = "0.18"
+tiff = { version = "0.11", default-features = false }
 zune-jpeg = "0.5"
 iris-core = { path = "../iris-core" }
 iris-base = { path = "../iris-base" }

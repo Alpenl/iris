@@ -96,8 +96,8 @@ fn no_still_cover_for_animated_inputs_or_disguised_movies() {
         2
     );
     let dir = tempfile::tempdir().unwrap();
-    assert!(png(&apng).unwrap().is_none());
-    assert!(super::webp(&webp).unwrap().is_none());
+    assert!(png(&apng, &CancelToken::new()).unwrap().is_none());
+    assert!(super::webp(&webp, &CancelToken::new()).unwrap().is_none());
     for (name, bytes) in [("animated.png", apng.as_slice()), ("animated.webp", &webp)] {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -171,5 +171,8 @@ fn cancelled_or_replaced_file_cannot_publish_a_late_frame() {
 fn extended_webp_cannot_hide_an_oversized_lossy_frame() {
     // One-pixel VP8X canvas hiding an inconsistent 8193x1 VP8 frame.
     let data = b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\x01\x20\x01\0";
-    assert!(matches!(webp(data), Err(Error::ImageLimit)));
+    assert!(matches!(
+        webp(data, &CancelToken::new()),
+        Err(Error::ImageLimit)
+    ));
 }

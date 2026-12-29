@@ -15,6 +15,8 @@ use std::{
 };
 
 mod animation;
+mod dng;
+mod icc;
 mod orientation;
 #[path = "../thumbnail.rs"]
 pub mod thumbnail;
@@ -28,6 +30,7 @@ const MAX_METADATA: usize = 8 * 1024 * 1024;
 
 pub(super) struct Still {
     image: Image,
+    embedded_sensor: Option<(u32, u32)>,
     revision: FileStamp,
 }
 
@@ -37,6 +40,7 @@ enum Image {
 }
 
 struct Viewer<'a> {
+    embedded_sensor: Option<(u32, u32)>,
     id: LoadId,
     revision: FileStamp,
     shared: &'a Shared,
@@ -65,6 +69,7 @@ impl Viewer<'_> {
         }
         self.shared.publish(Ok(Update {
             still_revision: Some(self.revision),
+            embedded_sensor: self.embedded_sensor,
             timeline: None,
             source_color: None,
             output: Default::default(),
@@ -90,6 +95,7 @@ impl Still {
         notify: &impl Fn(),
     ) -> Result<(), Error> {
         let mut viewer = Viewer {
+            embedded_sensor: self.embedded_sensor,
             id,
             revision: self.revision,
             shared,
@@ -126,7 +132,9 @@ impl Still {
 pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Error> {
     // A bare MJPEG stream also begins with SOI. Leave movie containers and
     // explicit motion formats with the existing clocked backend.
-    if let Some(ext) = path.extension()
+    let is_dng = dng::accepts(path);
+    if !is_dng
+        && let Some(ext) = path.extension()
         && !["png", "apng", "gif", "jpg", "jpeg", "jpe", "jfif", "webp"]
             .iter()
             .any(|kind| ext.eq_ignore_ascii_case(kind))
@@ -142,9 +150,12 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
     let header = &header[..count];
+    if is_dng && (!dng::signature(header) || revision.len() > MAX_INPUT as u64) {
+        return Ok(None);
+    }
     let decode = thumbnail::decoder(header);
     let animation = animation::probe(header, &mut file, revision.len(), stop)?;
-    if animation.is_none() && decode.is_none() {
+    if !is_dng && animation.is_none() && decode.is_none() {
         return Ok(None);
     }
     // Read at most the stamped length reserved for this snapshot.
@@ -168,11 +179,20 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
         }
         return Ok(Some(Still {
             image: Image::Sequence(plan, bytes),
+            embedded_sensor: None,
             revision,
         }));
     }
-    let Some(pixels) = decode.ok_or(Error::Open)?(&bytes)? else {
-        return Ok(None);
+    let (pixels, embedded_sensor) = if is_dng {
+        let Some(image) = dng::decode(&bytes, stop)? else {
+            return Ok(None);
+        };
+        (image.pixels, Some(image.sensor))
+    } else {
+        let Some(pixels) = decode.ok_or(Error::Open)?(&bytes, stop)? else {
+            return Ok(None);
+        };
+        (pixels, None)
     };
     drop(bytes);
     if stop.is_cancelled() {
@@ -181,6 +201,7 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     let frame = pixels.into_frame(stop)?;
     Ok(Some(Still {
         image: Image::Single(frame),
+        embedded_sensor,
         revision,
     }))
 }
@@ -213,7 +234,23 @@ fn buffer(length: usize) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn png(data: &[u8]) -> Result<Option<Pixels>, Error> {
+fn decoded(
+    size: (u32, u32),
+    orientation: u8,
+    raw: Vec<u8>,
+    profile: Option<&[u8]>,
+    stop: &CancelToken,
+) -> Result<Option<Pixels>, Error> {
+    let mut pixels = Pixels {
+        size,
+        orientation,
+        raw,
+    };
+    icc::convert(&mut pixels, profile, stop)?;
+    Ok(Some(pixels))
+}
+
+fn png(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
     let error = |e| match e {
         png::DecodingError::LimitsExceeded => Error::ImageLimit,
         _ => Error::Open,
@@ -226,7 +263,6 @@ fn png(data: &[u8]) -> Result<Option<Pixels>, Error> {
     );
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
     let header = decoder.read_header_info().map_err(error)?;
     let size = (header.width, header.height);
     pixel_count(size)?;
@@ -241,14 +277,24 @@ fn png(data: &[u8]) -> Result<Option<Pixels>, Error> {
         return Err(Error::Open);
     }
     let orientation = orientation::read(reader.info().exif_metadata.as_deref());
-    Ok(Some(Pixels {
+    decoded(
         size,
         orientation,
         raw,
-    }))
+        reader.info().icc_profile.as_deref(),
+        stop,
+    )
 }
 
-fn jpeg(data: &[u8]) -> Result<Option<Pixels>, Error> {
+fn jpeg(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
+    jpeg_sized(data, stop, None)
+}
+
+fn jpeg_sized(
+    data: &[u8],
+    stop: &CancelToken,
+    expected: Option<(u32, u32)>,
+) -> Result<Option<Pixels>, Error> {
     use zune_jpeg::zune_core::{
         bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
     };
@@ -266,20 +312,31 @@ fn jpeg(data: &[u8]) -> Result<Option<Pixels>, Error> {
     decoder.decode_headers().map_err(|_| Error::Open)?;
     let (w, h) = decoder.dimensions().ok_or(Error::Open)?;
     let size = (w as u32, h as u32);
-    let mut raw = buffer(pixel_count(size)? * 3)?;
-    if decoder.output_colorspace() != Some(ColorSpace::RGB) {
+    if expected.is_some_and(|declared| declared != size) {
         return Err(Error::Open);
     }
+    // Keep a grayscale JPEG in its source layout for the gray tone curve.
+    let channels = if decoder.input_colorspace() == Some(ColorSpace::Luma) {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::Luma));
+        1
+    } else if decoder.output_colorspace() == Some(ColorSpace::RGB) {
+        3
+    } else {
+        return Err(Error::Open);
+    };
+    let mut raw = buffer(pixel_count(size)? * channels)?;
     let orientation = orientation::read(decoder.exif().map(Vec::as_slice));
     decoder.decode_into(&mut raw).map_err(|_| Error::Open)?;
-    Ok(Some(Pixels {
+    decoded(
         size,
         orientation,
         raw,
-    }))
+        decoder.icc_profile().as_deref(),
+        stop,
+    )
 }
 
-fn webp(data: &[u8]) -> Result<Option<Pixels>, Error> {
+fn webp(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|_| Error::Open)?;
     if decoder.is_animated() || decoder.num_frames() > 0 {
         return Ok(None);
@@ -288,18 +345,16 @@ fn webp(data: &[u8]) -> Result<Option<Pixels>, Error> {
     pixel_count(size)?;
     validate_webp(data, size)?;
     decoder.set_memory_limit(MAX_METADATA);
-    let metadata = decoder.exif_metadata().map_err(|e| match e {
+    let metadata_error = |e| match e {
         image_webp::DecodingError::MemoryLimitExceeded => Error::ImageLimit,
         _ => Error::Open,
-    })?;
-    let orientation = orientation::read(metadata.as_deref());
+    };
+    let orientation =
+        orientation::read(decoder.exif_metadata().map_err(metadata_error)?.as_deref());
+    let profile = decoder.icc_profile().map_err(metadata_error)?;
     let mut raw = buffer(decoder.output_buffer_size().ok_or(Error::ImageLimit)?)?;
     decoder.read_image(&mut raw).map_err(|_| Error::Open)?;
-    Ok(Some(Pixels {
-        size,
-        orientation,
-        raw,
-    }))
+    decoded(size, orientation, raw, profile.as_deref(), stop)
 }
 
 // image-webp 0.2 validates VP8 against VP8X after allocating YUV planes.
