@@ -1899,6 +1899,63 @@ fn native_queue_only_highlights_the_confirmed_occurrence() {
 }
 
 #[test]
+fn expiring_queued_plugin_after_seeking_the_previous_track_releases_its_position() {
+    use super::support::package_zip_with_sources;
+    use crate::{plugins::PENDING_INTENT_TTL, sidebar_pages::PlaylistVirtualRow};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let mut rig = AppRig::new("queue-expire-seek");
+    let zip = package_zip_with_sources(
+        PLUGIN,
+        &[Capability::MediaSource],
+        &[],
+        &[],
+        &[SourceDescriptor {
+            id: "album".into(),
+            name: "Album".into(),
+            ..Default::default()
+        }],
+        None,
+        &build_routed_wat(&[], &command_reply(Vec::new())),
+    );
+    rig.install_zip_dormant(PLUGIN, &zip);
+    let mut app = queue_model(&mut rig);
+    let source = MediaUri::Local("S.mp3".into());
+    app.playback.session_mut().uri = Some(source.clone());
+    app.finish_media_open();
+    let selected = MediaUri::Plugin {
+        plugin_id: PLUGIN.into(),
+        source_id: "album".into(),
+        entry_id: "B".into(),
+    };
+    assert!(app.push_queue_item(QueueItem::new(selected.clone(), "B", Kind::Audio)));
+    assert!(app.push_queue_item(QueueItem::new(
+        MediaUri::Local("C.mp3".into()),
+        "C",
+        Kind::Audio
+    )));
+    start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 }, true);
+    assert_eq!(app.catalog.preparing_manual_queue(), Some(&selected));
+    let expiry = app.plugins.pending_intents()[0].created_at + PENDING_INTENT_TTL;
+    let before = app.plugins.generation();
+    assert!(app.seek_absolute(39.0).repositioned);
+    assert_ne!(app.plugins.generation().seek, before.seek);
+    let (expired, _) = app.poll_plugins(expiry);
+    for effect in &expired.effects {
+        app.apply_plugin_media_side_effect(effect, expiry);
+    }
+    assert!(!app.has_media_load_pending());
+    assert_eq!(app.catalog.preparing_manual_queue(), None);
+    assert_eq!(app.playback.session().uri, Some(source));
+    assert_eq!(app.catalog.queue().len(), 2);
+    assert!(matches!(
+        app.step_media(1, true, expiry),
+        crate::StepAction::OpenMediaUri { uri, .. } if uri == selected
+    ));
+    app.shutdown_plugins();
+}
+
+#[test]
 fn pending_manual_turn_cannot_replay_the_previous_track_for_a_single_row() {
     use crate::{MediaOpenIntent, StepAction, sidebar_pages::PlaylistVirtualRow};
     use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};

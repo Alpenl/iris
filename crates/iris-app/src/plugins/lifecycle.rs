@@ -88,6 +88,16 @@ pub struct ScopedPendingIntent {
     pub created_at: Instant,
 }
 
+impl ScopedPendingIntent {
+    fn matches_media(&self, media: Id) -> bool {
+        self.generation.media == media
+            || matches!(
+                self.kind,
+                PendingIntentKind::BrowseSource { .. } | PendingIntentKind::CatalogVisit { .. }
+            )
+    }
+}
+
 enum PendingDropReason {
     Expired,
     StaleGeneration,
@@ -671,10 +681,8 @@ impl PluginController {
 
     pub(super) fn drop_stale_pending_intents_on_media_change(&mut self) {
         let cur_media = self.window.generation().media;
-        self.pending_intents.retain(|intent| match intent.kind {
-            PendingIntentKind::BrowseSource { .. } | PendingIntentKind::CatalogVisit { .. } => true,
-            _ => intent.generation.media == cur_media,
-        });
+        self.pending_intents
+            .retain(|intent| intent.matches_media(cur_media));
     }
 
     /// The same intent travels from lazy activation to the actual resolver. Its
@@ -844,16 +852,14 @@ impl PluginController {
         active_source: &mut ActiveSource,
         intent: ScopedPendingIntent,
         reason: PendingDropReason,
-        cur_gen: Generation,
         out: &mut PluginBatchOutcome,
     ) -> bool {
         match intent.kind {
             PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. } => {
-                if intent.generation != cur_gen {
-                    return false;
+                if !matches!(reason, PendingDropReason::StaleGeneration) {
+                    out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                    out.domain.playback_changed = true;
                 }
-                out.effects.push(PluginSideEffect::MediaLoadCancelled);
-                out.domain.playback_changed = true;
                 match reason {
                     PendingDropReason::Expired => {
                         let prefix = self
@@ -970,28 +976,19 @@ impl PluginController {
         }
         self.drain_deferred_preset_activation(ctx, now, &mut out);
 
-        let cur_gen = self.window.generation();
         let pending = std::mem::take(&mut self.pending_intents);
         let mut pruned_browse_intent = false;
         for intent in pending {
-            if let Err(reason) =
-                self.validate_pending_intent(ctx.active_source, &intent, cur_gen, now)
-            {
-                pruned_browse_intent |= self.handle_dropped_pending_intent(
-                    ctx.active_source,
-                    intent,
-                    reason,
-                    cur_gen,
-                    &mut out,
-                );
+            if let Err(reason) = self.validate_pending_intent(ctx.active_source, &intent, now) {
+                pruned_browse_intent |=
+                    self.handle_dropped_pending_intent(ctx.active_source, intent, reason, &mut out);
                 continue;
             }
             if !self.window.is_ready(&intent.plugin_id) {
                 self.pending_intents.push(intent);
                 continue;
             }
-            pruned_browse_intent |=
-                self.dispatch_ready_pending_intent(ctx, intent, cur_gen, now, &mut out);
+            pruned_browse_intent |= self.dispatch_ready_pending_intent(ctx, intent, now, &mut out);
         }
         if pruned_browse_intent {
             out.merge(self.reconcile_active_source(ctx.active_source));
@@ -1032,21 +1029,16 @@ impl PluginController {
         &self,
         active_source: &ActiveSource,
         intent: &ScopedPendingIntent,
-        cur_gen: Generation,
         now: Instant,
     ) -> Result<(), PendingDropReason> {
+        // A seek on the playing track doesn't replace the requested media.
+        // Check ownership before expiry so an old timeout can't cancel a new load.
+        let current = self.window.generation();
+        if intent.generation.context != current.context || !intent.matches_media(current.media) {
+            return Err(PendingDropReason::StaleGeneration);
+        }
         if now.saturating_duration_since(intent.created_at) >= PENDING_INTENT_TTL {
             return Err(PendingDropReason::Expired);
-        }
-        if intent.generation.context != cur_gen.context {
-            return Err(PendingDropReason::StaleGeneration);
-        }
-        let media_scoped = !matches!(
-            intent.kind,
-            PendingIntentKind::BrowseSource { .. } | PendingIntentKind::CatalogVisit { .. }
-        );
-        if media_scoped && intent.generation.media != cur_gen.media {
-            return Err(PendingDropReason::StaleGeneration);
         }
         let Some(info) = self.window.list().iter().find(|p| p.id == intent.plugin_id) else {
             return Err(PendingDropReason::PluginUnavailable(None));
@@ -1134,7 +1126,6 @@ impl PluginController {
         &mut self,
         ctx: &mut PluginContext<'_, P>,
         intent: ScopedPendingIntent,
-        cur_gen: Generation,
         now: Instant,
         out: &mut PluginBatchOutcome,
     ) -> bool {
@@ -1163,7 +1154,7 @@ impl PluginController {
                 false
             }
             PendingIntentKind::BrowseSource { .. } => {
-                self.dispatch_ready_browse_intent(ctx.active_source, intent, cur_gen, out)
+                self.dispatch_ready_browse_intent(ctx.active_source, intent, out)
             }
             PendingIntentKind::ResolveUrl { url } => {
                 out.merge(self.dispatch_ready_resolve_url(&intent.plugin_id, &url, now));
@@ -1210,7 +1201,6 @@ impl PluginController {
         &mut self,
         active_source: &mut ActiveSource,
         intent: ScopedPendingIntent,
-        cur_gen: Generation,
         out: &mut PluginBatchOutcome,
     ) -> bool {
         let PendingIntentKind::BrowseSource {
@@ -1235,7 +1225,6 @@ impl PluginController {
                 active_source,
                 intent,
                 PendingDropReason::Invalidated,
-                cur_gen,
                 out,
             );
         };
@@ -1255,7 +1244,6 @@ impl PluginController {
                 active_source,
                 intent,
                 PendingDropReason::PluginUnavailable(Some(code)),
-                cur_gen,
                 out,
             ),
         }

@@ -1514,16 +1514,17 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
 
     // 1. TTL-expired ResolveUrl emits MediaLoadCancelled + error toast + playback_changed.
     let cur_gen = rig.ctrl.generation();
-    rig.ctrl.enqueue_pending_intent(ScopedPendingIntent {
+    let resolve_url = |generation| ScopedPendingIntent {
         plugin_id: "demo.drop_pending".into(),
         installation_id: installed.installation_id.clone(),
         content_digest: installed.digest,
-        generation: cur_gen,
+        generation,
         kind: PendingIntentKind::ResolveUrl {
             url: "https://example.com/watch/1".into(),
         },
         created_at: now,
-    });
+    };
+    rig.ctrl.enqueue_pending_intent(resolve_url(cur_gen));
     assert!(
         rig.wake_rx.try_recv().is_ok(),
         "earlier deadline must rearm the window timer"
@@ -1570,6 +1571,27 @@ fn dropped_pending_resolve_and_browse_intents_cancel_loading_and_reconcile_sourc
         ActiveSource::Local | ActiveSource::Archive => {
             panic!("plugin is still enabled, source should remain with error")
         }
+    }
+
+    // An expired request from a different media or profile cannot cancel the current load.
+    for generation in [
+        Generation {
+            media: Id(cur_gen.media.0 + 1),
+            ..cur_gen
+        },
+        Generation {
+            context: Id(cur_gen.context.0 + 1),
+            ..cur_gen
+        },
+    ] {
+        rig.ctrl.enqueue_pending_intent(resolve_url(generation));
+        let stale = rig.poll(later + PENDING_INTENT_TTL);
+        assert!(rig.ctrl.pending_intents().is_empty());
+        assert!(
+            !stale
+                .effects
+                .contains(&PluginSideEffect::MediaLoadCancelled)
+        );
     }
 
     // 3. Disabling the plugin while ResolveEntry + BrowseSource intents are queued drops both,
