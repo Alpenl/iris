@@ -722,6 +722,14 @@ impl Plugin {
     }
 }
 
+
+fn response_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
 fn select_media<'a>(
     post: &'a parser::ParsedPost,
     media_id: Option<&str>,
