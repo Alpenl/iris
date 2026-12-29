@@ -328,6 +328,22 @@ impl PluginController {
         self.consent.review.as_ref().map(|r| &r.summary)
     }
 
+    /// Never compare a candidate with a manifest from another installation or revision.
+    pub fn review_previous_manifest(&self) -> Option<&iris_api::v2::Manifest> {
+        let prior = self.review_summary()?.previous.as_ref()?;
+        let info = self.list().iter().find(|info| info.id == prior.plugin_id)?;
+        let (installed, manifest) =
+            if let Some(binding) = info.binding.as_ref().filter(|b| b.is_live()) {
+                (&binding.installed, binding.manifest.as_ref())
+            } else {
+                (info.installed.as_ref()?, info.manifest.as_deref()?)
+            };
+        (manifest.id == prior.plugin_id
+            && installed.installation_id == prior.installation_id
+            && installed.digest == prior.digest)
+            .then_some(manifest)
+    }
+
     pub fn origin_summary(&self) -> Option<&Arc<OriginSummary>> {
         self.consent.origin.as_ref().map(|o| &o.summary)
     }

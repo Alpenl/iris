@@ -4,7 +4,10 @@
 
 pub(in crate::ui) mod annotations;
 mod consent;
-pub(in crate::ui) use consent::{format_digest_chunks, meta_field, render_host_consent};
+pub(in crate::ui) mod transfer;
+pub(in crate::ui) use consent::{
+    ConsentInput, format_digest_chunks, meta_field, render_host_consent,
+};
 pub(in crate::ui) mod overlay;
 pub(in crate::ui) mod sources;
 mod thumbnails;
@@ -41,6 +44,9 @@ pub(in crate::ui) fn source_icon_for_name(name: Option<&str>) -> Icon {
 #[derive(Default)]
 pub(in crate::ui) struct PluginUiState {
     pub(super) window_hidden: bool,
+    disclosures: consent::Disclosures,
+    transfer_session: u64,
+    transfer: Option<transfer::TransferPrompt>,
     pub(in crate::ui) content: super::plugin_ui::content::State,
     view_timers: BTreeMap<u64, (Rc<ViewTimerSlot>, gpui::Task<()>)>,
     pub(in crate::ui) browse_timeouts: BTreeMap<iris_api::v2::Id, gpui::Task<()>>,
@@ -235,6 +241,9 @@ impl WindowShell {
     }
 
     fn desired_view_timers(&self) -> BTreeMap<u64, ViewTimerSlot> {
+        if self.plugin_ui.transfer.is_some() {
+            return BTreeMap::new();
+        }
         let visible_provider = self.displayed_panel_provider();
         let modal_timer = self.plugins().active_modal_timer();
         let sidebar_timers = if visible_provider.is_some() {

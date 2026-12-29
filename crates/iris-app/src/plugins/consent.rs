@@ -59,24 +59,29 @@ impl HostConsentState {
     }
 
     pub fn toggle_insecure_auth(&mut self, origin_id: Id) -> bool {
-        if self.consent_busy.contains(&origin_id) {
+        if self.active_id() != Some(origin_id) || self.is_busy(origin_id) {
             return false;
         }
         let Some(origin) = self.origin.as_mut().filter(|o| o.summary.id == origin_id) else {
             return false;
         };
+        if !origin.summary.plaintext || !origin.summary.binding.is_live() {
+            return false;
+        }
         origin.insecure_auth = !origin.insecure_auth;
         true
     }
 
     pub fn toggle_keep_identity(&mut self, review_id: Id) -> bool {
-        if self.consent_busy.contains(&review_id) {
+        if self.active_id() != Some(review_id) || self.is_busy(review_id) {
             return false;
         }
         let Some(review) = self.review.as_mut().filter(|r| r.summary.id == review_id) else {
             return false;
         };
-        if review.summary.bundled_upgrade {
+        if review.summary.bundled_upgrade
+            || (review.summary.previous.is_none() && review.summary.archived.is_none())
+        {
             return false;
         }
         review.keep_identity = !review.keep_identity;
@@ -128,6 +133,20 @@ impl HostConsentState {
         review: Arc<ReviewSummary>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        // A comparison and any inheritance must refer to this exact package ID.
+        if review
+            .previous
+            .as_ref()
+            .is_some_and(|p| p.plugin_id != review.manifest.id)
+            || review
+                .archived
+                .as_ref()
+                .is_some_and(|p| p.plugin_id != review.manifest.id)
+        {
+            let _ = window.dismiss_review(review.id);
+            log::warn!("rejected package review with a mismatched identity");
+            return PluginBatchOutcome::default();
+        }
         let keep_identity = review.bundled_upgrade
             || match (
                 review.github.as_ref(),
@@ -296,7 +315,16 @@ impl HostConsentState {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         let (target_id, result) = if let Some(origin) = &self.origin {
-            if self.consent_busy.contains(&origin.summary.id) {
+            if self.is_busy(origin.summary.id) {
+                return out;
+            }
+            if !origin.summary.binding.is_live()
+                || origin.summary.generation.context != window.generation().context
+                || (origin.insecure_auth && !origin.summary.plaintext)
+            {
+                let _ = window.confirm_origin(origin.summary.id, false, false);
+                self.origin = None;
+                out.domain.consent_changed = true;
                 return out;
             }
             (
@@ -304,7 +332,21 @@ impl HostConsentState {
                 window.confirm_origin(origin.summary.id, true, origin.insecure_auth),
             )
         } else if let Some(review) = &self.review {
-            if self.consent_busy.contains(&review.summary.id) {
+            if self.is_busy(review.summary.id) {
+                return out;
+            }
+            // An input can arrive after expiry but before the next lifetime sweep.
+            if review.created_at.elapsed() >= REVIEW_EXPIRY {
+                let _ = window.dismiss_review(review.summary.id);
+                self.review = None;
+                out.domain.consent_changed = true;
+                out.push_toast(
+                    locale.pick(
+                        "授权已过期，请重新打开插件包",
+                        "Review expired. Reopen the package.",
+                    ),
+                    true,
+                );
                 return out;
             }
             (

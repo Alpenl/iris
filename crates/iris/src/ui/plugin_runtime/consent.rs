@@ -1,26 +1,41 @@
+mod permissions;
+
 use super::super::{
     WindowShell,
     kit::{
-        form::checkbox,
+        Button,
+        form::{setting_row, toggle},
         hstack,
         modal::{ModalCallback, ModalShellSpec, trusted_modal_shell},
-        section_label, surface_card, vstack,
+        section_label, stable_element_id, stable_ui_hash, vstack,
     },
     views::model_listener,
 };
+use super::transfer::CompanionAction;
 use crate::theme::{ThemeFonts, ThemeTokens};
 use crate::ui::kit::text_label;
 use gpui::{
     AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, PathPromptOptions,
     SharedString, Styled, Window, div, px,
 };
-use iris_api::v2::NetworkDeclaration;
+use iris_api::v2::Id;
 use iris_core::locale::UiLocale;
+use iris_plugin_host::{OriginSummary, ReviewSummary};
+use permissions::{Permissions, Row};
 use std::{fmt::Write as _, path::PathBuf, rc::Rc};
 
 impl WindowShell {
     pub(in crate::ui) fn has_host_consent(&self) -> bool {
-        self.plugins().has_host_consent()
+        self.plugins().has_host_consent() || self.plugin_ui.transfer.is_some()
+    }
+
+    pub(in crate::ui) fn consent_deletes_data(&self) -> bool {
+        let plugins = self.plugins();
+        plugins.origin_summary().is_none()
+            && !plugins.keep_identity()
+            && plugins
+                .review_summary()
+                .is_some_and(|r| r.previous.is_some() || r.archived.is_some())
     }
 
     pub(in crate::ui) fn review_plugin_path(
@@ -59,6 +74,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.plugins().has_host_consent() {
+            self.resolve_transfer(false, window, cx);
+            return;
+        }
         let out = self.app.cancel_host_consent();
         self.apply_plugin_outcome(out, Some(window), cx);
         self.wake_cursor(cx);
@@ -70,545 +89,17 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.plugins().has_host_consent() {
+            self.resolve_transfer(true, window, cx);
+            return;
+        }
+        if !self.is_player_window(window) {
+            return;
+        }
         let out = self.app.approve_host_consent();
         self.apply_plugin_outcome(out, Some(window), cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
-    }
-}
-
-struct ConsentBodyCtx<'a> {
-    model: &'a Entity<WindowShell>,
-    shell: &'a WindowShell,
-    consent_id: iris_api::v2::Id,
-    loc: UiLocale,
-    tokens: ThemeTokens,
-    mono_font: &'a SharedString,
-    busy_reason: Option<SharedString>,
-}
-
-fn consent_line(text: String, t: ThemeTokens) -> Div {
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .text_size(t.text_md)
-        .text_color(t.text)
-        .child(text)
-}
-
-fn consent_muted_line(text: String, t: ThemeTokens) -> Div {
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .text_size(t.text_sm)
-        .text_color(t.text_dim)
-        .child(text)
-}
-
-fn render_origin_consent_body(
-    ctx: &ConsentBodyCtx<'_>,
-    origin: &iris_plugin_host::OriginSummary,
-) -> (&'static str, Div) {
-    let (loc, t, mono_font) = (ctx.loc, ctx.tokens, ctx.mono_font);
-    let title = loc.pick("Iris · 确认网络服务", "Iris · Confirm Network Service");
-    let ips = origin
-        .ips
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let identity_card = surface_card(8., t)
-        .min_w(px(0.))
-        .child(meta_field(
-            loc.pick("插件", "Plugin"),
-            format!(
-                "{} ({})",
-                origin.binding.manifest.name, origin.binding.installed.plugin_id
-            ),
-            false,
-            t,
-            mono_font,
-        ))
-        .child(meta_field(
-            loc.pick("服务地址", "Origin"),
-            origin.origin.clone(),
-            true,
-            t,
-            mono_font,
-        ))
-        .child(meta_field(
-            loc.pick("固定连接地址", "Pinned Addresses"),
-            ips,
-            true,
-            t,
-            mono_font,
-        ));
-    let mut body = div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(identity_card)
-        .child(consent_muted_line(
-            if origin.private {
-                loc.pick(
-                    "这是私有或本机服务。授权只适用于此 Origin 与列出的地址，不授予整个内网访问。",
-                    "This is a private or local network service. Consent applies only to this origin and listed addresses, not your entire LAN.",
-                )
-            } else {
-                loc.pick(
-                    "授权只适用于此 Origin 与列出的地址。地址变化后需要重新确认。",
-                    "Consent applies only to this origin and listed addresses. Address changes require re-approval.",
-                )
-            }
-            .into(),
-            t,
-        ));
-    if let Some(old) = &origin.previous {
-        let prev_ips = old
-            .ips
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let prev_line = match loc {
-            UiLocale::ZhHans => {
-                format!("原固定地址：{prev_ips}。重新确认将撤销旧授权和在途请求。")
-            }
-            UiLocale::En => format!(
-                "Previously pinned: {prev_ips}. Re-approving revokes the prior grant and in-flight requests."
-            ),
-        };
-        body = body.child(
-            surface_card(4., t)
-                .min_w(px(0.))
-                .border_color(t.accent)
-                .child(section_label(loc.pick("地址变更提醒", "Address Change"), t))
-                .child(consent_line(prev_line, t)),
-        );
-    }
-    if origin.plaintext {
-        let consent_id = ctx.consent_id;
-        body = body.child(
-            surface_card(6., t)
-                .min_w(px(0.))
-                .border_color(t.danger)
-                .child(text_label(
-                    loc.pick("明文传输警告", "Unencrypted HTTP Warning"),
-                    t.text_xs,
-                    t.danger,
-                ))
-                .child(checkbox(
-                    "host-origin-http-auth",
-                    ctx.shell.plugins().insecure_auth(),
-                    loc.pick(
-                        "允许向此 HTTP 服务发送凭据（传输未加密）",
-                        "Allow sending credentials over unencrypted HTTP to this origin",
-                    ),
-                    t,
-                    ctx.busy_reason.clone(),
-                    model_listener(ctx.model, move |this, &next, _, cx| {
-                        if this.plugins().active_consent_id() == Some(consent_id)
-                            && this.plugins().insecure_auth() != next
-                            && this.app.plugins_mut().toggle_insecure_auth(consent_id)
-                        {
-                            this.notify_ui(cx);
-                        }
-                    }),
-                )),
-        );
-    }
-    (title, body)
-}
-
-fn render_identity_inheritance_card(
-    ctx: &ConsentBodyCtx<'_>,
-    review: &iris_plugin_host::ReviewSummary,
-) -> Option<Div> {
-    let (loc, t, mono_font, consent_id) = (ctx.loc, ctx.tokens, ctx.mono_font, ctx.consent_id);
-    let keep_identity = |label: &'static str| {
-        checkbox(
-            "host-plugin-keep-identity",
-            ctx.shell.plugins().keep_identity(),
-            label,
-            t,
-            ctx.busy_reason.clone(),
-            model_listener(ctx.model, move |this, &next, _, cx| {
-                if this.plugins().active_consent_id() == Some(consent_id)
-                    && this.plugins().keep_identity() != next
-                    && this.app.plugins_mut().toggle_keep_identity(consent_id)
-                {
-                    this.notify_ui(cx);
-                }
-            }),
-        )
-    };
-    if let Some(previous) = &review.previous {
-        if review.bundled_upgrade {
-            return Some(surface_card(6., t).child(consent_muted_line(
-                loc.pick(
-                    "官方内嵌插件将原地升级，保留已有设置、凭据和已确认的服务。",
-                    "This bundled plugin update keeps existing settings, credentials, and approved services.",
-                ).to_owned(), t,
-            )));
-        }
-        let replace_line = match loc {
-            UiLocale::ZhHans => format!(
-                "将替换已安装的 {}。取消勾选会删除原有数据和凭据。",
-                previous.plugin_id
-            ),
-            UiLocale::En => format!(
-                "Replaces installed {}. Leaving the box unchecked removes existing data and credentials.",
-                previous.plugin_id
-            ),
-        };
-        let source_transition = match (&previous.github, &review.github) {
-            (Some(prev_gh), Some(next_gh))
-                if !prev_gh.owner.eq_ignore_ascii_case(&next_gh.owner)
-                    || !prev_gh.repo.eq_ignore_ascii_case(&next_gh.repo) =>
-            {
-                Some(match loc {
-                    UiLocale::ZhHans => format!(
-                        "来源迁移：{} -> {}",
-                        prev_gh.spec_label(),
-                        next_gh.spec_label()
-                    ),
-                    UiLocale::En => format!(
-                        "Source migration: {} -> {}",
-                        prev_gh.spec_label(),
-                        next_gh.spec_label()
-                    ),
-                })
-            }
-            _ => None,
-        };
-        let mut replace_card = surface_card(6., t)
-            .min_w(px(0.))
-            .border_color(t.accent)
-            .child(section_label(
-                loc.pick("替换与身份继承", "Replacement & Identity"),
-                t,
-            ))
-            .child(consent_muted_line(replace_line, t));
-        if let Some(transition) = source_transition {
-            replace_card = replace_card.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .font_family(mono_font.clone())
-                    .text_size(t.text_xs)
-                    .text_color(t.text)
-                    .child(transition),
-            );
-        }
-        return Some(replace_card.child(keep_identity(loc.pick(
-            "信任此更新继续使用原插件状态、凭据与已确认服务",
-            "Trust this update to keep existing plugin data, credentials, and approved origins",
-        ))));
-    }
-    let archived = review.archived.as_ref()?;
-    let prev_digest = iris_core::text::hex_encode(&archived.digest[..8]);
-    let archived_line = match loc {
-        UiLocale::ZhHans => format!(
-            "检测到此前删除 {} 时保留的登录凭据与设置（原包摘要前缀：{prev_digest}…）。默认创建新的独立存储身份。",
-            archived.plugin_id
-        ),
-        UiLocale::En => format!(
-            "Found retained credentials & settings from previously removed {} (digest prefix: {prev_digest}…). Creates a new isolated identity by default.",
-            archived.plugin_id
-        ),
-    };
-    Some(
-        surface_card(6., t)
-            .min_w(px(0.))
-            .border_color(t.accent)
-            .child(section_label(
-                loc.pick("保留凭据恢复", "Retained Data Recovery"),
-                t,
-            ))
-            .child(consent_muted_line(archived_line, t))
-            .child(keep_identity(loc.pick(
-                "信任此插件包并恢复此前保留的登录信息与设置",
-                "Trust this package and restore retained credentials & settings",
-            ))),
-    )
-}
-
-fn render_package_review_body(
-    ctx: &ConsentBodyCtx<'_>,
-    review: &iris_plugin_host::ReviewSummary,
-) -> (&'static str, Div) {
-    let (loc, t, mono_font) = (ctx.loc, ctx.tokens, ctx.mono_font);
-    let title = loc.pick("Iris · 安装权限审核", "Iris · Review Plugin Permissions");
-    let mut identity_card = surface_card(8., t)
-        .min_w(px(0.))
-        .child(meta_field(
-            loc.pick("插件信息", "Plugin"),
-            format!(
-                "{} · {} · v{}",
-                review.manifest.name, review.manifest.id, review.manifest.version
-            ),
-            false,
-            t,
-            mono_font,
-        ))
-        .child(meta_field(
-            loc.pick("包摘要 (SHA-256)", "Package Digest (SHA-256)"),
-            format_digest_chunks(&review.digest),
-            true,
-            t,
-            mono_font,
-        ));
-    if let Some(gh) = &review.github {
-        let tag_note = gh
-            .release_tag
-            .as_deref()
-            .map(|tag| match loc {
-                UiLocale::ZhHans => format!("（Release {tag}）"),
-                UiLocale::En => format!(" (Release {tag})"),
-            })
-            .unwrap_or_default();
-        let mode_note = if gh.is_pinned() {
-            loc.pick(" · 版本已锁定", " · Version pinned")
-        } else {
-            loc.pick(
-                " · 支持后续同源自动更新",
-                " · Eligible for same-repo updates",
-            )
-        };
-        identity_card = identity_card.child(meta_field(
-            loc.pick("安装来源", "Source"),
-            format!("{}{tag_note}{mode_note}", gh.spec_label()),
-            false,
-            t,
-            mono_font,
-        ));
-    }
-
-    let mut caps_box = vstack(4.).w_full().min_w(px(0.)).child(section_label(
-        if review.manifest.permissions.is_empty() {
-            loc.pick(
-                "此插件未申请额外权限",
-                "No additional permissions requested",
-            )
-        } else {
-            loc.pick("安装将授予以下能力", "Capabilities granted on install")
-        },
-        t,
-    ));
-    for cap in &review.manifest.permissions {
-        caps_box = caps_box.child(consent_line(
-            format!(
-                "• {}",
-                super::super::strings::chrome::capability_label(loc, *cap)
-            ),
-            t,
-        ));
-    }
-
-    for panel in &review.manifest.dock_panels {
-        caps_box = caps_box.child(consent_line(
-            format!("  {} · {}", loc.pick("面板", "Panel"), panel.title),
-            t,
-        ));
-    }
-    let mut body = div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(identity_card)
-        .child(caps_box);
-
-    if review.previous.is_none() && !review.manifest.dependencies.is_empty() {
-        let mut optional = surface_card(6., t).child(consent_line(
-            loc.pick(
-                "可选功能与依赖（配套插件需单独审核）",
-                "Optional features and dependencies (review companion plugins separately)",
-            )
-            .to_owned(),
-            t,
-        ));
-        for (idx, dep) in review.manifest.dependencies.iter().enumerate() {
-            let label = crate::ui::strings::settings::workspace::plugin_dependency_label(loc, dep);
-            let info = ctx.shell.plugins().list().iter().find(|i| i.id == dep.id);
-            let state = iris_app::dependency_status(dep, info);
-            let action = match state {
-                iris_app::DependencyStatus::Missing if dep.github_spec.is_some() => {
-                    Some(loc.pick("安装", "Install"))
-                }
-                iris_app::DependencyStatus::Outdated { pinned: false }
-                    if dep.github_spec.is_some() =>
-                {
-                    Some(loc.pick("更新", "Update"))
-                }
-                iris_app::DependencyStatus::Disabled => Some(loc.pick("启用", "Enable")),
-                _ => None,
-            };
-            if let Some(action) = action {
-                let id = dep.id.clone();
-                let consent_id = ctx.consent_id;
-                optional = optional.child(checkbox(
-                    ("dependency", idx),
-                    ctx.shell.plugins().dependency_selected(&id),
-                    format!("{action} · {label}"),
-                    t,
-                    ctx.busy_reason.clone(),
-                    model_listener(ctx.model, move |this, &next, _, cx| {
-                        this.app
-                            .plugins_mut()
-                            .select_dependency(consent_id, &id, next);
-                        this.notify_ui(cx)
-                    }),
-                ));
-            } else {
-                let status =
-                    crate::ui::strings::settings::workspace::plugin_dependency_status(loc, state);
-                optional = optional.child(consent_muted_line(format!("{label} · {status}"), t));
-            }
-        }
-        body = body.child(optional);
-    }
-    let net_rules = network_lines(loc, &review.manifest.network);
-    if !net_rules.is_empty() {
-        let mut net_box = vstack(4.)
-            .w_full()
-            .min_w(px(0.))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(t.line)
-            .child(section_label(loc.pick("网络访问范围", "Network Access"), t));
-        for rule in net_rules {
-            net_box = net_box.child(consent_line(format!("• {rule}"), t));
-        }
-        body = body.child(net_box);
-    }
-
-    if !review.manifest.local_files.is_empty() {
-        let mut files_box = vstack(4.)
-            .w_full()
-            .min_w(px(0.))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(t.line)
-            .child(section_label(
-                loc.pick(
-                    "会读取的本机文件（只读）",
-                    "Local Files It Reads (Read-Only)",
-                ),
-                t,
-            ));
-        for path in &review.manifest.local_files {
-            files_box = files_box.child(consent_line(format!("• {path}"), t));
-        }
-        body = body.child(files_box);
-    }
-
-    if let Some(preset) = &review.manifest.preset {
-        let summary = match preset
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(desc) => format!("• {} — {desc}", preset.name),
-            None => format!("• {}", preset.name),
-        };
-        body = body.child(
-            vstack(4.)
-                .w_full()
-                .min_w(px(0.))
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(t.line)
-                .child(section_label(
-                    super::super::strings::presets::consent_presets_heading(loc),
-                    t,
-                ))
-                .child(consent_line(summary, t)),
-        );
-    }
-
-    if let Some(card) = render_identity_inheritance_card(ctx, review) {
-        body = body.child(card);
-    }
-    (title, body)
-}
-
-pub(in crate::ui) fn render_host_consent(
-    model: &Entity<WindowShell>,
-    window: &Window,
-    cx: &App,
-) -> Option<AnyElement> {
-    let m = model.read(cx);
-    let consent_id = m.plugins().active_consent_id()?;
-    let busy = m.plugins().is_consent_busy(consent_id);
-    let loc = m.ui_locale();
-    let submitting = loc.pick("正在提交…", "Submitting…");
-    // Authorization uses native colors and built-in fonts, unaffected by plugin themes/fonts.
-    let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size);
-    let mono_font = ThemeFonts::builtin().mono;
-    let body_ctx = ConsentBodyCtx {
-        model,
-        shell: m,
-        consent_id,
-        loc,
-        tokens: t,
-        mono_font: &mono_font,
-        busy_reason: busy.then(|| submitting.into()),
-    };
-    let (title, body) = if let Some(origin) = m.plugins().origin_summary() {
-        render_origin_consent_body(&body_ctx, origin)
-    } else {
-        let review = m.plugins().review_summary()?;
-        render_package_review_body(&body_ctx, review)
-    };
-    let action = |run: fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>)| -> ModalCallback<WindowShell> {
-        Rc::new(move |this, window, cx| {
-            if this.plugins().active_consent_id() == Some(consent_id) {
-                run(this, window, cx);
-            }
-        })
-    };
-    let viewport = window.viewport_size();
-    let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
-    let scrim_top = f32::from(scrim_top_px);
-    Some(trusted_modal_shell(
-        model,
-        ModalShellSpec::dialog(
-            "host-plugin-consent",
-            title,
-            scrim_top_px,
-            (f32::from(viewport.width) - 24.).clamp(0., 620.),
-            (f32::from(viewport.height) - scrim_top - 24.).clamp(0., 620.),
-            loc.pick("取消", "Cancel"),
-            if busy {
-                submitting
-            } else {
-                loc.pick("确认授权", "Approve")
-            },
-            body.into_any_element(),
-            action(WindowShell::cancel_host_consent),
-            action(WindowShell::approve_host_consent),
-        )
-        .with_session_key(consent_id)
-        .with_submit_busy(busy),
-        t,
-        cx,
-    ))
-}
-
-fn format_ports(loc: UiLocale, ports: &[u16]) -> String {
-    if ports.is_empty() {
-        loc.pick("默认", "Default").to_string()
-    } else {
-        ports
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 }
 
@@ -647,83 +138,691 @@ pub(in crate::ui) fn format_digest_chunks(digest: &[u8]) -> String {
     out
 }
 
-fn network_lines(loc: UiLocale, network: &NetworkDeclaration) -> Vec<String> {
-    let mut lines = Vec::new();
-    if network.net_public {
-        let ports = format_ports(loc, &network.public_ports);
-        lines.push(match loc {
-            UiLocale::ZhHans => format!(
-                "任意公网访问 · 端口：{ports}（私网、回环和链路本地地址仍需单独确认）"
-            ),
-            UiLocale::En => format!(
-                "Public internet · Ports: {ports} (private, loopback, and link-local addresses still require approval)"
-            ),
-        });
+/// Keyboard and submit actions belong to the exact choices the player painted.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::ui) enum ConsentInput {
+    Origin {
+        id: Id,
+        insecure: bool,
+        busy: bool,
+    },
+    Package {
+        id: Id,
+        inherit: bool,
+        companions: Vec<(Option<CompanionAction>, bool)>,
+        busy: bool,
+    },
+    Transfer(u64),
+}
+
+impl WindowShell {
+    pub(in crate::ui) fn consent_input(&self) -> Option<ConsentInput> {
+        let plugins = self.plugins();
+        if let Some(origin) = plugins.origin_summary() {
+            return Some(ConsentInput::Origin {
+                id: origin.id,
+                insecure: plugins.insecure_auth(),
+                busy: plugins.is_consent_busy(origin.id),
+            });
+        }
+        if let Some(review) = plugins.review_summary() {
+            return Some(ConsentInput::Package {
+                id: review.id,
+                inherit: plugins.keep_identity(),
+                companions: review
+                    .manifest
+                    .dependencies
+                    .iter()
+                    .map(|dep| {
+                        (
+                            CompanionAction::current(plugins, dep),
+                            plugins.dependency_selected(&dep.id),
+                        )
+                    })
+                    .collect(),
+                busy: plugins.is_consent_busy(review.id),
+            });
+        }
+        self.plugin_ui
+            .transfer
+            .as_ref()
+            .map(|_| ConsentInput::Transfer(self.plugin_ui.transfer_session))
     }
-    for rule in &network.net_hosts {
-        let ports = format_ports(loc, &rule.ports);
-        lines.push(match loc {
-            UiLocale::ZhHans => format!(
-                "允许域名 {} · 协议：{} · 端口：{ports}",
-                rule.host,
-                rule.schemes.join(", "),
-            ),
-            UiLocale::En => format!(
-                "Allow host {} · Schemes: {} · Ports: {ports}",
-                rule.host,
-                rule.schemes.join(", "),
-            ),
-        });
+}
+
+#[derive(Default)]
+pub(super) struct Disclosures {
+    permissions: Option<Id>,
+    checksum: Option<Id>,
+}
+
+struct ConsentBodyCtx<'a> {
+    model: &'a Entity<WindowShell>,
+    shell: &'a WindowShell,
+    id: Id,
+    loc: UiLocale,
+    t: ThemeTokens,
+    busy: Option<SharedString>,
+}
+
+fn line(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
+    text_label(text.into(), t.text_md, t.text)
+        .min_w_0()
+        .w_full()
+}
+
+fn subtle(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
+    text_label(text.into(), t.text_sm, t.text_dim)
+        .min_w_0()
+        .w_full()
+}
+
+impl ConsentBodyCtx<'_> {
+    fn disclosure(
+        &self,
+        key: &'static str,
+        label: String,
+        field: fn(&mut Disclosures) -> &mut Option<Id>,
+        open: bool,
+        contents: impl FnOnce() -> Div,
+    ) -> Div {
+        let (id, t, loc) = (self.id, self.t, self.loc);
+        let verb = if open {
+            loc.pick("收起", "Collapse")
+        } else {
+            loc.pick("展开", "Expand")
+        };
+        let button = Button::ghost(key, t)
+            .aria_label(format!("{verb} · {label}"))
+            .aria_expanded(open)
+            .text_size(t.text_sm)
+            .child(format!("{}  {label}", if open { "⌄" } else { "›" }))
+            .on_click(model_listener(self.model, move |this, _, _, cx| {
+                if this.plugins().active_consent_id() == Some(id) {
+                    let slot = field(&mut this.plugin_ui.disclosures);
+                    *slot = (!open).then_some(id);
+                    this.notify_ui(cx);
+                }
+            }));
+        vstack(6.)
+            .w_full()
+            .items_start()
+            .child(button)
+            .children(open.then(contents))
     }
-    for rule in &network.tcp_targets {
-        let ports = format_ports(loc, &rule.ports);
-        lines.push(match loc {
-            UiLocale::ZhHans => format!("允许 TCP 目标 {} · 端口：{ports}", rule.host),
-            UiLocale::En => format!("Allow TCP target {} · Ports: {ports}", rule.host),
-        });
+
+    fn origin(&self, origin: &OriginSummary) -> (String, Div, &'static str) {
+        let (id, loc, t) = (self.id, self.loc, self.t);
+        let name = &origin.binding.manifest.name;
+        let address = &origin.origin;
+        let ips = |ips: &[std::net::IpAddr]| {
+            ips.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let current = ips(&origin.ips);
+        let mut body = vstack(10.).w_full().min_w_0().child(subtle(
+            format!("{} · {address}", origin.binding.installed.plugin_id),
+            t,
+        ));
+        let (title, action) = if let Some(old) = &origin.previous {
+            let prior = ips(&old.ips);
+            let warning = if old.ips == origin.ips {
+                loc.pick(
+                    "重新允许会撤销原授权和正在进行的请求。",
+                    "Approving again revokes the previous grant and ongoing requests.",
+                )
+            } else {
+                loc.pick("服务地址变了。如果你没改过，先别允许。重新允许会撤销原授权和正在进行的请求。",
+                    "The address changed. If this was unexpected, cancel. Approving again revokes the previous grant and ongoing requests.")
+            };
+            body = body
+                .child(line(warning, t).text_color(t.danger))
+                .child(subtle(format!("{prior} → {current}"), t));
+            (
+                match loc {
+                    UiLocale::ZhHans => format!("重新允许「{name}」连接 {address}"),
+                    UiLocale::En => format!("Allow {name} to reconnect to {address}"),
+                },
+                loc.pick("重新允许", "Allow again"),
+            )
+        } else {
+            body = body.child(subtle(current, t));
+            (
+                match loc {
+                    UiLocale::ZhHans => format!("让「{name}」连接 {address}"),
+                    UiLocale::En => format!("Allow {name} to connect to {address}"),
+                },
+                loc.pick("允许", "Allow"),
+            )
+        };
+        let scope = if origin.private {
+            loc.pick(
+                "本次只允许连接这个服务和列出的地址，不包括内网其他设备。",
+                "This approval covers this service at the listed addresses only. Other local devices are excluded.",
+            )
+        } else {
+            loc.pick(
+                "本次只允许连接这个服务和列出的地址。地址变化后要重新确认。",
+                "This approval covers this service at the listed addresses only. Address changes require confirmation.",
+            )
+        };
+        body = body.child(line(scope, t));
+        if origin.plaintext {
+            let title = loc.pick(
+                "允许不加密地发送密码等凭据",
+                "Allow unencrypted passwords and other credentials",
+            );
+            let risk = loc.pick(
+                "同一网络里的人可能看到。关闭时不能用明文凭据登录。",
+                "Others on this network could read them. Leave off to block sign-in with unencrypted credentials.",
+            );
+            let control = toggle(
+                "host-origin-http-auth",
+                self.shell.plugins().insecure_auth(),
+                t,
+                self.busy.clone(),
+                model_listener(self.model, move |this, &next, _, cx| {
+                    if this.plugins().active_consent_id() == Some(id)
+                        && this.plugins().insecure_auth() != next
+                        && this.app.plugins_mut().toggle_insecure_auth(id)
+                    {
+                        this.notify_ui(cx);
+                    }
+                }),
+            );
+            body = body.child(setting_row(title, risk, control, t));
+        }
+        (title, body, action)
     }
-    lines
+
+    fn identity(&self, review: &ReviewSummary) -> Option<Div> {
+        let (loc, t, id) = (self.loc, self.t, self.id);
+        if review.bundled_upgrade {
+            return Some(subtle(
+                loc.pick(
+                    "内置插件更新后会保留登录信息、设置和已允许的服务。",
+                    "This bundled update keeps sign-ins, settings and approved services.",
+                ),
+                t,
+            ));
+        }
+        let keep = self.shell.plugins().keep_identity();
+        let mut body = vstack(8.)
+            .w_full()
+            .min_w_0()
+            .pt(px(10.))
+            .border_t_1()
+            .border_color(t.line);
+        let (title, hint) = if let Some(old) = &review.previous {
+            let before = old.github.as_deref();
+            let after = review.github.as_ref();
+            let same_repo = before.zip(after).is_some_and(|(a, b)| {
+                a.owner.eq_ignore_ascii_case(&b.owner) && a.repo.eq_ignore_ascii_case(&b.repo)
+            });
+            if !same_repo {
+                let old_source = before
+                    .map(|s| s.spec_label())
+                    .unwrap_or_else(|| loc.pick("本地安装包", "Local package").to_owned());
+                let new_source = after
+                    .map(|s| s.spec_label())
+                    .unwrap_or_else(|| loc.pick("本地安装包", "Local package").to_owned());
+                let warning = if before.is_none() && after.is_none() {
+                    loc.pick(
+                        "无法核实两个本地安装包是否来自同一发布者。",
+                        "Iris cannot verify that both local packages have the same publisher.",
+                    )
+                } else {
+                    loc.pick(
+                        "安装来源变了。只有信任新来源时才保留原数据。",
+                        "The source changed. Keep previous data only if you trust the new source.",
+                    )
+                };
+                body = body
+                    .child(line(warning, t).text_color(t.accent))
+                    .child(subtle(
+                        format!("{} · {old_source} → {new_source}", old.plugin_id),
+                        t,
+                    ));
+            }
+            (
+                loc.pick(
+                    "接着用原来的登录和设置",
+                    "Keep previous sign-ins and settings",
+                ),
+                loc.pick(
+                    "打开后，新版插件也能使用原有数据、凭据和已允许的服务。",
+                    "If enabled, the update can use existing data, credentials and approved services.",
+                ),
+            )
+        } else {
+            let archived = review.archived.as_ref()?;
+            let digest = iris_core::text::hex_encode(&archived.digest[..8]);
+            body = body.child(subtle(
+                format!(
+                    "{} · {} · {digest}…",
+                    loc.pick("上次卸载时保留的数据", "Data kept at uninstall"),
+                    archived.plugin_id
+                ),
+                t,
+            ));
+            (
+                loc.pick("恢复上次的登录和设置", "Restore previous sign-ins and settings"),
+                loc.pick(
+                    "只有信任这个安装包时才打开。它也能使用保留的凭据和已允许的服务。",
+                    "Only enable this for a trusted package. It can use retained credentials and approved services.",
+                ),
+            )
+        };
+        if !keep {
+            body = body.child(
+                line(
+                    loc.pick(
+                        "原来的登录信息和插件数据会被删除，不能恢复。",
+                        "Previous sign-ins and plugin data will be permanently deleted.",
+                    ),
+                    t,
+                )
+                .text_color(t.danger),
+            );
+        }
+        Some(body.child(setting_row(
+            title,
+            hint,
+            toggle(
+                "host-plugin-keep-identity",
+                keep,
+                t,
+                self.busy.clone(),
+                model_listener(self.model, move |this, &next, _, cx| {
+                    if this.plugins().active_consent_id() == Some(id)
+                        && this.plugins().keep_identity() != next
+                        && this.app.plugins_mut().toggle_keep_identity(id)
+                    {
+                        this.notify_ui(cx);
+                    }
+                }),
+            ),
+            t,
+        )))
+    }
+
+    fn companions(&self, review: &ReviewSummary, mut body: Div) -> Div {
+        use crate::ui::strings::settings::workspace;
+        let (id, loc, t) = (self.id, self.loc, self.t);
+        let plugins = self.shell.plugins();
+        for dep in &review.manifest.dependencies {
+            let description = workspace::plugin_dependency_label(loc, dep);
+            let Some(action) =
+                CompanionAction::current(plugins, dep).filter(|_| review.previous.is_none())
+            else {
+                let info = plugins.list().iter().find(|p| p.id == dep.id);
+                let state = iris_app::dependency_status(dep, info);
+                let status = workspace::plugin_dependency_status(loc, state);
+                body = body.child(subtle(format!("{description} · {status}"), t));
+                continue;
+            };
+            let pid = dep.id.clone();
+            let verb = action.label(loc);
+            let title = match loc {
+                UiLocale::ZhHans => format!("同时{verb}「{pid}」"),
+                UiLocale::En => format!("Also {} “{pid}”", verb.to_lowercase()),
+            };
+            let hint = if action == CompanionAction::Enable {
+                loc.pick(
+                    "启用前会再单独问你。",
+                    "You’ll confirm separately before enabling.",
+                )
+            } else {
+                loc.pick(
+                    "安装前会再单独问你权限。",
+                    "You’ll review its permissions separately before installation.",
+                )
+            };
+            body = body.child(setting_row(
+                title,
+                format!("{description}\n{hint}"),
+                toggle(
+                    stable_element_id("dependency", (&pid, action)),
+                    plugins.dependency_selected(&pid),
+                    t,
+                    self.busy.clone(),
+                    model_listener(self.model, move |this, &next, _, cx| {
+                        if this.plugins().active_consent_id() == Some(id)
+                            && this
+                                .plugins()
+                                .review_summary()
+                                .and_then(|r| r.manifest.dependencies.iter().find(|d| d.id == pid))
+                                .and_then(|d| CompanionAction::current(this.plugins(), d))
+                                == Some(action)
+                            && this.plugins().dependency_selected(&pid) != next
+                        {
+                            this.app.plugins_mut().select_dependency(id, &pid, next);
+                            this.notify_ui(cx);
+                        }
+                    }),
+                ),
+                t,
+            ));
+        }
+        body
+    }
+
+    fn package(&self, review: &ReviewSummary) -> (String, Div, &'static str) {
+        let (loc, t, id) = (self.loc, self.t, self.id);
+        let m = &review.manifest;
+        let upgrade = review.previous.is_some();
+        let delete = self.shell.consent_deletes_data();
+        let verb = if upgrade {
+            loc.pick("更新", "Update")
+        } else {
+            loc.pick("安装", "Install")
+        };
+        let action = match (upgrade, delete) {
+            (true, true) => loc.pick("删掉旧数据并更新", "Delete old data and update"),
+            (false, true) => loc.pick("删掉旧数据并安装", "Delete old data and install"),
+            _ => verb,
+        };
+        let title = match loc {
+            UiLocale::ZhHans => format!("{verb}「{}」", m.name),
+            UiLocale::En => format!("{verb} “{}”", m.name),
+        };
+        let source = if let Some(gh) = &review.github {
+            format!("{}/{}", gh.owner, gh.repo)
+        } else if review.bundled_upgrade {
+            loc.pick("Iris 内置插件", "Iris bundle").into()
+        } else {
+            loc.pick("本地安装包", "a local package").into()
+        };
+        let info = match loc {
+            UiLocale::ZhHans => format!("{} 版，来自 {source}", m.version),
+            UiLocale::En => format!("Version {} from {source}", m.version),
+        };
+        let mut body = vstack(12.)
+            .w_full()
+            .min_w_0()
+            .child(subtle(info, t))
+            .children(self.identity(review));
+        let permissions = Permissions::for_package(
+            loc,
+            m,
+            review.previous.as_ref(),
+            self.shell.plugins().review_previous_manifest(),
+        );
+        let changed = !permissions.attention.is_empty() || !permissions.other.is_empty();
+        if m.permissions.is_empty() {
+            body = body.child(line(
+                loc.pick("它不需要任何权限。", "This plugin requests no permissions."),
+                t,
+            ));
+        }
+        if upgrade && changed {
+            body = body.child(section_label(
+                loc.pick("新增或变更的权限", "New or changed permissions"),
+                t,
+            ));
+        }
+        if !permissions.attention.is_empty() {
+            if !upgrade {
+                body = body.child(section_label(loc.pick("需要留意", "Please review"), t));
+            }
+            body = body.child(permission_list(&permissions.attention, t));
+            if m.permissions
+                .contains(&iris_api::v2::Capability::ReadLocalFiles)
+                && m.permissions.iter().any(|p| {
+                    matches!(
+                        p,
+                        iris_api::v2::Capability::NetHttp
+                            | iris_api::v2::Capability::NetWs
+                            | iris_api::v2::Capability::NetTcp
+                    )
+                })
+            {
+                body = body.child(subtle(
+                    loc.pick(
+                        "读取的文件内容也可能发到获准连接的地址。",
+                        "File contents could also be sent to approved destinations.",
+                    ),
+                    t,
+                ));
+            }
+        }
+        if !permissions.other.is_empty() {
+            if !upgrade {
+                body = body.child(section_label(loc.pick("它还会", "It can also"), t));
+            }
+            body = body.child(permission_list(&permissions.other, t));
+        }
+        if !permissions.removed.is_empty() {
+            body = body
+                .child(section_label(
+                    loc.pick("不再申请", "No longer requested"),
+                    t,
+                ))
+                .child(permission_list(&permissions.removed, t));
+        }
+        if !permissions.existing.is_empty() {
+            let count = permissions.existing.len();
+            let label = match loc {
+                UiLocale::ZhHans => format!("原有权限和范围 · {count} 项"),
+                UiLocale::En => format!("Existing permissions and scope ({count})"),
+            };
+            body = body.child(self.disclosure(
+                "review-existing",
+                label,
+                |s| &mut s.permissions,
+                self.shell.plugin_ui.disclosures.permissions == Some(id),
+                || permission_list(&permissions.existing, t),
+            ));
+        }
+        body = self.companions(review, body);
+        body = body.child(self.disclosure(
+            "review-checksum",
+            loc.pick("安装包校验码", "Package checksum").into(),
+            |s| &mut s.checksum,
+            self.shell.plugin_ui.disclosures.checksum == Some(id),
+            || {
+                let mono = ThemeFonts::builtin().mono;
+                let mut details = vstack(6.)
+                    .w_full()
+                    .min_w_0()
+                    .child(meta_field(
+                        loc.pick("插件编号", "Plugin ID"),
+                        m.id.clone(),
+                        true,
+                        t,
+                        &mono,
+                    ))
+                    .child(meta_field(
+                        "SHA-256",
+                        format_digest_chunks(&review.digest),
+                        true,
+                        t,
+                        &mono,
+                    ));
+                if let Some(gh) = &review.github {
+                    let policy = if gh.is_pinned() {
+                        loc.pick("版本已锁定", "Version pinned")
+                    } else {
+                        loc.pick("支持同源更新", "Eligible for same-repository updates")
+                    };
+                    let mut source = gh.spec_label();
+                    if let Some(tag) = &gh.release_tag {
+                        source.push_str(&format!(" · {tag}"));
+                    }
+                    details = details.child(subtle(format!("{source} · {policy}"), t));
+                }
+                if m.preset.is_some() {
+                    let heading = crate::ui::strings::presets::consent_presets_heading(loc);
+                    let location = loc.pick(
+                        "安装后在插件详情里查看",
+                        "View in plugin details after installation",
+                    );
+                    details = details.child(subtle(format!("{heading} · {location}"), t));
+                }
+                details
+            },
+        ));
+        (title, body, action)
+    }
+}
+
+fn permission_list(rows: &[Row], t: ThemeTokens) -> Div {
+    vstack(8.)
+        .w_full()
+        .min_w_0()
+        .children(rows.iter().map(|row| {
+            vstack(3.)
+                .w_full()
+                .min_w_0()
+                .child(line(format!("▪   {}", row.label), t))
+                .children(
+                    row.details
+                        .iter()
+                        .map(|detail| subtle(detail.clone(), t).pl(px(16.))),
+                )
+        }))
+}
+
+pub(in crate::ui) fn render_host_consent(
+    model: &Entity<WindowShell>,
+    window: &Window,
+    cx: &App,
+) -> Option<AnyElement> {
+    let m = model.read(cx);
+    let input = m.consent_input()?;
+    let loc = m.ui_locale();
+    // Security prompts never inherit a plugin's theme or fonts.
+    let t = ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size);
+    let mut cancel = loc.pick("取消", "Cancel");
+    let mut status = None;
+    let danger = m.consent_deletes_data();
+    let (title, body, submit) = if let Some(id) = m.plugins().active_consent_id() {
+        if m.plugins().is_consent_busy(id) {
+            status = Some(if m.plugins().origin_summary().is_some() {
+                loc.pick("正在授权…", "Authorizing…")
+            } else if m
+                .plugins()
+                .review_summary()
+                .is_some_and(|r| r.previous.is_some())
+            {
+                loc.pick("正在更新…", "Updating…")
+            } else {
+                loc.pick("正在安装…", "Installing…")
+            });
+        }
+        let ctx = ConsentBodyCtx {
+            model,
+            shell: m,
+            id,
+            loc,
+            t,
+            busy: status.map(Into::into),
+        };
+        if let Some(origin) = m.plugins().origin_summary() {
+            ctx.origin(origin)
+        } else {
+            let review = m.plugins().review_summary()?;
+            ctx.package(review)
+        }
+    } else {
+        let prompt = m.plugin_ui.transfer.as_ref()?;
+        let copy = prompt.copy(loc);
+        cancel = copy.cancel;
+        (
+            copy.title,
+            vstack(8.)
+                .w_full()
+                .min_w_0()
+                .child(line(copy.detail, t))
+                .child(subtle(copy.identity, t)),
+            copy.submit,
+        )
+    };
+    type Action = fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>);
+    let action = |run: Action| -> ModalCallback<WindowShell> {
+        let expected = input.clone();
+        Rc::new(move |this, window, cx| {
+            if this.consent_input().as_ref() == Some(&expected) && this.is_player_window(window) {
+                run(this, window, cx);
+            }
+        })
+    };
+    let viewport = window.viewport_size();
+    let scrim_top = m.modal_scrim_top(ThemeTokens::of(cx));
+    let mut dialog = ModalShellSpec::dialog(
+        "host-plugin-consent",
+        title,
+        scrim_top,
+        (f32::from(viewport.width) - 24.).clamp(0., 660.),
+        (f32::from(viewport.height) - f32::from(scrim_top) - 24.).clamp(0., 680.),
+        cancel,
+        submit,
+        body.into_any_element(),
+        action(WindowShell::cancel_host_consent),
+        action(WindowShell::approve_host_consent),
+    )
+    .with_session_key(input.session())
+    .with_submit_busy(status.is_some())
+    .with_submit_danger(danger)
+    .with_status(status.map(|s| (s.into(), None)));
+    if let Some(footer) = &mut dialog.footer {
+        footer.submit_key = Some(stable_ui_hash(&input));
+    }
+    Some(trusted_modal_shell(model, dialog, t, cx))
+}
+
+impl ConsentInput {
+    fn session(&self) -> (std::mem::Discriminant<Self>, u64) {
+        (
+            std::mem::discriminant(self),
+            match self {
+                Self::Origin { id, .. } | Self::Package { id, .. } => id.0,
+                Self::Transfer(session) => *session,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_digest_chunks, format_ports, network_lines};
-    use iris_api::v2::{HostRule, NetworkDeclaration};
-    use iris_core::locale::UiLocale;
+    use super::*;
 
     #[test]
-    fn consent_formats_ports_and_digest_chunks_for_readability() {
-        assert_eq!(format_ports(UiLocale::ZhHans, &[]), "默认");
-        assert_eq!(format_ports(UiLocale::En, &[]), "Default");
-        assert_eq!(format_ports(UiLocale::En, &[443]), "443");
-        assert_eq!(format_ports(UiLocale::En, &[80, 443]), "80, 443");
+    fn submit_ownership_changes_without_resetting_scroll_and_cannot_cross_prompt_kinds() {
+        let package = |inherit, selected| ConsentInput::Package {
+            id: Id(7),
+            inherit,
+            companions: vec![(Some(CompanionAction::Install), selected)],
+            busy: false,
+        };
+        let prior = package(true, true);
+        for changed in [package(true, false), package(false, true)] {
+            assert_ne!(changed, prior);
+            assert_eq!(changed.session(), prior.session());
+        }
+        let origin = |insecure| ConsentInput::Origin {
+            id: Id(7),
+            insecure,
+            busy: false,
+        };
+        assert_ne!(origin(false), origin(true));
+        assert_ne!(origin(false).session(), prior.session());
+        assert_ne!(ConsentInput::Transfer(7).session(), prior.session());
+        assert_ne!(ConsentInput::Transfer(7), ConsentInput::Transfer(8));
+    }
 
+    #[test]
+    fn checksum_expands_to_all_32_bytes() {
         let digest: [u8; 32] = std::array::from_fn(|i| i as u8);
         let chunked = format_digest_chunks(&digest);
-        let groups: Vec<&str> = chunked.split(' ').collect();
+        let groups = chunked.split(' ').collect::<Vec<_>>();
         assert_eq!(groups.len(), 8);
         assert!(groups.iter().all(|g| g.len() == 8));
-        assert_eq!(groups[0], "00010203");
-        assert_eq!(groups[7], "1c1d1e1f");
-
-        let decl = NetworkDeclaration {
-            net_public: true,
-            public_ports: vec![443],
-            net_hosts: vec![HostRule {
-                host: "dav.example.com".into(),
-                schemes: vec!["https".into()],
-                ports: vec![],
-            }],
-            tcp_targets: vec![HostRule {
-                host: "198.51.100.1".into(),
-                schemes: vec![],
-                ports: vec![8080, 8443],
-            }],
-        };
-        let en = network_lines(UiLocale::En, &decl);
-        assert_eq!(en.len(), 3);
-        assert!(en[0].contains("Ports: 443") && !en[0].contains("[443]"));
-        assert!(en[1].contains("Ports: Default") && !en[1].contains("[]"));
-        assert!(en[2].contains("Ports: 8080, 8443") && !en[2].contains("[8080"));
+        assert_eq!(
+            chunked.replace(' ', ""),
+            iris_core::text::hex_encode(&digest)
+        );
     }
 }

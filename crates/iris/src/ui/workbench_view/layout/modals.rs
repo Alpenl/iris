@@ -429,7 +429,9 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
             request,
             active_owner,
             challenger,
-        }) => render_automation_conflict_modal(*key, *request, active_owner, challenger, &chrome),
+        }) => {
+            render_automation_conflict_modal(m, *key, *request, active_owner, challenger, &chrome)
+        }
         Some(TrustedModal::SubtitleTransfer(sub)) => {
             render_subtitle_transfer_modal(model, sub, &chrome, cx)
         }
@@ -883,6 +885,7 @@ fn render_subtitle_transfer_modal(
 }
 
 fn render_automation_conflict_modal(
+    shell: &WindowShell,
     conflict_key: ControlledStateKey,
     request: u64,
     active_owner: &AutomationOwner,
@@ -891,37 +894,39 @@ fn render_automation_conflict_modal(
 ) -> ModalShellSpec<WindowShell> {
     let loc = chrome.loc;
     let t = chrome.tokens;
-    let mono_font = &chrome.mono_font;
-    let notice =
-        iris_app::i18n::automation_conflict_notice(loc, conflict_key, active_owner, challenger);
-    let label = |owner: &AutomationOwner| match owner.rule_id.as_deref() {
+    let subject = iris_app::i18n::controlled_state_key_label(loc, conflict_key);
+    let title = match loc {
+        UiLocale::ZhHans => format!("谁来控制{subject}"),
+        UiLocale::En => format!("Who controls {subject}?"),
+    };
+    let active = shell.plugins().display_name(&active_owner.plugin_id);
+    let next = shell.plugins().display_name(&challenger.plugin_id);
+    let notice = match loc {
+        UiLocale::ZhHans => format!("「{active}」正在控制{subject}，「{next}」也想控制。"),
+        UiLocale::En => format!("{active} controls {subject}. {next} wants to take over."),
+    };
+    let identity = |owner: &AutomationOwner| match owner.rule_id.as_deref() {
         Some(id) => format!("{} / {id}", owner.plugin_id),
         None => owner.plugin_id.clone(),
     };
-    let active_label = label(active_owner);
-    let challenger_label = label(challenger);
-    let body = vstack(8.)
+    let mut body = vstack(8.)
         .w_full()
         .min_w(px(0.))
-        .child(text_label(notice, t.text_md, t.text))
-        .child(
-            surface_card(6., t)
-                .min_w(px(0.))
-                .child(meta_line(
-                    loc.pick("当前控制方", "Current Owner"),
-                    active_label,
-                    true,
-                    t,
-                    mono_font,
-                ))
-                .child(meta_line(
-                    loc.pick("冲突规则方", "Challenger Rule"),
-                    challenger_label,
-                    true,
-                    t,
-                    mono_font,
-                )),
-        );
+        .child(text_label(notice, t.text_md, t.text));
+    let (active, next) = if active == next {
+        (identity(active_owner), identity(challenger))
+    } else {
+        (active, next)
+    };
+    let (keep, switch) = match loc {
+        UiLocale::ZhHans => (format!("还用{active}"), format!("换成{next}")),
+        UiLocale::En => (format!("Keep {active}"), format!("Switch to {next}")),
+    };
+    body = body.child(text_label(
+        format!("{} → {}", identity(active_owner), identity(challenger)),
+        t.text_sm,
+        t.text_dim,
+    ));
     let resolve = |owner: &AutomationOwner| {
         let owner = owner.clone();
         move |this: &mut WindowShell, window: &mut Window, cx: &mut Context<WindowShell>| {
@@ -936,14 +941,8 @@ fn render_automation_conflict_modal(
     };
     chrome.dialog(
         "host-automation-conflict",
-        loc.pick(
-            "Iris · 解决播放自动规则冲突",
-            "Iris · Resolve Automation Rule Conflict",
-        ),
-        (
-            loc.pick("保留当前规则", "Keep Current Owner"),
-            loc.pick("切换为新规则", "Switch to Challenger"),
-        ),
+        title,
+        (keep, switch),
         body,
         resolve(active_owner),
         resolve(challenger),

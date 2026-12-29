@@ -2,8 +2,7 @@
 use super::{WidgetRenderCtx, WidgetSurface, WindowShell};
 use crate::ui::strings::feedback;
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, PathPromptOptions, PromptButton, PromptLevel,
-    Styled, Task, Window, div,
+    AnyElement, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Task, Window, div,
 };
 use iris_api::{
     content::{ContentInput, ContentOutcome, ContentTarget, TextAction},
@@ -32,12 +31,23 @@ struct Submission {
 pub(in crate::ui) struct State {
     pending: BTreeMap<Id, Submission>,
     results: Vec<iris_plugin_host::ContentReceipt>,
-    files: Vec<iris_plugin_host::SelectedFile>,
+    // A reopened modal may reuse both the field key and upload URL.
+    files: Vec<(Option<u64>, iris_plugin_host::SelectedFile)>,
 }
 
 impl State {
+    fn attachment(&self, source: &Origin) -> Option<&iris_plugin_host::SelectedFile> {
+        self.files.iter().find_map(|(session, file)| {
+            (*session == source.modal_session
+                && file.plugin() == source.pid
+                && file.owner() == source.owner
+                && file.target() == &source.target)
+                .then_some(file)
+        })
+    }
+
     fn remove_file(&mut self, owner: &str, target: &ContentTarget) {
-        self.files.retain(|f| {
+        self.files.retain(|(_, f)| {
             if f.owner() == owner && f.target() == target {
                 f.cancel();
                 false
@@ -263,7 +273,22 @@ impl Origin {
         file: &iris_plugin_host::SelectedFile,
         revision: Option<u64>,
     ) -> bool {
+        let ContentTarget::Editor {
+            id,
+            draft_key,
+            modal_id,
+        } = &self.target
+        else {
+            return false;
+        };
         self.visible(shell)
+            && self.media == shell.plugins().generation().media
+            && shell.is_form_key_visible(&text_area_key(
+                &self.pid,
+                modal_id.as_deref(),
+                id,
+                draft_key,
+            ))
             && !self.busy(shell, "")
             && self.editor_revision(shell) == revision
             && shell.plugins().window().selection_is_current(file)
@@ -292,12 +317,7 @@ impl Origin {
             shell.show_toast(feedback::submission_uncertain(loc), cx);
             return;
         }
-        let file = shell
-            .plugin_ui
-            .content
-            .files
-            .iter()
-            .find(|f| f.owner() == self.owner && f.target() == &self.target);
+        let file = shell.plugin_ui.content.attachment(self);
         let result = shell.plugins().window().send_content_action(
             &self.pid,
             &self.owner,
@@ -493,12 +513,7 @@ impl Editor {
         let shell = model.read(ctx.cx);
         let t = ctx.t;
         let source = &self.source;
-        let file = shell
-            .plugin_ui
-            .content
-            .files
-            .iter()
-            .find(|f| f.owner() == source.owner && f.target() == &source.target);
+        let file = shell.plugin_ui.content.attachment(source);
         let loc = shell.ui_locale();
         let button_id = stable_element_id("area-file", (&self.field, self.owner(), file.is_some()));
         if let Some(file) = file {
@@ -579,58 +594,20 @@ impl Editor {
                         });
                         return;
                     };
-                    let Ok(Some(prompt)) = weak.update_in(cx, |shell, window, cx| {
-                        if !source.can_attach(shell, &file, revision) {
-                            return None;
-                        }
-                        let plugin = shell.app.plugins().display_name(&source.pid);
-                        let name = file.name();
-                        let destination = file.destination();
-                        let bytes = file.bytes();
-                        let (question, detail) = if loc.is_zh() {
-                            (
-                                format!("将 {name} 发送到 {destination}？"),
-                                format!("「{plugin}」会在你提交时上传它，{bytes} B。"),
-                            )
+                    let _ = weak.update_in(cx, |shell, window, cx| {
+                        if source.can_attach(shell, &file, revision) {
+                            shell.request_upload(
+                                PendingUpload {
+                                    source,
+                                    file,
+                                    revision,
+                                },
+                                window,
+                                cx,
+                            );
                         } else {
-                            (
-                                format!("Send {name} to {destination}?"),
-                                format!(
-                                    "{plugin} will upload this file ({bytes} B) when you submit."
-                                ),
-                            )
-                        };
-                        Some(window.prompt(
-                            PromptLevel::Warning,
-                            &question,
-                            Some(&detail),
-                            &[
-                                PromptButton::cancel(loc.pick("取消", "Cancel")),
-                                PromptButton::new(loc.pick("允许上传", "Allow upload")),
-                            ],
-                            cx,
-                        ))
-                    }) else {
-                        return;
-                    };
-                    if prompt.await.ok() != Some(1) {
-                        return;
-                    }
-                    let _ = weak.update(cx, |shell, cx| {
-                        if !source.can_attach(shell, &file, revision) {
-                            return;
+                            file.cancel();
                         }
-                        let files = &mut shell.plugin_ui.content.files;
-                        if files.len() >= 4
-                            || files
-                                .iter()
-                                .any(|f| f.owner() == file.owner() && f.target() == file.target())
-                        {
-                            shell.show_toast(feedback::remove_attachment_first(loc), cx);
-                            return;
-                        }
-                        files.push(file);
-                        shell.notify_ui(cx);
                     });
                 })
                 .detach();
@@ -639,11 +616,41 @@ impl Editor {
     }
 }
 
+/// Keep the exact file snapshot and editor lifetime together until a decision.
+pub(in crate::ui) struct PendingUpload {
+    source: Origin,
+    pub(in crate::ui) file: iris_plugin_host::SelectedFile,
+    revision: Option<u64>,
+}
+
+impl PendingUpload {
+    pub(in crate::ui) fn attach(self, shell: &mut WindowShell, cx: &mut Context<WindowShell>) {
+        if !self.source.can_attach(shell, &self.file, self.revision) {
+            self.file.cancel();
+            return;
+        }
+        let files = &mut shell.plugin_ui.content.files;
+        if files.len() >= 4
+            || files
+                .iter()
+                .any(|(_, f)| f.owner() == self.file.owner() && f.target() == self.file.target())
+        {
+            self.file.cancel();
+            shell.show_toast(feedback::remove_attachment_first(shell.ui_locale()), cx);
+            return;
+        }
+        files.push((self.source.modal_session, self.file));
+    }
+}
+
 impl WindowShell {
     pub(in crate::ui) fn receive_content_results(&mut self, cx: &mut Context<Self>) {
         let host = self.app.plugins().window();
-        self.plugin_ui.content.files.retain(|file| {
-            let keep = host.selection_is_current(file);
+        self.plugin_ui.content.files.retain(|(session, file)| {
+            let keep = session.is_none_or(|seen| {
+                host.active_modal_session()
+                    .is_some_and(|(_, _, current)| current == seen)
+            }) && host.selection_is_current(file);
             if !keep {
                 file.cancel();
             }

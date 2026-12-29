@@ -492,12 +492,12 @@ impl WindowShell {
         &mut self,
         event: &gpui::KeyDownEvent,
         rendered_workbench: Option<WorkbenchInput>,
-        rendered_consent: Option<iris_api::v2::Id>,
+        rendered_consent: Option<&plugin_runtime::ConsentInput>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if matches!(event.keystroke.key.as_str(), "enter" | "escape")
-            && (self.plugins().active_consent_id() != rendered_consent
+            && (self.consent_input().as_ref() != rendered_consent
                 || self.workbench_input() != rendered_workbench)
         {
             self.pending_key_action = None;
@@ -553,9 +553,9 @@ impl WindowShell {
                 return;
             }
             match top {
-                Some(ActiveOverlayLayer::HostConsent) => {
-                    // Routed to `approve_host_consent` in `handle_root_key_down` while
-                    // suppressing lower `TrustedWorkbenchModal` / `WorkbenchEntryMenu`.
+                // Destructive replacements require the explicit danger action.
+                Some(ActiveOverlayLayer::HostConsent) if self.consent_deletes_data() => {
+                    cx.stop_propagation();
                 }
                 Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
                     if let Some(kind) = self.trusted_modals.top_kind() {
@@ -2748,7 +2748,7 @@ impl Render for IrisWindow {
             m.settings().single_window,
         );
 
-        let rendered_consent = m.plugins().active_consent_id();
+        let rendered_consent = m.consent_input();
         let rendered_workbench = m.workbench_input();
         let root = div()
             .id("root")
@@ -2766,7 +2766,7 @@ impl Render for IrisWindow {
                 this.handle_root_capture_key_down(
                     ev,
                     rendered_workbench,
-                    rendered_consent,
+                    rendered_consent.as_ref(),
                     window,
                     cx,
                 )

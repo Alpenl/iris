@@ -437,38 +437,9 @@ impl WindowShell {
                 digest,
                 dep,
             } => {
-                if let Some(window) = window.as_deref_mut() {
-                    let loc = self.ui_locale();
-                    let prompt = window.prompt(
-                        gpui::PromptLevel::Info,
-                        loc.pick(
-                            "查看并安装或启用配套插件？本次内容不会重发。",
-                            "Review and install or enable this plugin? Text will not be resent.",
-                        ),
-                        Some(&format!(
-                            "{sender} → {} ({})",
-                            dep.id,
-                            dep.github_spec.as_deref().unwrap_or_default()
-                        )),
-                        &[
-                            gpui::PromptButton::cancel(loc.pick("取消", "Cancel")),
-                            gpui::PromptButton::new(loc.pick("继续", "Continue")),
-                        ],
-                        cx,
-                    );
-                    cx.spawn(async move |weak, cx| {
-                        if prompt.await.ok() == Some(1) {
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.plugins().plugin_identity(&sender)
-                                    == Some((installation.as_str(), digest))
-                                {
-                                    this.process_dependency(*dep, cx);
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
+                self.request_companion(Some((&sender, &installation, digest)), dep, cx);
+                flags.focus_reconcile = true;
+                flags.dirty = true;
             }
             PluginSideEffect::ConfirmDelivery {
                 id,
@@ -477,50 +448,16 @@ impl WindowShell {
                 contract,
                 bytes,
             } => {
-                let loc = self.ui_locale();
-                let title = if receiver.is_none() {
-                    loc.pick(
-                        "允许本次追加文本到通用笔记？",
-                        "Append this text to general notes once?",
-                    )
-                } else {
-                    loc.pick(
-                        "允许这两个插件在本窗口传送文本？",
-                        "Allow text delivery between these plugins in this window?",
-                    )
-                };
-                let receiver = receiver
-                    .as_deref()
-                    .unwrap_or(loc.pick("本体通用笔记", "Iris general notes"));
-                let prompt = window.as_deref_mut().map(|window| {
-                    window.prompt(
-                        gpui::PromptLevel::Warning,
-                        title,
-                        Some(&format!(
-                            "{sender} → {receiver}\n{contract} · UTF-8 · {bytes} B"
-                        )),
-                        &[
-                            gpui::PromptButton::cancel(loc.pick("拒绝", "Deny")),
-                            gpui::PromptButton::new(loc.pick("允许", "Allow")),
-                        ],
-                        cx,
-                    )
-                });
-                cx.spawn(async move |weak, cx| {
-                    let approved = match prompt {
-                        Some(p) => p.await.ok() == Some(1),
-                        None => false,
-                    };
-                    let _ = weak.update(cx, |this, cx| {
-                        let out = this.app.plugins_mut().confirm_delivery(
-                            id,
-                            approved,
-                            Self::append_general_note,
-                        );
-                        this.apply_plugin_outcome(out, None, cx);
-                    });
-                })
-                .detach();
+                self.request_delivery_approval(
+                    id,
+                    &sender,
+                    receiver.as_deref(),
+                    contract,
+                    bytes,
+                    cx,
+                );
+                flags.focus_reconcile = true;
+                flags.dirty = true;
             }
             PluginSideEffect::DeliveryTimeout(id) => {
                 let timer = cx.background_executor().timer(Duration::from_secs(15));
@@ -720,19 +657,12 @@ impl WindowShell {
                 if self.app.playback().pending_automation_id(key) != Some(request) {
                     return;
                 }
-                let notice = iris_app::i18n::automation_conflict_notice(
-                    self.ui_locale(),
-                    key,
-                    &active_owner,
-                    &challenger,
-                );
                 self.trusted_modals.push(TrustedModal::AutomationConflict {
                     key,
                     request,
                     active_owner,
                     challenger,
                 });
-                self.show_toast(notice, cx);
                 flags.focus_reconcile = true;
                 flags.dirty = true;
             }
@@ -886,6 +816,11 @@ impl WindowShell {
         mut flags: PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
+        if self.prune_stale_transfer() {
+            flags.focus_reconcile = true;
+            flags.dirty = true;
+            self.schedule_next_dependency(cx);
+        }
         self.plugin_ui
             .browse_timeouts
             .retain(|id, _| self.app.plugins().is_browse_pending(*id));
@@ -1101,6 +1036,9 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_host_consent() {
+            return;
+        }
         let text_inputs = &self.text_inputs;
         if !self
             .plugins()
@@ -1361,7 +1299,9 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.trusted_modals.top(), Some(TrustedModal::AutomationConflict {key: k,request:r,..}) if *k==key && *r==request)
+        if self.has_host_consent()
+            || self.app.playback().pending_automation_id(key) != Some(request)
+            || !matches!(self.trusted_modals.top(), Some(TrustedModal::AutomationConflict {key: k,request:r,active_owner,challenger}) if *k==key && *r==request && (&winner==active_owner || &winner==challenger))
         {
             return;
         }
@@ -1510,11 +1450,13 @@ impl WindowShell {
     }
 
     pub(super) fn schedule_next_dependency(&self, cx: &mut Context<Self>) {
-        if self.plugins().dependency_ready() {
+        if !self.has_host_consent() && self.plugins().dependency_ready() {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if let Some(dep) = this.app.plugins_mut().next_dependency() {
+                    if !this.has_host_consent()
+                        && let Some(dep) = this.app.plugins_mut().next_dependency()
+                    {
                         this.process_dependency(dep, cx);
                     }
                 });
@@ -1527,14 +1469,18 @@ impl WindowShell {
         dep: iris_api::v2::PluginDependency,
         cx: &mut Context<Self>,
     ) {
-        let info = self.plugins().list().iter().find(|i| i.id == dep.id);
-        match iris_app::dependency_status(&dep, info) {
-            iris_app::DependencyStatus::Disabled => {
-                self.toggle_plugin_enabled(&dep.id, true, cx);
-                return;
+        use super::plugin_runtime::transfer::CompanionAction;
+        if self.has_host_consent() || self.plugins().is_safe_mode() {
+            return;
+        }
+        match CompanionAction::current(self.plugins(), &dep) {
+            Some(CompanionAction::Enable) => {
+                self.request_companion(None, Box::new(dep), cx);
+                if self.has_host_consent() {
+                    return;
+                }
             }
-            iris_app::DependencyStatus::Missing
-            | iris_app::DependencyStatus::Outdated { pinned: false } => {
+            Some(CompanionAction::Install | CompanionAction::Update) => {
                 match self.app.plugins_mut().download_dependency(dep) {
                     Ok(out) => {
                         let wid = self.window_id;
