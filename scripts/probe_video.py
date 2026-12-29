@@ -37,7 +37,7 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
     rows = [row.removeprefix("iris-probe: ") for row in output.splitlines()
             if row.startswith("iris-probe: ") and not row.startswith("iris-probe: tick ")]
     outputs = [row for row in rows if row.startswith("output ")]
-    if mode is None:
+    if mode is None or mode == "release":
         if outputs not in (["output iosurface"] * 2, ["output software"] * 2):
             raise RuntimeError("unexpected or inconsistent video backend")
     elif mode == "loss":
@@ -51,7 +51,12 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
                 "ended progress 100", "AX replayed once"]
     if mode == "loss":
         expected.append("injected surface loss")
-    expected += ["reopened", "orientation", outputs[1], "delayed release", "shutdown finished"]
+    elif mode == "release":
+        expected.append("injected release failure")
+    expected += ["reopened", "orientation", outputs[1]]
+    if mode == "release":
+        expected.append("AX release pending")
+    expected += ["delayed release", "shutdown finished"]
     if len(rows) != len(expected):
         raise RuntimeError("missing or duplicated window evidence")
     for name, row in zip(expected, rows, strict=True):
@@ -87,7 +92,7 @@ def run(binary: Path, mode: str | None = None) -> None:
         make_clip(clip)
         env = {key: os.environ[key] for key in ("LANG", "PATH", "LC_ALL", "SHELL", "USER") if key in os.environ}
         env.update(TMPDIR=str(home) + "/", HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
-        if mode in ("software", "loss"):
+        if mode in ("software", "loss", "release"):
             env["IRIS_PROBE_OUTPUT"] = mode
         started = time.monotonic()
         result = subprocess.run([binary, "--probe-video", clip], cwd=home, env=env, capture_output=True,
@@ -110,6 +115,8 @@ if __name__ == "__main__":
                        help="Detach the native endpoint before playback and verify both software frames")
     modes.add_argument("--simulate-surface-loss", dest="mode", action="store_const", const="loss",
                        help="Inject a lost endpoint after playback and reopen in software")
+    modes.add_argument("--simulate-release-error", dest="mode", action="store_const", const="release",
+                       help="Report one failed cleanup and verify a subsequent open can proceed")
     args = parser.parse_args()
     try:
         run(args.bin, args.mode)

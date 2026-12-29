@@ -175,9 +175,22 @@ impl Desktop {
         }
         self.retire(cx);
         let pending = self.retiring.clone();
-        // Do the potentially slow join before GPUI starts its quit timeout.
-        cx.spawn_in(window, async move |_, cx| {
-            if let Some(work) = pending {
+        let slow = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(2));
+        // Never detach a live renderer to satisfy the framework's quit timer.
+        // Make a long wait visible without blocking the input thread.
+        cx.spawn_in(window, async move |view, cx| {
+            if let Some(work) = pending
+                && let futures::future::Either::Right((_, work)) =
+                    futures::future::select(work, slow).await
+            {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.jump = None;
+                    view.video.clear(window);
+                    view.message = Some("正在等待媒体资源释放，完成后将自动关闭");
+                    cx.notify();
+                });
                 let _ = work.await;
             }
             let _ = cx.update(|window, _| window.remove_window());
@@ -186,7 +199,7 @@ impl Desktop {
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing {
+        if self.choosing || self.player.phase() == iris_app::Phase::Closed {
             return;
         }
         self.choosing = true;
@@ -246,10 +259,14 @@ impl Desktop {
                     if !view.player.is_current(id) {
                         return;
                     }
-                    if retired.is_err() {
-                        return view.failed(id, window, cx);
-                    }
+                    // A completed join failure belongs to this request only.
+                    // Leave a clean slate for a later explicit retry.
                     view.retiring = None;
+                    if retired.is_err() {
+                        view.failed(id, window, cx);
+                        view.message = Some("上一个播放会话未正常结束，请重新打开文件");
+                        return;
+                    }
                     view.attach(request, window, cx);
                 });
             })
@@ -280,9 +297,16 @@ impl Desktop {
                             .update_in(cx, |view, window, cx| view.receive(id, window, cx))
                             .is_err()
                         {
-                            break;
+                            return;
                         }
                     }
+                    // A worker that unexpectedly drops its notifier must
+                    // not leave the window stuck in Opening or Playing.
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        if view.media.as_ref().is_some_and(|media| media.id() == id) {
+                            view.failed(id, window, cx);
+                        }
+                    });
                 })
                 .detach();
             }

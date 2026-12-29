@@ -31,7 +31,11 @@ class VideoProbeTests(unittest.TestCase):
         probe_video.validate(0, good, "", root, "iosurface")
         probe_video.validate(0, software, "", root, "software")
         probe_video.validate(0, loss, "", root, "loss")
-        for log, mode in [(good, "software"), (software, "iosurface"), (good, "loss"),
+        release = sample(*rows[:split], "injected release failure", *rows[split:-2],
+                         "AX release pending", *rows[-2:])
+        probe_video.validate(0, release, "", root, "release")
+        for log, mode in [(good, "software"), (software, "iosurface"), (good, "loss"), (good, "release"),
+                          (release, None), (loss, "release"), (release, "loss"),
                           (good.replace("iosurface", "unknown"), None), (loss, None),
                           (good.replace("iosurface", "software", 1), "iosurface"),
                           (loss.replace("output software", "output iosurface"), "loss")]:

@@ -171,7 +171,9 @@ impl Desktop {
             .role(Role::Slider)
             .accessibility_id(id)
             .aria_label(label)
-            .aria_value(description)
+            // AccessKit on macOS gives string values precedence over numbers.
+            // Keep the human-readable clock without hiding AXValue's range.
+            .aria_description(description)
             .aria_numeric_value(value)
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(max)
@@ -367,6 +369,7 @@ impl Render for Desktop {
                 v.child(
                     div()
                         .id("media-status")
+                        .accessibility_id("media-status")
                         .when(active, |el| {
                             el.absolute()
                                 .top(px(12.))
@@ -436,6 +439,7 @@ impl Render for Desktop {
                 v.child(
                     div()
                         .id("audio-track")
+                        .accessibility_id("audio-track")
                         .role(Role::Status)
                         .aria_label(label.clone())
                         .text_color(rgb(SECONDARY))
@@ -447,6 +451,7 @@ impl Render for Desktop {
                 v.child(
                     div()
                         .id("playback-rate")
+                        .accessibility_id("playback-rate")
                         .role(Role::Status)
                         .aria_label(format!("播放速度 {speed}"))
                         .text_color(rgb(SECONDARY))

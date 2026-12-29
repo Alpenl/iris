@@ -27,24 +27,25 @@ pub(crate) fn inspect(
     expected: &str,
     label: Option<&str>,
 ) -> Result<bool, &'static str> {
-    query(window, expected, "AXButton", false, label)
+    query(window, expected, "AXButton", false, label, None)
 }
 
 /// A true result means AX accepted the press. Verify its effect separately and never retry it.
 pub(crate) fn press(window: &Window, expected: &str) -> Result<bool, &'static str> {
-    query(window, expected, "AXButton", true, None)
+    query(window, expected, "AXButton", true, None, None)
 }
 
 pub(crate) fn input(window: &Window) -> Result<bool, &'static str> {
-    query(window, "seek-field", "AXTextField", false, None)
+    query(window, "seek-field", "AXTextField", false, None, None)
 }
 
-fn query(
+pub(crate) fn query(
     window: &Window,
     expected: &str,
     expected_role: &str,
     activate: bool,
     label: Option<&str>,
+    percent: Option<u8>,
 ) -> Result<bool, &'static str> {
     if expected.trim().is_empty() || !window.is_a11y_enabled() {
         return Err("AX probe needs a control identifier and an accessible window");
@@ -111,6 +112,34 @@ fn query(
             !s.trim().is_empty() && label.is_none_or(|name| s == name)
         }) {
             return Err("native control missing or unexpected accessible name");
+        }
+        if let Some(percent) = percent {
+            if expected_role != "AXSlider" {
+                return Err("expected a slider");
+            }
+            let value: *mut Object = msg_send![button, accessibilityValue];
+            let low: *mut Object = msg_send![button, accessibilityMinValue];
+            let high: *mut Object = msg_send![button, accessibilityMaxValue];
+            let number = |obj: *mut Object| -> Result<f64, &'static str> {
+                if obj.is_null() {
+                    return Err("missing AX slider value");
+                }
+                let numeric: BOOL = msg_send![obj, isKindOfClass:class!(NSNumber)];
+                if numeric == NO {
+                    return Err("missing AX slider number");
+                }
+                let number: f64 = msg_send![obj, doubleValue];
+                if !number.is_finite() {
+                    return Err("non-finite AX slider number");
+                }
+                Ok(number)
+            };
+            let (value, low, high) = (number(value)?, number(low)?, number(high)?);
+            if high <= low
+                || ((value - low) * 100. / (high - low) - f64::from(percent)).abs() > 0.0001
+            {
+                return Err("incorrect AX slider progress");
+            }
         }
         if activate {
             let enabled: BOOL = msg_send![button, isAccessibilityEnabled];

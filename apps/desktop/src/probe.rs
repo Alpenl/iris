@@ -52,6 +52,7 @@ enum Stage {
     Paused(Duration, Instant),
     Volume,
     Audio(Duration),
+    AudioStatus,
     Overlay,
     Input(u32),
     Blue,
@@ -64,6 +65,7 @@ enum Stage {
     ReplayButton,
     Replaying,
     Lost,
+    ReleaseFailed,
     Restarted,
 }
 
@@ -82,7 +84,37 @@ impl Probe {
         window.on_next_frame(move |window, cx| match self.advance(window, cx) {
             Ok(false) => self.schedule(window),
             Ok(true) => self.root.update(cx, |view, cx| {
-                let delay = cx.background_executor().timer(Duration::from_millis(325));
+                let delay_ms = if simulate("release") {
+                    let inspect = cx.background_executor().timer(Duration::from_millis(2400));
+                    cx.spawn_in(window, async move |view, cx| {
+                        inspect.await;
+                        let _ = view.update_in(cx, |view, window, _| {
+                            if view.player.phase() == Phase::Closed
+                                && !view.video.has_frame()
+                                && macos_probe::query(
+                                    window,
+                                    "media-status",
+                                    "AXGroup",
+                                    false,
+                                    Some("正在等待媒体资源释放，完成后将自动关闭"),
+                                    None,
+                                )
+                                .is_ok_and(|found| found)
+                            {
+                                println!("iris-probe: AX release pending");
+                            } else {
+                                eprintln!("iris-probe failed: missing slow shutdown status");
+                            }
+                        });
+                    })
+                    .detach();
+                    3200
+                } else {
+                    325
+                };
+                let delay = cx
+                    .background_executor()
+                    .timer(Duration::from_millis(delay_ms));
                 let previous = view.retiring.take();
                 view.retiring = Some(
                     cx.background_executor()
@@ -152,7 +184,7 @@ impl Probe {
                 window.is_a11y_active()
             );
         }
-        if phase == Phase::Failed && !matches!(self.stage, Stage::Lost) {
+        if phase == Phase::Failed && !matches!(self.stage, Stage::Lost | Stage::ReleaseFailed) {
             return Err("media load failed");
         }
         if Instant::now() >= self.deadline {
@@ -221,6 +253,31 @@ impl Probe {
             {
                 if phase != Phase::Paused || view.toggles != 1 {
                     return Err("switching audio changed the play state");
+                }
+                window.refresh();
+                self.stage = Stage::AudioStatus;
+            }
+            Stage::AudioStatus => {
+                if !macos_probe::query(
+                    window,
+                    "audio-track",
+                    "AXGroup",
+                    false,
+                    Some("音轨 2/2"),
+                    None,
+                )? || !macos_probe::query(
+                    window,
+                    "playback-rate",
+                    "AXGroup",
+                    false,
+                    Some("播放速度 1.10×"),
+                    None,
+                )? {
+                    return Err("missing native transport status");
+                }
+                if !macos_probe::query(window, "volume", "AXSlider", false, Some("音量"), Some(37))?
+                {
+                    return Err("native volume missing");
                 }
                 println!("iris-probe: audio 2/2 speed 110 seek +5");
                 let focus = view.toggle_focus.clone();
@@ -370,6 +427,16 @@ impl Probe {
             }
             Stage::ReplayButton if macos_probe::inspect(window, "transport", Some("重新播放"))? =>
             {
+                if !macos_probe::query(
+                    window,
+                    "position",
+                    "AXSlider",
+                    false,
+                    Some("播放进度"),
+                    Some(100),
+                )? {
+                    return Err("native position missing");
+                }
                 println!("iris-probe: ended progress 100");
                 if !macos_probe::press(window, "transport")? {
                     return Err("replay action not delivered");
@@ -391,6 +458,18 @@ impl Probe {
                     self.root
                         .update(cx, |view, _| view.video.disable_surface(window));
                     self.stage = Stage::Lost;
+                } else if simulate("release") {
+                    // Also join the real player. The injected prior task only
+                    // changes the completed result, never the cleanup itself.
+                    self.root.update(cx, |view, cx| {
+                        view.retiring = Some(
+                            cx.background_executor()
+                                .spawn(async { Err(iris_media::Error::Worker) })
+                                .shared(),
+                        );
+                    });
+                    self.reopen(window, cx)?;
+                    self.stage = Stage::ReleaseFailed;
                 } else {
                     self.reopen(window, cx)?;
                 }
@@ -400,6 +479,13 @@ impl Probe {
                     return Err("lost surface did not retire playback and return focus");
                 }
                 println!("iris-probe: injected surface loss");
+                self.reopen(window, cx)?;
+            }
+            Stage::ReleaseFailed if phase == Phase::Failed => {
+                if view.video.has_frame() || !view.open_focus.is_focused(window) {
+                    return Err("failed cleanup kept stale video or focus");
+                }
+                println!("iris-probe: injected release failure");
                 self.reopen(window, cx)?;
             }
             Stage::Restarted
