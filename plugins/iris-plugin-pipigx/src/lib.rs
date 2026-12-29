@@ -301,6 +301,121 @@ impl Plugin {
         )
     }
 
+    fn begin_feed_browse<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        direction: &str,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        if state.crypto.is_none() {
+            state.crypto = Some(crypto::CryptoSession::new(host)?);
+        }
+        if state.guest.is_none() {
+            let identity = feed::random_uuid_and_did(host)?;
+            let body = feed::guest_request_body(&identity, feed::timestamp_ms());
+            return Self::begin_encrypted_http(
+                host,
+                state,
+                request_id,
+                &format!("{}/account/register_guest", feed::API_BASE),
+                body,
+                PendingKind::GuestRegister { identity },
+                0,
+            );
+        }
+        Self::begin_recommend_feed(host, state, request_id, direction)
+    }
+
+    fn begin_recommend_feed<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        direction: &str,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        if state.crypto.is_none() {
+            state.crypto = Some(crypto::CryptoSession::new(host)?);
+        }
+        if state.feed_session_id.is_none() {
+            state.feed_session_id = Some(feed::random_uuid(host)?);
+        }
+        let guest = state.guest.as_ref().ok_or(ErrorCode::BadState)?.clone();
+        let session_id = state.feed_session_id.as_deref().ok_or(ErrorCode::BadState)?;
+        let body = feed::recommend_request_body(
+            &guest,
+            session_id,
+            direction,
+            feed::timestamp_ms(),
+        );
+        Self::begin_encrypted_http(
+            host,
+            state,
+            request_id,
+            &format!("{}/index/recommend", feed::API_BASE),
+            body,
+            PendingKind::RecommendFeed {
+                direction: direction.to_owned(),
+            },
+            guest.mid,
+        )
+    }
+
+    fn begin_encrypted_http<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        request_id: Id,
+        url: &str,
+        body: String,
+        kind: PendingKind,
+        mid: u64,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let encrypted = state
+            .crypto
+            .as_ref()
+            .ok_or(ErrorCode::BadState)?
+            .encode_request(host, body.as_bytes())?;
+        let signature = state
+            .crypto
+            .as_ref()
+            .ok_or(ErrorCode::BadState)?
+            .sign_request(url, &encrypted);
+        let protocol = state
+            .crypto
+            .as_ref()
+            .ok_or(ErrorCode::BadState)?
+            .protocol_header()
+            .to_owned();
+        let body_blob = host.blob(&encrypted)?;
+        let submit = host.submit(&Task::HttpStart {
+            method: "POST".into(),
+            url: format!("{url}?sign={signature}"),
+            headers: vec![
+                ("Content-Type".into(), "application/xcp".into()),
+                ("Request-Type".into(), "text/json".into()),
+                ("X-Xc-Proto-Req".into(), protocol),
+                ("X-Xc-Agent".into(), "av=2.99.425,dt=0".into()),
+                ("ZYP".into(), format!("mid={mid}")),
+                ("User-Agent".into(), feed::USER_AGENT.into()),
+                ("Accept".into(), "application/json, text/plain, */*".into()),
+                ("Accept-Encoding".into(), "identity".into()),
+            ],
+            body_handle: Some(body_blob),
+            stream_body: false,
+            follow_redirects: true,
+            timeout_ms: Some(30_000),
+            origin_grant: None,
+        });
+        host.close(body_blob);
+        let operation_id = submit?;
+        state.pending.insert(operation_id, PendingRequest {
+            request_id,
+            kind,
+            stream: None,
+            body: Vec::new(),
+            response_headers: Vec::new(),
+        });
+        Ok(Vec::new())
+    }
+
     fn begin_http<H: Host>(
         host: &mut H,
         state: &mut WindowState,
@@ -335,6 +450,7 @@ impl Plugin {
             kind,
             stream: None,
             body: Vec::new(),
+            response_headers: Vec::new(),
         });
         Ok(Vec::new())
     }
