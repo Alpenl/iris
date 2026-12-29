@@ -10,6 +10,49 @@ fn fixture(name: &str) -> PathBuf {
         .unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn preview_links_keep_the_album_path_and_reject_a_replaced_source() {
+    use iris_core::photo::transfer::LocalPhoto;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("iris-preview-links-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let live = AtomicBool::new(false);
+    for (name, alias, size) in [
+        ("right.dng", "portrait.DNG", (256, 384)),
+        ("plain.jxl", "picture.JXL", (192, 128)),
+    ] {
+        let link = dir.join(alias);
+        symlink(fixture(name), &link).unwrap();
+        let version = FileVersion::read(&link).unwrap();
+        assert!(LocalPhoto::capture(link.clone(), Some(&version)).is_err());
+        let (_, info) = decode(&link, &version, &live).unwrap();
+        assert_eq!(info.display(), size);
+        assert!(thumbnail(&link, 48).is_some());
+        fs::remove_file(&link).unwrap();
+        if name == "plain.jxl" {
+            symlink(fixture("alpha.jxl"), &link).unwrap();
+            assert!(decode(&link, &version, &live).is_none());
+            let alpha = FileVersion::read(&link).unwrap();
+            let (image, _) = decode(&link, &alpha, &live).unwrap();
+            assert_eq!(image.get_pixel(144, 96)[3], 0);
+            fs::remove_file(&link).unwrap();
+
+            // Matching bytes do not authorize the wrong decoder.
+            let other = dir.join("other.dng");
+            fs::copy(fixture(name), &other).unwrap();
+            symlink("other.dng", &link).unwrap();
+            let wrong = FileVersion::read(&link).unwrap();
+            assert!(wrong.open_for_decode(&link).is_err());
+            fs::remove_file(&link).unwrap();
+            fs::remove_file(other).unwrap();
+        }
+    }
+    fs::remove_dir(dir).unwrap();
+}
+
 #[test]
 fn jpeg_xl_renders_real_quadrants_and_straight_alpha() {
     for (name, alpha) in [("plain.jxl", false), ("alpha.jxl", true)] {

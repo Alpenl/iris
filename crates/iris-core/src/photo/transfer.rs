@@ -10,17 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::NamedTempFile;
 
 use super::FileVersion;
-use crate::library::{self, Kind};
+use super::version::{changed, open_photo};
 
 /// A local file and the version the user chose. No handle is held across the
 /// folder picker, even when thousands of files are selected.
 pub struct LocalPhoto {
     path: PathBuf,
     version: FileVersion,
-}
-
-fn changed() -> io::Error {
-    io::Error::other("photo or destination changed")
 }
 
 fn check(cancelled: &AtomicBool) -> io::Result<()> {
@@ -30,50 +26,9 @@ fn check(cancelled: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-fn open_photo(path: &Path) -> io::Result<(File, FileVersion)> {
-    if !path.is_absolute()
-        || library::kind_of(path) != Some(Kind::Photo)
-        || library::is_slow_network_path(path)
-    {
-        return Err(changed());
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Do not follow a replacement link or block opening a substituted FIFO.
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        opts.share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(changed());
-        }
-    }
-    let version = FileVersion::from_file(&file, &meta).ok_or_else(changed)?;
-    Ok((file, version))
-}
-
 impl LocalPhoto {
     pub fn capture(path: PathBuf, expected: Option<&FileVersion>) -> io::Result<Self> {
-        let (_, version) = open_photo(&path)?;
-        if expected.is_some_and(|expected| *expected != version) {
-            return Err(changed());
-        }
+        let (_, version) = open_photo(&path, expected)?;
         Ok(Self { path, version })
     }
 
@@ -82,11 +37,7 @@ impl LocalPhoto {
     }
 
     pub fn open(&self) -> io::Result<File> {
-        let (file, version) = open_photo(&self.path)?;
-        if self.version != version {
-            return Err(changed());
-        }
-        Ok(file)
+        open_photo(&self.path, Some(&self.version)).map(|(file, _)| file)
     }
 
     /// Output bytes have already been encoded without the source metadata.

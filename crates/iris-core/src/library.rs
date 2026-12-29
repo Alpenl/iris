@@ -63,7 +63,7 @@ pub const PHOTO_EXT: &[&str] = &[
 ];
 /// Only the local photo pipeline can verify and present these formats.
 /// Do not advertise them to a streaming plugin backed by mpv.
-pub(crate) const LOCAL_PREVIEW_EXT: &[&str] = &["dng", "cr2", "nef", "arw", "jxl"];
+const LOCAL_PREVIEW_EXT: &[&str] = &["dng", "cr2", "nef", "arw", "jxl"];
 pub const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "aiff", "wma",
 ];
@@ -151,6 +151,33 @@ pub fn is_archive(path: &Path) -> bool {
 
 pub fn kind_of(path: &Path) -> Option<Kind> {
     kind_of_ext_bytes(path.extension()?.as_encoded_bytes())
+}
+
+/// These local formats require a verified image preview. Extension matching
+/// alone never authorizes a decoder or a native presentation.
+pub fn is_preview_format(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            LOCAL_PREVIEW_EXT
+                .iter()
+                .any(|k| ext.eq_ignore_ascii_case(k))
+        })
+}
+
+/// Ordinary photos are sniffed from their bytes. For mandatory previews and
+/// mpv's extension-specific demuxer options, keep the target's suffix.
+pub(crate) fn same_media_decoder(input: &Path, target: &Path) -> bool {
+    let Some(kind) = kind_of(input) else {
+        return false;
+    };
+    if kind == Kind::Photo && !is_preview_format(input) {
+        return kind_of(target) == Some(Kind::Photo) && !is_preview_format(target);
+    }
+    input
+        .extension()
+        .zip(target.extension())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// Returns the media kind implied by the URL path, or `None` when the final

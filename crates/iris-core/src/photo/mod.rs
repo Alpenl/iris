@@ -16,6 +16,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::OrientationTransform;
+pub use crate::library::is_preview_format;
 pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
 pub use sparse::{
@@ -24,18 +25,6 @@ pub use sparse::{
 pub use version::FileVersion;
 
 use containers::{ColourTag, Header, PhotoFormat, ProbeGoal, detect_photo_format};
-
-/// These local formats require a verified image preview. Extension matching
-/// alone never authorizes a decoder or a native presentation.
-pub fn is_preview_format(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            crate::library::LOCAL_PREVIEW_EXT
-                .iter()
-                .any(|k| ext.eq_ignore_ascii_case(k))
-        })
-}
 
 /// Longest side handed to mpv's GPU renderer, including at actual size.
 pub(crate) const MAX_SIDE: u32 = 8192;

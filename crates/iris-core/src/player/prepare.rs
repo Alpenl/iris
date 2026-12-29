@@ -351,27 +351,12 @@ impl Prepared {
     }
 }
 
-/// Ordinary photos are sniffed from their bytes. For mandatory previews and
-/// mpv's extension-specific demuxer options, keep the target's suffix.
-fn same_media_decoder(input: &Path, target: &Path) -> bool {
-    let Some(kind) = library::kind_of(input) else {
-        return false;
-    };
-    if kind == Kind::Photo && !photo::is_preview_format(input) {
-        return library::kind_of(target) == Some(Kind::Photo) && !photo::is_preview_format(target);
-    }
-    input
-        .extension()
-        .zip(target.extension())
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-
 /// Use the directory entry as the media identity, just like a folder scan.
 /// Keep resolving the parent (e.g. macOS /var), directories and archives.
 pub fn resolve_media_path(input: &Path) -> PathBuf {
     let resolved = library::safe_resolve_path(input);
     if input != resolved
-        && same_media_decoder(input, &resolved)
+        && library::same_media_decoder(input, &resolved)
         && !library::is_slow_network_path(input)
         && !library::is_slow_network_path(&resolved)
         && input.is_symlink()

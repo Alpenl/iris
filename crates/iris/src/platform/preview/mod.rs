@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::RenderImage;
 use image::{DynamicImage, RgbaImage};
 use iris_core::geometry::OrientationTransform;
-use iris_core::photo::{FileVersion, icc::classify_icc, transfer::LocalPhoto};
+use iris_core::photo::{FileVersion, icc::classify_icc};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
@@ -69,11 +69,10 @@ fn decode(
     version: &FileVersion,
     cancelled: &AtomicBool,
 ) -> Option<(RgbaImage, PreviewInfo)> {
-    let local = LocalPhoto::capture(path.to_owned(), Some(version)).ok()?;
-    let mut file = local.open().ok()?;
     if cancelled.load(Ordering::Acquire) {
         return None;
     }
+    let mut file = version.open_for_decode(path).ok()?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let result = if ext == "jxl" {
         jxl::decode(&mut file, cancelled)?
