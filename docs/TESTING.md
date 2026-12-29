@@ -37,7 +37,7 @@ python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linu
 python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-wayland
 ```
 
-[跨平台驱动](../scripts/probe_native_window.py)用本地 Y4M 和可见 GPUI 窗口核对实际图形后端、提交给窗口的红蓝帧、键盘、焦点与清理。CI 的 `--weston` 只用于独立的嵌套 Wayland 会话。缓冲区、虚拟显示、系统合成结果、硬件和真实辅助设备分列。
+[跨平台驱动](../scripts/probe_native_window.py)用本地 Y4M 和可见 GPUI 窗口核对实际图形后端、提交给窗口的红蓝帧、键盘、焦点与清理。CI 的 `--weston` 只用于独立的嵌套 Wayland 会话。Xvfb 日志随对应会话输出。Linux 自定义 `MPV_LIB_DIR` 时使用单一绝对目录，驱动仅给播放器及其 `ldd` 检查设置该库路径。核对实际解析的文件和该目录的 `libmpv.so` 是同一文件，拒绝缺库、误用系统库和拼接搜索路径。缓冲区、虚拟显示、系统合成结果、硬件和真实辅助设备分列。
 
 **M0-6a 插件 UI**
 

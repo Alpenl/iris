@@ -312,11 +312,11 @@ jobs:
         run: cargo build --locked -p iris --features iris/devtools
       - name: Verify X11 window, frames and keyboard in a private X server
         run: |
-          xvfb-run -a -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
+          xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
             python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-x11
       - name: Verify Wayland window, frames and keyboard on a separate nested Weston
         run: |
-          xvfb-run -a -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
+          xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
             python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-wayland --weston
   # Preserve job IDs for dependencies. New display names cannot satisfy the
   # legacy release gate. M5 must establish its own desktop acceptance matrix.

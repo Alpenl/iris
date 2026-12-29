@@ -119,6 +119,38 @@ class NativeWindowTests(unittest.TestCase):
         with patch.object(probe_native_window.sys, "platform", "darwin"), self.assertRaises(RuntimeError):
             probe_native_window.run(Path("missing"), "linux-x11", False)
 
+    def test_linux_probe_uses_only_the_verified_sdk_for_its_player(self):
+        choose = probe_native_window.linux_player_environment
+        env = {"PATH": "/usr/bin", "DISPLAY": ":99"}
+        self.assertEqual(choose(self.root, env, None), env)
+        lib = self.root / "test sdk"
+        lib.mkdir()
+        selected = lib / "libmpv.so"
+        selected.touch()
+        other = (self.root / "libmpv.so.2")
+        other.touch()
+        for override in ("relative", str(lib) + ":/tmp", str(lib) + ";/tmp", str(self.root)):
+            with self.subTest(override=override), self.assertRaises(RuntimeError):
+                choose(self.root, env, override)
+        with patch.object(probe_native_window.subprocess, "run") as ldd:
+            report = ldd.return_value
+            report.returncode = 0
+            report.stdout = f"\tlibmpv.so.2 => {selected} (0x7890)\n"
+            player = choose(self.root, env, str(lib))
+            self.assertEqual(player["LD_LIBRARY_PATH"], str(lib.resolve()))
+            self.assertNotIn("LD_LIBRARY_PATH", env)
+            self.assertEqual(ldd.call_args.kwargs["env"]["LD_LIBRARY_PATH"], str(lib.resolve()))
+            for code, text in [
+                (0, ""), (0, "libmpv.so.2 => not found"),
+                (0, f"libmpv.so.2 => {other} (0x1234)"),
+                (0, report.stdout + "libfoo.so.1 => not found\n"),
+                (1, report.stdout),
+            ]:
+                report.returncode, report.stdout = code, text
+                with self.assertRaises(RuntimeError) as error:
+                    choose(self.root, env, str(lib))
+                self.assertNotIn(str(lib), str(error.exception))
+
     def test_fixture_keeps_exactly_one_red_and_one_blue_interval(self):
         path = self.root / "plate.y4m"
         probe_native_window.write_clip(path)
@@ -160,6 +192,7 @@ class NativeWindowTests(unittest.TestCase):
                       "cargo build --locked -p iris --features iris/devtools", "scripts/probe_native_window.py",
                       "--session linux-wayland --weston", "--session linux-x11"):
             self.assertIn(token, linux)
+        self.assertEqual(linux.count("xvfb-run -a -e /dev/stderr"), 2)
         self.assertNotIn("continue-on-error", linux)
         windows = pipeline.split("\n  windows:", 1)[1]
         self.assertLess(windows.index("windows_dependencies("),

@@ -45,6 +45,35 @@ def environment(session, root, inherited):
     return env
 
 
+def linux_player_environment(binary, env, override):
+    """Apply the selected development SDK only to the player and inspect its loader."""
+    if not override:
+        return env
+    def has_separator(path):
+        return any(c in part for part in path.parts[1:] for c in ":;\r\n")
+
+    folder = Path(override)
+    failure = "MPV_LIB_DIR must point to the actual, unambiguous Linux libmpv directory"
+    if not folder.is_absolute() or has_separator(folder):
+        raise RuntimeError(failure)
+    try:
+        folder = folder.resolve(strict=True)
+        library = folder / "libmpv.so"
+        if not library.is_file() or has_separator(folder):
+            raise RuntimeError(failure)
+        player = dict(env, LD_LIBRARY_PATH=str(folder))
+        report = subprocess.run(["ldd", binary], env=dict(player, LC_ALL="C"), capture_output=True,
+                                encoding=sys.getfilesystemencoding(), errors="replace", timeout=10)
+        matches = re.findall(r"^\s*libmpv\.so(?:\.\d+)* => (.+) \(0x[0-9a-fA-F]+\)\s*$",
+                             report.stdout, re.MULTILINE)
+        if (report.returncode or "=> not found" in report.stdout or len(matches) != 1
+                or not Path(matches[0]).is_absolute() or not library.samefile(matches[0])):
+            raise RuntimeError(failure)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise RuntimeError(failure) from None
+    return player
+
+
 @contextmanager
 def weston(root):
     """Run Weston nested on the CI job's Xvfb. The player only sees its Wayland socket."""
@@ -105,6 +134,8 @@ def run(binary, session, nested):
         write_clip(clip)
         with (weston(root) if nested else nullcontext(os.environ)) as inherited:
             env = environment(session, root, inherited)
+            if host == "linux":
+                env = linux_player_environment(binary, env, os.environ.get("MPV_LIB_DIR"))
             result = subprocess.run([binary, "--probe-video", clip], env=env, cwd=root, timeout=35,
                                     text=True, encoding="utf-8", errors="replace", capture_output=True)
             for line in (result.stdout + "\n" + result.stderr).splitlines():
