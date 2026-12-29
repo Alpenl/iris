@@ -119,6 +119,8 @@ iris --profile-dir "$parent" -- "$movie"
 
 [插件宿主](../crates/iris-plugin-host/src/lib.rs)测试覆盖静态登记、授权、会话、离线安装及目录。权限提示不能代替授权。普通窗口可选择离线包，核对来源、版本和权限。安装不启用或授权。固定版本、解除固定、卸载与永久撤销本版本各自确认。卸载保留归档与用户作品。桌面没有默认信任来源。可在开发资料中用独立签名样本验证安装、授权、Wasmtime 51 的 Pulley 通知预览和撤销。样本批准仅适用于本次离线演练。没有受信组件时，PDF 视图保留文件并报告当前不可用，不调用外部转换程序。
 
+在隔离环境验证[原生挑片示例](TESTING.md#离线挑片与撤权)时，需要真实 SDK 产物、临时签名和独立授权。示例通过后仍不能自动提升为随附包或社区可信发行。查看器列表目前只能核对候选，普通来源不向候选提供内容。
+
 ## M0 起的目标开发流程
 
 按[决定 0006](decisions/0006-scope-and-verification.md)，主仓长期使用 Python 3.11+ 标准库维护编排，开发者、CI 和 Agent 共用 `python3 -B scripts/dev.py`。按需调用 Rust 语义检查或契约生成器，保留单一规则实现。下表分别标明当前入口和拟议命令，实际可用项看 `--help`。
@@ -190,7 +192,7 @@ python3 -B scripts/dev.py test playback
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
 - **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；手动执行 `cargo test` 或 `cargo run` 时，先把 DLL 目录加入当前 PowerShell 的 `PATH`。SDK 分设 `lib` 和 `bin` 时须包含同级 `bin`。默认单目录可执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
-- `test playback` 从 11 个目标精确选取 [84 项无头测试](TESTING.md#m0-本地复验)，覆盖会话隔离、连续定位与逐帧、音视频解码、静图像素和混投分派。加 `--dry-run` 查看各目标和完整用例名。加 `--workspace` 从本次 Cargo 构建取得对应测试程序，选测范围相同。零命中、漏项、多出用例、程序不匹配或执行失败均返回非零。
+- `test playback` 从 13 个目标精确选取 [94 项无头测试](TESTING.md#m0-本地复验)，覆盖会话隔离、连续定位与逐帧、音视频解码、静图像素和混投分派。加 `--dry-run` 查看各目标和完整用例名。加 `--workspace` 从本次 Cargo 构建取得对应测试程序，选测范围相同。零命中、漏项、多出用例、程序不匹配或执行失败均返回非零。
 - 旧版 `test photo`、照片实窗、旧控件预览、账号、V2 宿主和旧性能采集需要[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)与对应构建。不要把旧端记录作为本分支验收。
 
 Checks 在 macOS 和 Windows 运行 `test playback --workspace` 与启动检查。Linux 的 `linux-native` 检查桌面链接、动态库和启动，并运行 `test playback`。`linux-headless` 无需桌面 SDK，分别运行 `iris-core` 和 `iris-app` 的库单测，以及 `iris-app` 的 `playback_headless`、`queue` 和 `chapters` 集成测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。

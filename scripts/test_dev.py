@@ -200,6 +200,7 @@ class Commands(unittest.TestCase):
                    "timeline::consecutive_relative_seeks_and_steps_use_real_frame_times",
                    "timeline::chapters::consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof",
                    "timeline::explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink",
+                   "worker::color::tests::streams::switching_equal_sized_tracks_and_stopping_revoke_the_previous_source",
                    "worker::transport::tests::frame_back_waits_for_both_seek_restart_and_its_own_reply",
                    "worker::transport::tests::forward_step_requires_a_pause_and_timeouts_revoke_late_replies",
                    "worker::transport::tests::a_timed_out_native_step_restores_pause_before_another_input",
@@ -234,6 +235,15 @@ class Commands(unittest.TestCase):
         geometry = ["paused_transforms_redraw_real_pixels_without_moving_the_clock"]
         decoding = ["interlaced_raw_video_keeps_the_same_paused_load_through_software_fallback",
                     "auto_deinterlace_follows_the_linked_decoder_and_preserves_the_paused_video"]
+        colors = ["decoded_source_color_follows_vui_and_does_not_invent_missing_tags"]
+        animations = ["three_formats_advance_pause_resume_and_loop_from_the_opened_bytes",
+                      "one_frame_is_a_still_even_with_loop_metadata",
+                      "finite_picture_stops_on_the_last_frame_and_toggle_replays_without_eof",
+                      "hidden_and_paused_clocks_cancel_without_reusing_their_command_or_pixels",
+                      "damaged_second_frame_retains_the_first_and_reports_interruption",
+                      "rejects_excess_frames_and_a_webp_subframe_larger_than_its_declared_surface",
+                      "gif_previous_and_background_disposals_apply_before_the_following_patch",
+                      "apng_over_and_source_modes_keep_unpremultiplied_alpha_and_offsets"]
         stills = ["replaced_png_keeps_each_loads_unpremultiplied_alpha",
                   "webp_alpha_survives_a_horizontal_exif_flip",
                   "jpeg_clockwise_exif_moves_red_to_top_and_blue_to_bottom",
@@ -258,6 +268,7 @@ class Commands(unittest.TestCase):
                   ("iris-app", "queue"): queue, ("iris-mpv", "software"): software,
                   ("iris-media", "lib"): control, ("iris-media", "playback"): media,
                   ("iris-media", "video_geometry"): geometry, ("iris-media", "video_decoding"): decoding,
+                  ("iris-media", "video_color"): colors, ("iris-media", "animated_image"): animations,
                   ("iris-media", "still_images"): stills,
                   ("iris", "startup"): startup}
         outputs = [libtest(*names) for names in groups.values()]

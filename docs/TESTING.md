@@ -9,13 +9,15 @@
 1. 从干净检出按[快速开始](DEVELOPMENT.md#当前检出的快速开始)运行，保存提交、平台与依赖版本。`scripts/test_next_workspace.py` 以错误的目标依赖、过期锁、错误来源、遗失图标及发布控制开关做反例。`apps/desktop/tests/startup.rs` 检查文件路径、旧环境、锁与目录回收。`iris-app` 验证 A→B→A 及关闭后晚到的结果。缺少任一必需用例都不能作为成功记录。
 2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
 3. 在有 `sandbox-exec` 的 macOS、支持隔离的 Linux 或 Windows 桌面直接运行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，核实相邻读写和网络隔离后才交付载荷。Windows 使用独占临时 AppContainer 和单进程 Job，核对实际令牌、零能力和无回环豁免。用受限与普通进程分别连接同一组本机端点，分列连接结果、数据是否到达及对照可达性。单独一次超时不能证明隔离。复验中断、超时、超限、进程及临时身份回收。直接运行缺环境时失败，普通单测只计实际运行项。这个试验不证明 Office 解析、正式组件宿主或 PPTX 首发资格。
-4. 在有 libmpv 的机器运行 `python3 -B scripts/dev.py test playback --workspace`。下列 11 个目标共选 84 项，无需可见桌面。去掉 `--workspace` 可按目标调用 Cargo，仍逐项核对通过的测试名。
+4. 在有 libmpv 的机器运行 `python3 -B scripts/dev.py test playback --workspace`。下列 13 个目标共选 94 项，无需可见桌面。去掉 `--workspace` 可按目标调用 Cargo，仍逐项核对通过的测试名。
    - `iris-core --lib`（5 项）与 `iris-app --test playback_headless`（9 项）核对代次、重复打开、跨窗和关窗后的迟到结果、连续输入及静图切回视频。临时加速覆盖暂停、恢复请求被拒、主动改速和换片。
    - `iris-app --test chapters`（1 项）验证重开同一文件后，旧章节与区间循环命令失效。
    - `iris-app --test queue`（8 项）覆盖目录与显式输入隔离、乱序和重复项。 `iris-mpv --test software`（3 项）核对真实像素、隐藏取消与重建时的回调释放。
-   - `iris-media --lib`（31 项）用[双音轨 MKV](../tests/probes/media/timeline.mkv)等样本验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速、章节、原生 A-B 循环和片尾重播。核对静音、增益、同步偏移和切轨后的解码结果，另测轨道重排与切换失败。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。
+   - `iris-media --lib`（32 项）用[双音轨 MKV](../tests/probes/media/timeline.mkv)等样本验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速、章节、原生 A-B 循环和片尾重播。核对静音、增益、同步偏移和切轨后的解码结果，另测轨道重排与切换失败。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。
    - `iris-media --test playback`（4 项）用合成 Y4M 核对红蓝像素、时钟、暂停、定位、音量、显隐恢复和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。`iris-media --test video_geometry`（1 项）在暂停时旋转、镜像和改变宽高比，核对像素更新而时钟不动。
    - `iris-media --test video_decoding`（2 项）在同一暂停会话中请求自动和软件解码、切换去隔行并用已知明暗帧复查定位。实际硬件解码和去隔行画质仍须分别核实。
+   - `iris-media --test video_color`（1 项）核对解码流声明的颜色标签和未标记视频。媒体库测试另查相同大小的两条轨道切换、停止后旧颜色信息失效。
+   - `iris-media --test animated_image`（8 项）核对 GIF、APNG 和动态 WebP 的计时、图层合成、暂停、换片、损坏与资源上限。
    - `iris-media --test still_images`（8 项）核对同路径 PNG 替换后的透明度、WebP 镜像、JPEG 旋转、损坏后重新打开和解码前的大小限制。
    - `iris --test startup`（12 项）核对旧环境和路径隔离、混投顺序与字幕归属、输出隐私及插件包不会被安装或当作媒体播放。
 5. 可见桌面按下列路径复验。准备[平台开发库与 SDK](DEVELOPMENT.md#当前检出的快速开始)。`--probe-video` 只用于开发构建。不要在编译和执行之间用普通构建覆盖二进制。
@@ -75,6 +77,8 @@ python -B scripts/check-project.py --python-unit-suite scripts/test_windows_uia.
 M0-3d 另用普通版和系统输入法核对实际候选窗口。以 X11 与 Fcitx 5 为例，在暂停画面打开跳转框，输入 `zhongwen`，观察候选靠近光标并选出「中文」。在末尾、开头及改变窗口大小后分别输入 `ni`，核对候选跟随。最后一次让候选保持展开，再调整窗口，确认位置跟随且组合仍可取消。每次按 Escape 仅取消当前组合。确认已提交文字和编辑焦点仍在，切回直接输入，全选并输入 `8`，按一次回车只跳转一次。保存输入框相对窗口的位置、窗口原点和候选坐标，区分屏幕与窗口坐标。只有文本上屏却在播放器边缘弹出候选算失败。
 
 分别用读屏的当前对象点击命令激活播放和暂停。核对命名按钮的单次动作、时钟、当前状态、弹层名称、输入框角色和关闭后节点消失。记录实际读屏版本、应用所在显示会话、读屏所在显示会话和按键路径。区分直接操作系统树、读屏命令、语音服务和真实听辨。嵌套合成器或内存音频输出只覆盖对应链路。
+
+桌面 WebDAV 测试默认只给该次播放传入 mpv 的计时空输出，不依赖物理设备。系统输出复验在同一条用例设置 `IRIS_TEST_SYSTEM_AUDIO=1`，失败不自动切换。普通构建不读取这个测试变量，也没有音频失败时静默继续的逻辑。
 
 Linux 桌面测试需要有时钟的音频输出。没有声卡的 CI 作业启动独立的 PulseAudio 进程，复核默认输出为 `iris_ci` 后再跑测试。WebDAV 合成的静音 WAV 必须真实解码、推进时钟并在撤权后停止交付。这项测试不证明扬声器出声或设备切换。
 
@@ -218,10 +222,35 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 IRIS_WASM_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-wasm.XXXXXXXX")"
 export IRIS_WASM_FIXTURE_DIR
 cargo test --offline --locked -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_wasm_fixture
-cargo test --offline --locked -p iris --features devtools --bin iris -- offline_ --ignored
+cargo test --offline --locked -p iris --features devtools --bin iris -- ui::plugins::offline::installation::tests::offline_ --ignored
 ```
 
 首条测试应执行一次，第二条应执行两次，零匹配视为未测。分别检查安装前替换输入、信任不能转移、显式预览和撤销后拒绝执行。这组演练不授予发布资格。
+
+#### 离线挑片与撤权
+
+[挑片示例](../examples/plugins/culling/plugin.json)使用普通 SDK。先核对本地示例代码和编译输入，在临时目录打包、校验并记录原始摘要。对已取得的归档，应另从受信记录核实摘要，不能使用待验包自报的值。
+
+```sh
+out="$(mktemp -d "${TMPDIR:-/tmp}/iris-example.XXXXXXXX")"
+cargo build --locked --offline -p iris-plugin-sdk --example validate-manifest
+cargo build --locked --offline --target wasm32-unknown-unknown --release -p iris-example-culling
+python3 -B scripts/iris-plugin.py pack examples/plugins/culling --release --no-build --require-verified \
+  --validator "${CARGO_TARGET_DIR:-target}/debug/examples/validate-manifest" --out "$out"
+export IRIS_CULLING_PACKAGE="$out/example.culling-v0.0.1.irisplugin"
+export IRIS_CULLING_SHA256="$(awk 'NR == 1 {print $1}' "$out/SHA256SUMS")"
+export IRIS_CULLING_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-compare.XXXXXXXX")"
+cargo test --locked --offline -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_culling_fixture
+cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --exact ui::culling::work::tests::offline_signed_culling
+```
+
+最后两条各执行一次。第二条经过审批、安装、确认授权和真实 Wasm 命令，复核比较、标记、复制及撤销。开发构建针对 Wasmtime 及相关编译依赖单独优化，首次调用仍受同一 10 秒上限约束。记录完整用例耗时和失败位置，不把用例总时间换算为插件内部耗时。
+
+#### 平台与动图复验
+
+在已核实提交的干净工作树执行 `python3 -B tests/probes/platform/run.py --plan`，按实际平台用 `--target` 采集，报告放在仓库外。开发机配置不能证明最低支持版本和最老机型。
+
+Windows 普通构建运行 `python -B scripts/probe_animation_uia.py --bin target/debug/iris.exe`。用合成动图同时核对可访问的控件和前台窗口内的实际颜色，覆盖暂停、继续、换片和旧节点退役。另用开发构建运行 `python -B scripts/probe_windows_uia.py --bin target/debug/iris.exe --local-accessibility`，核对游客诊断、离线审核与返回焦点。UIA 结果不替代实际读屏。
 
 ### 选择检查范围
 

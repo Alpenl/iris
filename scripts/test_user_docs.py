@@ -79,6 +79,116 @@ def release_checks():
         yield package, rf"(?:bundled|随附).*{re.escape(package)}\b"
 
 
+# Paired facts from the released guides at BASELINE["source"]. In 0.0.67
+# telemetry defaults on *only* with a configured service. The Next policy,
+# hosted sync and feedback plans are not the approved text for this release.
+# Match each condition with its outcome and each limit with its own subject.
+ACCOUNT_FACTS = (
+    ("guest access", "Playback and public plugins work without signing in.",
+     "播放和安装公开插件都无需登录。"),
+    ("account linking", "sign in with Google or GitHub in your browser. "
+     "You can link the other account and use either one next time.",
+     "可以通过系统浏览器登录 Google 或 GitHub，并主动绑定另一个账号。"),
+    ("private repositories", "Install plugins from stable releases in private repositories "
+     "you own or in organizations you belong to. "
+     "Only repositories authorized for the GitHub App are included.",
+     "选择允许 Iris 读取的个人或所属组织的私有仓库，"),
+    ("telemetry default", "Builds configured with the online service enable telemetry by default.",
+     "配置了在线服务的构建默认开启遥测。"),
+    ("error control", "Turn it off on the same page or disable error reporting separately.",
+     "可在同一页关闭全部遥测，或只关闭错误上报。"),
+    ("restricted reporting", "Privacy mode and Safe Mode pause reporting.",
+     "隐私模式和安全模式会暂停上报。"),
+    ("active installations", "A random installation ID helps count active installations separately from accounts.",
+     "不关联登录账号。"),
+    ("usage fields", "Reports include app version, OS and CPU architecture.",
+     "使用统计按随机安装标识去重，包含应用版本、系统和处理器架构，"),
+    ("first report", "Iris waits at least 60 seconds before sending.", "首次上报至少等 60 秒，"),
+    ("statistics retention", "Statistics are retained for 30 days.", "统计保留 30 天。"),
+    ("error fields", "Automatic error summaries contain only known event types, codes and counts.",
+     "错误摘要只含预定义的错误类型、代码和次数。"),
+    ("manual diagnostics", "you can send the last 32 sanitized errors from this session "
+     "and share the report ID with a maintainer.",
+     "排查具体问题时可手动发送本次运行最近 32 条脱敏错误记录，将报告编号提供给维护者。"),
+    ("report retention", "Reports expire after seven days.", "报告保留 7 天。"),
+    ("excluded data", "Neither option uploads raw logs, media paths, URLs or credentials.",
+     "两种方式均不上传日志原文、媒体路径、播放地址或凭据。"),
+    ("offline access", "Without a configured endpoint, Iris keeps local features available "
+     "and sends no sign-in or telemetry requests.",
+     "未配置服务地址的构建保留本地功能，不会发起登录或遥测请求。"),
+)
+
+
+def privacy_problems(name, text):
+    """Check visible claims in their own section, even in a shallow checkout."""
+    en = name == "README.md"
+    # Ignore non-displayed examples. Allow emphasis and soft wrapping but do
+    # not let a comment, a code sample or an unrelated section count as copy.
+    text = re.sub(r"(?ms)<!--.*?(?:-->|\Z)|^```.*?^```[^\n]*|~~.*?~~", "", text)
+    sections = re.split(r"(?m)^##[ \t]+([^\n]+)$", text)
+
+    def prose(value):
+        line = " ".join(value.replace("**", "").casefold().split())
+        return re.sub(r"(?<=[\u4e00-\u9fff]) (?=[\u4e00-\u9fff])", "", line)
+
+    missing = []
+    for heading, facts in (
+        ("Accounts and diagnostics" if en else "账号与诊断", ACCOUNT_FACTS),
+        ("Features" if en else "功能", (
+            ("original media", "Iris never modifies your media.", "不改动你的媒体文件。"),
+            ("private history", "Privacy mode stops recording history, passwords stay in the system keychain,",
+             "隐私模式不记录历史，密码存在系统凭据库，"),
+        )),
+        ("First steps" if en else "开始使用", (
+            ("private details", "Private mode hides both actions.", "隐私模式下隐藏这两个入口。"),
+            ("private activity", "Privacy mode hides marks and disables editing, photo copying and batch export.",
+             "隐私模式会隐藏标记，停用标记编辑、复制照片和批量导出。"),
+            ("private comparison", "Comparison requires two supported photos from the same local folder with privacy mode off.",
+             "请在非隐私模式下选择同一文件夹中受支持的两张本地照片。"),
+        )),
+        ("Get help and take part" if en else "求助与参与", (
+            ("security reports", "Security problems: report them privately, see [SECURITY.md](SECURITY.md)",
+             "安全漏洞：请私下报告，见 [SECURITY.md](SECURITY.md)"),
+        )),
+    ):
+        bodies = [body for title, body in zip(sections[1::2], sections[2::2], strict=True)
+                  if title.strip() == heading]
+        if len(bodies) != 1:
+            missing.append(heading)
+            continue
+        body = prose(bodies[0])
+        for label, english, chinese in facts:
+            claim = prose(english if en else chinese)
+            if len(re.findall(r"(?:^|[.,!?:。，！？：-]\s*)" + re.escape(claim), body)) != 1:
+                missing.append(label)
+
+    # A missing or changed clause already has a specific diagnostic. Only
+    # subtract the reviewed text when every required clause was actually found.
+    if missing:
+        return missing
+
+    # Preserving the original sentence cannot excuse a second, contradictory
+    # default elsewhere. Review new service claims, not e.g. audio/video sync.
+    unlinked = re.sub(r"\]\([^()\n]*\)", "]", text)
+    remaining = "\n".join(prose(block) for block in re.split(r"\n\s*\n", unlinked))
+    for _, english, chinese in ACCOUNT_FACTS:
+        remaining = remaining.replace(prose(english if en else chinese), "", 1)
+    for sentence in re.split(r"[.!?。！？\n]", remaining):
+        reporting = re.search(r"\b(?:telemetry|error reporting|usage statistics|automatic error summaries)\b"
+                              r"|遥测|使用统计|错误上报|自动错误摘要", sentence)
+        sync = re.search(r"\bsync(?:s|ed|ing|hronization)?\b|同步", sentence)
+        data = re.search(r"\b(?:cloud|accounts?|profiles?|history|data|devices?|library|bookmarks?|progress|sign(?:ing)?[ -]in)\b"
+                         r"|云|账号|账户|资料|历史|设备|收藏|书签|进度|登录", sentence)
+        feedback = re.search(r"\bfeedback\b|反馈", sentence)
+        policy = re.search(r"\b(?:default|automatic(?:ally)?|always|enabled|disabled|sent|uploaded|requires?)\b"
+                           r"|默认|自动|开启|关闭|上传|发送|必须|需要|登录", sentence)
+        general_sync = re.match(r"\W*(?:sync\b|同步|默认同步)", sentence)
+        if reporting or (policy and (feedback or general_sync or (sync and data))):
+            missing.append("unreviewed privacy claim")
+            break
+    return missing
+
+
 def problems(name, text):
     # Keep permission wording tied to the install path. These phrases describe
     # the released host's official.rs bootstrap, not the Next product policy.
@@ -91,7 +201,7 @@ def problems(name, text):
         bundled = r"首次安装随附.*Iris 会自动授予.*声明的全部权限"
         upgrade = r"更新.*新增权限.*确认"
     checks = [*release_checks(), ("manual", manual), ("first install", bundled), ("upgrade", upgrade)]
-    return [label for label, pattern in checks if not re.search(pattern, text)]
+    return [label for label, pattern in checks if not re.search(pattern, text)] + privacy_problems(name, text)
 
 
 class UserDocumentationTests(unittest.TestCase):
@@ -103,6 +213,9 @@ class UserDocumentationTests(unittest.TestCase):
             def original(path):
                 return subprocess.check_output(["git", "show", f"{source}:{path}"], cwd=ROOT).decode()
             self.assertEqual(guide_facts(original), GUIDE)
+            for name in GUIDES:
+                with self.subTest(source=source, name=name):
+                    self.assertEqual(privacy_problems(name, original(name)), [])
         self.assertIn(f"## [v{GUIDE['player']}]", read("CHANGELOG.md"))
 
     def test_audience_version_and_language(self):
@@ -140,6 +253,89 @@ class UserDocumentationTests(unittest.TestCase):
         for name in GUIDES:
             with self.subTest(name=name):
                 self.assertEqual(problems(name, read(name)), [])
+
+    def test_privacy_drift_in_either_release_guide(self):
+        # Each edit is made against one real guide. The untouched translation
+        # cannot supply a missing claim or decide the expected default.
+        for label, en, zh in (
+            ("guest access", ("without signing in", "only after signing in"), ("无需登录", "必须登录")),
+            ("account linking", ("can link", "automatically link"), ("主动绑定", "自动绑定")),
+            ("private repositories", ("Only repositories authorized", "Even repositories not authorized"),
+             ("选择允许 Iris 读取", "自动授予 Iris 读取")),
+            ("telemetry default", ("enable telemetry by default", "disable telemetry by default"),
+             ("默认开启遥测", "默认关闭遥测")),
+            ("telemetry default", ("Builds configured with", "Builds without"),
+             ("配置了在线服务", "未配置在线服务")),
+            ("error control", ("disable error reporting separately", "keep error reporting on"),
+             ("只关闭错误上报", "无法关闭错误上报")),
+            ("restricted reporting", ("Safe Mode pause reporting", "Safe Mode continue reporting"),
+             ("会暂停上报", "会继续上报")),
+            ("active installations", ("separately from accounts", "by signed-in account"),
+             ("不关联登录账号", "关联登录账号")),
+            ("usage fields", ("OS and CPU architecture", "OS and account ID"),
+             ("系统和处理器架构", "系统和账号标识")),
+            ("first report", ("at least 60 seconds", "at most 60 seconds"), ("至少等 60 秒", "至少等 6 秒")),
+            ("statistics retention", ("30 days", "7 days"), ("统计保留 30 天", "统计保留 7 天")),
+            ("error fields", ("codes and counts", "codes, paths and counts"), ("代码和次数", "代码、路径和次数")),
+            ("manual diagnostics", ("you can send", "Iris automatically sends"), ("可手动发送", "将自动发送")),
+            ("manual diagnostics", ("last 32 sanitized errors", "last 320 raw errors"),
+             ("最近 32 条脱敏错误记录", "最近 320 条原始错误记录")),
+            ("manual diagnostics", ("from this session", "from every session"), ("本次运行", "历次运行")),
+            ("report retention", ("after seven days", "after 30 days"), ("报告保留 7 天", "报告保留 30 天")),
+            ("excluded data", ("Neither option uploads", "Either option uploads"),
+             ("两种方式均不上传", "两种方式均上传")),
+            ("offline access", ("sends no sign-in", "sends sign-in"), ("不会发起登录", "会发起登录")),
+            ("offline access", ("keeps local features available", "disables local features"),
+             ("保留本地功能", "禁用本地功能")),
+            ("original media", ("never modifies your media", "modifies your media"), ("不改动你的媒体", "改动你的媒体")),
+            ("private history", ("stops recording history", "records history"), ("不记录历史", "记录历史")),
+            ("private details", ("Private mode hides", "Private mode keeps"), ("隐私模式下隐藏", "隐私模式下显示")),
+            ("private activity", ("hides marks and disables", "shows marks and permits"),
+             ("隐藏标记，停用", "显示标记，允许")),
+            ("private comparison", ("with privacy mode off", "with privacy mode on"), ("非隐私模式下", "隐私模式下")),
+            ("security reports", ("report them privately", "report them publicly"),
+             ("请私下报告", "请公开报告")),
+            ("security reports", ("[SECURITY.md](SECURITY.md)", "[SECURITY.md](CONTRIBUTING.md)"),
+             ("[SECURITY.md](SECURITY.md)", "[SECURITY.md](CONTRIBUTING.md)")),
+        ):
+            for name, (before, after) in zip(GUIDES, (en, zh), strict=True):
+                with self.subTest(name=name, label=label, before=before):
+                    original = read(name)
+                    self.assertEqual(original.count(before), 1)
+                    self.assertEqual(problems(name, original.replace(before, after)), [label])
+
+    def test_new_online_promises_cannot_be_added_to_the_frozen_release(self):
+        for name, additions in (
+            ("README.md", ("Cloud sync is on by default.", "Feedback is sent automatically.",
+                           "Telemetry is disabled by default.", "Signing in automatically syncs history.",
+                           "Error reporting is always on.", "Feedback requires an account.",
+                           "Sync is enabled by default.")),
+            ("README.zh-CN.md", ("登录后默认同步全部历史。", "反馈会自动上传。", "遥测默认关闭。",
+                                 "默认公开反馈。", "错误上报默认关闭。", "反馈必须登录。", "默认同步。")),
+        ):
+            original = read(name)
+            for claim in additions:
+                with self.subTest(name=name, claim=claim):
+                    self.assertEqual(problems(name, original + "\n" + claim + "\n"),
+                                     ["unreviewed privacy claim"])
+
+    def test_privacy_claims_must_be_visible_in_the_right_section(self):
+        for name, claim, unrelated in (
+            ("README.md", "Builds configured with the online service enable telemetry by default.",
+             "Audio sync is enabled by default."),
+            ("README.zh-CN.md", "配置了在线服务的构建默认开启遥测。", "音画同步默认开启。"),
+        ):
+            page = read(name)
+            self.assertEqual(page.count(claim), 1)
+            for hidden in (f"<!-- {claim} -->", f"```text\n{claim}\n```", f"~~{claim}~~", ""):
+                with self.subTest(name=name, hidden=hidden):
+                    changed = page.replace(claim, hidden) + "\n" + claim
+                    self.assertIn("telemetry default", problems(name, changed))
+            with self.subTest(name=name, edit="reflow"):
+                wrapped = claim.replace("telemetry", "\n**telemetry**").replace("遥测", "\n**遥测**")
+                self.assertEqual(problems(name, page.replace(claim, wrapped)), [])
+            with self.subTest(name=name, edit="unrelated"):
+                self.assertEqual(problems(name, page + "\n" + unrelated), [])
 
     def test_drift_in_either_translation(self):
         for name in GUIDES:
