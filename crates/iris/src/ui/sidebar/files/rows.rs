@@ -145,17 +145,7 @@ impl RowTarget {
             let Some(item) = self.resolve(this) else {
                 return;
             };
-            let (catalog_row, folder_id) = match &item.kind {
-                CatalogItemKind::Folder { folder_id } => (None, folder_id.clone()),
-                CatalogItemKind::Media(_) => (Some(Box::new(item.row_uri().clone())), None),
-            };
-            let target = ContextTarget::Media {
-                uri: item.uri.clone(),
-                catalog_row,
-                title: item.name.clone(),
-                kind: item.media_kind(),
-                folder_id,
-            };
+            let target = ContextTarget::directory_item(item);
             this.open_context_menu_at(ev.position, target, w, cx);
         })
     }

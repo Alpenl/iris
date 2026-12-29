@@ -14,7 +14,7 @@ use iris_app::sidebar_pages::{
 };
 use iris_app::{ActiveSource, CatalogController};
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{CatalogItem, QueueItem};
+use iris_core::catalog::{CatalogItem, CatalogItemKind, QueueItem};
 use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
@@ -78,14 +78,9 @@ enum ContextAction {
         uri: MediaUri,
         catalog_row: Option<Box<MediaUri>>,
         title: String,
-        is_folder: bool,
+        kind: Option<Kind>,
         folder_id: Option<String>,
-    },
-    MediaOpenInNewWindow {
-        uri: MediaUri,
-        title: String,
-        is_folder: bool,
-        folder_id: Option<String>,
+        new_window: bool,
     },
     MediaToggleQueue {
         uri: MediaUri,
@@ -1046,6 +1041,19 @@ fn sidebar_folder_context_entries(m: &WindowShell, can_select_mixed: bool) -> Ve
 }
 
 impl ContextTarget {
+    pub(super) fn directory_item(item: &CatalogItem) -> Self {
+        Self::Media {
+            uri: item.uri.clone(),
+            catalog_row: Some(Box::new(item.row_uri().clone())),
+            title: item.name.clone(),
+            kind: item.media_kind(),
+            folder_id: match &item.kind {
+                CatalogItemKind::Folder { folder_id } => folder_id.clone(),
+                CatalogItemKind::Media(_) => None,
+            },
+        }
+    }
+
     pub(super) fn playlist_source(view: &PlaylistView<'_>, key: &PlaylistRowKey) -> Option<Self> {
         matches!(view.source_target(key), Some(PlaylistTarget::Catalog(_)))
             .then(|| Self::Playlist(key.clone()))
@@ -1056,10 +1064,17 @@ fn context_media_row<'a>(
     catalog: &'a CatalogController,
     row: &MediaUri,
     uri: &MediaUri,
+    kind: Option<Kind>,
+    folder_id: Option<&str>,
 ) -> Option<&'a CatalogItem> {
-    catalog
-        .item_by_row_uri(row)
-        .filter(|item| &item.uri == uri && item.can_open_media())
+    catalog.item_by_row_uri(row).filter(|item| {
+        &item.uri == uri
+            && item.media_kind() == kind
+            && match &item.kind {
+                CatalogItemKind::Folder { folder_id: id } => id.as_deref() == folder_id,
+                CatalogItemKind::Media(_) => item.can_open_media(),
+            }
+    })
 }
 
 fn media_context_entries<'a>(
@@ -1094,8 +1109,7 @@ fn media_context_entries<'a>(
             folder_id,
         } => {
             let item = if let Some(row) = catalog_row {
-                let Some(item) =
-                    context_media_row(catalog, row, uri).filter(|item| item.media_kind() == *kind)
+                let Some(item) = context_media_row(catalog, row, uri, *kind, folder_id.as_deref())
                 else {
                     return Vec::new();
                 };
@@ -1113,6 +1127,14 @@ fn media_context_entries<'a>(
     let in_queue = queue.contains(uri);
     let has_prog = catalog.store().watched_ratio(uri).is_some();
     let is_folder = kind.is_none();
+    let open = |new_window| ContextAction::MediaOpen {
+        uri: uri.clone(),
+        catalog_row: catalog_row.cloned().map(Box::new),
+        title: title.to_owned(),
+        kind,
+        folder_id: folder_id.map(str::to_owned),
+        new_window,
+    };
 
     out.push(ContextEntry::item(
         Some(if is_folder { Icon::Folder } else { Icon::Play }),
@@ -1125,13 +1147,7 @@ fn media_context_entries<'a>(
         false,
         match playlist_row {
             Some(key) => ContextAction::Playlist(Box::new(key.clone()), PlaylistEdit::Play),
-            None => ContextAction::MediaOpen {
-                uri: uri.clone(),
-                catalog_row: catalog_row.cloned().map(Box::new),
-                title: title.to_owned(),
-                is_folder,
-                folder_id: folder_id.map(str::to_owned),
-            },
+            None => open(false),
         },
     ));
     out.push(ContextEntry::item(
@@ -1139,12 +1155,7 @@ fn media_context_entries<'a>(
         loc.pick("在新窗口中打开", "Open in New Window"),
         None,
         false,
-        ContextAction::MediaOpenInNewWindow {
-            uri: uri.clone(),
-            title: title.to_owned(),
-            is_folder,
-            folder_id: folder_id.map(str::to_owned),
-        },
+        open(true),
     ));
 
     if let Some(k) = kind
@@ -1484,7 +1495,6 @@ impl WindowShell {
                 }
             }
             ContextAction::MediaOpen { .. }
-            | ContextAction::MediaOpenInNewWindow { .. }
             | ContextAction::MediaToggleQueue { .. }
             | ContextAction::MediaPinBookmark { .. }
             | ContextAction::MediaToggleFavorite(_)
@@ -1653,58 +1663,36 @@ impl WindowShell {
                 uri,
                 catalog_row,
                 title,
-                is_folder,
+                kind,
                 folder_id,
+                new_window,
             } => {
                 self.notify_ui(cx);
-                if is_folder {
-                    match &uri {
-                        MediaUri::Local(p) => self.open_path(p, cx),
-                        MediaUri::Archive { archive, entry } => {
-                            self.open_archive_entry(archive, entry, cx);
-                        }
-                        MediaUri::Plugin {
-                            plugin_id,
-                            source_id,
-                            entry_id,
-                        } => {
-                            let f = folder_id.or_else(|| Some(entry_id.clone()));
-                            self.browse_plugin_source(plugin_id, source_id, f, cx);
-                        }
-                        MediaUri::HttpUrl(url) => {
-                            self.open_direct_stream_url(url, Some(title), cx);
-                        }
-                    }
-                } else {
-                    if let Some(row) = catalog_row {
-                        let Some(item) = context_media_row(self.catalog(), &row, &uri).cloned()
-                        else {
-                            return;
-                        };
-                        self.open_catalog_item(item, cx);
+                if new_window {
+                    let wid = self.window_id;
+                    let action = if kind.is_none() {
+                        WindowLaunchAction::Folder { uri, folder_id }
                     } else {
-                        self.open_media_uri(&uri, Some(title), cx);
+                        WindowLaunchAction::MediaUri {
+                            uri,
+                            title: Some(title),
+                        }
+                    };
+                    cx.defer(move |cx| {
+                        WindowManager::spawn_window_with_action(Some(wid), action, cx)
+                    });
+                } else if let Some(row) = catalog_row {
+                    if let Some(item) =
+                        context_media_row(self.catalog(), &row, &uri, kind, folder_id.as_deref())
+                    {
+                        self.activate_directory_item(item.clone(), cx);
                     }
-                    self.dismiss_floating_sidebar_if_open(cx);
-                }
-            }
-            ContextAction::MediaOpenInNewWindow {
-                uri,
-                title,
-                is_folder,
-                folder_id,
-            } => {
-                self.notify_ui(cx);
-                let wid = self.window_id;
-                let action = if is_folder {
-                    WindowLaunchAction::Folder { uri, folder_id }
                 } else {
-                    WindowLaunchAction::MediaUri {
-                        uri,
-                        title: Some(title),
+                    self.open_media_uri(&uri, Some(title), cx);
+                    if kind.is_some() {
+                        self.dismiss_floating_sidebar_if_open(cx);
                     }
-                };
-                cx.defer(move |cx| WindowManager::spawn_window_with_action(Some(wid), action, cx));
+                }
             }
             ContextAction::MediaToggleQueue {
                 uri,
@@ -1825,13 +1813,7 @@ mod tests {
         };
         let (mut rig, current) = TestPlaylistRig::new("media-actions", &["A"], Some(0), &[]);
         let uri = current.unwrap();
-        let target = ContextTarget::Media {
-            uri: uri.clone(),
-            catalog_row: Some(Box::new(uri.clone())),
-            title: "A".into(),
-            kind: Some(Kind::Video),
-            folder_id: None,
-        };
+        let target = ContextTarget::directory_item(rig.catalog.item_by_row_uri(&uri).unwrap());
         let menu = |rig: &TestPlaylistRig| {
             media_context_entries(UiLocale::En, &rig.catalog, &target, || rig.view(Some(&uri)))
         };
@@ -1880,6 +1862,92 @@ mod tests {
         assert!(!resolves(&replaced, &favorite));
         assert!(resolves(&queued, &favorite));
         assert!(resolves(&replaced, &cursor(&replaced, queue_action)));
+    }
+
+    #[test]
+    fn folder_menu_tracks_the_directory_row_and_expires_after_navigation() {
+        use super::{ContextTarget, MediaUri, media_context_entries};
+        use iris_core::catalog::LocalDirectory;
+
+        let (mut rig, current) = TestPlaylistRig::new("folder-menu", &["A"], Some(0), &[]);
+        let media = current.unwrap();
+        let root = media.as_local_path().unwrap().parent().unwrap();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let scan = iris_core::library::scan_local_or_share(root);
+        rig.catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(root.to_owned()),
+                entries: scan.entries,
+                subfolders: scan.subfolders,
+            },
+            &rig.plugins,
+            None,
+            None,
+        );
+        let uri = MediaUri::Local(child.clone());
+        let item = rig.catalog.item_by_row_uri(&uri).unwrap();
+        let target = ContextTarget::directory_item(item);
+        let menu = |rig: &TestPlaylistRig| {
+            media_context_entries(UiLocale::En, &rig.catalog, &target, || unreachable!())
+        };
+        let entries = menu(&rig);
+        for (index, separate) in [false, true].into_iter().enumerate() {
+            assert!(matches!(&entries[index], ContextEntry::Item {
+                action: ContextAction::MediaOpen { catalog_row: Some(row), kind: None, new_window, .. }, ..
+            } if **row == uri && *new_window == separate));
+        }
+
+        rig.catalog.set_local_directory(
+            LocalDirectory {
+                folder: Some(child),
+                ..Default::default()
+            },
+            &rig.plugins,
+            None,
+            None,
+        );
+        assert!(menu(&rig).is_empty());
+    }
+
+    #[test]
+    fn provider_folder_keeps_its_row_while_recent_media_opens_without_one() {
+        use super::{CatalogItemKind, ContextTarget, MediaUri, media_context_entries};
+
+        let uri = MediaUri::parse("iris-plugin://demo/drive/entry");
+        let alias = MediaUri::parse("iris-plugin://demo/drive/alias");
+        let mut item = iris_app::fav_uri_to_catalog_item((uri.clone(), None));
+        item.source_row = Some(Box::new(alias.clone()));
+        item.kind = CatalogItemKind::Folder {
+            folder_id: Some("target".into()),
+        };
+        assert!(
+            matches!(ContextTarget::directory_item(&item), ContextTarget::Media {
+            catalog_row: Some(row), folder_id: Some(id), kind: None, ..
+        } if *row == alias && id == "target")
+        );
+
+        let (rig, _) = TestPlaylistRig::new("recent-menu", &[], None, &[]);
+        let recent = ContextTarget::Media {
+            uri,
+            catalog_row: None,
+            title: "Recent".into(),
+            kind: Some(Kind::Video),
+            folder_id: None,
+        };
+        let menu = media_context_entries(UiLocale::En, &rig.catalog, &recent, || unreachable!());
+        assert!(matches!(
+            menu.first(),
+            Some(ContextEntry::Item {
+                action: ContextAction::MediaOpen {
+                    catalog_row: None,
+                    kind: Some(Kind::Video),
+                    new_window: false,
+                    ..
+                },
+                ..
+            })
+        ));
     }
 
     #[test]
