@@ -112,7 +112,9 @@ jobs:
                           "0x9aae8","0x9b030","0x9baa0","0x9b550","0x94bf0","0xa10a8",
                           // Random-prefix generation, string insertion, RSA/header assembly, and request-sign helpers.
                           "0x91db4","0x9a1e0","0x1792bc","0x9fd9c","0x9f960","0x7906c",
-                          "0x17c4f4","0x17cc94","0x17e968","0x1a004c","0x1a1e84"};
+                          "0x17c4f4","0x17cc94","0x17e968","0x1a004c","0x1a1e84",
+                          // ELF .init_array constructors (may decode obfuscated protocol strings).
+                          "0x7470c","0x748b0","0x74a98","0x76088","0x76108","0x76144"};
                       for (String value : addresses) {
                           Address address = currentProgram.getImageBase().add(Long.decode(value));
                           Function function = getFunctionAt(address);
