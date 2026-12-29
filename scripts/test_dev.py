@@ -148,16 +148,27 @@ class Commands(unittest.TestCase):
                 self.assertEqual(getattr(options, "apply", False), "--apply" in args)
 
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
-        core = libtest("tests::generation_never_wraps_or_revives_a_closed_session",
-                       "tests::input_is_bounded_and_cannot_advance_the_clock",
-                       "tests::eof_completes_progress_without_rewriting_the_source_clock",
-                       "tests::track_numbers_are_local_to_a_load_and_rate_requests_are_bounded")
-        app = libtest("a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
-                      "closing_revokes_in_flight_work_before_backend_release",
-                      "two_windows_reject_each_others_frames_and_closed_results",
-                      "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed",
-                      "rapid_steps_follow_the_last_queued_target_without_predicting_the_clock")
-        control = ["worker::tests::playing_switches_reach_the_expected_decoded_audio",
+        core = ["tests::generation_never_wraps_or_revives_a_closed_session",
+                "tests::input_is_bounded_and_cannot_advance_the_clock",
+                "tests::eof_completes_progress_without_rewriting_the_source_clock",
+                "tests::track_numbers_are_local_to_a_load_and_rate_requests_are_bounded",
+                "tests::stills_never_accept_transport_and_a_fresh_video_recovers_it"]
+        sessions = ["a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
+                    "closing_revokes_in_flight_work_before_backend_release",
+                    "two_windows_reject_each_others_frames_and_closed_results",
+                    "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed",
+                    "rapid_steps_follow_the_last_queued_target_without_predicting_the_clock",
+                    "frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video"]
+        control = ["timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock",
+                   "timeline::consecutive_relative_seeks_and_steps_use_real_frame_times",
+                   "worker::transport::tests::frame_back_waits_for_both_seek_restart_and_its_own_reply",
+                   "worker::transport::tests::forward_step_requires_a_pause_and_timeouts_revoke_late_replies",
+                   "worker::transport::tests::a_timed_out_native_step_restores_pause_before_another_input",
+                   "worker::tests::audio_only_does_not_wait_for_a_video_frame",
+                   "worker::tests::loading_a_file_is_not_a_video_frame",
+                   "worker::still::tests::cancelled_or_replaced_file_cannot_publish_a_late_frame",
+                   "worker::still::tests::no_still_cover_for_animated_inputs_or_disguised_movies",
+                   "worker::tests::playing_switches_reach_the_expected_decoded_audio",
                    "worker::tests::audio_only_requires_decoded_samples_and_an_output",
                    "worker::tests::decoded_peak_requires_a_fresh_marker_and_a_completed_seek",
                    "worker::transport::tests::switching_reads_the_route_even_when_no_new_sample_rate_notification_arrives",
@@ -168,33 +179,47 @@ class Commands(unittest.TestCase):
                    "worker::transport::tests::paused_switch_needs_a_clock_after_a_later_resume",
                    "worker::transport::tests::resumed_clock_rechecks_after_a_seek_and_keeps_control_receipts",
                    "worker::transport::tests::resumed_clock_does_not_penalize_pausing_eof_or_removed_tracks"]
-        timeline = libtest("timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock", *control)
-        media = libtest("pixels_and_transport_are_observed_on_the_real_backend",
-                        "bad_input_and_immediate_close_release_the_worker",
-                        "restoring_a_hidden_surface_repaints_a_paused_seek",
-                        "local_playlists_cannot_open_other_inputs_implicitly")
-        startup = libtest("startup_and_shutdown_use_a_private_namespace_even_with_a_legacy_lock",
-                          "inherited_profile_overrides_are_rejected", "old_control_and_credential_endpoints_are_never_used",
-                          "a_directory_missing_file_or_address_is_not_a_local_file")
-        for outputs, expected in [
-            ([core, app, timeline, media, startup], 0), ([libtest()], 1),
-            ([core, app, libtest(*control)], 1),
-            *[([core, app, libtest("timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock",
-                                   *(name for name in control if name != missing))], 1) for missing in control],
-            ([core, libtest("closing_revokes_in_flight_work_before_backend_release")], 1),
-            ([core, app, libtest("unrelated")], 1),
-            ([core, app, timeline, libtest("unrelated")], 1),
-            ([core, app, timeline, media, libtest("unrelated")], 1),
-            ([libtest("irrelevant", code=101)], 101),
-        ]:
-            with self.subTest(expected=expected), patch.object(subprocess, "run", side_effect=outputs) as run:
+        media = ["pixels_and_transport_are_observed_on_the_real_backend",
+                 "bad_input_and_immediate_close_release_the_worker",
+                 "restoring_a_hidden_surface_repaints_a_paused_seek",
+                 "local_playlists_cannot_open_other_inputs_implicitly"]
+        stills = ["replaced_png_keeps_each_loads_unpremultiplied_alpha",
+                  "webp_alpha_survives_a_horizontal_exif_flip",
+                  "jpeg_clockwise_exif_moves_red_to_top_and_blue_to_bottom",
+                  "truncated_images_fail_without_poisoning_the_next_open",
+                  "rejects_a_large_snapshot_or_canvas_before_decoding_pixels"]
+        startup = ["startup_and_shutdown_use_a_private_namespace_even_with_a_legacy_lock",
+                   "inherited_profile_overrides_are_rejected", "old_control_and_credential_endpoints_are_never_used",
+                   "a_directory_missing_file_or_address_is_not_a_local_file",
+                   "mixed_batch_routes_every_item_in_order_and_reports_no_private_paths",
+                   "a_package_alone_is_never_prepared_as_media"]
+        groups = {("iris-core", "lib"): core, ("iris-app", "playback_headless"): sessions,
+                  ("iris-media", "lib"): control, ("iris-media", "playback"): media,
+                  ("iris-media", "still_images"): stills, ("iris", "startup"): startup}
+        outputs = [libtest(*names) for names in groups.values()]
+        with patch.object(subprocess, "run", side_effect=outputs) as run:
+            self.assertEqual(dev.main(["test", "playback"]), 0)
+            commands = [invocation.args[0] for invocation in run.call_args_list]
+            for ((crate, suite), names), command in zip(groups.items(), commands, strict=True):
+                target = ["--lib"] if suite == "lib" else ["--test", suite]
+                self.assertEqual(command, ["cargo", "test", "--locked", "-p", crate, *target, "--",
+                                           *names, "--test-threads=1", *dev.LIBTEST_FORMAT, "--exact"])
+        binaries = {key: Path("-".join(key)) for key in groups}
+        with (patch.object(dev, "resolve_workspace_test_executables", return_value=binaries) as resolve,
+              patch.object(subprocess, "run", side_effect=outputs) as run):
+            self.assertEqual(dev.main(["test", "playback", "--workspace"]), 0)
+            self.assertEqual(resolve.call_args.args[1], list(groups))
+            for binary, invocation, command in zip(binaries.values(), run.call_args_list, commands, strict=True):
+                self.assertEqual(invocation.args[0], [str(binary), *command[command.index("--") + 1:]])
+        for index, names in enumerate(groups.values()):
+            for missing in names:
+                partial = libtest(*(name for name in names if name != missing))
+                with (self.subTest(missing=missing),
+                      patch.object(subprocess, "run", side_effect=outputs[:index] + [partial])):
+                    self.assertEqual(dev.main(["test", "playback"]), 1)
+        for result, expected in [(libtest(), 1), (libtest(*core, "unrelated"), 1), (libtest(*core, code=101), 101)]:
+            with patch.object(subprocess, "run", return_value=result):
                 self.assertEqual(dev.main(["test", "playback"]), expected)
-                for call in run.call_args_list:
-                    args = call.args[0]
-                    self.assertIn("--locked", args)
-                    self.assertNotIn("--ignored", args)
-                if not expected:
-                    self.assertEqual(run.call_count, 5)
         with patch.object(subprocess, "run") as run:
             self.assertEqual(dev.main(["test", "playback", "--dry-run"]), 0)
             run.assert_not_called()

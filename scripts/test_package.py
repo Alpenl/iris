@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ast
 import base64
 import contextlib
 from fnmatch import fnmatchcase
@@ -5411,9 +5412,16 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             self.assertNotIn(old, check_wf)
         linux = job_block(check_wf, "linux-headless")
         for required in ("runs-on: ubuntu-24.04", "rustup toolchain install", "rust-toolchain.toml",
-                         '"cargo", "test", "--locked"', '"iris-core", "--lib"', '"iris-app", "--test", "playback_headless"',
+                         '"cargo", "test", "--locked", "-p", package, *target', "result.check_returncode()",
                          "passed_tests(package, result.stdout)"):
             self.assertIn(required, linux)
+        # A Cargo integration test links the library but does not run its unit tests.
+        targets = re.findall(r"(?ms)^ +for package, \*target in (\(.+?\)):\s*$", linux)
+        self.assertEqual(len(targets), 1)
+        self.assertCountEqual(ast.literal_eval(targets[0]), [
+            ("iris-core", "--lib"), ("iris-app", "--lib"),
+            ("iris-app", "--test", "playback_headless"), ("iris-app", "--test", "queue"),
+        ])
         for forbidden in ("--workspace", "mpv", "media-sdk", "apps/desktop", "apt-get", "continue-on-error"):
             self.assertNotIn(forbidden, linux)
         native = job_block(check_wf, "linux-native")

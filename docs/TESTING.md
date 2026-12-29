@@ -7,7 +7,12 @@
 1. 从干净检出按[快速开始](DEVELOPMENT.md#当前检出的快速开始)运行，保存提交、平台与依赖版本。`scripts/test_next_workspace.py` 以错误的目标依赖、过期锁、错误来源、遗失图标及发布控制开关做反例。`apps/desktop/tests/startup.rs` 检查文件路径、旧环境、锁与目录回收。`iris-app` 验证 A→B→A 及关闭后晚到的结果。缺少任一必需用例都不能作为成功记录。
 2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
 3. 在有 `sandbox-exec` 的 macOS、支持隔离的 Linux 或 Windows 桌面直接运行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，核实相邻读写和网络隔离后才交付载荷。Windows 使用独占临时 AppContainer 和单进程 Job，核对实际令牌、零能力和无回环豁免。用受限与普通进程分别连接同一组本机端点，分列连接结果、数据是否到达及对照可达性。单独一次超时不能证明隔离。复验中断、超时、超限、进程及临时身份回收。直接运行缺环境时失败，普通单测只计实际运行项。这个试验不证明 Office 解析、正式组件宿主或 PPTX 首发资格。
-4. `python3 -B scripts/dev.py test playback --workspace` 在有 libmpv 的机器用合成 Y4M 验证红蓝像素、时钟、暂停、定位、音量、隐藏后恢复、片尾重播和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。同一命令还用[双音轨 MKV](../tests/probes/media/timeline.mkv)验证非零起点、变帧率、断段、切轨后立即定位、倍速、片尾与重播。另用 `cargo test --locked -p iris-media --lib` 验证纯音频时钟与迟到回执。上述命令无需可见桌面。
+4. 在有 libmpv 的机器运行 `python3 -B scripts/dev.py test playback --workspace`。下列 6 个目标共选 46 项，无需可见桌面。去掉 `--workspace` 可按目标调用 Cargo，仍逐项核对通过的测试名。
+   - `iris-core --lib`（5 项）与 `iris-app --test playback_headless`（6 项）核对代次、重复打开、跨窗和关窗后的迟到结果、连续输入，以及从静图切回视频后的播放控制。
+   - `iris-media --lib`（20 项）用[双音轨 MKV](../tests/probes/media/timeline.mkv)验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速和片尾重播。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。
+   - `iris-media --test playback`（4 项）用合成 Y4M 核对红蓝像素、时钟、暂停、定位、音量、显隐恢复和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。
+   - `iris-media --test still_images`（5 项）核对同路径 PNG 替换后的透明度、WebP 镜像、JPEG 旋转、损坏后重新打开和解码前的大小限制。
+   - `iris --test startup`（6 项）核对旧环境和路径隔离、混投顺序与字幕归属、输出隐私及插件包不会被安装或当作媒体播放。
 5. 可见桌面按下列路径复验。准备[平台开发库与 SDK](DEVELOPMENT.md#当前检出的快速开始)。`--probe-video` 只用于开发构建。不要在编译和执行之间用普通构建覆盖二进制。
 
 **macOS 窗口与渲染**
@@ -49,6 +54,8 @@ python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linu
 python -B scripts/probe_windows_uia.py --bin target/debug/iris.exe
 python -B scripts/check-project.py --python-unit-suite scripts/test_windows_uia.py
 ```
+
+启动回归需要分别覆盖从前台打开和进程初始不在前台两种情况。窗口先显示，再在无障碍适配器安装后向系统请求一次前台。Windows 可以拒绝请求。核对首次 UIA 聚焦直接到达按钮，不借助最小化、重开、重发动作或全局按键。不能用主窗口获得焦点代替控件焦点。自动探针不代表 Narrator 或 NVDA 的实际朗读结果。
 
 1. 驱动在临时目录生成十秒红蓝 Y4M，只查询自启子进程的主窗口及其后代。用 UIA 聚焦并触发「暂停」，核对按钮变为「播放」。把音量设为 37%、进度设为 1.5 秒，回读两条滑块的名称、角色、数值和上下限。
 2. 触发「跳转到指定时间」，确认弹层排除了背景按钮和滑块，焦点自动进入「跳转时间」编辑框。用 `ValuePattern` 先写入「时间」再替换为 `00:08`。每次都要用 `ValuePattern` 和 `TextPattern` 分别读回相同文字，确认选区折叠在末尾。触发「跳转」后进度应为 8 秒，仍处于暂停状态，焦点归还时间按钮。

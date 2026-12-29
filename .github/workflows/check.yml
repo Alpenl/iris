@@ -253,7 +253,12 @@ jobs:
           import subprocess
           from scripts.rust_tests import LIBTEST_FORMAT, passed_tests
 
-          for package, *target in (("iris-core", "--lib"), ("iris-app", "--test", "playback_headless")):
+          for package, *target in (
+              ("iris-core", "--lib"),
+              ("iris-app", "--lib"),
+              ("iris-app", "--test", "playback_headless"),
+              ("iris-app", "--test", "queue"),
+          ):
               result = subprocess.run(
                   ["cargo", "test", "--locked", "-p", package, *target, "--", *LIBTEST_FORMAT],
                   stdout=subprocess.PIPE, text=True,
