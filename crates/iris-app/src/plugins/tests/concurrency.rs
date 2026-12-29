@@ -1805,7 +1805,14 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
 
     let now = Instant::now();
     let mut cache: ThumbnailCache<Vec<u8>> = ThumbnailCache::default();
-    assert!(cache.needs_widget_fetch(&rig.ctrl, "demo.thumb", &resource, now));
+    assert_eq!(
+        cache.lookup_widget(&rig.ctrl, "demo.thumb", &resource, true),
+        (None, true)
+    );
+    assert_eq!(
+        cache.lookup_widget(&rig.ctrl, "demo.thumb", &resource, false),
+        (None, false)
+    );
 
     // 1. CORE-17: start fetch #1, reset cache, start fetch #2 -> stale fetch #1 completion
     //    must be ignored and must not disturb fetch #2.
@@ -1823,25 +1830,47 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
         .expect("start fetch 2 after reset");
     assert!(f2.key.fetch_id() > f1.key.fetch_id());
     assert!(
-        !cache.finish_widget_fetch(&rig.ctrl, &f1.binding, f1.generation, f1.key, res1, now),
+        !cache.finish_fetch(&rig.ctrl, &f1.binding, f1.generation, f1.key, res1, now),
         "stale fetch #1 must be rejected after reset + replacement fetch #2"
     );
-    assert!(
-        cache
-            .cached_widget(&rig.ctrl, "demo.thumb", &resource)
-            .is_none()
+    assert_eq!(
+        cache.lookup_widget(&rig.ctrl, "demo.thumb", &resource, true),
+        (None, false)
     );
 
     let res2 = futures::executor::block_on(f2.rx);
-    assert!(cache.finish_widget_fetch(&rig.ctrl, &f2.binding, f2.generation, f2.key, res2, now));
+    assert!(cache.finish_fetch(&rig.ctrl, &f2.binding, f2.generation, f2.key, res2, now));
+    for allow_fetch in [true, false] {
+        assert_eq!(
+            cache.lookup_widget(&rig.ctrl, "demo.thumb", &resource, allow_fetch),
+            (Some(&b"PNGDATA".to_vec()), false)
+        );
+    }
+
+    // A completed negative decode should neither repaint nor request the image again.
+    let broken = RemoteResource {
+        url: format!("{}/broken.png", server.url),
+        ..resource.clone()
+    };
+    let failed = cache
+        .begin_widget_fetch(&rig.ctrl, "demo.thumb", broken.clone(), now, |_, _| None)
+        .expect("start negative decode");
+    let result = futures::executor::block_on(failed.rx);
+    assert!(!cache.finish_fetch(
+        &rig.ctrl,
+        &failed.binding,
+        failed.generation,
+        failed.key,
+        result,
+        now
+    ));
     assert_eq!(
-        cache.cached_widget(&rig.ctrl, "demo.thumb", &resource),
-        Some(&b"PNGDATA".to_vec())
+        cache.lookup_widget(&rig.ctrl, "demo.thumb", &broken, true),
+        (None, false)
     );
-    assert!(!cache.needs_widget_fetch(&rig.ctrl, "demo.thumb", &resource, now));
 
     // 2. CORE-18: disabling & re-enabling the plugin replaces its Binding (old binding is dead).
-    //    Without pruning, `needs_widget_fetch` must recognize the stale binding and return `true`!
+    //    A cold lookup must recognize the stale binding without pruning first.
     let _ = rig
         .ctrl
         .toggle_plugin_enabled(test_context!(rig), "demo.thumb", false, Instant::now());
@@ -1871,14 +1900,10 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
                 .and_then(|p| p.binding.as_ref())
                 .is_some_and(|b| b.is_live() && !std::sync::Arc::ptr_eq(b, &f2.binding))
     });
-    assert!(
-        cache
-            .cached_widget(&rig.ctrl, "demo.thumb", &resource)
-            .is_none()
-    );
-    assert!(
-        cache.needs_widget_fetch(&rig.ctrl, "demo.thumb", &resource, Instant::now()),
-        "needs_widget_fetch must return true when cached entry belongs to a dead/replaced binding"
+    assert_eq!(
+        cache.lookup_widget(&rig.ctrl, "demo.thumb", &resource, true),
+        (None, true),
+        "a replaced binding must not return old pixels or block a fresh request"
     );
 }
 

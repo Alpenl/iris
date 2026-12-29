@@ -57,11 +57,13 @@ fn is_directory_key(key: &ThumbKey) -> bool {
 }
 
 /// Monotonically fenced thumbnail fetch key returned inside [`StartedThumbnailFetch`]
-/// and passed back into [`ThumbnailCache::finish_fetch`] / [`ThumbnailCache::finish_widget_fetch`].
+/// and passed back into [`ThumbnailCache::finish_fetch`] or [`ThumbnailCache::finish_cover_fetch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThumbnailFetchKey {
     key: ThumbKey,
     fetch_id: u64,
+    // Only directory requests are tied to a specific browse view.
+    source_view: Option<Id>,
 }
 
 impl ThumbnailFetchKey {
@@ -77,8 +79,6 @@ impl ThumbnailFetchKey {
 /// In-flight background thumbnail fetch handle returned by [`ThumbnailCache::begin_fetch`]
 /// and [`ThumbnailCache::begin_widget_fetch`].
 pub struct StartedThumbnailFetch<T> {
-    pub plugin_id: String,
-    pub view: Id,
     pub binding: Arc<Binding>,
     pub generation: Generation,
     pub key: ThumbnailFetchKey,
@@ -241,21 +241,23 @@ impl<T> ThumbnailCache<T> {
         self.next_fetch_id
     }
 
-    fn has_live_cached(&self, key: &ThumbKey, binding: &Arc<Binding>) -> bool {
+    fn live_entry(&self, key: &ThumbKey, binding: &Arc<Binding>) -> Option<&CachedThumbnail<T>> {
         self.cache
             .get(key)
-            .is_some_and(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
+            .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))
     }
 
-    fn cached_for_key(&self, key: &ThumbKey, binding: &Arc<Binding>) -> Option<&T> {
-        let entry = self
-            .cache
-            .get(key)
-            .filter(|e| e.binding.is_live() && Arc::ptr_eq(&e.binding, binding))?;
+    // A cached decode failure has no image but still suppresses another request.
+    fn cached_for_key(
+        &self,
+        key: &ThumbKey,
+        binding: &Arc<Binding>,
+    ) -> Option<&RetainedThumbnail<T>> {
+        let entry = self.live_entry(key, binding)?;
         entry
             .last_access
             .store(self.next_access_stamp(), Ordering::Relaxed);
-        entry.retained.image.as_ref()
+        Some(&entry.retained)
     }
 
     pub fn can_start(&self, key: &ThumbKey, now: Instant) -> bool {
@@ -340,7 +342,7 @@ impl<T> ThumbnailCache<T> {
     fn register_spawned_fetch(
         &mut self,
         plugin_id: String,
-        view: Id,
+        source_view: Option<Id>,
         binding: Arc<Binding>,
         key: ThumbKey,
         now: Instant,
@@ -361,15 +363,17 @@ impl<T> ThumbnailCache<T> {
             PendingThumbnailFetch {
                 cancel: None,
                 fetch_id,
-                plugin_id: plugin_id.clone(),
+                plugin_id,
             },
         );
         Some(StartedThumbnailFetch {
-            plugin_id,
-            view,
             binding,
             generation,
-            key: ThumbnailFetchKey { key, fetch_id },
+            key: ThumbnailFetchKey {
+                key,
+                fetch_id,
+                source_view,
+            },
             rx,
         })
     }
@@ -566,7 +570,9 @@ impl<T> ThumbnailCache<T> {
     }
 
     pub fn cached_cover(&self, request: &CoverRequest<'_>) -> Option<&T> {
-        self.cached_for_key(&request.key, request.binding)
+        self.cached_for_key(&request.key, request.binding)?
+            .image
+            .as_ref()
     }
 
     /// Keep one demand per resource in caller priority order. A dense grid can
@@ -604,7 +610,7 @@ impl<T> ThumbnailCache<T> {
             binding,
             resource,
         } = request;
-        if self.has_live_cached(&key, binding)
+        if self.live_entry(&key, binding).is_some()
             || !self.can_start(&key, now)
             || ctrl.window.cover_window(binding, resource) != Some(window)
         {
@@ -621,7 +627,7 @@ impl<T> ThumbnailCache<T> {
         );
         let started = self.register_spawned_fetch(
             plugin_id.clone(),
-            Id(0),
+            None,
             binding.clone(),
             key,
             now,
@@ -645,7 +651,10 @@ impl<T> ThumbnailCache<T> {
         self.apply_fetch_completion(binding, ticket, valid, outcome, now)
     }
 
-    pub fn cached(&self, ctrl: &PluginController, uri: &MediaUri) -> Option<&T> {
+    fn source_key<'a>(
+        ctrl: &'a PluginController,
+        uri: &MediaUri,
+    ) -> Option<(ThumbKey, &'a Arc<Binding>)> {
         let MediaUri::Plugin {
             plugin_id,
             source_id,
@@ -658,31 +667,22 @@ impl<T> ThumbnailCache<T> {
         if !binding.is_live() || binding.installed.plugin_id != *plugin_id {
             return None;
         }
-        let key = (source_id.clone(), entry_id.clone());
-        self.cached_for_key(&key, binding)
+        Some(((source_id.clone(), entry_id.clone()), binding))
     }
 
-    pub fn needs_fetch(&self, ctrl: &PluginController, uri: &MediaUri, now: Instant) -> bool {
-        let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = uri
-        else {
-            return false;
+    /// Returns the visible image and whether the caller should schedule a fetch.
+    pub fn lookup_source(&self, ctrl: &PluginController, uri: &MediaUri) -> (Option<&T>, bool) {
+        let Some((key, binding)) = Self::source_key(ctrl, uri) else {
+            return (None, false);
         };
-        let Some(binding) = ctrl.page_binding() else {
-            return false;
-        };
-        if !binding.is_live() || binding.installed.plugin_id != *plugin_id {
-            return false;
+        if let Some(hit) = self.cached_for_key(&key, binding) {
+            return (hit.image.as_ref(), false);
         }
-        let key = (source_id.clone(), entry_id.clone());
-        if self.has_live_cached(&key, binding) || !self.can_start(&key, now) {
-            return false;
-        }
-        ctrl.source_entry_for_plugin(plugin_id, source_id, entry_id)
-            .is_some_and(|e| e.thumbnail.is_some())
+        let fetch = self.can_start(&key, Instant::now())
+            && ctrl
+                .source_entry_for_plugin(&binding.installed.plugin_id, &key.0, &key.1)
+                .is_some_and(|entry| entry.thumbnail.is_some());
+        (None, fetch)
     }
 
     pub fn begin_fetch(
@@ -696,32 +696,18 @@ impl<T> ThumbnailCache<T> {
         T: Send + 'static,
     {
         self.prune_dead();
-        let MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } = uri
-        else {
-            return None;
-        };
-        let binding = ctrl.page_binding()?;
-        if !binding.is_live() || binding.installed.plugin_id != *plugin_id {
-            return None;
-        }
-        let key = (source_id.clone(), entry_id.clone());
-        if self.has_live_cached(&key, binding) || !self.can_start(&key, now) {
+        let (key, binding) = Self::source_key(ctrl, uri)?;
+        if self.live_entry(&key, binding).is_some() || !self.can_start(&key, now) {
             return None;
         }
         let (owner, view) = ctrl.active_browse_view()?;
+        let plugin_id = &binding.installed.plugin_id;
         if owner != plugin_id {
             return None;
         }
         let resource = ctrl
-            .source_entry_for_plugin(plugin_id, source_id, entry_id)
+            .source_entry_for_plugin(plugin_id, &key.0, &key.1)
             .and_then(|e| e.thumbnail.clone())?;
-        let binding = binding.clone();
-        let owner = owner.clone();
-        let view = *view;
         let spawned = ctrl.window().spawn_thumbnail_fetch(
             plugin_id,
             binding.clone(),
@@ -729,55 +715,32 @@ impl<T> ThumbnailCache<T> {
             &self.source_cancel,
             decode,
         );
-        self.register_spawned_fetch(owner, view, binding, key, now, spawned)
+        self.register_spawned_fetch(
+            owner.clone(),
+            Some(*view),
+            binding.clone(),
+            key,
+            now,
+            spawned,
+        )
     }
 
-    /// Completes a background `SourcePage` thumbnail fetch, returning `true` when the view changed.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn finish_fetch(
-        &mut self,
-        ctrl: &PluginController,
-        plugin_id: &str,
-        view: Id,
-        binding: &Arc<Binding>,
-        generation: Generation,
-        key: ThumbnailFetchKey,
-        outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
-        now: Instant,
-    ) -> bool {
-        let view_live = ctrl
-            .active_browse_view()
-            .is_some_and(|(cur_owner, cur_view)| cur_owner == plugin_id && *cur_view == view);
-        let still_valid =
-            binding.is_live() && view_live && ctrl.generation().context == generation.context;
-        self.apply_fetch_completion(binding, key, still_valid, outcome, now)
-    }
-
-    /// Side-effect-free lookup of a cached `Widget::ListItem` thumbnail for a live plugin.
-    pub fn cached_widget(
+    /// Returns the visible widget image and whether this frame can request it.
+    pub fn lookup_widget(
         &self,
         ctrl: &PluginController,
         plugin_id: &str,
         resource: &RemoteResource,
-    ) -> Option<&T> {
-        let binding = Self::live_widget_binding(ctrl, plugin_id)?;
-        let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, resource);
-        self.cached_for_key(&key, binding)
-    }
-
-    /// Side-effect-free check whether a `Widget::ListItem` thumbnail should be fetched.
-    pub fn needs_widget_fetch(
-        &self,
-        ctrl: &PluginController,
-        plugin_id: &str,
-        resource: &RemoteResource,
-        now: Instant,
-    ) -> bool {
+        allow_fetch: bool,
+    ) -> (Option<&T>, bool) {
         let Some(binding) = Self::live_widget_binding(ctrl, plugin_id) else {
-            return false;
+            return (None, false);
         };
         let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, resource);
-        !self.has_live_cached(&key, binding) && self.can_start(&key, now)
+        if let Some(hit) = self.cached_for_key(&key, binding) {
+            return (hit.image.as_ref(), false);
+        }
+        (None, allow_fetch && self.can_start(&key, Instant::now()))
     }
 
     /// Starts a bounded background fetch for a `Widget::ListItem` thumbnail under the
@@ -796,7 +759,7 @@ impl<T> ThumbnailCache<T> {
         self.prune_dead();
         let binding = Self::live_widget_binding(ctrl, plugin_id)?;
         let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, &resource);
-        if self.has_live_cached(&key, binding) || !self.can_start(&key, now) {
+        if self.live_entry(&key, binding).is_some() || !self.can_start(&key, now) {
             return None;
         }
         let binding = binding.clone();
@@ -812,12 +775,12 @@ impl<T> ThumbnailCache<T> {
             &cancel,
             decode,
         );
-        self.register_spawned_fetch(plugin_id.to_owned(), Id(0), binding, key, now, spawned)
+        self.register_spawned_fetch(plugin_id.to_owned(), None, binding, key, now, spawned)
     }
 
-    /// Completes a background `Widget::ListItem` thumbnail fetch, returning `true` if UI should repaint.
+    /// Source rows require their original browse view. Widgets survive source navigation.
     #[allow(clippy::type_complexity)]
-    pub fn finish_widget_fetch(
+    pub fn finish_fetch(
         &mut self,
         ctrl: &PluginController,
         binding: &Arc<Binding>,
@@ -826,7 +789,13 @@ impl<T> ThumbnailCache<T> {
         outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
         now: Instant,
     ) -> bool {
-        let still_valid = binding.is_live() && ctrl.generation().context == generation.context;
+        let view_live = key.source_view.is_none_or(|view| {
+            ctrl.active_browse_view().is_some_and(|(owner, current)| {
+                owner == &binding.installed.plugin_id && *current == view
+            })
+        });
+        let still_valid =
+            binding.is_live() && view_live && ctrl.generation().context == generation.context;
         self.apply_fetch_completion(binding, key, still_valid, outcome, now)
     }
 }
@@ -1051,6 +1020,7 @@ mod tests {
         let stale_ticket = ThumbnailFetchKey {
             key: key.clone(),
             fetch_id: id1,
+            source_view: Some(Id(1)),
         };
         assert_ne!(
             cache

@@ -1028,10 +1028,13 @@ pub(super) fn resolve_widget_thumbnail(
 ) -> Option<Arc<RenderImage>> {
     thumbnail.and_then(|res| {
         let shell = rctx.model.read(rctx.cx);
-        let cached = shell.cached_widget_thumbnail(rctx.pid, res);
-        if cached.is_none()
-            && rctx.missing_thumbs.len() < 8
-            && shell.needs_widget_thumbnail(rctx.pid, res)
+        let (cached, fetch) = shell.plugin_ui.thumbnails.lookup_widget(
+            shell.plugins(),
+            rctx.pid,
+            res,
+            rctx.missing_thumbs.len() < 8,
+        );
+        if fetch
             && !rctx
                 .missing_thumbs
                 .iter()
@@ -1040,7 +1043,7 @@ pub(super) fn resolve_widget_thumbnail(
             rctx.missing_thumbs
                 .push((rctx.pid.to_string(), res.clone()));
         }
-        cached
+        cached.cloned()
     })
 }
 

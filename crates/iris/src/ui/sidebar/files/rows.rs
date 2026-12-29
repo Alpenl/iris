@@ -387,11 +387,14 @@ fn item_row(
             thumb
         }
         MediaUri::Plugin { .. } if !item.is_folder() || folder_cover => {
-            let thumb = m.cached_plugin_thumbnail(item.row_uri());
-            if thumb.is_none() && m.needs_plugin_thumbnail(item.row_uri()) {
+            let (thumb, fetch) = m
+                .plugin_ui
+                .thumbnails
+                .lookup_source(m.plugins(), item.row_uri());
+            if fetch {
                 missing_thumbs.push(item.row_uri().clone());
             }
-            thumb
+            thumb.cloned()
         }
         _ => None,
     };

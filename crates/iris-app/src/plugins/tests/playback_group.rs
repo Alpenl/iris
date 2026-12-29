@@ -2916,6 +2916,61 @@ fn queue_cover_shares_the_visit_snapshot_and_drops_late_replies_after_replacemen
 }
 
 #[test]
+fn source_thumbnail_rejects_a_previous_view_of_the_same_row() {
+    use futures::executor::block_on;
+    use iris_core::media_uri::MediaUri;
+
+    let server = LoopbackMediaServer::start(b"media-fixture".to_vec());
+    let first = page(
+        json!([
+            {"kind":"audio","id":"track","name":"A",
+             "thumbnail":{"url":format!("{}/thumbnail",server.url),"origin_grant":"999999992"}},
+            {"kind":"audio","id":"b","name":"B"},
+            {"kind":"audio","id":"c","name":"C"},
+            {"kind":"audio","id":"d","name":"D"}
+        ]),
+        Some("cursor02"),
+    );
+    let last = page(json!([{"kind":"audio","id":"e","name":"E"}]), None);
+    let (mut rig, _) = first_page(&server, &first, &[(b"cursor02", &last)]);
+    let uri = MediaUri::Plugin {
+        plugin_id: PLUGIN.into(),
+        source_id: "album".into(),
+        entry_id: "track".into(),
+    };
+    let mut cache = crate::ThumbnailCache::default();
+    browse_native_album(&mut rig);
+    for refresh in [true, false] {
+        assert_eq!(cache.lookup_source(&rig.ctrl, &uri), (None, true));
+        let fetch = cache
+            .begin_fetch(&rig.ctrl, &uri, Instant::now(), |bytes, reserve| {
+                reserve(160 * 160 * 4).then(|| bytes.to_vec())
+            })
+            .unwrap();
+        assert_eq!(cache.lookup_source(&rig.ctrl, &uri), (None, false));
+        let result = block_on(fetch.rx);
+        assert!(matches!(result, Ok(Ok(_))));
+        if refresh {
+            browse_native_album(&mut rig);
+        }
+        assert_eq!(
+            cache.finish_fetch(
+                &rig.ctrl,
+                &fetch.binding,
+                fetch.generation,
+                fetch.key,
+                result,
+                Instant::now(),
+            ),
+            !refresh
+        );
+    }
+    let (image, fetch) = cache.lookup_source(&rig.ctrl, &uri);
+    assert_eq!(image.unwrap(), b"media-fixture");
+    assert!(!fetch);
+}
+
+#[test]
 fn visit_thumbnail_resolves_without_a_native_page_and_rechecks_the_live_row_on_completion() {
     use futures::executor::block_on;
 
