@@ -462,13 +462,13 @@ impl Plugin {
         result: Value,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         let Some(mut pending) = state.pending.remove(&operation_id) else {
-            // A completion from an obsolete generation is deliberately ignored.
             return Ok(Vec::new());
         };
 
         if pending.stream.is_none() {
             match completed::<HttpResult>(result) {
-                Ok(HttpResult::Response { stream_handle, status, .. }) => {
+                Ok(HttpResult::Response { stream_handle, status, headers, .. }) => {
+                    pending.response_headers = headers;
                     if !(200..300).contains(&status) {
                         host.close(stream_handle);
                         return Ok(vec![source_error(
@@ -529,7 +529,7 @@ impl Plugin {
                         if let Some(stream) = pending.stream.take() {
                             host.close(stream);
                         }
-                        return Ok(Self::finish_response(pending));
+                        return Self::finish_response(host, state, pending);
                     }
                     let stream = pending.stream.ok_or(ErrorCode::StaleHandle)?;
                     match host.submit(&Task::HttpRead { handle: stream, len: READ_CHUNK_BYTES }) {
@@ -558,39 +558,114 @@ impl Plugin {
         }
     }
 
-    fn finish_response(pending: PendingRequest) -> Vec<HostCommand> {
-        let value: Value = match iris_plugin_sdk::serde_json::from_slice(&pending.body) {
+    fn finish_response<H: Host>(
+        host: &mut H,
+        state: &mut WindowState,
+        pending: PendingRequest,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let encrypted = matches!(
+            &pending.kind,
+            PendingKind::GuestRegister { .. } | PendingKind::RecommendFeed { .. }
+        );
+        let response_bytes = if encrypted {
+            let content_type = response_header(&pending.response_headers, "content-type")
+                .unwrap_or("application/xcp");
+            let gzip = content_type.to_ascii_lowercase().contains("application/xcp");
+            match state
+                .crypto
+                .as_ref()
+                .ok_or(ErrorCode::BadState)?
+                .decode_response(&pending.body, gzip)
+            {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Ok(vec![source_error(
+                        pending.request_id,
+                        format!("解密皮皮搞笑响应失败：{error}"),
+                        SourceErrorKind::Network,
+                        None,
+                    )]);
+                }
+            }
+        } else {
+            pending.body.clone()
+        };
+
+        let value: Value = match iris_plugin_sdk::serde_json::from_slice(&response_bytes) {
             Ok(value) => value,
             Err(_) => {
-                return vec![source_error(
+                return Ok(vec![source_error(
                     pending.request_id,
                     "皮皮搞笑返回了无法识别的数据",
                     SourceErrorKind::Network,
                     None,
-                )];
+                )]);
             }
         };
 
         match pending.kind {
-            PendingKind::Resolve { referer, post_id, media_id } => {
-                let post = match parser::parse_share_response(&value, &post_id) {
-                    Ok(post) => post,
+            PendingKind::GuestRegister { identity } => {
+                let guest = match feed::parse_guest_response(&value, identity) {
+                    Ok(guest) => guest,
                     Err(message) => {
-                        return vec![source_error(
+                        return Ok(vec![source_error(
+                            pending.request_id,
+                            message,
+                            SourceErrorKind::Network,
+                            None,
+                        )]);
+                    }
+                };
+                state.guest = Some(guest);
+                Self::begin_recommend_feed(host, state, pending.request_id, "up")
+            }
+            PendingKind::RecommendFeed { direction: _ } => {
+                let posts = match parser::parse_recommend_response(&value) {
+                    Ok(posts) => posts,
+                    Err(message) => {
+                        return Ok(vec![source_error(
                             pending.request_id,
                             message,
                             SourceErrorKind::NotFound,
                             None,
-                        )];
+                        )]);
+                    }
+                };
+                let (page, cached) = feed::build_feed_page(posts);
+                for (entry_id, media) in cached {
+                    state.feed_media.insert(entry_id, media);
+                }
+                // Keep the recent pages playable without allowing an unbounded cache.
+                while state.feed_media.len() > 512 {
+                    let Some(oldest) = state.feed_media.keys().next().cloned() else {
+                        break;
+                    };
+                    state.feed_media.remove(&oldest);
+                }
+                Ok(vec![HostCommand::ProvideSourcePage {
+                    request_id: pending.request_id,
+                    page: Box::new(page),
+                }])
+            }
+            PendingKind::Resolve { referer, post_id, media_id } => {
+                let post = match parser::parse_share_response(&value, &post_id) {
+                    Ok(post) => post,
+                    Err(message) => {
+                        return Ok(vec![source_error(
+                            pending.request_id,
+                            message,
+                            SourceErrorKind::NotFound,
+                            None,
+                        )]);
                     }
                 };
                 let Some(item) = select_media(&post, media_id.as_deref()) else {
-                    return vec![source_error(
+                    return Ok(vec![source_error(
                         pending.request_id,
                         "帖子中没有可用的视频或图片",
                         SourceErrorKind::NotFound,
                         None,
-                    )];
+                    )]);
                 };
                 let kind = match item.kind {
                     parser::MediaKind::Video => SourceEntryKind::Video,
@@ -619,29 +694,29 @@ impl Plugin {
                 } else {
                     post.text.chars().take(200).collect()
                 };
-                vec![StreamBuilder::direct_http(resource)
+                Ok(vec![StreamBuilder::direct_http(resource)
                     .title(title)
                     .kind(kind)
                     .details(details)
-                    .into_command(pending.request_id)]
+                    .into_command(pending.request_id)])
             }
             PendingKind::BrowseShare { referer, post_id, mid } => {
                 let post = match parser::parse_share_response(&value, &post_id) {
                     Ok(post) => post,
                     Err(message) => {
-                        return vec![source_error(
+                        return Ok(vec![source_error(
                             pending.request_id,
                             message,
                             SourceErrorKind::NotFound,
                             None,
-                        )];
+                        )]);
                     }
                 };
                 let page = build_share_page(&post, &post_id, mid.as_deref(), &referer);
-                vec![HostCommand::ProvideSourcePage {
+                Ok(vec![HostCommand::ProvideSourcePage {
                     request_id: pending.request_id,
                     page: Box::new(page),
-                }]
+                }])
             }
         }
     }
