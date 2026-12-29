@@ -205,7 +205,6 @@ pub(in crate::ui::plugin_ui) struct Document {
     controls: probes::Controls,
     focus_mode: bool,
     preview: markdown::Preview,
-    editor_mounted: std::cell::Cell<bool>,
     notebook: notebook::Notebook,
 }
 impl Document {
@@ -222,7 +221,6 @@ impl Document {
             controls: Default::default(),
             focus_mode: false,
             preview: Default::default(),
-            editor_mounted: Default::default(),
             notebook: Default::default(),
         }
     }
@@ -239,7 +237,7 @@ impl Document {
         if self.tab() != reading::Tab::Body {
             return self.reader_key() == key;
         }
-        if self.editor_mounted.get() && self.owns_editor_field(key) {
+        if self.show_editor() && self.owns_editor_field(key) {
             return true;
         }
         self.searching(shell) && self.search_keys().iter().any(|k| k == key)
@@ -1599,10 +1597,7 @@ pub(in crate::ui) fn text_area(
         _ => px(0.),
     };
     let size = spec.height;
-    if let Some(d) = doc {
-        d.editor_mounted.set(d.show_editor());
-    }
-    let body = if let Some(d) = doc.filter(|d| d.preview.show && markdown) {
+    let body = if let Some(d) = doc.filter(|d| !d.show_editor()) {
         hstack(0.)
             .w_full()
             .min_w_0()

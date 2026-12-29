@@ -49,7 +49,7 @@ impl WindowShell {
                 .or_default()
                 .select_all();
             find
-        } else if d.editor_mounted.get() {
+        } else if d.show_editor() {
             key.to_string()
         } else {
             self.text_inputs.clear_active_form();
