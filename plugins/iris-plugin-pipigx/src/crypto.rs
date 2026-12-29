@@ -10,6 +10,7 @@ use cbc::{
     cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7},
 };
 use flate2::read::GzDecoder;
+use md5::{Digest, Md5};
 use iris_plugin_sdk::{api::v2::ErrorCode, client::Host};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -64,6 +65,14 @@ impl CryptoSession {
         &self.protocol_header
     }
 
+    /// The normal Pipi API signing mode is v2- followed by lowercase MD5
+    /// of the already AES-framed request bytes. The URL is used by the native
+    /// library only for a special internal marker path; public API endpoints
+    /// use the plain v2 form.
+    pub fn sign_request(&self, _url: &str, encrypted_body: &[u8]) -> String {
+        native_v2_signature(encrypted_body)
+    }
+
     /// Encrypt one JSON request body and prepend the 16-byte native IV header.
     pub fn encode_request(
         &self,
@@ -77,6 +86,16 @@ impl CryptoSession {
     pub fn decode_response(&self, body: &[u8], gzip: bool) -> Result<Vec<u8>, ErrorCode> {
         decode_aes128_cbc(&self.aes_key, body, gzip)
     }
+}
+
+fn native_v2_signature(encrypted_body: &[u8]) -> String {
+    let digest = Md5::digest(encrypted_body);
+    let mut hex = String::with_capacity(32);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("v2-{hex}")
 }
 
 fn encode_aes128_cbc(
@@ -182,6 +201,14 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn native_v2_signature_matches_md5_format() {
+        assert_eq!(
+            super::native_v2_signature(b"abc"),
+            "v2-900150983cd24fb0d6963f7d28e17f72"
+        );
     }
 
     #[test]
