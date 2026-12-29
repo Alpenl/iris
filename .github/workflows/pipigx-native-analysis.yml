@@ -105,7 +105,10 @@ jobs:
                           "0x8a800","0x7cea4",
                           // Actual AES-CBC primitives and the per-process key/bootstrap helpers.
                           "0x936dc","0x94208","0x9095c","0x90c30","0x912fc","0x917dc",
-                          "0x7cc94","0x7d45c","0x7d93c","0x7e054","0x7e1b8","0x7e330","0x7e5dc","0x7e7f0"};
+                          "0x7cc94","0x7d45c","0x7d93c","0x7e054","0x7e1b8","0x7e330","0x7e5dc","0x7e7f0",
+                          // Protocol key rotation, RSA envelope decoding, and AES framing helpers.
+                          "0x90830","0x919e4","0x934f8","0x94984","0x951ec","0x96154","0x9a424",
+                          "0x9aae8","0x9b030","0x9baa0","0x9b550","0x94bf0","0xa10a8"};
                       for (String value : addresses) {
                           Address address = currentProgram.getImageBase().add(Long.decode(value));
                           Function function = getFunctionAt(address);
