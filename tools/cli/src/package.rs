@@ -386,6 +386,18 @@ pub(super) fn inspect_archive(
     inspect_source(Root::Archive(files), manifest, Mode::Check, display).map(|(_, wire)| wire)
 }
 
+// Only on a failed exact decode, distinguish a recognized but omitted
+// declaration from a typo. Derive the field from the installed API, so an
+// ordinary empty permissions list is never mistaken for an omitted key.
+fn omitted_field<'a>(data: &[u8], wire: &'a Value) -> Option<&'a str> {
+    let manifest: Manifest = serde_json::from_slice(data).ok()?;
+    let normalized = serde_json::to_value(manifest).ok()?;
+    wire.as_object()?
+        .keys()
+        .find(|key| normalized.get(key.as_str()).is_none())
+        .map(String::as_str)
+}
+
 fn inspect_source(
     root: Root<'_>,
     data: &[u8],
@@ -398,23 +410,31 @@ fn inspect_source(
     {
         return Ok((samples::workspace(data, &wire)?, wire));
     }
-    // Manifest denies unknown root fields on the original bytes, and omits
-    // empty collections when serialized. Exclude these only from the extra
-    // round-trip comparison. Nested tagged variants still need that check.
-    let mut comparable = wire.clone();
-    if let Some(root) = comparable.as_object_mut() {
-        root.retain(|_, v| {
-            !v.as_array().is_some_and(Vec::is_empty)
-                && !v.as_object().is_some_and(serde_json::Map::is_empty)
-        });
-    }
-    let manifest: Manifest =
-        json::typed(MANIFEST, "$", data, &comparable).map_err(|mut issue| {
+    // Lint permits drafts with empty root collections. Check, pack and ZIP
+    // readback must retain every key, just like SDK validate-manifest.
+    let draft = (mode == Mode::Lint).then(|| {
+        let mut draft = wire.clone();
+        if let Some(root) = draft.as_object_mut() {
+            root.retain(|_, v| {
+                !v.as_array().is_some_and(Vec::is_empty)
+                    && !v.as_object().is_some_and(serde_json::Map::is_empty)
+            });
+        }
+        draft
+    });
+    let manifest: Manifest = json::typed(MANIFEST, "$", data, draft.as_ref().unwrap_or(&wire))
+        .map_err(|mut issue| {
             if let Some(spec) = wire.get("viewer")
                 && (!spec.is_object()
                     || serde_json::from_value::<ViewerSpec>(spec.clone()).is_err())
             {
                 issue.field = "viewer".into();
+            } else if mode == Mode::Check
+                && let Some(key) = omitted_field(data, &wire)
+            {
+                issue.field = key.into();
+                issue.reason = "empty declaration omitted by the SDK";
+                issue.hint = "Remove this optional key when it has no entries, then check again.";
             }
             issue
         })?;

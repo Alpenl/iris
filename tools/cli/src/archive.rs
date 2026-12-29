@@ -16,7 +16,7 @@ use iris_api::{
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read, Write},
     path::Path,
@@ -105,6 +105,14 @@ impl Inventory {
                 "invalid, duplicate or excessive archive paths",
             ));
         }
+        // SDK validate-manifest counts assets/ as directory one. Stored
+        // archives need not have separate records for these directories.
+        if name.matches('/').count() + usize::from(dir) > 16 {
+            return Err(reject(
+                "assets",
+                "asset paths may contain at most 16 directories including assets",
+            ));
+        }
         Ok(())
     }
 
@@ -124,10 +132,23 @@ impl Inventory {
     }
 
     fn finish(self) -> Result<Files, Diagnostic> {
+        // Account for implicit parents once, even if a ZIP records a
+        // directory after its children or many files share a directory.
+        let mut implicit = BTreeSet::new();
         for path in self.paths.keys() {
             for (index, _) in path.match_indices('/') {
-                if self.paths.get(&path[..index]) == Some(&false) {
-                    return Err(reject("path", "a file cannot contain a child entry"));
+                let parent = &path[..index];
+                match self.paths.get(parent) {
+                    Some(false) => {
+                        return Err(reject("path", "a file cannot contain a child entry"));
+                    }
+                    Some(true) => (),
+                    None => {
+                        implicit.insert(parent);
+                        if self.paths.len() + implicit.len() > ENTRY_LIMIT {
+                            return Err(reject("path", "too many archive files and directories"));
+                        }
+                    }
                 }
             }
         }

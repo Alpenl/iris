@@ -74,7 +74,7 @@ iris-cli dev --plain --sdk-reference example-reference review
 iris-cli test --expect-position 124.75 --sdk-reference example-reference review
 ```
 
-`check --sdk-reference` 读两个版本的清单和当前版本的三份命令、事件 JSON。它用已安装的 API 检查兼容性、授权、定位单位、未知可选事件、窗口和代次。这个入口不依赖维护者文档，也不核对生成页和源文件摘要。
+`check --sdk-reference` 读取 0.0.3、0.0.9 和 0.0.10 的清单。0.0.9 的命令和事件用于检查定位单位、权限、未知可选事件、窗口和代次。0.0.10 的实验样本用于检查查看器输入、分段读取和显示结果。检查只读取这些 JSON，不打开用户资源，也不核对生成页和源文件摘要。
 
 示例窗口 2 请求 120 秒，实际完成事件位于 119.75 秒。默认步长 5 秒对应下一目标 124.75 秒。把步长改为合法的 10 秒后，`check review` 仍通过，上述 `test` 会定位到 `preset.playback.seek_step` 并退出 1。运行 `iris-cli dev --sdk-reference example-reference review` 可查看 `sample_seek_target_seconds`。不带参考目录时可直接用 `iris-cli test --expect-position 5 review`。这项断言只比较离线预览的目标秒数，未测量真实媒体的跳转结果。
 
@@ -84,6 +84,7 @@ iris-cli test --expect-position 124.75 --sdk-reference example-reference review
 
 ```sh
 iris-cli create --template config review
+iris-cli check review
 iris-cli pack --out candidate review
 iris-cli check candidate/demo.review-v0.0.1.irisplugin
 iris-cli check --sha256 "$REVIEWED_SHA256" candidate/demo.review-v0.0.1.irisplugin
@@ -92,7 +93,27 @@ iris-cli test --expect-position 5 --sha256 "$REVIEWED_SHA256" candidate/demo.rev
 
 `pack` 按路径排序，固定 ZIP 时间与权限，收取 V2 清单、声明的 Wasm 入口和普通资产，同时生成 `SHA256SUMS`。本地回读只接受单盘、无注释、非 ZIP64 的 Stored ZIP。脚本模板仅作开发预览，Wasm 只查版本头。省略摘要时 `check` 返回 `digest_matched=false`，归档行为测试必须提供摘要。
 
+- 配置模板的最低 API 仍是 0.0.9。使用 [0.0.10 查看器实验](../../tests/fixtures/sdk/0.0.10/zh-Hans.md)时，需显式声明 `viewer`、`read_selected_resource` 和 `plugin.wasm`。用 `iris-cli --version` 核对检查器的 `api_version`，以归档报告的 `minimum_api` 核对插件要求。
+- 在 `plugin.json` 顶层加入 `"dependencies": []` 可复现草稿和交付检查的区别。`lint` 允许空占位，`check` 和 `pack` 会指出这个键。没有条目时省略 `dependencies`、`delivery_contracts` 和 `viewport_gestures`。`permissions: []` 仍可用于不请求权限的模板。
+- `check review` 只检查声明、引用和入口。`pack` 与归档回读还会检查未引用的资产。`assets/` 算第 1 层，最多 16 层目录。清单、入口、文件和目录共用 1024 项上限，ZIP 省略的父目录也占一项。
+
 本地结果始终显示 `UNVERIFIED`、`publishable=false` 和 `signed=false`。它不执行作者代码、安装或发布。正式交付还须由对应版本的独立校验器检查同一归档并经过审核。
+
+## 在主仓外对照 SDK
+
+将 [author_archive.py](tests/author_archive.py) 单独复制到空目录，准备可信的预编译程序和下文导出的 `example-reference`。将示例中的绝对路径换成本机路径。只使用 Python 标准库和 CLI 时，可单独运行第一条命令。
+
+```sh
+python3 -B author_archive.py --cli /opt/bin/iris-cli
+python3 -B author_archive.py --cli /opt/bin/iris-cli \
+  --validator /opt/iris/0.0.10/validate-manifest \
+  --legacy-validator /opt/iris/0.0.9/validate-manifest \
+  --sdk-reference /opt/iris/example-reference
+```
+
+第二条把同一份归档中的文件交给两个校验器。两者都应接受 0.0.9 时间笔记，只有 0.0.10 候选应接受查看器实验。两份样本使用公开清单和合成的八字节 Wasm 文件头，只验证打包与声明。回放还会替换同 ID、同版本包的权限，检查原摘要是否阻止对替换件的检查与行为测试。
+
+双版本复验成功时，`sdk_checked`、`legacy_sdk_checked`、`reference_checked` 均为 `true`。省略可选输入时对应项为 `false`。显式传入缺失或版本错配的校验器会使复验失败。
 
 ## 测试
 
