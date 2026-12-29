@@ -57,6 +57,52 @@ jobs:
             jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
           done
           grep -RInE 'guestRegister|register_guest|loadRecommend|feedSession|session_id|next_cb|h_did|h_av|h_pipi|h_ts|X-Xc|NetCrypto|sign' review > review/source-hits.txt || true
+      - name: Decompile native crypto JNI functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 300 \
+            https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.3.2_build/ghidra_11.3.2_PUBLIC_20250415.zip -o ghidra.zip
+          unzip -q ghidra.zip -d ghidra-dist
+          GHIDRA_DIR="$(find ghidra-dist -maxdepth 1 -type d -name 'ghidra_*' | head -1)"
+          mkdir -p scripts ghidra-project
+          cat > scripts/DumpNative.java <<'JAVA'
+          // Ghidra headless post-script: decompile the JNI registration and native entrypoints.
+          import ghidra.app.decompiler.*;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.address.Address;
+          import ghidra.program.model.listing.Function;
+          import java.io.File;
+          import java.io.PrintWriter;
+          public class DumpNative extends GhidraScript {
+              @Override
+              public void run() throws Exception {
+                  DecompInterface decomp = new DecompInterface();
+                  decomp.openProgram(currentProgram);
+                  File output = new File(getScriptArgs()[0]);
+                  try (PrintWriter out = new PrintWriter(output, "UTF-8")) {
+                      String[] addresses = {"0x762b4","0x76424","0x76438","0x76ce0","0x77118","0x77630","0x776b0","0x7774c","0x77838"};
+                      for (String value : addresses) {
+                          Address address = toAddr(Long.decode(value));
+                          Function function = getFunctionAt(address);
+                          if (function == null) function = createFunction(address, null);
+                          out.println("\n===== " + value + " " + (function == null ? "UNKNOWN" : function.getName()) + " =====");
+                          if (function == null) continue;
+                          DecompileResults result = decomp.decompileFunction(function, 120, monitor);
+                          if (result.decompileCompleted() && result.getDecompiledFunction() != null) {
+                              out.println(result.getDecompiledFunction().getC());
+                          } else {
+                              out.println("DECOMPILE_FAILED: " + result.getErrorMessage());
+                          }
+                      }
+                  }
+                  decomp.dispose();
+              }
+          }
+          JAVA
+          "$GHIDRA_DIR/support/analyzeHeadless" ghidra-project PipiCrypto \
+            -import libnet_crypto.so -scriptPath scripts -postScript DumpNative.java review/native-functions.c
+          cp libnet_crypto.so review/libnet_crypto.so
       - name: Upload native and request analysis
         uses: actions/upload-artifact@v4
         with:
