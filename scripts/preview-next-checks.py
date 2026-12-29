@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 GATE = runpy.run_path(str(HERE / "release/check-release-gate.py"))
 SUMMARY = runpy.run_path(str(HERE / "ci-summary.py"))
 LINUX, MAC_ARM, MAC_INTEL, WINDOWS = GATE["NEXT_DESKTOP_JOBS"]
+DESKTOP_RUNNERS = {LINUX: "ubuntu-24.04", MAC_ARM: "macos-15", MAC_INTEL: "macos-15-intel", WINDOWS: "windows-2025"}
 PLAYBACK = "Verify non-empty Next playback tests using the workspace binaries"
 
 # The jobs API exposes display names and steps, not the live needs context.
@@ -89,6 +90,16 @@ def check_jobs(data, run_id, attempt, sha):
             errors.append(f"{name} belongs to another run or commit")
         if not positive_id(job.get("run_attempt")) or job["run_attempt"] != attempt:
             errors.append(f"{name} does not belong to the latest attempt")
+        # Some saved responses lack these fields. A display name cannot override
+        # a different branch, workflow, or another target's explicit runner.
+        workflows = (None, "Checks", "Build pinned media SDK") if name == "windows-media / build" else (None, "Checks")
+        if job.get("head_branch") not in (None, "main") or job.get("workflow_name") not in workflows:
+            errors.append(f"{name} belongs to another branch or workflow")
+        labels = job.get("labels")
+        if name in DESKTOP_RUNNERS and labels is not None:
+            other_targets = set(DESKTOP_RUNNERS.values()) - {DESKTOP_RUNNERS[name]}
+            if not isinstance(labels, list) or any(not isinstance(label, str) or label in other_targets for label in labels):
+                errors.append(f"{name} has conflicting runner labels")
         expected = "skipped" if name == "advisories" else "success"
         if job.get("status") != "completed" or job.get("conclusion") != expected:
             errors.append(f"{name} expected completed/{expected}")
@@ -113,6 +124,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--sha", required=True, help="expected target commit")
     parser.add_argument("--run-id", required=True, type=int, help="expected Checks run")
+    parser.add_argument("--run-attempt", type=int, help="also compare with a separately recorded attempt number")
     parser.add_argument("--runs", required=True, type=Path, help="saved workflow_runs JSON")
     parser.add_argument("--jobs", required=True, type=Path, help="saved latest attempt jobs JSON")
     args = parser.parse_args(argv)
@@ -120,6 +132,8 @@ def main(argv=None):
     try:
         attempt = latest_attempt(read_snapshot(args.runs), args.run_id, args.sha)
         report.update(run_id=args.run_id, run_attempt=attempt, head_sha=args.sha)
+        if args.run_attempt is not None and args.run_attempt != attempt:
+            raise ValueError(f"expected attempt {args.run_attempt}, found {attempt} in workflow_runs")
         errors = check_jobs(read_snapshot(args.jobs), args.run_id, attempt, args.sha)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
         errors = ["could not read complete local UTF-8 JSON snapshots"]

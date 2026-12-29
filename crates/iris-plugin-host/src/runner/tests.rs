@@ -17,6 +17,7 @@ use std::{
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 mod comparison;
+mod panel;
 mod viewer;
 
 const ID: &str = "demo.notifications";

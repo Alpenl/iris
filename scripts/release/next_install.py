@@ -636,7 +636,8 @@ class _Rehearsal:
                         "different installation choices")
             identities[channel] = item
             history = self.channels.setdefault(channel, [])
-            release = {k: index[k] for k in ("version", "build", "program_tree_sha256")}
+            release = {k: index[k] for k in ("version", "build", "commit", "program_tree_sha256")}
+            release["build_sha256"] = digest
             require(len(history) < 2 and (not history or _order(history[0]) < _order(release)),
                     "expected a subsequent version or build")
             # Validate every destination before creating even the first copy.
@@ -717,9 +718,14 @@ class _Rehearsal:
             copy.probe()
 
     def _retire(self, retiring):
-        # If even one replacement is damaged, leave every previous copy intact.
-        self.probe()
         sources = {base: (source, index) for source, index, base, _, _ in self.sources}
+        if retiring:
+            # After retirement, the original package is the only fallback.
+            # Check all pinned inputs before the first deletion, including retries.
+            for source, expected in sources.values():
+                pin = expected["files"]["next-build.json"]["sha256"]
+                require(verify(source, pin) == expected, "changed recovery source")
+        self.probe()
         for copy in retiring:
             copy.remove(*sources[copy.base])
             self.copies.remove(copy)

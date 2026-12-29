@@ -112,7 +112,10 @@ impl Panel {
                 let status = save.description(*size);
                 return body
                     .when_some(save.target(), |body, path| {
-                        body.child(hint("保存目标")).child(address(path))
+                        body.child(hint(if save.second_target().is_some() { "保存目标 1" } else { "保存目标" })).child(address(path))
+                    })
+                    .when_some(save.second_target(), |body, path| {
+                        body.child(hint("保存目标 2")).child(address(path))
                     })
                     .child(
                         div()
@@ -121,9 +124,11 @@ impl Panel {
                             .aria_label(status.clone())
                             .child(status),
                     )
-                    .child(hint(
-                        "仅可写的持久普通资料支持跨重启保留断点。取消、关闭或断开会清理本次未保留的临时文件。",
-                    ));
+                    .child(hint(if save.second_target().is_some() {
+                        "两项只能在本窗口暂停和继续。取消、关闭或断开会清理未完成的临时文件，已完成的文件保留。"
+                    } else {
+                        "仅可写的持久普通资料支持跨重启保留断点。取消、关闭或断开会清理本次未保留的临时文件。"
+                    }));
             }
             let playback = if self.manifest_selected() {
                 if self
@@ -179,6 +184,7 @@ impl Panel {
             Action::CancelPlay => "取消点播",
             Action::Stop => "停止点播并断开",
             Action::SaveAs => "另存为…",
+            Action::Pair(command) => return command.label(),
             Action::ConfirmSave => "确认下载",
             Action::PauseSave => "暂停",
             Action::ResumeSave => "继续下载",
@@ -186,7 +192,10 @@ impl Panel {
             Action::RestoreSave => "确认恢复下载",
             Action::ReviewDiscard => "核对要丢弃的断点…",
             Action::DiscardSave => "确认丢弃此断点",
-            Action::CancelSave => "取消另存",
+            Action::CancelSave => self
+                .save
+                .as_ref()
+                .map_or("取消另存", |save| save.cancel_label()),
             Action::Up => "上级目录",
             Action::Refresh => "刷新",
             Action::Previous => "上一页",
@@ -264,6 +273,7 @@ impl Desktop {
                     | Action::Approve
                     | Action::Check
                     | Action::ConfirmSave
+                    | Action::Pair(super::save::PairAction::Confirm)
                     | Action::ResumeSave
                     | Action::RestoreSave
             );

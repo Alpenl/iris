@@ -3,11 +3,11 @@ use super::{Cue, MAX_CUES, push};
 use std::collections::BTreeMap;
 
 pub(super) const MAX_LYRICS_BYTES: usize = 1 << 20;
-const MIN_INTERLUDE_MS: u64 = 5_000;
+const MIN_INTERLUDE_MS: i64 = 5_000;
 
 /// Plain mm:ss, mm:ss.xx and mm:ss:xx. Retain millisecond precision.
-fn time(raw: &str) -> Option<u64> {
-    fn number(raw: &str, width: usize) -> Option<u64> {
+fn time(raw: &str) -> Option<i64> {
+    fn number(raw: &str, width: usize) -> Option<i64> {
         if raw.len() > width || !raw.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -17,7 +17,7 @@ fn time(raw: &str) -> Option<u64> {
     let (seconds, millis) = match rest.split_once(['.', ',', ':']) {
         Some((seconds, decimal)) => {
             let fraction = number(decimal, 6)?;
-            (seconds, 1000 * fraction / 10u64.pow(decimal.len() as u32))
+            (seconds, 1000 * fraction / 10i64.pow(decimal.len() as u32))
         }
         None => (rest, 0),
     };
@@ -56,7 +56,7 @@ pub(super) fn lyrics(text: &str) -> Option<Vec<Cue>> {
     let mut budget = MAX_LYRICS_BYTES;
     let mut offset = 0i32;
     let mut times = Vec::new();
-    let mut verses: BTreeMap<u64, String> = BTreeMap::new();
+    let mut verses: BTreeMap<i64, String> = BTreeMap::new();
     let mut count = 0;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         times.clear();
@@ -99,7 +99,7 @@ pub(super) fn lyrics(text: &str) -> Option<Vec<Cue>> {
     // Positive LRC offsets advance the words, independently of user delay.
     let mut cues = Vec::new();
     let mut lines = verses.into_iter().peekable();
-    let mut current: Option<(u64, String)> = None;
+    let mut current: Option<(i64, String)> = None;
     while let Some((start, words)) = lines.next() {
         if words.is_empty()
             && lines
@@ -108,7 +108,8 @@ pub(super) fn lyrics(text: &str) -> Option<Vec<Cue>> {
         {
             continue;
         }
-        let at = start.saturating_add_signed(-i64::from(offset));
+        // Do not collapse early lines into zero before applying user delay.
+        let at = start - i64::from(offset);
         if let Some((prev, last)) = current.take()
             && prev < at
         {
@@ -119,7 +120,7 @@ pub(super) fn lyrics(text: &str) -> Option<Vec<Cue>> {
         }
     }
     if let Some((start, last)) = current {
-        push(&mut cues, start, u64::MAX, &last)?;
+        push(&mut cues, start, i64::MAX, &last)?;
     }
     Some(cues)
 }

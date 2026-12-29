@@ -349,7 +349,7 @@ impl Runtime {
                 | ErrorCode::QuotaExceeded)
         );
         let result = subscription.check().and(response).and_then(|bytes| {
-            let commands = super::decode(&bytes, Capability::ReadState)?;
+            let commands = super::decode(&bytes, Capability::ReadState, None)?;
             if !commands.is_empty() {
                 return Err(ErrorCode::Denied);
             }

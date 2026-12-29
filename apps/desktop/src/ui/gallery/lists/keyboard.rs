@@ -24,7 +24,7 @@ impl Desktop {
             return;
         }
         view.cursor = index;
-        view.status = "";
+        view.status = None;
         view.controls(cx);
         window.focus(&view.focus, cx);
         cx.notify();
@@ -58,7 +58,7 @@ impl Desktop {
         if let Some(index) = state::destination(view.cursor, view.count(), height, ROW_HEIGHT, key)
         {
             view.cursor = index;
-            view.status = "";
+            view.status = None;
             view.controls(cx);
             view.reveal();
             window.focus(&view.focus, cx);

@@ -84,7 +84,8 @@ impl Row {
                 continue;
             }
             let mut mark = item.clone();
-            if mark.label.trim().is_empty() {
+            // Whitespace is valid label data. Only an absent label uses the ordinal.
+            if mark.label.is_empty() {
                 mark.label = format!("Marker {}", index + 1);
             }
             if !export.insert(mark) {

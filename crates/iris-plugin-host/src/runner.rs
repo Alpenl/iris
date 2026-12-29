@@ -6,7 +6,7 @@ mod viewer;
 pub use viewer::ViewerRequest;
 #[cfg(test)]
 mod tests;
-pub use crate::runtime::PHOTO_COMPARE;
+pub use crate::runtime::{PHOTO_COMPARE, declares_panel};
 use crate::{
     Capability,
     catalog::LocalTrust,
@@ -36,7 +36,15 @@ pub type Installation = (InstallStore, SelectedRelease, LocalTrust);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     PreviewNotifications,
-    ComparePhotos { source: u64, revision: u64 },
+    ComparePhotos {
+        source: u64,
+        revision: u64,
+    },
+    /// Request the host panel named by this command for the current media.
+    DockPanel {
+        media: u64,
+        revision: u64,
+    },
 }
 
 impl Mode {
@@ -45,6 +53,26 @@ impl Mode {
             source: folder.source,
             revision: folder.revision,
         }
+    }
+
+    fn accepts(self, scope: Scope, id: &str) -> bool {
+        let Scope::Normal {
+            profile,
+            window,
+            view,
+            media,
+        } = scope
+        else {
+            return false;
+        };
+        let target = match self {
+            Self::PreviewNotifications => return true,
+            Self::ComparePhotos { .. } => id == PHOTO_COMPARE,
+            Self::DockPanel {
+                media: approved, ..
+            } => media == approved,
+        };
+        target && ![profile, window, view, media].contains(&0)
     }
 }
 
@@ -79,16 +107,17 @@ pub struct Runner {
 
 impl Runner {
     pub fn supports(mode: Mode, access: Access) -> bool {
-        access.requester == Requester::User
-            && match mode {
-                Mode::PreviewNotifications => access.capability == Capability::Notifications,
-                Mode::ComparePhotos { source, revision } => {
-                    source != 0
-                        && revision != 0
-                        && access
-                            == Access::local(Capability::UiModal, Requester::User, source, revision)
-                }
+        let (capability, resource, revision) = match mode {
+            Mode::PreviewNotifications => {
+                return access.requester == Requester::User
+                    && access.capability == Capability::Notifications;
             }
+            Mode::ComparePhotos { source, revision } => (Capability::UiModal, source, revision),
+            Mode::DockPanel { media, revision } => (Capability::UiDockPanel, media, revision),
+        };
+        resource != 0
+            && revision != 0
+            && access == Access::local(capability, Requester::User, resource, revision)
     }
 
     pub fn submit(
@@ -109,13 +138,9 @@ impl Runner {
         } = request;
         session.expire();
         if !Self::supports(mode, access)
-            || (matches!(mode, Mode::ComparePhotos { .. })
-                && (id != PHOTO_COMPARE
-                    || !matches!(scope, Scope::Normal {profile, window, view, media}
-                    if profile != 0 && window != 0 && view != 0 && media != 0)))
+            || !mode.accepts(scope, id)
             || !session.is_enabled(owner)
             || !session.holds(index, access, binding)
-            || !matches!(scope, Scope::Normal { .. })
         {
             return Err(ErrorCode::Denied);
         }

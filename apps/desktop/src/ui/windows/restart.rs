@@ -20,11 +20,13 @@ pub(super) async fn run(session: &Session) -> Result<(), &'static str> {
         Operation::Init => fixture.publish(client.profile_id()).map_err(|_| FAILED)?,
         Operation::Import(folder) => {
             let before = fixture.clip(folder).map_err(|_| FAILED)?;
-            let scan = library::prepare(&client, folder.clone(), CancelToken::new()).await?;
+            let scan = library::prepare(&client, folder.clone(), CancelToken::new())
+                .await
+                .map_err(|_| FAILED)?;
             if fixture.clip(folder).map_err(|_| FAILED)? != before {
                 return Err(FAILED);
             }
-            let (_, keys) = scan.publish(&client).await?;
+            let (_, keys) = scan.publish(&client).await.map_err(|_| FAILED)?;
             let actual = library::resolve(&client, before.0, CancelToken::new()).await?;
             if actual.is_none() || keys != [None, actual] {
                 return Err(FAILED);

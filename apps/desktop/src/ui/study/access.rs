@@ -91,11 +91,14 @@ impl Contribution {
             } else {
                 Cap::ControlPlayback
             };
-            (
-                Mode::Highlight(high),
-                primary,
-                vec![primary, Cap::ReadState, Cap::ReadMediaAudio],
-            )
+            if !panel || issued(Cap::UiDockPanel).is_none() {
+                return Err(super::DENIED);
+            }
+            let mut caps = vec![Cap::UiDockPanel, Cap::ReadState, Cap::ReadMediaAudio];
+            if primary == Cap::ControlPlayback {
+                caps.push(primary);
+            }
+            (Mode::Highlight(high), primary, caps)
         } else if panel && issued(Cap::ReadState).is_some() && issued(Cap::UiDockPanel).is_some() {
             (
                 Mode::Editor,
@@ -142,14 +145,29 @@ impl Contribution {
         })
     }
 
+    /// Recheck the exact surface captured before submitting the guest command.
+    pub(in crate::ui) fn approved_panel(
+        &self,
+        owner: &Registration,
+        scope: Scope,
+        target: Target,
+        command: &str,
+    ) -> bool {
+        self.auth.owner() == owner
+            && self.auth.scope() == scope
+            && self.target == target
+            && self.auth.contains(Cap::UiDockPanel)
+            && match self.mode {
+                Mode::Highlight(action) => action.id() == command,
+                Mode::Editor => command == "study",
+                Mode::Minutes => false,
+            }
+    }
+
     pub(super) fn live(&self, view: &Desktop, cx: &Context<Desktop>) -> bool {
         view.current_progress() == Some(self.target)
             && view.command_owner() == Some(self.target.load)
-            && view
-                .plugin_center
-                .read(cx)
-                .inspect(|index, sessions| self.auth.available(index, sessions))
-                == Some(true)
+            && view.approved_study(&self.auth, self.target, cx)
     }
 
     pub(super) fn call<T>(

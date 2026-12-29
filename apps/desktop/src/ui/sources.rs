@@ -58,6 +58,7 @@ enum Action {
     CancelPlay,
     Stop,
     SaveAs,
+    Pair(save::PairAction),
     ConfirmSave,
     PauseSave,
     ResumeSave,
@@ -376,6 +377,7 @@ impl Desktop {
                 }
             }
             Action::SaveAs
+            | Action::Pair(_)
             | Action::ConfirmSave
             | Action::PauseSave
             | Action::ResumeSave

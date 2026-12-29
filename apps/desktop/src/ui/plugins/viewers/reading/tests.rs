@@ -3,6 +3,105 @@ use crate::ui::kit::Change;
 use iris_base::fs_util::FileStamp;
 use std::{collections::HashSet, fs};
 
+fn source() -> ResourceId {
+    ResourceId {
+        profile: 7,
+        account: 9,
+        source: 3,
+        object: 27,
+        revision: 100,
+        representation: 1,
+    }
+}
+
+#[test]
+fn returns_to_the_visible_unicode_passage_without_running_another_guest() {
+    let text = (0..1000)
+        .map(|i| format!("段落 {i} ☘"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let byte = text.find("段落 713 ☘").unwrap() + "段".len();
+    let anchor = Anchor {
+        byte,
+        clipped: 0.25,
+    };
+    let mut view = State::default();
+    view.enter_page(source(), [3; 32], "chapter-1", "章节", &text);
+    view.viewport = viewport::Viewport::resume(Some(anchor));
+    view.turn(Control::Start);
+    assert_eq!(view.sections.index(), Some(713));
+    view.turn(Control::Larger);
+    view.turn(Control::Full);
+    assert_eq!(view.viewport.anchor(), Some(anchor));
+    assert_eq!(view.size(), Some(18.));
+    view.turn(Control::Start);
+    view.leave_page();
+    view.enter_page(source(), [3; 32], "chapter-2", "下页", "second");
+    assert!(view.sections.index().is_none());
+    view.turn(Control::Start);
+    view.turn(Control::Larger);
+    view.leave_page();
+    view.enter_page(source(), [3; 32], "chapter-1", "章节", &text);
+    assert_eq!(view.sections.index(), Some(713));
+    assert_eq!(view.viewport.anchor(), Some(anchor));
+    assert_eq!(view.size(), Some(20.));
+    let visible = view
+        .visible("viewer", "1", &display(&text), Appearance::default())
+        .unwrap();
+    assert!(visible.ends_with("段落 713 ☘") && visible.contains("714 / 1000"));
+    view.turn(Control::Next);
+    assert_eq!(view.sections.index(), Some(714));
+    assert_eq!(view.viewport.anchor(), None);
+    view.turn(Control::Full);
+    assert_eq!(
+        view.viewport.anchor().unwrap().byte,
+        text.find("段落 714 ☘").unwrap()
+    );
+}
+
+#[test]
+fn changed_document_source_revision_package_and_withdrawn_session_never_reuse_a_page() {
+    let mut view = State::default();
+    let text = "one\ntwo";
+    view.enter_page(source(), [1; 32], "key", "top", text);
+    view.turn(Control::Start);
+    view.turn(Control::Next);
+    view.leave_page();
+    for (origin, package) in [
+        (
+            ResourceId {
+                account: 10,
+                ..source()
+            },
+            [1; 32],
+        ),
+        (
+            ResourceId {
+                revision: 101,
+                ..source()
+            },
+            [1; 32],
+        ),
+        (source(), [2; 32]),
+    ] {
+        view.enter_page(origin, package, "key", "top", text);
+        assert_eq!(view.sections.index(), None);
+        assert!(view.viewport.anchor().is_none());
+        view.leave_page();
+    }
+    view.enter_page(source(), [1; 32], "key", "top", "two\none\ntwo");
+    assert_eq!(view.sections.index(), None);
+    view.checking(Appearance::default());
+    assert!(view.notice(Appearance::default()).unwrap().contains("页首"));
+    view.turn(Control::Start);
+    view.turn(Control::Next);
+    view.leave_page();
+    view.load("");
+    view.enter_page(source(), [1; 32], "key", "top", "two\none\ntwo");
+    assert_eq!(view.sections.index(), None);
+    assert!(view.notice(Appearance::default()).is_none());
+}
+
 fn display(text: &str) -> ViewerResult {
     ViewerResult::Display {
         title: "章节".into(),

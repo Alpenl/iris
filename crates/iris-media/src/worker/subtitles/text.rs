@@ -3,6 +3,8 @@
 use iris_base::text::has_disallowed_multiline_char;
 use std::{collections::BTreeSet, sync::Arc};
 
+#[path = "ass.rs"]
+mod ass;
 #[path = "lrc.rs"]
 mod lrc;
 
@@ -13,9 +15,9 @@ const MAX_DISPLAY: usize = 4096;
 
 pub struct SubtitleTrack {
     pub(super) bytes: usize,
-    pub(super) starts: Vec<u64>,
+    pub(super) starts: Vec<i64>,
     pub(super) plain: Option<Arc<str>>,
-    changes: Vec<(u64, Option<usize>)>,
+    changes: Vec<(i64, Option<usize>)>,
     cues: Vec<Cue>,
 }
 
@@ -72,7 +74,7 @@ impl SubtitleTrack {
             }
             "srt" => timed_blocks(text, false)?,
             "vtt" => timed_blocks(text, true)?,
-            "ass" | "ssa" => dialogues(text)?,
+            "ass" | "ssa" => ass::dialogues(text)?,
             "lrc" => lrc::lyrics(text)?,
             _ => return None,
         };
@@ -123,15 +125,32 @@ impl SubtitleTrack {
         self.cues.len()
     }
 
-    fn visible(&self, millis: u64) -> Option<(u64, usize)> {
+    fn state(&self, millis: i64) -> Option<(i64, Option<usize>)> {
         let n = self.changes.partition_point(|(at, _)| *at <= millis);
-        let &(at, index) = self.changes.get(n.checked_sub(1)?)?;
+        self.changes.get(n.checked_sub(1)?).copied()
+    }
+
+    fn visible(&self, millis: i64) -> Option<(i64, usize)> {
+        let (at, index) = self.state(millis)?;
         Some((at, index?))
+    }
+
+    /// The primary target can precede a translation change or the start
+    /// of a gap. In that case seek to the current pair's common interval.
+    pub(super) fn paired_start(&self, other: &Self, target: i64, sample: i64) -> i64 {
+        if let Some((changed, current)) = other.state(sample)
+            && changed > target
+            && other.visible(target).map(|(_, index)| index) != current
+            && let Some((since, _)) = self.visible(sample)
+        {
+            return since.max(changed);
+        }
+        target
     }
 
     /// Prefer the original cue start. If another line occupied that point
     /// (or the clipped origin), only its reappearance can seek to this text.
-    pub(super) fn seek_point(&self, millis: u64, origin: u64) -> Option<(u64, bool)> {
+    pub(super) fn seek_point(&self, millis: i64, origin: i64) -> Option<(i64, bool)> {
         let (since, index) = self.visible(millis)?;
         let start = self.cues[index].start;
         let target = start.max(origin);
@@ -142,18 +161,18 @@ impl SubtitleTrack {
         }
     }
 
-    pub(super) fn at(&self, millis: u64) -> Option<Arc<str>> {
+    pub(super) fn at(&self, millis: i64) -> Option<Arc<str>> {
         Some(Arc::clone(&self.cues[self.visible(millis)?.1].text))
     }
 }
 
 struct Cue {
-    start: u64,
-    end: u64,
+    start: i64,
+    end: i64,
     text: Arc<str>,
 }
 
-fn push(cues: &mut Vec<Cue>, start: u64, end: u64, text: &str) -> Option<()> {
+fn push(cues: &mut Vec<Cue>, start: i64, end: i64, text: &str) -> Option<()> {
     if start >= end || cues.len() >= MAX_CUES {
         return None;
     }
@@ -176,10 +195,10 @@ enum Clock {
     Ass,
 }
 
-fn timestamp(raw: &str, kind: Clock) -> Option<u64> {
+fn timestamp(raw: &str, kind: Clock) -> Option<i64> {
     let decimal = |s: &str, width: usize| {
         if s.len() == width && s.bytes().all(|b| b.is_ascii_digit()) {
-            s.parse::<u64>().ok()
+            s.parse::<i64>().ok()
         } else {
             None
         }
@@ -260,66 +279,6 @@ fn timed_blocks(text: &str, vtt: bool) -> Option<Vec<Cue>> {
             }
         }
         push(&mut cues, start, end, &body)?;
-    }
-    Some(cues)
-}
-
-fn dialogues(text: &str) -> Option<Vec<Cue>> {
-    let mut lines = text.trim().lines().map(str::trim);
-    if !lines.next()?.eq_ignore_ascii_case("[Script Info]") {
-        return None;
-    }
-    let mut cues = Vec::new();
-    let mut events = false;
-    for line in lines {
-        if line.starts_with('[') {
-            if line.eq_ignore_ascii_case("[Fonts]") || line.eq_ignore_ascii_case("[Graphics]") {
-                return None;
-            }
-            events = line.eq_ignore_ascii_case("[Events]");
-            continue;
-        }
-        let Some((tag, value)) = line.split_once(':') else {
-            continue;
-        };
-        let tag = tag.trim_end();
-        if tag.eq_ignore_ascii_case("Video File") || tag.eq_ignore_ascii_case("Audio File") {
-            return None;
-        }
-        if !events || !tag.eq_ignore_ascii_case("Dialogue") {
-            continue;
-        }
-        let mut fields = value.splitn(10, ',');
-        let start = timestamp(fields.nth(1)?.trim(), Clock::Ass)?;
-        let end = timestamp(fields.next()?.trim(), Clock::Ass)?;
-        let raw = fields.nth(6)?;
-        let mut plain = String::new();
-        let mut chars = raw.chars();
-        let mut drawing = false;
-        while let Some(ch) = chars.next() {
-            match ch {
-                '{' => {
-                    let (tags, rest) = chars.as_str().split_once('}')?;
-                    for tag in tags.split('\\') {
-                        if let Some(mode) = tag
-                            .strip_prefix('p')
-                            .and_then(|v| v.trim().parse::<u32>().ok())
-                        {
-                            drawing = mode > 0;
-                        }
-                    }
-                    chars = rest.chars();
-                }
-                _ if drawing => {}
-                '\\' => match chars.next()? {
-                    'n' | 'N' => plain.push('\n'),
-                    'h' => plain.push(' '),
-                    _ => return None,
-                },
-                _ => plain.push(ch),
-            }
-        }
-        push(&mut cues, start, end, &plain)?;
     }
     Some(cues)
 }

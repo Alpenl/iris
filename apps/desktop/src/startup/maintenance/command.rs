@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path},
 };
 
-const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-queue OLD_DIR [--explain] or --import-note OLD_DIR STEM";
+const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --backup-preferences DIR, --restore-preferences DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-queue OLD_DIR [--explain] or --import-note OLD_DIR STEM";
 const BAD_REPLY: &str = "profile maintenance confirmation rejected; preview again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,8 @@ pub(super) enum Action<'a> {
     Backup,
     Restore,
     Repair,
+    BackupPreferences,
+    RestorePreferences,
     Preferences,
     Favorites,
     Queue,
@@ -24,6 +26,8 @@ impl Action<'_> {
             Self::Backup => "backup",
             Self::Restore => "restore",
             Self::Repair => "repair",
+            Self::BackupPreferences => "backup-preferences",
+            Self::RestorePreferences => "restore-preferences",
             Self::Preferences => "import-preferences",
             Self::Favorites => "import-favorites",
             Self::Queue => "import-queue",
@@ -57,6 +61,8 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         "--backup-profile" => Action::Backup,
         "--restore-profile" => Action::Restore,
         "--repair-profile" => Action::Repair,
+        "--backup-preferences" => Action::BackupPreferences,
+        "--restore-preferences" => Action::RestorePreferences,
         "--import-preferences" => Action::Preferences,
         "--import-favorites" => Action::Favorites,
         "--import-queue" => Action::Queue,
@@ -134,6 +140,21 @@ mod tests {
             vec!["--dev-profile", PARENT, "--backup-profile", PARENT],
             vec!["--probe-profile", PARENT, "--repair-profile", PARENT],
             vec!["--portable", "--import-favorites", PARENT],
+            vec!["--portable", "--backup-preferences", PARENT],
+            vec![
+                "--private-window",
+                "--profile-dir",
+                PARENT,
+                "--restore-preferences",
+                PARENT,
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--",
+                "--restore-preferences",
+                PARENT,
+            ],
             vec!["--profile-dir", PARENT, "--", "--import-queue", PARENT],
             vec![
                 "--probe-video",
@@ -175,6 +196,8 @@ mod tests {
             "--backup-profile",
             "--restore-profile",
             "--repair-profile",
+            "--backup-preferences",
+            "--restore-preferences",
             "--import-preferences",
             "--import-favorites",
             "--import-queue",
@@ -186,7 +209,7 @@ mod tests {
             assert!(!request.explain);
             assert_eq!(request.selector, &args[..2]);
             assert_eq!(request.directory, Path::new(PARENT));
-            if flag.starts_with("--import-") {
+            if flag.starts_with("--import-") || flag.ends_with("-preferences") {
                 assert_eq!(request.action.name(), &flag[2..]);
             }
             for extra in [
@@ -260,6 +283,20 @@ mod tests {
                 "--profile-dir",
                 PARENT,
                 "--backup-profile",
+                PARENT,
+                "--explain",
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--backup-preferences",
+                PARENT,
+                "--explain",
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--restore-preferences",
                 PARENT,
                 "--explain",
             ],

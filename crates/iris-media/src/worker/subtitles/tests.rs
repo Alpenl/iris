@@ -236,3 +236,65 @@ fn a_cue_at_zero_is_hidden_before_positive_delay_and_drawings_are_not_text() {
         Some("safe")
     );
 }
+
+#[test]
+fn ass_events_follow_the_declared_fields_and_keep_commas_in_spoken_text() {
+    let ass = r"[Script Info]
+[V4++ Styles]
+Format: Name, Fontname, Fontsize
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginT, MarginB, Effect, Text
+Dialogue: 1,0:00:00.20,0:00:01.30,Default,Guide,0,0,0,0,Banner,{\b1}北, 门{\b0}\NNorth, gate
+Comment: 0,0:00:00.20,0:00:01.30,Default,Guide,0,0,0,0,,never spoken";
+    let track = SubtitleTrack::parse("ass", ass).unwrap();
+    assert_eq!(track.at(199), None);
+    assert_eq!(track.at(200).as_deref(), Some("北, 门\nNorth, gate"));
+    assert_eq!(track.at(1300), None);
+    let ssa = "[Script Info]\n[Events]\nFormat: Marked, Name, Start, End, Text\nDialogue: Marked=0,Guide,0:00:01.23,0:00:02.34,东, 西";
+    let track = SubtitleTrack::parse("ssa", ssa).unwrap();
+    assert_eq!(track.starts, [1230]);
+    assert_eq!(track.at(2339).as_deref(), Some("东, 西"));
+    assert_eq!(track.at(2340), None);
+}
+
+#[test]
+fn ass_comments_are_inert_and_only_explicit_drawing_spans_hide_text() {
+    let ass = r"[Script Info]
+[Events]
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{p1}展厅{\p1}m 0 0 l 1 1{\p0\pos(5,5)}北侧
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\p1}m 3 3 l 9 9
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\t(0,300,\fs32\bord2)}下层";
+    let track = SubtitleTrack::parse("ass", ass).unwrap();
+    assert_eq!(track.at(0).as_deref(), Some("展厅北侧"));
+    assert_eq!(track.starts, [0, 3000]);
+    assert_eq!(track.at(2500), None);
+    assert_eq!(track.at(3000).as_deref(), Some("下层"));
+}
+
+#[test]
+fn literal_backslashes_do_not_reject_the_entire_ass_track() {
+    let ass = r"[Script Info]
+[Events]
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,集合 A \ B\N分区 C:\Data\Plan
+Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,反斜杠 \";
+    let track = SubtitleTrack::parse("ass", ass).unwrap();
+    assert_eq!(
+        track.at(0).as_deref(),
+        Some("集合 A \\ B\n分区 C:\\Data\\Plan")
+    );
+    assert_eq!(track.at(2000).as_deref(), Some("反斜杠 \\"));
+}
+
+#[test]
+fn ambiguous_ass_event_headers_cannot_silently_fall_back_to_fixed_columns() {
+    for columns in [
+        "Layer, Start, Start, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        "Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Text, Effect",
+        "Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Name",
+    ] {
+        let source = format!(
+            "[Script Info]\n[Events]\nFormat: {columns}\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,不应显示"
+        );
+        assert!(SubtitleTrack::parse("ass", &source).is_none());
+    }
+}

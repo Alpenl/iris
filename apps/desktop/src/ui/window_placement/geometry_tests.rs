@@ -82,6 +82,48 @@ fn unplugging_fullscreen_monitor_recenters_a_reachable_normal_window() {
 }
 
 #[test]
+fn a_sliver_on_the_primary_screen_does_not_identify_an_unplugged_fullscreen_display() {
+    // A backend without stable IDs saved a window on the left display.
+    // Only its rightmost 20 points still intersect the desktop after unplug.
+    for mode in [Mode::Fullscreen, Mode::Maximized] {
+        let saved_frame = Saved {
+            normal: Rect::new(-940., 100., 960., 630.),
+            display: None,
+            mode,
+        };
+        assert_eq!(
+            restore(Some(saved_frame), &[MAIN, SIDE], DEFAULT, MIN),
+            Some((1, saved(Rect::new(-960., 100., 960., 630.), SIDE, mode)))
+        );
+        assert_eq!(
+            restore(Some(saved_frame), &[MAIN], DEFAULT, MIN),
+            Some((0, saved(DESK, MAIN, Mode::Windowed)))
+        );
+    }
+}
+
+#[test]
+fn equal_local_bounds_are_not_evidence_of_a_specific_fullscreen_display() {
+    let other = Screen {
+        work: MAIN.work,
+        ..SIDE
+    };
+    let anonymous = Saved {
+        normal: DESK,
+        display: None,
+        mode: Mode::Fullscreen,
+    };
+    assert_eq!(
+        restore(Some(anonymous), &[MAIN, other], DEFAULT, MIN),
+        Some((0, saved(DESK, MAIN, Mode::Windowed)))
+    );
+    assert_eq!(
+        restore(Some(anonymous), &[MAIN], DEFAULT, MIN),
+        Some((0, saved(DESK, MAIN, Mode::Fullscreen)))
+    );
+}
+
+#[test]
 fn partially_visible_is_clamped_and_small_work_area_wins_over_minimum() {
     let raw = Rect::new(1210., -20., 720., 600.);
     assert_eq!(

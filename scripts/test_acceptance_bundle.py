@@ -36,6 +36,14 @@ def report():
     }
 
 
+def ci_report():
+    data = report()
+    data.update(ci_verified=True, run_id="1234", run_attempt="2")
+    data["records"]["folder-skips"].update(source_dirty=False, version="0.0.35", platform="macos",
+                                           arch="arm64", run_id="1234", run_attempt="2")
+    return data
+
+
 def png(width=1, height=1, data=b"\0\xff\0\0", private=True, trailing=b""):
     def chunk(kind, content):
         return len(content).to_bytes(4, "big") + kind + content + zlib.crc32(kind + content).to_bytes(4, "big")
@@ -129,6 +137,41 @@ class BundleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bundle.write_bundle(self.root / "partial.zip", report(), [])
         self.assertFalse((self.root / "partial.zip").exists())
+
+    def test_success_from_a_different_attempt_or_platform_cannot_enter_the_bundle(self):
+        for key, value in (("run_id", "1235"), ("run_attempt", "1"), ("source_dirty", True),
+                           ("arch", "x86_64"), ("platform", "windows"), ("version", "0.0.36")):
+            data = ci_report()
+            data["records"]["folder-skips"][key] = value
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                bundle._package(data, [])
+
+    def test_resealed_summary_cannot_move_results_to_a_later_attempt(self):
+        files = bundle._package(ci_report(), [])
+        data = json.loads(files["report.json"])
+        data["run_attempt"] = "3"
+        files["report.json"] = bundle._json(data)
+        files["index.html"] = bundle._html(data)
+        del files["SHA256SUMS"]
+        files["SHA256SUMS"] = bundle._manifest(files)
+        with self.assertRaises(ValueError):
+            bundle.verify_bundle(self.file("relabelled.zip", bundle._archive(files)))
+
+    def test_original_sources_survive_round_trip_without_filling_in_missing_attempts(self):
+        data = ci_report()
+        bundle.write_bundle(self.output, data, [])
+        row = bundle.verify_bundle(self.output)["records"]["folder-skips"]
+        for key in ("version", "platform", "arch", "run_id", "run_attempt", "source_dirty"):
+            self.assertEqual(row[key], data[key])
+        del data["records"]["folder-skips"]["run_attempt"]
+        partial = self.root / "partial.zip"
+        bundle.write_bundle(partial, data, [])
+        self.assertNotIn("run_attempt", bundle.verify_bundle(partial)["records"]["folder-skips"])
+        with zipfile.ZipFile(partial) as archive:
+            self.assertIn("尝试 未核对", archive.read("index.html").decode())
+        before = partial.read_bytes()
+        bundle.verify_bundle(partial)
+        self.assertEqual(partial.read_bytes(), before)
 
     def test_comparisons_are_recomputed_and_preserve_non_comparability(self):
         baseline = self.file("base.json", capture("a", 123))

@@ -110,6 +110,97 @@ fn audio_card_uses_only_observed_tags_and_explicit_lyrics() {
 }
 
 #[test]
+fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("hall.wav");
+    std::fs::write(&clip, tagged_audio()).unwrap();
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let (tx, wake) = sync_channel(1);
+    let playback = Playback::start(id, clip, 0, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    let wait = |expected: Option<Command>, ready: fn(&crate::Update) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut applied = expected.is_none();
+        let mut last = None;
+        while Instant::now() < deadline {
+            if wake
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                break;
+            }
+            let Some(delivery) = playback.take() else {
+                continue;
+            };
+            let update = delivery.unwrap();
+            assert_eq!(update.id, id);
+            last = Some((update.state.paused, update.state.position));
+            if let Some(command) = expected {
+                assert!(!update.receipts.contains(&Receipt::Rejected(command)));
+                applied |= update.receipts.contains(&Receipt::Applied(command));
+            }
+            if applied && ready(&update) {
+                return update;
+            }
+        }
+        panic!("missing state for {expected:?}, applied={applied}, last pause and time={last:?}");
+    };
+    let initial = wait(None, |u| {
+        u.subtitles.song.is_some() && u.state.duration.is_some()
+    });
+    assert!(session.observe(id, initial.state));
+    if !initial.state.paused {
+        let pause = session.command(Action::Toggle).unwrap();
+        playback.send(pause).unwrap();
+        assert!(session.observe(id, wait(Some(pause), |u| u.state.paused).state));
+    }
+    let main = r"[Script Info]
+[Events]
+Format: Layer, Start, End, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,{\b1}大厅, 东门";
+    let other = "[offset:+500]\n[00:00.50]East door\n[00:01.25]Access check";
+    for (slot, ext, words) in [(Primary, "ass", main), (Secondary, "lrc", other)] {
+        let attach = session
+            .command(Action::Subtitle(SubtitleAction::Attach(slot)))
+            .unwrap();
+        playback
+            .send_subtitle(attach, SubtitleTrack::parse(ext, words).unwrap())
+            .unwrap();
+        assert!(session.observe(id, wait(Some(attach), |u| u.state.paused).state));
+    }
+    let delay = session
+        .command(Action::Subtitle(SubtitleAction::DelayByMs(250)))
+        .unwrap();
+    playback.send(delay).unwrap();
+    assert!(session.observe(id, wait(Some(delay), |u| u.subtitles.delay_ms == 250).state));
+    let forward = session
+        .command(Action::Seek(Duration::from_millis(1500)))
+        .unwrap();
+    playback.send(forward).unwrap();
+    let shown = wait(Some(forward), |u| {
+        u.state.paused && u.state.position == Duration::from_millis(1500)
+    });
+    assert!(session.observe(id, shown.state));
+    let song = shown.subtitles.song.unwrap();
+    let row = song.rows.iter().find(|row| row.active).unwrap();
+    assert_eq!(row.time, Duration::from_millis(250));
+    assert_eq!(row.primary.as_deref(), Some("大厅, 东门"));
+    assert_eq!(row.secondary.as_deref(), Some("Access check"));
+    assert_eq!(row.seek, Duration::from_secs(1));
+    let click = session.command(Action::Seek(row.seek)).unwrap();
+    playback.send(click).unwrap();
+    let landed = wait(Some(click), |u| {
+        u.state.paused && u.state.position == Duration::from_secs(1)
+    });
+    assert_eq!(landed.subtitles.primary, row.primary);
+    assert_eq!(landed.subtitles.secondary, row.secondary);
+    playback.shutdown().unwrap();
+}
+
+#[test]
 fn a_rejected_track_change_keeps_the_local_movie_and_previous_cue() {
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("captions.mkv");

@@ -11,6 +11,8 @@ use iris_plugin_host::{
 };
 use std::{fs, time::Instant};
 
+mod learning;
+
 fn fixture() -> (tempfile::TempDir, Profile) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -179,6 +181,10 @@ fn a_release_cannot_supply_its_own_approval_or_replace_the_trust_directory() {
 fn signed_fixture(archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
     let input =
         PathBuf::from(std::env::var_os("IRIS_WASM_FIXTURE_DIR").expect("run wasm_fixture first"));
+    signed_fixture_at(&input, archive)
+}
+
+fn signed_fixture_at(input: &Path, archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
     let (dir, profile) = fixture();
     for name in ["trust", "release"] {
         fs::create_dir(dir.path().join(name)).unwrap();

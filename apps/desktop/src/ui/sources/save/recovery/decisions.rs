@@ -39,6 +39,7 @@ fn discarding_requires_a_distinct_confirmation_and_default_focus_stays_on_cancel
         let initial = actions(&save);
         assert!(initial.first() == Some(&Action::CancelSave));
         assert!(initial.contains(&Action::ReviewDiscard));
+        assert!(!initial.contains(&Action::Pair(PairAction::Add)));
         assert!(!initial.contains(&Action::DiscardSave));
         assert_eq!(initial.contains(&Action::RestoreSave), matches);
         assert!(save.take_target(Start::New).is_none());
@@ -99,7 +100,14 @@ fn temporary_and_read_only_profiles_cannot_retain_or_reopen_external_prefixes() 
     .unwrap();
     deny(transient.client());
     let mut save = prompt(&path, None, false);
-    assert!(actions(&save) == [Action::CancelSave, Action::ConfirmSave]);
+    assert!(
+        actions(&save)
+            == [
+                Action::CancelSave,
+                Action::ConfirmSave,
+                Action::Pair(PairAction::Add)
+            ]
+    );
     assert!(save.description(TOTAL).contains("本次会话"));
     save.review_discard();
     assert!(save.take_target(Start::Discard).is_none());

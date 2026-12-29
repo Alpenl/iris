@@ -403,6 +403,20 @@ impl PausedDownload {
         self.0.file.leave_checkpoint();
     }
 
+    /// The independent save can be cancelled during the local prefix
+    /// rehash, before this function returns a live Download to the worker.
+    pub fn resume_cancellable(
+        self,
+        mode: ProfileMode,
+        reader: ReadHandle,
+        owner: &CancelToken,
+    ) -> Result<Download, DownloadError> {
+        owner
+            .link(&reader.cancellation())
+            .map_err(|_| ReadError::Revoked)?;
+        self.resume(mode, reader)
+    }
+
     /// A fresh grant from the very same login, object, revision and byte
     /// representation is mandatory, even for an equal-size replacement.
     pub fn resume(
@@ -575,6 +589,33 @@ mod tests {
             assert_eq!(result.err(), Some(DownloadError::Read(denial)));
         }
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_withdrawn_resume_cannot_rehash_or_retire_the_other_writer() {
+        let root = tempdir().unwrap();
+        let source = source(ID);
+        let mut a = start(&source, &root.path().join("left"));
+        let mut b = start(&source, &root.path().join("right"));
+        assert_eq!(a.advance_together(&mut b), (more(), more()));
+        let paused = a.pause().unwrap();
+        let stop = CancelToken::new();
+        stop.cancel();
+        let reader = grant(&source, ReadPurpose::Download, 0..SIZE);
+        let child = reader.cancellation();
+        assert_eq!(
+            paused
+                .resume_cancellable(ProfileMode::Normal, reader, &stop)
+                .err(),
+            Some(DownloadError::Read(ReadError::Revoked))
+        );
+        assert!(child.is_cancelled());
+        assert!(matches!(
+            b.advance(),
+            Ok(DownloadStep::Saved { bytes: SIZE, .. })
+        ));
+        assert!(!root.path().join("left").exists());
+        assert_eq!(root.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]

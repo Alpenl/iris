@@ -150,21 +150,21 @@ impl Desktop {
                 "取消扫描",
                 "取消媒体库目录扫描",
                 "Cancel scan",
-                "Cancel library scan",
+                "Cancel scan of this folder",
             ),
             Command::Collection => (
                 "gallery-library",
                 "资料库",
                 "本地收藏和失联项目",
                 "Library",
-                "Local favorites and missing items",
+                "Library, favorites and missing items",
             ),
             Command::Lists => (
                 "gallery-playlists",
                 "列表",
                 "管理播放列表与插播",
                 "Lists",
-                "Manage playlists and queue next",
+                "Lists and Play Next",
             ),
             Command::Filmstrip => (
                 "gallery-filmstrip",
@@ -336,10 +336,6 @@ impl Desktop {
             .role(Role::ListBox)
             .aria_label(a.label("图库项目", "Gallery items"))
             .aria_orientation(Orientation::Vertical)
-            .aria_description(a.label(
-                "上下键移动，回车打开。F6 切换区域，Esc 收起。",
-                "Use arrow keys to browse, Enter to open, F6 to move focus, Escape to close.",
-            ))
             .aria_size_of_set(if stale { 0 } else { rows.len() })
             .w_full()
             .min_h_0()
@@ -355,7 +351,19 @@ impl Desktop {
         if stale || rows.len() == 0 {
             let view = cx.weak_entity();
             let owner = self.gallery.mount.clone();
+            let message = if stale {
+                a.label("目录已变化，请重新载入", "Reload the changed directory")
+            } else {
+                a.label("没有符合条件的项目", "No matching items")
+            };
             return list
+                .aria_description(format!(
+                    "{message}{}",
+                    a.label(
+                        "。F6 切换区域，Esc 收起。",
+                        ". F6 moves focus. Esc closes Gallery."
+                    ),
+                ))
                 .relative()
                 .child(
                     gpui::canvas(
@@ -366,12 +374,12 @@ impl Desktop {
                     .inset_0()
                     .size_full(),
                 )
-                .child(div().p(px(8.)).text_color(rgb(SECONDARY)).child(if stale {
-                    a.label("目录已变化，请重新载入", "Reload the changed directory")
-                } else {
-                    a.label("没有符合条件的项目", "No matching items")
-                }));
+                .child(div().p(px(8.)).text_color(rgb(SECONDARY)).child(message));
         }
+        list = list.aria_description(a.label(
+            "上下键移动，回车打开。F6 切换区域，Esc 收起。",
+            "Use arrow keys to browse, Enter to open, F6 to move focus, Escape to close.",
+        ));
         for (action, key) in [
             (AccessibleAction::ScrollUp, "pageup"),
             (AccessibleAction::ScrollDown, "pagedown"),

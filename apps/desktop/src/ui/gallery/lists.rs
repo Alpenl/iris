@@ -112,6 +112,15 @@ impl Grants {
 }
 
 impl Gallery {
+    pub(in crate::ui) fn update_playlist_language(&self, english: bool, cx: &mut Context<Desktop>) {
+        if let Some(name) = self.lists.view.as_ref().and_then(|view| view.name.as_ref()) {
+            name.update(cx, |field, cx| {
+                field.draft.set_playlist_english(english);
+                cx.notify();
+            });
+        }
+    }
+
     pub(in crate::ui) fn playlist_path(&self, key: MediaKey, session: u64) -> Option<PathBuf> {
         self.lists.grants.path(session, key).cloned()
     }
@@ -183,7 +192,8 @@ pub(super) struct View {
     cursor: usize,
     offered: Option<Offered>,
     pending: Option<Pending>,
-    status: &'static str,
+    // The language can change while the sidebar and its editor stay open.
+    status: Option<(&'static str, &'static str)>,
     name: Option<Entity<SingleLine>>,
     review: Option<Box<playlist::Review>>,
     unavailable: HashSet<MediaKey>,
@@ -208,7 +218,7 @@ impl View {
             cursor: 0,
             offered,
             pending: None,
-            status: "",
+            status: None,
             name: None,
             review: None,
             unavailable: HashSet::new(),

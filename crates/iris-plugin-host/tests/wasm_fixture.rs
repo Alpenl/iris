@@ -2,6 +2,8 @@
 //! on an explicit --ignored run with IRIS_WASM_FIXTURE_DIR set to a fresh,
 //! private child of the process temporary directory. Keep trust/ separate
 //! from release/ when copying both to the initialized development profile.
+#[path = "wasm/learning.rs"]
+mod learning;
 #[path = "wasm/playback/fixture.rs"]
 mod playback;
 
@@ -210,6 +212,12 @@ fn install_jobs_pair() {
         );
         export_release(&folder, &bytes, id, "offline/jobs-fixture").unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires one SDK learning package, both reviewed digests and a fresh private directory"]
+fn install_learning_fixture() {
+    learning::export();
 }
 
 /// Only the explicitly selected example archive may use this exercise.

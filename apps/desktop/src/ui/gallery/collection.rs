@@ -95,7 +95,8 @@ pub(super) struct Collection {
     scope: Scope,
     decision: Option<Decision>,
     pending: Option<Pending>,
-    status: &'static str,
+    // Keep a pending or completed notice in step with live language changes.
+    status: Option<(&'static str, &'static str)>,
     focus: FocusHandle,
     buttons: Vec<(LibraryAction, FocusHandle)>,
     scroll: UniformListScrollHandle,
@@ -112,7 +113,7 @@ impl Collection {
             scope: Scope::All,
             decision: None,
             pending: None,
-            status: "",
+            status: None,
             focus: cx.focus_handle().tab_index(LIST_TAB).tab_stop(true),
             buttons: Vec::new(),
             scroll: UniformListScrollHandle::new(),
@@ -272,10 +273,10 @@ impl Desktop {
             Back if view.decision.is_some() || view.pending.is_some() => {
                 view.pending = None;
                 view.decision = None;
-                view.status = self.appearance.label(
+                view.status = Some((
                     "已取消，请刷新核对当前状态",
                     "Cancelled. Refresh to check the current status.",
-                );
+                ));
                 view.project(selected, cx);
                 window.focus(view.active(), cx);
                 cx.notify();
@@ -284,7 +285,7 @@ impl Desktop {
             Refresh => self.collection_submit(Work::Refresh, Update::Refresh, selected, window, cx),
             Filter => {
                 view.scope = view.scope.next();
-                view.status = "";
+                view.status = None;
                 view.cursor = 0;
                 view.project(selected, cx);
                 window.focus(view.active(), cx);
@@ -318,7 +319,7 @@ impl Desktop {
                     group: group.to_owned(),
                     count,
                 });
-                view.status = "";
+                view.status = None;
                 view.mount = Mount::default();
                 view.controls(cx);
                 window.focus(view.active(), cx);
@@ -375,10 +376,10 @@ impl Desktop {
             self.close_collection(window, cx);
             self.open_source_row(slot, row, window, cx);
         } else if let Some(view) = self.gallery.collection.as_mut() {
-            view.status = self.appearance.label(
+            view.status = Some((
                 "请在图库添加此项目所在目录再播放",
                 "Add the containing folder in Gallery to play.",
-            );
+            ));
             cx.notify();
         }
     }
@@ -447,10 +448,10 @@ impl Desktop {
                         return;
                     }
                     _ => {
-                        view.status = a.label(
+                        view.status = Some((
                             "无法选择新位置，请重试",
                             "Could not choose a location. Retry.",
-                        );
+                        ));
                         window.focus(view.active(), cx);
                         return;
                     }
@@ -500,7 +501,7 @@ impl Desktop {
             selected,
         });
         view.mount = Mount::default();
-        view.status = self.appearance.label("正在核对资料…", "Checking library…");
+        view.status = Some(("正在核对资料…", "Checking library…"));
         view.controls(cx);
         window.focus(view.active(), cx);
         cx.notify();
@@ -544,37 +545,36 @@ impl Desktop {
             return;
         }
         let was_focused = focus && view.focused(window);
-        let a = self.appearance;
         view.status = match outcome {
-            Err(relink::Error::Busy) => a.label(
+            Err(relink::Error::Busy) => Some((
                 "无法读写资料库，请刷新重试",
                 "Library unavailable. Refresh and retry.",
-            ),
-            Err(relink::Error::Changed) => a.label(
+            )),
+            Err(relink::Error::Changed) => Some((
                 "文件、授权或目录已变化，请刷新后重试",
                 "File, access or library changed. Refresh and try again.",
-            ),
-            Err(relink::Error::Candidate) => a.label(
+            )),
+            Err(relink::Error::Candidate) => Some((
                 "候选不可用、内容不同或位置已占用",
                 "File unavailable, different, or already in use.",
-            ),
+            )),
             Ok(Response::Review(choice)) => {
                 if view
                     .selected()
                     .is_some_and(|r| r.target.key == choice.target().0 && !r.available)
                 {
                     view.decision = Some(Decision::Link(choice));
-                    ""
+                    None
                 } else {
-                    a.label("原项目已变化，请刷新", "Item changed. Refresh first.")
+                    Some(("原项目已变化，请刷新", "Item changed. Refresh first."))
                 }
             }
             Ok(Response::Rows(records)) => {
                 view.records = records;
                 match pending.update {
-                    Update::Refresh => "",
-                    Update::Favorite(true) => a.label("已加入收藏", "Added to favorites."),
-                    Update::Favorite(false) => a.label("已取消收藏", "Removed from favorites."),
+                    Update::Refresh => None,
+                    Update::Favorite(true) => Some(("已加入收藏", "Added to favorites.")),
+                    Update::Favorite(false) => Some(("已取消收藏", "Removed from favorites.")),
                     Update::Disconnect(folder) => {
                         self.gallery.lists.forget_folder(&folder);
                         if self.gallery.source.is_some()
@@ -590,19 +590,19 @@ impl Desktop {
                             self.gallery.previews.clear(window);
                         }
                         view.scope = Scope::Missing;
-                        a.label(
+                        Some((
                             "已标记目录失联，原文件保持不变",
                             "Folder marked offline. Files are unchanged.",
-                        )
+                        ))
                     }
                     Update::Relink => {
                         view.scope = Scope::All;
-                        a.label(
+                        Some((
                             "已重新关联。播放前请先添加新目录",
                             "Relinked. Add the new folder before playing.",
-                        )
+                        ))
                     }
-                    Update::Preview => a.label("请重新选择文件", "Select the file again."),
+                    Update::Preview => Some(("请重新选择文件", "Select the file again.")),
                 }
             }
         };
@@ -638,7 +638,7 @@ impl Desktop {
             return;
         }
         view.cursor = index;
-        view.status = "";
+        view.status = None;
         view.controls(cx);
         if node.is_none() {
             view.reveal();

@@ -114,11 +114,11 @@ impl Topic {
             Self::Recovery => (
                 if en {
                     "Keep the originals and the current profile identity. Replace PARENT with the parent of iris-next and BACKUP with a separate backup folder. Use existing local folders and absolute paths. Run one command in a terminal.\n\n\
-                 Back up to an empty folder. The copy contains the library and original works. Save settings and media separately.\n\n\
+                 Back up the library and original works to an empty folder. Keep media separately. For preferences, replace PREFS with another local folder's absolute path. The separate copy includes supported preferences and a profile identifier. It excludes accounts, permissions and device settings. Restore only if this profile's settings are missing.\n\n\
                  Repair fills in missing originals for matching records. Restore is only for a missing database in its original profile. Never remove the current database to force a restore. If two versions differ, keep both and stop."
                 } else {
                     "保留原件和当前资料身份。把 PARENT 换成包含 iris-next 的父目录，BACKUP 换成独立备份目录。两处都要用已存在的本地绝对路径。在终端中每次只运行一条命令。\n\n\
-                 备份时选空目录。备份包含资料库和作品原件，设置和媒体文件请另行保存。\n\n\
+                 用空目录备份资料库和作品原件，媒体另存。备份偏好时把 PREFS 换成另一个本地目录的绝对路径。偏好副本只含支持的偏好和资料标识，不含账号、授权和设备设置。仅在原资料的设置已缺失时恢复偏好。\n\n\
                  修补只补回记录匹配的缺失原件。恢复只用于原资料中数据库已缺失的情况。切勿为恢复而删除现有数据库。两边内容有差异时，保留双方并停止操作。"
                 },
                 RECOVERY,
@@ -145,7 +145,9 @@ const IMPORT: &str = "iris --profile-dir \"PARENT\" --import-preferences \"OLD\"
     iris --profile-dir \"PARENT\" --import-note \"OLD\" notes";
 const RECOVERY: &str = "iris --profile-dir \"PARENT\" --backup-profile \"BACKUP\"\n\
     iris --profile-dir \"PARENT\" --repair-profile \"BACKUP\"\n\
-    iris --profile-dir \"PARENT\" --restore-profile \"BACKUP\"";
+    iris --profile-dir \"PARENT\" --restore-profile \"BACKUP\"\n\
+    iris --profile-dir \"PARENT\" --backup-preferences \"PREFS\"\n\
+    iris --profile-dir \"PARENT\" --restore-preferences \"PREFS\"";
 
 #[cfg(test)]
 mod tests {
@@ -198,6 +200,14 @@ mod tests {
                     assert!(text.contains("cancel") && text.contains("confirm"));
                     assert!(!text.contains("confirm="));
                     assert_eq!(text.contains("--restore-profile"), topic == Topic::Recovery);
+                    assert_eq!(
+                        text.contains("--backup-preferences"),
+                        topic == Topic::Recovery
+                    );
+                    assert_eq!(
+                        text.contains("--restore-preferences"),
+                        topic == Topic::Recovery
+                    );
                     assert_eq!(text.contains("--import-note"), topic == Topic::Import);
                 }
             }

@@ -1,7 +1,9 @@
-//! One explicit save per source dialog. The foreground owns the prompt,
+//! One selected file per source dialog. The foreground owns the prompt,
 //! progress and cancellation. A separate gesture can keep an opaque receipt
 //! for the selected file. No path, URL or credential is logged or persisted.
 mod checkpoint;
+mod pair;
+pub(super) use pair::PairAction;
 #[cfg(test)]
 mod recovery;
 mod target;
@@ -40,6 +42,9 @@ pub(super) struct Save {
 
 enum Stage {
     Picking,
+    Adding,
+    PairReady(Box<pair::Review>),
+    Pair(Box<pair::Running>, super::session::SelectionKey),
     Ready { target: NewFile, discard: bool },
     Writing { can_pause: bool },
     Pausing,
@@ -78,7 +83,15 @@ impl Save {
                 }
                 add(Action::ReviewDiscard);
             }
-            Stage::Ready { .. } => add(Action::ConfirmSave),
+            Stage::Ready { .. } => {
+                add(Action::ConfirmSave);
+                add(Action::Pair(PairAction::Add));
+            }
+            Stage::PairReady(_) => {
+                add(Action::Pair(PairAction::Remove));
+                add(Action::Pair(PairAction::Confirm));
+            }
+            Stage::Pair(ref jobs, _) => jobs.controls(add),
             Stage::Writing { can_pause: true } => add(Action::PauseSave),
             Stage::Paused { can_retain } => {
                 add(Action::ResumeSave);
@@ -97,6 +110,15 @@ impl Save {
     pub fn description(&self, total: u64) -> String {
         let label = match self.stage {
             Stage::Picking => "请选择文件名和保存位置",
+            Stage::Adding => {
+                return "请在另一个文件夹选择第二个新文件。取消选择可返回原目标。".into();
+            }
+            Stage::PairReady(_) => {
+                return format!(
+                    "将同一文件分别另存到以上位置，每份 {total} 字节。只新建，不覆盖。仅在允许时共用读取，否则分别下载。"
+                );
+            }
+            Stage::Pair(ref jobs, _) => return jobs.description(total),
             Stage::Ready { discard: true, .. } => {
                 let retained = self
                     .slot
@@ -247,6 +269,7 @@ impl Panel {
         let Some(index) = self.selected else { return };
         match action {
             Action::SaveAs => self.choose_target(index, client, window, cx),
+            Action::Pair(command) => self.pair_action(command, index, client, window, cx),
             Action::ConfirmSave | Action::RestoreSave | Action::DiscardSave => {
                 let start = match action {
                     Action::RestoreSave => Start::Restore,
@@ -277,8 +300,30 @@ impl Panel {
                         };
                         save.command(Command::Resume);
                     }
+                    Action::CancelSave if matches!(save.stage, Stage::Pair(..)) => {
+                        let Stage::Pair(jobs, key) = &mut save.stage else {
+                            return;
+                        };
+                        if jobs.finished() {
+                            let changed = jobs.changed().then_some(*key);
+                            self.save = None;
+                            if let Some(selection) = changed {
+                                self.selection_changed(selection, window, cx);
+                            } else {
+                                self.return_to_row(index, window, cx);
+                            }
+                            return;
+                        }
+                        jobs.cancel_remaining();
+                    }
                     Action::CancelSave
-                        if matches!(save.stage, Stage::Picking | Stage::Ready { .. }) =>
+                        if matches!(
+                            save.stage,
+                            Stage::Picking
+                                | Stage::Adding
+                                | Stage::PairReady(_)
+                                | Stage::Ready { .. }
+                        ) =>
                     {
                         self.save = None;
                         self.notice = Some("已取消，没有下载文件。");

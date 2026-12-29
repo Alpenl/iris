@@ -13,6 +13,19 @@ fn display(path: &Path) -> String {
     label
 }
 
+fn offline_review(group: &Path, count: usize, a: Appearance) -> String {
+    let title = a.label("将以下目录标记为失联", "Mark this folder offline");
+    let suffix = a.label(
+        "个可用项目将标为失联。原文件、收藏和播放记录会保留。",
+        if count == 1 {
+            "item will go offline. Files, favorites and progress stay intact."
+        } else {
+            "items will go offline. Files, favorites and progress stay intact."
+        },
+    );
+    format!("{title}\n{}\n{count} {suffix}", display(group))
+}
+
 impl Collection {
     fn labels(
         &self,
@@ -28,7 +41,7 @@ impl Collection {
                 "取消并返回资料库",
                 "Cancel and return to library",
             ),
-            Back => ("back", "返回", "Back", "返回图库", "Return to Gallery"),
+            Back => ("back", "返回", "Back", "返回图库", "Back to Gallery"),
             Refresh => (
                 "refresh",
                 "刷新",
@@ -48,14 +61,14 @@ impl Collection {
                 "收藏",
                 "Favorite",
                 "加入收藏",
-                "Add to favorites",
+                "Favorite this item",
             ),
             Unfavorite => (
                 "unfavorite",
                 "取消收藏",
                 "Unstar",
                 "取消收藏",
-                "Remove from favorites",
+                "Unstar this item",
             ),
             Open => (
                 "open",
@@ -83,14 +96,14 @@ impl Collection {
                 "选目录",
                 "Folder",
                 "在所选目录仅核对此项的同名文件",
-                "Check this filename in a selected folder",
+                "Choose a folder to check only this filename",
             ),
             Confirm if matches!(self.decision, Some(Decision::Offline { .. })) => (
                 "confirm-offline",
                 "确认断开",
                 "Mark offline",
                 "确认将目录标记为失联",
-                "Confirm marking the folder offline",
+                "Mark offline for all items in this folder",
             ),
             Confirm => (
                 "confirm-relink",
@@ -167,10 +180,21 @@ impl Collection {
     }
 
     fn listing(&self, a: Appearance, cx: &Context<Desktop>) -> Stateful<Div> {
-        let keys = a.label(
-            "上下键选择，空格切换收藏，回车播放或为失联项选择文件，Esc 返回。",
-            "Arrows select. Space toggles favorites. Enter plays or locates a file. Esc returns.",
-        );
+        let keys = if self.visible.is_empty() {
+            if self.records.is_empty() {
+                a.label(
+                    "在图库添加目录后，这里会显示已登记的本地媒体。",
+                    "Add a folder in Gallery to see registered local media.",
+                )
+            } else {
+                a.label("没有符合筛选的项目", "No matching items")
+            }
+        } else {
+            a.label(
+                "上下键选择，空格切换收藏，回车播放或为失联项选择文件，Esc 返回。",
+                "Arrows select. Space toggles favorites. Enter plays or locates a file. Esc returns.",
+            )
+        };
         let mut options = div()
             .id(&self.focus)
             .track_focus(&self.focus)
@@ -192,15 +216,7 @@ impl Collection {
             .border_color(rgba(0))
             .focus_visible(|el| el.border_color(rgb(ACCENT)));
         if self.visible.is_empty() {
-            let help = if self.records.is_empty() {
-                a.label(
-                    "在图库添加目录后，这里会显示已登记的本地媒体。",
-                    "Add a folder in Gallery to see registered local media.",
-                )
-            } else {
-                a.label("没有符合筛选的项目", "No matching items")
-            };
-            return options.child(div().p(px(6.)).child(help));
+            return options.child(div().p(px(6.)).child(keys));
         }
         for (action, key) in [
             (AccessibleAction::ScrollUp, "pageup"),
@@ -241,14 +257,7 @@ impl Collection {
 
     fn review(&self, decision: &Decision, a: Appearance) -> String {
         match decision {
-            Decision::Offline { group, count, .. } => {
-                let title = a.label("将以下目录标记为失联", "Mark this folder offline");
-                let suffix = a.label(
-                    "个可用项目将标为失联。原文件、收藏和播放记录会保留。",
-                    "items will go offline. Files, favorites and progress stay intact.",
-                );
-                format!("{title}\n{}\n{count} {suffix}", display(group))
-            }
+            Decision::Offline { group, count, .. } => offline_review(group, *count, a),
             Decision::Link(choice) => {
                 let (key, path) = choice.target();
                 let Some(original) = self.selected().filter(|r| r.target.key == key) else {
@@ -301,8 +310,13 @@ impl Collection {
         } else if self.pending.is_none() {
             body = body.child(self.listing(a, cx));
         }
-        let message = if !self.status.is_empty() {
-            self.status
+        let message = if let Some((zh, en)) = self.status {
+            a.label(zh, en)
+        } else if self.visible.is_empty() {
+            a.label(
+                "可刷新资料库或切换筛选。",
+                "Refresh the library or switch filters.",
+            )
         } else if self.selected().is_some_and(|r| !r.available) {
             a.label(
                 "选目录只核对这一项的同名文件。",
@@ -371,5 +385,37 @@ impl Collection {
             );
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_count_and_path_are_unambiguous_in_either_language() {
+        let zh = Appearance::default();
+        let mut en = zh;
+        en.apply(crate::ui::kit::Change::Language);
+        let path = Path::new("本地 ⭐");
+        assert_eq!(
+            offline_review(path, 2, zh),
+            "将以下目录标记为失联\n本地 ⭐\n2 个可用项目将标为失联。原文件、收藏和播放记录会保留。"
+        );
+        for (count, summary) in [
+            (1, "1 item will go offline."),
+            (2, "2 items will go offline."),
+        ] {
+            let message = offline_review(path, count, en);
+            assert!(message.starts_with("Mark this folder offline\n本地 ⭐\n"));
+            assert!(message.contains(summary));
+            assert!(message.contains("Files, favorites and progress stay intact."));
+        }
+        let untrusted = Path::new("演出\n1 item\u{202e}abc");
+        for a in [zh, en] {
+            let message = offline_review(untrusted, 2, a);
+            assert_eq!(message.lines().count(), 3);
+            assert!(!message.contains('\u{202e}'));
+        }
     }
 }

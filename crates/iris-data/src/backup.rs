@@ -44,7 +44,7 @@ pub struct Report {
     pub write_bytes: u64,
 }
 
-fn external(profile: &Profile, selection: &Path) -> Result<PathBuf> {
+pub(crate) fn external(profile: &Profile, selection: &Path) -> Result<PathBuf> {
     if !selection.is_absolute() || selection.components().any(|c| c == Component::ParentDir) {
         return Err(DbError::Invalid);
     }

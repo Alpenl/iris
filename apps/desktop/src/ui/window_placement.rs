@@ -305,6 +305,11 @@ impl Desktop {
             self.placement.audience = None;
             self.placement.pending = None;
             self.placement.last = None;
+            self.placement.requested = None;
+            // The disconnected screen may never paint a final frame. Expose
+            // the controls immediately without moving keyboard focus.
+            self.placement.idle = None;
+            self.placement.chrome = idle::Idle::default();
             window.toggle_fullscreen();
             self.message = Some("全屏显示器已断开，已请求恢复窗口");
             cx.notify();
@@ -341,7 +346,7 @@ impl Desktop {
                 .zoom
                 .or(self.placement.policy.fit.then_some(Scale::Current));
             if let (Some(scale), Some((id, _))) = (scale, self.placement.source) {
-                self.place(commands::Goal::Scale(scale, id), window, cx);
+                self.place(commands::Goal::Recover(scale, id), window, cx);
             } else {
                 let planned = current.constrain(now.work, self.placement.min);
                 if !planned.near(current, 0.75) {

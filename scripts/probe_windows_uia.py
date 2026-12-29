@@ -6,6 +6,9 @@ exercise a hardware keyboard, IME, screen reader, or compositor.
 
 --local-accessibility uses the devtools build with disposable ordinary and
 private windows. It also runs the existing isolated feedback restart probe.
+--shortcuts sends only directed window messages to the foreground player.
+--shortcut-import uses the same player's owner-pinned file picker with one
+temporary, prevalidated video keymap. Both use the ordinary desktop build.
 """
 import argparse
 import os
@@ -775,6 +778,657 @@ def local_helper(*, private):
     return helper.replace(profile.PROFILE, checks + mode + LOCAL)
 
 
+# Only the opt-in shortcuts probe can post mouse input. Match the viewport
+# center of the self-started, unchanged foreground client before every edge.
+# Neither the system pointer nor the desktop input queue is a target.
+CLICK_API = r"""
+[StructLayout(LayoutKind.Sequential)]
+struct Client { public int left, top, right, bottom; }
+[DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Client rect);
+
+static bool SameClient(IntPtr hwnd, int pid, Client rect) {
+    Client current;
+    return Active(hwnd, pid) && GetClientRect(hwnd, out current) && current.Equals(rect) && Active(hwnd, pid);
+}
+public static bool ClickStage(IntPtr hwnd, int pid, int clicks) {
+    Client rect;
+    if ((clicks != 1 && clicks != 2) || !Active(hwnd, pid) || !GetClientRect(hwnd, out rect)
+        || rect.left != 0 || rect.top != 0 || rect.right < 480 || rect.bottom < 320
+        || rect.right > 16384 || rect.bottom > 16384) return false;
+    // Separate the two trials spatially, so the single click does not become
+    // part of the double click even on a system with a long click timeout.
+    int x = rect.right / 2 + (clicks == 1 ? -32 : 32);
+    IntPtr xy = (IntPtr)((rect.bottom / 2 << 16) | x);
+    if (!SameClient(hwnd, pid, rect) || !PostMessageW(hwnd, 0x0200, IntPtr.Zero, xy)) return false;
+    for (int i = 0; i < clicks; ++i) {
+        if (!SameClient(hwnd, pid, rect) || !PostMessageW(hwnd, 0x0201, (IntPtr)1, xy)
+            || !SameClient(hwnd, pid, rect) || !PostMessageW(hwnd, 0x0202, IntPtr.Zero, xy)) return false;
+    }
+    return true;
+}
+"""
+
+
+SHORTCUT_COMMON = r"""
+    $script:phase = 'start'
+    if (!$m2 -or $player.SessionId -eq 0) { throw 'not interactive' }
+    $privateMode = $false
+    $valuePattern = [System.Windows.Automation.ValuePattern]::Pattern
+
+    function Stop-Clip {
+        $button = Get-IrisFocus 'transport' '暂停' $true
+        Invoke-IrisButton $button
+        $null = Get-IrisFocus 'transport' '播放' $false
+    }
+
+    function Test-Advancing {
+        $null = Wait-Iris 'advancing' {
+            $play = Find-IrisNode 'transport'
+            $track = Find-IrisNode 'position'
+            if ($play -and $track -and $play.Current.Name -ceq '暂停') {
+                $clock = $track.GetCurrentPattern($range).Current
+                $clock.Maximum -eq 10 -and $clock.Value -gt 2.2 -and $clock.Value -lt 6
+            }
+        }
+        [Console]::WriteLine(('{0} shortcut advanced' -f $player.Id))
+        Stop-Clip
+        Test-IrisRange 'position' 7 $true
+    }
+
+    function Open-KeyPage($query, $id, $label) {
+        $button = Get-IrisFocus 'open-palette' '命令面板' $true
+        Invoke-IrisButton $button
+        $page = Get-ProfileDialog '命令面板'
+        $row = Get-ProfileResult $page $query $id $label
+        Invoke-IrisButton $row
+        return Get-ProfileDialog $label
+    }
+
+    function Close-KeyPage($id, $label) {
+        Send-IrisKey 27
+        $page = Get-ProfileDialog '命令面板'
+        $null = Get-IrisFocus $id $label $false $page
+        Send-IrisKey 27
+        $null = Get-ProfileReturn
+    }
+
+    function Enter-Binding($page, $query, $id, $label, $title) {
+        $row = Get-ProfileResult $page $query $id $label
+        Invoke-IrisButton $row
+        return Get-ProfileDialog $title
+    }
+
+    function Exit-Binding($id, $label) {
+        Send-IrisKey 27
+        $page = Get-ProfileDialog '视频快捷键'
+        $null = Get-IrisFocus $id $label $false $page
+        Close-KeyPage 'palette-row-0' '视频快捷键'
+    }
+
+    function Read-KeyReview($title, [string[]]$expected) {
+        $page = Get-ProfileDialog $title
+        $doc = Wait-Iris 'key-review' {
+            $item = Find-IrisNode 'palette-review' $page
+            if ($item -and $item.Current.HasKeyboardFocus) { $item }
+        }
+        if ($doc.Current.ControlType -ne $types::Document -or !$doc.Current.IsKeyboardFocusable -or
+            $doc.Current.Name -cne $title -or (Find-IrisNode 'palette-search')) { throw 'wrong document' }
+        $value = $doc.GetCurrentPattern($valuePattern).Current
+        $lines = $value.Value -split '\r?\n'
+        if (!$value.IsReadOnly -or $value.Value.Length -gt 2048) { throw 'unsafe review' }
+        if ($lines.Count -ne $expected.Count) { throw 'unexpected change' }
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            $script:stage = 'review-line-' + $i
+            if (![string]::Equals($lines[$i], $expected[$i], [StringComparison]::Ordinal)) {
+                throw 'wrong review line'
+            }
+        }
+        Write-IrisNode $doc ('focus=' + $doc.Current.HasKeyboardFocus)
+        $script:focused = $doc
+        return $page
+    }
+
+    function Commit-KeyReview($page) {
+        $null = Get-IrisTab 'palette-cancel' '取消'
+        $apply = Get-IrisTab 'palette-apply' '确认应用'
+        if (!(Find-IrisNode 'palette-apply' $page).Current.HasKeyboardFocus) { throw 'wrong apply' }
+        Invoke-IrisButton $apply
+    }
+
+    Stop-Clip
+    if ((Find-IrisNode 'launch-mode') -or (Find-IrisNode 'input-status')) { throw 'unexpected startup' }
+    Test-IrisRange 'position' 7 $true
+"""
+
+
+SHORTCUT_ACTIONS = r"""
+    function Click-Stage($count) {
+        $script:stage = 'click-stage'
+        Assert-IrisOwner $window
+        $play = Find-IrisNode 'transport'
+        $clock = Find-IrisNode 'position'
+        if (!$play -or !$clock -or $play.Current.Name -cne '播放' -or
+            $play.Current.ControlType -ne $types::Button -or $clock.Current.ControlType -ne $types::Slider -or
+            (Find-IrisNode 'palette-review') -or (Find-IrisNode 'palette-search') -or
+            (Find-IrisNode 'launch-mode') -or (Find-IrisNode 'input-status')) { throw 'not on clip' }
+        Assert-IrisOwner $play
+        if (![IrisProbe.Window]::ClickStage($handle, $player.Id, $count)) { throw 'lost client' }
+    }
+
+    $script:phase = 'conflict'
+    $editor = '视频 · 播放 / 暂停'
+    $keys = Open-KeyPage 'video shortcuts' 'palette-row-0' '视频快捷键'
+    $entry = Enter-Binding $keys 'toggle_pause space' 'binding-toggle_pause' '播放 / 暂停' $editor
+    $record = Get-ProfileResult $entry '录制主快捷键' 'palette-row-0' '录制主快捷键'
+    Invoke-IrisButton $record
+    $null = Read-KeyReview '录制快捷键' @('按下要用于「播放 / 暂停」的组合键。Tab 和 F6 用于切换焦点，Esc 取消。')
+    Send-IrisKey 37
+    $review = Read-KeyReview '预览快捷键更改' @(
+        '方案  Iris → Iris   ·   1 项冲突',
+        '视频 · 快退    left    由「播放 / 暂停」使用',
+        '视频 · 播放 / 暂停    Space → ←',
+        '视频 · 快退    ← → 无')
+    $old = (Find-IrisNode 'palette-apply' $review).GetCurrentPattern($invoke)
+    $cancel = Get-IrisTab 'palette-cancel' '取消'
+    Invoke-IrisButton $cancel
+    $entry = Get-ProfileDialog $editor
+    $null = Get-IrisFocus 'palette-row-0' '录制主快捷键' $false $entry
+    Test-IrisRetired 'conflict' { $old.Invoke() }
+    Exit-Binding 'binding-toggle_pause' '播放 / 暂停'
+    Send-IrisKey 37
+    Test-IrisRange 'position' 2 $false
+
+    $script:phase = 'single'
+    $single = '视频 · 单击画面'
+    $keys = Open-KeyPage 'video shortcuts' 'palette-row-0' '视频快捷键'
+    $entry = Enter-Binding $keys '单击' 'gesture-single_click_pause' $single $single
+    $row = Get-ProfileResult $entry '播放或暂停' 'gesture-assign-toggle_playback' '播放或暂停'
+    Invoke-IrisButton $row
+    $review = Read-KeyReview '预览快捷键更改' @(
+        '方案  Iris → Iris   ·   0 项冲突', '视频 · 单击画面    未设置 → 播放或暂停')
+    Commit-KeyReview $review
+    $entry = Get-ProfileDialog $single
+    $null = Get-IrisFocus 'gesture-assign-toggle_playback' '播放或暂停' $false $entry
+    Exit-Binding 'gesture-single_click_pause' $single
+
+    # The old theme filter stops matching. The same editor must receive focus
+    # before it can find the newly selected theme through the real hint.
+    $script:phase = 'theme'
+    $theme = Open-KeyPage 'appearance' 'palette-appearance' '外观'
+    $row = Get-ProfileResult $theme '主题 石墨模块' 'appearance-theme' '主题'
+    Invoke-IrisButton $row
+    $null = Get-ProfileResult $theme '主题 OLED' 'appearance-theme' '主题'
+    Close-KeyPage 'palette-appearance' '外观'
+
+    $double = '视频 · 双击画面'
+    foreach ($apply in $false, $true) {
+        $script:phase = if ($apply) { 'double' } else { 'cancel' }
+        $keys = Open-KeyPage 'video shortcuts' 'palette-row-0' '视频快捷键'
+        $entry = Enter-Binding $keys '双击' 'gesture-video_double_click' $double $double
+        $row = Get-ProfileResult $entry '打开命令面板' 'gesture-assign-open_palette' '打开命令面板'
+        Invoke-IrisButton $row
+        $review = Read-KeyReview '预览快捷键更改' @(
+            '方案  Iris → Iris   ·   1 项冲突',
+            '视频 · 单击画面    播放或暂停 → 未设置（替换原手势）',
+            '视频 · 双击画面    未设置 → 打开命令面板')
+        if ($apply) {
+            Commit-KeyReview $review
+        } else {
+            $former = (Find-IrisNode 'palette-apply' $review).GetCurrentPattern($invoke)
+            Send-IrisKey 27
+        }
+        $entry = Get-ProfileDialog $double
+        $null = Get-IrisFocus 'gesture-assign-open_palette' '打开命令面板' $false $entry
+        if (!$apply) { Test-IrisRetired 'gesture' { $former.Invoke() } }
+        Exit-Binding 'gesture-video_double_click' $double
+        if (!$apply) {
+            $script:phase = 'click'
+            Test-IrisRange 'position' 2 $false
+            Click-Stage 1
+            Test-Advancing
+        }
+    }
+
+    $script:phase = 'pair'
+    Click-Stage 2
+    $page = Get-ProfileDialog '命令面板'
+    $null = Get-ProfileSearch $page
+    Send-IrisKey 27
+    $pause = Get-IrisFocus 'transport' '播放' $true
+    Test-IrisRange 'position' 7 $false
+"""
+
+
+SHORTCUT_FILE = ('{"scheme":"iris_default","scope":"video","overrides":{"toggle_pause":"left"},'
+                 '"gestures":{"video":{"middle_click":"toggle_mute"}}}')
+
+
+IMPORT_GUARD = r"""
+    function Assert-Keymap {
+        $script:stage = 'keymap-input'
+        if ([Environment]::CurrentDirectory -ine $env:TEMP -or $env:TEMP -ine $env:USERPROFILE -or
+            [IO.Path]::GetFileName($env:TEMP) -cnotmatch '^iris-uia-[a-z0-9_]+$' -or
+            $fixture -cne [IO.Path]::Combine($env:TEMP,'keys','video.json') -or
+            $fixture -cnotmatch '^[A-Za-z]:\\' -or $fixture.Contains('%') -or
+            [IO.DriveInfo]::new([IO.Path]::GetPathRoot($fixture)).DriveType.ToString() -cne 'Fixed') {
+            throw 'unexpected fixture'
+        }
+        $file = [IO.FileInfo]::new($fixture)
+        for ($dir = $file.Directory; $dir; $dir = $dir.Parent) {
+            if (!$dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'unsafe folder' }
+        }
+        $expected = '__IRIS_KEY_FILE__'
+        if ([IO.Directory]::GetFileSystemEntries($file.DirectoryName).Length -ne 1 -or
+            !$file.Exists -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $file.Length -ne $expected.Length -or
+            ![string]::Equals([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($fixture)), $expected)) {
+            throw 'wrong keymap'
+        }
+    }
+"""
+
+
+# A folder dialog uses edt1 (1152). A file dialog can put the filename in
+# cmb13 (1148). Check the full native chain or the combo's own edit.
+# The child ID alone can also identify an unrelated search edit.
+KEYMAP_FIELD = r"""
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)]
+    struct ComboInfo {
+        public int size, left, top, right, bottom, x1, y1, x2, y2, state;
+        public IntPtr combo, item, list;
+    }
+    [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr hwnd, ref ComboInfo data);
+
+    bool FileNameEdit(IntPtr child) {
+        if (Control(child, 1152, "Edit")) return true;
+        if (!Ours(child, pid) || !IsChild(popup, child) || !IsWindowVisible(child)
+            || !IsWindowEnabled(child) || !Kind(child, "Edit")) return false;
+        IntPtr combo = GetParent(child);
+        if (!Control(combo, 1148, "ComboBox")) return false;
+        // Explorer's ComboBoxEx32 can own a separate edit. On this path
+        // the edit, its parent and its grandparent must all be cmb13.
+        if (GetDlgCtrlID(child) == 1148)
+            return Control(GetParent(combo), 1148, "ComboBoxEx32");
+        var data = new ComboInfo();
+        data.size = Marshal.SizeOf(data);
+        return GetComboBoxInfo(combo, ref data) && data.combo == combo && data.item == child;
+    }
+
+    public int EditId { get { return GetDlgCtrlID(edit); } }
+
+    public int FocusPart(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero || EditId != 1148 || !Focused() || !FileNameEdit(edit)) return 0;
+        IntPtr combo = GetParent(edit);
+        return hwnd == edit ? 1 : hwnd == combo ? 2 : hwnd == GetParent(combo) ? 4 : 0;
+    }
+"""
+
+
+# Explorer can report keyboard focus on all three native Pane proxies at
+# once. Accept each handle exactly once, in any order, and only return the
+# actual edit to Read-FolderField's ordinary proxy and read-back checks.
+KEYMAP_PEERS = r"""
+        if ($picker.EditId -eq 1148) {
+            if ($peers.Count -ne 3) { throw 'wrong focus count' }
+            $entry = $null
+            $bits = 0
+            foreach ($peer in $peers) {
+                $v = $peer.Current
+                $hw = [IntPtr]$v.NativeWindowHandle
+                $part = $picker.FocusPart($hw)
+                if (!$part -or ($bits -band $part) -or $v.ProcessId -ne $player.Id -or
+                    $v.ControlType -ne $types::Pane -or $v.AutomationId -cne '1148' -or
+                    $v.IsKeyboardFocusable -or !$v.HasKeyboardFocus -or !$v.IsEnabled -or $v.IsOffscreen -or
+                    ![System.Windows.Automation.Automation]::Compare($peer, $element::FromHandle($hw))) {
+                    throw 'wrong focus chain'
+                }
+                $bits = $bits -bor $part
+                if ($part -eq 1) { $entry = $peer }
+            }
+            if ($bits -ne 7 -or !$entry -or !$picker.Focused()) { throw 'incomplete focus chain' }
+        } else {
+            __IRIS_SINGLE_PEER__
+        }
+"""
+
+
+def _keymap_api(api):
+    discovery = 'Control(child, 1152, "Edit")'
+    confirm = 'Control(field, 1152, "Edit")'
+    start = '    public string Check() {'
+    if any(api.count(token) != 1 for token in (discovery, confirm, start, 'if (field != IntPtr.Zero) invalid = true;',
+                                              'ok != button || field != edit', 'GetDlgCtrlID(child) == id')):
+        raise RuntimeError("unrecognized picker field proof")
+    return (api.replace(discovery, "FileNameEdit(child)").replace(confirm, "FileNameEdit(field)")
+            .replace(start, KEYMAP_FIELD + start))
+
+
+# Keep the library probe's ownership, focus, read-back and confirmation
+# checks. Never fall back to a title, desktop search or first Edit.
+def _import_picker(api, picker):
+    guards = ("Ours(main, pid)", "Active(popup, pid)", "GetWindow(popup, 4) == main",
+              "GetLastActivePopup(main) == popup", "!IsWindowEnabled(main)", 'Kind(popup, "#32770")',
+              "Ours(child, pid)", "IsChild(popup, child)", "EqualsText(ok, prompt)",
+              "Modified() && Matches(path)", "data.focus == edit", "GetLastActivePopup(main) == main")
+    start, end = "    function Assert-Picker($part)", "    function Add-Album {"
+    wait = "        $script:seen = $null\n        $pinned = Wait-Iris"
+    closed = "        [Console]::WriteLine(('{0} folder owned verified' -f $player.Id))"
+    if (any(token not in api for token in guards)
+            or any(picker.count(key) != 1 for key in (start, end, wait, closed, "将此文件夹的媒体加入资料库"))
+            or not picker.index(start) < picker.index(end) < picker.index(wait) < picker.index(closed)):
+        raise RuntimeError("shortcut import requires the owner-pinned library picker")
+    checks = picker[picker.index(start):picker.index(end)]
+    pane_id = "$info.AutomationId -cne '1152'"
+    single = "if ($peers.Count -ne 1) { throw 'ambiguous focus' }\n        $entry = $peers[0]"
+    if any(checks.count(key) != 1 for key in (pane_id, single,
+                                             "[long]$info.NativeWindowHandle -ne $picker.Edit.ToInt64()",
+                                             "Compare($entry, $element::FromHandle($picker.Edit))")):
+        raise RuntimeError("unrecognized picker proxy proof")
+    checks = checks.replace(pane_id, "$info.AutomationId -cne [string]$picker.EditId")
+    checks = checks.replace(single, KEYMAP_PEERS.replace("__IRIS_SINGLE_PEER__", single))
+    selection = picker[picker.index(wait):picker.index(closed)]
+    for key in ("$picker.Same($prior.controls)", "Read-FolderField 'pre'", "Read-FolderField 'post'",
+                "$picker.Write($album)", "$picker.Accept($album)", "$picker.Closed()", "Assert-IrisOwner $window"):
+        if selection.count(key) != 1:
+            raise RuntimeError("unrecognized picker proof")
+    if selection.count("Assert-Album") != 2:
+        raise RuntimeError("unrecognized picker fixture checks")
+    owned = (checks + "    function Pick-Keymap {\n" + selection + "    }\n")
+    return (IMPORT_GUARD.replace("__IRIS_KEY_FILE__", SHORTCUT_FILE)
+            + owned.replace("将此文件夹的媒体加入资料库", "预览导入")
+            .replace("Assert-Album", "Assert-Keymap").replace("$album", "$fixture"))
+
+
+IMPORT_ACTIONS = r"""
+    $fixture = [IO.Path]::Combine($env:TEMP,'keys','video.json')
+    function Select-Keymap($keys, $title) {
+        $row = Get-ProfileResult $keys '导入快捷键' 'palette-row-0' '导入快捷键…'
+        Assert-Keymap
+        Assert-IrisOwner $keys
+        Assert-IrisOwner $row
+        if (!$row.Current.HasKeyboardFocus -or $row.Current.Name -cne '导入快捷键…' -or
+            $title -cnotin '音频快捷键','视频快捷键' -or $keys.Current.Name -cne $title) { throw 'wrong target' }
+        Invoke-IrisButton $row
+        Pick-Keymap
+        Assert-Keymap
+        [Console]::WriteLine(('{0} keymap picked {1}' -f $player.Id, $title))
+    }
+
+    Assert-Keymap
+    $fileLock = [IO.File]::Open($fixture, 'Open', 'Read', 'Read')
+    try {
+        $script:phase = 'audio'
+        $keys = Open-KeyPage 'audio shortcuts' 'palette-row-0' '音频快捷键'
+        Select-Keymap $keys '音频快捷键'
+        $keys = Get-ProfileDialog '音频快捷键'
+        $null = Get-IrisFocus 'palette-row-0' '导入快捷键…' $false $keys
+        $condition = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty,'palette-status')
+        $null = Wait-Iris 'scope-rejected' {
+            Assert-IrisOwner $keys
+            if ((Find-IrisNode 'palette-review') -or (Find-IrisNode 'palette-apply')) { throw 'unexpected preview' }
+            $statuses = $keys.FindAll($scope, $condition)
+            if ($statuses.Count -gt 1) { throw 'extra status' }
+            if ($statuses.Count -eq 1) {
+                Assert-IrisOwner $statuses[0]
+                if ($statuses[0].Current.ControlType -ne $types::StatusBar) { throw 'wrong role' }
+                $statuses[0].Current.Name -ceq '方案或内容类别不匹配。请使用同一方案，在对应类别下导入或导出。'
+            }
+        }
+        [Console]::WriteLine(('{0} wrong category rejected' -f $player.Id))
+        Close-KeyPage 'palette-row-0' '音频快捷键'
+
+        $script:phase = 'video'
+        $keys = Open-KeyPage 'video shortcuts' 'palette-row-0' '视频快捷键'
+        Select-Keymap $keys '视频快捷键'
+        $review = Read-KeyReview '预览导入' @(
+            '导入将替换视频快捷键和手势。',
+            '方案  Iris → Iris   ·   2 项冲突',
+            '视频 · 鼠标中键    未设置 → 切换静音',
+            '视频 · 显示或隐藏目录    tab    系统或界面保留',
+            '视频 · 快退    left    由「播放 / 暂停」使用',
+            '视频 · 播放 / 暂停    Space → ←',
+            '视频 · 快退    ← → 无')
+    } finally { $fileLock.Dispose() }
+    Commit-KeyReview $review
+    $keys = Get-ProfileDialog '视频快捷键'
+    $null = Get-IrisFocus 'palette-row-0' '导入快捷键…' $false $keys
+    Close-KeyPage 'palette-row-0' '视频快捷键'
+
+    $script:phase = 'neighbor'
+    $audio = Open-KeyPage 'audio shortcuts' 'palette-row-0' '音频快捷键'
+    $null = Get-ProfileResult $audio 'toggle_pause space' 'binding-toggle_pause' '播放 / 暂停'
+    Close-KeyPage 'palette-row-0' '音频快捷键'
+    Test-IrisRange 'position' 2 $true
+    $null = Get-IrisFocus 'transport' '播放' $true
+    Send-IrisKey 37
+    Test-Advancing
+
+    $keys = Open-KeyPage 'video shortcuts' 'palette-row-0' '视频快捷键'
+    $script:phase = 'reset'
+    $entry = Enter-Binding $keys 'toggle_pause ←' 'binding-toggle_pause' '播放 / 暂停' '视频 · 播放 / 暂停'
+    $row = Get-ProfileResult $entry '恢复此项默认键位' 'palette-row-0' '恢复此项默认键位'
+    Invoke-IrisButton $row
+    $review = Read-KeyReview '预览快捷键更改' @(
+        '方案  Iris → Iris   ·   0 项冲突',
+        '视频 · 播放 / 暂停    ← → Space',
+        '视频 · 快退    无 → ←')
+    Commit-KeyReview $review
+    $entry = Get-ProfileDialog '视频 · 播放 / 暂停'
+    $null = Get-IrisFocus 'palette-row-0' '恢复此项默认键位' $false $entry
+    # The previous filter looked for the old arrow. It no longer matches.
+    Send-IrisKey 27
+    $keys = Get-ProfileDialog '视频快捷键'
+    $null = Get-ProfileResult $keys '中键 切换静音' 'gesture-middle_click' '视频 · 鼠标中键'
+    Close-KeyPage 'palette-row-0' '视频快捷键'
+    Send-IrisKey 37
+    Test-IrisRange 'position' 2 $false
+    $pause = Get-IrisFocus 'transport' '播放' $true
+"""
+
+
+SHORTCUT_ERRORS = r"""
+} catch {
+    $failure = $_
+    $reason = switch -CaseSensitive ($failure.Exception.Message) {
+        'wrong owner' { 'owner' }
+        'timed out' { 'timeout' }
+        'foreground changed' { 'inactive' }
+        'wrong review line' { 'mismatch' }
+        'unexpected change' { 'count' }
+        'ambiguous node' { 'duplicate' }
+        'player exited' { 'exited' }
+        'target no longer focused' { 'focus' }
+        'retired action accepted' { 'accepted' }
+        default { 'failed' }
+    }
+    $code = $stage + '-' + $reason
+    if ($script:phase) { $code = $script:phase + '-' + $code }
+    if ($code -cnotmatch '^[a-z][a-z0-9_-]{0,63}$') { $code = 'shortcut-failed' }
+    [Console]::Error.WriteLine(('UIA {0} line {1} {2}' -f $code, $failure.InvocationInfo.ScriptLineNumber,
+        $failure.Exception.GetBaseException().GetType().Name))
+    exit 1
+}
+"""
+
+
+def shortcut_helper(*, importing):
+    if __package__:
+        from . import probe_profile_uia as profile
+    else:
+        import probe_profile_uia as profile
+
+    def part(source, start=None, end=None):
+        for marker in (start, end):
+            if marker and source.count(marker) != 1:
+                raise RuntimeError("unrecognized shortcut helper")
+        return source[source.index(start) if start else 0:source.index(end) if end else None]
+
+    prefix = part(UIA, end="    function Test-IrisStatus(")
+    checks = (part(UIA, "    function Test-IrisRange(", "    function Open-IrisDialog(")
+              + part(UIA, "    function Get-IrisDialog()", "    function Get-IrisReturn()")
+              + part(profile.PROFILE, "    function Get-ProfileDialog(", "    function Test-ProfileSettings("))
+    ending = part(UIA, "\n    $stage = 'shutdown'\n", "\n} catch {") + SHORTCUT_ERRORS
+    insert = "\n'@\n\n    function Wait-Iris"
+    if prefix.count(insert) != 1:
+        raise RuntimeError("unrecognized UIA entry")
+    if importing:
+        if __package__:
+            from . import probe_library_uia as library
+        else:
+            import probe_library_uia as library
+        if not callable(getattr(library, "prepare_picker_home", None)):
+            raise RuntimeError("shortcut import requires the owner-pinned library picker")
+        api = _keymap_api(library.PICKER_API)
+        actions = _import_picker(api, library.PICKER) + IMPORT_ACTIONS
+    else:
+        api, actions = CLICK_API, SHORTCUT_ACTIONS
+    code = prefix.replace(insert, api + insert) + checks + SHORTCUT_COMMON + actions + ending
+    compact = "\n".join(line.lstrip(" ") for line in code.splitlines() if not line.lstrip().startswith("# "))
+    if len(subprocess.list2cmdline(["powershell", "-Command", compact]).encode("utf-16-le")) // 2 > 32000:
+        raise RuntimeError("shortcut helper too large for Windows")
+    return compact
+
+
+def shortcut_observations(*, importing):
+    """Validate the whole route, including the focus restored by Escape."""
+    rows = []
+
+    def button(node, label):
+        rows.append(f"{node} ControlType.Button {label} focus=True")
+
+    def dialog(label):
+        rows.append(f"dialog ControlType.Window {label} background=hidden")
+
+    search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
+    launch = "open-palette ControlType.Button 命令面板 focus=True"
+    row0 = "palette-row-0"
+    video = ("video shortcuts", row0, "视频快捷键")
+    pause = ("binding-toggle_pause", "播放 / 暂停")
+    editor = "视频 · 播放 / 暂停"
+    single = "视频 · 单击画面"
+    double = "视频 · 双击画面"
+
+    def result(query, node, label):
+        rows.extend([search, "text " + query])
+        button(node, label)
+
+    def start(category=video):
+        rows.append(launch)
+        dialog("命令面板")
+        result(*category)
+        dialog(category[-1])
+
+    def close(node=row0, label=video[-1]):
+        dialog("命令面板")
+        button(node, label)
+        rows.append(launch)
+
+    def back(node, label):
+        dialog(video[-1])
+        button(node, label)
+        close()
+
+    def review(title="预览快捷键更改", *, cancel=None):
+        dialog(title)
+        rows.append(f"palette-review ControlType.Document {title} focus=True")
+        if title != "录制快捷键" and cancel != "escape":
+            button("palette-cancel", "取消")
+            if not cancel:
+                button("palette-apply", "确认应用")
+
+    def stopped():
+        button("transport", "暂停")
+        button("transport", "播放")
+
+    def position(value):
+        rows.append(f"position ControlType.Slider 播放进度 0/{value}/10")
+
+    def advancing():
+        rows.append("shortcut advanced")
+        stopped()
+        position(7)
+
+    stopped()
+    position(7)
+    if importing:
+        start(("audio shortcuts", row0, "音频快捷键"))
+        result("导入快捷键", row0, "导入快捷键…")
+        rows.append("keymap picked 音频快捷键")
+        dialog("音频快捷键")
+        button(row0, "导入快捷键…")
+        rows.append("wrong category rejected")
+        close(row0, "音频快捷键")
+        start()
+        result("导入快捷键", row0, "导入快捷键…")
+        rows.append("keymap picked 视频快捷键")
+        review("预览导入")
+        dialog(video[-1])
+        button(row0, "导入快捷键…")
+        close()
+        start(("audio shortcuts", row0, "音频快捷键"))
+        result("toggle_pause space", *pause)
+        close(row0, "音频快捷键")
+        position(2)
+        button("transport", "播放")
+        advancing()
+        start()
+        result("toggle_pause ←", *pause)
+        dialog(editor)
+        result("恢复此项默认键位", row0, "恢复此项默认键位")
+        review()
+        dialog(editor)
+        button(row0, "恢复此项默认键位")
+        dialog(video[-1])
+        result("中键 切换静音", "gesture-middle_click", "视频 · 鼠标中键")
+        close()
+        position(2)
+        button("transport", "播放")
+    else:
+        start()
+        result("toggle_pause space", *pause)
+        dialog(editor)
+        result("录制主快捷键", row0, "录制主快捷键")
+        review("录制快捷键")
+        review(cancel="button")
+        dialog(editor)
+        button(row0, "录制主快捷键")
+        rows.append("retired conflict rejected")
+        back(*pause)
+        position(2)
+        start()
+        result("单击", "gesture-single_click_pause", single)
+        dialog(single)
+        result("播放或暂停", "gesture-assign-toggle_playback", "播放或暂停")
+        review()
+        dialog(single)
+        button("gesture-assign-toggle_playback", "播放或暂停")
+        back("gesture-single_click_pause", single)
+        start(("appearance", "palette-appearance", "外观"))
+        for query in ("主题 石墨模块", "主题 OLED"):
+            result(query, "appearance-theme", "主题")
+        close("palette-appearance", "外观")
+        for cancelled in (True, False):
+            start()
+            result("双击", "gesture-video_double_click", double)
+            dialog(double)
+            result("打开命令面板", "gesture-assign-open_palette", "打开命令面板")
+            review(cancel="escape" if cancelled else None)
+            dialog(double)
+            button("gesture-assign-open_palette", "打开命令面板")
+            if cancelled:
+                rows.append("retired gesture rejected")
+            back("gesture-video_double_click", double)
+            if cancelled:
+                position(2)
+                advancing()
+        dialog("命令面板")
+        rows.append(search)
+        button("transport", "播放")
+        position(7)
+    return rows + ["nodes removed"]
+
+
 def validate(pid, output, *, m2=False):
     pause = "transport ControlType.Button 暂停 focus=True"
     play = "transport ControlType.Button 播放 focus=True"
@@ -910,10 +1564,19 @@ def _compare(pid, output, expected):
             raise RuntimeError(f"unexpected Windows UIA observation {index}")
 
 
-def run(binary: Path, *, m2=False, local_accessibility=False):
+def run(binary: Path, *, m2=False, local_accessibility=False, shortcuts=False, shortcut_import=False):
     if sys.platform != "win32":
         raise RuntimeError("Windows UIA requires a visible Windows desktop")
     binary = binary.resolve(strict=True)
+    if shortcuts or shortcut_import:
+        if m2 or local_accessibility or (shortcuts and shortcut_import):
+            raise RuntimeError("run shortcut scenarios separately")
+        _window(binary, m2=False, importing=shortcut_import)
+        if shortcut_import:
+            print("Verified Windows scoped keymap import, audio isolation and local keyboard reset")
+        else:
+            print("Verified Windows conflict cancellation, theme change and exclusive single and double clicks")
+        return
     if local_accessibility:
         if m2:
             raise RuntimeError("run M2 and local accessibility separately")
@@ -932,11 +1595,28 @@ def run(binary: Path, *, m2=False, local_accessibility=False):
         print("Verified M2 Tab order, audio controls, queue shortcuts and chapter navigation")
 
 
-def _window(binary, *, m2, private=None):
+def _window(binary, *, m2, private=None, importing=None):
     local = private is not None
-    script = local_helper(private=private) if local else UIA
+    shortcut = importing is not None
+    if shortcut:
+        if local or m2:
+            raise RuntimeError("unsafe shortcut probe mode")
+        script = shortcut_helper(importing=importing)
+    else:
+        script = local_helper(private=private) if local else UIA
     with tempfile.TemporaryDirectory(prefix="iris-uia-") as temp:
         root = Path(temp).resolve()
+        if importing:
+            if __package__:
+                from . import probe_library_uia as library
+            else:
+                import probe_library_uia as library
+            if not re.fullmatch(r"[a-zA-Z]:", root.drive) or "%" in str(root):
+                raise RuntimeError("a local Windows temporary folder is required")
+            library.prepare_picker_home(root)
+            (root / "keys").mkdir()
+            with (root / "keys/video.json").open("xb") as data:
+                data.write(SHORTCUT_FILE.encode("ascii"))
         clip = root / "Iris 红 蓝 #1.y4m"
         write_clip(clip)
         inputs = ["--private-window", clip] if private else [clip]
@@ -950,22 +1630,26 @@ def _window(binary, *, m2, private=None):
         player = subprocess.Popen([binary, *inputs], cwd=root, env=env, **streams)
         try:
             helper_env = dict(env, IRIS_UIA_PID=str(player.pid))
-            if m2 or local:
+            if m2 or local or shortcut:
                 helper_env["IRIS_UIA_M2"] = "1"
             report = subprocess.run(
                 [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", script],
                 cwd=root, env=helper_env, stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, timeout=75 if m2 or local else 40,
+                creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, timeout=75 if m2 or local or shortcut else 40,
                 encoding="utf-8", errors="replace",
             )
             if report.returncode or report.stderr:
                 detail = report.stderr.strip()
-                if re.fullmatch(r"UIA [a-z-]+ line [0-9]+ [a-zA-Z]+", detail):
+                if re.fullmatch(r"UIA [a-z-]+ line [0-9]+ [a-zA-Z]+", detail) or (
+                    shortcut and re.fullmatch(r"UIA [a-z][a-z0-9_-]{0,63} line [0-9]+ [a-zA-Z]+", detail)
+                ):
                     raise RuntimeError(detail)
                 raise RuntimeError(f"Windows UIA helper failed (exit {report.returncode})")
             if player.wait(timeout=3):
                 raise RuntimeError("Iris failed during Windows UIA probe")
-            if local:
+            if shortcut:
+                _compare(player.pid, report.stdout, shortcut_observations(importing=importing))
+            elif local:
                 validate_local(player.pid, report.stdout, private=private)
             else:
                 validate(player.pid, report.stdout, m2=m2)
@@ -984,11 +1668,14 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True, help="Iris Next executable")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--m2", action="store_true", help="also verify Tab, volume, queue and chapters")
+    mode.add_argument("--shortcuts", action="store_true", help="check conflict cancellation, theme and mouse bindings")
+    mode.add_argument("--shortcut-import", action="store_true", help="check a temporary video keymap via the owned picker")
     mode.add_argument("--local-accessibility", action="store_true",
                       help="verify guest diagnostics, offline feedback, restart and plugin controls (devtools)")
     args = parser.parse_args()
     try:
-        run(args.bin, m2=args.m2, local_accessibility=args.local_accessibility)
+        run(args.bin, m2=args.m2, local_accessibility=args.local_accessibility, shortcuts=args.shortcuts,
+            shortcut_import=args.shortcut_import)
     except RuntimeError as error:
         sys.exit(str(error))
     except (OSError, subprocess.SubprocessError) as error:

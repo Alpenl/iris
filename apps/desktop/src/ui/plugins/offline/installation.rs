@@ -43,7 +43,7 @@ pub(super) fn problem(error: InstallError) -> &'static str {
             "测试公钥、来源、版本、签名或包摘要无法核验。"
         }
         InstallError::ReadOnly => {
-            "开发测试入口只接收无依赖的通知命令、挑片命令或单文件只读查看器。"
+            "开发测试入口只接收无依赖的通知、挑片、单文件只读查看器或已核对的学习面板测试包。"
         }
         InstallError::Pinned => "已固定此版本，未更新测试包。",
         InstallError::Conflict => "版本已安装或与保留的安装记录冲突，请使用独立的新测试资料。",
@@ -155,6 +155,58 @@ fn supported(manifest: &Manifest) -> bool {
         && manifest.network == Default::default()
 }
 
+const LEARNING_SOURCE: &str = "offline/learning-fixture";
+
+/// This module is devtools-only. Limit the learning exercise to its two
+/// reviewed declarations. Installation still grants no session or access.
+fn desktop_supported(approval: &LocalApproval, manifest: &Manifest) -> bool {
+    use Capability::*;
+    use iris_plugin_host::{manifest::parse_manifest, runner::declares_panel};
+    let (bytes, permissions, commands): (&[u8], &[Capability], &[&str]) = match manifest.id.as_str()
+    {
+        "studio.notebook" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/learning/notebook/plugin.json"
+            )),
+            &[UiDockPanel, ReadState, ReadSubtitleCue, InsertVideoFrame],
+            &["study"],
+        ),
+        "studio.highlights" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/learning/highlights/plugin.json"
+            )),
+            &[UiDockPanel, ReadState, ControlPlayback, ReadMediaAudio],
+            &["next_highlight", "play_highlights", "note_highlight"],
+        ),
+        _ => return approval.repository != LEARNING_SOURCE && supported(manifest),
+    };
+    if approval.repository != LEARNING_SOURCE
+        || approval.plugin_id != manifest.id
+        || approval.version != manifest.version
+        || manifest.version != "0.0.1"
+        || manifest.api_version.as_deref() != Some("0.0.9")
+        || manifest.entry.as_deref() != Some("plugin.wasm")
+        || !manifest.dependencies.is_empty()
+        || manifest.permissions != permissions
+        || !manifest
+            .commands
+            .iter()
+            .map(|c| c.id.as_str())
+            .eq(commands.iter().copied())
+        || !commands.iter().all(|name| declares_panel(manifest, name))
+    {
+        return false;
+    }
+    // Compare every optional field with a reference compiled into devtools.
+    let Ok(expected) = parse_manifest(bytes) else {
+        return false;
+    };
+    matches!((serde_json::to_value(manifest), serde_json::to_value(expected)),
+        (Ok(actual), Ok(expected)) if actual == expected)
+}
+
 enum ReviewKind {
     Desktop,
     #[cfg(test)]
@@ -219,7 +271,7 @@ impl Source {
         let archive_stamp = FileStamp::read(&archive)?.ok_or(InstallError::Stale)?;
         let package = self.store.review(&archive, &preview)?;
         let eligible = match kind {
-            ReviewKind::Desktop => supported(package.manifest()),
+            ReviewKind::Desktop => desktop_supported(&approval, package.manifest()),
             #[cfg(test)]
             ReviewKind::ModelExercise => jobs::eligible(&approval, package.manifest()),
             #[cfg(test)]
@@ -338,6 +390,12 @@ impl Review {
             "声明权限仅限发送通知。请另行确认本窗的单次通知预览。"
         } else if manifest.supports_viewer() {
             "仅声明单文件只读权限。需从来源另行选择文件并逐次授权。"
+        } else if manifest.permissions.contains(&Capability::UiDockPanel) {
+            if manifest.permissions.contains(&Capability::ReadMediaAudio) {
+                "高能片段可请求打开面板、读取播放状态、控制播放和读取媒体音频。需逐次确认，音频分析另行授权。"
+            } else {
+                "媒体笔记可请求打开面板和读取播放状态。摘录字幕和插入视频帧需另外授权。"
+            }
         } else {
             "声明照片比较对话框和标注权限。另行确认比较，评分与筛选复制需单独授权。\nCompare photos. Ratings and filtered copies require separate permission."
         };

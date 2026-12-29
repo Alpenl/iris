@@ -15,6 +15,7 @@ use iris_data::{
     Profile, ProfileMode,
     annotations::FrameIssue,
     backup,
+    config::PreferenceCopy,
     db::{Database, DbError},
     import::{self, ImportError, Outcome, Status, media::Selection},
 };
@@ -53,6 +54,19 @@ fn database_error(error: DbError) -> &'static str {
         DbError::Corrupt => "profile maintenance found damaged data, preserve the originals",
         DbError::Unsupported => "profile maintenance requires a compatible database",
         DbError::Limit => "profile maintenance size limit exceeded",
+    }
+}
+
+fn preference_error(error: DbError) -> &'static str {
+    match error {
+        DbError::Corrupt => {
+            "profile maintenance found damaged or foreign preferences, preserve the originals"
+        }
+        DbError::Unsupported => "profile maintenance found no supported saved preferences",
+        DbError::Invalid => {
+            "profile maintenance requires an independent directory and existing source preferences"
+        }
+        other => database_error(other),
     }
 }
 
@@ -126,6 +140,8 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
                     Action::Backup => "Copy the library and native originals only. Settings, permissions and loose files are excluded.",
                     Action::Restore => "Restore the missing library to its original profile. Keep the original profile identity.",
                     Action::Repair => "Fill in missing originals for unchanged records. The library will not be replaced.",
+                    Action::BackupPreferences => "Save supported preferences and their profile identifier separately. Existing files, device settings, accounts and permissions stay unchanged.",
+                    Action::RestorePreferences => "Restore only missing settings for this profile. The library, device settings, accounts and permissions stay unchanged.",
                     Action::Preferences => "Copy supported preferences only. Accounts and permissions stay unchanged.",
                     Action::Favorites => "Mark favorites in the existing library only. No media or playback history will be copied.",
                     Action::Queue => "Copy the queue into a separate playlist. Keep repeated entries and leave playback settings unchanged.",
@@ -260,6 +276,38 @@ fn execute(
                     return Err(CHANGED);
                 }
                 details
+            }
+        }
+        Action::BackupPreferences | Action::RestorePreferences => {
+            let saving = request.action == Action::BackupPreferences;
+            let plan = if saving {
+                PreferenceCopy::backup(&profile, &folder)
+            } else {
+                PreferenceCopy::restore(&profile, &folder)
+            }
+            .map_err(preference_error)?;
+            let unchanged = plan.already_matches();
+            let state = if unchanged {
+                "already-matches"
+            } else {
+                "ready"
+            };
+            let details = format!(
+                "status={state} source_bytes={} write_bytes={} omitted={}",
+                plan.source_bytes(),
+                plan.write_bytes(),
+                plan.omitted(),
+            );
+            if !approve(&details, plan.transaction_id())? {
+                return Ok(None);
+            }
+            plan.confirm().map_err(preference_error)?;
+            if unchanged {
+                "outcome=already-matches".into()
+            } else if saving {
+                "outcome=backed-up".into()
+            } else {
+                "outcome=restored".into()
             }
         }
         Action::Preferences => {

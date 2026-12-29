@@ -55,6 +55,14 @@ fn search_error(english: bool) -> &'static str {
     }
 }
 
+fn playlist_error(english: bool) -> &'static str {
+    if english {
+        "Use one line of up to 256 bytes."
+    } else {
+        "请输入单行名称，最多 256 字节。"
+    }
+}
+
 impl Draft {
     /// A localized search label must not count as an edit or reset the IME.
     pub fn set_search_english(&mut self, english: bool) {
@@ -62,6 +70,15 @@ impl Draft {
             *current = english;
             if self.error.is_some() {
                 self.error = Some(search_error(english));
+            }
+        }
+    }
+
+    pub fn set_playlist_english(&mut self, english: bool) {
+        if let Purpose::PlaylistName { english: current } = &mut self.purpose {
+            *current = english;
+            if self.error.is_some() {
+                self.error = Some(playlist_error(english));
             }
         }
     }
@@ -111,14 +128,7 @@ impl Draft {
         // Never execute a truncated paste as a command, timestamp or report.
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
-            Purpose::PlaylistName { english } => (
-                256,
-                if english {
-                    "Use one line of up to 256 bytes."
-                } else {
-                    "请输入单行名称，最多 256 字节。"
-                },
-            ),
+            Purpose::PlaylistName { english } => (256, playlist_error(english)),
             Purpose::Search { english } | Purpose::NoteSearch { english } => {
                 (240, search_error(english))
             }
@@ -282,6 +292,32 @@ mod tests {
             assert_eq!(draft.text, endpoint);
             assert_eq!(draft.selection(), 0..endpoint.len());
         }
+    }
+
+    #[test]
+    fn switching_language_keeps_the_playlist_name_composition_and_selection() {
+        let mut draft = Draft {
+            purpose: Purpose::PlaylistName { english: false },
+            ..Draft::default()
+        };
+        draft.edit(None, "演出 🎙", true, Some(1..2));
+        let selection = draft.selection();
+        let mark = draft.mark.clone();
+        draft.edit(None, &"x".repeat(257), false, None);
+        for english in [true, false] {
+            draft.set_playlist_english(english);
+            assert!(
+                matches!(draft.purpose,Purpose::PlaylistName{english:active} if active==english)
+            );
+            assert_eq!(draft.error, Some(playlist_error(english)));
+            assert_eq!(draft.mark, mark);
+            assert_eq!(draft.selection(), selection);
+            assert_eq!(draft.text, "演出 🎙");
+        }
+        draft.edit(None, "曲目", false, None);
+        draft.set_playlist_english(true);
+        assert!(draft.error.is_none());
+        assert_eq!(draft.text, "曲目");
     }
 
     #[test]

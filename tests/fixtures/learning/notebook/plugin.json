@@ -1,0 +1,22 @@
+{
+  "id": "studio.notebook",
+  "name": "媒体笔记",
+  "version": "0.0.1",
+  "api_version": "0.0.9",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_dock_panel",
+    "read_state",
+    "read_subtitle_cue",
+    "insert_video_frame"
+  ],
+  "subscribe_events": ["dock_panel", "text_area"],
+  "commands": [
+    { "id": "study", "title": "媒体笔记" }
+  ],
+  "dock_panels": [
+    { "id": "study", "title": "媒体笔记", "default_edge": "right" }
+  ]
+}

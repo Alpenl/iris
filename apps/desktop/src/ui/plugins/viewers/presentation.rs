@@ -1,12 +1,16 @@
 //! Rebuild native controls for each new target. Retained accessibility
 //! actions cannot select a different plugin after navigation.
-use super::{Action, CHANGED, Desktop, Picker, reading::Control};
+use super::{
+    Action, CHANGED, Desktop, Picker,
+    reading::{self, Control},
+};
 use crate::ui::{
     ACCENT, HOVER, LINE, TEXT,
     kit::{Appearance, command_button},
 };
 use gpui::{
-    Context, Div, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*, px, rgb, rgba,
+    Context, Div, KeyDownEvent, Role, ScrollHandle, StyledText, Window, div, prelude::*, px, rgb,
+    rgba,
 };
 use iris_base::text::hex_encode;
 use iris_plugin_host::{
@@ -90,13 +94,22 @@ impl Picker {
     }
 
     pub(super) fn mount(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.scroll = ScrollHandle::new();
+        self.refocus(focus, window, cx);
+    }
+
+    pub(super) fn refocus(
+        &mut self,
+        focus: Action,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         self.controls = Rc::new(
             self.actions()
                 .into_iter()
                 .map(|action| (action, cx.focus_handle()))
                 .collect(),
         );
-        self.scroll = ScrollHandle::new();
         let selected = self
             .controls
             .iter()
@@ -240,11 +253,19 @@ impl Desktop {
                 };
                 self.viewer_action(&controls, action, window, cx);
             }
-            key @ ("left" | "right") if picker.document.is_focused(window) => {
-                let action = Action::Read(if key == "left" {
-                    Control::Previous
-                } else {
-                    Control::Next
+            key @ ("left" | "right" | "+" | "=" | "-") if picker.document.is_focused(window) => {
+                let action = Action::Read(match key {
+                    "left" => Control::Previous,
+                    "right"
+                        if controls
+                            .iter()
+                            .any(|(a, _)| *a == Action::Read(Control::Start)) =>
+                    {
+                        Control::Start
+                    }
+                    "right" => Control::Next,
+                    "-" => Control::Smaller,
+                    _ => Control::Larger,
                 });
                 if !controls.iter().any(|(a, _)| *a == action) {
                     return;
@@ -253,14 +274,30 @@ impl Desktop {
             }
             key @ ("up" | "down" | "pageup" | "pagedown" | "home" | "end") => {
                 let mut offset = picker.scroll.offset();
-                match key {
-                    "up" | "pageup" => offset.y += px(48.),
-                    "down" | "pagedown" => offset.y -= px(48.),
-                    "home" => offset.y = px(0.),
-                    _ => offset.y = -picker.scroll.max_offset().y,
+                let height = f32::from(picker.scroll.bounds().size.height);
+                let top = -f32::from(offset.y);
+                let target = reading::scroll(key, top, picker.scroll.max_offset().y.into(), height);
+                // At a passage boundary continue only within this displayed
+                // page. No arrow or page key can request another guest read.
+                if top == target
+                    && height > 0.
+                    && !event.is_held
+                    && picker.document.is_focused(window)
+                    && matches!(key, "pageup" | "pagedown")
+                {
+                    let action = Action::Read(if key == "pageup" {
+                        Control::Previous
+                    } else {
+                        Control::Next
+                    });
+                    if controls.iter().any(|(a, _)| *a == action) {
+                        self.viewer_action(&controls, action, window, cx);
+                    }
+                } else {
+                    offset.y = px(-target);
+                    picker.scroll.set_offset(offset);
+                    cx.notify();
                 }
-                picker.scroll.set_offset(offset);
-                cx.notify();
             }
             _ => return,
         }
@@ -306,6 +343,16 @@ impl Desktop {
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 20.).clamp(260., 720.);
         let height = (f32::from(size.height) - if document { 280. } else { 180. }).clamp(64., 600.);
+        let literal = StyledText::new(text.clone());
+        let layout = literal.layout().clone();
+        let source = picker
+            .active
+            .as_ref()
+            .filter(|_| document)
+            .and_then(|active| active.page.as_ref())
+            .and_then(|page| picker.reading.source_range(page));
+        let scroll = picker.scroll.clone();
+        let viewport = picker.reading.viewport.clone();
         let dialog = div()
             .id(&picker.controls[0].1)
             .role(Role::Dialog)
@@ -326,6 +373,11 @@ impl Desktop {
             .child(div().text_size(px(16.)).child(heading))
             .child(
                 div()
+                    .on_children_prepainted(move |_, window, _| {
+                        if let Some(range) = &source {
+                            viewport.measured(&layout, range.clone(), &scroll, window);
+                        }
+                    })
                     .id("viewer-summary")
                     .accessibility_id("viewer-summary")
                     .when(document, |body| {
@@ -333,6 +385,10 @@ impl Desktop {
                             .track_focus(&picker.document)
                             .role(Role::Document)
                             .aria_label("查看器正文")
+                            .aria_description(self.appearance.label(
+                                "左右键逐段阅读，加减键调整字号，翻页键滚动一屏。读取其他页面须另行允许。",
+                                "Use Left and Right for passages, plus and minus for size, and Page Up and Page Down for scrolling. Other pages require permission.",
+                            ))
                             .aria_value(text.clone())
                             .border_1()
                             .border_color(rgb(LINE))
@@ -345,10 +401,10 @@ impl Desktop {
                     .max_h(px(height))
                     .overflow_y_scroll()
                     .track_scroll(&picker.scroll)
-                    .child(text),
+                    .child(literal),
             )
             .when_some(
-                picker.reading.status.filter(|_| document),
+                picker.reading.notice(self.appearance).filter(|_| document),
                 |card, message| {
                     card.child(
                         div()

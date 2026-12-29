@@ -97,7 +97,7 @@ impl Markers {
     }
 
     pub fn markdown(&self, title: &str, chapters: &[(u64, &str)]) -> String {
-        let mut out = format!("# {}\n", markdown_text(title, "Media Markers"));
+        let mut out = format!("# {}\n", markdown_text(title.trim(), "Media Markers"));
         if !self.sorted.is_empty() {
             out.push_str("\n## Markers\n");
             for m in &self.sorted {
@@ -118,7 +118,7 @@ impl Markers {
         if !chapters.is_empty() {
             out.push_str("\n## Chapters\n");
             for (index, (ms, name)) in chapters.into_iter().enumerate() {
-                let name = markdown_text(name, &format!("Chapter {}", index + 1));
+                let name = markdown_text(name.trim(), &format!("Chapter {}", index + 1));
                 let _ = writeln!(out, "- {} {name}", self.markdown_link(ms));
             }
         }
@@ -138,7 +138,7 @@ impl Markers {
             .sorted
             .iter()
             .map(|m| {
-                let title = if m.label.trim().is_empty() {
+                let title = if m.label.is_empty() {
                     stamp(m.position_ms)
                 } else {
                     m.label.clone()
@@ -166,7 +166,7 @@ impl Markers {
             );
             out.push_str("title=");
             for ch in title.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                if ch != '\n' && hidden(ch) {
+                if !matches!(ch, '\n' | '\t') && hidden(ch) {
                     continue;
                 }
                 if matches!(ch, '=' | ';' | '#' | '\\' | '\n') {
@@ -174,7 +174,12 @@ impl Markers {
                 }
                 out.push(ch);
             }
-            out.push('\n');
+            // The FFmpeg reader continues a line even after a doubled final
+            // backslash. At EOF, omit the optional newline in this case.
+            // Between records keep the blank line to protect the next header.
+            if i + 1 < points.len() || !out.ends_with('\\') {
+                out.push('\n');
+            }
         }
         out
     }
@@ -198,17 +203,29 @@ fn hidden(ch: char) -> bool {
 
 fn markdown_text(text: &str, fallback: &str) -> String {
     let mut out = String::new();
-    for ch in text.trim().chars() {
-        if hidden(ch) {
-            out.push(' ');
-        } else {
-            if ch.is_ascii_punctuation() && !matches!(ch, '.' | ',' | '-' | ':') {
-                out.push('\\');
+    // Keep one physical line per marker. Distinguish significant whitespace
+    // from the ordinary spaces between words. Literal entities in the user's
+    // text are escaped as punctuation, never interpreted as our references.
+    let mut chars = text.chars().peekable();
+    let mut boundary = true;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            ' ' if boundary || chars.peek().is_none_or(|c| c.is_whitespace()) => {
+                out.push_str("&#32;");
             }
-            out.push(ch);
+            _ if hidden(ch) => out.push(' '),
+            _ => {
+                if ch.is_ascii_punctuation() && !matches!(ch, '.' | ',' | '-' | ':') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
         }
+        boundary = ch.is_whitespace();
     }
-    if out.trim().is_empty() {
+    if out.trim_matches(' ').is_empty() {
         fallback.into()
     } else {
         out

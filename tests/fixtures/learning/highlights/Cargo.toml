@@ -1,0 +1,19 @@
+[package]
+name = "studio-highlights"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+iris-plugin-sdk = { path = "../../../../crates/iris-plugin-sdk", version = "=0.0.10" }
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = "debuginfo"

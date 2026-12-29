@@ -25,7 +25,7 @@ impl Button {
                 "导出",
                 "Export",
                 "选择新 M3U8 文件并预览",
-                "Choose and review a new M3U8 file",
+                "Export to a new M3U8 file after review",
             ),
             Approve => (
                 "confirm-file",
@@ -39,7 +39,7 @@ impl Button {
                 "新建",
                 "New",
                 "用图库所选项目新建列表",
-                "Create a playlist from the selected gallery item",
+                "New playlist from the selected gallery item",
             ),
             Create => (
                 "create",
@@ -53,21 +53,21 @@ impl Button {
                 "查看",
                 "Open",
                 "查看所选列表",
-                "Browse selected playlist",
+                "Open selected playlist",
             ),
             Append => (
                 "append",
                 "追加",
                 "Add",
                 "追加图库所选项目",
-                "Append selected gallery item",
+                "Add selected gallery item to playlist",
             ),
             Next => (
                 "next",
                 "插播",
                 "Next",
                 "排在当前项目之后播放",
-                "Queue after current item",
+                "Play next after the current item",
             ),
             Up => (
                 "up",
@@ -103,12 +103,17 @@ impl Button {
     }
 }
 
+fn catalog_title(name: &str, count: usize, a: Appearance) -> String {
+    let unit = a.label("项", if count == 1 { "item" } else { "items" });
+    format!("{name} · {count} {unit}")
+}
+
 impl View {
     fn label(&self, index: usize, a: Appearance) -> Option<String> {
         Some(match &self.page {
             Page::Catalog(items) => {
                 let item = items.get(index)?;
-                format!("{} · {} {}", item.name, item.rows, a.label("项", "items"))
+                catalog_title(&item.name, item.rows, a)
             }
             Page::List(store) => {
                 let row = store.list().rows().get(index)?;
@@ -123,7 +128,7 @@ impl View {
                     ""
                 };
                 let availability = if self.unavailable.contains(&row.track.media) {
-                    a.label("失联或未授权 · ", "Missing or not granted · ")
+                    a.label("失联或未授权 · ", "Missing or no access · ")
                 } else {
                     ""
                 };
@@ -179,6 +184,14 @@ impl View {
     }
 
     fn list(&self, a: Appearance, cx: &Context<Desktop>) -> Stateful<Div> {
+        let description = if self.count() == 0 {
+            a.label("暂无项目", "No items yet")
+        } else {
+            a.label(
+                "上下键选择，回车查看或播放，Esc 返回。",
+                "Arrow keys select. Enter opens or plays. Esc goes back.",
+            )
+        };
         let mut list = div()
             .id(&self.focus)
             .track_focus(&self.focus)
@@ -190,10 +203,7 @@ impl View {
                 Page::Catalog(_) => a.label("播放列表", "Playlists"),
                 Page::List(_) => a.label("列表项目", "Playlist items"),
             })
-            .aria_description(a.label(
-                "上下键选择，回车查看或播放，Esc 返回。",
-                "Arrow keys select. Enter opens or plays. Esc goes back.",
-            ))
+            .aria_description(description)
             .w_full()
             .flex_1()
             .min_h_0()
@@ -202,7 +212,7 @@ impl View {
             .border_color(rgba(0))
             .focus_visible(|el| el.border_color(rgb(ACCENT)));
         if self.count() == 0 {
-            return list.child(div().p(px(6.)).child(a.label("暂无项目", "No items yet")));
+            return list.child(div().p(px(6.)).child(description));
         }
         for (action, key) in [
             (AccessibleAction::ScrollUp, "pageup"),
@@ -271,6 +281,10 @@ impl View {
             );
             body = body.child(
                 div()
+                    .id("playlist-offered")
+                    .accessibility_id("playlist-offered")
+                    .role(Role::Label)
+                    .aria_value(text.clone())
                     .flex_none()
                     .w_full()
                     .truncate()
@@ -301,13 +315,29 @@ impl View {
         } else {
             body.child(self.list(a, cx))
         };
-        let help = if !self.status.is_empty() {
-            self.status
+        let help = if let Some((zh, en)) = self.status {
+            a.label(zh, en)
+        } else if self.name.is_some() {
+            a.label(
+                "回车创建列表，Esc 返回。",
+                "Enter creates the playlist. Esc goes back.",
+            )
         } else if self.offered.is_none() {
             a.label(
                 "返回图库，添加目录后可新建或追加。",
                 "Add a folder in Gallery to create or append.",
             )
+        } else if self.count() == 0 {
+            match &self.page {
+                Page::Catalog(_) => a.label(
+                    "选择“新建”或“导入”开始。",
+                    "Choose New or Import to get started.",
+                ),
+                Page::List(_) => a.label(
+                    "选择“追加”加入图库所选项目。",
+                    "Choose Add to include the selected gallery item.",
+                ),
+            }
         } else {
             a.label(
                 "上下键选择，回车查看或播放",
@@ -374,5 +404,43 @@ impl View {
             );
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_playlist_actions_include_the_visible_caption_and_keep_their_ids() {
+        use Button::*;
+        let zh = Appearance::default();
+        let mut en = zh;
+        en.apply(crate::ui::kit::Change::Language);
+        for button in [
+            Back, Refresh, Import, Export, Approve, New, Create, Open, Append, Next, Up, Down,
+            Play, Save, Resume,
+        ] {
+            let (id, caption, name) = button.labels(en);
+            assert_eq!(id, button.labels(zh).0);
+            assert!(name.is_ascii() && caption.is_ascii());
+            assert!(
+                name.split_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case(caption)),
+                "{id}: {caption} / {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn playlist_size_uses_the_window_language_and_preserves_the_user_name() {
+        let zh = Appearance::default();
+        let mut en = zh;
+        en.apply(crate::ui::kit::Change::Language);
+        let name = "片单 ⭐";
+        assert_eq!(catalog_title(name, 1, en), "片单 ⭐ · 1 item");
+        assert_eq!(catalog_title(name, 2, en), "片单 ⭐ · 2 items");
+        assert_eq!(catalog_title(name, 0, en), "片单 ⭐ · 0 items");
+        assert_eq!(catalog_title(name, 1, zh), "片单 ⭐ · 1 项");
     }
 }

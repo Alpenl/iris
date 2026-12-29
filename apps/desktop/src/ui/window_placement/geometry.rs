@@ -93,8 +93,8 @@ pub struct Saved {
     pub mode: Mode,
 }
 
-/// The primary screen is first. Overlap is a fallback only for displays
-/// whose backend cannot provide a UUID.
+/// The primary screen is first. Without a UUID, overlap can locate a
+/// normal frame but cannot by itself justify taking over a whole display.
 pub fn restore(
     saved: Option<Saved>,
     screens: &[Screen],
@@ -108,6 +108,19 @@ pub fn restore(
             return screens
                 .iter()
                 .position(|d| d.work.valid() && d.uuid == Some(uuid));
+        }
+        if s.mode != Mode::Windowed {
+            // A sliver may survive unplugging a screen, and displays using
+            // local coordinates can overlap. Require a unique former center.
+            let (x, y) = s.normal.center();
+            let mut candidates = screens.iter().enumerate().filter(|(_, d)| {
+                let work = d.work;
+                work.valid()
+                    && (work.x..work.x + work.w).contains(&x)
+                    && (work.y..work.y + work.h).contains(&y)
+            });
+            let (index, _) = candidates.next()?;
+            return candidates.next().is_none().then_some(index);
         }
         let mut area = 0.;
         let mut found = None;

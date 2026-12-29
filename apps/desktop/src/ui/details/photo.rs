@@ -15,6 +15,31 @@ pub(super) static ENCODE: LazyLock<futures::lock::Mutex<()>> =
 const FAILED: &str = "无法完成操作。请检查照片或目标是否已更改。";
 const DENIED: &str = "系统未确认回收，已保留预览。没有尝试永久删除。";
 
+/// Belongs only to this dialog. Keep a suggested number, never a path or
+/// a write capability from the previous picker.
+pub(super) struct SaveNotice {
+    pub(super) text: String,
+    retry: Option<(Action, u32)>,
+}
+
+impl SaveNotice {
+    pub(super) fn next(&self, action: Action) -> Option<u32> {
+        self.retry
+            .filter(|&(expected, _)| action == expected)
+            .map(|(_, number)| number)
+    }
+
+    fn conflict(photo: &Photo, action: Action, number: u32) -> Option<Self> {
+        let next = number.checked_add(1)?;
+        let name = photo.save_name(action == Action::SavePixels, next);
+        let button = action.label().1;
+        Some(Self {
+            text: format!("目标已存在或已更改。再次点“{button}”选择文件夹，新建 {name}。"),
+            retry: Some((action, next)),
+        })
+    }
+}
+
 pub(super) fn destination(folder: &Path, name: &str) -> io::Result<NewFile> {
     if !folder.is_absolute() {
         return Err(ErrorKind::InvalidInput.into());
@@ -35,6 +60,26 @@ async fn encode(photo: &Photo, image: &RenderImage, token: &CancelToken) -> io::
     let _one = ENCODE.lock().await;
     let (width, height, pixels) = bitmap(image)?;
     photo_actions::png(photo, width, height, pixels, token)
+}
+
+async fn save_selected(
+    photo: &Photo,
+    image: &RenderImage,
+    folder: &Path,
+    name: &str,
+    pixels: bool,
+    token: &CancelToken,
+) -> io::Result<()> {
+    if token.is_cancelled() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    let target = destination(folder, name)?;
+    if pixels {
+        let png = encode(photo, image, token).await?;
+        photo.save_pixels(target, &png, token)
+    } else {
+        photo.save_original(target, token)
+    }
 }
 
 impl Desktop {
@@ -120,7 +165,12 @@ impl Desktop {
                 self.copy_photo(photo, action, token, window, cx)
             }
             Action::SavePixels | Action::SaveOriginal => {
-                self.save_photo(photo, action, token, window, cx);
+                let number = dialog
+                    .photo_save
+                    .take()
+                    .and_then(|notice| notice.next(action))
+                    .unwrap_or(1);
+                self.save_photo(photo, action, number, token, window, cx);
             }
             Action::ConfirmTrash | Action::ConfirmWallpaper => {
                 self.confirm_photo(photo, action, token, window, cx);
@@ -200,16 +250,13 @@ impl Desktop {
         &self,
         photo: Photo,
         action: Action,
+        number: u32,
         token: CancelToken,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let pixels = action == Action::SavePixels;
-        let name = if pixels {
-            "Iris.png".to_owned()
-        } else {
-            format!("Iris-original.{}", photo.extension())
-        };
+        let name = photo.save_name(pixels, number);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -217,7 +264,7 @@ impl Desktop {
             prompt: Some(format!("在此文件夹新建 {name}").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let status = match picked.await {
+            let result = match picked.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
                     let Ok(Some(image)) = view.update(cx, |view, cx| {
                         let dialog = view.reviewing(&photo, &token)?;
@@ -229,34 +276,53 @@ impl Desktop {
                     };
                     let source = photo.clone();
                     let grant = token.clone();
-                    let result = cx
-                        .background_executor()
+                    cx.background_executor()
                         .spawn(async move {
-                            let target = destination(&paths[0], &name)?;
-                            if pixels {
-                                let png = encode(&source, &image, &grant).await?;
-                                source.save_pixels(target, &png, &grant)
-                            } else {
-                                source.save_original(target, &grant)
+                            match save_selected(&source, &image, &paths[0], &name, pixels, &grant)
+                                .await
+                            {
+                                Ok(()) => Ok(SaveNotice {
+                                    text: if pixels {
+                                        format!("已新建 {name}")
+                                    } else {
+                                        format!("已另存 {name}，保留原始文件内容。")
+                                    },
+                                    retry: None,
+                                }),
+                                Err(error)
+                                    if error.kind() == ErrorKind::AlreadyExists
+                                        && source.verify(&grant).is_ok() =>
+                                {
+                                    SaveNotice::conflict(&source, action, number).ok_or(FAILED)
+                                }
+                                Err(_) => Err(FAILED),
                             }
                         })
-                        .await;
-                    match result {
-                        Ok(()) if pixels => "已新建 Iris.png",
-                        Ok(()) => "已另存原件，保留原始文件内容。",
-                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                            "目标已存在或已更改，请选择其他文件夹。"
-                        }
-                        Err(_) => FAILED,
-                    }
+                        .await
                 }
-                Ok(Ok(None)) => "已取消另存",
-                _ => "无法选择目标文件夹。",
+                Ok(Ok(None)) => Err("已取消另存"),
+                _ => Err("无法选择目标文件夹。"),
             };
             let _ = view.update(cx, |view, cx| {
+                let Some(owner) = view.command_owner() else {
+                    return;
+                };
+                let mode = view.mode;
                 if let Some(dialog) = view.reviewing(&photo, &token) {
+                    // Old button callbacks must never accept the next name.
+                    if number > 1 || result.as_ref().is_ok_and(|notice| notice.retry.is_some()) {
+                        dialog.access = Access::new(owner, mode);
+                        for (key, focus) in &mut dialog.buttons {
+                            if *key == action {
+                                *focus = cx.focus_handle();
+                            }
+                        }
+                    }
                     dialog.busy = false;
-                    dialog.status = status;
+                    match result {
+                        Ok(notice) => dialog.photo_save = Some(notice),
+                        Err(status) => dialog.status = status,
+                    }
                     cx.notify();
                 }
             });
@@ -324,5 +390,29 @@ impl Desktop {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_base::fs_util::FileStamp;
+
+    #[test]
+    fn save_feedback_suggests_only_the_specific_reviewed_action() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/iris-media/tests/clockwise.jpg")
+            .canonicalize()
+            .unwrap();
+        let photo = Photo::decoded(&path, FileStamp::read(&path).unwrap().unwrap()).unwrap();
+        let original = SaveNotice::conflict(&photo, Action::SaveOriginal, 1).unwrap();
+        assert!(original.text.contains("Iris-original (2).jpg"));
+        assert_eq!(original.next(Action::SaveOriginal), Some(2));
+        assert_eq!(original.next(Action::SavePixels), None);
+        let pixels = SaveNotice::conflict(&photo, Action::SavePixels, 2).unwrap();
+        assert!(pixels.text.contains("Iris (3).png"));
+        assert_eq!(pixels.next(Action::SavePixels), Some(3));
+        assert_eq!(pixels.next(Action::SaveOriginal), None);
+        assert!(SaveNotice::conflict(&photo, Action::SavePixels, u32::MAX).is_none());
     }
 }

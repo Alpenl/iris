@@ -38,7 +38,10 @@ pub struct Song {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Row {
+    /// Primary cue anchor for ordering and scroll tracking.
     pub time: Duration,
+    /// Clicking the row must reproduce the text in both visible slots.
+    pub seek: Duration,
     pub active: bool,
     pub primary: Option<Arc<str>>,
     pub secondary: Option<Arc<str>>,
@@ -119,10 +122,10 @@ impl Subtitles {
     pub(super) fn song(
         &self,
         selected: [Option<&SubtitleTrack>; 2],
-        starts: &[u64],
-        clipped: Option<u64>,
-        clock: Option<u64>,
-        point: Option<(u64, bool)>,
+        starts: &[i64],
+        clipped: Option<i64>,
+        clock: Option<i64>,
+        point: Option<(i64, bool)>,
     ) -> Option<Song> {
         if !self.tags.audio {
             return None;
@@ -158,18 +161,26 @@ impl Subtitles {
                 .take(5)
             {
                 let active = Some(start) == current;
-                let sample = if active {
-                    clock.unwrap_or(start)
-                } else if Some(start) == clipped {
+                let anchor = if Some(start) == clipped {
                     // Sample both tracks at the reachable seek target. The
                     // translation may have changed during the clipped interval.
-                    u64::from(self.delay_ms.unsigned_abs())
+                    -i64::from(self.delay_ms)
                 } else {
                     start
                 };
+                let sample = if active {
+                    clock.unwrap_or(anchor)
+                } else {
+                    anchor
+                };
+                let target = match selected {
+                    [Some(main), Some(other)] if active => main.paired_start(other, anchor, sample),
+                    _ => anchor,
+                };
                 let [primary, secondary] = selected.map(|track| track.and_then(|t| t.at(sample)));
                 song.rows.push(Row {
-                    time: Duration::from_millis(start.saturating_add_signed(self.delay_ms.into())),
+                    time: self.display_time(anchor),
+                    seek: self.display_time(target),
                     active,
                     primary,
                     secondary,

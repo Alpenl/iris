@@ -1,5 +1,8 @@
 //! Preference edits are applied to the current document. Only explicitly
 //! changed values are replaced. Device state never enters a preference backup.
+mod selected;
+pub use selected::PreferenceCopy;
+
 use crate::{Profile, profile::next_session};
 use iris_base::{
     bounded_json,
@@ -203,6 +206,19 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    fn changes(&self) -> [Change; 8] {
+        [
+            Change::SeekStep(self.seek_step),
+            Change::ResumePlayback(self.resume_playback),
+            Change::SimultaneousPlayback(self.simultaneous_playback),
+            Change::RememberWindowSize(self.remember_window_size),
+            Change::AlwaysOnTopMode(self.always_on_top_mode.clone()),
+            Change::OpenWindowSize(self.open_window_size.clone()),
+            Change::FitWindowToVideo(self.fit_window_to_video),
+            Change::FullscreenHideMs(self.fullscreen_hide_ms),
+        ]
+    }
+
     fn validate(&self) -> io::Result<()> {
         if !(1.0..=60.0).contains(&self.seek_step)
             || !matches!(
@@ -405,6 +421,10 @@ impl<'a> Config<'a> {
         if target.bytes().is_some() {
             checked_backup(&target)?;
         }
+        target.publish(self.backup_bytes()?, || self.file.verify())
+    }
+
+    fn backup_bytes(&self) -> io::Result<Vec<u8>> {
         let payload = PortablePreferences {
             version: 1,
             profile: self.file.profile.id(),
@@ -419,7 +439,7 @@ impl<'a> Config<'a> {
         if decoded != self.preferences {
             return Err(invalid());
         }
-        target.publish(bytes, || self.file.verify())
+        Ok(bytes)
     }
 
     pub fn preview_restore(&self) -> io::Result<Restore<'a>> {
@@ -439,21 +459,9 @@ impl<'a> Config<'a> {
         if preview.base != self.revision {
             return Err(conflict());
         }
-        let p = preview.preferences;
-        self.apply(
-            preview.base,
-            &[
-                Change::SeekStep(p.seek_step),
-                Change::ResumePlayback(p.resume_playback),
-                Change::SimultaneousPlayback(p.simultaneous_playback),
-                Change::RememberWindowSize(p.remember_window_size),
-                Change::AlwaysOnTopMode(p.always_on_top_mode),
-                Change::OpenWindowSize(p.open_window_size),
-                Change::FitWindowToVideo(p.fit_window_to_video),
-                Change::FullscreenHideMs(p.fullscreen_hide_ms),
-            ],
-            || preview.source.verify(),
-        )
+        self.apply(preview.base, &preview.preferences.changes(), || {
+            preview.source.verify()
+        })
     }
 }
 

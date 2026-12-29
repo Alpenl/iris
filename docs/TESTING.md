@@ -425,6 +425,23 @@ cargo test --locked --offline -p iris --features devtools --bin iris -- --ignore
 
 最后两条各执行一次。第二条经过审批、安装、确认授权和真实 Wasm 命令，复核比较、标记、复制及撤销。开发构建针对 Wasmtime 及相关编译依赖单独优化，首次调用仍受同一 10 秒上限约束。记录完整用例耗时和失败位置，不把用例总时间换算为插件内部耗时。
 
+#### 离线学习面板
+
+仅用于 [M3-2a](ACCEPTANCE.md#m3-2a) 开发演练。准备 `studio.notebook` 和 `studio.highlights` 两份 `0.0.1` 候选原包。分别从独立复核记录取得归档和打包前 Wasm 的 SHA-256，不能从待验包临时计算预期值。用同一受测源码在断网环境生成两个测试程序，取本次 Cargo 输出的路径分别赋给 `host_test` 和 `desktop_test`。Windows 用 `python -B`，将受测 DLL 目录加入当前进程 `PATH`，PowerShell 可将回放命令写成一行。
+
+```sh
+cargo test --locked --offline -p iris-plugin-host --test wasm_fixture --no-run
+cargo test --locked --offline -p iris --bin iris --features devtools --no-run
+python3 -B tests/probes/learning/replay.py \
+  --notebook-package "$notebook" --notebook-sha256 "$notebook_sha" --notebook-wasm-sha256 "$notebook_wasm_sha" \
+  --highlights-package "$highlights" --highlights-sha256 "$highlights_sha" --highlights-wasm-sha256 "$highlights_wasm_sha" \
+  --host-test "$host_test" --desktop-test "$desktop_test"
+```
+
+[回放驱动](../tests/probes/learning/replay.py)先核对两包身份和四个摘要，再逐包在独立临时目录运行 `install_learning_fixture` 和 `offline_signed_learning_panel`。每次必须恰好通过指定用例，合计四次。交接归档被替换、用例零匹配或重复都应失败。将最后一行的两个选项及其值换成 `--inputs-only` 仅核对输入，结果应为 `runtime_executed=false` 和 `tests_passed=0`。
+
+临时材料不进入普通版信任源。真实来源、普通版安装与授权、三端实窗操作、跨插件追加和卸载后作品恢复仍按验收表另测。
+
 #### 两个签名测试包共用本地模型
 
 [M3-2g](ACCEPTANCE.md#m3-2g) 使用 `devtools` 测试目标，普通界面没有模型入口。在已备齐离线依赖和桌面媒体库的机器上，从仓库根用 POSIX shell 执行。每次在进程临时目录下新建权限为 `0700` 的空子目录，两份独立审批生成后一小时内完成演练。

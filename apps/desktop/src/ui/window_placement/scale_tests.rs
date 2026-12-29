@@ -85,6 +85,33 @@ fn cycle_skips_duplicate_default_and_restores_custom_after_fullscreen() {
 }
 
 #[test]
+fn a_saved_custom_size_is_revalidated_after_losing_the_left_display() {
+    let mut cycle = Cycle::default();
+    let left = Rect::new(-1920., -160., 1920., 1040.);
+    let custom = Rect::new(-1800., 25., 1200., 710.);
+    let default = left.centered((DESK.w, DESK.h));
+    assert_eq!(
+        cycle.next(Mode::Windowed, custom, default, left, MIN),
+        Next::Fullscreen
+    );
+    assert_eq!(
+        cycle.next(Mode::Fullscreen, left, DESK, WORK, MIN),
+        Next::Windowed(DESK)
+    );
+    assert_eq!(
+        cycle.next(Mode::Windowed, DESK, DESK, WORK, MIN),
+        Next::Windowed(Rect::new(120., 96., 1200., 710.))
+    );
+    // A smaller work area can reduce both sizes to the same visible frame.
+    // Do not cycle back to a duplicate or an off-screen rectangle.
+    let small = Rect::new(20., 64., 400., 240.);
+    assert_eq!(
+        cycle.next(Mode::Windowed, small, small, small, MIN),
+        Next::Fullscreen
+    );
+}
+
+#[test]
 fn transient_pin_never_becomes_the_permanent_user_preference() {
     assert!(!Pin::Never.wanted(true));
     assert!(Pin::Always.wanted(false));

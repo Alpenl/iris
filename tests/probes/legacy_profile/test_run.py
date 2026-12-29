@@ -234,7 +234,8 @@ class CopyTests(unittest.TestCase):
                                  platform, str(self.copy), *map(str, args)],
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
-        for private in (b"private-example", b"My private", b"Private title", b"clips", b"file://", b"Traceback"):
+        for private in (self.copy.name.encode(), b"private-example", b"My private", b"Private title",
+                        b"clips", b"file://", b"Traceback"):
             self.assertNotIn(private, result.stdout + result.stderr)
         if ok:
             self.assertEqual(result.stderr, b"")
@@ -336,6 +337,9 @@ class CopyTests(unittest.TestCase):
             self.inspect(ok=False)
 
     def test_synthetic_inventory_cannot_be_reported_as_a_supplied_capture(self):
+        # Two digest components leave little room under a long Windows TEMP.
+        # Keep both complete and use a short fixture root, like ProfileTests.
+        self.copy = self.root / "pvt"
         run.run("create", self.copy)
         self.inspect(ok=False)
         run.run("verify", self.copy)

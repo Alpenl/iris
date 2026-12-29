@@ -117,6 +117,7 @@ struct Dialog {
     buttons: Vec<(Action, FocusHandle)>,
     confirming: bool,
     saved_size: Option<(u32, u32)>,
+    photo_save: Option<photo::SaveNotice>,
     scroll: ScrollHandle,
     status: &'static str,
     busy: bool,
@@ -193,6 +194,7 @@ impl Desktop {
             buttons,
             confirming: false,
             saved_size: None,
+            photo_save: None,
             scroll: ScrollHandle::new(),
             status: if !normal {
                 READ_ONLY
@@ -256,6 +258,9 @@ impl Desktop {
             return;
         };
         dialog.saved_size = None;
+        if !matches!(action, Action::SaveOriginal | Action::SavePixels) {
+            dialog.photo_save = None;
+        }
         if action == Action::Copy {
             cx.write_to_clipboard(ClipboardItem::new_string(dialog.body.to_string()));
             dialog.status = "已复制媒体详情";
@@ -353,6 +358,10 @@ impl Desktop {
             } else {
                 self.details.capture.label(action)
             };
+            let retry = dialog
+                .photo_save
+                .as_ref()
+                .filter(|notice| notice.next(action).is_some());
             let busy = dialog.busy && action != Action::Close;
             let token = dialog.access.token.clone();
             command_button(name, label, focus, cx, move |view, window, cx| {
@@ -362,6 +371,9 @@ impl Desktop {
             .border_color(rgb(LINE))
             .px(px(10.))
             .py(px(5.))
+            .when_some(retry, |button, notice| {
+                button.aria_description(notice.text.clone())
+            })
             .when(action == Action::Export, |b| {
                 b.bg(rgb(ACCENT)).text_color(rgb(0x121212))
             })
@@ -402,7 +414,10 @@ impl Desktop {
         let status = match (normal, dialog.saved_size) {
             (false, _) => READ_ONLY.to_owned(),
             (true, Some((w, h))) => format!("{} · {w} × {h} px", dialog.status),
-            _ => dialog.status.to_owned(),
+            _ => dialog
+                .photo_save
+                .as_ref()
+                .map_or_else(|| dialog.status.to_owned(), |notice| notice.text.clone()),
         };
         let row = || div().flex().flex_wrap().justify_end().gap(px(6.));
         let mut actions = Vec::new();

@@ -358,12 +358,12 @@ fn run_review(
             "在本机运行一次比较命令，最多 10 秒。插件不接收照片或路径。仅比较所选目录内的照片。评分与筛选复制需另授标注权限，复制前确认目标。\nRun the command once, up to 10 seconds. No photos or paths are sent to the plugin. Ratings and filtered copies require annotations permission. Confirm the destination before copying.",
         ),
         Purpose::Highlights => (
-            "本地高能片段",
-            "仅对当前影音使用本机分析，不运行插件脚本。无热度数据时保留普通进度条。",
+            "高能片段 · Highlights",
+            "运行一次插件命令以请求面板，最多 10 秒。命令不含影音或路径。无热度数据时保留普通进度条。\nRun the plugin command once to request a panel, up to 10 seconds. The command carries no media or paths.",
         ),
         Purpose::Study => (
-            "本地学习面板",
-            "只打开本机学习面板。不会执行插件脚本或向插件发送作品。每次插入需确认目标。",
+            "媒体笔记 · Media notes",
+            "运行一次插件命令以请求面板，最多 10 秒。命令不含笔记或影音。插入前请核对目标。\nRun the plugin command once to request a panel, up to 10 seconds. The command carries no notes or media. Review the destination before inserting.",
         ),
         Purpose::Minutes => (
             "本地影音纪要",
@@ -512,10 +512,8 @@ impl Desktop {
         let notification = matches!(page.readout, Some(Readout::Notification(..)));
         let title = if live && matches!(page.readout, Some(Readout::Bundled(_))) {
             "随附包核验"
-        } else if live && notification && self.waiting_for_comparison() {
-            "照片比较 · Compare photos"
         } else if live && notification {
-            "插件通知预览"
+            self.waiting_panel_title().unwrap_or("插件通知预览")
         } else if live && page.run.is_some() {
             "本窗功能和权限"
         } else if live && page.review.is_some() {

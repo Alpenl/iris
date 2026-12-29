@@ -5,7 +5,29 @@ use std::time::{Duration, Instant};
 
 /// A binary v2 guest with a static reply for queue and boundary tests.
 pub(crate) fn test_module(reply: &[u8]) -> Vec<u8> {
+    test_exchange(None, reply)
+}
+
+/// Optionally have the guest itself reject a different wire envelope.
+pub(crate) fn test_exchange(expected: Option<&[u8]>, reply: &[u8]) -> Vec<u8> {
     use std::fmt::Write;
+    let mut checks = String::new();
+    if let Some(input) = expected {
+        assert!(input.len() < 1024);
+        writeln!(
+            checks,
+            "local.get 1 i32.const {} i32.ne if unreachable end",
+            input.len()
+        )
+        .unwrap();
+        for (i, byte) in input.iter().enumerate() {
+            writeln!(
+                checks,
+                "local.get 0 i32.load8_u offset={i} i32.const {byte} i32.ne if unreachable end"
+            )
+            .unwrap();
+        }
+    }
     assert!(reply.len() <= MESSAGE_LIMIT);
     let mut escaped = String::new();
     for byte in reply {
@@ -22,7 +44,7 @@ pub(crate) fn test_module(reply: &[u8]) -> Vec<u8> {
         (func (export "iris_abi_version") (result i32) i32.const 2)
         (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
         (func (export "iris_dealloc") (param i32 i32))
-        (func (export "iris_on_event") (param i32 i32) (result i64) i64.const {output}))"#
+        (func (export "iris_on_event") (param i32 i32) (result i64) {checks} i64.const {output}))"#
     ))
     .unwrap()
 }
@@ -174,11 +196,7 @@ fn old_modes_have_no_blob_access_even_inside_a_well_formed_event() {
     ] {
         let wasm = module(import, &format!("{attempt} drop i64.const 0"));
         let code = guest::compile(engine, &wasm).unwrap();
-        for mode in [
-            Mode::Control,
-            Mode::PreviewNotifications,
-            Mode::ComparePhotos,
-        ] {
+        for mode in [Mode::Control, Mode::PreviewNotifications, Mode::HostPanel] {
             let mut guest = Guest::open(engine, &code, gate(&executor), mode).unwrap();
             assert_eq!(guest.invoke(b"{}"), Err(ErrorCode::Denied));
         }

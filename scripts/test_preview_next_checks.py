@@ -73,6 +73,11 @@ class NextChecksPreviewTests(unittest.TestCase):
             else:
                 actual[name] = block
         self.assertCountEqual(actual, EXPECTED)
+        for name, runner in PREVIEW["DESKTOP_RUNNERS"].items():
+            if name.startswith("Next macOS"):
+                self.assertIn(f"({runner})", name)
+            else:
+                self.assertIn(f"runs-on: {runner}\n", actual[name])
         for name, steps in EXPECTED.items():
             for step in steps:
                 self.assertIn(f"- name: {step}\n", actual[name])
@@ -131,6 +136,29 @@ class NextChecksPreviewTests(unittest.TestCase):
         for rest in ([], [dict(row, run_attempt=1) for row in old], [dict(row, run_id=RUN - 1) for row in old]):
             self.assertIn(LINUX, " ".join(errors(partial + rest)))
 
+    def test_job_name_cannot_override_conflicting_workflow_branch_or_desktop_runner(self):
+        jobs = job_records()
+        self.assertEqual(errors(jobs), [])  # Older offline snapshots may omit runner metadata.
+        runners = {LINUX: "ubuntu-24.04", "Next macOS (macos-15)": "macos-15",
+                   "Next macOS (macos-15-intel)": "macos-15-intel", "Next Windows": "windows-2025"}
+        for job in jobs:
+            job.update(workflow_name="Checks", head_branch="main")
+            if job["name"] == "windows-media / build":
+                job["workflow_name"] = "Build pinned media SDK"
+            if job["name"] in runners:
+                job["labels"] = [runners[job["name"]]]
+        self.assertEqual(errors(jobs), [])
+        for i, job in enumerate(jobs):
+            name = job["name"]
+            if name not in runners:
+                continue
+            other = "macos-15-intel" if runners[name] == "macos-15" else "macos-15"
+            for change in (dict(head_branch="codex/iris-next"), dict(workflow_name="Other"), dict(labels=[other])):
+                with self.subTest(job=name, change=change):
+                    wrong = jobs.copy()
+                    wrong[i] = dict(job, **change)
+                    self.assertIn(name, " ".join(errors(wrong)))
+
     def test_green_job_cannot_hide_missing_or_failed_individual_steps(self):
         jobs = job_records()
         for i, job in enumerate(jobs):
@@ -162,6 +190,16 @@ class NextChecksPreviewTests(unittest.TestCase):
             runs.write_text(json.dumps(dict(workflow_runs=[run_record()], total_count=1)), encoding="utf-8")
             args = ["--runs", str(runs), "--jobs", str(jobs), "--sha", SHA, "--run-id", str(RUN)]
             valid = json.dumps(dict(jobs=job_records(), total_count=len(EXPECTED)))
+            # A pair of consistently stale snapshots still conflicts with an independently retained retry.
+            jobs.write_text(valid, encoding="utf-8")
+            for expected in (ATTEMPT, ATTEMPT + 1, ATTEMPT - 1, 0):
+                with self.subTest(expected=expected), contextlib.redirect_stdout(io.StringIO()) as output:
+                    code = PREVIEW["main"]([*args, "--run-attempt", str(expected)])
+                self.assertEqual(code, int(expected != ATTEMPT))
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["run_attempt"], ATTEMPT)
+                self.assertIs(report["snapshot_consistent"], expected == ATTEMPT)
+                self.assertIs(report["release_authorized"], False)
             for raw in (valid, valid.replace('"jobs":', '"jobs": [], "jobs":'),
                         valid.replace('"run_attempt": 2', '"run_attempt": 1'), "null", "not JSON"):
                 jobs.write_text(raw, encoding="utf-8")

@@ -24,9 +24,11 @@ fn only_one_empty_comparison_modal_is_a_request_and_only_for_ui_modal() {
     let open = r#"{"command":"open_modal","modal":{"id":"photo_compare","title":"Photos"}}"#;
     let reply = |items: &str| format!(r#"{{"ok":[{items}]}}"#).into_bytes();
     let granted = Capability::UiModal;
-    assert!(decode(&reply(open), granted).is_ok());
-    assert!(decode(&reply(open), Capability::Notifications).is_err());
-    assert!(decode(&reply(open), Capability::Annotations).is_err());
+    let command = Some(PHOTO_COMPARE);
+    assert!(decode(&reply(open), granted, command).is_ok());
+    assert!(decode(&reply(open), Capability::Notifications, command).is_err());
+    assert!(decode(&reply(open), Capability::Annotations, command).is_err());
+    assert!(decode(&reply(open), Capability::UiDockPanel, command).is_err());
     for denied in [
         String::new(),
         format!("{open},{open}"),
@@ -38,9 +40,26 @@ fn only_one_empty_comparison_modal_is_a_request_and_only_for_ui_modal() {
         open.replace(r#""title":"#, r#""hide_footer":true,"title":"#),
         open.replace(r#""title":"#, r#""submit_label":"yes","title":"#),
     ] {
-        assert!(decode(&reply(&denied), granted).is_err(), "{denied}");
+        assert!(
+            decode(&reply(&denied), granted, command).is_err(),
+            "{denied}"
+        );
     }
-    assert!(decode(TOAST, granted).is_err());
+    assert!(decode(TOAST, granted, command).is_err());
+}
+
+#[test]
+fn a_dock_panel_reply_requires_the_original_command_and_its_authority() {
+    let open = br#"{"ok":[{"command":"open_dock_panel","panel_id":"notes"}]}"#;
+    let panel = Capability::UiDockPanel;
+    assert!(decode(open, panel, Some("notes")).is_ok());
+    assert!(decode(open, panel, None).is_err());
+    assert!(decode(open, panel, Some("other")).is_err());
+    assert!(decode(open, Capability::UiModal, Some(PHOTO_COMPARE)).is_err());
+    assert!(decode(open, Capability::ReadState, Some("notes")).is_err());
+    assert!(decode(open, Capability::Notifications, Some("notes")).is_err());
+    let extra = br#"{"ok":[{"command":"open_dock_panel","panel_id":"notes","widgets":[]}]}"#;
+    assert!(decode(extra, panel, Some("notes")).is_err());
 }
 
 #[test]

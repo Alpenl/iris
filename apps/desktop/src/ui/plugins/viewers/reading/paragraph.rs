@@ -55,6 +55,20 @@ impl Sections {
         text.get(self.spans.get(self.current?)?.clone())
     }
 
+    pub fn span(&self) -> Option<Range<usize>> {
+        self.spans.get(self.current?).cloned()
+    }
+
+    /// At paragraph separators, resume with the next nonblank passage.
+    pub fn at_byte(&self, byte: usize) -> Option<usize> {
+        let last = self.spans.len().checked_sub(1)?;
+        Some(
+            self.spans
+                .partition_point(|span| span.end <= byte)
+                .min(last),
+        )
+    }
+
     pub fn zoom(&mut self, step: i8) {
         self.scale = self.scale.saturating_add(step).clamp(-2, 4);
     }

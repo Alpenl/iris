@@ -1,0 +1,49 @@
+{
+  "id": "studio.highlights",
+  "name": "高能片段",
+  "version": "0.0.1",
+  "api_version": "0.0.9",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_dock_panel",
+    "read_state",
+    "control_playback",
+    "read_media_audio"
+  ],
+  "subscribe_events": [
+    "dock_panel"
+  ],
+  "commands": [
+    {
+      "id": "next_highlight",
+      "title": "跳到下一个高能点"
+    },
+    {
+      "id": "play_highlights",
+      "title": "连播高能片段"
+    },
+    {
+      "id": "note_highlight",
+      "title": "将高能点记入笔记"
+    }
+  ],
+  "dock_panels": [
+    {
+      "id": "next_highlight",
+      "title": "跳到下一个高能点",
+      "default_edge": "right"
+    },
+    {
+      "id": "play_highlights",
+      "title": "连播高能片段",
+      "default_edge": "right"
+    },
+    {
+      "id": "note_highlight",
+      "title": "将高能点记入笔记",
+      "default_edge": "right"
+    }
+  ]
+}

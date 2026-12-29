@@ -2,7 +2,7 @@
 //! falls back to another window, file or audience display.
 use super::geometry::{Next, Pin};
 use super::{Desktop, Mode, Rect, Scale, bounds, displays, mode, native, output, rect};
-use gpui::{App, Context, DisplayId, KeyDownEvent, Window};
+use gpui::{Context, DisplayId, KeyDownEvent, Window};
 use iris_app::{LoadId, Phase};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ pub(super) enum Goal {
     Bounds(Rect),
     Center,
     Scale(Scale, LoadId),
+    Recover(Scale, LoadId),
     Audience(DisplayId),
 }
 
@@ -24,19 +25,27 @@ impl Desktop {
     fn prepare_placement(
         &mut self,
         goal: Goal,
+        entering: bool,
         unzoomed: &mut bool,
         window: &mut Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Result<Step, &'static str> {
         if self.player.phase() == Phase::Closed {
             return Ok(Step::Done);
         }
         let motion = if let Goal::Audience(id) = goal {
-            if cx.find_display(id).is_none() {
-                return Err("目标显示器已断开");
-            }
             if !window.is_fullscreen() {
                 return Ok(Step::Wait);
+            }
+            if cx.find_display(id).is_none() {
+                // A display notification can precede the fullscreen one.
+                // Undo only a transition we actually started. A failed move
+                // from an existing fullscreen window leaves that screen alone.
+                if entering {
+                    self.placement.audience = Some(id);
+                    self.settle_placement(window, cx);
+                }
+                return Err("目标显示器已断开");
             }
             self.placement.audience = Some(id);
             if window.display(cx).is_some_and(|d| d.id() == id) {
@@ -65,12 +74,25 @@ impl Desktop {
             let planned = match goal {
                 Goal::Center => now.work.centered(self.placement.default),
                 Goal::Bounds(rect) => rect,
-                Goal::Scale(scale, id) => {
-                    if !self.player.is_current(id) {
-                        return Ok(Step::Done);
+                Goal::Scale(scale, id) | Goal::Recover(scale, id) => {
+                    let current_video = self.player.is_current(id)
+                        && self
+                            .placement
+                            .source
+                            .is_some_and(|(source, _)| source == id);
+                    let scaled = if current_video {
+                        self.scaled(scale, current, now)
+                    } else {
+                        None
+                    };
+                    match scaled {
+                        Some(frame) => frame,
+                        // Losing a display requires a reachable frame even
+                        // when the movie changed or the controls no longer fit.
+                        None if matches!(goal, Goal::Recover(..)) => current,
+                        None if !current_video => return Ok(Step::Done),
+                        None => return Err("没有可用于缩放的视频画面"),
                     }
-                    self.scaled(scale, current, now)
-                        .ok_or("没有可用于缩放的视频画面")?
                 }
                 Goal::Audience(_) => return Err(native::NO_DISPLAY),
             }
@@ -88,11 +110,17 @@ impl Desktop {
     }
 
     pub(super) fn place(&mut self, goal: Goal, window: &mut Window, cx: &mut Context<Self>) {
+        if let Goal::Audience(id) = goal
+            && cx.find_display(id).is_none()
+        {
+            self.message = Some("目标显示器已断开");
+            cx.notify();
+            return;
+        }
         // Let GPUI capture the original normal frame and maximized state
         // *before* moving the fullscreen HWND. Esc restores the source monitor.
-        if (matches!(goal, Goal::Audience(_)) && !window.is_fullscreen())
-            || (matches!(goal, Goal::Center) && window.is_fullscreen())
-        {
+        let entering = matches!(goal, Goal::Audience(_)) && !window.is_fullscreen();
+        if entering || (matches!(goal, Goal::Center) && window.is_fullscreen()) {
             self.capture_placement(window, cx);
             window.toggle_fullscreen();
         }
@@ -101,7 +129,7 @@ impl Desktop {
             let mut unzoomed = false;
             let outcome = loop {
                 match view.update_in(cx, |view, window, cx| {
-                    view.prepare_placement(goal, &mut unzoomed, window, cx)
+                    view.prepare_placement(goal, entering, &mut unzoomed, window, cx)
                 }) {
                     Err(_) => return,
                     Ok(Err(reason)) => break Err(reason),

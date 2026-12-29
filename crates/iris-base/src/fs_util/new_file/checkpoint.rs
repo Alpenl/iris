@@ -89,6 +89,15 @@ impl NewFile {
         ])
     }
 
+    /// Recheck both picker decisions, then compare the open directory
+    /// handles. Two saves to different directories cannot alias a new leaf
+    /// through a second spelling of the same parent or a case-folded name.
+    pub fn different_directory(&self, other: &Self) -> io::Result<bool> {
+        self.check()?;
+        other.check()?;
+        Ok(self.directory_id()? != other.directory_id()?)
+    }
+
     fn directory_id(&self) -> io::Result<(u64, u64)> {
         #[cfg(unix)]
         {

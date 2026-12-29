@@ -9,6 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod preferences;
+
 const BODY: &str = "# 合成笔记\r\n不显示于维护输出\r\n";
 
 fn initialize(parent: &Path) -> PathBuf {
@@ -124,6 +126,8 @@ fn an_active_desktop_lease_blocks_restore_repair_and_import_before_confirmation(
     for (flag, directory) in [
         ("--restore-profile", &backup),
         ("--repair-profile", &backup),
+        ("--backup-preferences", &backup),
+        ("--restore-preferences", &backup),
         ("--import-preferences", &old),
         ("--import-note", &old),
     ] {

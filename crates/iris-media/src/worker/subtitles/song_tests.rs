@@ -201,6 +201,9 @@ fn advanced_lyrics_keep_one_reachable_zero_target_and_the_actual_translation() {
     for row in rows {
         let landed = deck.snapshot(row.time);
         assert_eq!(row.primary, landed.primary);
+        let clicked = deck.snapshot(row.seek);
+        assert_eq!(row.primary, clicked.primary);
+        assert_eq!(row.secondary, clicked.secondary);
     }
     assert_eq!(at(499).previous, None);
     assert_eq!(at(500).previous, Some(Duration::ZERO));
@@ -316,4 +319,123 @@ fn simultaneous_cues_keep_distinct_seek_targets_when_the_longer_one_returns() {
     assert_eq!(rows[1].time, Duration::from_millis(2200));
     assert_eq!(rows[1].primary.as_deref(), Some("long"));
     assert!(rows[1].active);
+}
+
+#[test]
+fn file_advance_and_user_delay_cancel_before_clipping_the_first_cues() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let source = "[offset:+1000]\n[00:00.00]入口\n[00:00.50]走廊\n[00:01.50]出口";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("lrc", source).unwrap()
+    ));
+    let at = |deck: &Subtitles, ms| deck.snapshot(Duration::from_millis(ms));
+    assert_eq!(at(&deck, 0).primary.as_deref(), Some("走廊"));
+    assert_eq!(at(&deck, 0).next, Some(Duration::from_millis(500)));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(1000))));
+    assert_eq!(at(&deck, 0).primary.as_deref(), Some("入口"));
+    assert_eq!(at(&deck, 499).primary.as_deref(), Some("入口"));
+    assert_eq!(at(&deck, 500).primary.as_deref(), Some("走廊"));
+    assert_eq!(at(&deck, 500).previous, Some(Duration::ZERO));
+    assert_eq!(at(&deck, 500).next, Some(Duration::from_millis(1500)));
+    let rows = at(&deck, 0).song.unwrap().rows;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.time.as_millis())
+            .collect::<Vec<_>>(),
+        [0, 500, 1500]
+    );
+    assert!(deck.apply(action(&session, SubtitleAction::ResetDelay)));
+    assert_eq!(at(&deck, 0).primary.as_deref(), Some("走廊"));
+    assert_eq!(at(&deck, 100).previous, None);
+    let translation = "[offset:+1000]\n[00:00.70]Hall\n[00:01.00]Exit";
+    assert!(add(
+        &session,
+        &mut deck,
+        Secondary,
+        SubtitleTrack::parse("lrc", translation).unwrap()
+    ));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(200))));
+    let later = at(&deck, 1100).song.unwrap();
+    let first = &later.rows[0];
+    assert_eq!(first.seek, Duration::ZERO);
+    assert_eq!(first.primary.as_deref(), Some("走廊"));
+    assert_eq!(first.secondary.as_deref(), Some("Hall"));
+    assert_eq!(deck.snapshot(first.seek).secondary, first.secondary);
+}
+
+#[test]
+fn clicking_a_bilingual_row_finds_both_displayed_lines_across_overlap_and_swap() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let main = r"[Script Info]
+[Events]
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(10,20)}仓库\N东门
+Dialogue: 1,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\i1}短时关闭{\i0}";
+    let other = "[00:00.00]East door\n[00:01.50]Check access\n[00:03]Open";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("ass", main).unwrap()
+    ));
+    assert!(add(
+        &session,
+        &mut deck,
+        Secondary,
+        SubtitleTrack::parse("lrc", other).unwrap()
+    ));
+    let check = |deck: &Subtitles, now, target| {
+        let view = deck.snapshot(Duration::from_millis(now));
+        let song = view.song.unwrap();
+        let row = song.rows.iter().find(|row| row.active).unwrap();
+        assert_eq!(row.primary, view.primary);
+        assert_eq!(row.secondary, view.secondary);
+        let at = row.seek;
+        let landed = deck.snapshot(at);
+        assert_eq!(landed.primary, row.primary);
+        assert_eq!(landed.secondary, row.secondary);
+        assert_eq!(at, Duration::from_millis(target));
+    };
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(200))));
+    check(&deck, 1800, 1700);
+    check(&deck, 2500, 2200);
+    check(&deck, 3300, 3200);
+    assert_eq!(
+        deck.snapshot(Duration::from_millis(2500)).previous,
+        Some(Duration::from_millis(1200))
+    );
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-700))));
+    check(&deck, 200, 0);
+    check(&deck, 2000, 1500);
+    assert!(deck.apply(action(&session, SubtitleAction::Swap)));
+    check(&deck, 2000, 1500);
+}
+
+#[test]
+fn a_secondary_gap_does_not_summon_an_earlier_caption_on_click() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let words = "00:00:00,000 --> 00:00:01,000\n入口";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("lrc", "[00:00]Map").unwrap()
+    ));
+    assert!(add(
+        &session,
+        &mut deck,
+        Secondary,
+        SubtitleTrack::parse("srt", words).unwrap()
+    ));
+    let song = deck.snapshot(Duration::from_millis(1500)).song.unwrap();
+    let row = &song.rows[0];
+    assert_eq!(row.secondary, None);
+    let at = row.seek;
+    assert_eq!(deck.snapshot(at).secondary, None);
+    assert_eq!(at, Duration::from_secs(1));
 }

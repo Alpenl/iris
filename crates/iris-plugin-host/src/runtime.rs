@@ -8,7 +8,7 @@ pub use events::Subscription;
 
 use crate::{
     grants::{Access, Binding, Requester, Scope},
-    manifest::{ManifestIndex, Registration},
+    manifest::{Manifest, ManifestIndex, Registration},
     session::{Call, Session},
 };
 use iris_api::v2::{
@@ -21,7 +21,33 @@ use std::{collections::BTreeSet, time::Instant};
 /// command and modal. The guest receives neither file names nor pixels.
 pub const PHOTO_COMPARE: &str = "photo_compare";
 
-pub(crate) fn comparison_requested(commands: &[HostCommand]) -> bool {
+/// A static match in an already validated manifest. Neither a panel nor its
+/// subscription alone is a command, and a match confers no authority.
+pub fn declares_panel(manifest: &Manifest, id: &str) -> bool {
+    manifest.entry.as_deref() == Some("plugin.wasm")
+        && manifest.supports_documents()
+        && manifest.settings_command_id.as_deref() != Some(id)
+        && manifest.permissions.contains(&Capability::UiDockPanel)
+        && manifest.subscribe_events.iter().any(|e| e == "dock_panel")
+        && manifest.commands.iter().any(|c| c.id == id)
+        && manifest.dock_panels.iter().any(|p| p.id == id)
+}
+
+pub(crate) fn panel_requested(
+    authority: Capability,
+    command: Option<&str>,
+    commands: &[HostCommand],
+) -> bool {
+    match (authority, command, commands) {
+        (Capability::UiDockPanel, Some(id), [HostCommand::OpenDockPanel { panel_id }]) => {
+            panel_id == id
+        }
+        (Capability::UiModal, Some(PHOTO_COMPARE), _) => comparison_requested(commands),
+        _ => false,
+    }
+}
+
+fn comparison_requested(commands: &[HostCommand]) -> bool {
     let [HostCommand::OpenModal { modal }] = commands else {
         return false;
     };
@@ -131,9 +157,12 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Invocation, ErrorCode> {
         self.expire(index);
-        // Modal requests require the installed runner's release check. A
+        // Host panels require the installed runner's release check. A
         // caller-supplied transport must never synthesize this activation.
-        if actual.capability == Capability::UiModal {
+        if matches!(
+            actual.capability,
+            Capability::UiModal | Capability::UiDockPanel
+        ) {
             return Err(ErrorCode::Denied);
         }
         Invocation::begin(
@@ -199,12 +228,13 @@ impl Invocation {
         if actual.requester != Requester::User {
             return Err(ErrorCode::Denied);
         }
+        let manifest = index.get(registration).ok_or(ErrorCode::StaleHandle)?;
         match actual.capability {
             Capability::ReadState | Capability::Notifications | Capability::MediaEnhance => {}
             Capability::UiModal if id == PHOTO_COMPARE => {}
+            Capability::UiDockPanel if declares_panel(manifest, id) => {}
             _ => return Err(ErrorCode::Denied),
         }
-        let manifest = index.get(registration).ok_or(ErrorCode::StaleHandle)?;
         if !session.is_enabled(registration) {
             return Err(ErrorCode::Denied);
         }
@@ -286,6 +316,10 @@ impl Invocation {
         self.capability
     }
 
+    pub(crate) fn command_id(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
     pub(crate) fn manifest_matches(&self, manifest: &iris_api::v2::Manifest) -> bool {
         fingerprint(manifest).is_ok_and(|digest| digest.as_ref() == self.declaration.as_ref())
     }
@@ -351,7 +385,7 @@ impl Invocation {
                     | ErrorCode::Internal
                     | ErrorCode::QuotaExceeded)
             );
-        let reply = response.and_then(|bytes| decode(&bytes, self.capability));
+        let reply = response.and_then(|bytes| decode(&bytes, self.capability, self.command_id()));
         Completion {
             invocation: self,
             reply,
@@ -410,7 +444,11 @@ impl Completion {
     }
 }
 
-fn decode(bytes: &[u8], capability: Capability) -> Result<Vec<HostCommand>, ErrorCode> {
+fn decode(
+    bytes: &[u8],
+    capability: Capability,
+    command_id: Option<&str>,
+) -> Result<Vec<HostCommand>, ErrorCode> {
     if bytes.len() > MESSAGE_LIMIT {
         return Err(ErrorCode::QuotaExceeded);
     }
@@ -439,8 +477,10 @@ fn decode(bytes: &[u8], capability: Capability) -> Result<Vec<HostCommand>, Erro
         }
         return Ok(ok);
     }
-    if capability == Capability::UiModal {
-        if !comparison_requested(&ok) || !ok.iter().all(|command| command.authorized(&grants)) {
+    if matches!(capability, Capability::UiModal | Capability::UiDockPanel) {
+        if !panel_requested(capability, command_id, &ok)
+            || !ok.iter().all(|command| command.authorized(&grants))
+        {
             return Err(ErrorCode::Denied);
         }
         return Ok(ok);

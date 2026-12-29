@@ -1,14 +1,20 @@
 //! Only the already displayed, validated page is available here. Paragraph
 //! navigation does not run a guest and cannot manufacture a page key.
 mod actions;
+mod navigation;
 mod paragraph;
 pub(super) mod storage;
 #[cfg(test)]
 mod tests;
+mod viewport;
 
 use super::{Action, Profile};
 use crate::ui::kit::Appearance;
+use iris_app::resources::ResourceId;
+use iris_base::fs_util::new_file::checkpoint_digest;
 use iris_plugin_host::runner::ViewerResult;
+pub(super) use navigation::scroll;
+use navigation::{Anchor, Position, Visits};
 pub(in crate::ui) use paragraph::Bookmark;
 use paragraph::{Chapter, Mismatch, Passage, Sections};
 
@@ -33,8 +39,8 @@ impl Control {
         let (id, zh, en) = match self {
             Start => (
                 "viewer-reading-start",
-                "从首段阅读",
-                "Read from first passage",
+                "从当前段阅读",
+                "Read from the visible passage",
             ),
             Full => ("viewer-reading-full", "显示整页", "Show full page"),
             Previous => ("viewer-reading-previous", "上一段", "Previous passage"),
@@ -89,6 +95,9 @@ enum Bookmarks {
 #[derive(Default)]
 pub(super) struct State {
     sections: Sections,
+    visits: Visits,
+    changed: bool,
+    pub(super) viewport: viewport::Viewport,
     storage: Bookmarks,
     pub remembered: bool,
     pub busy: bool,
@@ -104,10 +113,74 @@ impl State {
     }
 
     pub fn load(&mut self, text: &str) {
+        self.visits = Visits::default();
+        self.reset_page(text);
+    }
+
+    fn reset_page(&mut self, text: &str) {
         self.sections.reset(text);
+        self.changed = false;
+        self.viewport = viewport::Viewport::default();
         self.storage = Bookmarks::Window;
         self.busy = false;
         self.status = None;
+    }
+
+    pub(super) fn leave_page(&mut self) {
+        self.visits.leave(Position {
+            section: self.sections.index(),
+            anchor: self.viewport.anchor(),
+        });
+        self.reset_page("");
+    }
+
+    /// Only after a fresh, independently authorized guest result. The
+    /// picker itself never outlives its profile, window or source token.
+    pub(super) fn enter_page(
+        &mut self,
+        source: ResourceId,
+        package: [u8; 32],
+        locator: &str,
+        title: &str,
+        text: &str,
+    ) {
+        let key = checkpoint_digest(&[
+            &source.profile.to_le_bytes(),
+            &source.account.to_le_bytes(),
+            &source.source.to_le_bytes(),
+            &source.object.to_le_bytes(),
+            &source.revision.to_le_bytes(),
+            &source.representation.to_le_bytes(),
+            &package,
+            locator.as_bytes(),
+        ]);
+        let rendering = checkpoint_digest(&[title.as_bytes(), text.as_bytes()]);
+        let saved = self.visits.enter(key, rendering);
+        self.reset_page(text);
+        if let Some(saved) = saved {
+            self.sections.select(saved.section);
+            self.viewport = viewport::Viewport::resume(saved.anchor);
+        } else {
+            self.changed = true;
+        }
+    }
+
+    pub(super) fn notice(&self, a: Appearance) -> Option<&'static str> {
+        if self.changed && !self.busy && !matches!(self.storage, Bookmarks::Unavailable) {
+            Some(a.label(
+                "页面内容已变，已从页首显示。原有书签未改。",
+                "Page contents changed. Showing the start of the page. Saved bookmarks are unchanged.",
+            ))
+        } else {
+            self.status
+        }
+    }
+
+    pub(super) fn source_range(&self, page: &ViewerResult) -> Option<std::ops::Range<usize>> {
+        let ViewerResult::Display { text, .. } = page else {
+            return None;
+        };
+        Some(self.sections.span().unwrap_or(0..text.len()))
     }
 
     pub(super) fn checking(&mut self, a: Appearance) {
@@ -150,12 +223,6 @@ impl State {
             if i + 1 < self.sections.count() {
                 add(Next);
             }
-            if self.sections.size() > 12. {
-                add(Smaller);
-            }
-            if self.sections.size() < 24. {
-                add(Larger);
-            }
             if local {
                 match self.storage {
                     Bookmarks::Window => add(Remember),
@@ -167,6 +234,14 @@ impl State {
         } else if self.sections.count() != 0 {
             add(Start);
         }
+        if self.sections.count() != 0 {
+            if self.sections.size() > 12. {
+                add(Smaller);
+            }
+            if self.sections.size() < 24. {
+                add(Larger);
+            }
+        }
         if local && self.remembered {
             add(Locate);
             add(Forget);
@@ -174,7 +249,8 @@ impl State {
     }
 
     pub fn size(&self) -> Option<f32> {
-        self.sections.index().map(|_| self.sections.size())
+        (self.sections.index().is_some() || self.sections.size() != 16.)
+            .then_some(self.sections.size())
     }
 
     pub fn visible(
@@ -207,15 +283,39 @@ impl State {
 
     fn turn(&mut self, control: Control) {
         use Control::*;
+        self.changed = false;
         let sections = &mut self.sections;
         if matches!(self.storage, Bookmarks::Window | Bookmarks::Local(_)) {
             self.status = None;
         }
         match control {
-            Start => sections.select(Some(0)),
-            Full => sections.select(None),
-            Previous => sections.select(sections.index().and_then(|n| n.checked_sub(1))),
-            Next => sections.select(sections.index().map(|n| n + 1)),
+            Start => {
+                let byte = self.viewport.anchor().map_or(0, |p| p.byte);
+                sections.select(sections.at_byte(byte));
+                self.viewport = viewport::Viewport::resume(self.viewport.anchor());
+            }
+            Full => {
+                let anchor = self.viewport.anchor().or_else(|| {
+                    sections.span().map(|range| Anchor {
+                        byte: range.start,
+                        clipped: 0.,
+                    })
+                });
+                self.viewport = viewport::Viewport::resume(anchor);
+                sections.select(None);
+            }
+            Previous | Next => {
+                let Some(at) = sections.index() else { return };
+                let next = if control == Previous {
+                    at.checked_sub(1)
+                } else {
+                    at.checked_add(1)
+                };
+                if let Some(next) = next.filter(|n| *n < sections.count()) {
+                    self.viewport = viewport::Viewport::default();
+                    sections.select(Some(next));
+                }
+            }
             Smaller => sections.zoom(-1),
             Larger => sections.zoom(1),
             _ => {}
@@ -223,6 +323,7 @@ impl State {
     }
 
     fn restore(&mut self, a: Appearance, saved: &Bookmark, chapter: &Chapter, text: &str) {
+        self.changed = false;
         let result = saved.locate(chapter, &self.sections, text);
         self.apply_location(a, &saved.passage, result);
     }
@@ -235,6 +336,7 @@ impl State {
         chapter: &Chapter,
         text: &str,
     ) {
+        self.changed = false;
         self.opened(reply, &chapter.locator, a);
         let Ok(slot) = reply else {
             if matches!(reply, Err(iris_data::db::DbError::Conflict)) {
@@ -270,6 +372,7 @@ impl State {
             Ok((index, revised)) => {
                 self.sections.select(Some(index));
                 self.sections.restore_size(passage);
+                self.viewport = viewport::Viewport::default();
                 if revised {
                     a.label("原文有修订，已找到唯一相同段落。原书签未改。", "The text changed. One passage matches. The original bookmark is unchanged.")
                 } else {

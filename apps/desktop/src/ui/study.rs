@@ -184,6 +184,7 @@ impl Desktop {
         // A revoked decision cancels queued work even before the GPUI observer runs.
         let mut linked = Vec::new();
         for cap in [
+            Capability::UiDockPanel,
             Capability::ReadState,
             Capability::ReadMediaAudio,
             Capability::ReadSubtitleCue,

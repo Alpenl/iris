@@ -252,7 +252,10 @@ impl Desktop {
         self.stop_slideshow(window, cx);
         let rows = &mut self.inputs.navigation;
         if !rows.accept_library(imported.batch, imported.keys, profile, session) {
-            self.message = Some("资料库内容已更改，请重新选择目录");
+            self.message = Some(self.appearance.label(
+                "资料库内容已更改，请重新选择目录",
+                "Library changed. Choose the folder again.",
+            ));
             cx.notify();
             return;
         }
@@ -431,7 +434,10 @@ impl Desktop {
             .clone()
             .filter(|p| self.library_available() && p.profile_id() == key.profile.0)
         else {
-            self.message = Some("当前资料无法访问此媒体");
+            self.message = Some(self.appearance.label(
+                "当前资料无法访问此媒体",
+                "This profile cannot access this media.",
+            ));
             cx.notify();
             return;
         };
@@ -442,7 +448,10 @@ impl Desktop {
             .granted_path(&self.player, &request, session)
             .or_else(|| self.gallery.playlist_path(key, session))
         else {
-            self.message = Some("请重新选择媒体并授予访问权限");
+            self.message = Some(self.appearance.label(
+                "请重新选择媒体并授予访问权限",
+                "Select the media again to grant access.",
+            ));
             cx.notify();
             return;
         };
@@ -450,7 +459,10 @@ impl Desktop {
         let token = grant.token();
         let cancel = token.clone();
         self.inputs.resolving = Some(grant);
-        self.message = Some("正在核对媒体授权…");
+        self.message = Some(
+            self.appearance
+                .label("正在核对媒体授权…", "Checking media access…"),
+        );
         cx.notify();
         let work = cx.background_executor().spawn(async move {
             let result = crate::library::resolve_entry(&client, path.clone(), cancel).await;
@@ -482,8 +494,13 @@ impl Desktop {
                     Ok(Some((index, verified))) if verified == key => index,
                     error => {
                         view.stop_slideshow(window, cx);
-                        view.message =
-                            Some(error.err().unwrap_or("媒体已更改或不可用，请重新选择"));
+                        view.message = Some(match error {
+                            Err(issue) => issue.message(view.appearance.english()),
+                            Ok(_) => view.appearance.label(
+                                "媒体已更改或不可用，请重新选择",
+                                "Media changed or unavailable. Select it again.",
+                            ),
+                        });
                         cx.notify();
                         return;
                     }
@@ -500,7 +517,10 @@ impl Desktop {
                     }
                     Err(_) => {
                         view.stop_slideshow(window, cx);
-                        view.message = Some("列表或媒体已更改，请重新选择");
+                        view.message = Some(view.appearance.label(
+                            "列表或媒体已更改，请重新选择",
+                            "Playlist or media changed. Select again.",
+                        ));
                         cx.notify();
                     }
                 }

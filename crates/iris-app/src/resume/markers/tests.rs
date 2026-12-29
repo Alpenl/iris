@@ -78,3 +78,75 @@ fn duplicate_times_keep_distinct_ids_in_selection_and_both_exports() {
     assert_eq!(markers.seek(key(), "first"), None);
     assert!(markers.seek(key(), "second").is_some());
 }
+
+#[test]
+fn markdown_preserves_marker_whitespace_without_creating_extra_links_or_headings() {
+    let digest = "bc".repeat(32);
+    let mut markers = Markers::new(key(), &digest, Duration::from_secs(8)).unwrap();
+    let label = "  文 A  B\t&#9;\n# 标题\n![图](#t=7) <b> \\ ";
+    assert!(markers.insert(TimeMarker {
+        id: "m".into(),
+        position_ms: 3005,
+        label: label.into(),
+        color: Some(ColorLabel::Blue),
+    }));
+    let text = markers.markdown("  Title  ", &[]);
+    let target = format!("#t=3005&media={digest}");
+    let escaped =
+        r"&#32;&#32;文 A&#32;&#32;B&#9;\&\#9\;&#10;\# 标题&#10;\!\[图\]\(\#t\=7\) \<b\> \\&#32;";
+    assert_eq!(
+        text,
+        format!("# Title\n\n## Markers\n- [00:03.005]({target}) [blue] {escaped}\n")
+    );
+    assert_eq!(text.matches("#t=").count(), 1);
+    let link = text.split_once("](").unwrap().1.split_once(')').unwrap().0;
+    let verified = TimeLink::parse(link).unwrap();
+    assert_eq!(
+        verified.seek(&digest, Duration::from_secs(8)),
+        Some(Action::Seek(Duration::from_millis(3005)))
+    );
+    assert!(
+        verified
+            .seek(&"ab".repeat(32), Duration::from_secs(8))
+            .is_none()
+    );
+    assert_eq!(markers.items()[0].label, label);
+    assert_eq!(markdown_text("\u{3000}", "Marker"), "\u{3000}");
+    assert_eq!(markdown_text("", "Marker"), "Marker");
+}
+
+#[test]
+fn ffmetadata_preserves_tabs_and_whitespace_only_labels_as_literal_title_values() {
+    let digest = "cb".repeat(32);
+    let mut markers = Markers::new(key(), &digest, Duration::from_secs(8)).unwrap();
+    for (id, label) in [("a", "  甲\t乙\\#;=\n[CHAPTER]\nSTART=1  "), ("b", "\t \n")] {
+        assert!(markers.insert(TimeMarker {
+            id: id.into(),
+            position_ms: 3005,
+            label: label.into(),
+            color: None,
+        }));
+    }
+    let chapter = "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3005\nEND=3005\n";
+    let first = "  甲\t乙\\\\\\#\\;\\=\\\n[CHAPTER]\\\nSTART\\=1  ";
+    let second = "\t \\\n";
+    assert_eq!(
+        markers.ffmetadata(&[]),
+        format!(";FFMETADATA1\nmedia={digest}\n{chapter}title={first}\n{chapter}title={second}\n")
+    );
+}
+#[test]
+fn ffmetadata_does_not_append_a_continuation_to_a_final_escaped_backslash() {
+    let mut markers = Markers::new(key(), &"fa".repeat(32), Duration::from_secs(5)).unwrap();
+    for (id, label) in [("a", "甲\\"), ("b", "乙\\\\")] {
+        assert!(markers.insert(TimeMarker {
+            id: id.into(),
+            position_ms: 100,
+            label: label.into(),
+            color: None,
+        }));
+    }
+    let output = markers.ffmetadata(&[]);
+    assert!(output.contains("title=甲\\\\\n\n[CHAPTER]\n"));
+    assert!(output.ends_with("title=乙\\\\\\\\"));
+}

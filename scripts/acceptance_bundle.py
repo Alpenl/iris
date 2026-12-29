@@ -310,6 +310,13 @@ def _project(data):
                      and record.get("result_sha256") and record.get("build_mode")
                      and (harnesses if name == "ignored-tests" else record.get("executable_sha256")),
                      "Passed record lacks a matching verified source or binary")
+            # Older bundles retained only the commit and digests. Never infer
+            # a row's original run or target from the enclosing report.
+            for key in ("version", "platform", "arch", "source_dirty", "run_id", "run_attempt"):
+                if row.get(key) is not None:
+                    _require(type(row[key]) is type(report.get(key)) and row[key] == report[key],
+                             f"Passed record has a different {key}")
+                    record[key] = row[key]
         if name in COMMANDS:
             record["command"] = command_for(name, report["platform"], row.get("build_mode"), row["status"])
         report["records"][_identifier(name)] = record
@@ -529,7 +536,11 @@ table{width:100%;border-collapse:collapse;font-size:90%}th,td{text-align:left;pa
              '随后运行 <code>python3 -B scripts/dev.py report</code> 复核。历史记录不计入本轮。</p>']
     for name, row in report["records"].items():
         parts.append(f'<article><h3>{h(name)}　{badge(row["status"])}</h3><p>{h(row["summary"])}</p>')
-        for key, title in (("source_commit", "来源提交"), ("build_mode", "构建配置"),
+        if row.keys() & {"platform", "arch", "run_id", "run_attempt", "source_dirty"}:
+            parts.append(f'记录平台 {h(row.get("platform", "未核对"))} / {h(row.get("arch", "未核对"))}<br>')
+            if report["ci_verified"] or "run_id" in row or "run_attempt" in row:
+                parts.append(f'运行编号 {h(row.get("run_id", "未核对"))} · 尝试 {h(row.get("run_attempt", "未核对"))}<br>')
+        for key, title in (("version", "记录版本"), ("source_commit", "来源提交"), ("build_mode", "构建配置"),
                            ("executable_sha256", "二进制 SHA-256"),
                            ("result_sha256", "结果 SHA-256"), ("command", "复现命令")):
             if row.get(key):

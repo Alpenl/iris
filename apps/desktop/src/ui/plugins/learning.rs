@@ -14,6 +14,7 @@ use iris_plugin_host::{
     Capability, HostSupport, ProfileMode,
     culling::{self, Folder},
     grants::{Access, Requester, Scope},
+    highlights::native::Authorization,
     install::ReleaseVerifier,
     runner::{self, Runner},
 };
@@ -62,6 +63,7 @@ pub(in crate::ui) struct Contributions {
 
 struct Active {
     lease: Lease,
+    purpose: Purpose,
     context: ContextKey,
     duration_ms: Option<u64>,
     comparison: Option<Approval>,
@@ -100,9 +102,14 @@ pub(super) struct Review {
 }
 
 enum Bound {
-    Comparison(culling::Contribution, runner::Pending),
-    Learning(study::Contribution),
+    Panel(PanelRequest, runner::Pending),
+    Minutes(study::Contribution),
     Preview(runner::Pending),
+}
+
+enum PanelRequest {
+    Comparison(culling::Contribution),
+    Learning(study::Contribution, String),
 }
 
 struct Started {
@@ -133,7 +140,12 @@ impl Review {
                 capabilities: &[UiModal, Annotations],
             },
             Purpose::Highlights | Purpose::Study | Purpose::Minutes => HostSupport {
-                wasm: false,
+                wasm: self.offer.panel_command
+                    && self
+                        .context
+                        .target
+                        .and_then(|target| Lease::panel_mode(self.scope, target))
+                        .is_some(),
                 capabilities: &[
                     UiDockPanel,
                     UiSidebar,
@@ -243,6 +255,18 @@ impl Desktop {
         };
         review.blocked = if comparison && folder.is_none() {
             Some("请先从已授权的资料库目录打开照片。")
+        } else if matches!(review.offer.purpose, Purpose::Study | Purpose::Highlights)
+            && !review.offer.panel_command
+        {
+            Some("需更新插件。学习或高能面板需声明同名命令、面板权限和面板事件订阅。")
+        } else if matches!(
+            review.offer.purpose,
+            Purpose::Study | Purpose::Highlights | Purpose::Minutes
+        ) && (context.target.is_none()
+            || context.target.map(|t| t.load) != context.load
+            || self.player.state().still_image)
+        {
+            Some("请先打开资料库中的本地影音。")
         } else if !review.offer.supported(review.support(), &[]) {
             Some(if comparison {
                 "照片比较缺少执行器。不会授予权限。"
@@ -256,11 +280,6 @@ impl Desktop {
                 .and_then(|folder| self.comparison_album(folder))
                 .is_none()
                 .then_some("请从同一目录中选择至少两张照片。")
-        } else if context.target.is_none()
-            || context.target.map(|t| t.load) != context.load
-            || self.player.state().still_image
-        {
-            Some("请先打开资料库中的本地影音。")
         } else if duration_ms.is_none() {
             Some("直播或时长不确定的媒体无法使用此功能。")
         } else {
@@ -366,6 +385,36 @@ impl Desktop {
             .map(|_| active)
     }
 
+    /// Restored shortcuts use the same confirmed surface as the original
+    /// command. A running request or another window's session cannot open it.
+    pub(in crate::ui) fn approved_study(
+        &self,
+        auth: &Authorization,
+        target: Target,
+        cx: &Context<Self>,
+    ) -> bool {
+        let Some(active) = self.current_contribution(cx) else {
+            return false;
+        };
+        if active.cancel.is_some()
+            || !matches!(
+                active.purpose,
+                Purpose::Study | Purpose::Highlights | Purpose::Minutes
+            )
+            || active.context.target != Some(target)
+            || active.lease.scope != auth.scope()
+            || &active.lease.owner != auth.owner()
+        {
+            return false;
+        }
+        self.plugin_center.read(cx).inspect(|index, sessions| {
+            sessions.iter().any(|session| {
+                active.lease.matches(index, session)
+                    && auth.available(index, std::slice::from_ref(session))
+            })
+        }) == Some(true)
+    }
+
     pub(in crate::ui) fn approved_comparison(
         &self,
         entry: &culling::Contribution,
@@ -450,8 +499,8 @@ impl Desktop {
             unreachable!()
         };
         let cancel = match &bound {
-            Bound::Preview(pending) | Bound::Comparison(_, pending) => Some(pending.cancel_token()),
-            _ => None,
+            Bound::Preview(pending) | Bound::Panel(_, pending) => Some(pending.cancel_token()),
+            Bound::Minutes(_) => None,
         };
         let watch = cx.observe_in(&self.plugin_center, window, |view, _, window, cx| {
             view.check_contributions(window, cx)
@@ -465,6 +514,7 @@ impl Desktop {
         });
         self.contributions.active = Some(Active {
             lease,
+            purpose: review.offer.purpose,
             context: review.context,
             duration_ms: review.duration_ms,
             comparison: review.folder.map(|folder| Approval {
@@ -481,10 +531,10 @@ impl Desktop {
                 self.wait_preview(page, pending, window, cx);
                 true
             }
-            Bound::Comparison(entry, pending) => {
-                return self.wait_comparison(page, entry, pending, window, cx);
+            Bound::Panel(entry, pending) => {
+                return self.wait_panel(page, entry, pending, window, cx);
             }
-            Bound::Learning(entry) => {
+            Bound::Minutes(entry) => {
                 self.plugin_action(page, Action::Close, window, cx);
                 self.message = None;
                 self.bind_study(entry, cx) && self.begin_study(window, cx)
@@ -633,22 +683,31 @@ impl PluginCenter {
                     })
                     .ok_or(CHANGED)??;
                 let pending = self.submit_comparison(&lease, &mut session, selected, &entry)?;
-                Bound::Comparison(entry, pending)
+                Bound::Panel(PanelRequest::Comparison(entry), pending)
             }
-            _ => Bound::Learning(
-                self.inspect(|index, _| {
-                    study::Contribution::bind(
-                        index,
-                        &session,
-                        owner,
-                        review.scope,
-                        review.view,
-                        command,
-                        review.context.target.ok_or(CHANGED)?,
-                    )
-                })
-                .ok_or(CHANGED)??,
-            ),
+            Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
+                let target = review.context.target.ok_or(CHANGED)?;
+                let entry = self
+                    .inspect(|index, _| {
+                        study::Contribution::bind(
+                            index,
+                            &session,
+                            owner,
+                            review.scope,
+                            review.view,
+                            command,
+                            target,
+                        )
+                    })
+                    .ok_or(CHANGED)??;
+                if review.offer.purpose == Purpose::Minutes {
+                    Bound::Minutes(entry)
+                } else {
+                    let pending =
+                        self.submit_learning(&lease, &mut session, selected, target, command)?;
+                    Bound::Panel(PanelRequest::Learning(entry, command.clone()), pending)
+                }
+            }
         };
         self.publish_activation(review.view, &lease, session)?;
         Ok(Started { lease, bound })

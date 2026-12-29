@@ -11,9 +11,38 @@ use iris_base::{fs_util::FileStamp, rt::CancelToken};
 use iris_data::library::{IndexError, LibraryIndex, Scan};
 use std::{collections::HashMap, io::ErrorKind, path::PathBuf};
 
-const BUSY: &str = "资料库暂不可用，请稍后重试";
-const CHANGED: &str = "文件或资料库已更改，请重新选择";
-const INTERRUPTED: &str = "已取消读取";
+/// Resolve the label in the receiving window. A scan can outlive a language
+/// change, and the worker must never include a path in a status message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadError {
+    Busy,
+    Changed,
+    Interrupted,
+    Folder,
+    Limit,
+    Incomplete,
+}
+
+impl ReadError {
+    pub(crate) fn message(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Busy, false) => "资料库暂不可用，请稍后重试",
+            (Self::Busy, true) => "Library unavailable. Try again later.",
+            (Self::Changed, false) => "文件或资料库已更改，请重新选择",
+            (Self::Changed, true) => "File or library changed. Select it again.",
+            (Self::Interrupted, false) => "已取消读取",
+            (Self::Interrupted, true) => "Reading cancelled.",
+            (Self::Folder, false) => "请重新选择可读取的本地文件夹",
+            (Self::Folder, true) => "Choose a readable local folder.",
+            (Self::Limit, false) => "目录项目过多，单次最多检查 65,535 项",
+            (Self::Limit, true) => "Too many items. Choose a folder with up to 65,535 items.",
+            (Self::Incomplete, false) => "未能完整读取目录，请检查文件后重试",
+            (Self::Incomplete, true) => {
+                "Could not read the entire folder. Check the files and retry."
+            }
+        }
+    }
+}
 
 /// Owned by Inputs. Replacing a gesture or closing the window immediately
 /// revokes the background reader and any queued, uncommitted publication.
@@ -43,22 +72,19 @@ pub(crate) struct Prepared {
     cancel: CancelToken,
 }
 
-async fn snapshot(
-    client: &ProfileClient,
-    cancel: &CancelToken,
-) -> Result<LibraryIndex, &'static str> {
+async fn snapshot(client: &ProfileClient, cancel: &CancelToken) -> Result<LibraryIndex, ReadError> {
     let token = cancel.clone();
     client
         .submit(move |db| {
             if token.is_cancelled() {
-                return Err(INTERRUPTED);
+                return Err(ReadError::Interrupted);
             }
-            LibraryIndex::open(db).map_err(|_| BUSY)
+            LibraryIndex::open(db).map_err(|_| ReadError::Busy)
         })
-        .map_err(|_| BUSY)?
+        .map_err(|_| ReadError::Busy)?
         .recv()
         .await
-        .map_err(|_| BUSY)?
+        .map_err(|_| ReadError::Busy)?
 }
 
 /// Run on a background executor. Do not discover or grant sibling paths when
@@ -69,7 +95,8 @@ pub(crate) async fn resolve(
     cancel: CancelToken,
 ) -> Result<Option<MediaKey>, &'static str> {
     Ok(resolve_entry(client, path, cancel)
-        .await?
+        .await
+        .map_err(|error| error.message(false))?
         .map(|(_, key)| key))
 }
 
@@ -77,31 +104,34 @@ pub(crate) async fn resolve_entry(
     client: &ProfileClient,
     path: PathBuf,
     cancel: CancelToken,
-) -> Result<Option<(LibraryIndex, MediaKey)>, &'static str> {
+) -> Result<Option<(LibraryIndex, MediaKey)>, ReadError> {
     if cancel.is_cancelled() {
-        return Err(INTERRUPTED);
+        return Err(ReadError::Interrupted);
     }
     if !path.is_absolute() || !startup::recheck_media(&path) {
-        return Err(CHANGED);
+        return Err(ReadError::Changed);
     }
     let index = snapshot(client, &cancel).await?;
-    let Some(found) = index.resolve_local(&path, &cancel).map_err(|_| CHANGED)? else {
+    let Some(found) = index
+        .resolve_local(&path, &cancel)
+        .map_err(|_| ReadError::Changed)?
+    else {
         return Ok(None);
     };
     let token = cancel.clone();
     let key = client
         .submit(move |db| {
             if token.is_cancelled() {
-                return Err(INTERRUPTED);
+                return Err(ReadError::Interrupted);
             }
-            found.confirm(db).map_err(|_| CHANGED)
+            found.confirm(db).map_err(|_| ReadError::Changed)
         })
-        .map_err(|_| BUSY)?
+        .map_err(|_| ReadError::Busy)?
         .recv()
         .await
-        .map_err(|_| BUSY)??;
+        .map_err(|_| ReadError::Busy)??;
     if cancel.is_cancelled() {
-        return Err(INTERRUPTED);
+        return Err(ReadError::Interrupted);
     }
     Ok(Some((index, key)))
 }
@@ -111,21 +141,20 @@ pub(crate) async fn prepare(
     client: &ProfileClient,
     selected: PathBuf,
     cancel: CancelToken,
-) -> Result<Prepared, &'static str> {
+) -> Result<Prepared, ReadError> {
     let index = snapshot(client, &cancel).await?;
     if cancel.is_cancelled() {
-        return Err(INTERRUPTED);
+        return Err(ReadError::Interrupted);
     }
-    let mut directory =
-        Directory::selected(&selected).map_err(|_| "请重新选择可读取的本地文件夹")?;
+    let mut directory = Directory::selected(&selected).map_err(|_| ReadError::Folder)?;
     let path = directory.path().to_owned();
     let scan = index
         .revision()
         .scan_cancellable(&path, directory.files(&cancel), &cancel)
         .map_err(|error| match error {
-            IndexError::File(ErrorKind::Interrupted) => INTERRUPTED,
-            IndexError::File(ErrorKind::FileTooLarge) => "目录项目过多，单次最多检查 65,535 项",
-            _ => "未能完整读取目录，请检查文件后重试",
+            IndexError::File(ErrorKind::Interrupted) => ReadError::Interrupted,
+            IndexError::File(ErrorKind::FileTooLarge) => ReadError::Limit,
+            _ => ReadError::Incomplete,
         })?;
     Ok(Prepared {
         index,
@@ -149,9 +178,9 @@ impl Prepared {
     pub(crate) async fn publish_gallery(
         self,
         client: &ProfileClient,
-    ) -> Result<GalleryBatch, &'static str> {
+    ) -> Result<GalleryBatch, ReadError> {
         if self.cancel.is_cancelled() {
-            return Err(INTERRUPTED);
+            return Err(ReadError::Interrupted);
         }
         let mut photos = self
             .scan
@@ -170,7 +199,7 @@ impl Prepared {
             .filter_map(|(slot, item)| Some((slot, photos.remove(item.path()?.file_name()?)?)))
             .collect();
         if !photos.is_empty() {
-            return Err(CHANGED);
+            return Err(ReadError::Changed);
         }
         Ok(GalleryBatch {
             batch,
@@ -184,7 +213,7 @@ impl Prepared {
     pub(crate) async fn publish(
         self,
         client: &ProfileClient,
-    ) -> Result<(LocalBatch, Vec<Option<MediaKey>>), &'static str> {
+    ) -> Result<(LocalBatch, Vec<Option<MediaKey>>), ReadError> {
         let Self {
             mut index,
             scan,
@@ -192,7 +221,7 @@ impl Prepared {
             cancel,
         } = self;
         if cancel.is_cancelled() {
-            return Err(INTERRUPTED);
+            return Err(ReadError::Interrupted);
         }
         let commit = cancel.clone();
         let pending = client
@@ -200,12 +229,12 @@ impl Prepared {
                 index
                     .publish_cancellable(db, vec![scan], &commit)
                     .map(|()| index)
-                    .map_err(|_| CHANGED)
+                    .map_err(|_| ReadError::Changed)
             })
-            .map_err(|_| BUSY)?;
-        let committed = pending.recv().await.map_err(|_| BUSY)??;
+            .map_err(|_| ReadError::Busy)?;
+        let committed = pending.recv().await.map_err(|_| ReadError::Busy)??;
         if cancel.is_cancelled() {
-            return Err(INTERRUPTED);
+            return Err(ReadError::Interrupted);
         }
         let path = directory.path().to_owned();
         let mut keys = vec![None];
@@ -213,7 +242,7 @@ impl Prepared {
             keys.push(Some(key));
             path
         });
-        let batch = directory.into_batch(order).ok_or(CHANGED)?;
+        let batch = directory.into_batch(order).ok_or(ReadError::Changed)?;
         Ok((batch, keys))
     }
 }
@@ -221,6 +250,23 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_errors_follow_the_receiving_language_without_file_details() {
+        for (error, zh, en) in [
+            (ReadError::Busy, "资料库暂不可用", "Library unavailable"),
+            (ReadError::Changed, "已更改", "library changed"),
+            (ReadError::Interrupted, "已取消读取", "cancelled"),
+            (ReadError::Folder, "本地文件夹", "local folder"),
+            (ReadError::Limit, "65,535", "65,535"),
+            (ReadError::Incomplete, "完整读取目录", "entire folder"),
+        ] {
+            assert!(error.message(false).contains(zh));
+            assert!(error.message(true).contains(en));
+            assert!(error.message(true).is_ascii());
+            assert!(!error.message(true).contains(['/', '\\']));
+        }
+    }
 
     #[test]
     fn a_new_request_can_never_receive_an_old_batch() {
@@ -258,7 +304,15 @@ mod tests {
                 .await
                 .unwrap();
             drop(selected);
-            assert!(scan.publish(&client).await.is_err());
+            assert_eq!(
+                scan.publish(&client).await.err(),
+                Some(ReadError::Interrupted)
+            );
+            let absent = folder.join("missing-directory");
+            assert_eq!(
+                prepare(&client, absent, CancelToken::new()).await.err(),
+                Some(ReadError::Folder)
+            );
             assert_eq!(
                 resolve(&client, clip.clone(), CancelToken::new())
                     .await

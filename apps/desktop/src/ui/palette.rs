@@ -585,6 +585,14 @@ impl Desktop {
             self.cancel_preview(cx);
             self.restore_workspace(window, cx);
         }
+        let language_changed = matches!(
+            change,
+            super::kit::Change::Language | super::kit::Change::Reset
+        );
+        if language_changed {
+            self.gallery
+                .update_playlist_language(self.appearance.english(), cx);
+        }
         let menu = self.palette_menu(cx);
         let Some(panel) = self
             .palette
@@ -594,10 +602,7 @@ impl Desktop {
             cx.notify();
             return;
         };
-        if matches!(
-            change,
-            super::kit::Change::Language | super::kit::Change::Reset
-        ) {
+        if language_changed {
             panel.field.update(cx, |input, cx| {
                 input.draft.set_search_english(menu.appearance.english());
                 cx.notify();

@@ -30,13 +30,19 @@ impl Desktop {
         let a = self.appearance;
         match control {
             Start | Full | Previous | Next | Smaller | Larger => {
-                let focus = if picker.document.is_focused(window) {
-                    Action::Back
-                } else {
-                    Action::Read(control)
-                };
                 picker.reading.turn(control);
-                picker.mount(focus, window, cx);
+                if matches!(control, Smaller | Larger) {
+                    let focus = if picker.document.is_focused(window) {
+                        Action::Back
+                    } else {
+                        Action::Read(control)
+                    };
+                    picker.refocus(focus, window, cx);
+                } else {
+                    // After a passage change, keep arrow navigation and
+                    // assistive reading on the newly selected document.
+                    picker.mount(Action::Back, window, cx);
+                }
                 return;
             }
             Remember | Save | Locate | Forget | Annotate => {}
@@ -86,9 +92,10 @@ impl Desktop {
         } else {
             None
         };
+        picker.reading.changed = false;
         picker.reading.busy = true;
         picker.reading.status = Some(a.label("正在核对本地原件…", "Checking the local original…"));
-        picker.mount(Action::Back, window, cx);
+        picker.refocus(Action::Back, window, cx);
         let controls = picker.controls.clone();
         // A background verification may finish after blur and activation.
         // Remember both events so returning cannot revive the old click.
@@ -185,9 +192,14 @@ impl Desktop {
         };
         let a = self.appearance;
         picker.reading.busy = false;
+        let previous = picker.reading.sections.index();
         if let Some(reply) = stored {
             picker.reading.complete(a, control, reply, &chapter, text);
-            picker.mount(Action::Back, window, cx);
+            if previous == picker.reading.sections.index() {
+                picker.refocus(Action::Back, window, cx);
+            } else {
+                picker.mount(Action::Back, window, cx);
+            }
             return true;
         }
         let sections = &picker.reading.sections;
@@ -249,7 +261,11 @@ impl Desktop {
             }
             _ => return false,
         }
-        picker.mount(Action::Back, window, cx);
+        if previous == picker.reading.sections.index() {
+            picker.refocus(Action::Back, window, cx);
+        } else {
+            picker.mount(Action::Back, window, cx);
+        }
         true
     }
 

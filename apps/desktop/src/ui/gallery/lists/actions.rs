@@ -60,13 +60,13 @@ impl Desktop {
 
     pub(super) fn list_notice(
         &mut self,
-        message: &'static str,
+        message: (&'static str, &'static str),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let load = self.command_owner();
         if let Some(view) = self.gallery.lists.view.as_mut() {
-            view.status = message;
+            view.status = Some(message);
             view.load = load;
             view.controls(cx);
             window.focus(&view.focus, cx);
@@ -103,7 +103,7 @@ impl Desktop {
                 let load = self.command_owner();
                 let view = self.gallery.lists.view.as_mut().unwrap();
                 view.reset(load, cx);
-                view.status = "";
+                view.status = None;
                 window.focus(&view.focus, cx);
                 cx.notify();
                 return;
@@ -117,7 +117,7 @@ impl Desktop {
             && (self.command_owner() != view.load || self.player.phase() == Phase::Opening)
         {
             return self.list_notice(
-                a.label(
+                (
                     "播放目标已变化，请重新选择",
                     "Playback changed. Select again.",
                 ),
@@ -156,7 +156,7 @@ impl Desktop {
                 let view = self.gallery.lists.view.as_mut().unwrap();
                 view.focus = field.read(cx).focus.clone();
                 view.name = Some(field);
-                view.status = "";
+                view.status = None;
                 view.mount = Mount::default();
                 view.controls(cx);
                 window.focus(&view.focus, cx);
@@ -174,7 +174,7 @@ impl Desktop {
                 let name = draft.text.trim().to_owned();
                 if name.is_empty() || name.contains("://") {
                     return self.list_notice(
-                        a.label(
+                        (
                             "请填写列表名称，不要使用网址",
                             "Enter a name without a URL.",
                         ),
@@ -270,7 +270,7 @@ impl Desktop {
                     .filter(|p| p.selected.version == store.list().version())
                 else {
                     return self.list_notice(
-                        a.label("请先播放此列表中的项目", "Play this playlist first."),
+                        ("请先播放此列表中的项目", "Play this playlist first."),
                         window,
                         cx,
                     );
@@ -297,7 +297,6 @@ impl Desktop {
         let Some(view) = &self.gallery.lists.view else {
             return;
         };
-        let a = self.appearance;
         let requested = match effect {
             Effect::Next(key, _) => Some(key),
             Effect::Play(selection, _) => {
@@ -326,7 +325,7 @@ impl Desktop {
             && !self.gallery.lists.grants.grant(session, *key, path.clone())
         {
             return self.list_notice(
-                a.label(
+                (
                     "授权项目过多，请在新窗口打开",
                     "Grant limit reached. Use another window.",
                 ),
@@ -338,7 +337,7 @@ impl Desktop {
             && self.gallery.playlist_path(key, session).is_none()
         {
             return self.list_notice(
-                a.label(
+                (
                     "请返回图库添加原目录，再打开列表",
                     "Add the original folder in Gallery first.",
                 ),
@@ -363,7 +362,7 @@ impl Desktop {
             effect,
             load,
         });
-        view.status = a.label("正在核对列表…", "Checking playlist…");
+        view.status = Some(("正在核对列表…", "Checking playlist…"));
         view.controls(cx);
         window.focus(&view.focus, cx);
         cx.notify();
@@ -410,7 +409,6 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let a = self.appearance;
         let current = self.command_owner();
         let can_play = focused
             && window.is_window_active()
@@ -418,26 +416,26 @@ impl Desktop {
             && current == pending.load
             && !self.gallery_stale()
             && self.player.phase() != Phase::Opening;
-        let changed = a.label("目标已变化，请重新选择", "Target changed. Select again.");
-        let conflict = a.label(
+        let changed = Some(("目标已变化，请重新选择", "Target changed. Select again."));
+        let conflict = Some((
             "列表已变化，请返回列表目录并刷新",
             "Playlist changed. Go back and refresh.",
-        );
+        ));
         let mut start = None;
         let mut updated = false;
         view.status = match outcome {
             Err(DbError::Conflict) => conflict,
-            Err(DbError::Stale) => a.label(
+            Err(DbError::Stale) => Some((
                 "文件或资料已变化，请重新添加目录",
                 "File or profile changed. Add the folder again.",
-            ),
-            Err(DbError::Limit) => a.label("列表已达上限", "Playlist limit reached."),
+            )),
+            Err(DbError::Limit) => Some(("列表已达上限", "Playlist limit reached.")),
             Err(DbError::Invalid) => {
-                a.label("请核对名称及所选项目", "Check the name and selection.")
+                Some(("请核对名称及所选项目", "Check the name and selection."))
             }
-            Err(_) => a.label("未能读写列表，请重试", "Could not access playlists. Retry."),
+            Err(_) => Some(("未能读写列表，请重试", "Could not access playlists. Retry.")),
             Ok(page) => {
-                let mut status = "";
+                let mut status = None;
                 let cursor = match (&page, pending.effect) {
                     (Page::List(store), Effect::Play(selected, saved)) => {
                         if saved.is_some() && saved != store.checkpoint() {
@@ -463,10 +461,10 @@ impl Desktop {
                             && current == Some(load)
                             && self.player.play_next(load, key.profile, &[key]).is_ok();
                         status = if queued {
-                            a.label(
+                            Some((
                                 "已排为下一项，不写入主列表",
                                 "Queued next. The playlist is unchanged.",
-                            )
+                            ))
                         } else {
                             changed
                         };
@@ -476,18 +474,18 @@ impl Desktop {
                         // A detached queue belongs to some other source. The
                         // edit still applies to this document, never to that queue.
                         let _ = self.player.update_playlist(previous, store.list());
-                        status = a.label("列表已保存", "Playlist saved.");
+                        status = Some(("列表已保存", "Playlist saved."));
                         Some(
                             row.and_then(|id| store.list().rows().iter().position(|r| r.id == id))
                                 .unwrap_or_else(|| store.list().rows().len().saturating_sub(1)),
                         )
                     }
                     (Page::List(_), Effect::Created) => {
-                        status = a.label("已创建播放列表", "Playlist created.");
+                        status = Some(("已创建播放列表", "Playlist created."));
                         Some(0)
                     }
                     (Page::List(store), Effect::Saved(position)) => {
-                        status = a.label("已保存播放位置", "Playback position saved.");
+                        status = Some(("已保存播放位置", "Playback position saved."));
                         store
                             .list()
                             .rows()

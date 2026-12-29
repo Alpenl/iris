@@ -48,6 +48,8 @@ UNMATCHED_STEM = hashlib.sha256(UNMATCHED_KEY).hexdigest()
 LIMIT = 1024
 OPTIONS = {
     "backup": "--backup-profile",
+    "backup-preferences": "--backup-preferences",
+    "restore-preferences": "--restore-preferences",
     "restore": "--restore-profile",
     "repair": "--repair-profile",
     "import-preferences": "--import-preferences",
@@ -67,6 +69,7 @@ ERRORS = {
     "journal": b"access denied or unfinished transaction",
     "invalid": b"requires an existing normal profile and a separate, explicit local directory",
     "damaged": b"found damaged data, preserve the originals",
+    "preferences": b"found damaged or foreign preferences, preserve the originals",
 }
 
 
@@ -532,6 +535,86 @@ class Maintenance(restart.Player):
             self.deny(sample.action, "unfinished", explain=True, folder=folder)
         require(snapshot(self.profile) == before, "unresolved or empty media changed the library")
 
+    def preference_copies(self, identity):
+        """Exercise the separate v1 preference copy in a fresh profile only."""
+        main = snapshot(self.profile)
+        library_copy = snapshot(self.archive)
+        parent = self.case / "c"
+        folder = self.case / "偏好 #1"
+        parent.mkdir(mode=0o700)
+        folder.mkdir(mode=0o700)
+        other = self.initialize(parent)
+        require(other != identity, "preference copy profile identity reused")
+        root = parent / "iris-next"
+        source = root / "settings.toml"
+        saved = folder / "preferences.backup.json"
+        take, put = "backup-preferences", "restore-preferences"
+        backup = self.args(take, folder=folder, parent=parent)
+        restore = self.args(put, folder=folder, parent=parent)
+        prefs = "import-preferences"
+        review(self, self.args(prefs, parent=parent), prefs,
+               dict(status="ready", differences=2, omitted=4,
+                    source_bytes=len(SETTINGS), write_bytes=len(PREFERENCES)),
+               completed=dict(outcome="imported"))
+        require(source.read_bytes() == PREFERENCES, "unexpected original preferences")
+        original = PREFERENCES + b"[future]\nopaque='" + OMITTED + b"'\n"
+        source.write_bytes(original)
+        before = snapshot(root)
+
+        # Independently calculate the v1 payload, byte quota and digest.
+        def encode(value):
+            return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+        values = dict(seek_step=2.5, resume_playback=False, simultaneous_playback=True,
+                      remember_window_size=True, always_on_top_mode="never",
+                      open_window_size="default", fit_window_to_video=False, fullscreen_hide_ms=2000)
+        payload = dict(version=1, profile=other, preferences=values)
+        record = encode(dict(payload=payload, digest=list(hashlib.sha256(encode(payload)).digest())))
+        fields = dict(status="ready", source_bytes=len(original), write_bytes=len(record), omitted=1)
+        token = review(self, backup, take, fields, decision="cancel")
+        review(self, backup, take, fields, decision=token)
+        review(self, backup, take, fields, completed=dict(outcome="backed-up"),
+               between=lambda: self.reopen(parent=parent, busy=True))
+        require(before == snapshot(root) and list(folder.iterdir()) == [saved]
+                and saved.read_bytes() == record, "preference copy changed data or exported extra fields")
+        self.deny(put, "preferences", folder=folder)
+        self.deny(take, "conflict", parent=parent, folder=self.archive)
+        same = snapshot(self.case)
+        review(self, backup, take, dict(fields, status="already-matches", write_bytes=0),
+               completed=dict(outcome="already-matches"))
+        require(snapshot(self.case) == same, "matching backup was replaced")
+
+        source.rename(self.case / "original-settings.toml")
+        expected = b"".join(key.encode() + b" = " + encode(value) + b"\n"
+                            for key, value in sorted(values.items()))
+        fields = dict(status="ready", source_bytes=len(record), write_bytes=len(expected), omitted=0)
+        review(self, restore, put, fields, decision="cancel")
+
+        def replace_copy():
+            saved.rename(self.case / "first-copy.json")
+            create(saved, record)
+
+        review(self, restore, put, fields, between=replace_copy)
+        review(self, restore, put, fields, between=lambda: create(source, b"seek_step=20\n"))
+        self.deny(put, "conflict", parent=parent, folder=folder)
+        self.deny(take, "conflict", parent=parent, folder=folder)
+        source.rename(self.case / "competing-settings.toml")
+        copy = snapshot(folder)
+        review(self, restore, put, fields, completed=dict(outcome="restored"))
+        self.reopen(parent=parent)
+        require(tomllib.loads(source.read_text(encoding="utf-8")) == values,
+                "preference restore lost values or replayed an unrelated field")
+        same = snapshot(self.case)
+        review(self, restore, put, dict(fields, status="already-matches", write_bytes=0),
+               completed=dict(outcome="already-matches"))
+        require(snapshot(self.case) == same and snapshot(folder) == copy,
+                "preference retry rewrote the backup or settings")
+        after = snapshot(root)
+        for item in [Path(DATABASE), Path("profile.id"), Path("profile.lock"), Path("library.writer")]:
+            require(before[item] == after[item], "preference operation changed the library or identity")
+        require(main == snapshot(self.profile) and library_copy == snapshot(self.archive),
+                "preference operation crossed profiles or changed the library archive")
+
     def backup_and_recover(self, identity):
         row = read_note(self.profile, identity)
         key, _ = row
@@ -641,6 +724,7 @@ class Maintenance(restart.Player):
         self.media_imports()
         self.backup_and_recover(identity)
         self.reopen()
+        self.preference_copies(identity)
         require(snapshot(self.old) == legacy_before, "old source changed during maintenance")
         require(not list(self.root.glob("iris-next-dev-*")), "startup scope leaked")
 

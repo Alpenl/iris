@@ -6,6 +6,36 @@ use iris_data::ProfileMode;
 use std::fs;
 
 #[test]
+fn playlist_errors_can_be_reread_after_switching_languages() {
+    let mut a = Appearance::default();
+    let status = Issue::Folder.labels();
+    assert_eq!(
+        a.label(status.0, status.1),
+        "请先在图库添加目录，清单和媒体须在同一目录。"
+    );
+    a.apply(crate::ui::kit::Change::Language);
+    assert_eq!(
+        a.label(status.0, status.1),
+        "Add the media folder in Gallery. Choose a playlist inside it."
+    );
+    for issue in [
+        Issue::Folder,
+        Issue::Invalid,
+        Issue::Unresolved,
+        Issue::Changed,
+        Issue::Destination,
+        Issue::Busy,
+        Issue::Cancelled,
+    ] {
+        let (zh, en) = issue.labels();
+        assert!(a.label(zh, en).is_ascii());
+        assert!(!zh.is_ascii() && !en.is_empty());
+    }
+    assert_eq!(MAX_M3U_BYTES, 8 * 1024 * 1024);
+    assert!(Issue::Invalid.labels().1.contains("8 MiB"));
+}
+
+#[test]
 fn a_bad_last_line_never_degrades_to_a_shorter_list() {
     for invalid in [
         "https://example.invalid/movie.mp4",
@@ -168,6 +198,22 @@ fn confirmed_unicode_occurrences_survive_reopen_export_and_reimport_without_gran
         assert_eq!(review.missing, ["2. 失联.flac"]);
         assert_eq!(review.files.len(), 3);
         assert!(review.message(Appearance::default()).contains("失联.flac"));
+        let mut en = Appearance::default();
+        en.apply(crate::ui::kit::Change::Language);
+        let english = review.message(en);
+        for part in [
+            "Create playlist “夜晚”",
+            "Items 4 · Missing 1",
+            "2. 失联.flac",
+            "Restore the files",
+        ] {
+            assert!(english.contains(part), "{part}");
+        }
+        assert!(
+            review
+                .message(Appearance::default())
+                .contains("总项数 4 · 失联项 1")
+        );
         assert_eq!(sample.count().await, 0);
         let request = Request::default();
         let cancelled = request.token();

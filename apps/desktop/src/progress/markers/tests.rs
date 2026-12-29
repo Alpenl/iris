@@ -74,6 +74,17 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
             let parsed = row.decode(target, &player).unwrap();
             assert_eq!(parsed.items().len(), pass * 2);
             if pass == 0 {
+                for format in [Format::Markdown, Format::Ffmetadata] {
+                    assert!(row.render(format, &player, None, &[]).is_none());
+                    assert!(
+                        row.render(format, &player, Some("gone"), &[Duration::ZERO])
+                            .is_none()
+                    );
+                    assert!(
+                        row.render(format, &player, None, &[Duration::ZERO])
+                            .is_some()
+                    );
+                }
                 let (_, write) = tracker.add_marker(&player, target, &row).unwrap();
                 let written = write.await.unwrap();
                 assert_eq!(
@@ -297,4 +308,55 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
     assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
     assert!(Format::Markdown.stage(&file, "overwrite", &cancel).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
+    check_saved_label(access, player, target, &row).await;
+}
+
+/// A valid label consisting only of whitespace must not turn into an ordinal
+/// between a writer read, a single-item copy and publication to a new file.
+async fn check_saved_label(access: &Access<'_>, player: &Player, target: Target, row: &Row) {
+    let mut all = row.decode(target, player).unwrap();
+    let id = "spaces";
+    let label = "\t \n";
+    assert!(target.add_marker(
+        player,
+        &row.digest,
+        &mut all,
+        id.into(),
+        label.into(),
+        Some(iris_app::resume::ColorLabel::Blue),
+    ));
+    access
+        .commit_markers(player, target, row, all)
+        .unwrap()
+        .await
+        .unwrap();
+    let saved = access.load_markers(player, target).unwrap().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path().canonicalize().unwrap();
+    let token = iris_base::rt::CancelToken::new();
+    for format in [Format::Markdown, Format::Ffmetadata] {
+        let copy = saved
+            .render(format, player, Some(id), &[Duration::ZERO])
+            .unwrap();
+        let digest = &saved.digest;
+        let expected = match format {
+            Format::Markdown => format!(
+                "# Media Markers\n\n## Markers\n- [00:07.810](#t=7810&media={digest}) [blue] &#9;&#32;&#10;\n"
+            ),
+            Format::Ffmetadata => format!(
+                ";FFMETADATA1\nmedia={digest}\n\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=7810\nEND=7810\ntitle=\t \\\n\n"
+            ),
+        };
+        assert_eq!(copy, expected);
+        let path = folder.join(format.file_name());
+        let output = format.stage(&path, &copy, &token).unwrap();
+        access
+            .finish_markers(player, target, &saved, token.clone(), Some(output))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    }
+    let current = access.load_markers(player, target).unwrap().await.unwrap();
+    assert_eq!(current.record, saved.record);
 }

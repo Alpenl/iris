@@ -210,12 +210,18 @@ impl Subtitles {
         }
     }
 
+    fn display_time(&self, start: i64) -> Duration {
+        let millis = start.saturating_add(i64::from(self.delay_ms));
+        Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+    }
+
     pub(super) fn snapshot(&self, position: Duration) -> SubtitleSnapshot {
-        // Positive delay starts later. A negative effective clock must not
-        // expose a cue that starts at zero before its scheduled time.
-        let clock = u64::try_from(position.as_millis())
+        // Keep the source timeline signed. A positive user delay can bring
+        // an early LRC cue back into the playable range.
+        let origin = -i64::from(self.delay_ms);
+        let clock = i64::try_from(position.as_millis())
             .ok()
-            .and_then(|ms| ms.checked_add_signed(-i64::from(self.delay_ms)));
+            .and_then(|ms| ms.checked_add(origin));
         let get = |id: Option<u32>| {
             let id = id?;
             self.tracks
@@ -229,19 +235,18 @@ impl Subtitles {
             .flatten()
             .find(|track| track.plain.is_none());
         let starts = reference.map_or(&[][..], |track| track.starts.as_slice());
-        // A negative delay can put many starts before the medium. Only the
+        // Both offsets can put many starts before the medium. Only the
         // cue actually visible at zero can be reached by seeking to zero.
         // Its identity may precede a short, overlapping cue that already ended.
-        let origin = u64::from(self.delay_ms.min(0).unsigned_abs());
-        let starts = &starts[starts.partition_point(|&t| t < origin)..];
+        let skipped = starts.partition_point(|&t| t < origin);
+        let starts = &starts[skipped..];
         let clipped = reference
-            .filter(|_| origin != 0)
+            .filter(|_| skipped != 0)
             .and_then(|track| track.seek_point(origin, origin).map(|point| point.0))
             .filter(|&t| t < origin);
         let point = reference.and_then(|track| track.seek_point(clock?, origin));
         let current = point.map(|point| point.0);
-        let display_time =
-            |start: &u64| Duration::from_millis(start.saturating_add_signed(self.delay_ms.into()));
+        let display_time = |&start: &i64| self.display_time(start);
         let mut before = starts.partition_point(|start| display_time(start) < position);
         if let Some(active) = current
             && starts[..before].last() == Some(&active)

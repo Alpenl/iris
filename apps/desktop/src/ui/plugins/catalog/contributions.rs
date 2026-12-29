@@ -13,6 +13,7 @@ use iris_plugin_host::{
 };
 use std::time::Instant;
 
+mod panel;
 #[cfg(test)]
 mod tests;
 
@@ -31,18 +32,24 @@ pub(in crate::ui::plugins) struct Offer {
     pub purpose: Purpose,
     pub required: Vec<Capability>,
     pub optional: Vec<Capability>,
+    pub panel_command: bool,
 }
 
 impl Offer {
     pub fn supported(&self, host: HostSupport<'_>, additional: &[Capability]) -> bool {
-        (!matches!(self.purpose, Purpose::Notifications | Purpose::Compare) || host.wasm)
+        (self.purpose == Purpose::Minutes || host.wasm)
+            && (!matches!(self.purpose, Purpose::Study | Purpose::Highlights) || self.panel_command)
             && (self.purpose != Purpose::Compare || self.command == PHOTO_COMPARE)
             && self
                 .required
                 .iter()
                 .chain(additional)
                 .all(|c| host.capabilities.contains(c))
-            && additional.iter().all(|c| self.optional.contains(c))
+            && self.allows_additional(additional)
+    }
+
+    fn allows_additional(&self, additional: &[Capability]) -> bool {
+        additional.iter().all(|c| self.optional.contains(c))
             && (!additional.contains(&Capability::ReadMediaAudio)
                 || self.required.contains(&Capability::ReadState)
                 || additional.contains(&Capability::ReadState))
@@ -58,16 +65,25 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
     let has = |cap: &Capability| manifest.permissions.contains(cap);
     let mut add = |command: &str, purpose, required: &[Capability], optional: &[Capability]| {
         if required.iter().all(has) {
+            // Keep old declarations visible for review. Neither a bare
+            // command nor a panel-only example can launch the native editor.
+            let panel_command = matches!(purpose, Purpose::Study | Purpose::Highlights)
+                && runner::declares_panel(manifest, command);
+            let mut required = required.to_vec();
+            if purpose == Purpose::Highlights {
+                required.insert(0, UiDockPanel);
+            }
             offers.push(Offer {
                 command: command.to_owned(),
                 purpose,
-                required: required.to_vec(),
+                panel_command,
                 optional: optional
                     .iter()
                     .copied()
                     .filter(has)
                     .filter(|cap| !required.contains(cap))
                     .collect(),
+                required,
             });
         }
     };
@@ -95,10 +111,8 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
         }
     }
     for panel in &manifest.dock_panels {
-        // Never confirm an editor and then enter a different mode.
-        if COMMANDS.contains(&panel.id.as_str())
-            && manifest.commands.iter().any(|item| item.id == panel.id)
-        {
+        // Neither a highlight nor an unrelated dock panel is a notes editor.
+        if panel.id != "study" {
             continue;
         }
         add(

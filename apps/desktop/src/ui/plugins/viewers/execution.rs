@@ -167,7 +167,7 @@ impl Picker {
             return Err(CHANGED);
         }
         self.release_activation(cx);
-        self.reading.load("");
+        self.reading.leave_page();
         let list = self.candidates.as_ref().ok_or(CHANGED)?;
         let (lease, pending) = center.update(cx, |center, cx| {
             let started = list.start(center, self.target.profile, locator);
@@ -197,13 +197,28 @@ impl Picker {
                 ready,
             )
         })?;
-        let ViewerResult::Display { text, .. } = &page else {
+        let ViewerResult::Display {
+            title,
+            text,
+            locator,
+            ..
+        } = &page
+        else {
             return Err(FAILED);
         };
         if page.validate().is_err() {
             return Err(FAILED);
         }
-        self.reading.load(text);
+        let (_, package, _) = list
+            .current(active.center.read(cx), self.target.profile)
+            .ok_or(CHANGED)?;
+        self.reading.enter_page(
+            *list.selection.input.identity(),
+            package.sha256(),
+            locator,
+            title,
+            text,
+        );
         active.page = Some(page);
         Ok(())
     }

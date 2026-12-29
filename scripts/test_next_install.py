@@ -772,8 +772,10 @@ class NextRehearsalTests(_Fixture):
     def test_cli_reports_a_completed_rehearsal_only_after_file_removal(self):
         scratch = self.root / "rehearsal"
         arguments = ["rehearse", "--scratch", str(scratch), "--portable"]
+        pins = {}
         for channel, build in [("stable", 7), ("dev", 7), ("preview", 7), ("dev", 8)]:
             output, pin = self.candidate(channel, build)
+            pins[channel, build] = pin
             arguments.extend(["--candidate", str(output), pin])
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -789,6 +791,11 @@ class NextRehearsalTests(_Fixture):
         self.assertEqual(report["after_retirement"], 3)
         self.assertEqual(report["removed_files"], 12)
         self.assertEqual([row["build"] for row in report["channels"]["dev"]], [7, 8])
+        for channel, releases in report["channels"].items():
+            for release in releases:
+                number = release["build"]
+                self.assertEqual(release["commit"], f"{number:040x}")
+                self.assertEqual(release["build_sha256"], pins[channel, number])
         self.assertEqual([p for p in scratch.rglob("*") if p.is_file()], [path])
 
     def test_mixed_targets_or_nonascending_generations_never_create_a_scratch_root(self):
@@ -1172,6 +1179,42 @@ class NextRehearsalTests(_Fixture):
             self.assertTrue((old.folder / "iris.exe").is_file())
             self.assertTrue((new.folder / "iris.exe").is_file())
         self.assertFalse((scratch / "rehearsal.json").exists())
+
+    def test_recovery_inputs_are_still_usable_before_any_generation_is_removed(self):
+        candidates = [self.candidate(channel, build) for channel in ("dev", "stable") for build in (7, 8)]
+        old, new = candidates[-2:]
+        for attempt, artifact in enumerate((next(old[0].glob("*.zip")), new[0] / "next-build.json")):
+            with self.subTest(artifact=artifact.name):
+                trial = install._Rehearsal(candidates, self.root / str(attempt))
+                trial.populate()
+                work = trial.scratch / "APPDATA/Iris Next/old-work.txt"
+                work.parent.mkdir(parents=True, exist_ok=True)
+                work.write_bytes(b"kept edits")
+                original = artifact.read_bytes()
+                artifact.write_bytes(original[::-1])
+                try:
+                    with self.assertRaises(ValueError):
+                        trial.retire_previous()
+                    self.assertEqual(len(trial.copies), 4)
+                    trial.probe()
+                    self.assertFalse((trial.scratch / "rehearsal.json").exists())
+                finally:
+                    artifact.write_bytes(original)
+                trial.retire_previous()
+                self.assertEqual([copy.build for copy in trial.copies], [8, 8])
+                # Once retired, the original archive is the only source of the prior version.
+                old_zip = next(old[0].glob("*.zip"))
+                contents = old_zip.read_bytes()
+                try:
+                    old_zip.write_bytes(contents[::-1])
+                    with self.assertRaises(ValueError):
+                        trial.clear()
+                    self.assertEqual(len(trial.copies), 2)
+                    trial.probe()
+                finally:
+                    old_zip.write_bytes(contents)
+                trial.clear()
+                self.assertEqual(work.read_bytes(), b"kept edits")
 
     def test_cleanup_denied_does_not_report_success_or_touch_originals(self):
         candidate = self.candidate("dev")

@@ -39,7 +39,10 @@ impl Desktop {
         }
         if self.library_scanning() {
             self.inputs.library_scan = None;
-            self.message = Some("已请求停止扫描");
+            self.message = Some(
+                self.appearance
+                    .label("已请求停止扫描", "Requested a stop to the folder scan."),
+            );
             cx.notify();
             return;
         }
@@ -54,7 +57,14 @@ impl Desktop {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("将此文件夹的媒体加入资料库".into()),
+            prompt: Some(
+                self.appearance
+                    .label(
+                        "将此文件夹的媒体加入资料库",
+                        "Add media from this folder to the library",
+                    )
+                    .into(),
+            ),
         });
         cx.spawn_in(window, async move |view, cx| {
             let picked = picked.await;
@@ -68,7 +78,10 @@ impl Desktop {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.pop()?,
                     Ok(Ok(None)) => return None,
                     _ => {
-                        view.message = Some("无法选择文件夹，请重试");
+                        view.message = Some(view.appearance.label(
+                            "无法选择文件夹，请重试",
+                            "Could not choose a folder. Try again.",
+                        ));
                         return None;
                     }
                 };
@@ -109,13 +122,19 @@ impl Desktop {
                 match outcome {
                     Ok(imported) => {
                         view.message = Some(if imported.batch.items().len() == 1 {
-                            "已更新资料库，此文件夹中没有可播放的媒体"
+                            view.appearance.label(
+                                "已更新资料库，此文件夹中没有可播放的媒体",
+                                "Library updated. This folder contains no playable media.",
+                            )
                         } else {
-                            "已更新资料库，可从图库选择媒体"
+                            view.appearance.label(
+                                "已更新资料库，可从图库选择媒体",
+                                "Library updated. Select media in Gallery.",
+                            )
                         });
                         view.accept_library(imported, window, cx);
                     }
-                    Err(message) => view.message = Some(message),
+                    Err(error) => view.message = Some(error.message(view.appearance.english())),
                 }
                 cx.notify();
             });

@@ -94,7 +94,7 @@ impl Desktop {
                 self.lyrics.source,
                 at,
                 self.player.state().duration,
-                song.rows.iter().map(|row| row.time),
+                song.rows.iter().map(|row| row.seek),
             )
         {
             self.perform(Action::Seek(at), cx);
@@ -216,7 +216,7 @@ impl Desktop {
             words
                 .children(song.rows.iter().zip(&self.lyrics.lines).enumerate().map(
                     |(i, (row, focus))| {
-                        let at = row.time;
+                        let at = row.seek;
                         let id = format!("music-line-{i}");
                         let label = [row.primary.as_deref(), row.secondary.as_deref()]
                             .into_iter()

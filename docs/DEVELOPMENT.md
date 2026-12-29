@@ -137,6 +137,8 @@ iris --profile-dir "$parent" -- "$movie"
 | `--backup-profile "$backup"` | 向空目录备份数据库和原生作品，匹配的中断副本可以续备。备份不含设置、资料身份、凭据或无关散件。 |
 | `--restore-profile "$backup"` | 仅向原身份补回已缺失的数据库，已有数据库不覆盖。保留原资料身份和锁文件。 |
 | `--repair-profile "$backup"` | 修补仍与现有记录匹配的缺失原件，不回退数据库。 |
+| `--backup-preferences "$prefs"` | 另选独立目录，按现有格式新建 `preferences.backup.json`。只备份已保存配置中的受支持偏好和资料标识。未知顶层项计入 `omitted`，原件保持不变。账号、授权、更新策略和设备状态不随副本转移。 |
+| `--restore-preferences "$prefs"` | 仅在原资料缺少设置时补回偏好，不处理资料库和作品。已有相同内容时不重写，遇到差异、损坏或其他资料的副本时停止。切勿为恢复而删除现有设置。 |
 | `--import-preferences "$legacy"` | 只读旧目录，按白名单导入偏好。现有内容冲突时拒绝。 |
 | `--import-note "$legacy" notes` | 只读指定旧笔记和引用帧。可将 `notes` 换成媒体笔记的 64 位小写十六进制名称，不自动定位原媒体。预览分别统计缺失帧和损坏帧的数量。 |
 | `--import-favorites "$legacy"` | 从 `records.tsv` 读取收藏，保留已有收藏。需有 `records.lock`。不迁入播放进度或已看区间。 |

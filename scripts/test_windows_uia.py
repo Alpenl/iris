@@ -199,6 +199,150 @@ def local_observations(private):
 
 
 class WindowsUIATests(unittest.TestCase):
+    def test_shortcuts_use_only_the_existing_owned_keys_and_bounded_media_clicks(self):
+        code = probe.shortcut_helper(importing=False)
+        self.assertNotRegex(code, r"(?i)SendKeys|SendInput|keybd_event|RootElement|FocusedElement|"
+                                  r"SetForegroundWindow|AttachThreadInput|GetDesktopWindow|CopyFromScreen|"
+                                  r"mouse_event|SetCursorPos|GetCursorPos|EnumWindows|GetDC\(|#32770")
+        self.assertEqual(code.count("PostMessageW(hwnd,"), 5)
+        for expected in ["GetForegroundWindow() == hwnd", "GetWindowThreadProcessId(hwnd, out owner)",
+                         "GetClientRect(hwnd, out current)", "owner == pid", "rect.bottom < 320",
+                         "Send-IrisKey 37", "Test-IrisRetired 'conflict'", "主题 OLED",
+                         "单击画面    播放或暂停 → 未设置（替换原手势）", "双击画面    未设置 → 打开命令面板",
+                         "Test-IrisRetired 'gesture'", "Test-IrisRange 'position'", "Wait-Iris 'advancing'",
+                         "Get-ProfileResult", "Stop-Clip", "Click-Stage 1", "Click-Stage 2"]:
+            self.assertIn(expected, code)
+        self.assertNotIn("ClickStage", probe.UIA)
+        self.assertNotIn("导入快捷键…", code)
+        self.assertLess(len(subprocess.list2cmdline(["powershell", "-Command", code])), 32000)
+
+    def test_shortcut_import_rejects_an_outdated_or_unpinned_system_picker(self):
+        for api, picker in (("", ""), ("GetForegroundWindow", "Assert-Picker"), ("unsafe", "Add-Album")):
+            with self.assertRaises(RuntimeError):
+                probe._import_picker(api, picker)
+
+    def test_shortcut_file_picker_checks_the_combo_item_during_discovery_and_again_before_use(self):
+        if __package__:
+            from . import probe_library_uia as library
+        else:
+            import probe_library_uia as library
+        code = probe.shortcut_helper(importing=True)
+        for proof in ('else if (FileNameEdit(child))', '!FileNameEdit(field)', 'Control(child, 1152, "Edit")',
+                      '!Ours(child, pid) || !IsChild(popup, child)', '!Kind(child, "Edit")',
+                      'IntPtr combo = GetParent(child)', '!Control(combo, 1148, "ComboBox")',
+                      'GetComboBoxInfo(combo, ref data) && data.combo == combo && data.item == child',
+                      'if (field != IntPtr.Zero) invalid = true;', 'ok != button || field != edit',
+                      '$info.AutomationId -cne [string]$picker.EditId',
+                      '[long]$info.NativeWindowHandle -ne $picker.Edit.ToInt64()',
+                      'Compare($entry, $element::FromHandle($picker.Edit))'):
+            self.assertIn(proof, code)
+        self.assertIn('if (GetDlgCtrlID(child) == 1148)\nreturn Control(GetParent(combo), 1148, "ComboBoxEx32");', code)
+        self.assertNotIn('Control(child, 1001, "Edit")', code)
+        self.assertNotIn("GetComboBoxInfo", library.PICKER_API + probe.shortcut_helper(importing=False))
+        for guard in ('Control(child, 1152, "Edit")', 'Control(field, 1152, "Edit")', 'GetDlgCtrlID(child) == id',
+                      'if (field != IntPtr.Zero) invalid = true;', 'ok != button || field != edit'):
+            with self.subTest(guard=guard), self.assertRaises(RuntimeError):
+                probe._keymap_api(library.PICKER_API.replace(guard, "true"))
+        for guard in ("$peers.Count -ne 1", "$entry = $peers[0]",
+                      "$info.AutomationId -cne '1152'", "[long]$info.NativeWindowHandle -ne $picker.Edit.ToInt64()",
+                      "Compare($entry, $element::FromHandle($picker.Edit))"):
+            with self.subTest(guard=guard), self.assertRaises(RuntimeError):
+                probe._import_picker(library.PICKER_API, library.PICKER.replace(guard, "$true"))
+
+    def test_shortcut_scope_error_requires_the_unique_palette_status(self):
+        code = probe.shortcut_helper(importing=True)
+        for proof in ("AutomationIdProperty,'palette-status'", "$statuses.Count -gt 1",
+                      "Assert-IrisOwner $statuses[0]", "$statuses[0].Current.ControlType -ne $types::StatusBar",
+                      "方案或内容类别不匹配。请使用同一方案，在对应类别下导入或导出。"):
+            self.assertIn(proof, code)
+
+    def test_shortcut_import_accepts_exactly_the_three_focused_cmb13_pane_proxies(self):
+        code = probe.shortcut_helper(importing=True)
+        for proof in ('EditId != 1148 || !Focused() || !FileNameEdit(edit)',
+                      'hwnd == edit ? 1 : hwnd == combo ? 2 : hwnd == GetParent(combo) ? 4 : 0',
+                      'if ($picker.EditId -eq 1148)', 'if ($peers.Count -ne 3)', 'foreach ($peer in $peers)',
+                      '$part = $picker.FocusPart($hw)', '!$part -or ($bits -band $part)',
+                      '$v.ProcessId -ne $player.Id', "$v.ControlType -ne $types::Pane -or $v.AutomationId -cne '1148'",
+                      '$v.IsKeyboardFocusable -or !$v.HasKeyboardFocus -or !$v.IsEnabled -or $v.IsOffscreen',
+                      'Compare($peer, $element::FromHandle($hw))', '$bits = $bits -bor $part',
+                      'if ($part -eq 1) { $entry = $peer }', '$bits -ne 7 -or !$entry -or !$picker.Focused()',
+                      "if ($peers.Count -ne 1) { throw 'ambiguous focus' }"):
+            self.assertIn(proof, code)
+        self.assertLess(code.index('$bits -ne 7'), code.index('Compare($entry, $element::FromHandle($picker.Edit))'))
+        self.assertNotIn('__IRIS_SINGLE_PEER__', code)
+
+    def test_shortcut_picker_is_bound_to_one_exact_generated_map_and_review(self):
+        if __package__:
+            from . import probe_library_uia as library
+        else:
+            import probe_library_uia as library
+        self.assertEqual(json.loads(probe.SHORTCUT_FILE), {
+            "scheme": "iris_default", "scope": "video", "overrides": {"toggle_pause": "left"},
+            "gestures": {"video": {"middle_click": "toggle_mute"}},
+        })
+        if not hasattr(library, "prepare_picker_home"):
+            # Older trees have only the original folder dialog. Explicitly
+            # require a failure before the first window rather than using it.
+            with self.assertRaisesRegex(RuntimeError, "owner-pinned"):
+                probe.shortcut_helper(importing=True)
+            return
+        code = probe.shortcut_helper(importing=True)
+        self.assertLess(len(subprocess.list2cmdline(["powershell", "-Command", code])), 32000)
+        self.assertNotRegex(code, r"(?i)SetForegroundWindow|SetCursorPos|SendKeys|SendInput|RootElement|"
+                                  r"FocusedElement|ClickStage|gallery-add|将此文件夹的媒体加入资料库|Add-Album")
+        for expected in ("Ours(main, pid)", "Active(popup, pid)", "GetWindow(popup, 4) == main",
+                         "GetLastActivePopup(main) == popup", "GetLastActivePopup(main) == main",
+                         "GetWindowThreadProcessId", "EqualsText(ok, prompt)", "Read-FolderField 'post'",
+                         "$picker.Matches($fixture)", "$picker.Modified()", "$picker.Closed()",
+                         "$picker.Same($prior.controls)", "$popup, '预览导入'", "FileAttributes]::ReparsePoint",
+                         "DriveType.ToString() -cne 'Fixed'", "'keys','video.json'", probe.SHORTCUT_FILE,
+                         "[IO.File]::Open($fixture, 'Open', 'Read', 'Read')", "导入将替换视频快捷键和手势。",
+                         "系统或界面保留", "toggle_pause space", "中键 切换静音", "← → Space"):
+            self.assertIn(expected, code)
+        self.assertEqual(code.count("$picker.Accept($fixture)"), 1)
+        self.assertEqual(code.count("$picker.Write($fixture)"), 1)
+        self.assertLess(code.index("$picker.Write($fixture)"), code.index("$picker.Accept($fixture)"))
+        self.assertLess(code.index("$picker.Accept($fixture)"), code.index("Read-KeyReview '预览导入'"))
+        for token in ("Ours(main, pid)", "Active(popup, pid)", "GetLastActivePopup(main) == popup",
+                      "EqualsText(ok, prompt)", "Modified() && Matches(path)"):
+            with self.subTest(token=token), self.assertRaises(RuntimeError):
+                probe._import_picker(library.PICKER_API.replace(token, "true"), library.PICKER)
+        for token in ("$picker.Same($prior.controls)", "$picker.Write($album)", "$picker.Accept($album)",
+                      "Read-FolderField 'pre'", "Read-FolderField 'post'", "$picker.Closed()"):
+            with self.subTest(token=token), self.assertRaises(RuntimeError):
+                probe._import_picker(library.PICKER_API, library.PICKER.replace(token, "$true"))
+
+    def test_shortcut_observations_reject_an_old_window_reordered_controls_and_missing_proof(self):
+        for importing in (True, False):
+            expected = probe.shortcut_observations(importing=importing)
+            rows = [f"73 {line}" for line in expected]
+            self.assertEqual(expected[-1], "nodes removed")
+            self.assertEqual(expected.count("shortcut advanced"), 1)
+            self.assertEqual(expected.count("keymap picked 音频快捷键"), int(importing))
+            self.assertEqual(expected.count("wrong category rejected"), int(importing))
+            self.assertEqual(expected.count("keymap picked 视频快捷键"), int(importing))
+            self.assertEqual(expected.count("retired gesture rejected"), int(not importing))
+            self.assertEqual(expected.count("retired conflict rejected"), int(not importing))
+            self.assertEqual(expected.count("text 主题 OLED"), int(not importing))
+            self.assertEqual(expected.count("text 中键 切换静音"), int(importing))
+            self.assertEqual(expected.count("palette-apply ControlType.Button 确认应用 focus=True"), 2)
+            probe._compare(73, "\n".join(rows), expected)
+            for i in range(len(rows)):
+                for bad in (rows[:i] + rows[i + 1:], rows[:i] + rows[i:i + 1] + rows[i:],
+                            rows[:i] + ["74 " + expected[i]] + rows[i + 1:]):
+                    with self.subTest(importing=importing, row=i), self.assertRaises(RuntimeError):
+                        probe._compare(73, "\n".join(bad), expected)
+            rows[-3], rows[-2] = rows[-2], rows[-3]
+            with self.assertRaises(RuntimeError):
+                probe._compare(73, "\n".join(rows), expected)
+
+    def test_shortcut_modes_are_mutually_exclusive_before_starting_a_player(self):
+        with patch.object(probe.sys, "platform", "win32"), patch.object(probe, "_window") as launch:
+            for mode in ({"m2": True}, {"local_accessibility": True}, {"shortcut_import": True}):
+                with self.assertRaises(RuntimeError):
+                    probe.run(self.binary, shortcuts=True, **mode)
+            launch.assert_not_called()
+
     def test_local_tree_rejects_missing_reordered_or_cross_window_observations(self):
         for private in (False, True):
             output = local_observations(private)
@@ -496,7 +640,8 @@ class WindowsUIATests(unittest.TestCase):
         self.binary = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "iris.exe"
         self.binary.touch()
 
-    def launch(self, *, timeout=False, leaked=False, code=0, output=OBSERVATIONS, helper_code=0, error="", m2=False):
+    def launch(self, *, timeout=False, leaked=False, code=0, output=OBSERVATIONS, helper_code=0, error="", m2=False,
+               shortcuts=False):
         player = MagicMock(pid=42)
         player.poll.return_value = None if (timeout or helper_code or error) else code
         player.wait.return_value = code
@@ -506,7 +651,9 @@ class WindowsUIATests(unittest.TestCase):
             self.assertEqual(kwargs["cwd"], self.root)
             self.assertEqual(kwargs["env"]["IRIS_UIA_PID"], "42")
             self.assertNotIn("IRIS_SETTINGS", kwargs["env"])
-            self.assertEqual(kwargs["env"].get("IRIS_UIA_M2"), "1" if m2 else None)
+            self.assertEqual(kwargs["env"].get("IRIS_UIA_M2"), "1" if m2 or shortcuts else None)
+            if shortcuts:
+                self.assertEqual(command[-1], probe.shortcut_helper(importing=False))
             self.assertLess(len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2, 32767)
             self.assertGreater(kwargs["timeout"], 0)
             self.assertEqual(command[0], self.binary.parent / "System32/WindowsPowerShell/v1.0/powershell.exe")
@@ -537,7 +684,9 @@ class WindowsUIATests(unittest.TestCase):
              patch.object(subprocess, "Popen", side_effect=launch_player), \
              patch.object(subprocess, "run", side_effect=automate), \
              patch("builtins.print"):
-            if m2:
+            if shortcuts:
+                probe.run(self.binary, shortcuts=True)
+            elif m2:
                 probe.run(self.binary, m2=True)
             else:
                 probe.run(self.binary)
@@ -550,6 +699,19 @@ class WindowsUIATests(unittest.TestCase):
         for bad in ({"code": 1}, {"leaked": True}, {"output": ""}):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 self.launch(**bad)
+            self.assertFalse(self.root.exists())
+
+    def test_shortcuts_input_and_focus_failures_stop_the_owned_player_and_clean_up(self):
+        report = "\n".join(f"42 {line}" for line in probe.shortcut_observations(importing=False))
+        self.launch(shortcuts=True, output=report)
+        self.player.kill.assert_not_called()
+        self.assertFalse(self.root.exists())
+        for fault in ({"timeout": True}, {"error": "UIA gesture-single_click_pause line 123 RuntimeException"},
+                      {"error": "private-window-details"}, {"helper_code": 1}):
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError) as raised:
+                self.launch(shortcuts=True, output=report, **fault)
+            self.assertNotIn("private-window-details", str(raised.exception))
+            self.player.kill.assert_called_once_with()
             self.assertFalse(self.root.exists())
 
     def test_m2_runs_in_one_window_and_aborts_on_foreground_loss_or_incomplete_output(self):

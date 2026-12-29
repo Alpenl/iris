@@ -11,7 +11,10 @@ use crate::{
     grants::{Binding, Scope},
     install::{InstalledPackage, ReleaseVerifier, VerifiedSource},
     manifest::{ManifestIndex, Registration},
-    runtime::{Completion, Invocation, PHOTO_COMPARE, Runtime, Subscription, comparison_requested},
+    runtime::{
+        Completion, Invocation, PHOTO_COMPARE, Runtime, Subscription, declares_panel,
+        panel_requested,
+    },
 };
 use guest::{Gate, Guest, State};
 use iris_api::{
@@ -52,7 +55,7 @@ impl Ticker {
 enum Mode {
     Control,
     PreviewNotifications,
-    ComparePhotos,
+    HostPanel,
     Viewer,
 }
 
@@ -157,7 +160,7 @@ impl Executor {
                 guest.rearm(Gate::new(lease, &self.timer))?;
                 let bytes = guest.invoke(&input)?;
                 package.verify(trust).map_err(|_| ErrorCode::Denied)?;
-                response(bytes, package, Mode::Control, Capability::ReadState)
+                response(bytes, package, Mode::Control, Capability::ReadState, None)
                     .map(|(reply, _)| reply)
             },
         );
@@ -180,13 +183,13 @@ impl Executor {
 
     /// A fresh instance receives one Window/Command, with no media snapshot.
     /// A successful response requests a host panel, never guest controls.
-    pub(crate) fn compare_photos(
+    pub(crate) fn open_panel(
         &mut self,
         package: &InstalledPackage,
         trust: &impl ReleaseVerifier,
         invocation: Invocation,
     ) -> Completion {
-        self.dispatch(package, trust, invocation, Mode::ComparePhotos)
+        self.dispatch(package, trust, invocation, Mode::HostPanel)
     }
 
     fn dispatch(
@@ -228,7 +231,7 @@ impl Executor {
         };
         let bytes = guest.invoke(&input)?;
         self.check(package, trust, job)?;
-        let (reply, retain) = response(bytes, package, mode, job.capability())?;
+        let (reply, retain) = response(bytes, package, mode, job.capability(), job.command_id())?;
         if retain && let Some(active) = &mut self.active {
             active.control = Some((job.binding().clone(), guest));
         }
@@ -308,18 +311,26 @@ fn request(
     if !package.matches_registration(job.registration()) || !job.manifest_matches(manifest) {
         return Err(ErrorCode::StaleHandle);
     }
+    let HostEvent::Command { id, snapshot: None } = &event else {
+        return Err(ErrorCode::Unsupported);
+    };
     if manifest.entry.as_deref() != Some("plugin.wasm")
-        || !matches!(&event, HostEvent::Command { id, snapshot: None }
-            if manifest.commands.iter().any(|c| c.id == *id))
+        || job.command_id() != Some(id.as_str())
+        || !manifest.commands.iter().any(|c| c.id == *id)
     {
         return Err(ErrorCode::Unsupported);
     }
-    if !manifest.permissions.contains(&job.capability())
-        || (mode == Mode::PreviewNotifications && job.capability() != Capability::Notifications)
-        || (mode == Mode::ComparePhotos
-            && (job.capability() != Capability::UiModal
-                || !matches!(&event, HostEvent::Command {id, snapshot: None} if id == PHOTO_COMPARE)))
-    {
+    let allowed = match mode {
+        Mode::Control => true,
+        Mode::PreviewNotifications => job.capability() == Capability::Notifications,
+        Mode::HostPanel => match job.capability() {
+            Capability::UiModal => id == PHOTO_COMPARE,
+            Capability::UiDockPanel => declares_panel(manifest, id),
+            _ => false,
+        },
+        Mode::Viewer => false,
+    };
+    if !allowed || !manifest.permissions.contains(&job.capability()) {
         return Err(ErrorCode::Denied);
     }
     window(job.scope(), event)
@@ -412,6 +423,7 @@ fn response(
     package: &InstalledPackage,
     mode: Mode,
     authority: Capability,
+    command_id: Option<&str>,
 ) -> Result<(Vec<u8>, bool), ErrorCode> {
     let reply: Reply<HostCommand> = bounded_json::decode_exact(&bytes, MESSAGE_LIMIT)
         .map_err(|_| ErrorCode::InvalidArgument)?;
@@ -429,11 +441,8 @@ fn response(
         return Err(ErrorCode::QuotaExceeded);
     }
     let declared: BTreeSet<_> = package.manifest().permissions.iter().copied().collect();
-    if mode == Mode::ComparePhotos {
-        if authority != Capability::UiModal
-            || !declared.contains(&authority)
-            || !comparison_requested(&commands)
-        {
+    if mode == Mode::HostPanel {
+        if !declared.contains(&authority) || !panel_requested(authority, command_id, &commands) {
             return Err(ErrorCode::Denied);
         }
         return Ok((bytes, false));
@@ -471,4 +480,4 @@ fn response(
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::test_module;
+pub(crate) use tests::{test_exchange, test_module};

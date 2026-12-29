@@ -42,30 +42,30 @@ enum Issue {
 type Checked<T> = Result<T, Issue>;
 
 impl Issue {
-    fn label(&self, a: Appearance) -> &'static str {
+    fn labels(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Folder => a.label(
+            Self::Folder => (
                 "请先在图库添加目录，清单和媒体须在同一目录。",
                 "Add the media folder in Gallery. Choose a playlist inside it.",
             ),
-            Self::Invalid => a.label(
+            Self::Invalid => (
                 "请使用限额内的 UTF-8 清单，仅列同目录媒体的相对文件名。",
-                "Use a bounded UTF-8 playlist with relative names from this folder.",
+                "Choose a UTF-8 playlist up to 8 MiB with only relative filenames in this folder.",
             ),
-            Self::Unresolved => a.label(
+            Self::Unresolved => (
                 "含未登记、同名冲突或未授权项目。请恢复文件并重新添加目录。",
-                "Unknown, ambiguous or unapproved item. Restore files and add the folder again.",
+                "An item is missing, ambiguous or inaccessible. Restore files and add the folder again.",
             ),
-            Self::Changed => a.label(
+            Self::Changed => (
                 "清单、资料或文件已变化，请重新选择并核对。",
                 "The playlist, library or files changed. Select and review again.",
             ),
-            Self::Destination => a.label(
+            Self::Destination => (
                 "请选择同目录内尚不存在且可写的 .m3u8 文件。",
                 "Choose a new, writable .m3u8 file in this folder.",
             ),
-            Self::Busy => a.label("资料库暂不可用，请重试。", "Library unavailable. Retry."),
-            Self::Cancelled => a.label("操作已取消。", "Cancelled."),
+            Self::Busy => ("资料库暂不可用，请重试。", "Library unavailable. Retry."),
+            Self::Cancelled => ("操作已取消。", "Cancelled."),
         }
     }
 }
@@ -706,7 +706,7 @@ impl Desktop {
             let Some(folder) = self.inputs.gallery_source().and_then(|browser| {
                 Folder::capture(self.inputs.gallery_batch(), browser, scope).ok()
             }) else {
-                return self.list_notice(Issue::Folder.label(a), window, cx);
+                return self.list_notice(Issue::Folder.labels(), window, cx);
             };
             Some(folder)
         } else {
@@ -730,7 +730,7 @@ impl Desktop {
             effect,
             load,
         });
-        view.status = a.label("正在核对清单…", "Checking playlist…");
+        view.status = Some(("正在核对清单…", "Checking playlist…"));
         view.mount = Mount::default();
         view.controls(cx);
         window.focus(&view.focus, cx);
@@ -837,24 +837,20 @@ impl Desktop {
             }
             Ok(Reply::Preview(review)) => (
                 Some(review),
-                self.appearance.label(
+                (
                     "仅处理同目录项目，确认前不会写入。",
                     "Same folder only. Confirm to write.",
                 ),
             ),
-            Ok(Reply::Saved) => (
-                None,
-                self.appearance
-                    .label("已新建 M3U8 文件。", "M3U8 file created."),
-            ),
-            Err(error) => (None, error.label(self.appearance)),
+            Ok(Reply::Saved) => (None, ("已新建 M3U8 文件。", "M3U8 file created.")),
+            Err(error) => (None, error.labels()),
         };
         let focused = view.focused(window) && self.gallery_enabled();
         let load = self.command_owner();
         let view = self.gallery.lists.view.as_mut().unwrap();
         view.pending = None;
         view.reset(load, cx);
-        view.status = status;
+        view.status = Some(status);
         if review.is_some() {
             view.review = review;
             view.controls(cx);

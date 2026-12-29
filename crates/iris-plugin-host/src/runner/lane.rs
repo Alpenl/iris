@@ -102,10 +102,7 @@ impl Reservation {
             return Err(ErrorCode::StaleHandle);
         }
         let ticket = Arc::downgrade(&job.ticket);
-        let one_shot = matches!(
-            job.action,
-            Action::Viewer(..) | Action::Command(Mode::ComparePhotos { .. })
-        );
+        let one_shot = !matches!(job.action, Action::Command(Mode::PreviewNotifications));
         if let Err(error) = self.0.sender.try_send(job) {
             drop(state);
             return Err(if error.is_full() {
@@ -191,7 +188,7 @@ impl Clock {
             state.tickets.retain(outstanding);
             let idle = !state.reserved && state.tickets.is_empty() && state.active.is_none();
             let left = IDLE.saturating_sub(state.last.elapsed());
-            // A displayed viewer page and a mounted comparison retain the
+            // A displayed viewer page and a mounted host panel retain the
             // user's session, but neither retains a guest. Return the two
             // threads once the last receipt has been consumed or discarded.
             if self.worker.is_cancelled() || (idle && (state.one_shot || left.is_zero())) {
@@ -296,8 +293,8 @@ impl Clock {
             Action::Command(Mode::PreviewNotifications) => {
                 engine.preview_notifications(&package, &trust, invocation)
             }
-            Action::Command(Mode::ComparePhotos { .. }) => {
-                engine.compare_photos(&package, &trust, invocation)
+            Action::Command(Mode::ComparePhotos { .. } | Mode::DockPanel { .. }) => {
+                engine.open_panel(&package, &trust, invocation)
             }
             Action::Viewer(work, token) => {
                 viewer_input = Some(token);
