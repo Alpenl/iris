@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -27,6 +28,9 @@ class EvidenceTests(unittest.TestCase):
 
     def commit(self):
         self.git("add", ".")
+        # [ ] -> [x] preserves size. A copied fixture may also preserve the
+        # indexed timestamp on Windows. Force Git to read the register bytes.
+        self.git("add", "--renormalize", "--", "docs/TASKS.md", "docs/ACCEPTANCE.md")
         self.git("commit", "-qm", "fixture")
         self.head = self.git("rev-parse", "HEAD")
 
@@ -179,6 +183,26 @@ class EvidenceTests(unittest.TestCase):
             self.prepare("M0-4a", "M0-4a")
         self.assertFalse((self.work / self.head).exists())
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_same_size_and_timestamp_registration_reads_actual_bytes(self):
+        self.git("config", "core.checkstat", "minimal")
+        self.git("config", "core.trustctime", "false")
+        page = self.root / "docs/TASKS.md"
+        stamp = (1_600_000_000,) * 2
+        os.utime(page, stamp)
+        self.git("update-index", "--refresh")
+        before = page.read_bytes()
+        shutil.copytree(self.prepare("M0-4a"), self.root, dirs_exist_ok=True)
+        os.utime(page, stamp)
+        self.assertNotEqual(before, page.read_bytes())
+        self.assertEqual(len(before), page.stat().st_size)
+        self.commit()
+        tasks.load_records(self.root, full=True)
+        # The actual audit must still reject a missing checkbox change.
+        page.write_bytes(before)
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "Registration differs"):
+            tasks.registration_keys(self.root, self.candidate, self.head)
 
     def test_shallow_query_cannot_claim_full_audit(self):
         self.register("M0-4a")

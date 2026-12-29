@@ -261,16 +261,24 @@ class Child:
             raise TimeoutError("worker exit overdue")
         return self.poll()
 
+    def _stop(self, code):
+        if self.returncode is not None:
+            return
+        try:
+            _winapi.TerminateProcess(self.handle, code)
+        except PermissionError as error:
+            # Termination can be in progress before the handle is signaled.
+            # Accept that race only after a confirmed exit of this exact process.
+            if (error.winerror != 5 or
+                    _winapi.WaitForSingleObject(self.handle, 1000) != _winapi.WAIT_OBJECT_0):
+                raise
+            self.returncode = _winapi.GetExitCodeProcess(self.handle)
+
     def terminate(self):
-        _winapi.TerminateProcess(self.handle, CANCELLED)
+        self._stop(CANCELLED)
 
     def kill(self):
-        try:
-            _winapi.TerminateProcess(self.handle, ABORTED)
-        except PermissionError:
-            # A short-lived writer can exit between poll() and TerminateProcess().
-            if self.poll() is None:
-                raise
+        self._stop(ABORTED)
 
     def reap(self):
         # Also runs on a failed token check, before the main thread has started.

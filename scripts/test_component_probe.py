@@ -191,6 +191,40 @@ class AdmissionTests(unittest.TestCase):
                 backend.process.return_value.__enter__.return_value.stdin.write.assert_not_called()
 
     if sys.platform == "win32":
+        def test_stop_requires_confirmed_exit_on_access_denied(self):
+            api = windows._winapi
+            for method, code in (("terminate", windows.CANCELLED), ("kill", windows.ABORTED)):
+                child = windows.Child(41, None, None)
+                denied = PermissionError(13, "exit in progress", None, 5)
+                with (self.subTest(method=method), patch.object(api, "TerminateProcess", side_effect=denied) as stop,
+                      patch.object(api, "WaitForSingleObject", side_effect=[api.WAIT_TIMEOUT, api.WAIT_OBJECT_0]) as wait,
+                      patch.object(api, "GetExitCodeProcess", return_value=17) as status):
+                    self.assertIsNone(child.poll())
+                    getattr(child, method)()
+                    child.reap()
+                    stop.assert_called_once_with(41, code)
+                    wait.assert_called_with(41, 1000)
+                    status.assert_called_once_with(41)
+                    self.assertEqual(child.returncode, 17)
+
+        def test_live_or_unrelated_denial_is_not_a_successful_stop(self):
+            api = windows._winapi
+            for error in (5, 32):
+                child = windows.Child(42, None, None)
+                denied = PermissionError(13, "still active", None, error)
+                with (self.subTest(error=error), patch.object(api, "TerminateProcess", side_effect=denied),
+                      patch.object(api, "WaitForSingleObject", return_value=api.WAIT_TIMEOUT) as wait,
+                      patch.object(api, "GetExitCodeProcess") as status):
+                    with self.assertRaises(PermissionError) as caught:
+                        child.kill()
+                    self.assertIs(caught.exception, denied)
+                    self.assertIsNone(child.returncode)
+                    status.assert_not_called()
+                    if error == 5:
+                        wait.assert_called_once_with(42, 1000)
+                    else:
+                        wait.assert_not_called()
+
         def test_existing_or_unavailable_profile_is_never_reused_or_deleted(self):
             for result in (0x800700B7, 0x80070005):
                 with (self.subTest(result=result), patch.object(windows, "create_profile", return_value=result),
