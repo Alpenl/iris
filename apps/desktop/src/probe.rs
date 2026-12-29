@@ -16,6 +16,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+fn orientation([r, g, b]: [u8; 3], [r2, g2, b2]: [u8; 3]) {
+    println!("iris-probe: orientation {r} {g} {b} {r2} {g2} {b2}");
+}
+
 fn record_output(view: &Desktop) {
     println!(
         "iris-probe: output {}",
@@ -47,6 +51,7 @@ enum Stage {
     Pausing,
     Paused(Duration, Instant),
     Volume,
+    Audio(Duration),
     Overlay,
     Input(u32),
     Blue,
@@ -55,6 +60,10 @@ enum Stage {
     Resumed,
     Cancel,
     Reopen,
+    Ended,
+    ReplayButton,
+    Replaying,
+    Lost,
     Restarted,
 }
 
@@ -64,7 +73,7 @@ struct Probe {
     file: PathBuf,
     deadline: Instant,
     tick: usize,
-    sample: Option<mpsc::Receiver<Result<[u8; 3]>>>,
+    sample: Option<mpsc::Receiver<Result<macos_sample::Colors>>>,
     input: Option<mpsc::Receiver<Result<()>>>,
 }
 
@@ -97,7 +106,7 @@ impl Probe {
         });
     }
 
-    fn color(&mut self, window: &Window) -> Result<Option<[u8; 3]>> {
+    fn color(&mut self, window: &Window) -> Result<Option<macos_sample::Colors>> {
         if !window.is_visible() {
             return Ok(None);
         }
@@ -117,6 +126,17 @@ impl Probe {
         }
     }
 
+    fn reopen(&mut self, window: &mut Window, cx: &mut App) -> Result<()> {
+        self.root
+            .update(cx, |view, cx| view.open(self.file.clone(), window, cx));
+        let next = self.root.read(cx);
+        if next.player.phase() != Phase::Opening || next.video.has_frame() {
+            return Err("new load retained a stale frame");
+        }
+        self.stage = Stage::Restarted;
+        Ok(())
+    }
+
     fn advance(&mut self, window: &mut Window, cx: &mut App) -> Result<bool> {
         let view = self.root.read(cx);
         let phase = view.player.phase();
@@ -132,7 +152,7 @@ impl Probe {
                 window.is_a11y_active()
             );
         }
-        if phase == Phase::Failed {
+        if phase == Phase::Failed && !matches!(self.stage, Stage::Lost) {
             return Err("media load failed");
         }
         if Instant::now() >= self.deadline {
@@ -144,11 +164,12 @@ impl Probe {
                     && view.video.has_frame()
                     && state.position >= Duration::from_millis(100) =>
             {
-                if let Some([r, g, b]) = self.color(window)? {
+                if let Some([[r, g, b], top, bottom]) = self.color(window)? {
                     if r < 175 || g > 80 || b > 80 {
                         return Err("expected red in composited window");
                     }
                     println!("iris-probe: red {r} {g} {b}");
+                    orientation(top, bottom);
                     record_output(view);
                     self.stage = Stage::NativeButton;
                 }
@@ -181,6 +202,27 @@ impl Probe {
             }
             Stage::Volume if state.volume == 37 => {
                 println!("iris-probe: volume 37");
+                if !state.audio.is_some_and(|a| a.ordinal == 1 && a.count == 2)
+                    || state.speed_percent != 100
+                {
+                    return Err("missing default track or incorrect initial speed");
+                }
+                let start = state.position;
+                send_key("a", window, cx)?;
+                send_key("]", window, cx)?;
+                send_key("right", window, cx)?;
+                self.stage = Stage::Audio(start);
+            }
+            Stage::Audio(start)
+                if state.speed_percent == 110
+                    && state.audio.is_some_and(|a| a.ordinal == 2 && a.count == 2)
+                    && state.position.abs_diff(start + Duration::from_secs(5))
+                        <= Duration::from_millis(90) =>
+            {
+                if phase != Phase::Paused || view.toggles != 1 {
+                    return Err("switching audio changed the play state");
+                }
+                println!("iris-probe: audio 2/2 speed 110 seek +5");
                 let focus = view.toggle_focus.clone();
                 window.focus(&focus, cx);
                 window.resize(size(px(720.), px(480.)));
@@ -192,7 +234,7 @@ impl Probe {
                     window.refresh();
                     return Ok(false);
                 }
-                if let Some([r, g, b]) = self.color(window)? {
+                if let Some([[r, g, b], ..]) = self.color(window)? {
                     if r > 100 || g > 100 || b > 100 || r.max(g).max(b) < 8 {
                         return Ok(false);
                     }
@@ -240,10 +282,11 @@ impl Probe {
             }
             Stage::Blue
                 if phase == Phase::Paused
-                    && state.position >= Duration::from_millis(5900)
+                    && state.position.abs_diff(Duration::from_secs(6))
+                        < Duration::from_millis(90)
                     && window.bounds().size.width <= px(725.) =>
             {
-                if let Some([r, g, b]) = self.color(window)? {
+                if let Some([[r, g, b], top, bottom]) = self.color(window)? {
                     if b < 175 || r > 80 || g > 80 {
                         // The playback clock can acknowledge the seek before the new
                         // frame reaches the compositor. Poll the actual window again.
@@ -253,8 +296,10 @@ impl Probe {
                         return Err("dialog focus or native node leaked after submission");
                     }
                     println!("iris-probe: blue {r} {g} {b}");
+                    orientation(top, bottom);
                     let focus = self.root.read(cx).focus.clone();
                     window.focus(&focus, cx);
+                    send_key("backspace", window, cx)?;
                     send_key("tab", window, cx)?;
                     self.stage = Stage::OpenFocus;
                 }
@@ -279,6 +324,12 @@ impl Probe {
                 if view.toggles != 2 {
                     return Err("Space was invoked more than once");
                 }
+                if state.speed_percent != 100
+                    || !state.audio.is_some_and(|a| a.ordinal == 2 && a.count == 2)
+                {
+                    return Err("speed reset or selected track did not persist");
+                }
+                println!("iris-probe: speed reset");
                 println!("iris-probe: keyboard resumed once");
                 send_key("cmd-g", window, cx)?;
                 self.stage = Stage::Cancel;
@@ -302,39 +353,73 @@ impl Probe {
                     return Err("cancel moved playback or lost focus");
                 }
                 println!("iris-probe: cancel restored focus");
+                self.root.update(cx, |view, cx| {
+                    view.perform(Action::Seek(Duration::from_millis(9730)), cx)
+                });
+                self.stage = Stage::Ended;
+            }
+            Stage::Ended if phase == Phase::Ended => {
+                if state
+                    .duration
+                    .is_none_or(|v| v.is_zero() || v != state.timeline_position())
+                {
+                    return Err("progress is incomplete at EOF");
+                }
+                self.stage = Stage::ReplayButton;
+                window.refresh();
+            }
+            Stage::ReplayButton if macos_probe::inspect(window, "transport", Some("重新播放"))? =>
+            {
+                println!("iris-probe: ended progress 100");
+                if !macos_probe::press(window, "transport")? {
+                    return Err("replay action not delivered");
+                }
+                self.stage = Stage::Replaying;
+            }
+            Stage::Replaying
+                if phase == Phase::Playing
+                    && (Duration::from_millis(100)..Duration::from_secs(3))
+                        .contains(&state.position) =>
+            {
+                if view.toggles != 3 {
+                    return Err("replay was not invoked once");
+                }
+                println!("iris-probe: AX replayed once");
                 if simulate("loss") {
+                    // Actually detach the endpoint. The next media delivery
+                    // must fail in the same present path as a lost view.
                     self.root
-                        .update(cx, |view, cx| view.surface_lost(window, cx));
-                    let failed = self.root.read(cx);
-                    if failed.player.phase() != Phase::Failed
-                        || failed.video.has_frame()
-                        || !failed.open_focus.is_focused(window)
-                    {
-                        return Err("lost surface did not retire playback and return focus");
-                    }
-                    println!("iris-probe: injected surface loss");
+                        .update(cx, |view, _| view.video.disable_surface(window));
+                    self.stage = Stage::Lost;
+                } else {
+                    self.reopen(window, cx)?;
                 }
-                self.root
-                    .update(cx, |view, cx| view.open(self.file.clone(), window, cx));
-                let next = self.root.read(cx);
-                if next.player.phase() != Phase::Opening || next.video.has_frame() {
-                    return Err("new load retained a stale frame");
+            }
+            Stage::Lost if phase == Phase::Failed => {
+                if view.video.has_frame() || !view.open_focus.is_focused(window) {
+                    return Err("lost surface did not retire playback and return focus");
                 }
-                self.stage = Stage::Restarted;
+                println!("iris-probe: injected surface loss");
+                self.reopen(window, cx)?;
             }
             Stage::Restarted
                 if phase == Phase::Playing
                     && view.video.has_frame()
                     && state.position > Duration::from_millis(120) =>
             {
-                if state.volume != 37 || state.position >= Duration::from_secs(5) {
-                    return Err("reopened file lost volume or carried over old position");
+                if state.volume != 37
+                    || state.position >= Duration::from_secs(5)
+                    || !state.audio.is_some_and(|a| a.ordinal == 1 && a.count == 2)
+                    || state.speed_percent != 100
+                {
+                    return Err("reopened file lost volume or carried over transport state");
                 }
-                if let Some([r, g, b]) = self.color(window)? {
+                if let Some([[r, g, b], top, bottom]) = self.color(window)? {
                     if r < 175 || g > 80 || b > 80 {
                         return Err("reopened window did not return to red");
                     }
                     println!("iris-probe: reopened {r} {g} {b}");
+                    orientation(top, bottom);
                     record_output(view);
                     return Ok(true);
                 }

@@ -12,7 +12,8 @@ use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 type Id = *mut Object;
-type Sample = Result<[u8; 3], &'static str>;
+pub(crate) type Colors = [[u8; 3]; 3];
+type Sample = Result<Colors, &'static str>;
 
 /// Call on the main thread and poll the receiver with a deadline on subsequent frames.
 pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'static str> {
@@ -130,7 +131,9 @@ unsafe fn request(
                 return Err("window sample unavailable");
             }
             // SAFETY: The CGImage is borrowed only during this completion.
-            unsafe { center(image) }
+            // Quartz bitmap coordinates start at the bottom. Return the center,
+            // then two separate markers in visual top-to-bottom order.
+            unsafe { Ok([tile(image, 2)?, tile(image, 3)?, tile(image, 1)?]) }
         });
         let _ = tx.try_send(result);
     });
@@ -171,17 +174,17 @@ unsafe fn request(
 
 const SIDE: usize = 8;
 
-unsafe fn center(image: *mut c_void) -> Sample {
+unsafe fn tile(image: *mut c_void, quarter: usize) -> Result<[u8; 3], &'static str> {
     const RGBA: u32 = (4 << 12) | 1; // 32-bit big-endian, premultiplied alpha last
     let mut pixels = [[0u8; 4]; SIDE * SIDE];
     // SAFETY: The bitmap has exactly SIDE rows of SIDE premultiplied RGBA pixels.
-    // The context clips the translated image to the central tile and is released
+    // The context clips the translated image to one tile and is released
     // before Rust reads or drops the stack buffer.
     unsafe {
         let w = CGImageGetWidth(image);
         let h = CGImageGetHeight(image);
-        if w.min(h) < SIDE {
-            return Err("window sample too small");
+        if w.min(h) < 2 * SIDE || w.max(h) > 4096 || !(1..=3).contains(&quarter) {
+            return Err("invalid window sample");
         }
         let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if space.is_null() {
@@ -202,7 +205,7 @@ unsafe fn center(image: *mut c_void) -> Sample {
         }
         let rect = Rect {
             x: -(((w - SIDE) / 2) as f64),
-            y: -(((h - SIDE) / 2) as f64),
+            y: -((h * quarter / 4 - SIDE / 2) as f64),
             w: w as f64,
             h: h as f64,
         };
@@ -210,7 +213,7 @@ unsafe fn center(image: *mut c_void) -> Sample {
         CGContextRelease(ctx);
     }
     if pixels.iter().any(|p| p[3] != 255) {
-        return Err("window center not opaque");
+        return Err("window tile not opaque");
     }
     Ok(std::array::from_fn(|c| {
         (pixels.iter().map(|p| p[c] as usize).sum::<usize>() / pixels.len()) as u8

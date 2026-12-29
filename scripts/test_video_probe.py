@@ -17,14 +17,17 @@ def sample(*rows):
 class VideoProbeTests(unittest.TestCase):
     def test_evidence_is_ordered_complete_and_checks_real_colors_and_teardown(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        rows = ["created", "red 253 46 0", "output iosurface", "AXButton pressed", "paused once", "volume 37",
-                "overlay 16 17 19", "native composition committed", "blue 2 0 255", "keyboard resumed once",
-                "cancel restored focus", "reopened 253 46 0", "output iosurface", "delayed release", "shutdown finished"]
+        marker = "orientation 2 253 0 253 244 0"
+        rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "volume 37",
+                "audio 2/2 speed 110 seek +5", "overlay 16 17 19", "native composition committed", "blue 2 0 255",
+                marker, "speed reset", "keyboard resumed once", "cancel restored focus",
+                "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
+                "output iosurface", "delayed release", "shutdown finished"]
         good = sample(*rows)
         probe_video.validate(0, good, "", root)
         software = good.replace("output iosurface", "output software")
         split = rows.index("reopened 253 46 0")
-        loss = sample(*rows[:split], "injected surface loss", rows[split], "output software", *rows[split+2:])
+        loss = sample(*rows[:split], "injected surface loss", rows[split], marker, "output software", *rows[split+3:])
         probe_video.validate(0, good, "", root, "iosurface")
         probe_video.validate(0, software, "", root, "software")
         probe_video.validate(0, loss, "", root, "loss")
@@ -41,6 +44,9 @@ class VideoProbeTests(unittest.TestCase):
         for before, after in [("red 253 46 0", "red 0 0 0"), ("red 253 46 0", "red 256 0 0"),
                               ("blue 2 0 255", "blue 250 0 0"), ("blue 2 0 255", "blue"),
                               ("overlay 16 17 19", "overlay 253 46 0"), ("overlay 16 17 19","overlay 0 0 0"),
+                              (marker, "orientation 253 244 0 2 253 0"), (marker, "orientation 2 256 0 253 244 0"),
+                              ("audio 2/2 speed 110 seek +5", "audio 1/2 speed 110 seek +5"),
+                              ("ended progress 100", "ended progress 79"), ("AX replayed once", "AX replayed twice"),
                               ("reopened 253 46 0", "reopened 2 0 255"), ("volume 37", "volume 100"), ("paused once", "paused twice")]:
             with self.subTest(after=after), self.assertRaises(RuntimeError):
                 probe_video.validate(0, good.replace(before, after), "", root)

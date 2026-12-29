@@ -19,7 +19,10 @@ def make_clip(path: Path) -> None:
         "-f", "lavfi", "-i", "color=c=red:size=640x360:duration=5:rate=24",
         "-f", "lavfi", "-i", "color=c=blue:size=640x360:duration=5:rate=24",
         "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=10",
-        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "2:a",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,"
+        "drawbox=x=0:y=26:w=iw:h=100:color=lime:t=fill,drawbox=x=0:y=236:w=iw:h=100:color=yellow:t=fill[v]",
+        "-map", "[v]", "-map", "2:a", "-map", "2:a",
+        "-disposition:a:0", "default", "-disposition:a:1", "0",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24", "-c:a", "aac",
         "-movflags", "+faststart", str(path),
     ]
@@ -42,16 +45,23 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
             raise RuntimeError("missing native-to-software recovery")
     elif mode not in ("iosurface", "software") or outputs != ["output " + mode] * 2:
         raise RuntimeError("wrong video backend")
-    expected = ["created", "red", outputs[0], "AXButton pressed", "paused once", "volume 37",
-                "overlay", "native composition committed", "blue", "keyboard resumed once",
-                "cancel restored focus"]
+    expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "volume 37",
+                "audio 2/2 speed 110 seek +5", "overlay", "native composition committed", "blue", "orientation",
+                "speed reset", "keyboard resumed once", "cancel restored focus",
+                "ended progress 100", "AX replayed once"]
     if mode == "loss":
         expected.append("injected surface loss")
-    expected += ["reopened", outputs[1], "delayed release", "shutdown finished"]
+    expected += ["reopened", "orientation", outputs[1], "delayed release", "shutdown finished"]
     if len(rows) != len(expected):
         raise RuntimeError("missing or duplicated window evidence")
     for name, row in zip(expected, rows, strict=True):
-        if name in ("red", "overlay", "blue", "reopened"):
+        if name == "orientation":
+            if not re.fullmatch(r"orientation(?: [0-9]{1,3}){6}", row):
+                raise RuntimeError("missing upper and lower samples")
+            r, g, b, r2, g2, b2 = map(int, row.split()[1:])
+            if max(r, b, b2) > 80 or min(g, r2, g2) < 175 or max(g, r2, g2) > 255:
+                raise RuntimeError("expected green above, yellow below")
+        elif name in ("red", "overlay", "blue", "reopened"):
             match = re.fullmatch(name + r" (\d{1,3}) (\d{1,3}) (\d{1,3})", row)
             if not match:
                 raise RuntimeError(f"invalid {name} sample")

@@ -338,7 +338,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn surface_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn surface_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.media.as_ref().map(Playback::id) else {
             return;
         };
