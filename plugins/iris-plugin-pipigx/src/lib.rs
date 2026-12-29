@@ -1,5 +1,6 @@
 //! Pipi Gaoxiao share-link resolver and minimal media browser for Iris.
 mod crypto;
+mod feed;
 mod parser;
 
 use std::collections::BTreeMap;
@@ -34,6 +35,10 @@ pub struct Plugin {
 struct WindowState {
     generation: Generation,
     pending: BTreeMap<Id, PendingRequest>,
+    crypto: Option<crypto::CryptoSession>,
+    guest: Option<feed::GuestIdentity>,
+    feed_session_id: Option<String>,
+    feed_media: BTreeMap<String, feed::FeedMedia>,
 }
 
 struct PendingRequest {
@@ -41,9 +46,16 @@ struct PendingRequest {
     kind: PendingKind,
     stream: Option<Id>,
     body: Vec<u8>,
+    response_headers: Vec<(String, String)>,
 }
 
 enum PendingKind {
+    GuestRegister {
+        identity: feed::PendingIdentity,
+    },
+    RecommendFeed {
+        direction: String,
+    },
     Resolve {
         referer: String,
         post_id: String,
