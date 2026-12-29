@@ -1061,6 +1061,7 @@ impl WindowShell {
             }
             Ok(Outcome::NeedsConfirmation(prompt)) => {
                 self.overlays.close_menus();
+                self.watch_preset_stream_guard(Arc::clone(&prompt), cx);
                 self.trusted_modals
                     .push(super::workbench_view::TrustedModal::PresetStreamGuard(
                         prompt,
@@ -1119,6 +1120,48 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.request_preset_change(PresetSwitchRequest::Activate(id.to_owned()), window, cx);
+    }
+
+    // A paused window receives no playback ticks when a peer starts or stops.
+    // Sample only while this exact guard is open, including under a higher modal.
+    fn watch_preset_stream_guard(
+        &self,
+        prompt: Arc<iris_app::PresetSwitchPrompt>,
+        cx: &mut Context<Self>,
+    ) {
+        use super::workbench_view::{TrustedModal, TrustedModalKind};
+
+        self.spawn_timer_on_player_window(
+            std::time::Duration::from_millis(250),
+            cx,
+            move |this, window, cx| {
+                if this.shutdown.is_done() || !this.trusted_modals.has_preset_stream_guard(&prompt)
+                {
+                    return;
+                }
+                let size = this.current_window_size_for_preset(Some(window));
+                let peers = WindowManager::peer_preset_streams(this.window_id, cx);
+                let Some(next) = this.app.refresh_preset_switch(&prompt, size, &peers) else {
+                    this.trusted_modals
+                        .remove_kind(TrustedModalKind::PresetStreamGuard);
+                    this.finish_preset_request(
+                        &prompt.request,
+                        Ok(GuardedPresetSwitchOutcome::Unavailable),
+                        Some(window),
+                        cx,
+                    );
+                    return;
+                };
+                if !Arc::ptr_eq(&prompt, &next) {
+                    // A new session invalidates presses and key events from the old frame.
+                    this.trusted_modals
+                        .push(TrustedModal::PresetStreamGuard(Arc::clone(&next)));
+                    this.notify_ui(cx);
+                }
+                this.watch_preset_stream_guard(next, cx);
+            },
+        )
+        .detach();
     }
 
     pub(in crate::ui) fn confirm_preset_stream_guard(

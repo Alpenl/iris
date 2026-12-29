@@ -222,6 +222,12 @@ impl TrustedModalStack {
         })
     }
 
+    pub(in crate::ui) fn has_preset_stream_guard(&self, prompt: &Arc<PresetSwitchPrompt>) -> bool {
+        self.entries.iter().any(|(_, entry)| {
+            matches!(entry, TrustedModal::PresetStreamGuard(current) if Arc::ptr_eq(current, prompt))
+        })
+    }
+
     pub(in crate::ui) fn take_preset_stream_guard(&mut self) -> Option<Arc<PresetSwitchPrompt>> {
         if self.top_kind() != Some(TrustedModalKind::PresetStreamGuard) {
             return None;
@@ -459,7 +465,31 @@ fn preset_interruption(
     display_name: impl Fn(&str) -> String,
 ) -> (String, String) {
     use PresetSwitchRequest as Request;
-    let name = &prompt.target_name;
+    let name = match &prompt.request {
+        Request::Duplicate { name, .. } => name,
+        _ => &prompt.target_name,
+    };
+    if prompt.affected().is_empty() {
+        let title = match (&prompt.request, loc) {
+            (Request::Delete(_), UiLocale::ZhHans) => format!("删除预设「{name}」"),
+            (Request::Delete(_), UiLocale::En) => format!("Delete preset “{name}”"),
+            (Request::Save { .. }, UiLocale::ZhHans) => format!("保存并换到「{name}」"),
+            (Request::Save { .. }, UiLocale::En) => format!("Save and switch to “{name}”"),
+            (Request::Duplicate { .. }, UiLocale::ZhHans) => format!("创建并换到副本「{name}」"),
+            (Request::Duplicate { .. }, UiLocale::En) => format!("Create and switch to “{name}”"),
+            (_, UiLocale::ZhHans) => format!("换到「{name}」"),
+            (_, UiLocale::En) => format!("Switch to “{name}”"),
+        };
+        let description = if matches!(prompt.request, Request::Delete(_)) {
+            loc.pick("删掉后不能恢复。", "You can’t undo this.")
+        } else {
+            loc.pick(
+                "现在切换不会中断播放。",
+                "Switching now won’t interrupt playback.",
+            )
+        };
+        return (title, description.to_owned());
+    }
     let title = match (&prompt.request, loc) {
         (Request::Delete(_), UiLocale::ZhHans) => format!("删除「{name}」"),
         (Request::Delete(_), UiLocale::En) => format!("Delete “{name}”"),
@@ -467,10 +497,10 @@ fn preset_interruption(
         (Request::Save { .. }, UiLocale::En) => {
             format!("Saving and switching to “{name}” will stop playback")
         }
-        (Request::Duplicate { name, .. }, UiLocale::ZhHans) => {
+        (Request::Duplicate { .. }, UiLocale::ZhHans) => {
             format!("创建并换到副本「{name}」会停止播放")
         }
-        (Request::Duplicate { name, .. }, UiLocale::En) => {
+        (Request::Duplicate { .. }, UiLocale::En) => {
             format!("Creating and switching to “{name}” will stop playback")
         }
         (_, UiLocale::ZhHans) => format!("换到「{name}」会停止播放"),
@@ -548,6 +578,8 @@ fn render_preset_stream_guard_modal(
     let delete = matches!(prompt.request, PresetSwitchRequest::Delete(_));
     let labels = if delete {
         (loc.pick("取消", "Cancel"), loc.pick("删除", "Delete"))
+    } else if prompt.affected().is_empty() {
+        (loc.pick("取消", "Cancel"), loc.pick("切换", "Switch"))
     } else {
         (
             loc.pick("继续看", "Keep watching"),
@@ -1098,6 +1130,28 @@ mod tests {
         assert!(title.contains("Home") && body.contains("this window"));
     }
 
+    #[test]
+    fn preset_guard_text_tracks_the_last_window_and_an_empty_impact() {
+        let mut prompt = PresetSwitchPrompt {
+            request: PresetSwitchRequest::Activate("night".into()),
+            target_name: "夜间追番".into(),
+            streams: vec![(7, "video".into())],
+            changed: false,
+        };
+        let (title, body) = preset_interruption(&prompt, 7, UiLocale::ZhHans, |_| "Video".into());
+        assert_eq!(title, "换到「夜间追番」会停止播放");
+        assert_eq!(body, "这个预设不开 Video，这个窗口正在放的会停下。");
+
+        prompt.streams.clear();
+        let (title, body) = preset_interruption(&prompt, 7, UiLocale::ZhHans, str::to_owned);
+        assert_eq!(title, "换到「夜间追番」");
+        assert_eq!(body, "现在切换不会中断播放。");
+        prompt.request = PresetSwitchRequest::Delete("night".into());
+        let (title, body) = preset_interruption(&prompt, 7, UiLocale::En, str::to_owned);
+        assert!(title.contains("Delete"));
+        assert_eq!(body, "You can’t undo this.");
+    }
+
     fn sample_consent(pid: &str) -> iris_app::WorkbenchConsentPrompt {
         iris_app::WorkbenchConsentPrompt {
             plugin_id: pid.to_owned(),
@@ -1189,10 +1243,16 @@ mod tests {
     #[test]
     fn preset_guard_buttons_and_keyboard_only_settle_the_displayed_request_once() {
         let mut stack = TrustedModalStack::default();
-        stack.push(TrustedModal::sample_preset_guard(&["a"]));
+        let initial = TrustedModal::sample_preset_guard(&["a"]);
+        stack.push(initial.clone());
+        let TrustedModal::PresetStreamGuard(first) = initial else {
+            unreachable!()
+        };
+        assert!(stack.has_preset_stream_guard(&first));
         let old = stack.displayed().expect("missing initial guard");
         assert_eq!(stack.displayed(), Some(old));
         stack.push(TrustedModal::sample_preset_guard(&["a", "b"]));
+        assert!(!stack.has_preset_stream_guard(&first));
         let replacement = stack.displayed().expect("replacement");
         assert_ne!(old, replacement);
         stack.push(sample_conflict("a", "b"));
@@ -1200,8 +1260,17 @@ mod tests {
         assert_ne!(stack.displayed(), Some(replacement));
         stack.take_automation_conflict().unwrap();
         assert_eq!(stack.displayed(), Some(replacement));
+
+        stack.push(sample_conflict("a", "b"));
+        let covered = stack.displayed();
+        // The peer reloaded the same item under a higher priority dialog.
+        stack.push(TrustedModal::sample_preset_guard(&["a", "b"]));
+        assert_eq!(stack.displayed(), covered);
+        stack.take_automation_conflict().unwrap();
+        assert_ne!(stack.displayed(), Some(replacement));
         let current = stack.take_preset_stream_guard().expect("replacement");
         assert_eq!(current.affected().len(), 2);
+        assert!(!stack.has_preset_stream_guard(&current));
         assert_eq!(stack.displayed(), None);
         assert!(stack.take_preset_stream_guard().is_none());
     }
