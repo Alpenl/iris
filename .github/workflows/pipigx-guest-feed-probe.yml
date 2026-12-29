@@ -272,13 +272,13 @@ jobs:
                       String rec = post(vm, crypto, "/index/recommend", mid, recBody);
                       System.out.println("RECOMMEND_PAGE1_POSTS=" + postCount(rec));
                       System.out.println("RECOMMEND_PAGE1_IDS=" + firstPostIds(rec));
-                      System.out.println("RECOMMEND_PAGE1_HAS_VIDEO_MAP=" + rec.contains("\\"videos\\":"));
+                      System.out.println("RECOMMEND_PAGE1_HAS_VIDEO_MAP=" + rec.contains("\"videos\":"));
                       System.out.println("RECOMMEND_PAGE1_HAS_IMAGE_URL=" + (rec.contains("file.ippzone") || rec.contains("image_url")));
-                      String page2Body = recBody.replace("\\"direction\\":\\"up\\"", "\\"direction\\":\\"down\\"");
+                      String page2Body = recBody.replace("\"direction\":\"up\"", "\"direction\":\"down\"");
                       String rec2 = post(vm, crypto, "/index/recommend", mid, page2Body);
                       System.out.println("RECOMMEND_PAGE2_POSTS=" + postCount(rec2));
                       System.out.println("RECOMMEND_PAGE2_IDS=" + firstPostIds(rec2));
-                      System.out.println("RECOMMEND_PAGE2_HAS_VIDEO_MAP=" + rec2.contains("\\"videos\\":"));
+                      System.out.println("RECOMMEND_PAGE2_HAS_VIDEO_MAP=" + rec2.contains("\"videos\":"));
                   } finally {
                       emulatorRef.close();
                   }
