@@ -1,5 +1,6 @@
 //! Native entry points for an owner's inline actions and editor submissions.
-use super::{WidgetRenderCtx, WidgetSurface, WindowShell};
+use super::{OpenIn, WidgetRenderCtx, WidgetSurface, WindowShell, web_link};
+use crate::ui::draft::Dialog;
 use crate::ui::strings::feedback;
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, PathPromptOptions, PromptButton, PromptLevel,
@@ -53,6 +54,25 @@ impl State {
                 || &r.target != target
                 || (!matches!(target, ContentTarget::Editor { .. }) && r.action_id != action_id)
         });
+    }
+
+    fn has_attachment(&self, source: &Origin) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.owner() == source.owner && file.target() == &source.target)
+    }
+
+    fn unknown_invocation(&self, source: &Origin, action: &str) -> Option<Id> {
+        self.results
+            .iter()
+            .find(|r| {
+                r.plugin == source.pid
+                    && r.owner == source.owner
+                    && r.target == source.target
+                    && r.action_id == action
+                    && r.outcome == ContentOutcome::Unknown
+            })
+            .map(|r| r.invocation_id)
     }
 
     // Late confirmations only apply while their exact unknown operation is outstanding.
@@ -139,7 +159,7 @@ impl Origin {
     }
 
     fn visible(&self, shell: &WindowShell) -> bool {
-        if shell.has_trusted_modal()
+        if shell.prompt_covers_forms()
             || self
                 .modal_session
                 .is_some_and(|s| !shell.has_plugin_modal_session(s))
@@ -195,23 +215,24 @@ impl Origin {
             }
             TextAction::Seek { .. } => (),
             TextAction::Link { url } => {
-                let Ok(parsed) = url::Url::parse(&url) else {
-                    return;
-                };
-                if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-                    return;
-                }
-                if shell.confirm_destructive(format!("external:{}:{url}", self.owner), cx) {
-                    cx.open_url(parsed.as_str());
-                } else {
-                    let prompt = shell
-                        .ui_locale()
-                        .pick("再次点击以打开", "Click again to open");
-                    shell.show_toast(
-                        format!("{prompt} {}", parsed.origin().ascii_serialization()),
-                        cx,
-                    );
-                }
+                let Some(target) = web_link(&url) else { return };
+                let source = self.clone();
+                let action = TextAction::Link { url };
+                shell.confirm_plugin_link(
+                    &self.pid,
+                    target,
+                    OpenIn::Browser,
+                    move |s| {
+                        source.visible(s)
+                            && s.plugins().window().content_action_allowed(
+                                &source.pid,
+                                &source.owner,
+                                &source.target,
+                                &action,
+                            )
+                    },
+                    cx,
+                );
             }
             TextAction::Plugin { action_id } => self.send(shell, action_id, None, cx),
         }
@@ -273,25 +294,83 @@ impl Origin {
         &self,
         shell: &mut WindowShell,
         action_id: String,
-        input: Option<ContentInput>,
+        revision: Option<u64>,
         cx: &mut Context<WindowShell>,
     ) {
-        let loc = shell.ui_locale();
+        if self.busy(shell, &action_id) || shell.prompt_covers_forms() {
+            return;
+        }
         let state = &shell.plugin_ui.content;
-        if self.busy(shell, &action_id) {
+        if let Some(invocation) = state.unknown_invocation(self, &action_id) {
+            let source = self.clone();
+            let attached = state.has_attachment(self);
+            let dialog = Dialog::repeat(shell.ui_locale(), move |s, _, cx| {
+                // A late receipt may have arrived since the last UI poll.
+                s.receive_content_results(cx);
+                let state = &s.plugin_ui.content;
+                if state.unknown_invocation(&source, &action_id) == Some(invocation)
+                    && source.media == s.plugins().generation().media
+                    && attached == state.has_attachment(&source)
+                {
+                    source.dispatch(s, action_id, revision, cx);
+                }
+            });
+            shell.show_draft_dialog(dialog, cx);
             return;
         }
-        if let Some(receipt) = state.results.iter().find(|r| {
-            r.owner == self.owner
-                && r.target == self.target
-                && r.action_id == action_id
-                && r.outcome == ContentOutcome::Unknown
-        }) && !shell
-            .confirm_destructive(format!("content-repeat:{}", receipt.invocation_id.0), cx)
+        self.dispatch(shell, action_id, revision, cx);
+    }
+
+    // Read the text only after consuming the decision. A recreated editor,
+    // IME composition or even undo/redo invalidates the old authorization.
+    fn draft_text<'a>(
+        &self,
+        fields: &'a TextInputBuffers,
+        key: &str,
+        revision: u64,
+    ) -> Option<&'a str> {
+        let field = fields.form_fields.get(key)?;
+        let draft = field.draft.as_ref()?;
+        (fields.owns_text_area(&self.pid, &self.owner)
+            && draft.revision == revision
+            && field.marked_range.is_none()
+            && !field.is_secret())
+        .then(|| field.text())
+    }
+
+    fn dispatch(
+        &self,
+        shell: &mut WindowShell,
+        action_id: String,
+        revision: Option<u64>,
+        cx: &mut Context<WindowShell>,
+    ) {
+        if !self.visible(shell) || self.busy(shell, &action_id) {
+            return;
+        }
+        let loc = shell.ui_locale();
+        let input = if let ContentTarget::Editor {
+            id,
+            draft_key,
+            modal_id,
+        } = &self.target
         {
-            shell.show_toast(feedback::submission_uncertain(loc), cx);
-            return;
-        }
+            let key = text_area_key(&self.pid, modal_id.as_deref(), id, draft_key);
+            let Some(revision) = revision else { return };
+            let Some(text) = self.draft_text(&shell.text_inputs, &key, revision) else {
+                return;
+            };
+            if !shell.is_form_key_visible(&key) {
+                return;
+            }
+            Some(ContentInput {
+                text: text.to_owned(),
+                revision: WireU64(revision),
+                attachments: Vec::new(),
+            })
+        } else {
+            None
+        };
         let file = shell
             .plugin_ui
             .content
@@ -381,6 +460,10 @@ impl Editor {
         self.source.busy(shell, &self.action)
     }
 
+    pub(super) fn revision_matches(&self, shell: &WindowShell, painted: Option<u64>) -> bool {
+        self.source.editor_revision(shell) == painted
+    }
+
     pub(super) fn owns_visible_field(&self, shell: &WindowShell) -> bool {
         self.source.visible(shell)
             && shell.is_form_key_visible(&self.field)
@@ -420,16 +503,28 @@ impl Editor {
         {
             return;
         }
-        self.source.send(
-            shell,
-            self.action.clone(),
-            Some(ContentInput {
-                text: current.text().to_owned(),
-                revision: WireU64(draft.revision),
-                attachments: Vec::new(),
-            }),
-            cx,
-        );
+        let revision = draft.revision;
+        self.source
+            .send(shell, self.action.clone(), Some(revision), cx);
+    }
+
+    pub(super) fn copy_draft(
+        &self,
+        shell: &WindowShell,
+        revision: u64,
+        cx: &mut Context<WindowShell>,
+    ) -> bool {
+        if !self.owns_visible_field(shell) {
+            return false;
+        }
+        let Some(text) = self
+            .source
+            .draft_text(&shell.text_inputs, &self.field, revision)
+        else {
+            return false;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+        true
     }
 
     // Clearing is a normal undoable edit. Confirmed delivery alone may
@@ -792,10 +887,15 @@ mod tests {
         fields.bind_text_area_owner("test", "live");
         assert!(fields.ensure_text_area(&key, "草稿"));
         let revision = fields.form_fields[&key].draft.as_ref().unwrap().revision;
+        assert_eq!(
+            editor.source.draft_text(&fields, &key, revision),
+            Some("草稿")
+        );
         assert!(editor.clear_text(&mut fields, revision));
         assert!(fields.form_fields[&key].text().is_empty());
         assert!(fields.form_fields.get_mut(&key).unwrap().undo());
         assert_eq!(fields.form_fields[&key].text(), "草稿");
+        assert_eq!(editor.source.draft_text(&fields, &key, revision), None);
         assert!(!editor.source.clear_editor(&mut fields, revision));
         assert!(!editor.clear_text(&mut fields, revision));
         let current = fields.form_fields.get_mut(&key).unwrap();
@@ -829,6 +929,34 @@ mod tests {
         let latest = fields.form_fields[&key].draft.as_ref().unwrap().revision;
         assert!(origin.clear_editor(&mut fields, latest));
         assert!(fields.form_fields[&key].text().is_empty());
+    }
+
+    #[test]
+    fn retry_is_bound_to_the_same_action_owner_target_and_outstanding_invocation() {
+        let mut state = State::default();
+        let mut receipt = unknown(42);
+        let mut source = Origin {
+            pid: receipt.plugin.clone(),
+            owner: receipt.owner.clone(),
+            target: receipt.target.clone(),
+            panel: None,
+            modal_session: None,
+            media: Id(7),
+        };
+        state.results.push(receipt.clone());
+        assert_eq!(state.unknown_invocation(&source, "send"), Some(Id(42)));
+        assert_eq!(state.unknown_invocation(&source, "other"), None);
+        source.owner = "replacement".into();
+        assert_eq!(state.unknown_invocation(&source, "send"), None);
+        source.owner.clone_from(&receipt.owner);
+        source.target = target("body".into(), "second".into(), None);
+        assert_eq!(state.unknown_invocation(&source, "send"), None);
+        source.target = receipt.target.clone();
+        receipt.outcome = ContentOutcome::Confirmed;
+        assert!(state.record(&receipt));
+        assert_eq!(state.unknown_invocation(&source, "send"), None);
+        state.results.push(unknown(43));
+        assert_ne!(state.unknown_invocation(&source, "send"), Some(Id(42)));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod find;
 mod menu;
 use crate::ui::kit::{ButtonSize, ButtonVariant};
+use crate::ui::{draft, window_manager::draft_close::Closing};
 use iris_core::locale::UiLocale;
 pub(super) use menu::Menu;
 mod local;
@@ -41,8 +42,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Reopening even the same draft creates a new decision. A painted button in
 /// another window cannot consume the new request or discard a newer revision.
+#[derive(Clone)]
 pub(super) struct CloseRequest {
     document: Id,
+    after: Option<Closing>,
     panel: Option<Id>,
 }
 
@@ -227,14 +230,6 @@ impl Document {
             return true;
         }
         self.searching(shell) && self.search_keys().iter().any(|k| k == key)
-    }
-    fn confirming_resend(&self, shell: &WindowShell) -> bool {
-        self.delivery.error == Some(DeliveryError::Unknown)
-            && shell.is_confirming(&format!(
-                "resend-doc:{}:{}",
-                self.info.id.0,
-                self.revision(shell)
-            ))
     }
     fn automatic(&self) -> bool {
         matches!(
@@ -569,8 +564,7 @@ impl WindowShell {
     }
 
     fn panel_input_blocked(&self) -> bool {
-        self.panels.confirm.is_some()
-            || self.has_trusted_modal()
+        self.prompt_covers_forms()
             || self.overlays.has_menu_or_modal()
             || self.has_floating_plugin_modal()
     }
@@ -701,12 +695,38 @@ impl WindowShell {
             self.save_note(id, revision, cause == Cause::Change, cx);
             return;
         }
-        if d.delivery.error == Some(DeliveryError::Unknown)
-            && (cause == Cause::Change
-                || !self.confirm_destructive(format!("resend-doc:{}:{revision}", id.0), cx))
-        {
+        if d.delivery.error == Some(DeliveryError::Unknown) {
+            if cause == Cause::Change || self.draft_dialog.is_some() {
+                return;
+            }
+            // A retry from the close sheet is bound to that exact request.
+            let request = self.panels.confirm.clone();
+            let version = f.area.as_ref().map(|area| area.version());
+            let dialog = draft::Dialog::repeat(self.ui_locale(), move |s, _, cx| {
+                let current = match (&request, &s.panels.confirm) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b) && a.document == id,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if current
+                    && let Some(doc) = s.panels.docs.get(&id)
+                    && !doc.orphan
+                    && doc.delivery.flight.is_none()
+                    && doc.delivery.error == Some(DeliveryError::Unknown)
+                    && let Some(field) = s.text_inputs.form_fields.get(&doc.key)
+                    && ready_revision(field) == Some(revision)
+                    && field.area.as_ref().map(|area| area.version()) == version
+                {
+                    s.send_document(id, revision, cause, cx);
+                }
+            });
+            self.show_draft_dialog(dialog, cx);
             return;
         }
+        self.send_document(id, revision, cause, cx);
+    }
+
+    fn send_document(&mut self, id: Id, revision: u64, cause: Cause, cx: &mut Context<Self>) {
         let f = &self.text_inputs.form_fields[&self.panels.docs[&id].key];
         let result = self
             .plugins()
@@ -715,8 +735,8 @@ impl WindowShell {
         let state = &mut self.panels.docs.get_mut(&id).unwrap().delivery;
         state.first = None;
         state.timer = None;
-        state.error = None;
         if let Ok(delivery) = result {
+            state.error = None;
             state.flight = Some((delivery, revision));
             state.timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -726,7 +746,7 @@ impl WindowShell {
                     shell.receipt(id, delivery, revision, None, cx)
                 });
             }));
-        } else {
+        } else if state.error != Some(DeliveryError::Unknown) {
             state.error = Some(DeliveryError::Busy)
         }
         self.notify_ui(cx);
@@ -761,9 +781,12 @@ impl WindowShell {
             .panels
             .confirm
             .take_if(|request| request.document == id)
-            && let Some(mount) = request.panel
         {
-            self.request_panel_close(mount, cx);
+            if let Some(mount) = request.panel {
+                self.request_panel_close(mount, cx);
+            } else if let Some(intent) = request.after.clone() {
+                intent.resume(self, cx);
+            }
         }
     }
     pub(in crate::ui) fn invoke_panel_widget(
@@ -811,7 +834,7 @@ impl WindowShell {
             .find_map(|(&id, d)| d.dirty(self).then_some(id))
     }
     pub(in crate::ui) fn has_document_confirmation(&self) -> bool {
-        self.panels.confirm.is_some()
+        self.draft_dialog.is_some() || self.panels.confirm.is_some()
     }
 
     fn ask_document_close(&mut self, document: Id, panel: Option<Id>) {
@@ -820,7 +843,11 @@ impl WindowShell {
         {
             field.finish_composition();
         }
-        self.panels.confirm = Some(Rc::new(CloseRequest { document, panel }));
+        self.panels.confirm = Some(Rc::new(CloseRequest {
+            document,
+            panel,
+            after: None,
+        }));
     }
 
     // Window close, app quit, updater restart and the panel close button all use
@@ -876,17 +903,27 @@ impl WindowShell {
         true
     }
 
-    pub(in crate::ui) fn guard_documents(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.has_document_confirmation() || !self.flush_notes(None, cx) {
+    pub(in crate::ui) fn guard_documents(
+        &mut self,
+        intent: &Closing,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.has_document_confirmation() {
             return true;
         }
-        if let Some(id) = self.unsaved_document() {
+        if self.flush_notes(None, cx) {
+            let Some(id) = self.unsaved_document() else {
+                return false;
+            };
             self.ask_document_close(id, None);
             self.notify_ui(cx);
-            true
-        } else {
-            false
         }
+        // Only a newly created request may inherit a close/quit/restart.
+        // In particular, cancelling an existing panel prompt never quits Iris.
+        if let Some(request) = self.panels.confirm.as_mut() {
+            Rc::make_mut(request).after = Some(intent.clone());
+        }
+        true
     }
     pub(super) fn request_panel_close(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.has_document_confirmation() || !self.flush_notes(Some(id), cx) {
@@ -918,14 +955,16 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.has_document_confirmation() || self.has_trusted_modal() {
+        let escape = event.keystroke.key == "escape" && !event.keystroke.modifiers.modified();
+        if self.has_trusted_modal() {
             return false;
         }
-        if !event.is_held
-            && event.keystroke.key == "escape"
-            && !event.keystroke.modifiers.modified()
-        {
-            self.cancel_document_close(window, cx);
+        if self.has_document_confirmation() {
+            if escape && !event.is_held {
+                self.cancel_document_close(window, cx);
+            }
+        } else if !escape || !self.guard_plugin_form_escape(event.is_held, window, cx) {
+            return false;
         }
         cx.stop_propagation();
         true
@@ -936,6 +975,11 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.draft_dialog.take().is_some() {
+            self.reconcile_input_focus(window, cx);
+            self.notify_ui(cx);
+            return;
+        }
         let Some(request) = self.panels.confirm.as_ref() else {
             return;
         };
@@ -1016,6 +1060,9 @@ impl WindowShell {
         }
         self.offer_orphaned_draft();
         self.notify_ui(cx);
+        if let Some(intent) = request.after.clone() {
+            intent.resume(self, cx);
+        }
     }
 
     fn offer_orphaned_draft(&mut self) {
@@ -1029,6 +1076,9 @@ impl WindowShell {
 
 pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Option<AnyElement> {
     let shell = model.read(cx);
+    if let Some(dialog) = &shell.draft_dialog {
+        return Some(dialog.render(model, cx));
+    }
     let request = shell.panels.confirm.as_ref()?;
     let id = request.document;
     let d = shell.panels.docs.get(&id)?;
@@ -1042,6 +1092,7 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
         model_listener(model, move |s, _: &gpui::ClickEvent, window, cx| {
             if s.top_overlay_layer()
                 == Some(crate::ui::state::ActiveOverlayLayer::DocumentConfirmation)
+                && s.draft_dialog.is_none()
                 && let Some(doc) = s.panels.docs.get(&id)
                 && prompt.current(
                     s.panels.confirm.as_ref(),
@@ -1056,12 +1107,14 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
     let t = ThemeTokens::of(cx);
     let loc = shell.ui_locale();
     let local = d.info.local.is_some();
-    let count = shell.text_inputs.form_fields[&d.key]
-        .text()
-        .graphemes(true)
-        .count();
+    let busy = d.delivery.flight.is_some();
+    let failed = d.delivery.error.is_some();
     let (title, message) = if d.orphan {
         let name = shell.app.plugins().display_name(&d.info.owner);
+        let count = shell.text_inputs.form_fields[&d.key]
+            .text()
+            .graphemes(true)
+            .count();
         if loc.is_zh() {
             (
                 format!("「{name}」已无法接收草稿"),
@@ -1084,114 +1137,142 @@ pub(in crate::ui) fn confirmation(model: &Entity<WindowShell>, cx: &App) -> Opti
             .to_owned(),
         )
     } else {
-        (
-            loc.pick("还有未提交的内容", "Unsubmitted changes")
-                .to_owned(),
-            shell.app.plugins().display_name(&d.info.owner),
-        )
-    };
-    let actions = hstack(8.)
-        .w_full()
-        .flex_wrap()
-        .justify_end()
-        .child(
-            tool("draft-copy", loc.pick("复制全文", "Copy all"), false, t)
-                .on_click(guarded(|s, id, _, cx| s.copy_document(id, cx))),
-        )
-        .when(!d.orphan, |row| {
-            row.child(
-                Button::text(
-                    "draft-cancel",
-                    loc.pick("继续编辑", "Keep editing"),
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    t,
-                )
-                .on_click(guarded(|s, _, w, cx| s.cancel_document_close(w, cx))),
-            )
-        })
-        .child(
-            Button::text(
-                "draft-discard",
-                if local {
-                    loc.pick("不保存并关闭", "Close without saving")
+        let name = d
+            .mount()
+            .and_then(|mount| shell.panels.mounts.get(&mount))
+            .map(|m| m.spec.title.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| shell.app.plugins().display_name(&d.info.owner));
+        if failed {
+            (
+                if loc.is_zh() {
+                    format!("「{name}」没存上")
                 } else {
-                    loc.pick("丢掉草稿", "Discard draft")
+                    format!("Couldn’t save “{name}”")
                 },
-                ButtonVariant::Danger,
-                ButtonSize::Sm,
+                loc.pick(
+                    "你写的还在。可以重试，或回去把它复制出来。",
+                    "Your changes are still here. Retry or return to the document to copy them.",
+                )
+                .to_owned(),
+            )
+        } else {
+            (
+                if loc.is_zh() {
+                    format!("保存对「{name}」的修改")
+                } else {
+                    format!("Save changes to “{name}”")
+                },
+                loc.pick(
+                    "不保存的话，这次写的会丢掉。",
+                    "You’ll lose your changes if you don’t save.",
+                )
+                .to_owned(),
+            )
+        }
+    };
+    let body = vstack(8.)
+        .w_full()
+        .child(message)
+        .when_some(d.delivery.error.filter(|_| !d.orphan), |body, error| {
+            body.child(div().text_color(t.danger).child(error.label(loc)))
+        })
+        .when(local || d.orphan, |body| {
+            body.child(
+                tool("draft-copy", loc.pick("复制全文", "Copy all"), false, t)
+                    .on_click(guarded(|s, id, _, cx| s.copy_document(id, cx))),
+            )
+        });
+    let discard = Button::text(
+        "draft-discard",
+        if local {
+            loc.pick("不保存并关闭", "Close without saving")
+        } else if d.orphan {
+            loc.pick("丢掉草稿", "Discard draft")
+        } else if failed {
+            loc.pick("丢掉", "Discard")
+        } else {
+            loc.pick("不保存", "Don’t Save")
+        },
+        ButtonVariant::Danger,
+        ButtonSize::Md,
+        t,
+    )
+    .disabled(busy)
+    .on_click(guarded(|s, _, _, cx| s.discard_document(cx)));
+    let cancel = Button::text(
+        "draft-cancel",
+        loc.pick("继续编辑", "Keep Editing"),
+        ButtonVariant::Secondary,
+        ButtonSize::Md,
+        t,
+    )
+    .on_click(guarded(|s, _, w, cx| s.cancel_document_close(w, cx)));
+    let row = hstack(8.).w_full().flex_none().flex_wrap().justify_end();
+    let actions = if d.orphan {
+        // With no live editor, keep standalone Copy available for verification
+        // before the user decides to close. GPUI cannot confirm clipboard writes.
+        row.child(discard).child(div().flex_1()).child(
+            Button::text(
+                "draft-copy-close",
+                loc.pick("复制并关闭", "Copy and Close"),
+                ButtonVariant::Primary,
+                ButtonSize::Md,
                 t,
             )
-            .disabled(d.delivery.flight.is_some())
-            .on_click(guarded(|s, _, _, cx| s.discard_document(cx))),
+            .on_click(guarded(|s, id, _, cx| {
+                if let Some(text) = s.document_copy_text(id) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    s.discard_document(cx);
+                }
+            })),
         )
-        .when(!local && !d.orphan, |row| {
-            row.child(
+    } else if local {
+        row.child(cancel).child(discard)
+    } else {
+        row.child(discard)
+            .child(div().flex_1())
+            .child(cancel)
+            .child(
                 Button::text(
                     "draft-submit",
-                    if d.confirming_resend(shell) {
-                        loc.pick("确认再次提交", "Confirm resubmission")
+                    if failed {
+                        loc.pick("重试", "Retry")
                     } else {
-                        loc.pick("提交", "Submit")
+                        loc.pick("保存", "Save")
                     },
                     ButtonVariant::Primary,
-                    ButtonSize::Sm,
+                    ButtonSize::Md,
                     t,
                 )
-                .busy(d.delivery.flight.is_some())
+                .busy(busy)
                 .on_click(guarded(|s, id, _, cx| {
                     s.submit_document(id, Cause::Save, cx)
                 })),
             )
-        });
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui::rgba(0x00000080))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                vstack(12.)
-                    .w(px(440.))
-                    .max_w_full()
-                    .rounded(t.radius_md)
-                    .bg(t.panel)
-                    .p(px(18.))
-                    .text_color(t.text)
-                    .child(div().text_size(t.text_lg).child(title))
-                    .child(
-                        div()
-                            .text_size(t.text_sm)
-                            .text_color(t.text_muted)
-                            .child(message),
-                    )
-                    .when_some(d.delivery.error, |el, err| {
-                        el.child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.danger)
-                                .child(err.label(loc)),
-                        )
-                    })
-                    .child(actions),
-            )
-            .into_any_element(),
-    )
+    };
+    Some(draft::card(
+        (Rc::as_ptr(request), prompt.revision, busy, failed),
+        title,
+        body,
+        actions,
+        t,
+    ))
 }
 
 impl WindowShell {
+    fn document_copy_text(&self, id: Id) -> Option<String> {
+        let d = self.panels.docs.get(&id)?;
+        let mut text = self.text_inputs.form_fields.get(&d.key)?.text().to_owned();
+        if let Some(caption) = self.text_inputs.form_fields.get(&d.caption_key()) {
+            text.push_str("\n\n");
+            text.push_str(caption.text());
+        }
+        Some(text)
+    }
+
     fn copy_document(&self, id: Id, cx: &mut Context<Self>) {
-        if let Some(d) = self.panels.docs.get(&id)
-            && let Some(f) = self.text_inputs.form_fields.get(&d.key)
-        {
-            let mut text = f.text().to_owned();
-            if let Some(caption) = self.text_inputs.form_fields.get(&d.caption_key()) {
-                text.push_str("\n\n");
-                text.push_str(caption.text());
-            }
+        if let Some(text) = self.document_copy_text(id) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
     }
@@ -1257,8 +1338,6 @@ pub(in crate::ui::plugin_ui) fn footer(
         let busy = d.delivery.flight.is_some();
         let label = if busy {
             loc.pick("提交中", "Submitting")
-        } else if d.confirming_resend(s) {
-            loc.pick("确认再次提交", "Confirm resubmission")
         } else if d.delivery.error.is_some() {
             loc.pick("再次提交", "Resubmit")
         } else {
@@ -1626,6 +1705,7 @@ mod tests {
         let open = || {
             Rc::new(CloseRequest {
                 document: Id(3),
+                after: None,
                 panel: Some(Id(4)),
             })
         };

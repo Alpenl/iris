@@ -21,6 +21,7 @@ use super::super::super::kit::{hbetween, hstack, tip, vstack};
 use super::super::super::views::model_listener;
 use super::super::content::Editor;
 use super::super::overlay::resolve_overlay_color;
+use super::super::{OpenIn, link_host, web_link};
 use super::{
     PillButtonStyle, PluginButtonPlacement, ValCallback, WidgetCx, WidgetRenderCtx, WidgetSurface,
     dispatch_widget_value, finite_value, icon_pill_button, row_box, sanitize_range, step_clamped,
@@ -31,7 +32,6 @@ use iris_api::{
     Widget,
     content::{ContentOutcome, SubmitKeys},
 };
-use iris_core::locale::UiLocale;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::assets::Icon;
@@ -143,6 +143,60 @@ impl WindowShell {
     /// Unconditionally clears any active plugin slider drag (blur, collapse, unmount, workbench switch).
     pub(in crate::ui) fn clear_plugin_slider_drag(&mut self) {
         self.plugin_ui.active_slider_drag = None;
+    }
+}
+
+fn declares_link(widgets: &[Widget], expected: &str) -> bool {
+    widgets.iter().any(|widget| match widget {
+        Widget::Link { url, .. } => url == expected,
+        Widget::Column { children, .. }
+        | Widget::Row { children, .. }
+        | Widget::Card { children, .. } => declares_link(children, expected),
+        _ => false,
+    })
+}
+
+impl super::WidgetTarget {
+    fn link_current(&self, shell: &WindowShell, raw: &str) -> bool {
+        if !self.is_current(shell) {
+            return false;
+        }
+        match self.owner {
+            super::WidgetOwner::Modal(_) => {
+                shell
+                    .plugins()
+                    .window()
+                    .active_modal()
+                    .is_some_and(|(pid, modal)| {
+                        pid == self.plugin
+                            && declares_link(
+                                &shell.text_inputs.filter_visible_modal_widgets(pid, modal),
+                                raw,
+                            )
+                    })
+            }
+            super::WidgetOwner::Sidebar(_) => {
+                shell.visible_sidebar_panels().any(|(pid, panel, _)| {
+                    pid == self.plugin
+                        && panel.sections.iter().enumerate().any(|(i, section)| {
+                            !matches!(
+                                shell.plugin_section_toggle(pid, i, section),
+                                Some((_, true))
+                            ) && declares_link(&section.widgets, raw)
+                        })
+                })
+            }
+            super::WidgetOwner::Dock(mount, revision) => {
+                shell.plugins().window().panel_mounts().iter().any(|m| {
+                    m.mount_id == mount
+                        && m.revision == revision
+                        && m.plugin() == self.plugin
+                        && declares_link(&m.widgets, raw)
+                })
+            }
+            // Collection rows expose rich-text links via content::Origin.
+            super::WidgetOwner::Row => false,
+        }
     }
 }
 
@@ -414,8 +468,10 @@ impl WidgetCx<'_> {
         } else {
             loc.pick("提交", "Submit")
         };
+        let painted = draft.map(|d| d.revision);
+        let clicked = editor.clone();
         let button = Button::text(
-            widget_element_id("area-submit", &self.scope, Some(owner)),
+            super::stable_element_id("area-submit", (&self.scope, owner, painted, busy)),
             submit_label,
             ButtonVariant::Primary,
             ButtonSize::Sm,
@@ -425,7 +481,9 @@ impl WidgetCx<'_> {
         .busy(busy)
         .tooltip(tip(loc.pick("提交", "Submit"), Some(shortcut.into())))
         .on_click(model_listener(self.model, move |shell, _, window, cx| {
-            submit(shell, window, cx)
+            if clicked.revision_matches(shell, painted) {
+                submit(shell, window, cx)
+            }
         }));
         let counter = if overflow {
             loc.pick("输入过长，未插入", "Input too large to insert")
@@ -436,6 +494,15 @@ impl WidgetCx<'_> {
         let mut actions = hstack(4.).flex_wrap().min_w_0();
         if let Some(draft) = draft.filter(|_| count != 0) {
             let revision = draft.revision;
+            let copy = editor.clone();
+            actions = actions.child(crate::ui::kit::copy::CopyButton::new(
+                widget_element_id("area-copy", &self.scope, Some(&revision.to_string())),
+                loc.pick("复制草稿", "Copy draft"),
+                loc,
+                t,
+                self.model,
+                move |shell, cx| copy.copy_draft(shell, revision, cx),
+            ));
             let editor = editor.clone();
             actions = actions.child(
                 Button::text(
@@ -765,40 +832,41 @@ impl WidgetCx<'_> {
         let t = self.t;
         let mono = ThemeFonts::of(self.cx).mono;
         let copy_url = url.clone();
-        let target = url::Url::parse(&url)
-            .ok()
-            .filter(|target| matches!(target.scheme(), "https" | "http") && target.has_host());
-        let host_label = target
-            .as_ref()
-            .map(|target| target[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
-            .unwrap_or_default();
+        let target = web_link(&url);
         let display = target.as_ref().map_or_else(
             || url.clone(),
             |target| target[url::Position::BeforeHost..].to_owned(),
         );
-        let can_open = !host_label.is_empty();
-        let confirm_key = format!("open-link:{}:{url}", self.scope);
-        let confirming = can_open && self.model.read(self.cx).is_confirming(&confirm_key);
-        let open_lbl = if confirming {
-            format!("{} {host_label}", loc.pick("确认打开", "Confirm Open"))
-        } else {
-            button_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(loc.pick("用浏览器打开", "Open in browser"))
-                .to_string()
+        let open_lbl = button_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(loc.pick("用浏览器打开", "Open in browser"))
+            .to_owned();
+        let open = |target: url::Url, destination: OpenIn| {
+            let source = self.target.clone();
+            let raw = url.clone();
+            model_listener(self.model, move |this, _: &gpui::ClickEvent, _, cx| {
+                let guard = source.clone();
+                let expected = raw.clone();
+                this.confirm_plugin_link(
+                    &source.plugin,
+                    target.clone(),
+                    destination,
+                    move |shell| guard.link_current(shell, &expected),
+                    cx,
+                );
+            })
         };
         let link_pill = |kind: &'static str,
                          text: gpui::SharedString,
-                         icon_path: Option<gpui::SharedString>,
-                         accent| {
+                         icon_path: Option<gpui::SharedString>| {
             icon_pill_button(
                 widget_element_id(kind, &self.scope, None),
                 text,
                 PillButtonStyle {
                     icon_path,
-                    accent,
+                    accent: false,
                     color: None,
                     disabled: false,
                     tooltip: None,
@@ -809,68 +877,39 @@ impl WidgetCx<'_> {
                 loc,
             )
         };
-        let open_url = target
-            .as_ref()
-            .map_or_else(|| url.clone(), ToString::to_string);
-        let open_host = host_label;
-        let open_btn = can_open.then(|| {
-            let open_tip = open_lbl.clone();
+        let open_btn = target.clone().map(|target| {
+            let hint = format!(
+                "{} {}",
+                loc.pick("用浏览器打开", "Open in browser"),
+                link_host(&target)
+            );
             link_pill(
                 "pl-lnk-open",
                 open_lbl.into(),
                 Some(crate::assets::icon_path(Icon::Link)),
-                confirming,
             )
-            .tooltip(tip(open_tip, None))
-            .on_click(model_listener(self.model, move |this, _, _, cx| {
-                let loc = this.ui_locale();
-                if this.confirm_destructive(confirm_key.clone(), cx) {
-                    cx.open_url(&open_url);
-                    let msg = match loc {
-                        UiLocale::ZhHans => format!("已在浏览器打开 {open_host}"),
-                        UiLocale::En => format!("Opened {open_host} in browser"),
-                    };
-                    this.show_toast(msg, cx);
-                }
-            }))
+            .tooltip(tip(hint, None))
+            .on_click(open(target, OpenIn::Browser))
         });
-        // Only a physical host-owned button can launch the WebKit window.
-        // Keep external browser and copy actions available on all platforms.
         let actions = hstack(6.).w_full().flex_wrap();
         let actions = if let Some(open_web_window) = crate::platform::WEB_WINDOW
             && let Some(target) = target
             && target.scheme() == "https"
             && target.domain().is_some()
             && target.port().is_none()
-            && target.username().is_empty()
-            && target.password().is_none()
         {
-            let domain = target.host_str().unwrap_or_default().to_owned();
-            let key = format!("web-window:{}:{target}", self.scope);
-            let active = self.model.read(self.cx).is_confirming(&key);
-            let title = if active {
-                format!("{} {domain}", loc.pick("确认打开", "Confirm"))
-            } else {
-                loc.pick("在 Iris 内打开", "Open in Iris").to_owned()
-            };
             actions.child(
-                link_pill("pl-lnk-embedded", title.into(), None, active).on_click(model_listener(
-                    self.model,
-                    move |this, _, _, cx| {
-                        if this.confirm_destructive(key.clone(), cx) {
-                            open_web_window(&target);
-                        } else {
-                            let label = this
-                                .ui_locale()
-                                .pick("再次点击以在 Iris 内打开", "Click again to open in Iris");
-                            this.show_toast(format!("{label} https://{domain}"), cx);
-                        }
-                    },
-                )),
+                link_pill(
+                    "pl-lnk-embedded",
+                    loc.pick("在 Iris 内打开", "Open in Iris").into(),
+                    None,
+                )
+                .on_click(open(target, OpenIn::Iris(open_web_window))),
             )
         } else {
             actions
         };
+        let source = self.target.clone();
         let copy_btn = Button::compact_icon(
             widget_element_id("pl-lnk-copy", &self.scope, None),
             Icon::Link,
@@ -878,6 +917,9 @@ impl WidgetCx<'_> {
         )
         .tooltip(tip(loc.pick("复制链接", "Copy link"), None))
         .on_click(model_listener(self.model, move |this, _, _, cx| {
+            if !source.link_current(this, &copy_url) {
+                return;
+            }
             let loc = this.ui_locale();
             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
             this.show_toast(feedback::link_copied(loc), cx);
@@ -895,13 +937,6 @@ impl WidgetCx<'_> {
                 ),
             )
             .child(actions.children(open_btn).child(copy_btn))
-            .when(confirming, |v| {
-                v.child(text_label(
-                    loc.pick("再点一次就离开 Iris", "Click again to leave Iris"),
-                    t.text_xs,
-                    t.text_dim,
-                ))
-            })
             .into_any_element()
     }
 }
@@ -914,6 +949,18 @@ mod tests {
     use gpui::{Bounds, point, px, size};
 
     use super::{ActiveSliderDrag, slider_value_at_x};
+
+    #[test]
+    fn republished_link_must_still_target_the_exact_url() {
+        let links = [iris_api::Widget::Link {
+            label: "https://elsewhere.example".into(),
+            url: "https://example.org/a?q=1".into(),
+            button_text: None,
+        }];
+        assert!(super::declares_link(&links, "https://example.org/a?q=1"));
+        assert!(!super::declares_link(&links, "https://example.org/a?q=2"));
+        assert!(!super::declares_link(&links, "https://elsewhere.example"));
+    }
 
     #[test]
     fn slider_value_at_x_snaps_clamps_and_rejects_degenerate_bounds() {
