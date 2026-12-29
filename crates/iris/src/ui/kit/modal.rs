@@ -10,9 +10,9 @@ use std::cell::Cell;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use gpui::Bounds;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Rgba, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Rgba, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::super::WindowShell;
@@ -41,6 +41,9 @@ pub(in crate::ui) struct ModalFooterSpec<V> {
     pub(in crate::ui) submit_label: SharedString,
     pub(in crate::ui) submit_key: Option<u64>,
     pub(in crate::ui) submit_busy: bool,
+    pub(in crate::ui) submit_disabled_reason: Option<SharedString>,
+    pub(in crate::ui) cancel_hint: Option<SharedString>,
+    pub(in crate::ui) submit_hint: Option<SharedString>,
     pub(in crate::ui) submit_danger: bool,
     pub(in crate::ui) secondary_buttons: Vec<AnyElement>,
     pub(in crate::ui) on_submit: ModalCallback<V>,
@@ -61,6 +64,8 @@ pub(in crate::ui) struct ModalShellSpec<V> {
     pub(in crate::ui) fixed_height: Option<f32>,
     pub(in crate::ui) max_height: f32,
     pub(in crate::ui) raw_body: bool,
+    /// Use a single padded surface for a short title, form and action row.
+    pub(in crate::ui) plain: bool,
     pub(in crate::ui) accent_border: bool,
     session_id: ElementId,
     pub(in crate::ui) body_scroll_handle: Option<ScrollHandle>,
@@ -96,6 +101,7 @@ impl<V> ModalShellSpec<V> {
             fixed_height: None,
             max_height,
             raw_body: false,
+            plain: false,
             accent_border: false,
             session_id: (id_prefix, 0usize).into(),
             body_scroll_handle: None,
@@ -108,6 +114,9 @@ impl<V> ModalShellSpec<V> {
                 submit_label: submit_label.into(),
                 submit_key: None,
                 submit_busy: false,
+                submit_disabled_reason: None,
+                cancel_hint: None,
+                submit_hint: None,
                 submit_danger: false,
                 secondary_buttons: Vec::new(),
                 on_submit,
@@ -240,14 +249,43 @@ fn modal_root(
     let click = |action: ModalCallback<WindowShell>| {
         model_listener(entity, move |this, _, window, cx| action(this, window, cx))
     };
-    let close_btn = Button::icon((spec.id_prefix, 2usize), Icon::Close, t)
-        .tooltip(tip_in(
-            t,
-            ActiveLocale::of(cx).pick("关闭", "Close"),
-            Some("Esc".into()),
-        ))
-        .on_click(click(cancel.clone()));
-    let header = panel_header(spec.title, spec.header_hint, Some(close_btn), t, cx);
+    let title = spec.title.clone();
+    let close_btn = spec.footer.is_none().then(|| {
+        let label = ActiveLocale::of(cx).pick("关闭", "Close");
+        Button::icon((spec.id_prefix, 2usize), Icon::Close, t)
+            .aria_label(label)
+            .tooltip(tip_in(t, label, Some("Esc".into())))
+            .on_click(click(cancel.clone()))
+    });
+    let inset = if spec.plain { px(20.) } else { px(14.) };
+    let header = if spec.plain {
+        div()
+            .w_full()
+            .flex_none()
+            .px(inset)
+            .pt(inset)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                ellipsis_text(spec.title)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(t.text_lg)
+                    .text_color(t.text),
+            )
+            .when_some(spec.header_hint, |d, hint| {
+                d.child(
+                    ellipsis_text(hint)
+                        .text_size(t.text_sm)
+                        .text_color(t.text_dim),
+                )
+            })
+            .children(close_btn)
+    } else {
+        panel_header(spec.title, spec.header_hint, close_btn, t, cx)
+    };
 
     let error_banner = spec.error.filter(|msg| !msg.trim().is_empty()).map(|msg| {
         div()
@@ -299,7 +337,9 @@ fn modal_root(
             ButtonVariant::Primary
         };
         // An earlier press cannot confirm a different operation or a new dialog.
-        let submit_id = super::stable_element_id("modal-submit", (f.submit_key, f.submit_busy));
+        let disabled = f.submit_disabled_reason.is_some();
+        let submit_id =
+            super::stable_element_id("modal-submit", (f.submit_key, f.submit_busy, disabled));
         let submit_btn_builder = Button::text(
             submit_id,
             f.submit_label.clone(),
@@ -307,23 +347,34 @@ fn modal_root(
             ButtonSize::Md,
             t,
         )
+        .aria_label(f.submit_label.clone())
+        .disabled(disabled)
+        .when_some(f.submit_disabled_reason.or(f.submit_hint), |btn, hint| {
+            btn.tooltip(tip_in(t, hint, None))
+        })
         .busy_with_tip(f.submit_busy, f.submit_label);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let submit_btn_builder = submit_btn_builder.when_some(f.submit_probe, |btn, probe| {
             btn.relative()
                 .child(footer_probe(probe, move |bounds| ModalSubmitState {
                     bounds,
-                    enabled: !f.submit_busy,
+                    enabled: !f.submit_busy && !disabled,
                 }))
         });
         let submit_el = submit_btn_builder.on_click(click(f.on_submit));
         let cancel_btn_builder = Button::text(
             (spec.id_prefix, 4usize),
-            f.cancel_label,
+            f.cancel_label.clone(),
             ButtonVariant::Secondary,
             ButtonSize::Md,
             t,
-        );
+        )
+        .aria_label(f.cancel_label.clone())
+        .tooltip(tip_in(
+            t,
+            f.cancel_hint.unwrap_or(f.cancel_label),
+            Some("Esc".into()),
+        ));
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let cancel_btn_builder = cancel_btn_builder.when_some(f.cancel_probe, |btn, probe| {
             btn.relative()
@@ -333,17 +384,20 @@ fn modal_root(
         div()
             .w_full()
             .min_h(px(44.))
-            .py(px(8.))
             .flex_none()
-            .px(px(14.))
+            .px(inset)
+            .when(spec.plain, |d| d.pt(px(4.)).pb(inset))
+            .when(!spec.plain, |d| {
+                d.py(px(8.))
+                    .bg(t.window_bg)
+                    .border_t_1()
+                    .border_color(t.line)
+            })
             .flex()
             .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.))
-            .bg(t.window_bg)
-            .border_t_1()
-            .border_color(t.line)
             .children(f.secondary_buttons)
             .child(cancel_el)
             .child(submit_el)
@@ -367,15 +421,19 @@ fn modal_root(
         match spec.body_children {
             // Tracked forms reveal individual fields by index.
             Some(children) if scroll.is_some() => wrap
-                .px(px(14.))
+                .px(inset)
                 .pt(px(14.))
                 .gap(px(spec.body_gap))
                 .children(children.into_iter().map(|child| item().child(child)))
                 .child(div().w_full().h(px(14.)).flex_none()),
-            Some(children) => {
-                wrap.child(item().p(px(14.)).gap(px(spec.body_gap)).children(children))
-            }
-            None => wrap.child(item().p(px(14.)).child(spec.body)),
+            Some(children) => wrap.child(
+                item()
+                    .px(inset)
+                    .py(px(14.))
+                    .gap(px(spec.body_gap))
+                    .children(children),
+            ),
+            None => wrap.child(item().px(inset).py(px(14.)).child(spec.body)),
         }
     };
 
@@ -402,6 +460,8 @@ fn modal_root(
         .child(
             div()
                 .id((spec.id_prefix, 1usize))
+                .role(gpui::Role::Dialog)
+                .aria_label(title)
                 .w(px(spec.width))
                 .max_w(gpui::relative(1.))
                 .when_some(spec.fixed_height, |d, h| d.h(px(h)))

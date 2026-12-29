@@ -734,6 +734,9 @@ impl PluginController {
                 out
             }
             Notice::Review(review) => {
+                if let Some(out) = self.finish_dialog_review(review.id, None) {
+                    return out;
+                }
                 let expected = self.take_review_dependency(review.id);
                 if let Some(dep) = &expected {
                     let version = iris_api::ApiVersion::parse(&review.manifest.version);
@@ -1434,6 +1437,9 @@ impl PluginController {
         // even if its ID happens to match another review in this window.
         let matched_source = match (plugin.as_deref(), request) {
             (None, Some(id)) => {
+                if let Some(out) = self.finish_dialog_review(id, Some(code)) {
+                    return out;
+                }
                 self.take_review_dependency(id);
                 (out.domain.consent_changed, out.domain.modal_changed) =
                     self.consent.on_request_error(

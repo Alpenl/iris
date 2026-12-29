@@ -1,11 +1,15 @@
 use std::time::Instant;
 
-use super::super::{WindowShell, views::model_listener};
+use super::super::{
+    WindowShell,
+    state::{BuiltinDialog, dialog_keys},
+    views::model_listener,
+};
 use crate::theme::ThemeTokens;
-use crate::ui::kit::{form::chip_button, text_label, vstack};
+use crate::ui::kit::{Button, form::chip_button, hstack, stable_element_id, text_label, vstack};
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, div, px,
 };
 use iris_app::OpenUrlOutcome;
 
@@ -62,58 +66,100 @@ pub(in crate::ui) fn render_source_filters(
         }))
 }
 
+fn selected_resolver<'a>(selected: &'a str, resolvers: &[(String, String)]) -> &'a str {
+    if !resolvers.is_empty()
+        && (selected == "direct" || resolvers.iter().any(|(id, _)| id == selected))
+    {
+        selected
+    } else {
+        "auto"
+    }
+}
+
 pub(in crate::ui) fn render_url_resolver_choice(
     model: &Entity<WindowShell>,
     cx: &App,
-) -> impl IntoElement {
+) -> Option<AnyElement> {
     let m = model.read(cx);
+    let mut choices = m.plugins().window().url_resolvers(None);
+    if choices.is_empty() {
+        return None;
+    }
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
-    let mut choices = vec![
-        (
-            "auto".to_owned(),
-            loc.pick("自动匹配解析插件", "Auto-match Resolver Plugin")
-                .to_owned(),
-        ),
+    let selected = selected_resolver(m.form_value(dialog_keys::URL_RESOLVER), &choices);
+    choices.insert(0, ("auto".into(), loc.pick("自动", "Auto").into()));
+    choices.insert(
+        1,
         (
             "direct".into(),
-            loc.pick("直接播放媒体地址", "Play Media URL Directly")
-                .into(),
+            loc.pick("直接播放", "Play Directly").into(),
         ),
-    ];
-    choices.extend(m.plugins().window().url_resolvers(None));
-    let selected = m.form_value("url-resolver");
-    let active_id = choices
-        .iter()
-        .find(|(id, _)| id == selected)
-        .map(|(id, _)| id.as_str())
-        .unwrap_or("auto")
-        .to_owned();
-    vstack(4.)
-        .child(text_label(
-            loc.pick("打开方式", "Open With"),
-            t.text_sm,
-            t.text_muted,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .children(choices.into_iter().enumerate().map(|(i, (id, label))| {
-                    let active = id == active_id;
-                    chip_button(("url-resolver-choice", i), label, active, t).on_click(
-                        model_listener(model, move |this, _, _, cx| {
-                            this.set_form_value("url-resolver", &id);
-                            this.overlays.dialog_error = None;
-                            this.notify_ui(cx);
-                        }),
-                    )
-                })),
-        )
+    );
+    // Resolver names and IDs are dynamic. A press must follow the plugin
+    // across catalog reordering, never its former index in the row.
+    let options = hstack(0.)
+        .max_w_full()
+        .flex_wrap()
+        .border_1()
+        .border_color(t.line_strong)
+        .rounded(t.radius_md)
+        .overflow_hidden()
+        .bg(t.window_bg)
+        .children(choices.into_iter().map(|(id, label)| {
+            Button::surface(
+                stable_element_id("url-resolver-choice", &id),
+                Some(StyleRefinement::default().bg(t.hover)),
+                None,
+                t,
+            )
+            .selected(id == selected)
+            .aria_label(label.clone())
+            .max_w_full()
+            .min_h(t.control_h_sm)
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .text_size(t.text_sm)
+            .text_color(if id == selected { t.text } else { t.text_dim })
+            .child(label)
+            .stop_mouse_down(MouseButton::Left)
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                if !matches!(this.overlays.dialog, Some(BuiltinDialog::OpenUrl))
+                    || this.overlays.dialog_in_settings != this.is_settings_window(w)
+                    || this.form_value(dialog_keys::URL_RESOLVER) == id
+                    || selected_resolver(&id, &this.plugins().window().url_resolvers(None)) != id
+                {
+                    return;
+                }
+                this.set_form_value(dialog_keys::URL_RESOLVER, &id);
+                this.overlays.dialog_error = None;
+                this.notify_ui(cx);
+            }))
+        }));
+    Some(
+        hstack(8.)
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .child(text_label(
+                loc.pick("打开方式", "Open With"),
+                t.text_md,
+                t.text_muted,
+            ))
+            .child(options)
+            .into_any_element(),
+    )
 }
 
 impl WindowShell {
+    pub(in crate::ui) fn url_dialog_resolver(&self) -> &str {
+        selected_resolver(
+            self.form_value(dialog_keys::URL_RESOLVER),
+            &self.plugins().window().url_resolvers(None),
+        )
+    }
+
     pub(in crate::ui) fn open_user_url(
         &mut self,
         url: &str,
@@ -137,5 +183,24 @@ impl WindowShell {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selected_resolver;
+
+    #[test]
+    fn hidden_or_removed_resolver_is_never_submitted() {
+        let choices = [("example.video".to_owned(), "Video".to_owned())];
+        assert_eq!(selected_resolver("direct", &[]), "auto");
+        assert_eq!(selected_resolver("example.video", &[]), "auto");
+        assert_eq!(selected_resolver("missing", &choices), "auto");
+        assert_eq!(selected_resolver("auto", &choices), "auto");
+        assert_eq!(selected_resolver("direct", &choices), "direct");
+        assert_eq!(
+            selected_resolver("example.video", &choices),
+            "example.video"
+        );
     }
 }

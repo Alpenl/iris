@@ -46,49 +46,35 @@ l10n! {
         switch_preset_action => ("切换预设…", "Switch Preset…");
 
         // ── Save / Edit dialogs ───────────────────────────────────────────────────────
-        save_dialog_title => ("保存为新预设", "Save as New Preset");
-        save_dialog_submit => ("保存预设", "Save Preset");
-        edit_dialog_title => ("编辑预设信息", "Edit Preset");
-        edit_dialog_submit => ("保存修改", "Save Changes");
-        name_label => ("预设名称", "Preset Name");
-        name_placeholder => ("例如：夜间追番、外语精听、双屏审片", "e.g. Night Cinema, Language Study");
-        desc_label => ("简短说明（可选）", "Description (optional)");
-        desc_placeholder => ("记录此预设的适用场景", "Notes about when to use this preset");
-        scope_heading => ("要保存到此预设的内容", "Include in This Preset");
-        scope_layout_label => ("界面与布局（主题、窗口与控制栏、缩放、侧栏、窗口置顶、OSD）", "Appearance & Layout (theme, window & controls, UI scale, sidebar, pin, OSD)");
+        save_dialog_submit => ("保存", "Save");
+        name_label => ("名字", "Name");
+        name_placeholder => ("起个名字，比如夜间追番", "Name your preset, e.g. Movie Night");
+        desc_placeholder => ("说明（可选）", "Description (optional)");
+        scope_layout_label => ("界面和布局", "Appearance and layout");
     }
 }
 
+l10n_fmt!(edit_dialog_title(name: &str) => ("编辑「{name}」", "Edit “{name}”"));
+
 pub(in crate::ui) fn scope_window_size_label(loc: UiLocale, size: Option<(f32, f32)>) -> String {
-    match (loc, size) {
-        (UiLocale::ZhHans, Some((w, h))) => {
-            format!(
-                "同时记住当前窗口尺寸（{}×{}）",
-                w.round() as i32,
-                h.round() as i32
-            )
-        }
-        (UiLocale::ZhHans, None) => "同时记住当前窗口尺寸".to_owned(),
-        (UiLocale::En, Some((w, h))) => format!(
-            "Also remember current window size ({}×{})",
-            w.round() as i32,
-            h.round() as i32
-        ),
-        (UiLocale::En, None) => "Also remember current window size".to_owned(),
+    let label = loc.pick("窗口大小", "Window size");
+    match size {
+        Some((w, h)) => format!("{label} {:.0}×{:.0}", w.round(), h.round()),
+        None => label.to_owned(),
     }
 }
 
 l10n! {
     pub(in crate::ui), {
-        scope_playback_label => ("播放、字幕与音频偏好（步长、播完行为、字幕样式、音效）", "Playback, Subtitle & Audio preferences (seek step, EOF, subtitles, EQ)");
-        scope_plugins_label => ("插件启用 / 禁用状态", "Enabled / disabled plugin states");
-        scope_empty_error => ("请至少勾选一项要保存的预设维度", "Select at least one category to include in this preset");
+        scope_playback_label => ("播放、字幕和声音", "Playback, subtitles and audio");
+        scope_plugins_label => ("开着哪些插件", "Enabled plugins");
+        scope_empty_error => ("至少选一项要保存的内容", "Choose at least one item to save");
         name_empty_error => ("请输入预设名称", "Enter a preset name");
-        name_too_long_error => ("预设名称不能超过 64 字节（约 21 个中文字符）", "Preset name cannot exceed 64 UTF-8 bytes");
-        desc_too_long_error => ("预设说明不能超过 160 字节", "Preset description cannot exceed 160 UTF-8 bytes");
-        text_control_error => ("名称或说明包含不允许的控制字符", "Name or description contains disallowed control characters");
-        write_blocked_error => ("presets.json 处于损坏保护锁定状态，无法保存修改", "presets.json is write-protected due to a parse failure; changes cannot be saved");
-        save_preset_failed_error => ("保存预设失败（可能已达自定义预设数量上限或磁盘写入失败）", "Failed to save preset (custom preset limit reached or disk write error)");
+        name_too_long_error => ("名字太长了，最多 64 字节（约 21 个汉字）", "Use up to 64 UTF-8 bytes for the name");
+        desc_too_long_error => ("说明太长了，最多 160 字节", "Use up to 160 UTF-8 bytes for the description");
+        text_control_error => ("名字或说明里有不支持的字符", "The name or description contains unsupported characters");
+        write_blocked_error => ("预设文件读不出来，修好之前不能保存", "Iris can’t read the presets file. Repair it before saving.");
+        save_preset_failed_error => ("没存上，检查预设数量和磁盘空间后再试", "Couldn’t save. Check the preset limit and free disk space, then try again.");
 
         // ── Settings -> Appearance -> Presets ─────────────────────────────────────────
         settings_heading => ("工作区预设与插件模式", "Workspace Presets & Plugin Modes");
