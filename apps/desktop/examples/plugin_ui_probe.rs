@@ -27,7 +27,7 @@ mod native {
     use std::{
         cell::Cell,
         io::{Read, Write},
-        rc::Rc,
+        rc::{Rc, Weak},
         time::{Duration, Instant},
     };
 
@@ -41,6 +41,7 @@ mod native {
     #[derive(Clone, Copy)]
     enum Delay {
         Revoke,
+        Regrant,
         Remount,
     }
 
@@ -64,6 +65,7 @@ mod native {
                     let delay = match mode {
                         [] => None,
                         [s] if s == "revoke" => Some(Delay::Revoke),
+                        [s] if s == "regrant" => Some(Delay::Regrant),
                         [s] if s == "remount" => Some(Delay::Remount),
                         _ => return Err("unexpected reply test"),
                     };
@@ -102,14 +104,22 @@ mod native {
         }
     }
 
+    // A live button can lose and regain permission without a new focus ID.
+    // Keep the original authorization with both the action and its JS reply.
+    #[derive(Clone)]
+    struct Activation {
+        source: WeakFocusHandle,
+        grant: Weak<()>,
+    }
+
     struct Workspace {
         sample: Sample,
         root: FocusHandle,
         close: FocusHandle,
         restore: FocusHandle,
         mounted: Option<FocusHandle>,
-        granted: bool,
-        pending: Option<WeakFocusHandle>,
+        grant: Option<Rc<()>>,
+        pending: Option<Activation>,
         signal: Option<async_channel::Sender<()>>,
         activating: bool,
         bookmarks: usize,
@@ -118,17 +128,36 @@ mod native {
     }
 
     impl Workspace {
-        fn remount(&mut self, cx: &mut Context<Self>) {
-            self.mounted = Some(cx.focus_handle().tab_stop(true));
-            self.granted = true;
-            if let Some(retired) = self.pending.take() {
-                self.bookmark(&retired);
-            }
+        fn revoke(&mut self, cx: &mut Context<Self>) {
+            self.grant = None;
             cx.notify();
         }
 
-        fn is_current(&self, source: &WeakFocusHandle) -> bool {
-            self.mounted.as_ref().is_some_and(|live| source == live)
+        fn authorize(&mut self, cx: &mut Context<Self>) {
+            self.grant = Some(Rc::new(()));
+            cx.notify();
+        }
+
+        fn remount(&mut self, cx: &mut Context<Self>) {
+            self.mounted = Some(cx.focus_handle().tab_stop(true));
+            self.authorize(cx);
+            if let Some(retired) = self.pending.take() {
+                self.bookmark(&retired);
+            }
+        }
+
+        fn is_mounted(&self, action: &Activation) -> bool {
+            self.mounted
+                .as_ref()
+                .is_some_and(|live| &action.source == live)
+        }
+
+        fn is_current(&self, action: &Activation) -> bool {
+            self.is_mounted(action)
+                && self
+                    .grant
+                    .as_ref()
+                    .is_some_and(|live| action.grant.ptr_eq(&Rc::downgrade(live)))
         }
 
         fn mark_focused(&self, window: &Window) -> bool {
@@ -139,23 +168,22 @@ mod native {
 
         // Only the experiment driver has the JS fixture. One focused key
         // asks it to activate. Never execute a script or wait on the UI thread.
-        fn press(&mut self, source: &WeakFocusHandle, cx: &mut Context<Self>) {
+        fn press(&mut self, action: &Activation, cx: &mut Context<Self>) {
             if self.activating {
                 eprintln!("plugin-ui failed: duplicate activation");
                 return;
             }
-            if self.granted
-                && self.is_current(source)
+            if self.is_current(action)
                 && let Some(entry) = self.sample.script.take()
             {
                 self.activating = true;
-                let origin = source.clone();
+                let origin = action.clone();
                 let signal = self.signal.take();
                 let response = cx.background_executor().spawn(async move {
                     println!("plugin-ui: activate {entry}");
                     std::io::stdout().flush()?;
                     let mut input = std::io::stdin().lock();
-                    // In the two late-reply runs the driver confirms JS has
+                    // In the late-reply runs the driver confirms JS has
                     // finished, but keeps the command until the UI is ready.
                     if let Some(signal) = signal {
                         let mut marker = [0];
@@ -182,19 +210,19 @@ mod native {
                 })
                 .detach();
             } else {
-                self.bookmark(source);
+                self.bookmark(action);
             }
         }
 
         // A reply can outlive the original control. Never resolve an in-flight
         // operation by the reusable layout identifier alone.
-        fn bookmark(&mut self, source: &WeakFocusHandle) {
-            if !self.is_current(source) {
-                self.expired += 1;
-            } else if !self.granted {
+        fn bookmark(&mut self, action: &Activation) {
+            if self.grant.is_none() && self.is_mounted(action) {
                 self.denied += 1;
+            } else if !self.is_current(action) {
+                self.expired += 1;
             } else {
-                self.pending.get_or_insert_with(|| source.clone());
+                self.pending.get_or_insert_with(|| action.clone());
                 self.bookmarks += 1;
             }
         }
@@ -236,16 +264,20 @@ mod native {
                         ("mark", self.sample.label.clone(), mark)
                     }
                 };
-                let source = focus.downgrade();
+                let action = Activation {
+                    source: focus.downgrade(),
+                    grant: self.grant.as_ref().map(Rc::downgrade).unwrap_or_default(),
+                };
                 let button =
                     command_button(id, label.clone(), focus, cx, move |view, window, cx| {
                         match slot {
                             Slot::Close => window.remove_window(),
                             Slot::Restore => {
                                 view.mounted = None;
+                                view.grant = None;
                                 window.focus(&view.root, cx);
                             }
-                            Slot::Mark => view.press(&source, cx),
+                            Slot::Mark => view.press(&action, cx),
                         }
                         cx.notify();
                     });
@@ -275,7 +307,9 @@ mod native {
         Default,
         Reopened,
         Retired,
+        Regrant,
         Late,
+        PressFresh,
         Fresh,
     }
 
@@ -352,14 +386,19 @@ mod native {
                     if self.waiting.try_recv().is_err() {
                         return Ok(Some(Keyboard));
                     }
-                    if !view.granted || !view.mark_focused(window) {
+                    if view.grant.is_none() || !view.mark_focused(window) {
                         return Err("script started without permission or focus");
                     }
                     let delay = view.sample.delay.ok_or("unexpected pending reply")?;
-                    self.root.update(cx, |view, _| view.granted = false);
+                    if matches!(delay, Delay::Regrant) {
+                        self.previous =
+                            Some(ax::button(window, "mark")?.ok_or("AX button missing")?);
+                    }
+                    self.root.update(cx, Workspace::revoke);
                     println!("plugin-ui: revoked");
                     match delay {
                         Delay::Revoke => Late,
+                        Delay::Regrant => Regrant,
                         Delay::Remount => {
                             ax::send_key("shift-tab", window, cx)?;
                             Return
@@ -378,7 +417,7 @@ mod native {
                 Assistive if view.bookmarks == 1 => Assistive,
                 Assistive if view.bookmarks == 2 => {
                     println!("plugin-ui: assistive");
-                    self.root.update(cx, |view, _| view.granted = false);
+                    self.root.update(cx, Workspace::revoke);
                     ax::send_key("enter", window, cx)?;
                     Denied
                 }
@@ -409,7 +448,7 @@ mod native {
                 Reopened
                     if matches!(view.sample.delay, Some(Delay::Remount))
                         && view.activating
-                        && view.granted
+                        && view.grant.is_some()
                         && (view.bookmarks, view.expired, view.denied) == (0, 0, 0) =>
                 {
                     println!("plugin-ui: remounted");
@@ -431,20 +470,45 @@ mod native {
                     println!("plugin-ui: retired");
                     return Ok(None);
                 }
+                Regrant if view.activating && view.grant.is_none() && view.mark_focused(window) => {
+                    self.root.update(cx, Workspace::authorize);
+                    println!("plugin-ui: regranted");
+                    Late
+                }
                 Late if view.activating => Late,
                 Late if view.bookmarks != 0 => return Err("late reply changed the live view"),
                 Late if view.mounted.is_some() => {
-                    match (view.sample.delay, view.granted, view.denied, view.expired) {
+                    match (
+                        view.sample.delay,
+                        view.grant.is_some(),
+                        view.denied,
+                        view.expired,
+                    ) {
                         (Some(Delay::Revoke), false, 1, 0) => {
                             println!("plugin-ui: reply denied");
-                            self.root.update(cx, |view, _| view.granted = true);
+                            self.root.update(cx, Workspace::authorize);
                         }
-                        (Some(Delay::Remount), true, 0, 1) => {
+                        (Some(Delay::Remount | Delay::Regrant), true, 0, 1) => {
                             println!("plugin-ui: reply expired");
                         }
                         _ => return Err("wrong late reply verdict"),
                     }
-                    if !ax::press(window, "mark")? {
+                    PressFresh
+                }
+                // Let the current grant reach the rendered action. On same-view
+                // reauthorization, the original AX button must still work.
+                PressFresh if view.grant.is_some() && view.bookmarks == 0 => {
+                    let accepted = if matches!(view.sample.delay, Some(Delay::Regrant)) {
+                        view.mark_focused(window)
+                            && self
+                                .previous
+                                .take()
+                                .ok_or("missing original AX button")?
+                                .perform_press()
+                    } else {
+                        ax::press(window, "mark")?
+                    };
+                    if !accepted {
                         return Err("live button is inert after late reply");
                     }
                     Fresh
@@ -488,7 +552,7 @@ mod native {
                         close: cx.focus_handle().tab_stop(true),
                         restore: cx.focus_handle().tab_stop(true),
                         mounted: Some(cx.focus_handle().tab_stop(true)),
-                        granted: true,
+                        grant: Some(Rc::new(())),
                         pending: None,
                         activating: false,
                         bookmarks: 0,

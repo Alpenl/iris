@@ -4,18 +4,21 @@ The checked-in file was made with FFmpeg 9.1, libx264 and FLAC. Encoders may
 change their output bytes. Never overwrite the reviewed fixture from a test.
 """
 from array import array
+from decimal import Decimal
 from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 CLIP = Path(__file__).with_name("timeline.mkv")
 
 
-def run(*args):
-    return subprocess.check_output(list(map(str, args)), stdin=subprocess.DEVNULL, timeout=25)
+def run(*args, source=None):
+    stdin = {"stdin": subprocess.DEVNULL} if source is None else {"input": source}
+    return subprocess.check_output(list(map(str, args)), timeout=25, **stdin)
 
 
 def make_pair(root):
@@ -57,43 +60,135 @@ def make_pair(root):
         yield output
 
 
+class Cue(NamedTuple):
+    start_ms: int
+    end_ms: int
+    tag: int
+
+
+class Transcript(NamedTuple):
+    revision: str
+    track: int
+    cues: tuple[Cue, ...]
+
+
+def transcribe(revision, markers):
+    """Recognize only this fixture's pulses, not speech. Each covers [PTS, PTS + 50 ms)."""
+    track = None
+    cues = []
+    for start, peak in markers:
+        identity, tag = divmod(peak, 1000)
+        if identity not in (1, 2) or track not in (None, identity):
+            raise ValueError("ambiguous audio track")
+        track = identity
+        if start < 0 or (cues and start < cues[-1].end_ms):
+            raise ValueError("invalid marker time")
+        end = start + 50
+        if cues and start == cues[-1].end_ms and tag == cues[-1].tag:
+            start = cues.pop().start_ms
+        cues.append(Cue(start, end, tag))
+    if track is None:
+        raise ValueError("missing audio markers")
+    return Transcript(revision, track, tuple(cues))
+
+
+def srt(transcript):
+    def timestamp(ms):
+        seconds, millis = divmod(ms, 1000)
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+    return "".join(
+        f"{index}\n{timestamp(start)} --> {timestamp(end)}\nTAG-{tag}\n\n"
+        for index, (start, end, tag) in enumerate(transcript.cues, 1)
+    ).encode("ascii")
+
+
+def export_srt(destination, transcript):
+    # Keep a partial export private. Linking the complete file also refuses
+    # an existing destination created while the writer was stalled.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as home:
+        staged = Path(home) / "captions.srt"
+        with staged.open("xb") as stream:
+            remaining = memoryview(srt(transcript))
+            while remaining:
+                written = stream.write(remaining)
+                if written is None or not 0 < written <= len(remaining):
+                    raise OSError("stalled subtitle export")
+                remaining = remaining[written:]
+        destination.hardlink_to(staged)
+
+
 def verify(path):
-    info = json.loads(run("ffprobe", "-v", "error", "-of", "json", "-show_entries",
-                          "format=start_time:stream=time_base,codec_type:stream_tags=title:"
-                          "frame=best_effort_timestamp,stream_index,nb_samples", "-show_frames", path))
-    if float(info["format"]["start_time"]) != 1.5 or any(s["time_base"] != "1/1000" for s in info["streams"]):
+    # Metadata, both audio decodes and the subtitle must describe one input
+    # even if the file at this path is replaced between subprocesses.
+    source = path.read_bytes()
+    revision = sha256(source).hexdigest()
+    media = ["-protocol_whitelist", "pipe", "-f", "matroska", "-i", "pipe:0"]
+    info = json.loads(run("ffprobe", "-v", "error", "-of", "json", "-show_frames", "-show_entries",
+                          "format=start_time:stream=time_base,codec_type,sample_rate,channels:stream_tags=title:"
+                          "frame=best_effort_timestamp,stream_index,nb_samples", *media, source=source))
+    origin_ms = Decimal(info["format"]["start_time"]) * 1000
+    if origin_ms != 1500 or any(s["time_base"] != "1/1000" for s in info["streams"]):
         raise ValueError("wrong time origin or units")
-    audio = [s["tags"]["title"] for s in info["streams"] if s["codec_type"] == "audio"]
-    if audio != ["same", "same"]:
-        raise ValueError("labels must be ambiguous")
+    if [s["codec_type"] for s in info["streams"]] != ["video", "audio", "audio", "subtitle"]:
+        raise ValueError("expected video, two audio streams and one subtitle")
+    for audio in info["streams"][1:3]:
+        if (audio.get("tags", {}).get("title"), audio["sample_rate"], audio["channels"]) != ("same", "16000", 1):
+            raise ValueError("expected identically labelled mono 16 kHz audio")
 
     def timestamps(index):
-        return [int(f["best_effort_timestamp"]) - 1500 for f in info["frames"] if f.get("stream_index") == index]
+        frames = [f for f in info["frames"] if f.get("stream_index") == index]
+        if index != 0 and any(f.get("nb_samples") != 800 for f in frames):
+            raise ValueError("expected 50 ms audio frames")
+        return [int(f["best_effort_timestamp"]) - int(origin_ms) for f in frames]
 
     video = [*range(0, 1000, 50), *range(1000, 2000, 100), *range(3000, 4000, 50),
              *range(4000, 5000, 100), *range(5000, 6000, 50)]
     if timestamps(0) != video:
         raise ValueError("video schedule differs from the expected 80 frames")
     pts = [*range(0, 2000, 50), *range(3000, 6000, 50)]
-    markers = []
-    for track in (1, 2):
-        raw = run("ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", f"0:{track}", "-f", "s16le", "-")
-        if timestamps(track) != pts or len(raw) != 160000:
+    decoder = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", *media]
+    embedded = run(*decoder, "-map", "0:s:0", "-c:s", "copy", "-f", "srt", "-", source=source)
+    expected = tuple((start, start + 500, start // 1000) for start in (250, 1250, 3250, 4250, 5250))
+    tracks = {}
+    for index in (1, 2):
+        times = timestamps(index)
+        raw = run(*decoder, "-map", f"0:{index}", "-f", "s16le", "-", source=source)
+        if times != pts or len(raw) != 160000:
             raise ValueError("audio must have the same gap as video")
         samples = array("h", raw)
         if sys.byteorder != "little":
             samples.byteswap()
-        markers.append([(t, samples[i * 800]) for i, t in enumerate(pts) if samples[i * 800]])
-    return markers
+        markers = []
+        for i, start in enumerate(times):
+            frame = samples[i * 800:(i + 1) * 800]
+            if frame[0] != -frame[1] or any(frame[2:]):
+                raise ValueError("unexpected audio pulse")
+            if frame[0]:
+                markers.append((start, frame[0]))
+        result = transcribe(revision, markers)
+        if result.track in tracks:
+            raise ValueError("duplicate audio track")
+        if result.cues != expected:
+            raise ValueError("decoded audio markers differ from the expected schedule")
+        if srt(result) != embedded.replace(b"\r\n", b"\n"):
+            raise ValueError("embedded subtitle differs from the decoded audio")
+        tracks[result.track] = result
+    return tracks
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="iris-timeline-") as temp:
         original, swapped = make_pair(Path(temp))
-        expected = [[(t, base + t // 1000) for start in (250, 1250, 3250, 4250, 5250)
-                     for t in range(start, start + 500, 50)] for base in (1000, 2000)]
-        if verify(CLIP) != expected or verify(original) != expected or verify(swapped) != expected[::-1]:
-            raise SystemExit("decoded audio markers did not follow their source")
-        print("Verified both track orders, the 1.5 s origin, VFR and the 1 s gap")
-        print("checked in", sha256(CLIP.read_bytes()).hexdigest())
-        print("recreated ", sha256(original.read_bytes()).hexdigest())
+        for path, order in [(CLIP, (1, 2)), (original, (1, 2)), (swapped, (2, 1))]:
+            tracks = verify(path)
+            if tuple(tracks) != order:
+                raise SystemExit("decoded audio markers did not follow their source")
+            output = Path(temp) / f"{path.stem}.srt"
+            export_srt(output, tracks[1])
+            if output.read_bytes() != (Path(temp) / "time.srt").read_bytes():
+                raise SystemExit("exported subtitles differ from the original schedule")
+            print(path.name, tracks[1].revision)
+        print("Verified both track orders, the 1.5 s origin, VFR, the 1 s gap and subtitle exports")

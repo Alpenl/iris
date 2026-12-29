@@ -15,7 +15,11 @@ else:
     from run_evidence import parse_evidence_json
 
 SAMPLES = Path(__file__).resolve().parents[1] / "tests/probes/plugin_ui"
-DELAY_STEPS = {"revoke": ["revoked"], "remount": ["revoked", "restored", "remounted"]}
+DELAY_STEPS = {
+    "revoke": ["revoked"],
+    "regrant": ["revoked", "regranted"],
+    "remount": ["revoked", "restored", "remounted"],
+}
 
 
 def validate_panel(panel: dict) -> dict:
@@ -211,10 +215,10 @@ def run(binary: Path) -> None:
         raise RuntimeError("unnamed button was accepted")
     print("Compiled JSX, missing name rejected")
     native(binary, panel, command)
-    for delay in ("revoke", "remount"):
+    for delay in DELAY_STEPS:
         print(f"Withholding a key-triggered JS reply until {delay}")
         native(binary, panel, command, delay=delay)
-    print("Verified config and JSX buttons, one successful JS command and two rejected late replies")
+    print("Verified config and JSX buttons, one successful JS command and three rejected late replies")
 
 
 if __name__ == "__main__":

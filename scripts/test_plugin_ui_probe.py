@@ -26,6 +26,7 @@ def select_after_write(readers, _writers, _exceptions, timeout):
 
 REQUEST = ["layout", "tab", "activate probe.mark"]
 REVOKED = ["revoked"]
+REGRANTED = ["revoked", "regranted"]
 REMOUNTED = ["revoked", "restored", "remounted"]
 
 
@@ -118,7 +119,7 @@ class PluginUiTests(unittest.TestCase):
             activate.assert_not_called()
 
     def test_driver_holds_actual_reply_until_native_transition(self):
-        for delay, gates in (("revoke", REVOKED), ("remount", REMOUNTED)):
+        for delay, gates in (("revoke", REVOKED), ("regrant", REGRANTED), ("remount", REMOUNTED)):
             child = Mock()
             child.poll.return_value = None
             request = transcript(REQUEST).encode()
@@ -138,23 +139,29 @@ class PluginUiTests(unittest.TestCase):
                 self.assertEqual(probe.request(child, "probe.mark", delay=delay), (request + ready, b"bookmark.add"))
                 child.stdin.write.assert_called_once_with(b"!")
 
-    def test_no_reply_release_when_remount_is_incomplete(self):
-        for gates in ([], REVOKED, ["remounted"], ["revoked", "remounted"], ["revoked", "restored"]):
+    def test_no_reply_release_when_regrant_or_remount_is_incomplete(self):
+        for delay, gates in (("regrant", []), ("regrant", REVOKED), ("regrant", ["regranted"]),
+                             ("regrant", REMOUNTED), ("regrant", ["revoked", "revoked", "regranted"]),
+                             ("remount", []), ("remount", REVOKED), ("remount", ["remounted"]),
+                             ("remount", ["revoked", "remounted"]), ("remount", ["revoked", "restored"]),
+                             ("remount", REGRANTED)):
             child = Mock()
             child.poll.return_value = None
             chunks = [transcript(REQUEST).encode(), transcript(gates).encode(), b""]
-            with self.subTest(gates=gates), patch.object(probe.select, "select", side_effect=select_after_write), \
+            with self.subTest(delay=delay, gates=gates), patch.object(probe.select, "select", side_effect=select_after_write), \
                     patch.object(probe.os, "read", side_effect=chunks), \
                     patch.object(probe, "activate", return_value="bookmark.add"):
                 with self.assertRaises(RuntimeError):
-                    probe.request(child, "probe.mark", delay="remount")
+                    probe.request(child, "probe.mark", delay=delay)
                 child.stdin.write.assert_called_once_with(b"!")
 
     def test_late_reply_evidence_requires_correct_rejection_and_live_button(self):
-        for delay, gates, reason in (("revoke", REVOKED, "reply denied"), ("remount", REMOUNTED, "reply expired")):
+        for delay, gates, reason in (("revoke", REVOKED, "reply denied"), ("regrant", REGRANTED, "reply expired"),
+                                     ("remount", REMOUNTED, "reply expired")):
             expected = REQUEST + gates + [reason, "fresh", "closed"]
             probe.validate_native(0, transcript(expected), scripted=True, delay=delay)
             invalid = [expected[:i] + expected[i + 1:] for i in range(len(expected))]
+            invalid += [expected[:i] + [step] + expected[i:] for i, step in enumerate(expected)]
             invalid += [REQUEST + gates + [wrong, "fresh", "closed"]
                         for wrong in ("keyboard", "reply denied", "reply expired") if wrong != reason]
             invalid.append(REQUEST + [reason] + gates + ["fresh", "closed"])
@@ -162,7 +169,7 @@ class PluginUiTests(unittest.TestCase):
                 with self.subTest(delay=delay, events=events), self.assertRaises(RuntimeError):
                     probe.validate_native(0, transcript(events), scripted=True, delay=delay)
 
-    def test_run_requires_configuration_live_and_both_late_cases(self):
+    def test_run_requires_configuration_live_and_all_late_cases(self):
         binary = probe.SAMPLES / "plugin.json"
         with patch.object(probe.sys, "platform", "darwin"), patch.object(probe, "native") as native, \
                 patch.object(probe, "jsx", side_effect=[EXPECTED, ValueError("missing accessible name")]), \
@@ -170,7 +177,8 @@ class PluginUiTests(unittest.TestCase):
             probe.run(binary)
         self.assertEqual(native.call_args_list, [
             call(binary, EXPECTED), call(binary, EXPECTED, "probe.mark"),
-            call(binary, EXPECTED, "probe.mark", delay="revoke"), call(binary, EXPECTED, "probe.mark", delay="remount"),
+            call(binary, EXPECTED, "probe.mark", delay="revoke"), call(binary, EXPECTED, "probe.mark", delay="regrant"),
+            call(binary, EXPECTED, "probe.mark", delay="remount"),
         ])
 
     def test_only_complete_native_evidence_counts(self):
