@@ -5232,7 +5232,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             ("release-compile.yml", compile_wf, "iris-unsigned-${{ inputs.target }}"),
             ("release-package.yml", package_wf, "Iris-${{ inputs.version }}-${{ inputs.target }}-${{ inputs.mode }}"),
             ("release-package.yml", package_wf, "notary-diagnostics-${{ inputs.target }}"),
-            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-sdk-${{ inputs.target }}"),
+            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-sdk-${{ inputs.target }}${{ inputs.force_source_build && format('-attempt-{0}', github.run_attempt) || '' }}"),
             ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-failure-${{ inputs.target }}"),
             ("official-plugins-build.yml", (root / ".github/workflows/official-plugins-build.yml").read_text(encoding="utf-8"), "official-plugins-linux-amd64"),
             ("check.yml", check_wf, "verified-official-plugins"),
@@ -5240,6 +5240,11 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         ):
             assert_upload_overwrite(wf_name, wf_text, artifact_name)
 
+        candidate_wf = (root / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8")
+        self.assertIn("force_source_build: true", job_block(candidate_wf, "media"))
+        stage = job_block(candidate_wf, "candidate")
+        self.assertIn("pattern: media-sdk-*-attempt-${{ github.run_attempt }}", stage)
+        self.assertIn("media-sdk-${target}-attempt-${GITHUB_RUN_ATTEMPT}/media-sdk.tar.gz", stage)
         # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, require official-plugins before signing, and scope signing secrets by OS.
         self.assertIn("runner: macos-15-intel", job_block(workflow, "media-macos-x86_64"))
         win_pkg = job_block(workflow, "package-windows-x86_64")
