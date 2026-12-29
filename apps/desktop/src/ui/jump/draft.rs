@@ -24,6 +24,26 @@ fn byte_at(text: &str, units: usize) -> usize {
     text.len()
 }
 
+// An edit may join characters on either side of the insertion point. Use the
+// resulting line's boundaries, expanding a selection and moving a lone caret
+// to the end of the joined grapheme. Keep the direction of a backward selection.
+pub(super) fn grapheme_selection(text: &str, anchor: usize, caret: usize) -> (usize, usize) {
+    let snap = |offset, other| {
+        for (start, grapheme) in text.grapheme_indices(true) {
+            let end = start + grapheme.len();
+            if offset < end {
+                return if offset == start || offset < other {
+                    start
+                } else {
+                    end
+                };
+            }
+        }
+        text.len()
+    };
+    (snap(anchor, caret), snap(caret, anchor))
+}
+
 impl Draft {
     pub fn selection(&self) -> Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
@@ -40,8 +60,20 @@ impl Draft {
     }
 
     pub fn set_selection(&mut self, range: Range<usize>) {
-        self.anchor = range.start;
-        self.caret = range.end;
+        // The IME can select a portion of a grapheme while composing.
+        (self.anchor, self.caret) = if self.mark.is_some() {
+            (range.start, range.end)
+        } else {
+            grapheme_selection(&self.text, range.start, range.end)
+        };
+    }
+
+    pub fn unmark(&mut self) -> bool {
+        if self.mark.take().is_none() {
+            return false;
+        }
+        self.set_selection(self.anchor..self.caret);
+        true
     }
 
     pub fn edit(
@@ -58,6 +90,7 @@ impl Draft {
         // Reject the entire paste. A truncated timestamp can be valid but wrong.
         if text.len() > 64 - (self.text.len() - target.len())
             || iris_base::text::has_control_or_bidi(text)
+            || text.contains(['\u{2028}', '\u{2029}'])
         {
             self.error = Some("请使用单行时间，最多 64 字节");
             return;
@@ -128,6 +161,47 @@ mod tests {
         assert_eq!(input.text, "123");
         assert_eq!(input.selection(), 2..2);
         assert_eq!(input.mark, None);
+    }
+
+    #[test]
+    fn a_single_line_edit_rejects_unicode_breaks_without_replacing_the_selection() {
+        let mut draft = Draft::default();
+        draft.edit(None, "02", false, None);
+        draft.set_selection(0..2);
+        for text in ["8\u{2028}", "\u{2029}8", "0\u{2028}8", "8\u{2029}"] {
+            draft.edit(None, text, false, None);
+            assert_eq!(draft.text, "02");
+            assert_eq!(draft.selection(), 0..2);
+            assert!(draft.error.is_some());
+        }
+    }
+
+    #[test]
+    fn an_edit_can_join_the_following_grapheme_without_splitting_it_on_backspace() {
+        let mut draft = Draft::default();
+        draft.edit(None, "\u{301}8", false, None);
+        draft.set_selection(0..0);
+        draft.edit(None, "e", false, None);
+        assert_eq!(draft.selection(), 3..3);
+        draft.navigate(false, true, false);
+        draft.edit(None, "", false, None);
+        assert_eq!(draft.text, "8");
+    }
+
+    #[test]
+    fn only_marked_text_keeps_a_partial_grapheme_selection() {
+        let mut draft = Draft::default();
+        draft.edit(None, "e\u{301}8", true, Some(1..2));
+        assert_eq!(draft.units(draft.selection()), 1..2);
+        assert!(draft.unmark());
+        assert_eq!(draft.selection(), 0..3);
+        assert!(!draft.unmark());
+        draft.set_selection(draft.bytes(1..2));
+        assert_eq!(draft.selection(), 0..3);
+        draft.set_selection(draft.bytes(0..1));
+        assert_eq!(draft.selection(), 0..3);
+        draft.set_selection(draft.bytes(1..1));
+        assert_eq!(draft.selection(), 3..3);
     }
 
     #[test]

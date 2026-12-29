@@ -1,4 +1,4 @@
-use super::draft::Draft;
+use super::draft::{Draft, grapheme_selection};
 use crate::ui::{ACCENT, LINE, SECONDARY, TEXT};
 use accesskit::{
     Action as AccessibilityAction, ActionData, Node, NodeId, TextPosition, TextSelection,
@@ -145,6 +145,7 @@ impl TimeField {
 // AccessKit needs a text run even for an empty, single-line edit. Its positions
 // count selectable characters, not the UTF-16 offsets used by the input method.
 fn text_run(text: String, id: NodeId, anchor: usize, caret: usize) -> (Node, TextSelection) {
+    let (anchor, caret) = grapheme_selection(&text, anchor, caret);
     let at = |i| TextPosition {
         node: id,
         character_index: text[..i].graphemes(true).count(),
@@ -346,7 +347,7 @@ impl EntityInputHandler for TimeField {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft.mark.take().is_some() {
+        if self.draft.unmark() {
             self.change(window, cx);
         }
     }
@@ -413,14 +414,33 @@ mod tests {
         assert!(!set_text(&mut draft, Some(&value)));
         assert_eq!(draft.text, "时间");
         assert_eq!(draft.mark, Some(0..6));
-        draft.mark = None;
+        assert!(draft.unmark());
         assert!(!set_text(&mut draft, Some(&ActionData::NumericValue(6.))));
         assert!(set_text(&mut draft, Some(&value)));
         assert_eq!(draft.text, "00:06");
-        for bad in ["8\n0".to_string(), "7".repeat(65)] {
+        for bad in [
+            "8\n0".to_string(),
+            "\u{2028}8".to_string(),
+            "8\u{2029}".to_string(),
+            "7".repeat(65),
+        ] {
             assert!(set_text(&mut draft, Some(&ActionData::Value(bad.into()))));
             assert!(draft.error.is_some());
             assert_eq!(draft.text, "00:06");
+        }
+    }
+
+    #[test]
+    fn a_partial_composition_selection_exposes_a_whole_grapheme_in_either_direction() {
+        for (anchor, caret, expected) in [(1, 3, (0, 1)), (3, 1, (1, 0)), (1, 1, (1, 1))] {
+            let (_, selection) = text_run("e\u{301}8".into(), NodeId(10), anchor, caret);
+            assert_eq!(
+                (
+                    selection.anchor.character_index,
+                    selection.focus.character_index
+                ),
+                expected
+            );
         }
     }
 
