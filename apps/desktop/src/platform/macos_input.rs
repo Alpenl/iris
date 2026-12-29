@@ -158,3 +158,71 @@ fn apply(view: StrongPtr, step: Step) -> Result<(), &'static str> {
         Ok(())
     })
 }
+
+pub(crate) fn text_is(window: &Window, expected: &str) -> Result<bool, &'static str> {
+    // SAFETY: The AXTextField and its NSString value are borrowed for this main-thread call.
+    super::macos_probe::with_control(
+        window,
+        "seek-field",
+        "AXTextField",
+        Some("跳转时间"),
+        |control| unsafe {
+            let value: *mut Object = msg_send![control, accessibilityValue];
+            Ok(super::macos_probe::matches_text(value, |s| s == expected))
+        },
+    )
+}
+
+pub(crate) enum Slider {
+    Set(f64),
+    Progress(u8),
+}
+
+pub(crate) fn slider(
+    window: &Window,
+    id: &str,
+    label: &str,
+    operation: Slider,
+) -> Result<bool, &'static str> {
+    // SAFETY: The slider and its NSNumber values are used synchronously on the AppKit thread.
+    super::macos_probe::with_control(window, id, "AXSlider", Some(label), |control| unsafe {
+        if let Slider::Progress(percent) = operation {
+            let value: *mut Object = msg_send![control, accessibilityValue];
+            let low: *mut Object = msg_send![control, accessibilityMinValue];
+            let high: *mut Object = msg_send![control, accessibilityMaxValue];
+            let number = |obj: *mut Object| -> Result<f64, &'static str> {
+                if obj.is_null() {
+                    return Err("missing AX slider value");
+                }
+                let numeric: BOOL = msg_send![obj, isKindOfClass:class!(NSNumber)];
+                if numeric == NO {
+                    return Err("missing AX slider number");
+                }
+                let number: f64 = msg_send![obj, doubleValue];
+                if !number.is_finite() {
+                    return Err("non-finite AX slider number");
+                }
+                Ok(number)
+            };
+            let (value, low, high) = (number(value)?, number(low)?, number(high)?);
+            if high <= low
+                || ((value - low) * 100. / (high - low) - f64::from(percent)).abs() > 0.0001
+            {
+                return Err("incorrect AX slider progress");
+            }
+        }
+        if let Slider::Set(target) = operation {
+            if !target.is_finite() {
+                return Err("expected a numeric slider request");
+            }
+            let allowed: BOOL =
+                msg_send![control, isAccessibilitySelectorAllowed:sel!(setAccessibilityValue:)];
+            if allowed == NO {
+                return Err("AX slider is not adjustable");
+            }
+            let number: *mut Object = msg_send![class!(NSNumber), numberWithDouble:target];
+            let _: () = msg_send![control, setAccessibilityValue:number];
+        }
+        Ok(true)
+    })
+}

@@ -16,6 +16,8 @@ iris-media = { path = "../../crates/iris-media" }
 tempfile = "3.27"
 async-channel = "2"
 gpui.workspace = true
+# GPUI exposes the action kind, its callback payload comes from AccessKit.
+accesskit = "=0.24.1"
 futures.workspace = true
 image.workspace = true
 unicode-segmentation = "1.14"

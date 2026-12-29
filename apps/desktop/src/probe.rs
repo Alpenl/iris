@@ -7,6 +7,7 @@ use crate::{
 use futures::FutureExt;
 use gpui::{App, Entity, Window, px, size};
 use iris_app::{Action, Phase};
+use macos_input::Slider;
 use macos_probe::send_key;
 use std::{
     path::PathBuf,
@@ -51,6 +52,7 @@ enum Stage {
     Pausing,
     Paused(Duration, Instant),
     Volume,
+    Seek,
     Audio(Duration),
     AudioStatus,
     Overlay,
@@ -91,13 +93,11 @@ impl Probe {
                         let _ = view.update_in(cx, |view, window, _| {
                             if view.player.phase() == Phase::Closed
                                 && !view.video.has_frame()
-                                && macos_probe::query(
+                                && macos_probe::named(
                                     window,
                                     "media-status",
                                     "AXGroup",
-                                    false,
                                     Some("正在等待媒体资源释放，完成后将自动关闭"),
-                                    None,
                                 )
                                 .is_ok_and(|found| found)
                             {
@@ -228,12 +228,24 @@ impl Probe {
                     return Err("pause moved or was invoked twice");
                 }
                 println!("iris-probe: paused once");
-                self.root
-                    .update(cx, |view, cx| view.perform(Action::Volume(37), cx));
+                if !macos_input::slider(window, "volume", "音量", Slider::Set(37.))? {
+                    return Err("native volume slider unavailable");
+                }
                 self.stage = Stage::Volume;
             }
             Stage::Volume if state.volume == 37 => {
-                println!("iris-probe: volume 37");
+                println!("iris-probe: AX volume 37");
+                if !macos_input::slider(window, "position", "播放进度", Slider::Set(1.5))? {
+                    return Err("native position slider unavailable");
+                }
+                self.stage = Stage::Seek;
+            }
+            Stage::Seek
+                if state.position.abs_diff(Duration::from_millis(1500))
+                    <= Duration::from_millis(45)
+                    && phase == Phase::Paused =>
+            {
+                println!("iris-probe: AX position 1.5");
                 if !state.audio.is_some_and(|a| a.ordinal == 1 && a.count == 2)
                     || state.speed_percent != 100
                 {
@@ -258,25 +270,17 @@ impl Probe {
                 self.stage = Stage::AudioStatus;
             }
             Stage::AudioStatus => {
-                if !macos_probe::query(
-                    window,
-                    "audio-track",
-                    "AXGroup",
-                    false,
-                    Some("音轨 2/2"),
-                    None,
-                )? || !macos_probe::query(
-                    window,
-                    "playback-rate",
-                    "AXGroup",
-                    false,
-                    Some("播放速度 1.10×"),
-                    None,
-                )? {
+                if !macos_probe::named(window, "audio-track", "AXGroup", Some("音轨 2/2"))?
+                    || !macos_probe::named(
+                        window,
+                        "playback-rate",
+                        "AXGroup",
+                        Some("播放速度 1.10×"),
+                    )?
+                {
                     return Err("missing native transport status");
                 }
-                if !macos_probe::query(window, "volume", "AXSlider", false, Some("音量"), Some(37))?
-                {
+                if !macos_input::slider(window, "volume", "音量", Slider::Progress(37))? {
                     return Err("native volume missing");
                 }
                 println!("iris-probe: audio 2/2 speed 110 seek +5");
@@ -320,12 +324,18 @@ impl Probe {
                 if !focus.is_focused(window) || phase != Phase::Paused || view.toggles != 1 {
                     return Err("input focus or playback changed");
                 }
+                if version > 0
+                    && !macos_input::text_is(window, if version == 3 { "00:06" } else { "时间" })?
+                {
+                    window.refresh();
+                    return Ok(false);
+                }
                 let step = match version {
                     0 => macos_input::Step::Mark,
                     1 => macos_input::Step::Commit,
                     2 => macos_input::Step::Replace,
                     _ => {
-                        println!("iris-probe: native composition committed");
+                        println!("iris-probe: native composition committed and AX text verified");
                         send_key("enter", window, cx)?;
                         self.stage = Stage::Blue;
                         return Ok(false);
@@ -427,14 +437,8 @@ impl Probe {
             }
             Stage::ReplayButton if macos_probe::inspect(window, "transport", Some("重新播放"))? =>
             {
-                if !macos_probe::query(
-                    window,
-                    "position",
-                    "AXSlider",
-                    false,
-                    Some("播放进度"),
-                    Some(100),
-                )? {
+                if !macos_input::slider(window, "position", "播放进度", Slider::Progress(100))?
+                {
                     return Err("native position missing");
                 }
                 println!("iris-probe: ended progress 100");

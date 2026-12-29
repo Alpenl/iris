@@ -18,8 +18,8 @@ class VideoProbeTests(unittest.TestCase):
     def test_evidence_is_ordered_complete_and_checks_real_colors_and_teardown(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = "orientation 2 253 0 253 244 0"
-        rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "volume 37",
-                "audio 2/2 speed 110 seek +5", "overlay 16 17 19", "native composition committed", "blue 2 0 255",
+        rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "AX volume 37", "AX position 1.5",
+                "audio 2/2 speed 110 seek +5", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
                 marker, "speed reset", "keyboard resumed once", "cancel restored focus",
                 "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
                 "output iosurface", "delayed release", "shutdown finished"]
@@ -51,7 +51,8 @@ class VideoProbeTests(unittest.TestCase):
                               (marker, "orientation 253 244 0 2 253 0"), (marker, "orientation 2 256 0 253 244 0"),
                               ("audio 2/2 speed 110 seek +5", "audio 1/2 speed 110 seek +5"),
                               ("ended progress 100", "ended progress 79"), ("AX replayed once", "AX replayed twice"),
-                              ("reopened 253 46 0", "reopened 2 0 255"), ("volume 37", "volume 100"), ("paused once", "paused twice")]:
+                              ("reopened 253 46 0", "reopened 2 0 255"), ("AX volume 37", "volume 37"),
+                              ("AX position 1.5", "AX position 8"), ("paused once", "paused twice")]:
             with self.subTest(after=after), self.assertRaises(RuntimeError):
                 probe_video.validate(0, good.replace(before, after), "", root)
         for code, diagnostics in [(101, ""), (0, "iris-probe failed: mismatch"), (0, "iris-next-dev: cleanup failed")]:

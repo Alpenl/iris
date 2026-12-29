@@ -45,8 +45,8 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
             raise RuntimeError("missing native-to-software recovery")
     elif mode not in ("iosurface", "software") or outputs != ["output " + mode] * 2:
         raise RuntimeError("wrong video backend")
-    expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "volume 37",
-                "audio 2/2 speed 110 seek +5", "overlay", "native composition committed", "blue", "orientation",
+    expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "AX volume 37", "AX position 1.5",
+                "audio 2/2 speed 110 seek +5", "overlay", "native composition committed and AX text verified", "blue", "orientation",
                 "speed reset", "keyboard resumed once", "cancel restored focus",
                 "ended progress 100", "AX replayed once"]
     if mode == "loss":

@@ -27,25 +27,44 @@ pub(crate) fn inspect(
     expected: &str,
     label: Option<&str>,
 ) -> Result<bool, &'static str> {
-    query(window, expected, "AXButton", false, label, None)
+    named(window, expected, "AXButton", label)
 }
 
 /// A true result means AX accepted the press. Verify its effect separately and never retry it.
 pub(crate) fn press(window: &Window, expected: &str) -> Result<bool, &'static str> {
-    query(window, expected, "AXButton", true, None, None)
+    // SAFETY: with_control supplies a retained button on the AppKit thread.
+    with_control(window, expected, "AXButton", None, |button| unsafe {
+        let enabled: BOOL = msg_send![button, isAccessibilityEnabled];
+        if enabled == NO {
+            return Err("AX button disabled");
+        }
+        let accepted: BOOL = msg_send![button, accessibilityPerformPress];
+        if accepted == NO {
+            return Err("AX press rejected");
+        }
+        Ok(true)
+    })
 }
 
 pub(crate) fn input(window: &Window) -> Result<bool, &'static str> {
-    query(window, "seek-field", "AXTextField", false, None, None)
+    named(window, "seek-field", "AXTextField", Some("跳转时间"))
 }
 
-pub(crate) fn query(
+pub(crate) fn named(
+    window: &Window,
+    expected: &str,
+    role: &str,
+    label: Option<&str>,
+) -> Result<bool, &'static str> {
+    with_control(window, expected, role, label, |_| Ok(true))
+}
+
+pub(super) fn with_control(
     window: &Window,
     expected: &str,
     expected_role: &str,
-    activate: bool,
     label: Option<&str>,
-    percent: Option<u8>,
+    check: impl FnOnce(&Object) -> Result<bool, &'static str>,
 ) -> Result<bool, &'static str> {
     if expected.trim().is_empty() || !window.is_a11y_enabled() {
         return Err("AX probe needs a control identifier and an accessible window");
@@ -100,11 +119,11 @@ pub(crate) fn query(
                 }
             }
         }
-        let Some(button) = found else {
+        let Some(control) = found else {
             return Ok(false);
         };
-        let role: *mut Object = msg_send![button, accessibilityRole];
-        let title: *mut Object = msg_send![button, accessibilityTitle];
+        let role: *mut Object = msg_send![control, accessibilityRole];
+        let title: *mut Object = msg_send![control, accessibilityTitle];
         if !matches_text(role, |s| s == expected_role) {
             return Err("incorrect native accessibility role");
         }
@@ -113,56 +132,22 @@ pub(crate) fn query(
         }) {
             return Err("native control missing or unexpected accessible name");
         }
-        if let Some(percent) = percent {
-            if expected_role != "AXSlider" {
-                return Err("expected a slider");
-            }
-            let value: *mut Object = msg_send![button, accessibilityValue];
-            let low: *mut Object = msg_send![button, accessibilityMinValue];
-            let high: *mut Object = msg_send![button, accessibilityMaxValue];
-            let number = |obj: *mut Object| -> Result<f64, &'static str> {
-                if obj.is_null() {
-                    return Err("missing AX slider value");
-                }
-                let numeric: BOOL = msg_send![obj, isKindOfClass:class!(NSNumber)];
-                if numeric == NO {
-                    return Err("missing AX slider number");
-                }
-                let number: f64 = msg_send![obj, doubleValue];
-                if !number.is_finite() {
-                    return Err("non-finite AX slider number");
-                }
-                Ok(number)
-            };
-            let (value, low, high) = (number(value)?, number(low)?, number(high)?);
-            if high <= low
-                || ((value - low) * 100. / (high - low) - f64::from(percent)).abs() > 0.0001
-            {
-                return Err("incorrect AX slider progress");
-            }
-        }
-        if activate {
-            let enabled: BOOL = msg_send![button, isAccessibilityEnabled];
-            if enabled == NO {
-                return Err("AX button disabled");
-            }
-            let accepted: BOOL = msg_send![button, accessibilityPerformPress];
-            if accepted == NO {
-                return Err("AX press rejected");
-            }
-        }
-        Ok(true)
+        check(&*control)
     })
 }
 
-/// The caller supplies a nullable NSString borrowed from an AccessKit node.
-unsafe fn matches_text(value: *mut Object, test: impl FnOnce(&str) -> bool) -> bool {
+/// The caller supplies a nullable object borrowed from an AccessKit node.
+pub(super) unsafe fn matches_text(value: *mut Object, test: impl FnOnce(&str) -> bool) -> bool {
     if value.is_null() {
         return false;
     }
     // SAFETY: The NSString and its UTF-8 buffer live through this synchronous
     // check. Use its exact length so an embedded NUL cannot match an ID prefix.
     unsafe {
+        let string: BOOL = msg_send![value, isKindOfClass:class!(NSString)];
+        if string == NO {
+            return false;
+        }
         let len: usize = msg_send![value, lengthOfBytesUsingEncoding: 4usize]; // NSUTF8StringEncoding
         let bytes: *const std::ffi::c_char = msg_send![value, UTF8String];
         !bytes.is_null()

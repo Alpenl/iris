@@ -2433,6 +2433,7 @@ dependencies = [
 name = "iris"
 version = "0.0.67"
 dependencies = [
+ "accesskit",
  "async-channel",
  "block2 0.6.2",
  "futures",

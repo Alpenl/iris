@@ -838,12 +838,9 @@ IRIS_APP_TREE_ARGS = ["-p", "iris-app", *TREE_OPTIONS]
 IRIS_MEDIA_TREE_ARGS = ["-p", "iris-media", *TREE_OPTIONS]
 
 
-# Official GPUI workspace crates: `gpui`, `gpui-macros`, and `gpui_*` split crates.
-FORBIDDEN_GPUI_TREE_RE = re.compile(r"(?:^|\s)(gpui(?:_[A-Za-z0-9_]+|-macros)?)\s+v[0-9]")
-
-
-def is_forbidden_gpui_crate(name: str) -> bool:
-    return name == "gpui" or name == "gpui-macros" or name.startswith("gpui_")
+# Keep native control trees out of state and playback, including adapters and aliases.
+NATIVE_UI_CRATE = r"(?:(?:gpui|accesskit)(?:_[A-Za-z0-9_-]*)?|gpui-macros)"
+NATIVE_UI_TREE_RE = re.compile(rf"(?:^|\s)({NATIVE_UI_CRATE})\s+v[0-9]")
 
 
 FORBIDDEN_APP_DEPS = {
@@ -881,7 +878,7 @@ def check_workspace_edges(pkgs: dict):
             _require(not deps, "iris-core must remain dependency-free")
         if name in {"iris-app", "iris-base", "iris-updater", "iris-media", "iris-mpv"}:
             forbidden = FORBIDDEN_MEDIA_DEPS if name == "iris-media" else FORBIDDEN_APP_DEPS
-            bad = {d["name"] for d in deps if d["name"] in forbidden or is_forbidden_gpui_crate(d["name"])}
+            bad = {d["name"] for d in deps if d["name"] in forbidden or re.fullmatch(NATIVE_UI_CRATE, d["name"])}
             _require(not bad, f"{name} forbidden backend or UI: {sorted(bad)}")
         for dep in deps:
             if dep["name"] in pkgs:
@@ -891,7 +888,7 @@ def check_workspace_edges(pkgs: dict):
 
 
 def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
-    """Reject GPUI and its split crates, showing the offending branch including build/dev edges."""
+    """Reject GPUI and AccessKit, showing the offending branch including build/dev edges."""
     forbidden = {"iris-media": FORBIDDEN_MEDIA_DEPS, "iris-app": FORBIDDEN_APP_DEPS}[owner]
     path: list[str] = []
     for line in tree_output.splitlines():
@@ -909,7 +906,7 @@ def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
         path[depth:] = [package]
 
         # Keep the actual ban independent of the indentation used for diagnostics.
-        match = FORBIDDEN_GPUI_TREE_RE.search(line)
+        match = NATIVE_UI_TREE_RE.search(line)
         if match or package in forbidden:
             matched_pkg = match.group(1) if match else package
             detail = " -> ".join(path) if package == matched_pkg else line.strip()

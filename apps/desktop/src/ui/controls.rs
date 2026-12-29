@@ -2,6 +2,7 @@ mod command_button;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT};
 use crate::platform::{TITLE_HEIGHT, TITLE_INSET};
+use accesskit::ActionData;
 use command_button::command_button;
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, Orientation, Pixels, Role,
@@ -29,6 +30,25 @@ enum Button {
 enum Slider {
     Time,
     Volume,
+}
+
+impl Slider {
+    fn set_value(self, data: Option<&ActionData>, duration: Duration) -> Option<Action> {
+        let ActionData::NumericValue(value) = *data? else {
+            return None;
+        };
+        if !value.is_finite() {
+            return None;
+        }
+        match self {
+            Self::Volume => Some(Action::Volume(value.clamp(0., 100.).round() as u8)),
+            Self::Time if duration.is_zero() => None,
+            Self::Time => {
+                let time = Duration::try_from_secs_f64(value.max(0.)).unwrap_or(duration);
+                Some(Action::Seek(time.min(duration)))
+            }
+        }
+    }
 }
 
 fn time_label(time: Duration) -> String {
@@ -232,7 +252,12 @@ impl Desktop {
                 let _ = weak.update(cx, |view, cx| view.adjust(slider, up, cx));
             });
         }
-        element
+        let weak = cx.weak_entity();
+        element.on_a11y_action(AccessibleAction::SetValue, move |data, _, cx| {
+            if let Some(action) = slider.set_value(data, duration) {
+                let _ = weak.update(cx, |view, cx| view.perform(action, cx));
+            }
+        })
     }
 
     fn key(&mut self, key: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,6 +524,35 @@ impl Render for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessibility_uses_absolute_seconds_and_percent_with_the_advertised_bounds() {
+        let end = Duration::from_secs(10);
+        let set = |kind: Slider, v| kind.set_value(Some(&ActionData::NumericValue(v)), end);
+        assert_eq!(
+            set(Slider::Time, 1.5),
+            Some(Action::Seek(Duration::from_millis(1500)))
+        );
+        assert_eq!(set(Slider::Time, -1.), Some(Action::Seek(Duration::ZERO)));
+        assert_eq!(set(Slider::Time, f64::MAX), Some(Action::Seek(end)));
+        assert_eq!(set(Slider::Volume, 37.), Some(Action::Volume(37)));
+        assert_eq!(set(Slider::Volume, 36.6), Some(Action::Volume(37)));
+        assert_eq!(set(Slider::Volume, 180.), Some(Action::Volume(100)));
+        for kind in [Slider::Time, Slider::Volume] {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(set(kind, bad), None);
+            }
+            assert_eq!(kind.set_value(None, end), None);
+            assert_eq!(
+                kind.set_value(Some(&ActionData::Value("37".into())), end),
+                None
+            );
+        }
+        assert_eq!(
+            Slider::Time.set_value(Some(&ActionData::NumericValue(1.)), Duration::ZERO),
+            None
+        );
+    }
 
     #[test]
     fn slider_maps_only_the_visible_track_and_time_preserves_hours() {

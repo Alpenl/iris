@@ -77,6 +77,8 @@ class WorkspaceTests(unittest.TestCase):
                               ("iris-updater", "iris-core"), ("iris-core", "serde"),
                               ("iris-media", "gpui_platform_linux"), ("iris-media", "iris-app"),
                               ("iris-mpv", "gpui"), ("iris-media", "rusqlite"),
+                              ("iris-app", "accesskit"), ("iris-media", "accesskit_unix"),
+                              ("iris-base", "gpui_adapter-test"),
                               ("iris-plugin-sdk", "iris-app"), ("iris-base", "iris-api")):
             for kind in (None, "build", "dev"):
                 with self.subTest(owner=owner, target=target, kind=kind), self.assertRaisesRegex(AssertionError, owner):
@@ -88,7 +90,7 @@ class WorkspaceTests(unittest.TestCase):
         bad["iris-app"]["dependencies"][0]["path"] = str(ROOT / "other")
         with self.assertRaisesRegex(AssertionError, "from the workspace"):
             checks.check_workspace_edges(bad)
-        for name in ("gpui", "iris-mpv", "iris-media", "rusqlite", "wasmtime", "reqwest"):
+        for name in ("gpui", "accesskit", "accesskit_windows", "iris-mpv", "iris-media", "rusqlite", "wasmtime", "reqwest"):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, name):
                 checks.check_no_transitive_gpui(f"iris-app v0.0.67\n|-- helper v1\n|   `-- {name} v1\n")
 
@@ -96,7 +98,7 @@ class WorkspaceTests(unittest.TestCase):
         tree = checks.run_cargo_tree(checks.IRIS_MEDIA_TREE_ARGS)
         self.assertIn("iris-mpv v", tree)
         checks.check_no_transitive_gpui(tree, "iris-media")
-        for name in ("iris-app", "gpui_platform_macos", "gpui", "image", "iris-updater", "rusqlite"):
+        for name in ("iris-app", "gpui_platform_macos", "gpui", "accesskit", "accesskit_macos", "image", "iris-updater", "rusqlite"):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, f"iris-media.*{name}"):
                 checks.check_no_transitive_gpui(f"iris-media v1\n|-- helper v1\n|   `-- {name} v1", "iris-media")
 

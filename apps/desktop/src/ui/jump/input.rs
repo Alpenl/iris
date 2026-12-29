@@ -1,11 +1,15 @@
 use super::draft::Draft;
 use crate::ui::{ACCENT, LINE, SECONDARY, TEXT};
+use accesskit::{
+    Action as AccessibilityAction, ActionData, Node, NodeId, TextPosition, TextSelection,
+};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role, ShapedLine, TextRun,
     UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
-use std::ops::Range;
+use std::{cell::Cell, ops::Range, rc::Rc};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) struct TimeField {
     pub focus: FocusHandle,
@@ -138,9 +142,71 @@ impl TimeField {
     }
 }
 
+// AccessKit needs a text run even for an empty, single-line edit. Its positions
+// count selectable characters, not the UTF-16 offsets used by the input method.
+fn text_run(text: String, id: NodeId, anchor: usize, caret: usize) -> (Node, TextSelection) {
+    let at = |i| TextPosition {
+        node: id,
+        character_index: text[..i].graphemes(true).count(),
+    };
+    let selection = TextSelection {
+        anchor: at(anchor),
+        focus: at(caret),
+    };
+    let mut run = Node::new(Role::TextRun);
+    // Draft rejects inputs over 64 bytes, so every grapheme fits in u8.
+    run.set_character_lengths(
+        text.graphemes(true)
+            .map(|g| g.len() as u8)
+            .collect::<Vec<_>>(),
+    );
+    run.set_value(text);
+    (run, selection)
+}
+
+fn set_text(draft: &mut Draft, data: Option<&ActionData>) -> bool {
+    let Some(ActionData::Value(value)) = data else {
+        return false;
+    };
+    if draft.mark.is_some() {
+        return false;
+    }
+    let end = draft.text.encode_utf16().count();
+    draft.edit(Some(0..end), value, false, None);
+    true
+}
+
+fn select_text(draft: &mut Draft, id: NodeId, selection: TextSelection) -> bool {
+    if draft.mark.is_some() {
+        return false;
+    }
+    let offset = |p: TextPosition| {
+        if p.node != id {
+            return None;
+        }
+        draft
+            .text
+            .grapheme_indices(true)
+            .map(|(start, _)| start)
+            .chain([draft.text.len()])
+            .nth(p.character_index)
+    };
+    let (Some(anchor), Some(caret)) = (offset(selection.anchor), offset(selection.focus)) else {
+        return false;
+    };
+    draft.anchor = anchor;
+    draft.caret = caret;
+    true
+}
+
 impl Render for TimeField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = cx.entity();
+        let target = cx.weak_entity();
+        let editor = target.clone();
+        let (text, anchor, caret) = (self.draft.text.clone(), self.draft.anchor, self.draft.caret);
+        let run_id = Rc::new(Cell::new(None));
+        let published = run_id.clone();
         let message = self.draft.error.unwrap_or("示例  01:30、90、45%、+30、-15");
         div()
             .flex()
@@ -152,8 +218,37 @@ impl Render for TimeField {
                     .role(Role::TextInput)
                     .accessibility_id("seek-field")
                     .aria_label("跳转时间")
-                    .aria_value(self.draft.text.clone())
                     .aria_description(message)
+                    .a11y_synthetic_children(move |tree| {
+                        let id = tree.synthetic_node_id("jump-text");
+                        let (run, selection) = text_run(text, id, anchor, caret);
+                        if tree.push_child(id, run) {
+                            tree.parent_node().set_text_selection(selection);
+                            published.set(Some(id));
+                        }
+                    })
+                    .on_a11y_action(
+                        AccessibilityAction::SetTextSelection,
+                        move |data, window, cx| {
+                            if let (Some(id), Some(ActionData::SetTextSelection(s))) =
+                                (run_id.get(), data)
+                            {
+                                let _ = target.update(cx, |field, cx| {
+                                    if select_text(&mut field.draft, id, *s) {
+                                        window.notify_text_selection_changed(&field.focus);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    )
+                    .on_a11y_action(AccessibilityAction::SetValue, move |data, window, cx| {
+                        let _ = editor.update(cx, |field, cx| {
+                            if set_text(&mut field.draft, data) {
+                                field.change(window, cx);
+                            }
+                        });
+                    })
                     .track_focus(&self.focus)
                     .h(px(34.))
                     .px(px(8.))
@@ -303,5 +398,54 @@ impl EntityInputHandler for TimeField {
     ) -> Option<usize> {
         let index = self.index(point)?;
         Some(self.draft.units(0..index).end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessible_edit_uses_the_same_validation_and_respects_composition() {
+        let mut draft = Draft::default();
+        draft.edit(None, "时间", true, None);
+        let value = ActionData::Value("00:06".into());
+        assert!(!set_text(&mut draft, Some(&value)));
+        assert_eq!(draft.text, "时间");
+        assert_eq!(draft.mark, Some(0..6));
+        draft.mark = None;
+        assert!(!set_text(&mut draft, Some(&ActionData::NumericValue(6.))));
+        assert!(set_text(&mut draft, Some(&value)));
+        assert_eq!(draft.text, "00:06");
+        for bad in ["8\n0".to_string(), "7".repeat(65)] {
+            assert!(set_text(&mut draft, Some(&ActionData::Value(bad.into()))));
+            assert!(draft.error.is_some());
+            assert_eq!(draft.text, "00:06");
+        }
+    }
+
+    #[test]
+    fn accessible_selection_preserves_graphemes_and_direction() {
+        let sample = "时e\u{301}👩‍💻";
+        let mut draft = Draft::default();
+        draft.edit(None, sample, false, None);
+        let id = NodeId(10);
+        let (run, mut selection) = text_run(draft.text.clone(), id, sample.len(), 3);
+        assert_eq!(run.value(), Some(sample));
+        assert_eq!(run.character_lengths(), &[3, 3, 11]);
+        assert_eq!(selection.anchor.character_index, 3);
+        assert_eq!(selection.focus.character_index, 1);
+        assert!(select_text(&mut draft, id, selection));
+        assert_eq!((draft.anchor, draft.caret), (sample.len(), 3));
+        assert!(!select_text(&mut draft, NodeId(11), selection));
+        selection.focus.character_index = 4;
+        assert!(!select_text(&mut draft, id, selection));
+        draft.mark = Some(0..3);
+        selection.focus.character_index = 0;
+        assert!(!select_text(&mut draft, id, selection));
+        assert_eq!((draft.anchor, draft.caret), (sample.len(), 3));
+        let (empty, at_zero) = text_run(String::new(), id, 0, 0);
+        assert!(empty.character_lengths().is_empty());
+        assert!(select_text(&mut Draft::default(), id, at_zero));
     }
 }
