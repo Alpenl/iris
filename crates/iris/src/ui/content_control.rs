@@ -499,7 +499,9 @@ mod tests {
         let observe = |content: Content, delta| {
             let item = match content.resolve(content.step(delta), |_, _| true) {
                 Some(Operation::Media(d)) => queue.step(&current, d, true),
-                Some(Operation::Photo(d)) => queue.step_photo(&current, d),
+                Some(Operation::Photo(d)) => queue
+                    .walk_ordered(&current, d, true, None)
+                    .find(|item| item.kind == Kind::Photo && item.uri != current),
                 _ => None,
             };
             item.map(|item| &item.uri)

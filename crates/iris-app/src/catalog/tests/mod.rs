@@ -476,6 +476,53 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
 }
 
 #[test]
+fn queue_photo_walk_preserves_gaps_and_boundaries_before_and_after_indexing() {
+    use iris_core::catalog::{QueueItem, QueueOrder};
+    use iris_core::library::Kind;
+
+    let mut rig = CatalogRig::new("photo-queue-walk");
+    let c = &mut rig.catalog;
+    let uri = |i| MediaUri::Local(PathBuf::from(format!("/q/{i}")));
+    let photo = |i| QueueItem::new(uri(i), "Photo", Kind::Photo);
+    // At 128 entries the direct walk covers eight slots. Check both sides
+    // of the boundary and a long gap that forces reuse of the index.
+    c.queue.extend((0..128).map(|i| match i {
+        0 | 7 | 15 | 24 | 127 => photo(i),
+        _ => QueueItem::new(uri(i), "Clip", Kind::Video),
+    }));
+    for order in [
+        QueueOrder::Sequential,
+        QueueOrder::RepeatAll,
+        QueueOrder::Shuffle,
+    ] {
+        c.queue.set_order_with_seed(order, 764);
+        for i in [0, 7, 15, 24, 127, 999] {
+            for wrap in [false, true] {
+                for dir in [1, -1] {
+                    let expected = c
+                        .queue
+                        .walk_ordered(&uri(i), dir, wrap, None)
+                        .find(|item| item.kind == Kind::Photo && item.uri != uri(i));
+                    assert_eq!(c.queue_photo_step(&uri(i), dir, wrap), expected);
+                }
+            }
+        }
+    }
+    c.queue.set_order(QueueOrder::Sequential);
+    c.queue.select(Some(uri(7)));
+    assert!(c.queue.remove(&uri(7)));
+    assert!(c.queue.push(photo(7)));
+    for _ in 0..2 {
+        assert_eq!(c.queue_photo_step(&uri(7), 1, false).unwrap().uri, uri(15));
+        assert_eq!(c.queue_photo_step(&uri(7), -1, false).unwrap().uri, uri(0));
+        assert_eq!(
+            c.queue_photo_step(&uri(24), 1, false).unwrap().uri,
+            uri(127)
+        );
+    }
+}
+
+#[test]
 fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending_targets() {
     use crate::catalog::StepAction;
     use iris_core::catalog::QueueItem;
@@ -551,7 +598,15 @@ fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending
         .set_queue_order(iris_core::catalog::QueueOrder::Shuffle);
     for current in [&a, &c, &remote] {
         for dir in [-1, 1] {
-            let expected = rig.catalog.queue().step_photo(current, dir).unwrap();
+            let expected = (1..=rig.catalog.queue().len())
+                .find_map(|i| {
+                    let item =
+                        rig.catalog
+                            .queue()
+                            .step_with_order(current, dir * i as isize, true)?;
+                    (item.kind == Kind::Photo && &item.uri != current).then_some(item)
+                })
+                .unwrap();
             assert_eq!(
                 rig.catalog.queue_photo_step(current, dir, true),
                 Some(expected)

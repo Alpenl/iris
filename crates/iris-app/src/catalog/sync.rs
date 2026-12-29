@@ -1264,6 +1264,27 @@ impl CatalogController {
         }
     }
 
+    /// Manual navigation and prefetch use the same borrowed target. Only
+    /// committing an open needs an owned title or a full catalog action.
+    pub(super) fn photo_neighbor(
+        &self,
+        current: &MediaUri,
+        dir: isize,
+        queued: bool,
+    ) -> Option<(&MediaUri, Option<&str>)> {
+        if queued {
+            let next = self.queue_photo_step(current, dir, true)?;
+            return Some((&next.uri, Some(&next.title)));
+        }
+        let len = self.photos_from(0).len();
+        let next = match self.photo_index(current) {
+            Some(pos) if len > 1 => (pos as isize + dir).rem_euclid(len as isize) as usize,
+            Some(_) => return None,
+            None => self.step_from_excluded_photo(current, dir, true)?,
+        };
+        Some((self.photos_from(next).next()?, None))
+    }
+
     /// A photo-only step never consumes a pending queue insertion or changes the user's filter.
     /// Use the in-flight URI for rapid key repeats, which can be ahead of the displayed selection.
     pub(crate) fn photo_step_target(&self, current: &MediaUri, delta: isize) -> Option<StepAction> {
@@ -1271,25 +1292,13 @@ impl CatalogController {
         if dir == 0 {
             return None;
         }
-        if self.navigates_queue(current) {
-            let next = self.queue_photo_step(current, dir, true)?;
+        let queued = self.navigates_queue(current);
+        if queued || current.is_local() || current.is_archive() {
+            let (uri, title) = self.photo_neighbor(current, dir, queued)?;
             return Some(StepAction::OpenMediaUri {
                 replay: None,
-                uri: next.uri.clone(),
-                title: Some(next.title.clone()),
-            });
-        }
-        if current.as_local_path().is_some() || current.is_archive() {
-            let len = self.photos_from(0).len();
-            let next = match self.photo_index(current) {
-                Some(pos) if len > 1 => (pos as isize + dir).rem_euclid(len as isize) as usize,
-                Some(_) => return None,
-                None => self.step_from_excluded_photo(current, dir, true)?,
-            };
-            return Some(StepAction::OpenMediaUri {
-                replay: None,
-                uri: self.photos_from(next).next()?.clone(),
-                title: None,
+                uri: uri.clone(),
+                title: title.map(str::to_owned),
             });
         }
         // Only catalog entries advertise a trustworthy media kind and stream variants.

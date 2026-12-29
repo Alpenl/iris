@@ -156,8 +156,25 @@ impl CatalogController {
         dir: isize,
         wrap: bool,
     ) -> Option<&QueueItem> {
+        let eligible = |item: &QueueItem| item.kind == Kind::Photo && &item.uri != uri;
+        // An unfiltered dense queue usually needs only the adjacent item.
+        // Probe at most the comparison depth of a binary search before paying
+        // to index the whole queue. Reuse a built index until the next edit.
+        if !self.photo_filter.active()
+            && self.cache.queue_photos.borrow().key
+                != Some((self.queue.revision(), self.photo_filter, None))
+        {
+            let mut walk = self.queue.walk_ordered(uri, dir, wrap, None);
+            for _ in 0..(usize::BITS - self.queue.len().leading_zeros()) {
+                let item = walk.next()?;
+                if eligible(item) {
+                    return Some(item);
+                }
+            }
+        }
         self.queue
-            .step_photo_matching(uri, dir, wrap, self.queue_photos().slots.as_deref())
+            .walk_ordered(uri, dir, wrap, self.queue_photos().slots.as_deref())
+            .find(|item| eligible(item))
     }
 
     pub(crate) fn queue_photo_snapshot(&self) -> Arc<Vec<MediaUri>> {

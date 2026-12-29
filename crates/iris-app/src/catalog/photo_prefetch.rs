@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use iris_core::media_uri::MediaUri;
 
-use super::{CatalogController, StepAction};
+use super::CatalogController;
 
 /// Default decoded photo surface cache budget (`150 MiB`).
 pub const DEFAULT_PHOTO_CACHE_BYTES: u64 = 150 * 1024 * 1024;
@@ -134,22 +134,15 @@ impl CatalogController {
         budget_bytes: u64,
         cached: &[CachedPhotoEntry],
     ) -> PhotoPrefetchPlan {
+        let local = selection.filter(|uri| uri.is_local() || uri.is_archive());
+        let queued = local.is_some_and(|uri| self.navigates_queue(uri));
         let neighbor = |delta| {
-            let uri = selection.filter(|u| u.is_local() || u.is_archive())?;
-            match self.photo_step_target(uri, delta)? {
-                StepAction::OpenMediaUri { uri, .. } if uri.is_local() || uri.is_archive() => {
-                    Some(uri)
-                }
-                _ => None,
-            }
+            let (uri, _) = self.photo_neighbor(local?, delta, queued)?;
+            (uri.is_local() || uri.is_archive()).then_some(uri)
         };
         compute_photo_prefetch_plan(
             self.dir_generation(),
-            [
-                visible.or(selection),
-                neighbor(1).as_ref(),
-                neighbor(-1).as_ref(),
-            ],
+            [visible.or(selection), neighbor(1), neighbor(-1)],
             direction,
             budget_bytes,
             cached,

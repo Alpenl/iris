@@ -1282,25 +1282,17 @@ impl PlayQueue {
         }
     }
 
-    /// Find the next or previous distinct photo in one pass through the current order.
-    /// Like manual navigation, this wraps. It does not reshuffle or consume queued entries.
-    pub fn step_photo(&self, current: &MediaUri, delta: isize) -> Option<&QueueItem> {
-        self.step_photo_matching(current, delta, true, None)
-    }
-
-    /// A filter contains ascending slots in this revision's playback order.
-    /// Resolve removal gaps before restricting the search to selected slots.
-    pub fn step_photo_matching(
-        &self,
+    /// Walk this playback order at most once without consuming a shuffle round.
+    /// Resolve the current occurrence or its removal gap before restricting the
+    /// walk to ascending display slots from the same revision.
+    pub fn walk_ordered<'q>(
+        &'q self,
         current: &MediaUri,
         delta: isize,
         wrap: bool,
         slots: Option<&[usize]>,
-    ) -> Option<&QueueItem> {
+    ) -> impl Iterator<Item = &'q QueueItem> {
         let dir = delta.signum();
-        if dir == 0 {
-            return None;
-        }
         let plan = self.shuffle_order();
         let slot = self
             .current_position(current)
@@ -1310,26 +1302,24 @@ impl PlayQueue {
         } else {
             &self.removed
         };
-        let start = resolve_step_slot(self.len(), slot, removed, current, dir, wrap)?;
         let len = slots.map_or(self.len(), <[usize]>::len);
-        let mut pos = match slots {
-            None => start,
-            Some(s) if dir > 0 => step_index(len, s.partition_point(|&i| i < start), 0, wrap)?,
-            Some(s) => step_index(len, s.partition_point(|&i| i <= start), -1, wrap)?,
-        };
-        for _ in 0..len {
-            let slot = slots.map_or(pos, |s| s[pos]);
-            let index = match plan {
-                Some(order) => *order.get(slot)?,
-                None => slot,
-            };
-            let item = self.items.get(index)?;
-            if item.kind == Kind::Photo && &item.uri != current {
-                return Some(item);
-            }
-            pos = step_index(len, pos, dir, wrap)?;
-        }
-        None
+        let first = resolve_step_slot(self.len(), slot, removed, current, dir, wrap)
+            .filter(|_| dir != 0)
+            .and_then(|start| match slots {
+                None => Some(start),
+                Some(s) if dir > 0 => step_index(len, s.partition_point(|&i| i < start), 0, wrap),
+                Some(s) => step_index(len, s.partition_point(|&i| i <= start), -1, wrap),
+            });
+        std::iter::successors(first, move |&i| step_index(len, i, dir, wrap))
+            .take(len)
+            .map_while(move |pos| {
+                let slot = slots.map_or(pos, |s| s[pos]);
+                let index = match plan {
+                    Some(order) => *order.get(slot)?,
+                    None => slot,
+                };
+                self.items.get(index)
+            })
     }
 
     /// Steps relative to `current` honoring [`Self::order`]:
@@ -1609,12 +1599,17 @@ mod tests {
                         })
                     };
                     assert_eq!(
-                        queue.step_photo_matching(current, dir, wrap, Some(&slots)),
+                        queue
+                            .walk_ordered(current, dir, wrap, Some(&slots))
+                            .find(|item| &item.uri != current),
                         walk(true)
                     );
-                    if wrap {
-                        assert_eq!(queue.step_photo(current, dir), walk(false));
-                    }
+                    assert_eq!(
+                        queue
+                            .walk_ordered(current, dir, wrap, None)
+                            .find(|item| item.kind == Kind::Photo && &item.uri != current),
+                        walk(false)
+                    );
                 }
             }
         };
@@ -1624,7 +1619,7 @@ mod tests {
             QueueOrder::Shuffle,
         ] {
             let mut queue = PlayQueue::new();
-            assert!(queue.step_photo(&uri(0), 1).is_none());
+            assert!(queue.walk_ordered(&uri(0), 1, true, None).next().is_none());
             queue.extend((0..17).map(|n| {
                 let kind = if n % 4 == 0 { Kind::Photo } else { Kind::Video };
                 QueueItem::new(uri(n), format!("Item {n}"), kind)
@@ -1638,14 +1633,21 @@ mod tests {
                     check(q, &item.uri);
                 }
                 assert_eq!(q, &before);
-                assert!(q.step_photo(&uri(4), 0).is_none());
+                assert!(q.walk_ordered(&uri(4), 0, true, None).next().is_none());
             }
             for n in [0, 8, 16] {
                 assert!(queue.remove(&uri(n)));
                 check(&queue, &uri(n));
             }
             queue.insert_next(Some(&uri(8)), QueueItem::new(uri(18), "Next", Kind::Photo));
-            assert_eq!(queue.step_photo(&uri(8), 1).unwrap().uri, uri(18));
+            assert_eq!(
+                queue
+                    .walk_ordered(&uri(8), 1, true, None)
+                    .next()
+                    .unwrap()
+                    .uri,
+                uri(18)
+            );
             check(&queue, &uri(8));
         }
     }
@@ -1718,8 +1720,14 @@ mod tests {
         }));
         queue.set_order_with_seed(QueueOrder::Shuffle, seed);
         let uri = &queue.items()[current].uri;
-        assert_eq!(queue.step_photo(uri, 1), queue.get(other));
-        assert_eq!(queue.step_photo(uri, -1), queue.get(other));
+        for dir in [1, -1] {
+            let mut walk = queue.walk_ordered(uri, dir, true, None);
+            assert_eq!(
+                walk.find(|item| item.kind == Kind::Photo && &item.uri != uri),
+                queue.get(other)
+            );
+            assert_eq!(queue.walk_ordered(uri, dir, true, None).count(), len);
+        }
         assert_eq!(queue.shuffle_order(), Some(plan.as_slice()));
         assert_eq!(queue.shuffle_seed, seed);
     }
