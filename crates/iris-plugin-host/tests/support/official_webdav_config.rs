@@ -76,13 +76,8 @@ fn official_webdav_long_named_connection_can_be_saved_and_edited() {
     let mut session = fixture.open_window();
     let id = open_add_dialog(&mut session);
     let initial_modal = session.active_modal().unwrap().1;
-    assert!(
-        initial_modal
-            .secondary_actions
-            .iter()
-            .any(|action| action.id == "test"),
-        "webdav add modal should declare a secondary 'test' action"
-    );
+    assert!(initial_modal.secondary_actions.is_empty());
+    assert_eq!(initial_modal.submit_label.as_deref(), Some("连接"));
     let name = "abcdefghijklmnopqrstuvwxyz123456";
     let mut values = BTreeMap::from([
         ("name".into(), name.into()),
@@ -94,9 +89,9 @@ fn official_webdav_long_named_connection_can_be_saved_and_edited() {
     let sent = session.send_to(
         "iris.webdav",
         HostEvent::ModalSubmit {
-            id: id.clone(),
+            id,
             values: values.clone(),
-            action: Some("test".into()),
+            action: None,
         },
     );
     assert!(sent.notices.is_empty());
@@ -114,28 +109,6 @@ fn official_webdav_long_named_connection_can_be_saved_and_edited() {
     assert!(review.private && review.plaintext);
     session.confirm_origin(review.id, true, true).unwrap();
     drop(review);
-
-    wait(|| {
-        poll(&mut session);
-        session
-            .active_modal()
-            .and_then(|(_, modal)| modal.status.as_ref())
-            .is_some_and(|status| status.text.contains("已连通"))
-    });
-    assert!(
-        session.media_sources().is_empty(),
-        "secondary test action must not persist the connection"
-    );
-
-    let sent = session.send_to(
-        "iris.webdav",
-        HostEvent::ModalSubmit {
-            id,
-            values: values.clone(),
-            action: None,
-        },
-    );
-    assert!(sent.notices.is_empty());
 
     let mut saw_toast = false;
     wait(|| {
