@@ -61,6 +61,7 @@ pub(in crate::ui) struct Style {
     pub bold: bool,
     pub italic: bool,
     pub accent: bool,
+    pub timestamp: bool,
     pub muted: bool,
     pub strike: bool,
     pub code: bool,
@@ -182,6 +183,7 @@ impl Projection {
                 continue;
             }
             let raw = &text[range.clone()];
+            let mut timestamp = false;
             let label = match event {
                 Event::Start(Tag::Item)
                     if raw.starts_with("- ") || raw.starts_with("* ") || raw.starts_with("+ ") =>
@@ -247,6 +249,7 @@ impl Projection {
                     {
                         continue;
                     }
+                    timestamp = true;
                     compact_timestamp(label)
                 }
                 _ => continue,
@@ -258,6 +261,7 @@ impl Projection {
             view.styles.push((
                 start..view.shown.len(),
                 Style {
+                    timestamp,
                     accent: style.accent,
                     muted: !style.accent,
                     heading: style.heading,

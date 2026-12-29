@@ -1,5 +1,6 @@
 //! Page actions are shared by docked, floating and detached Files panels.
 use super::menu::{self, Menu, item};
+use crate::ui::dialogs::confirm::DestructiveAction;
 use crate::ui::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use crate::ui::{
     WindowShell,
@@ -354,21 +355,6 @@ pub(in crate::ui) fn files_confirmation(
     Some(modal_shell(model, spec, t, cx))
 }
 
-fn prune_missing(s: &mut WindowShell, _: &mut Window, cx: &mut Context<WindowShell>) {
-    use crate::ui::{strings::settings, window_manager::WindowManager};
-    let result = s.app.prune_missing_local_records();
-    if !matches!(result, Ok(0)) {
-        let wid = s.window_id;
-        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-    }
-    s.notify_ui(cx);
-    let loc = s.ui_locale();
-    match result {
-        Ok(n) => s.show_toast(settings::pruned_missing_toast(loc, n), cx),
-        Err(_) => s.show_error_toast(settings::prune_missing_failed(loc), cx),
-    }
-}
-
 pub(in crate::ui) fn files_options(model: &Entity<WindowShell>, cx: &App) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
@@ -395,6 +381,7 @@ pub(in crate::ui) fn files_options(model: &Entity<WindowShell>, cx: &App) -> Div
                 .on_click(model_listener(model, |s, _, _, cx| s.reload_plugins(cx))),
         );
         if !m.settings().privacy_mode {
+            let epoch = m.app.privacy_epoch();
             let prune = item(
                 "sb-prune",
                 loc.pick("清理失效记录…", "Remove Missing Items…"),
@@ -402,18 +389,11 @@ pub(in crate::ui) fn files_options(model: &Entity<WindowShell>, cx: &App) -> Div
             )
             .text_color(t.danger)
             .on_click(model_listener(model, move |s, _, w, cx| {
-                let warning = loc.pick(
-                    "未连接的硬盘或网络盘上的文件也可能被视为失效。此操作无法撤销。",
-                    "Files on disconnected drives may count as missing. This cannot be undone.",
-                );
-                confirm(
-                    s,
+                s.panels.menu = None;
+                s.confirm_action(
+                    DestructiveAction::PruneMissing(s.history_origin(epoch, w)),
                     w,
                     cx,
-                    loc.pick("清理失效记录？", "Remove missing items?").into(),
-                    warning,
-                    loc.pick("清理", "Remove"),
-                    prune_missing,
                 );
             }));
             let clear = item(
@@ -423,19 +403,8 @@ pub(in crate::ui) fn files_options(model: &Entity<WindowShell>, cx: &App) -> Div
             )
             .text_color(t.danger)
             .on_click(model_listener(model, move |s, _, w, cx| {
-                let warning = loc.pick(
-                    "同时清空系统最近打开记录。保留收藏和播放进度。",
-                    "Also clears system recent documents. Favorites and progress are kept.",
-                );
-                confirm(
-                    s,
-                    w,
-                    cx,
-                    loc.pick("清空最近记录？", "Clear recent items?").into(),
-                    warning,
-                    loc.pick("清空", "Clear"),
-                    |s, _, cx| s.clear_recent_and_os_history(cx),
-                );
+                s.panels.menu = None;
+                s.confirm_clear_recent(s.history_origin(epoch, w), w, cx);
             }));
             options = options.child(prune).child(clear);
         }

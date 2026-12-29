@@ -14,6 +14,7 @@ struct RichLayoutKey {
     resize: Option<(usize, u8)>,
     cropping: Option<usize>,
     width: Pixels,
+    gutter: Pixels,
     scale: f32,
     font: Font,
     size: Pixels,
@@ -130,44 +131,46 @@ impl RichLayoutKey {
         let frames = view.map_or(&[][..], |v| v.frames.as_slice());
         let lh = self.lh;
         let frame_height = (self.width - px(5.)).max(px(1.)) * 0.5625;
-        let push = |rows: &mut Vec<Paragraph>, line: Rc<WrappedLine>| {
-            let (offset, top) = rows.last().map_or((0, px(0.)), |r| {
-                (r.offset + r.line.len() + 1, r.top + r.height)
-            });
-            let frame = frames
-                .binary_search_by_key(&offset, |f| f.offset)
-                .ok()
-                .map(|i| {
-                    let mut f = frames[i].clone();
-                    if let Some((_, pct)) = self.resize.filter(|(at, _)| *at == offset) {
-                        f.picture.percent = pct
-                    }
-                    if self.cropping == Some(offset) {
-                        f.picture.crop = Crop::default()
-                    }
-                    Box::new(f)
-                });
-            let height = if let Some(image) = &frame {
-                let caption = if image.caption.is_empty() {
-                    px(0.)
+        let push =
+            |rows: &mut Vec<Paragraph>, line: Rc<WrappedLine>, clock: Option<Rc<WrappedLine>>| {
+                let (offset, top) = rows
+                    .last()
+                    .map_or((0, px(0.)), |r| (r.offset + r.len() + 1, r.top + r.height));
+                let frame = frames
+                    .binary_search_by_key(&offset, |f| f.offset)
+                    .ok()
+                    .map(|i| {
+                        let mut f = frames[i].clone();
+                        if let Some((_, pct)) = self.resize.filter(|(at, _)| *at == offset) {
+                            f.picture.percent = pct
+                        }
+                        if self.cropping == Some(offset) {
+                            f.picture.crop = Crop::default()
+                        }
+                        Box::new(f)
+                    });
+                let height = if let Some(image) = &frame {
+                    let caption = if image.caption.is_empty() {
+                        px(0.)
+                    } else {
+                        line.size(lh).height
+                    };
+                    let h = (frame_height * image.picture.crop.ratio()).min(px(480.))
+                        * (image.picture.percent as f32 / 100.);
+                    ((h + px(8.)) / lh).ceil().max(1.) * lh + caption
                 } else {
                     line.size(lh).height
                 };
-                let h = (frame_height * image.picture.crop.ratio()).min(px(480.))
-                    * (image.picture.percent as f32 / 100.);
-                ((h + px(8.)) / lh).ceil().max(1.) * lh + caption
-            } else {
-                line.size(lh).height
+                rows.push(Paragraph {
+                    top,
+                    offset,
+                    line,
+                    clock,
+                    frame,
+                    image_rect: Default::default(),
+                    height,
+                });
             };
-            rows.push(Paragraph {
-                top,
-                offset,
-                line,
-                frame,
-                image_rect: Default::default(),
-                height,
-            });
-        };
 
         let styles = view.map_or(&[][..], |v| v.styles.as_slice());
         let headings = styles.iter().any(|(_, s)| s.heading > 0);
@@ -205,8 +208,49 @@ impl RichLayoutKey {
                         line = heading;
                     }
                 }
-                at += line.len() + 1;
-                push(out, Rc::new(line));
+                let end = at + line.len();
+                // A leading time link keeps its own glyphs and display offsets.
+                // The rest of the paragraph wraps against the same left edge as
+                // every ordinary paragraph, including when a cue wraps twice.
+                let mut clock = None;
+                if self.gutter > px(0.)
+                    && let Ok(i) = styles.binary_search_by_key(&at, |(r, _)| r.start)
+                    && let (range, style) = &styles[i]
+                    && style.timestamp
+                    && range.end <= end
+                {
+                    let clock_runs = self.runs(&mut &styles[i..], range.clone());
+                    let stamp = system
+                        .shape_text(
+                            SharedString::new(&shown[range.clone()]),
+                            self.size * 0.85,
+                            &clock_runs,
+                            None,
+                            None,
+                        )?
+                        .pop();
+                    if let Some(stamp) = stamp
+                        && stamp.size(lh).width + px(8.) <= self.gutter
+                    {
+                        let rest = range.end..end;
+                        let runs = self.runs(&mut &styles[i + 1..], rest.clone());
+                        if let Some(body) = system
+                            .shape_text(
+                                SharedString::new(&shown[rest]),
+                                self.size,
+                                &runs,
+                                Some(self.width),
+                                None,
+                            )?
+                            .pop()
+                        {
+                            clock = Some(Rc::new(stamp));
+                            line = body;
+                        }
+                    }
+                }
+                at = end + 1;
+                push(out, Rc::new(line), clock);
             }
             Ok(())
         };
@@ -226,7 +270,7 @@ impl RichLayoutKey {
             let mut original = prior.styles.as_slice();
             for (text, row) in shown.split('\n').zip(&old.rows) {
                 let end = at + text.len();
-                if row.line.text.as_ref() == text
+                if prior.shown.get(row.offset..row.offset + row.len()) == Some(text)
                     && styles_in(&mut current, at..end).eq(styles_in(
                         &mut original,
                         row.offset..row.offset + text.len(),
@@ -235,7 +279,7 @@ impl RichLayoutKey {
                     if start < at {
                         shape(start..at - 1, &mut out)?;
                     }
-                    push(&mut out, row.line.clone());
+                    push(&mut out, row.line.clone(), row.clock.clone());
                     start = end + 1;
                 }
                 at = end + 1;
@@ -295,10 +339,21 @@ struct Paragraph {
     offset: usize,
     top: Pixels,
     line: Rc<WrappedLine>,
+    clock: Option<Rc<WrappedLine>>,
     frame: Option<Box<Frame>>,
     image_rect: std::cell::Cell<Option<Bounds<Pixels>>>,
     height: Pixels,
 }
+impl Paragraph {
+    fn prefix(&self) -> usize {
+        self.clock.as_ref().map_or(0, |clock| clock.len())
+    }
+
+    fn len(&self) -> usize {
+        self.prefix() + self.line.len()
+    }
+}
+
 impl Paragraphs {
     pub(super) fn index_at(&self, painted: &PaintedTextLayout, p: Point<Pixels>) -> usize {
         let local = p - painted.origin;
@@ -317,17 +372,30 @@ impl Paragraphs {
             return if p.x < rect.origin.x {
                 row.offset
             } else {
-                row.offset + row.line.len()
+                row.offset + row.len()
             };
         }
         if local.y >= row.top + row.line.size(line_height).height {
-            return row.offset + row.line.len();
+            return row.offset + row.len();
+        }
+        if let Some(clock) = &row.clock
+            && local.x < self.key.gutter
+            && local.y < row.top + line_height
+        {
+            return row.offset
+                + clock
+                    .closest_index_for_position(
+                        point(local.x.max(px(0.)), local.y - row.top),
+                        line_height,
+                    )
+                    .unwrap_or_else(|i| i);
         }
         row.offset
+            + row.prefix()
             + row
                 .line
                 .closest_index_for_position(
-                    point(local.x.max(px(0.)), local.y - row.top),
+                    point((local.x - self.key.gutter).max(px(0.)), local.y - row.top),
                     line_height,
                 )
                 .unwrap_or_else(|i| i)
@@ -340,14 +408,19 @@ impl Paragraphs {
         let Some(row) = self.rows.get(i) else {
             return painted.origin;
         };
-        let local = row
-            .line
-            .position_for_index(
-                index.saturating_sub(row.offset).min(row.line.len()),
-                painted.line_height,
-            )
+        let index = index.saturating_sub(row.offset);
+        let (line, index, indent) = match &row.clock {
+            Some(clock) if index < clock.len() => (clock, index, px(0.)),
+            _ => (
+                &row.line,
+                (index - row.prefix()).min(row.line.len()),
+                self.key.gutter,
+            ),
+        };
+        let local = line
+            .position_for_index(index, painted.line_height)
             .unwrap_or_default();
-        painted.origin + point(local.x, row.top + local.y)
+        painted.origin + point(indent + local.x, row.top + local.y)
     }
 }
 
@@ -436,6 +509,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let font_size = (t.text_md + px(f32::from(area.zoom) * 2.)).max(px(10.));
     let rich = area.markdown && !area.source_mode;
+    let expanded = rich && model.read(cx).page_open();
     let center = area.typewriter;
     let dim = area.paragraph_focus;
     let lh = px((f32::from(font_size) * if area.markdown { 1.7 } else { 1.5 }).ceil());
@@ -486,7 +560,12 @@ pub(super) fn render(
     let layout_model = model.clone();
     canvas(
         move |bounds, w, cx| {
-            let width = (bounds.size.width - px(5.)).max(px(1.));
+            let gutter = if expanded && bounds.size.width >= font_size * 32. {
+                font_size * 5.5
+            } else {
+                px(0.)
+            };
+            let width = (bounds.size.width - gutter - px(5.)).max(px(1.));
             let font = w.text_style().font();
             let scale = w.scale_factor();
             let colors = [
@@ -507,6 +586,7 @@ pub(super) fn render(
                 resize,
                 cropping,
                 width,
+                gutter,
                 scale,
                 font,
                 size: font_size,
@@ -580,7 +660,7 @@ pub(super) fn render(
             let selected_frame = rows
                 .get(rows.partition_point(|r| r.offset < sel.start))
                 .filter(|r| {
-                    r.offset == sel.start && r.frame.is_some() && r.offset + r.line.len() == sel.end
+                    r.offset == sel.start && r.frame.is_some() && r.offset + r.len() == sel.end
                 });
             w.with_content_mask(Some(ContentMask { bounds }), |w| {
                 if (focused || searching) && !sel.is_empty() && selected_frame.is_none() {
@@ -612,14 +692,14 @@ pub(super) fn render(
                 }
                 let first = rows.partition_point(|r| r.top + r.height <= y);
                 for row in &rows[first..] {
-                    let origin = painted.origin + point(px(0.), row.top);
+                    let origin = painted.origin + point(paragraphs.key.gutter, row.top);
                     if origin.y >= bounds.bottom() {
                         break;
                     }
                     if let (Some(frame), Some(dir)) = (&row.frame, &dir) {
                         row.image_rect.set(None);
                         let top = origin.y + px(4.);
-                        let full = (bounds.size.width - px(10.)).max(px(1.));
+                        let full = (paragraphs.key.width - px(5.)).max(px(1.));
                         let width = full * (frame.picture.percent as f32 / 100.);
                         let caption = if frame.caption.is_empty() {
                             px(0.)
@@ -687,6 +767,10 @@ pub(super) fn render(
                                 continue;
                             }
                         }
+                    }
+                    if let Some(clock) = &row.clock {
+                        let start = point(painted.origin.x, origin.y);
+                        let _ = clock.paint(start, lh, TextAlign::Left, None, w, cx);
                     }
                     let _ = row.line.paint(origin, lh, TextAlign::Left, None, w, cx);
                 }
@@ -842,12 +926,47 @@ mod tests {
             resize: None,
             cropping: None,
             width: px(320.),
+            gutter: px(0.),
             scale: 2.0,
             font: gpui::font("system-ui"),
             size: px(14.),
             lh: px(21.),
             colors: [gpui::rgb(0xffffff); 3],
         }
+    }
+
+    #[test]
+    fn expanded_cues_keep_projection_and_caret_positions_in_the_same_coordinate_space() {
+        let system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui::NoopTextSystem::new(),
+        ))));
+        let raw = "[00:11:40.250](#t=700250) 台词\n下一段 [00:01](#t=1000)";
+        let mut field = TextInputState::document(raw.into(), false, 256);
+        field.area.as_mut().unwrap().markdown = true;
+        let view = field.projection().cloned();
+        let inline = key(&field).layout(&system, "", view.clone(), None);
+        let mut wide = key(&field);
+        wide.gutter = px(82.);
+        let expanded = Rc::new(wide.layout(&system, "", view, Some(&inline)));
+        assert!(inline.rows[0].clock.is_none());
+        assert_eq!(expanded.rows[0].prefix(), "11:40".len());
+        assert_eq!(expanded.rows[1].prefix(), 0);
+        assert_eq!(expanded.rows[1].offset, inline.rows[1].offset);
+        assert_eq!(field.timestamp_at(2), Some((700250, None)));
+        let painted = PaintedTextLayout {
+            bounds: Default::default(),
+            origin: point(px(20.), px(10.)),
+            line_height: px(21.),
+            lines: FieldLines::Document(expanded.clone()),
+            scroll: None,
+        };
+        assert_eq!(expanded.position(&painted, 0).x, px(20.));
+        assert_eq!(expanded.position(&painted, 5).x, px(102.));
+        assert_eq!(
+            expanded.position(&painted, expanded.rows[1].offset).x,
+            px(102.)
+        );
+        assert_eq!(field.text(), raw);
     }
 
     #[test]
