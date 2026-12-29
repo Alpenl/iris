@@ -29,10 +29,12 @@ jobs:
           mkdir -p review
           file libnet_crypto.so > review/file.txt
           readelf -h -Ws -r libnet_crypto.so > review/readelf.txt
-          nm -D -C libnet_crypto.so > review/nm.txt 2>&1 || true
+          nm -C libnet_crypto.so > review/nm.txt 2>&1 || true
           objdump -T libnet_crypto.so > review/objdump-symbols.txt 2>&1 || true
           strings -a -n 4 libnet_crypto.so > review/strings.txt
-          objdump -d -C libnet_crypto.so > review/disassembly.txt 2>&1 || true
+          llvm-objdump -d --triple=aarch64-linux-android libnet_crypto.so > review/disassembly.txt 2>&1 || true
+          llvm-objdump -d --triple=aarch64-linux-android --disassemble-symbols=JNI_OnLoad libnet_crypto.so > review/jni-onload.txt 2>&1 || true
+          cp libnet_crypto.so review/libnet_crypto.so
           grep -nEi 'Java_com_izuiyou_network_NetCrypto|AES|SHA|HMAC|MD5|EVP|crypto|protocol|sign|did|register' review/{readelf,nm,objdump-symbols,strings}.txt > review/crypto-hits.txt || true
       - name: Decompile request identity and API classes
         shell: bash
