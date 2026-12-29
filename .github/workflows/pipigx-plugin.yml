@@ -30,6 +30,8 @@ jobs:
         run: python -m json.tool plugin.json > /dev/null
       - name: Run parser and state-machine tests
         run: cargo test
+      - name: Diagnose Wasm entropy dependency tree
+        run: cargo tree --target wasm32-unknown-unknown -i getrandom -e features
       - name: Build Wasm plugin
         run: cargo build --release --target wasm32-unknown-unknown
       - name: Package and canonically validate .irisplugin
