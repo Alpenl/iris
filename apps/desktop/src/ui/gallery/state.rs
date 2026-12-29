@@ -59,6 +59,11 @@ impl Mount {
         (start..end).contains(&index)
     }
 
+    /// Receiving an action must never allocate a node for a recycled row.
+    pub fn accepts_node(&self, index: usize, node: u64) -> bool {
+        self.contains(index) && self.0.nodes.borrow().get(&index) == Some(&node)
+    }
+
     pub fn pending(&self) -> bool {
         self.0.deferred.get()
     }
@@ -83,9 +88,7 @@ impl Pick {
     pub fn accepts(self, mount: &Mount, rows: &Rows, index: usize, row: Row) -> bool {
         rows.at(index) == Some(row)
             && match self {
-                Self::Select(node) | Self::Click(node) => {
-                    mount.contains(index) && mount.0.nodes.borrow().get(&index) == Some(&node)
-                }
+                Self::Select(node) | Self::Click(node) => mount.accepts_node(index, node),
                 // A key can select the last item and activate it before the
                 // next paint has revealed it. There is no retained UI node.
                 Self::Enter => rows.cursor == Some(index),

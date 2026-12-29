@@ -2,7 +2,10 @@
 //! of startup modes, GPUI and the window layout file.
 use crate::{
     profile::{Finish, Location, ProfileClient, ProfileWorker, SubmitError},
-    startup::{Mode, ProfileAction, Scope},
+    startup::{
+        Mode, ProfileAction, Scope, forward,
+        safe::{Attempt, Start},
+    },
     ui::{Layout, LayoutState},
 };
 use iris_data::{
@@ -44,12 +47,26 @@ fn prepare<'p>(
 
 pub(super) struct Session {
     worker: Option<ProfileWorker>,
+    pub(super) startup: Option<Attempt>,
+    forwarding: Option<forward::Service>,
+    pub(super) forwarded: Option<async_channel::Receiver<forward::Open>>,
     scope: Scope,
     settings: Settings,
 }
 
 impl Session {
-    pub(super) async fn activate(scope: Scope) -> Result<Self, &'static str> {
+    #[cfg(test)]
+    async fn activate(scope: Scope) -> Result<Self, &'static str> {
+        Self::start(Start {
+            scope,
+            reserved: None,
+        })
+        .await
+    }
+
+    pub(super) async fn start(start: Start) -> Result<Self, &'static str> {
+        let Start { scope, reserved } = start;
+        let (reserved, startup) = reserved.unzip();
         let persistent = scope.persistent.is_some();
         #[cfg(feature = "devtools")]
         let explicit = persistent || scope.fixture.is_some();
@@ -57,6 +74,9 @@ impl Session {
         let explicit = persistent;
         let mut session = Self {
             worker: None,
+            startup,
+            forwarding: None,
+            forwarded: None,
             scope,
             settings: Settings::default(),
         };
@@ -67,7 +87,9 @@ impl Session {
             }
             return Ok(session);
         };
-        let location = if let Some(selected) = &session.scope.persistent {
+        let location = if let Some(profile) = reserved {
+            Location::Reserved(Some(Box::new(profile)))
+        } else if let Some(selected) = &session.scope.persistent {
             let portable = selected.portable;
             match selected.action {
                 ProfileAction::Initialize => Location::Create { parent, portable },
@@ -134,6 +156,12 @@ impl Session {
             }
             Err(_) => {}
         }
+        if let Some(client) = session.client()
+            && let Some((service, inbox)) = forward::listen(&session.scope, client).await
+        {
+            session.forwarding = Some(service);
+            session.forwarded = Some(inbox);
+        }
         Ok(session)
     }
 
@@ -157,7 +185,14 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(feature = "devtools")]
+    pub(super) fn associations(&self) -> bool {
+        #[cfg(feature = "devtools")]
+        if self.scope.fixture.is_some() {
+            return false;
+        }
+        self.scope.mode.accepts_associations()
+    }
+
     pub(super) fn scope(&self) -> &Scope {
         &self.scope
     }
@@ -201,9 +236,10 @@ impl Session {
 
     /// Synchronous cleanup is only called off the active UI loop.
     pub(super) fn finish(self) -> Result<(), &'static str> {
+        let stopped = self.forwarding.is_none_or(forward::Service::shutdown);
         let released = self.worker.is_none_or(|worker| worker.shutdown().is_ok());
         self.scope.finish()?;
-        if released {
+        if stopped && released {
             Ok(())
         } else {
             Err("profile shutdown failed")

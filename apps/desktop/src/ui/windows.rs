@@ -25,6 +25,8 @@ mod playback;
 mod preferences;
 #[cfg(feature = "devtools")]
 mod probe;
+#[path = "../startup/safe/prompt.rs"]
+mod recovery;
 mod reference;
 #[cfg(feature = "devtools")]
 mod restart;
@@ -42,6 +44,7 @@ struct Windows {
     latest_playing: Option<iris_app::LoadId>,
     quitting: bool,
     cleanup_failed: bool,
+    startup: Option<startup::safe::Attempt>,
     profile: Option<ProfileClient>,
     #[cfg(feature = "devtools")]
     fixture_session: Option<(u64, u64)>,
@@ -77,62 +80,22 @@ pub fn launch(
 ) -> Result<(), &'static str> {
     let outcome = Rc::new(Cell::new(Err("could not create a window")));
     let launched = Rc::clone(&outcome);
-    let mode = scope.mode;
-    let associations = mode.accepts_associations();
-    #[cfg(feature = "devtools")]
-    let associations = associations && scope.fixture.is_none();
-    let source_root = super::sources::SourceRoot::capture(&scope);
-    // Storage runs on the writer before the platform event loop starts.
-    let mut session = futures::executor::block_on(session::Session::activate(scope))?;
-    if session.maintenance() {
-        return session.finish_maintenance();
-    }
-    #[cfg(feature = "devtools")]
-    if session
-        .scope()
-        .fixture
-        .as_ref()
-        .is_some_and(|f| f.action != startup::Operation::Window)
-    {
-        let result = futures::executor::block_on(restart::run(&session));
-        session.finish()?;
-        return result;
-    }
-    let profile = session.client();
-    #[cfg(feature = "devtools")]
-    let fixture_session = session
-        .scope()
-        .fixture
-        .as_ref()
-        .filter(|f| f.action == startup::Operation::Window)
-        .and_then(|f| f.expected)
-        .zip(profile.as_ref())
-        .filter(|(expected, client)| *expected == client.profile_id())
-        .map(|(id, client)| (id, client.session_id()));
-    let playback = session.playback();
-    let edits = session.editable_revision().map(preferences::Writes::new);
-    let history = profile
-        .clone()
-        .filter(|_| session.resume_playback())
-        .map(|client| Rc::new(RefCell::new(History::new(client))));
-    let layout = session.take_layout();
-    let warning = match mode {
-        startup::Mode::Normal if profile.is_none() => {
-            Some("临时资料无法打开，本次不能保存播放进度和窗口布局")
-        }
-        startup::Mode::Normal if layout.is_none() => Some("偏好或窗口布局无法读取，本次保留原文件"),
-        _ => None,
+    let Some(launch) = recovery::Launch::prepare(scope, &batch)? else {
+        return Ok(());
     };
+    let accepting = Rc::new(Cell::new(launch.associations()));
+    let filter = Rc::clone(&accepting);
     let application = match platform::application() {
         Ok(app) => app,
         Err(error) => {
-            session.finish()?;
+            launch.cancel()?;
             return Err(error);
         }
     };
     // Native shutdown can time out its quit callback. The application loop
     // also owns a final attempt, serialized with the background shutdown.
-    let owner = Arc::new(Mutex::new(Some(session)));
+    let owner = Arc::new(Mutex::new(None::<session::Session>));
+    let install = Arc::clone(&owner);
     let finish = move || -> Result<(), &'static str> {
         let mut owner = owner.lock().map_err(|_| "session cleanup failed")?;
         if let Some(session) = owner.take() {
@@ -147,20 +110,62 @@ pub fn launch(
     let pending = waiting.clone();
     let (notify, incoming) = async_channel::bounded(1);
     application.on_open_urls(move |urls| {
-        if associations && !urls.is_empty() {
+        if filter.get() && !urls.is_empty() {
             pending.borrow_mut().extend(urls);
             let _ = notify.try_send(());
         }
     });
-    application
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
+    let run = {
+        let opening = Rc::clone(&launched);
+        let connect = move |cx: &mut App,
+                            mut session: session::Session,
+                            source_root: super::sources::SourceRoot| {
+            let mode = session.scope().mode;
+            let associations = session.associations();
+            accepting.set(associations);
+            let profile = session.client();
+            #[cfg(feature = "devtools")]
+            let fixture_session = session
+                .scope()
+                .fixture
+                .as_ref()
+                .filter(|f| f.action == startup::Operation::Window)
+                .and_then(|f| f.expected)
+                .zip(profile.as_ref())
+                .filter(|(expected, client)| *expected == client.profile_id())
+                .map(|(id, client)| (id, client.session_id()));
+            let playback = session.playback();
+            let edits = session.editable_revision().map(preferences::Writes::new);
+            let history = profile
+                .clone()
+                .filter(|_| session.resume_playback())
+                .map(|client| Rc::new(RefCell::new(History::new(client))));
+            let layout = session.take_layout();
+            let warning = match mode {
+                startup::Mode::Normal if profile.is_none() => {
+                    Some("临时资料无法打开，本次不能保存播放进度和窗口布局")
+                }
+                startup::Mode::Normal if layout.is_none() => {
+                    Some("偏好或窗口布局无法读取，本次保留原文件")
+                }
+                _ => None,
+            };
+            let startup = session.startup.take();
+            let forwarded = session.forwarded.take();
+            let Ok(mut owner) = install.lock() else {
+                launched.set(Err("session installation failed"));
+                cx.quit();
+                return;
+            };
+            *owner = Some(session);
+            drop(owner);
             cx.set_global(source_root);
             cx.set_global(layout.unwrap_or_default());
             super::feed::MediaTargets::install(mode, cx);
             let plugin_center =
                 (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
             cx.set_global(Windows {
+                startup,
                 playback,
                 edits,
                 profile,
@@ -254,6 +259,16 @@ pub fn launch(
                         cx.notify();
                     });
                 }
+                if let Some(inbox) = forwarded {
+                    cx.spawn(async move |cx| {
+                        while let Ok(open) = inbox.recv().await {
+                            if let Some(open) = open.verified().await {
+                                cx.update(|cx| Windows::open_forwarded(cx, open));
+                            }
+                        }
+                    })
+                    .detach();
+                }
                 if associations {
                     cx.spawn(async move |cx| {
                         while incoming.recv().await.is_ok() {
@@ -264,7 +279,10 @@ pub fn launch(
                     .detach();
                 }
             });
-        });
+        };
+        move |cx: &mut App| launch.open(cx, opening, connect)
+    };
+    application.with_quit_mode(QuitMode::Explicit).run(run);
     let closed = fallback();
     outcome.get().and(closed)
 }
@@ -274,6 +292,31 @@ impl Windows {
     // normal process cannot inherit any of that process's profile services.
     fn normal(&self, mode: startup::Mode) -> Option<&Self> {
         (mode == startup::Mode::Normal && !self.quitting).then_some(self)
+    }
+
+    fn open_forwarded(cx: &mut App, open: startup::forward::Open) {
+        let windows = cx.global::<Self>();
+        if windows.quitting
+            || !windows.owners.values().any(|owner| {
+                let view = owner.read(cx);
+                view.mode == startup::Mode::Normal && view.player.phase() != Phase::Closed
+            })
+        {
+            return;
+        }
+        // Do not replace a playing queue or guess a destination from focus.
+        // The new regular window receives one pre-checked local batch.
+        let mode = startup::Mode::Normal;
+        let options = window_placement::initial(mode, cx);
+        Self::open(cx, options, mode, None, move |root, window, cx| {
+            root.update(cx, |view, cx| {
+                if !open.deliver(view.profile.clone(), |batch| {
+                    view.accept_inputs(batch, window, cx)
+                }) {
+                    view.request_close(window, cx);
+                }
+            });
+        });
     }
 
     fn open_urls(cx: &mut App, urls: Vec<String>) {
@@ -334,6 +377,11 @@ impl Windows {
             let result = task.await;
             cx.update(|cx| {
                 cx.global_mut::<Self>().opening -= 1;
+                if origin.is_none()
+                    && let Ok(handle) = &result
+                {
+                    Self::window_ready(*handle, cx);
+                }
                 match result {
                     Ok(handle) if cx.global::<Self>().quitting => {
                         let _ = handle.update(cx, Desktop::request_close);

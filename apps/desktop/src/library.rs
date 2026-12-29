@@ -2,6 +2,7 @@
 //! outside the profile writer, and only confirmed entries reach the gallery.
 mod directory;
 pub(crate) mod lists;
+pub(crate) mod relink;
 
 use crate::{profile::ProfileClient, startup};
 use directory::Directory;

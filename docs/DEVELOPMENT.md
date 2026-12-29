@@ -97,7 +97,11 @@ iris --profile-dir "$parent" --verify-profile
 iris --profile-dir "$parent" -- "$movie"
 ```
 
-普通资料保存在父目录的 `iris-next` 下。便携模式将整组 `--profile-dir "$parent"` 换为 `--portable`，资料在可执行文件旁的 `iris-next-portable`，macOS 应用包放在包外同级。两种选择互斥。初始化不接管已有资料，打不开、格式错误或已占用时保留原件并报告失败。退出仅清理本次临时目录，保留选定资料。开发探针的 `--dev-profile` 和 `--probe-profile` 由 `devtools` 单独提供。
+普通资料保存在父目录的 `iris-next` 下。便携模式将整组 `--profile-dir "$parent"` 换为 `--portable`，资料在可执行文件旁的 `iris-next-portable`，macOS 应用包放在包外同级。两种选择互斥。初始化不接管已有资料。打不开或格式错误时保留原件并报告失败。退出仅清理本次临时目录，保留选定资料。开发探针的 `--dev-profile` 和 `--probe-profile` 由 `devtools` 单独提供。
+
+普通版指定同一份已打开的资料后，可用 `iris --profile-dir "$parent" -- "$movie"` 或 `iris --portable -- "$movie"` 再开本地媒体。第二个进程确认持锁实例与自己属于同一用户、同一应用和同一资料，才尝试交付至多 32 个本地文件。收到确认表示原进程的新窗已接收请求，首帧仍须另查。没有收到确认时先检查已有窗口，避免重复打开。不能核实身份、没有文件或在维护资料时仍报告占用。临时资料、隐私窗口、安全模式和开发版不参与转发。
+
+普通资料连续两次未能完成首窗启动时，下次启动提供安全模式、普通重试和退出。无效恢复记录只提供安全模式和退出。安全模式与退出保留失败记录。正常首窗绘制后由原资料写线程清除计数，保存失败会提示再次检查。Windows 和 macOS 在启动时读取 Shift，Linux 可显式使用 `--safe-mode`。
 
 ### 维护已选资料
 

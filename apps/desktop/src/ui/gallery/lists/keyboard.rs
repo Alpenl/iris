@@ -19,8 +19,7 @@ impl Desktop {
             || view.name.is_some()
             || !view.mount.same(mount)
             || index >= view.count()
-            || !mount.contains(index)
-            || mount.option_node(index) != node
+            || !mount.accepts_node(index, node)
         {
             return;
         }

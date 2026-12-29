@@ -348,3 +348,20 @@ fn keyboard_selection_stays_in_the_visible_document() {
     assert_eq!(destination(397, 398, 120., 30., "home"), Some(0));
     assert_eq!(destination(0, 398, 120., 30., "enter"), None);
 }
+
+#[test]
+fn a_recycled_option_must_be_rendered_again_before_any_activation() {
+    let mount = Mount::default();
+    mount.stage(0..3);
+    let node = mount.option_node(1);
+    assert!(mount.accepts_node(1, node));
+    mount.stage(12..20);
+    assert!(!mount.accepts_node(1, node));
+    mount.stage(0..3);
+    assert!(!mount.accepts_node(1, node));
+    assert!(mount.0.nodes.borrow().is_empty());
+    let replacement = mount.option_node(1);
+    assert!(!mount.accepts_node(1, node));
+    assert!(mount.accepts_node(1, replacement));
+    assert!(!mount.accepts_node(2, replacement));
+}

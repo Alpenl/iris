@@ -34,8 +34,12 @@ struct Slot<'a> {
 
 impl<'a> Slot<'a> {
     fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
+        Self::open_bounded(profile, name, LIMIT)
+    }
+
+    fn open_bounded(profile: &'a Profile, name: &'static str, limit: usize) -> io::Result<Self> {
         let path = profile.checked_file(name)?;
-        let baseline = fs_util::read_stamped_file_bounded(&path, LIMIT)?;
+        let baseline = fs_util::read_stamped_file_bounded(&path, limit)?;
         let slot = Self {
             profile,
             name,
@@ -104,6 +108,43 @@ impl<'a> Slot<'a> {
         published.verify()?;
         *self = published;
         Ok(())
+    }
+}
+
+/// Local startup metadata is bound to a single live profile lease. Move the
+/// original revision with the opening attempt, never with settings or exports.
+pub struct StartupFile {
+    session: u64,
+    baseline: Option<(Vec<u8>, FileStamp)>,
+}
+
+impl StartupFile {
+    const NAME: &str = "startup-attempts";
+
+    pub fn open(profile: &Profile) -> io::Result<Self> {
+        let file = Slot::open_bounded(profile, Self::NAME, 32)?;
+        Ok(Self {
+            session: profile.session_id(),
+            baseline: file.baseline,
+        })
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.baseline.as_ref().map(|(bytes, _)| bytes.as_slice())
+    }
+
+    pub fn publish(&mut self, profile: &Profile, bytes: &[u8]) -> io::Result<()> {
+        if self.session != profile.session_id() || bytes.len() > 32 {
+            return Err(invalid());
+        }
+        let mut file = Slot {
+            profile,
+            name: Self::NAME,
+            baseline: self.baseline.take(),
+        };
+        let result = file.publish(bytes.to_vec(), || Ok(()));
+        self.baseline = file.baseline;
+        result
     }
 }
 

@@ -190,15 +190,7 @@ impl Profile {
         Self::open_in(parent, mode, portable, OpenMode::Existing)
     }
 
-    fn open_in(
-        parent: &Path,
-        mode: ProfileMode,
-        portable: bool,
-        access: OpenMode,
-    ) -> io::Result<Self> {
-        if mode != ProfileMode::Normal {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
+    fn selected_root(parent: &Path, portable: bool) -> io::Result<PathBuf> {
         if !parent.is_absolute() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -223,7 +215,43 @@ impl Profile {
             return Err(ErrorKind::InvalidInput.into());
         }
         reject_legacy_files(&parent)?;
-        let root = parent.join(if portable { PORTABLE } else { STANDARD });
+        Ok(parent.join(if portable { PORTABLE } else { STANDARD }))
+    }
+
+    /// Resolve an already occupied normal selection after a busy reopen.
+    /// No root, identity or lock may be created. An unrelated database
+    /// busy error is insufficient to grant an instance handoff.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn occupied(parent: &Path, portable: bool) -> io::Result<(PathBuf, u64)> {
+        let root = Self::selected_root(parent, portable)?;
+        validate_directory(&root, true)?;
+        reject_legacy_files(&root)?;
+        let identity = root.join(ID_FILE);
+        let (id, stamp) = read_id(&identity)?;
+        let name = root.join(LOCK_FILE);
+        validate_file(&name)?;
+        let lock = fs_util::open_regular_file(&name)?.ok_or(ErrorKind::NotFound)?;
+        let original = FileStamp::from_file(&lock, &lock.metadata()?)?;
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+            Ok(()) => return Err(ErrorKind::NotConnected.into()),
+        }
+        FileStamp::verify(&name, Some(&original))?;
+        FileStamp::verify(&identity, Some(&stamp))?;
+        Ok((root, id))
+    }
+
+    fn open_in(
+        parent: &Path,
+        mode: ProfileMode,
+        portable: bool,
+        access: OpenMode,
+    ) -> io::Result<Self> {
+        if mode != ProfileMode::Normal {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let root = Self::selected_root(parent, portable)?;
         let fresh = if access == OpenMode::Existing {
             validate_directory(&root, true)?;
             false
@@ -317,4 +345,23 @@ impl Profile {
             .lock()
             .map_err(|_| io::Error::other("profile publisher stopped"))
     }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn occupied_only_resolves_the_selected_locked_profile() {
+    let room = tempfile::tempdir().unwrap();
+    let parent = room.path().canonicalize().unwrap();
+    assert!(Profile::occupied(&parent, false).is_err());
+    assert_eq!(parent.read_dir().unwrap().count(), 0);
+    let owner = Profile::create(&parent, ProfileMode::Normal, false).unwrap();
+    let expected = (owner.root().unwrap().to_owned(), owner.id());
+    assert_eq!(Profile::occupied(&parent, false).unwrap(), expected);
+    assert!(Profile::occupied(&parent, true).is_err());
+    assert!(Profile::reopen(&parent, ProfileMode::Normal, false).is_err());
+    // A concurrently starting child can temporarily inherit a duplicated
+    // descriptor before exec. Unlock explicitly to test the free lease.
+    owner._lock.unlock().unwrap();
+    drop(owner);
+    assert!(Profile::occupied(&parent, false).is_err());
 }

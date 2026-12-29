@@ -10,6 +10,7 @@ M0-3c/d 的桌面还直接装配 `iris-media`，引用 `iris-base` 的共享文�
 
 - 每个已加载窗口最多一条 `ThreadRole::MpvEventPump` 线程，持有客户端、渲染上下文与命令接收端。每个命令带有加载代次和独立序号。已入队、执行中以及等待读取回执的命令总量最多 8 条，同一时间只发一条原生控制命令。合并画面和状态时保留全部回执，拥塞时提示重试。打开或可见首帧超时应报告失败，普通操作失败保留会话。
 - [视频缩略图](../crates/iris-media/src/preview.rs)使用 `ThreadRole::VideoPreviewWorker`，跨窗共用一个低优先级解码名额，不移动主播放器时钟。Windows 将用户选定照片送往回收站时用 `ThreadRole::PhotoRecycle`，同一进程最多一个工作线程。
+- 明确选择普通资料的 Windows、macOS 和 Linux 普通版进程可通过[本机打开入口](../apps/desktop/src/startup/forward.rs)转发本地媒体。持锁实例最多一条 `ThreadRole::SingleInstanceIpc`（`iris-open-files`）线程，一次只接收一个有时限的批次。双方核对系统用户、可执行文件和资料，接收窗收下批次后才确认，退出先撤销收件并回收线程，再释放资料锁。无法验证的平台保留资料占用错误。
 - 每份已打开的普通资料由一个 [资料工作线程](../apps/desktop/src/profile.rs) 负责，登记为 `ThreadRole::ProfileWriter`（`iris-profile`）。同一进程的窗口共享客户端。通道排队上限为 16，满时立即报告失败。任务和回执绑定资料、打开身份及所属窗口或媒体代次。正常关闭先停止接收、排空已接受的工作、提交退出状态，再等待线程结束和释放目录锁。取消或异常退出要结束未完成的等待，不得在渲染过程中等待 SQLite。
 - 启动层持有临时目录。未指定资料时普通资料只存在于本次会话。显式资料与便携资料由用户持有，关闭时释放锁并保留目录，两者与开发探针分离。安全模式、隐私窗口和视频探针不创建普通资料客户端。桌面负责装配 `iris-data`、`iris-plugin-host`，两者不能直接互调。`--update-status` 只通过 `iris-updater` 读取独立安装或恢复记录，不创建更新任务、重写资料或隐式重试。领域层保留观看区间、媒体键、时间链接和颜色，应用层在[标记与文本导出](../crates/iris-app/src/resume/markers.rs)复用 `iris-base` 的字符检查。
 - 窗口通过[平台适配器](../apps/desktop/src/platform/video.rs)装配显示端。macOS 先确认 GPUI 原生视图、专用 CGL 上下文和 IOSurface 帧缓冲可用，再请求 VideoToolbox，解码器可自行回退。媒体线程按源比例在 3840×2160 以内绘制 BGRA，等写入完成才交给主线程的 CALayer。此路径有颜色转换和同步成本。通用控件、覆盖层和命中区域由 GPUI 管理。
@@ -580,7 +581,7 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
 | `ControlPipe` | `iris-control` | 1 | 1 | `WouldBlock` 拒绝重复监听 | 仅 debug / `devtools` 启动；进程退出结束 |
-| `SingleInstanceIpc` | `iris-open-files` | 1 | 1 | `WouldBlock` 拒绝重复监听 | Windows 主实例持有管道服务端，进程退出结束 |
+| `SingleInstanceIpc` | `iris-open-files` | 1 | 1 | `WouldBlock` 拒绝重复监听 | Windows 使用本机命名管道，macOS 与 Linux 使用 Unix 域套接字。释放资料锁前结束 |
 | `VideoSurface` | `iris-video` | 1 / 视口 | 视口数 | 每视口单实例构造 | 视口关闭时先释放 render context 并同步 `join` |
 | `MpvEventPump` | `iris-mpv-events` | 1 / `Session` | `Session` 数 | 每会话单实例构造；严禁在泵线程执行网络 I/O 或无界等待（`on_load` HLS 探测卸载至 `HlsProbeWorker`） | 唯一调用 `mpv_hook_continue` 的线程；`EventPump::stop` 先取消 `shutdown` 令牌与在途探测、异步发送 `quit` 并 `wakeup` 泵线程排空全部待续 hook 后同步 `join` |
 | `HlsProbeWorker` | `iris-hls-probe` | 按需短生命周期 | 16 | `WouldBlock` 或起线程失败立即回退非 HLS 并由 `MpvEventPump` 续行 hook | 仅执行单次 `Service::playlist_url_cancellable` HTTP 探测，经 `mpsc` + `mpv.wakeup()` 回传结果；同时受中继 `Service` 与 `EventPump` `shutdown` 双重 `CancelToken` 约束，探测结束或取消后自动退出（不 `join`） |

@@ -140,7 +140,7 @@ impl Desktop {
             ),
             Command::Add => (
                 "gallery-add",
-                "添加目录到媒体库",
+                "添加目录",
                 "添加目录到媒体库",
                 "Add folder",
                 "Add folder to library",
@@ -151,6 +151,13 @@ impl Desktop {
                 "取消媒体库目录扫描",
                 "Cancel scan",
                 "Cancel library scan",
+            ),
+            Command::Collection => (
+                "gallery-library",
+                "资料库",
+                "本地收藏和失联项目",
+                "Library",
+                "Local favorites and missing items",
             ),
             Command::Lists => (
                 "gallery-playlists",
@@ -404,6 +411,10 @@ impl Desktop {
         let a = self.appearance;
         let gallery = &self.gallery;
         let layout = gallery.layout(window);
+        // At the minimum manual width the four footer labels cannot share a
+        // row. Keep both pairs reachable and preserve the keyboard order.
+        let split_footer = layout.width < 272.;
+        let library_tools = self.library_available() && !self.library_scanning();
         let mount = gallery.mount.clone();
         let line = || {
             div()
@@ -457,6 +468,9 @@ impl Desktop {
                     view.hide_gallery(Hide::Close, window, cx);
                 }
             }));
+        if let Some(view) = &gallery.collection {
+            return shell.when(view.owned_by(self), |shell| shell.child(view.render(a, cx)));
+        }
         if let Some(lists) = &gallery.lists.view {
             return shell.child(lists.render(a, cx));
         }
@@ -521,13 +535,21 @@ impl Desktop {
                             .when(self.filmstrip_available(), |line| {
                                 line.child(self.gallery_control(panel, 9, cx))
                             })
-                            .when(
-                                self.library_available() && !self.library_scanning(),
-                                |line| line.child(self.gallery_control(panel, 10, cx)),
-                            ),
+                            .when(library_tools && !split_footer, |line| {
+                                line.child(self.gallery_control(panel, 10, cx))
+                                    .child(self.gallery_control(panel, 11, cx))
+                            }),
                     )
                 },
             )
+            .when(library_tools && split_footer, |el| {
+                el.child(
+                    line()
+                        .justify_between()
+                        .child(self.gallery_control(panel, 10, cx))
+                        .child(self.gallery_control(panel, 11, cx)),
+                )
+            })
             .when(layout.mode != Mode::Bottom, |el| {
                 el.child(self.gallery_grip(panel, layout, cx))
             })

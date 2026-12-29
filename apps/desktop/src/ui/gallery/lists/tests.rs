@@ -79,3 +79,18 @@ fn the_same_slot_after_another_scan_is_not_the_same_offered_track() {
     assert_eq!(offered.track().title.as_deref(), Some("clip.mp4"));
     assert_eq!(offered.track().media, media);
 }
+
+#[test]
+fn disconnect_retires_only_the_grants_for_that_exact_folder() {
+    let a = key(ProfileId(7), 1);
+    let b = key(ProfileId(7), 2);
+    let base = PathBuf::from(if cfg!(windows) { "C:/" } else { "/" });
+    let folder = base.join("clips");
+    let sibling = base.join("clips-2").join("one.mp4");
+    let mut lists = Lists::default();
+    assert!(lists.grants.grant(9, a, folder.join("one.mp4")));
+    assert!(lists.grants.grant(9, b, sibling.clone()));
+    lists.forget_folder(&folder);
+    assert!(lists.grants.path(9, a).is_none());
+    assert_eq!(lists.grants.path(9, b), Some(&sibling));
+}

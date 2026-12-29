@@ -93,6 +93,19 @@ impl ProfileClient {
         }))
     }
 
+    // The window has already opened. Closing it can drop the receiver, but
+    // must not cancel this acknowledgement while the writer drains its jobs.
+    pub(crate) fn acknowledge_startup(
+        &self,
+        ready: impl FnOnce(&Profile) -> io::Result<()> + Send + 'static,
+    ) -> Reply<Pending<io::Result<()>>> {
+        let (reply, pending) = oneshot::channel();
+        let job: Job = Box::new(move |db, _| {
+            let _ = reply.send(ready(db.profile()));
+        });
+        self.admit((job, Pending(pending)))
+    }
+
     fn admit<T>(&self, (job, pending): (Job, Pending<T>)) -> Reply<Pending<T>> {
         self.sender.try_send(job).map_err(|error| match error {
             TrySendError::Full(_) => SubmitError::Busy,
@@ -160,6 +173,7 @@ type Ready<T> = (u64, u64, T);
 
 pub(crate) enum Location {
     Temporary(PathBuf),
+    Reserved(Option<Box<Profile>>),
     Create {
         parent: PathBuf,
         portable: bool,
@@ -179,8 +193,12 @@ impl From<PathBuf> for Location {
 }
 
 impl Location {
-    fn profile(&self) -> io::Result<Profile> {
+    fn profile(&mut self) -> io::Result<Profile> {
         match self {
+            Self::Reserved(profile) => profile
+                .take()
+                .map(|profile| *profile)
+                .ok_or_else(|| io::ErrorKind::InvalidInput.into()),
             Self::Temporary(parent) => Profile::open(parent, ProfileMode::Normal),
             Self::Create { parent, portable } => {
                 Profile::create(parent, ProfileMode::Normal, *portable)
@@ -194,6 +212,7 @@ impl Location {
     fn database<'p>(&self, profile: &'p Profile) -> Result<Database<'p>, DbError> {
         match self {
             Self::Temporary(_) | Self::Create { .. } => Database::open(profile),
+            Self::Reserved(_) => Database::open_current(profile),
             Self::Reopen {
                 expected, inspect, ..
             } => {
@@ -298,7 +317,7 @@ impl Drop for Inbox {
 }
 
 fn serve<T>(
-    parent: Location,
+    mut parent: Location,
     inbox: Inbox,
     abort: CancelToken,
     prepare: Prepare<T>,

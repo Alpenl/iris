@@ -39,6 +39,14 @@ pub(super) struct Lists {
     grants: Grants,
 }
 
+impl Lists {
+    pub(super) fn forget_folder(&mut self, directory: &std::path::Path) {
+        self.grants
+            .paths
+            .retain(|_, path| path.parent() != Some(directory));
+    }
+}
+
 // Never reconstruct a grant from an index, label, checkpoint or another
 // window. Retain only files used by the explicitly viewed list or insert.
 // The resolver re-hashes each requested path before admitting playback.

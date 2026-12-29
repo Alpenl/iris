@@ -104,9 +104,42 @@ pub struct Relink {
     candidate: Observation,
 }
 
+/// A fresh digest of the exact file the user has just approved. This is
+/// single-use. The writer still checks the stamp and current library revision.
+pub struct VerifiedRelink(Relink);
+
 impl Relink {
     pub fn target(&self) -> (MediaKey, &Path) {
         (self.key, &self.candidate.file.path)
+    }
+
+    /// Check the origin before re-opening a picker grant on a reader thread.
+    pub fn belongs_to(&self, profile: u64, session: u64) -> bool {
+        self.base.profile.0 == profile && self.base.session == session
+    }
+
+    /// Re-read the approved candidate on a background reader, never while
+    /// waiting for a decision and never by following a path from the index.
+    pub fn recheck(self, cancel: &CancelToken) -> Result<VerifiedRelink, IndexError> {
+        active(Some(cancel))?;
+        let old = &self.candidate;
+        check_directory(old.file.path.parent().ok_or(LibraryError::Invalid)?)?;
+        FileStamp::verify(&old.file.path, Some(&old.stamp))?;
+        let current = inspect(
+            AuthorizedFile {
+                path: old.file.path.clone(),
+                captured: old.file.captured,
+            },
+            Some(cancel),
+        )?;
+        if current.stamp != old.stamp || current.file.digest != old.file.digest {
+            return Err(LibraryError::Mismatch.into());
+        }
+        active(Some(cancel))?;
+        Ok(VerifiedRelink(Self {
+            candidate: current,
+            ..self
+        }))
     }
 }
 
@@ -500,6 +533,7 @@ impl LibraryIndex {
         db: &mut Database<'_>,
         base: LibraryRevision,
         cancel: Option<&CancelToken>,
+        approved: Option<(&Path, &FileStamp)>,
         edit: impl FnOnce(&mut Library) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         active(cancel)?;
@@ -539,6 +573,13 @@ impl LibraryIndex {
             value,
             expected: self.versions.get(id).copied(),
         }));
+        // Large indexes can take time to serialize. Check the approved
+        // object after assembling the batch, just before publication.
+        if let Some((path, stamp)) = approved {
+            active(cancel)?;
+            check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
+            FileStamp::verify(path, Some(stamp))?;
+        }
         active(cancel)?;
         let committed = db.commit(base.session, &changes)?;
         for (id, _, _) in pending {
@@ -569,7 +610,7 @@ impl LibraryIndex {
         cancel: &CancelToken,
     ) -> Result<(), IndexError> {
         let base = scans.first().ok_or(LibraryError::Invalid)?.base;
-        self.update(db, base, Some(cancel), |library| {
+        self.update(db, base, Some(cancel), None, |library| {
             let mut listings = Vec::with_capacity(scans.len());
             for scan in scans {
                 if scan.base != base || check_directory(&scan.directory)? != scan.modified {
@@ -596,7 +637,17 @@ impl LibraryIndex {
         base: LibraryRevision,
         directory: &Path,
     ) -> Result<(), IndexError> {
-        self.update(db, base, None, |library| {
+        self.disconnect_cancellable(db, base, directory, &CancelToken::new())
+    }
+
+    pub fn disconnect_cancellable(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        directory: &Path,
+        cancel: &CancelToken,
+    ) -> Result<(), IndexError> {
+        self.update(db, base, Some(cancel), None, |library| {
             library.rescan(directory, Vec::new())?;
             Ok(())
         })
@@ -607,12 +658,23 @@ impl LibraryIndex {
         key: MediaKey,
         file: AuthorizedFile,
     ) -> Result<Relink, IndexError> {
+        self.preview_relink_cancellable(key, file, &CancelToken::new())
+    }
+
+    pub fn preview_relink_cancellable(
+        &self,
+        key: MediaKey,
+        file: AuthorizedFile,
+        cancel: &CancelToken,
+    ) -> Result<Relink, IndexError> {
+        active(Some(cancel))?;
         let entry = self.library.get(key).ok_or(LibraryError::Stale)?;
         if entry.available {
             return Err(LibraryError::NotMissing.into());
         }
         check_directory(file.path.parent().ok_or(LibraryError::Invalid)?)?;
-        let candidate = inspect(file, None)?;
+        let candidate = inspect(file, Some(cancel))?;
+        active(Some(cancel))?;
         self.library.check_relink(key, &candidate.file)?;
         Ok(Relink {
             base: self.base,
@@ -628,23 +690,35 @@ impl LibraryIndex {
         db: &mut Database<'_>,
         choice: Relink,
     ) -> Result<(), IndexError> {
-        self.update(db, choice.base, None, |library| {
-            let old = choice.candidate;
-            check_directory(old.file.path.parent().ok_or(LibraryError::Invalid)?)?;
-            FileStamp::verify(&old.file.path, Some(&old.stamp))?;
-            let current = inspect(
-                AuthorizedFile {
-                    path: old.file.path,
-                    captured: old.file.captured,
-                },
-                None,
-            )?;
-            if current.stamp != old.stamp || current.file.digest != old.file.digest {
-                return Err(LibraryError::Mismatch.into());
-            }
-            library.relink(choice.key, current.file)?;
-            Ok(())
-        })
+        if self.base != choice.base {
+            return Err(DbError::Stale.into());
+        }
+        choice.base.check(db)?;
+        let cancel = CancelToken::new();
+        self.confirm_verified_relink(db, choice.recheck(&cancel)?, &cancel)
+    }
+
+    /// Consume a checked candidate. A changed file or stale observation
+    /// cannot be committed while the foreground task is waiting for the writer.
+    pub fn confirm_verified_relink(
+        &mut self,
+        db: &mut Database<'_>,
+        verified: VerifiedRelink,
+        cancel: &CancelToken,
+    ) -> Result<(), IndexError> {
+        let choice = verified.0;
+        let Observation { file, stamp } = choice.candidate;
+        let path = file.path.clone();
+        self.update(
+            db,
+            choice.base,
+            Some(cancel),
+            Some((&path, &stamp)),
+            |library| {
+                library.relink(choice.key, file)?;
+                Ok(())
+            },
+        )
     }
 
     pub fn observe_remote(
@@ -654,7 +728,7 @@ impl LibraryIndex {
         id: ResourceId,
         title: String,
     ) -> Result<MediaKey, IndexError> {
-        self.update(db, base, None, |library| {
+        self.update(db, base, None, None, |library| {
             Ok(library.observe_remote(id, title)?)
         })
     }
@@ -666,7 +740,20 @@ impl LibraryIndex {
         key: MediaKey,
         mark: Mark,
     ) -> Result<(), IndexError> {
-        self.update(db, base, None, |library| Ok(library.mark(key, mark)?))
+        self.mark_cancellable(db, base, key, mark, &CancelToken::new())
+    }
+
+    pub fn mark_cancellable(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        key: MediaKey,
+        mark: Mark,
+        cancel: &CancelToken,
+    ) -> Result<(), IndexError> {
+        self.update(db, base, Some(cancel), None, |library| {
+            Ok(library.mark(key, mark)?)
+        })
     }
 }
 
@@ -786,5 +873,98 @@ mod entry_tests {
         )
         .unwrap();
         assert!(broken(&db));
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+    use crate::{Profile, ProfileMode};
+
+    fn file(path: &Path) -> AuthorizedFile {
+        AuthorizedFile {
+            path: path.to_owned(),
+            captured: None,
+        }
+    }
+
+    #[test]
+    fn revalidation_cannot_outlive_a_grant_rescan_or_file_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("original");
+        let other = root.join("other");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&other).unwrap();
+        let original = home.join("same.mp4");
+        let candidate = other.join("same.mp4");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&candidate, b"new take").unwrap();
+        let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let mut index = LibraryIndex::open(&db).unwrap();
+        let scan = index.revision().scan(&home, [Ok(file(&original))]).unwrap();
+        index.publish(&mut db, scan).unwrap();
+        let key = index.view().entries().next().unwrap().key;
+        index
+            .mark(&mut db, index.revision(), key, Mark::Favorite(true))
+            .unwrap();
+        let revoked = CancelToken::new();
+        revoked.cancel();
+        assert!(
+            index
+                .disconnect_cancellable(&mut db, index.revision(), &home, &revoked)
+                .is_err()
+        );
+        assert!(
+            index
+                .mark_cancellable(
+                    &mut db,
+                    index.revision(),
+                    key,
+                    Mark::Favorite(false),
+                    &revoked
+                )
+                .is_err()
+        );
+        assert!(index.view().get(key).unwrap().available);
+        index.disconnect(&mut db, index.revision(), &home).unwrap();
+        assert!(index.preview_relink(key, file(&candidate)).is_err());
+        fs::write(&candidate, b"original").unwrap();
+        let pick = |index: &LibraryIndex| index.preview_relink(key, file(&candidate)).unwrap();
+        let live = CancelToken::new();
+        assert!(
+            index
+                .preview_relink_cancellable(key, file(&candidate), &revoked)
+                .is_err()
+        );
+        assert!(pick(&index).recheck(&revoked).is_err());
+        let verified = pick(&index).recheck(&live).unwrap();
+        assert!(
+            index
+                .confirm_verified_relink(&mut db, verified, &revoked)
+                .is_err()
+        );
+        let verified = pick(&index).recheck(&live).unwrap();
+        let other_file = other.join("new.mp4");
+        fs::rename(&candidate, &other_file).unwrap();
+        fs::write(&candidate, b"original").unwrap();
+        assert!(
+            index
+                .confirm_verified_relink(&mut db, verified, &live)
+                .is_err()
+        );
+        let verified = pick(&index).recheck(&live).unwrap();
+        let scan = index.revision().scan(&home, [Ok(file(&original))]).unwrap();
+        index.publish(&mut db, scan).unwrap();
+        assert!(
+            index
+                .confirm_verified_relink(&mut db, verified, &live)
+                .is_err()
+        );
+        let restored = LibraryIndex::open(&db).unwrap();
+        let row = restored.view().get(key).unwrap();
+        assert!(row.available && row.favorite);
+        assert!(matches!(&row.location,Location::Local(local) if local.path==original));
     }
 }

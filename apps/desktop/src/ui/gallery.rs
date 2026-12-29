@@ -10,6 +10,7 @@ use gpui::{
 use iris_app::{LocalBatch, Phase, playlist::SourceBrowser};
 use state::{Dock, Filter, Layout, Mode, Mount, Pick, Row, Rows};
 
+mod collection;
 mod filmstrip;
 mod lists;
 mod local;
@@ -41,6 +42,7 @@ enum Command {
     Cancel,
     Filmstrip,
     Lists,
+    Collection,
 }
 
 // The header ends at 13, lyrics use 14–15 and the palette starts at 24.
@@ -49,7 +51,7 @@ enum Command {
 const LIST_TAB: isize = 18;
 const LIBRARY_TAB: isize = LIST_TAB + 2;
 
-const CONTROLS: [Command; 11] = [
+const CONTROLS: [Command; 12] = [
     Command::Density,
     Command::Side,
     Command::Close,
@@ -61,6 +63,7 @@ const CONTROLS: [Command; 11] = [
     Command::Cancel,
     Command::Filmstrip,
     Command::Lists,
+    Command::Collection,
 ];
 
 struct Panel {
@@ -84,6 +87,7 @@ pub(super) struct Gallery {
     panel: Option<Panel>,
     strip: Option<filmstrip::Strip>,
     lists: lists::Lists,
+    collection: Option<collection::Collection>,
     previews: previews::Previews,
     resume_button: Option<usize>,
     mount: Mount,
@@ -105,6 +109,7 @@ impl Gallery {
             panel: None,
             strip: None,
             lists: lists::Lists::default(),
+            collection: None,
             previews: previews::Previews::default(),
             resume_button: None,
             mount: Mount::default(),
@@ -173,6 +178,7 @@ impl Gallery {
         window: &mut Window,
     ) {
         self.lists.view = None;
+        self.collection = None;
         self.previews.clear(window);
         if let Some(strip) = self.strip.as_mut() {
             strip.wheel = state::Wheel::default();
@@ -218,6 +224,7 @@ impl Gallery {
 
     fn unmount(&mut self, reason: Hide, window: &mut Window) {
         self.lists.view = None;
+        self.collection = None;
         self.mount = Mount::default();
         match reason {
             Hide::Switch => self.previews.suspend(window),
@@ -253,7 +260,8 @@ impl Gallery {
     }
 
     pub(super) fn focused(&self, window: &Window) -> bool {
-        self.lists.view.as_ref().is_some_and(|v| v.focused(window))
+        self.collection.as_ref().is_some_and(|v| v.focused(window))
+            || self.lists.view.as_ref().is_some_and(|v| v.focused(window))
             || self.panel.as_ref().is_some_and(|p| p.focused(window))
             || self.strip.as_ref().is_some_and(|s| s.focused(window))
             || self.retry_focused(window)
@@ -319,6 +327,7 @@ impl Desktop {
         self.gallery_enabled()
             && self.gallery.panel.is_some()
             && self.gallery.lists.view.is_none()
+            && self.gallery.collection.is_none()
             && self.gallery.mount.same(mount)
     }
 
@@ -335,7 +344,7 @@ impl Desktop {
                     Command::Add | Command::Cancel => LIBRARY_TAB,
                     Command::Filmstrip => LIBRARY_TAB + 1,
                     // Keep the existing filmstrip → width keyboard sequence.
-                    Command::Lists => LIBRARY_TAB + 3,
+                    Command::Lists | Command::Collection => LIBRARY_TAB + 3,
                 })
             }),
             list: tab(LIST_TAB),
@@ -387,6 +396,7 @@ impl Desktop {
                             | Command::Cancel
                             | Command::Filmstrip
                             | Command::Lists
+                            | Command::Collection
                     )
                 });
             self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
@@ -473,6 +483,7 @@ impl Desktop {
         match command {
             Command::Close => return self.hide_gallery(Hide::Close, window, cx),
             Command::Lists => return self.open_playlists(window, cx),
+            Command::Collection => return self.open_collection(window, cx),
             Command::Filmstrip => return self.toggle_filmstrip(window, cx),
             Command::Add | Command::Cancel => {
                 // A retained Cancel action must never start a new scan or
@@ -515,6 +526,7 @@ impl Desktop {
             || self.gallery_stale()
             || !self.gallery.mount.same(mount)
             || self.gallery.lists.view.is_some()
+            || self.gallery.collection.is_some()
             || !pick.accepts(mount, &self.gallery.rows, index, row)
         {
             return;
@@ -592,6 +604,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.gallery_enabled() && self.gallery.collection.is_some() {
+            return self.collection_key(event, window, cx);
+        }
         if self.gallery_enabled() && self.gallery.lists.view.is_some() {
             return self.playlist_key(event, window, cx);
         }
