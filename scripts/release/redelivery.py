@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Compare two offline public captures with an independently reviewed M5-2b delivery.
+
+Obtain the receipt SHA-256 and Next public-key file SHA-256 from independent
+records. Never derive these pins from the downloads. Use a trusted OpenSSL 3+
+on PATH. This command neither fetches nor installs files and grants no approval.
+
+The original private artifact inventory contains a "redelivery" object:
+  schema=1, revision, version, build, channel="stable", legacy_notice=false,
+  repository, tag, enabled, files={filename: {role, url, size, sha256}}.
+The seven package roles are the public receipt keys. Also supply manifest,
+signature, iris-source, rust-source, media-source, sdk, official-documents,
+official-highlights, official-culling, official-notes, entry-en, entry-zh-Hans,
+recovery-en and recovery-zh-Hans. Multiple sources and SDK artifacts, deltas
+(role "delta") and enabled downloads (role "component:<task>") are supported.
+The roles describe the local inventory, never a new feed or official plugin ID.
+
+--captures contains only en/ and zh-Hans/. Each contains the actual files
+(including its own entry and recovery pages) plus capture.json with schema,
+revision, version, build, channel, legacy_notice, locale and files={filename:
+original_public_url}. Record observed values independently at acquisition.
+The capture is evidence to inspect, not an authority for any digest or key.
+"""
+
+import argparse
+from collections import Counter
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+if __package__:
+    from . import next_install as install, publish_release as release
+else:
+    import next_install as install
+    import publish_release as release
+
+import iris_tasks as tasks
+import legacy_snapshot
+from run_evidence import parse_evidence_json
+
+
+LANGUAGES = ("en", "zh-Hans")
+PAGES = {f"{kind}-{locale}" for kind in ("entry", "recovery") for locale in LANGUAGES}
+OFFICIAL = {"official-documents", "official-highlights", "official-culling", "official-notes"}
+MATERIALS = {"iris-source", "rust-source", "media-source", "sdk"}
+PAIR = {"manifest": release.PAIR["latest.json"], "signature": release.PAIR["latest.json.sig"]}
+SINGLE = tasks.RELEASE_FILES | OFFICIAL | PAGES | PAIR.keys()
+
+
+class Mismatch(ValueError):
+    """Only fixed diagnostics cross the CLI boundary."""
+
+
+def require(condition, why):
+    if not condition:
+        raise Mismatch(why)
+
+
+def _pinned(path, digest):
+    raw = install._small(path)
+    require(raw and sha256(raw).hexdigest() == digest, "independent input digest mismatch")
+    return raw
+
+
+def _json(raw):
+    value = parse_evidence_json(raw.decode("utf-8"))
+    require(isinstance(value, dict), "expected a metadata object")
+    return value
+
+
+def _packages(version, build):
+    """Match the existing staging identifiers to the seven harness keys."""
+    names = {}
+    for role in tasks.RELEASE_FILES:
+        system, arch, kind = role.split("-")
+        target = system + "-" + ("x86_64" if arch == "x64" else arch)
+        form = {"windows": "windows-setup" if kind == "installer" else "windows-zip",
+                "macos": "macos-app", "linux": "linux-appimage"}[system]
+        item = install.identity(target, form, "stable")
+        stem = install.artifact_stem(dict(identity=item, version=version, build=build))
+        names[role] = stem + {"installer": "-setup.exe", "zip": ".zip", "dmg": ".dmg",
+                              "appimage": ".AppImage"}[kind]
+    return names
+
+
+def _public(url):
+    if not isinstance(url, str) or not 0 < len(url) <= 1024 or not re.fullmatch(r"https://[!-~]+", url):
+        return False
+    parsed = urlsplit(url)
+    return (re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", parsed.netloc)
+            and not any(c in url for c in "\\?#%") and "//" not in parsed.path
+            and not {".", "..", "latest"}.intersection(parsed.path.lower().split("/")))
+
+
+def _segment(value):
+    # iris-updater recovery::packages::segment and apply::is_safe_single_filename.
+    return (isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159}", value)
+            and ".." not in value and not value.endswith("."))
+
+
+def _inventory(delivery, receipt, identity):
+    require(isinstance(delivery, dict) and delivery.keys() == identity.keys() | {
+        "repository", "tag", "enabled", "files"}, "incomplete delivery inventory")
+    expected = dict(identity, enabled=receipt["enabled"])
+    require(install.encode({k: delivery[k] for k in expected}) == install.encode(expected)
+            and "M0-6d" not in receipt["enabled"], "wrong revision, channel, build or activation scope")
+    # Feed::configured and Target::allows require a separate, non-latest GitHub release.
+    repo, tag = delivery["repository"], delivery["tag"]
+    require(isinstance(repo, str) and repo.count("/") == 1 and all(map(_segment, repo.split("/")))
+            and repo.lower() != "alpenl/iris" and _segment(tag)
+            and not {"latest", "dev", "preview"}.intersection(re.split("[._-]", tag.lower())),
+            "invalid stable Next origin")
+    prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+    files = delivery["files"]
+    require(isinstance(files, dict) and 0 < len(files) <= install.MAX_FILES, "missing delivery files")
+    packages = _packages(identity["version"], identity["build"])
+    components = {"component:" + key for key in receipt["enabled"]}
+    roles, urls, unique = Counter(), set(), set()
+    for name, row in files.items():
+        install._check_name(name)
+        require("/" not in name and isinstance(row, dict)
+                and row.keys() == {"role", "url", "sha256", "size"}, "unexpected delivery file record")
+        role, url = row["role"], row["url"]
+        require(isinstance(role, str) and role in SINGLE | MATERIALS | components | {"delta"},
+                "unknown or disabled delivery role")
+        release.fingerprint(row["size"], row["sha256"])
+        require(_public(url) and url not in urls, "invalid or repeated public address")
+        urls.add(url)
+        roles[role] += 1
+        if role in packages or role in PAIR or role == "delta":
+            require(url == prefix + name and _segment(name), "wrong Next download channel")
+        if role == "delta" or (role in packages and not role.endswith("-dmg")):
+            # The macOS updater takes a ZIP. DMGs are separate install media.
+            require(row["size"] <= 256 << 20, "oversized update archive")
+        if role in packages:
+            require(packages[role] == name and receipt["packages"][role] == row["sha256"],
+                    "desktop file differs from delivery receipt")
+        if role in PAIR:
+            require(row["size"] <= PAIR[role], "oversized signed input")
+        if role in packages or role in OFFICIAL:
+            require(row["sha256"] not in unique, "one file used for multiple packages")
+            unique.add(row["sha256"])
+    install._unique([*files, "capture.json"])
+    mandatory = MATERIALS | ({"component:M3-2f"} if "M3-2f" in receipt["enabled"] else set())
+    invalid = {role for role in SINGLE if roles[role] != 1} | (mandatory - roles.keys())
+    if invalid:
+        raise Mismatch("missing or duplicated delivery role: " + ", ".join(sorted(invalid)))
+    return files
+
+
+def _snapshot(root, names, records):
+    """Bound directory enumeration and reject links, aliases, hidden extras and non-files."""
+    files = {}
+    for path in install._directory(root).iterdir():
+        require(path.name in names, "unexpected file in capture")
+        files[path.name] = install._stamp(path.lstat())
+    if missing := names - files.keys():
+        roles = {records[name]["role"] if name in records else "capture.json" for name in missing}
+        raise Mismatch(f"missing file in {root.name} capture for " + ", ".join(sorted(roles)))
+    return files
+
+
+def _compare(folder, locale, identity, records, keys, openssl):
+    files = {name: row for name, row in records.items()
+             if row["role"] not in PAGES or row["role"].endswith("-" + locale)}
+    before = _snapshot(folder, files.keys() | {"capture.json"}, files)
+    raw = install._small(folder / "capture.json")
+    expected = dict(identity, locale=locale, files={n: row["url"] for n, row in files.items()})
+    require(install.encode(_json(raw)) == install.encode(expected), "capture identity or public addresses differ")
+    signed = {}
+    for name, row in files.items():
+        sink = io.BytesIO() if row["role"] in PAIR else None
+        try:
+            install._transfer(folder / name, row, sink)
+        except (OSError, ValueError) as error:
+            raise Mismatch(f"changed or unreadable {locale} file for {row['role']}") from error
+        if sink is not None:
+            signed[row["role"]] = sink.getvalue()
+    # The signed bytes are pinned to the reviewed artifact. The host owns feed decoding.
+    require(release.sign.verify_manifest_signature(signed["manifest"], signed["signature"], keys, openssl),
+            "Next manifest signature mismatch")
+    return before, sha256(raw).hexdigest()
+
+
+def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, next_keys_sha256,
+            revision, version, build):
+    """Read-only comparison. No inferred credentials, candidate generation or receipt writing."""
+    root = install._directory(captures)
+    paths = [p.absolute() for p in (receipt, artifact, support, next_keys)]
+    require(len(set(paths)) == len(paths) and all(not p.is_relative_to(root) for p in paths),
+            "independent controls must be separate from public copies")
+    for path in paths:
+        install._local(path)
+        install._directory(path.parent)
+    stamps = {p: install._stamp(p.lstat()) for p in paths}
+    approved = _json(_pinned(receipt, receipt_sha256))
+    tasks.check_receipt("M5-2b", dict(scope="发行", required_checks=["local", "ci", *tasks.CHECKS["发行"]]), approved)
+    _, frozen = legacy_snapshot.inputs()
+    require(re.fullmatch("[0-9a-f]{40}", revision) and revision not in {"0" * 40, frozen["player"]["commit"]}
+            and approved["revision"] == revision
+            and re.fullmatch(r"0\.0\.(0|[1-9][0-9]{0,4})", version) and int(version[4:]) <= 65535
+            and type(build) is int and 1 <= build <= 65535, "wrong candidate revision, version or build")
+    identity = dict(schema=1, revision=revision, version=version, build=build, channel="stable", legacy_notice=False)
+    inventory = _json(_pinned(artifact, approved["artifact_sha256"]))
+    files = _inventory(inventory.get("redelivery"), approved, identity)
+    _pinned(support, approved["support_sha256"])
+    keys = release.sign.parse_public_keys(_pinned(next_keys, next_keys_sha256).decode("utf-8"))
+    legacy = release.sign.parse_public_keys(install._small(release.sign.DEFAULT_PUBLIC_KEYS).decode("utf-8"))
+    require(legacy and 0 < len(keys) <= 32 and len(set(keys)) == len(keys) and not set(keys).intersection(legacy),
+            "missing, repeated or legacy Next key")
+    openssl = shutil.which("openssl")
+    require(openssl and not Path(openssl).resolve().is_relative_to(root), "trusted OpenSSL required")
+    observed = {}
+    for locale in LANGUAGES:
+        observed[locale] = _compare(root / locale, locale, identity, files, keys, openssl)
+    require(all(p.name in LANGUAGES for p in root.iterdir()), "unexpected capture directories")
+    for locale, (before, _) in observed.items():
+        require(_snapshot(root / locale, before.keys(), files) == before, "capture changed during comparison")
+    require(all(install._stamp(p.lstat()) == stamp for p, stamp in stamps.items()),
+            "control input changed during comparison")
+    return dict(mode="offline-comparison", revision=revision, version=version, build=build, channel="stable",
+                receipt_sha256=receipt_sha256, packages=len(tasks.RELEASE_FILES),
+                inventory_sha256=approved["artifact_sha256"], support_sha256=approved["support_sha256"],
+                next_keys_sha256=next_keys_sha256,
+                files_per_locale={k: len(v[0]) - 1 for k, v in observed.items()},
+                capture_sha256={k: v[1] for k, v in observed.items()},
+                release_eligible=False, public_fetch_verified=False, manual_review_required=True,
+                history_audited=False, feed_decoded=False, installation_verified=False)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    for name in ("receipt", "artifact", "support", "captures", "next-keys"):
+        parser.add_argument("--" + name, required=True, type=Path)
+    for name in ("receipt-sha256", "next-keys-sha256", "revision", "version"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--build", required=True, type=int)
+    args = parser.parse_args(argv)
+    try:
+        result = compare(**vars(args))
+    except Mismatch as error:
+        print(f"Comparison stopped: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError, subprocess.SubprocessError):
+        print("Comparison stopped: invalid controls, capture or verification tool", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

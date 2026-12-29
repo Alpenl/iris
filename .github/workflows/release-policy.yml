@@ -4,9 +4,9 @@ on:
     types: [checks_requested]
   workflow_dispatch:
   pull_request:
-    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/**', 'Resources/**', 'resources/**', 'apps/**/Cargo.toml', 'apps/**/build.rs', 'tools/**', 'build/**', 'sdk/**', 'contracts/**', 'plugins/bundled/**', 'scripts/test_verify_payload.py', 'third_party/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
+    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/**', 'Resources/**', 'resources/**', 'apps/**/Cargo.toml', 'apps/**/build.rs', 'tools/**', 'build/**', 'sdk/**', 'contracts/**', 'plugins/bundled/**', 'scripts/test_verify_payload.py', 'scripts/test_redelivery.py', 'scripts/iris_tasks.py', 'third_party/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
   push:
-    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/**', 'Resources/**', 'resources/**', 'apps/**/Cargo.toml', 'apps/**/build.rs', 'tools/**', 'build/**', 'sdk/**', 'contracts/**', 'plugins/bundled/**', 'scripts/test_verify_payload.py', 'third_party/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
+    paths: ['scripts/release/**', 'scripts/ci-deps-hash.py', 'scripts/build-official-plugins.py', 'scripts/run-plugin-v2-ci.py', 'scripts/rust_tests.py', 'scripts/test_package.py', 'scripts/check-project.py', 'scripts/check-windows-installer.py', '.github/workflows/**', 'Resources/**', 'resources/**', 'apps/**/Cargo.toml', 'apps/**/build.rs', 'tools/**', 'build/**', 'sdk/**', 'contracts/**', 'plugins/bundled/**', 'scripts/test_verify_payload.py', 'scripts/test_redelivery.py', 'scripts/iris_tasks.py', 'third_party/**', 'LICENSE-*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**/Cargo.toml', 'examples/**/Cargo.toml', 'deny.toml']
 permissions:
   contents: read
 concurrency:
@@ -44,7 +44,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -B -m unittest scripts/test_package.py scripts/test_verify_payload.py
+          python -B -m unittest scripts/test_package.py scripts/test_verify_payload.py scripts/test_redelivery.py
           python -B scripts/release/fetch-media-sdk.py validate
           python -B - <<'PY'
           import ast, pathlib, runpy, json

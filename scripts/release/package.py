@@ -319,6 +319,7 @@ def _application_input_paths():
             "scripts/legacy_snapshot.py",
             "scripts/docs_baseline.py",
             "scripts/run_evidence.py",
+            "scripts/iris_tasks.py",
             "scripts/fixtures/iris-next-baseline.json",
             "scripts/fixtures/iris-legacy-release.json",
         )

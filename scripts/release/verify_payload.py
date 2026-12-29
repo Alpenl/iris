@@ -131,8 +131,9 @@ def required_inputs(manifest: dict) -> set[str]:
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
         "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
         "scripts/iris-plugin.py", "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
-        "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py",
+        "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py", "scripts/iris_tasks.py",
         "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
+        "scripts/release/redelivery.py", "scripts/release/publish_release.py",
         "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
         "Resources/PluginRollback.json",
         "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
@@ -171,7 +172,7 @@ def required_inputs(manifest: dict) -> set[str]:
             "src/wasm/tests.rs", "tests/wasm.rs",
         ),
         "crates/iris-mpv": ("src/lib.rs", "build.rs"),
-        "crates/iris-updater": ("src/lib.rs", "src/bin/iris-updater.rs", "src/manifest.rs",
+        "crates/iris-updater": ("update-signing.pub", "src/lib.rs", "src/bin/iris-updater.rs", "src/manifest.rs",
                                  "tests/support/previous_client.rs"),
     }.items():
         if member in manifest["workspace"]["members"]:

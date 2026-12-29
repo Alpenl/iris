@@ -160,6 +160,7 @@ class RebuildTests(unittest.TestCase):
 
         with patch.object(rebuild.subprocess, "run") as run:
             for name in ("scripts/release/REBUILD.md", "scripts/release/build-media.py", "scripts/check-windows-installer.py",
+                         "scripts/iris_tasks.py", "scripts/release/redelivery.py", "scripts/release/publish_release.py",
                          "tests/probes/plugin_ui/panel.jsx", "tests/probes/media/timeline.mkv", "apps/desktop/app.manifest",
                          "tools/cli/src/main.rs", "crates/iris-data/src/lib.rs", "crates/iris-plugin-host/Cargo.toml",
                          "third_party/renderer/Cargo.toml", "scripts/release/build-delta.py",
@@ -436,7 +437,7 @@ class VerifyPayload(unittest.TestCase):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(paths[name].read_bytes())
-        for entry in ("release/rebuild.py", "release/verify_payload.py", "release/package.py",
+        for entry in ("release/rebuild.py", "release/verify_payload.py", "release/package.py", "release/redelivery.py",
                       "release/community_plugins.py", "release/plugin_rollback.py", "release/sign-latest-manifest.py",
                       "release/verify_upgrade.py",
                       "check-windows-installer.py", "release/next_install.py"):
@@ -548,6 +549,7 @@ class VerifyPayload(unittest.TestCase):
             "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
             "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
             "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
+            "scripts/release/redelivery.py", "scripts/release/publish_release.py",
             "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
             "scripts/release/community_plugins.py", "scripts/release/plugin_rollback.py",
             "scripts/release/sign-latest-manifest.py", "scripts/release/verify_upgrade.py", "Resources/PluginRollback.json",
@@ -574,7 +576,7 @@ class VerifyPayload(unittest.TestCase):
             "plugins/bundled/demo/plugin.json", "Resources/icon.svg", "apps/desktop/build.rs", "tools/codegen/schema.json",
             "scripts/iris-plugin.py", "tests/probes/media/generate.py", "tests/probes/media/timeline.mkv",
             "crates/iris-media/tests/clockwise.jpg",
-            "scripts/legacy_snapshot.py", "scripts/run_evidence.py", "scripts/docs_baseline.py",
+            "scripts/legacy_snapshot.py", "scripts/run_evidence.py", "scripts/iris_tasks.py", "scripts/docs_baseline.py",
             "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
         }
         unrelated = {"out/local.mkv", "tests/probes/media/debug.mkv", "tests/probes/media/out/local.mkv",

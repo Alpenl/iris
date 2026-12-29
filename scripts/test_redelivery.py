@@ -1,0 +1,438 @@
+"""Synthetic handoffs only. No downloads, installations, release accounts or trusted keys."""
+import base64
+import contextlib
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+if __package__:
+    from . import iris_tasks as tasks
+    from .release import publish_release
+    from .release import redelivery as tool
+else:
+    import iris_tasks as tasks
+    from release import publish_release
+    from release import redelivery as tool
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True) + "\n").encode()
+
+
+def digest(raw):
+    return sha256(raw).hexdigest()
+
+
+def archive(comment=b""):
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, "w") as z:
+        z.writestr(zipfile.ZipInfo("Iris Next/iris.exe"), b"identical test payload")
+        z.comment = comment
+    return result.getvalue()
+
+
+class Redelivery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Use a disposable test key and the real verifier. Never load a signing environment variable.
+        pem = subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519"],
+                             capture_output=True, check=True).stdout
+        public = subprocess.run(["openssl", "pkey", "-pubout", "-outform", "DER"], input=pem,
+                                capture_output=True, check=True).stdout[-32:]
+        cls.keys = base64.b64encode(public) + b"\n"
+        cls.manifest = b"opaque fixture for the approved decoder\n"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "feed"
+            path.write_bytes(cls.manifest)
+            cls.signature = publish_release.sign.sign_manifest(path, pem.decode(), [public])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.readback = self.root / "readback"
+        self.revision = "7" * 40
+        self.identity = dict(schema=1, revision=self.revision, version="0.0.68", build=23,
+                             channel="stable", legacy_notice=False)
+        self.repository = "test-only/isolated-next"
+        self.tag = "stable-v0.0.68"
+        self.site = "https://github.com/" + self.repository + "/releases/download/" + self.tag + "/"
+        stem = "Iris-Next-stable-0.0.68-b23-"
+        self.packages = {
+            "windows-x64-installer": stem + "windows-x86_64-setup.exe",
+            "windows-x64-zip": stem + "windows-x86_64.zip",
+            "macos-arm64-dmg": stem + "macos-arm64.dmg",
+            "macos-arm64-zip": stem + "macos-arm64.zip",
+            "macos-x64-dmg": stem + "macos-x86_64.dmg",
+            "macos-x64-zip": stem + "macos-x86_64.zip",
+            "linux-x64-appimage": stem + "linux-x86_64.AppImage",
+        }
+        labels = self.packages | {
+            "manifest": "next-feed", "signature": "next-feed.sig",
+            "iris-source": "iris.tar.gz", "rust-source": "rust.tar.gz", "media-source": "media.tar.gz",
+            "sdk": "sdk.crate", "official-documents": "documents.irisplugin",
+            "official-highlights": "highlights.irisplugin", "official-culling": "culling.irisplugin",
+            "official-notes": "notes.irisplugin", "component:M3-2f": "slides.bin",
+            "entry-en": "en.html", "entry-zh-Hans": "zh.html",
+            "recovery-en": "recovery-en.html", "recovery-zh-Hans": "recovery-zh.html",
+        }
+        self.bytes = {name: ("fixture " + role).encode() for role, name in labels.items()}
+        self.bytes["next-feed"] = self.manifest
+        self.bytes["next-feed.sig"] = self.signature
+        self.zip = self.packages["windows-x64-zip"]
+        self.bytes[self.zip] = archive()
+        self.files = {}
+        for role, name in labels.items():
+            host = "https://example.invalid/" if role.startswith(("entry-", "recovery-")) else self.site
+            raw = self.bytes[name]
+            self.files[name] = dict(role=role, size=len(raw), sha256=digest(raw), url=host + name)
+        self.delivery = dict(self.identity, repository=self.repository, tag=self.tag, enabled=["M3-2f"],
+                             files=self.files)
+        self.controls = {"redelivery": self.delivery, "other_internal_records": []}
+        self.snapshots = {}
+        for lang in ("en", "zh-Hans"):
+            folder = self.readback / lang
+            folder.mkdir(parents=True)
+            urls = {}
+            for name, row in self.files.items():
+                if row["role"].startswith(("entry-", "recovery-")) and not row["role"].endswith("-" + lang):
+                    continue
+                (folder / name).write_bytes(self.bytes[name])
+                urls[name] = row["url"]
+            self.snapshots[lang] = dict(self.identity, locale=lang, files=urls)
+            (folder / "capture.json").write_bytes(encode(self.snapshots[lang]))
+        self.support = b"synthetic support snapshot"
+        (self.root / "support").write_bytes(self.support)
+        (self.root / "keys").write_bytes(self.keys)
+        self.receipt = dict(schema=1, task="M5-2b", base="5" * 40, revision=self.revision, dirty=False,
+                            scope="发行", run_id="test-only", review_id="test-review",
+                            performed_by="fixture-a", reviewed_by="fixture-b", reviewed_on="2026-01-01",
+                            enabled=["M3-2f"], support_sha256=digest(self.support), coverage_sha256="4" * 64,
+                            packages={k: self.files[n]["sha256"] for k, n in self.packages.items()},
+                            checks=[dict(id=key, matched=1, status="passed", sha256=digest(key.encode()))
+                                    for key in ("local", "ci", "windows", "macos", "linux-x11", "linux-wayland",
+                                                "release")])
+        self.args = ["--receipt", str(self.root / "receipt"), "--artifact", str(self.root / "inventory"),
+                     "--support", str(self.root / "support"), "--captures", str(self.readback),
+                     "--next-keys", str(self.root / "keys"), "--next-keys-sha256", digest(self.keys),
+                     "--revision", self.revision, "--version", "0.0.68", "--build", "23"]
+        self.pin()
+
+    def pin(self):
+        raw = encode(self.controls)
+        (self.root / "inventory").write_bytes(raw)
+        self.receipt["artifact_sha256"] = digest(raw)
+        (self.root / "receipt").write_bytes(encode(self.receipt))
+        self.pinned = self.args + ["--receipt-sha256", digest(encode(self.receipt))]
+
+    def test_summary_alone_cannot_detect_repackaging(self):
+        # A valid public receipt has no paths to a fresh public capture.
+        actual = archive(b"different outer bytes")
+        with zipfile.ZipFile(io.BytesIO(actual)) as z:
+            self.assertEqual(z.read("Iris Next/iris.exe"), b"identical test payload")
+        self.assertNotEqual(digest(actual), self.receipt["packages"]["windows-x64-zip"])
+        (self.readback / "en" / self.zip).write_bytes(actual)
+        tasks.check_receipt("M5-2b", dict(scope="发行", required_checks=["local", "ci", *tasks.CHECKS["发行"]]),
+                            self.receipt)
+        self.reject("changed or unreadable")
+
+    def invoke(self, args=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tool.main(self.pinned if args is None else args)
+        self.assertNotIn(str(self.root), out.getvalue() + err.getvalue())
+        return rc, out.getvalue(), err.getvalue()
+
+    def reject(self, reason="", args=None):
+        rc, out, err = self.invoke(args)
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn(reason, err)
+        self.assertIn("Comparison stopped", err)
+
+    def test_isolated_cli_checks_both_captures_without_creating_an_approval(self):
+        def contents():
+            return {p.relative_to(self.root): digest(p.read_bytes())
+                    for p in self.root.rglob("*") if p.is_file()}
+
+        before = contents()
+        result = subprocess.run([sys.executable, "-I", "-B", tool.__file__, *self.pinned],
+                                capture_output=True, text=True, cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(contents(), before)
+        self.assertNotIn(str(self.root), result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["packages"], 7)
+        self.assertEqual(report["receipt_sha256"], digest(encode(self.receipt)))
+        self.assertEqual(report["inventory_sha256"], digest(encode(self.controls)))
+        self.assertEqual(report["support_sha256"], digest(self.support))
+        self.assertEqual(report["next_keys_sha256"], digest(self.keys))
+        self.assertEqual(report["files_per_locale"], {"en": 20, "zh-Hans": 20})
+        self.assertEqual(report["capture_sha256"], {
+            lang: digest((self.readback / lang / "capture.json").read_bytes()) for lang in self.snapshots})
+        self.assertTrue(report["manual_review_required"])
+        self.assertFalse(any(report[k] for k in ("release_eligible", "public_fetch_verified", "history_audited",
+                                                "installation_verified", "feed_decoded")))
+        self.assertNotIn("task", report)
+        self.assertNotIn("checks", report)
+
+    def test_each_retrieved_file_is_mandatory_in_its_own_language(self):
+        for locale, snapshot in self.snapshots.items():
+            for name in snapshot["files"]:
+                file = self.readback / locale / name
+                with self.subTest(locale=locale, name=name):
+                    file.unlink()
+                    self.reject("missing file")
+                    file.write_bytes(self.bytes[name])
+
+    def test_same_size_changes_wrong_language_and_extra_files_are_rejected(self):
+        for locale, snapshot in self.snapshots.items():
+            for name in snapshot["files"]:
+                file = self.readback / locale / name
+                raw = self.bytes[name]
+                with self.subTest(locale=locale, name=name):
+                    file.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+                    self.reject("changed or unreadable")
+                    file.write_bytes(raw)
+        extra = self.readback / "en" / "wrong-channel.exe"
+        extra.touch()
+        self.reject("unexpected file")
+        extra.unlink()
+        (self.readback / "preview").mkdir()
+        self.reject("unexpected capture")
+
+    def test_observed_addresses_and_build_identity_are_independent_of_bytes(self):
+        for locale, data in self.snapshots.items():
+            path = self.readback / locale / "capture.json"
+            for changes in (dict(channel="preview"), dict(revision="1" * 40), dict(build=True),
+                            dict(version="0.0.69"), dict(build=22), dict(locale="other"),
+                            dict(schema=True), dict(legacy_notice=True), dict(approved=True),
+                            dict(files={**data["files"], self.zip: "https://example.invalid/other"}),
+                            dict(files={self.zip: data["files"][self.zip]})):
+                with self.subTest(locale=locale, fields=list(changes)):
+                    path.write_bytes(encode(data | changes))
+                    self.reject("capture identity")
+            path.write_bytes(encode(data))
+
+    def test_untrusted_controls_cannot_be_replaced_or_self_reported(self):
+        for name in ("keys", "receipt", "inventory", "support"):
+            p = self.root / name
+            data = p.read_bytes()
+            p.write_bytes(data + b"\n")
+            with self.subTest(name=name):
+                self.reject("independent input")
+            p.write_bytes(data)
+        for flag, value in (("--revision", "9" * 40), ("--version", "0.1.0"), ("--version", "0.0.69"),
+                            ("--build", "4"), ("--build", "65536"), ("--receipt-sha256", "a" * 64),
+                            ("--next-keys-sha256", "b" * 64), ("--artifact", str(self.root / "receipt")),
+                            ("--support", str(self.readback / "en/sdk.crate"))):
+            args = self.pinned.copy()
+            args[args.index(flag) + 1] = value
+            with self.subTest(flag=flag):
+                self.reject(args=args)
+
+    def test_earlier_stage_self_review_empty_checks_and_stale_release_cannot_replace_delivery(self):
+        original = dict(self.receipt)
+        for changes in (dict(task="M5-2a"), dict(task="M5-2c"), dict(checks=[]), dict(dirty=True),
+                        dict(reviewed_by="fixture-a"), dict(revision="8" * 40), dict(enabled=["M0-6d"]),
+                        dict(checks=original["checks"][:-1]), dict(support_sha256="f" * 64),
+                        dict(packages={**original["packages"], "windows-x64-zip": "b" * 64})):
+            with self.subTest(fields=list(changes)):
+                self.receipt = original | changes
+                self.pin()
+                self.reject()
+
+    def test_private_manifest_cannot_drop_an_entire_role_or_promote_another_channel(self):
+        before = self.delivery.copy()
+        for name in self.files:
+            with self.subTest(removed=name):
+                self.controls["redelivery"] = before | {"files": {k: v for k, v in self.files.items() if k != name}}
+                self.pin()
+                self.reject("missing or duplicated delivery role")
+        for changes in (dict(enabled=[]), dict(channel="dev"), dict(revision="8" * 40), dict(legacy_notice=True),
+                        dict(repository="ALPENL/IRIS"), dict(tag="latest"), dict(tag="next-preview-0.0.68"),
+                        dict(build="23"), dict(schema=True), dict(stage="offline-unsigned")):
+            with self.subTest(fields=list(changes)):
+                self.controls["redelivery"] = before | changes
+                self.pin()
+                self.reject()
+
+    def test_stable_package_names_are_bound_to_their_role(self):
+        original = self.files.pop(self.zip)
+        for name in (self.zip.replace("stable", "preview"), self.zip.replace("b23", "b1"),
+                     self.zip.replace("windows", "linux"), self.zip.replace("0.0.68", "0.0.69")):
+            self.files[name] = original | {"url": self.site + name}
+            self.pin()
+            with self.subTest(name=name):
+                self.reject("desktop file")
+            del self.files[name]
+
+    def test_update_urls_and_sizes_must_also_fit_the_updater(self):
+        for repo, tag in (("test-only/next..live", self.tag), (self.repository, "stable."),
+                          (self.repository, "v" * 161)):
+            origin = f"https://github.com/{repo}/releases/download/{tag}/"
+            rows = {name: row | {"url": row["url"].replace(self.site, origin)}
+                    for name, row in self.files.items()}
+            for lang, snapshot in self.snapshots.items():
+                urls = {name: rows[name]["url"] for name in snapshot["files"]}
+                (self.readback / lang / "capture.json").write_bytes(encode(snapshot | {"files": urls}))
+            self.controls["redelivery"] = self.delivery | dict(repository=repo, tag=tag, files=rows)
+            self.pin()
+            with self.subTest(repo=repo, tag=tag):
+                self.reject("invalid stable Next origin")
+        for name in ("feed..sig", "f" * 161):
+            rows = self.files.copy()
+            rows[name] = rows.pop("next-feed.sig") | {"url": self.site + name}
+            for lang, snapshot in self.snapshots.items():
+                folder = self.readback / lang
+                urls = snapshot["files"].copy()
+                del urls["next-feed.sig"]
+                urls[name] = rows[name]["url"]
+                (folder / "capture.json").write_bytes(encode(snapshot | {"files": urls}))
+                (folder / "next-feed.sig").rename(folder / name)
+            self.controls["redelivery"] = self.delivery | dict(files=rows)
+            self.pin()
+            with self.subTest(name=name):
+                self.reject("download channel")
+            for lang, snapshot in self.snapshots.items():
+                folder = self.readback / lang
+                (folder / name).rename(folder / "next-feed.sig")
+                (folder / "capture.json").write_bytes(encode(snapshot))
+        self.controls["redelivery"] = self.delivery
+        self.files[self.zip]["size"] = (256 << 20) + 1
+        self.pin()
+        self.reject("oversized update")
+
+    def test_same_download_cannot_contribute_twice_or_redirect_to_legacy(self):
+        original = self.files["documents.irisplugin"]
+        for changes in (dict(sha256=self.files["notes.irisplugin"]["sha256"]),
+                        dict(url=self.files["notes.irisplugin"]["url"]), dict(role="official-notes"),
+                        dict(role="component:M3-2m"), dict(size=False), dict(sha256="wrong")):
+            self.files["documents.irisplugin"] = original | changes
+            self.pin()
+            with self.subTest(changes=changes):
+                self.reject()
+        self.files["documents.irisplugin"] = original
+        for bad in ("http://example.invalid/path", "https://user:secret@example.invalid/a",
+                    "https://example.invalid/?token=secret", "https://example.invalid/../x",
+                    "https://example.invalid/%2e%2e/x", "https://example.invalid/latest/next-feed",
+                    "https://github.com/Alpenl/iris/releases/download/v0.0.68/next-feed"):
+            with self.subTest(bad=bad):
+                self.files["next-feed"]["url"] = bad
+                self.pin()
+                self.reject()
+
+    def test_matching_wrong_signature_or_changed_manifest_cannot_pass_even_when_repinned(self):
+        for name, body in (("next-feed", self.manifest + b" "), ("next-feed.sig", base64.b64encode(bytes(64)))):
+            for lang in self.snapshots:
+                (self.readback / lang / name).write_bytes(body)
+            record = self.files[name].copy()
+            self.files[name].update(size=len(body), sha256=digest(body))
+            self.pin()
+            with self.subTest(name=name):
+                self.reject("signature mismatch")
+            self.files[name] = record
+            for lang in self.snapshots:
+                (self.readback / lang / name).write_bytes(self.bytes[name])
+
+    def test_legacy_or_empty_keyring_and_missing_verifier_stop_comparison(self):
+        with patch.object(tool.shutil, "which", return_value=None):
+            self.reject("OpenSSL")
+        for key in (b"# empty\n", self.keys * 2, self.keys * 33, publish_release.sign.DEFAULT_PUBLIC_KEYS.read_bytes()):
+            (self.root / "keys").write_bytes(key)
+            args = self.pinned.copy()
+            args[args.index("--next-keys-sha256") + 1] = digest(key)
+            self.reject("key", args)
+
+    def test_absent_legacy_key_information_cannot_establish_key_separation(self):
+        legacy = self.root / "legacy"
+        legacy.write_bytes(b"# empty legacy keys\n")
+        with patch.object(tool.release.sign, "DEFAULT_PUBLIC_KEYS", legacy):
+            self.reject("key")
+
+    def test_frozen_legacy_revision_cannot_be_relabelled_as_next(self):
+        frozen = Path(__file__).with_name("fixtures") / "iris-legacy-release.json"
+        commit = json.loads(frozen.read_bytes())["player"]["commit"]
+        self.args[self.args.index("--revision") + 1] = commit
+        self.receipt["revision"] = self.delivery["revision"] = commit
+        for lang, snapshot in self.snapshots.items():
+            (self.readback / lang / "capture.json").write_bytes(encode(snapshot | {"revision": commit}))
+        self.pin()
+        self.reject("candidate revision")
+
+    def test_unshipped_optional_component_is_absent_and_extra_authorized_sdk_material_is_checked(self):
+        self.receipt["enabled"] = self.delivery["enabled"] = []
+        del self.files["slides.bin"]
+        extra = b"a separate SDK artifact"
+        self.files["author.zip"] = dict(role="sdk", url=self.site + "author.zip",
+                                        size=len(extra), sha256=digest(extra))
+        self.pin()
+        for lang, snapshot in self.snapshots.items():
+            folder = self.readback / lang
+            (folder / "slides.bin").unlink()
+            (folder / "author.zip").write_bytes(extra)
+            del snapshot["files"]["slides.bin"]
+            snapshot["files"]["author.zip"] = self.site + "author.zip"
+            (folder / "capture.json").write_bytes(encode(snapshot))
+        self.assertEqual(self.invoke()[0], 0)
+        (self.readback / "en/author.zip").unlink()
+        self.reject("missing file")
+
+    def test_approved_delta_must_use_the_next_channel(self):
+        name, raw = "upgrade.delta.zip", b"single step test artifact"
+        self.files[name] = dict(role="delta", size=len(raw), sha256=digest(raw), url=self.site + name)
+        for lang, snapshot in self.snapshots.items():
+            (self.readback / lang / name).write_bytes(raw)
+            snapshot["files"][name] = self.site + name
+            (self.readback / lang / "capture.json").write_bytes(encode(snapshot))
+        self.pin()
+        self.assertEqual(self.invoke()[0], 0)
+        self.files[name]["url"] = "https://github.com/Alpenl/iris/releases/download/v0.0.68/" + name
+        self.pin()
+        self.reject("download channel")
+
+    def test_duplicate_json_keys_aliases_and_path_injection_fail(self):
+        path = self.readback / "en/capture.json"
+        raw = path.read_bytes()
+        path.write_bytes(b'{"schema":1,' + raw[1:])
+        self.reject()
+        path.write_bytes(raw)
+        for name in ("../outside", "sub/file", "C:stream", "sdk.crate.", "SDK.crate", "capture.json",
+                     "NUL.txt", "latest.json", "next-feed.sig/child"):
+            self.files[name] = self.files["sdk.crate"] | {"url": self.site + "extra", "role": "sdk"}
+            self.pin()
+            with self.subTest(name=name):
+                self.reject()
+            del self.files[name]
+
+    def test_linked_public_bytes_or_swapped_files_during_verification_fail(self):
+        file = self.readback / "zh-Hans" / self.zip
+        peer = self.readback / "en" / self.zip
+        file.unlink()
+        file.hardlink_to(peer)
+        self.reject()
+        file.unlink()
+        if sys.platform != "win32":
+            file.symlink_to(peer)
+            self.reject()
+            file.unlink()
+        file.write_bytes(self.bytes[self.zip])
+        verify = tool.release.sign.verify_manifest_signature
+
+        def change(*args):
+            if args and peer.read_bytes() == self.bytes[self.zip]:
+                peer.write_bytes(b"changed after the first transfer")
+            return verify(*args)
+
+        with patch.object(tool.release.sign, "verify_manifest_signature", side_effect=change):
+            self.reject("changed during comparison")
+
+
+if __name__ == "__main__":
+    unittest.main()
