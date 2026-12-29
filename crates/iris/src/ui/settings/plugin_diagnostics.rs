@@ -12,7 +12,6 @@ use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
-use super::super::dialogs::confirm::DestructiveAction;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::chip_button;
 use super::super::kit::{
@@ -20,6 +19,7 @@ use super::super::kit::{
     vstack,
 };
 use super::super::state::PluginInstallTarget;
+use super::super::state::confirm::DestructiveAction;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};

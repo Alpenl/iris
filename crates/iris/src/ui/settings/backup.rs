@@ -13,15 +13,12 @@ use gpui::{
     Styled, Window, prelude::FluentBuilder,
 };
 use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, write_backup_file};
-use iris_core::keymap::Keymap;
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
-use super::super::dialogs::confirm::DestructiveAction;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{chip_button, setting_row, toggle};
 use super::super::kit::{Button, ButtonSize, ButtonVariant, hstack, text_label, vstack};
-use super::super::state::{GeneralView, SettingsTab};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use super::super::window_manager::{ProfileRequest, WindowManager};
@@ -36,88 +33,6 @@ fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     file.take((MAX_BACKUP_BYTES + 1) as u64)
         .read_to_end(&mut buf)?;
     Ok(buf)
-}
-
-/// The dialog owns exactly the bytes it inspected, including for a clipboard
-/// restore. Keep the original request for cross-window write ordering.
-pub(crate) struct BackupRestore {
-    bytes: Vec<u8>,
-    request: ProfileRequest,
-    present: BackupSelection,
-    shortcuts: Option<Keymap>,
-}
-
-fn selected_sections(
-    bytes: &[u8],
-    selection: BackupSelection,
-) -> Result<BackupSelection, BackupError> {
-    let bundle = iris_core::backup::inspect_selected_backup(bytes, selection)?;
-    Ok(BackupSelection {
-        settings: bundle.settings.is_some(),
-        keymap: bundle.keymap.is_some(),
-        bookmarks: bundle.bookmarks.is_some(),
-        presets: bundle.presets.is_some(),
-    })
-}
-
-fn still_selected(
-    selected: BackupSelection,
-    original: BackupSelection,
-    present: BackupSelection,
-    remaining: Option<BackupSelection>,
-) -> bool {
-    selected == original
-        && remaining.is_some_and(|live| {
-            present.any()
-                && (!present.settings || live.settings)
-                && (!present.keymap || live.keymap)
-                && (!present.presets || live.presets)
-                && (!present.bookmarks || live.bookmarks)
-        })
-}
-
-impl BackupRestore {
-    pub(in crate::ui) fn warning(&self, loc: UiLocale) -> String {
-        s_bk::confirm_restore_warning(
-            loc,
-            self.present,
-            self.shortcuts
-                .as_ref()
-                .map_or(0, Keymap::custom_target_count),
-        )
-    }
-
-    pub(in crate::ui) fn current(
-        &self,
-        shell: &WindowShell,
-        cx: &mut Context<WindowShell>,
-    ) -> bool {
-        shell.overlays.settings_open
-            && shell.overlays.settings_tab == SettingsTab::General
-            && matches!(
-                shell.overlays.general_view,
-                GeneralView::Backup | GeneralView::BackupAdvanced
-            )
-            && self
-                .shortcuts
-                .as_ref()
-                .is_none_or(|snapshot| snapshot == shell.keymap())
-            && still_selected(
-                shell.overlays.backup_selection,
-                self.request.selected,
-                self.present,
-                WindowManager::profile_imports(cx).remaining(&self.request, shell.app.workbench()),
-            )
-    }
-
-    pub(in crate::ui) fn apply(
-        &self,
-        shell: &mut WindowShell,
-        window: &mut Window,
-        cx: &mut Context<WindowShell>,
-    ) {
-        shell.restore_selected_backup(&self.bytes, &self.request, self.present, window, cx);
-    }
 }
 
 impl WindowShell {
@@ -151,7 +66,7 @@ impl WindowShell {
         }
     }
 
-    fn restore_selected_backup(
+    pub(in crate::ui) fn restore_selected_backup(
         &mut self,
         bytes: &[u8],
         request: &ProfileRequest,
@@ -300,42 +215,6 @@ impl WindowShell {
             });
         })
         .detach();
-    }
-
-    // Confirm the actual validated sections, after the file picker. Keep these
-    // exact bytes and the original request across the asynchronous prompt.
-    fn confirm_backup(
-        &mut self,
-        bytes: Vec<u8>,
-        request: ProfileRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_settings_window(window) || self.overlays.backup_selection != request.selected {
-            return;
-        }
-        let Some(selection) =
-            WindowManager::profile_imports(cx).remaining(&request, self.app.workbench())
-        else {
-            return;
-        };
-        let present = match selected_sections(&bytes, selection) {
-            Ok(present) => present,
-            Err(err) => {
-                self.show_error_toast(s_bk::backup_error_message(self.ui_locale(), &err), cx);
-                return;
-            }
-        };
-        self.confirm_action(
-            DestructiveAction::RestoreBackup(BackupRestore {
-                bytes,
-                request,
-                present,
-                shortcuts: present.keymap.then(|| self.keymap().clone()),
-            }),
-            window,
-            cx,
-        );
     }
 }
 
@@ -523,36 +402,7 @@ pub(super) fn clipboard_actions(
 
 #[cfg(test)]
 mod tests {
-    use super::{BackupSelection, UiLocale, s_bk, selected_sections, still_selected};
-
-    #[test]
-    fn restore_uses_only_validated_sections_and_rejects_partial_supersession() {
-        let bytes = br#"{"schema_version":1,"app_version":"0.0.1","sections":{"settings_conf":"theme_id = daylight","keymap_json":"broken","bookmarks":[]}}"#;
-        let selected = BackupSelection {
-            keymap: false,
-            ..BackupSelection::all()
-        };
-        let present = selected_sections(bytes, selected).unwrap();
-        assert_eq!(
-            present,
-            BackupSelection {
-                presets: false,
-                ..selected
-            }
-        );
-        assert!(selected_sections(bytes, BackupSelection::all()).is_err());
-        assert!(selected_sections(b"{", selected).is_err());
-        assert!(still_selected(selected, selected, present, Some(selected)));
-        // A later presets-only save did not touch any section in this file.
-        assert!(still_selected(selected, selected, present, Some(present)));
-        let replaced = BackupSelection {
-            bookmarks: false,
-            ..selected
-        };
-        assert!(!still_selected(selected, selected, present, Some(replaced)));
-        assert!(!still_selected(replaced, selected, present, Some(selected)));
-        assert!(!still_selected(selected, selected, present, None));
-    }
+    use super::{BackupSelection, UiLocale, s_bk};
 
     #[test]
     fn restore_confirmation_names_only_selected_sections() {

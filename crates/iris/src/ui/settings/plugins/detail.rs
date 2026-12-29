@@ -33,7 +33,7 @@ use super::{
     plugin_enabled_listener, render_source_summary_chips, rows_card,
 };
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
-use crate::ui::dialogs::confirm::UninstallTarget;
+use crate::ui::state::confirm::UninstallTarget;
 
 /// Contributions that change the workspace must use its native window,
 /// including when a plugin opens a form or enters a custom workbench.

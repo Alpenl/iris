@@ -23,7 +23,7 @@ use super::{
     plugin_enabled_listener, render_plugins_dir_row,
 };
 use crate::theme::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
-use crate::ui::dialogs::confirm::{UninstallTarget, safe_mode_removable};
+use crate::ui::state::confirm::UninstallTarget;
 
 // ── Safe Mode Plugin Management ───────────────────────────────────────────────
 
@@ -258,7 +258,7 @@ fn render_safe_mode_plugin_row(
         }),
     );
 
-    let uninstall_el = safe_mode_removable(rec).then(|| {
+    let uninstall_el = UninstallTarget::safe_mode_removable(rec).then(|| {
         let displayed = rec.clone();
         let btn_label = s_ws::plugin_remove_btn(loc);
         let aria = format!("{btn_label} {display_name}");

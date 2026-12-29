@@ -1,6 +1,9 @@
 use super::*;
+use crate::ui::kit::text_buffer::TextInputBuffers;
+use crate::ui::overlays::OverlayState;
 use crate::ui::state::{EscapeStep, PluginFormLayer, dialog_keys, settings_keys};
 use iris_app::WorkbenchController;
+use iris_core::media_uri::MediaUri;
 use iris_core::preset::PresetOrigin;
 
 fn dialog(action: DestructiveAction) -> BuiltinDialog {
@@ -8,50 +11,37 @@ fn dialog(action: DestructiveAction) -> BuiltinDialog {
 }
 
 #[test]
-fn irreversible_reset_requires_one_explicit_answer_from_the_owning_window() {
+fn irreversible_reset_requires_an_explicit_answer_from_the_displayed_session() {
     let mut keymap = Keymap::default();
     keymap.overrides.insert("seek_back".into(), "alt-8".into());
     let mut wb = WorkbenchController::new(Default::default(), keymap);
     let mut overlays = OverlayState::default();
-    let mut fields = TextInputBuffers::default();
     let reset = || dialog(DestructiveAction::ResetShortcuts(wb.keymap().clone()));
     let cancelled = reset();
     overlays.open_dialog_over_settings(cancelled.clone());
     assert!(cancelled.is_confirmation());
     assert!(!cancelled.has_input(dialog_keys::URL));
-    assert!(
-        cancelled
-            .answer(&mut overlays, &mut fields, false, true)
-            .is_none()
-    );
+    assert!(cancelled.answer(None, true).is_none());
     assert!(matches!(
-        cancelled.answer(&mut overlays, &mut fields, true, false),
+        cancelled.answer(overlays.dialog.as_ref(), false),
         Some(Answer::Cancelled)
     ));
-    assert!(overlays.dialog.is_none());
+    assert!(overlays.close_dialog(&mut TextInputBuffers::default()));
     let displayed = reset();
     overlays.open_dialog_over_settings(displayed.clone());
     // Even an identical replacement cannot inherit the previous click.
-    assert!(
-        cancelled
-            .answer(&mut overlays, &mut fields, true, true)
-            .is_none()
-    );
+    assert!(cancelled.answer(overlays.dialog.as_ref(), true).is_none());
     assert!(wb.keymap().has_overrides());
     let Some(Answer::Execute(DestructiveAction::ResetShortcuts(expected))) =
-        displayed.answer(&mut overlays, &mut fields, true, true)
+        displayed.answer(overlays.dialog.as_ref(), true)
     else {
         panic!("missing explicit reset")
     };
     assert!(shortcuts_current(expected, wb.keymap()));
-    assert!(overlays.dialog.is_none());
+    assert!(overlays.close_dialog(&mut TextInputBuffers::default()));
     assert!(wb.reset_all_shortcuts().is_some());
     assert!(!wb.keymap().has_overrides());
-    assert!(
-        displayed
-            .answer(&mut overlays, &mut fields, true, true)
-            .is_none()
-    );
+    assert!(displayed.answer(overlays.dialog.as_ref(), true).is_none());
 }
 
 #[test]
@@ -107,11 +97,7 @@ fn escape_peels_the_confirmation_and_never_clears_the_other_windows_field() {
         assert_eq!(step, EscapeStep::CloseBuiltinDialog);
         assert!(overlays.settings_open);
         assert_eq!(fields.active_form_key(), Some(key));
-        assert!(
-            displayed
-                .answer(&mut overlays, &mut fields, settings, true)
-                .is_none()
-        );
+        assert!(displayed.answer(overlays.dialog.as_ref(), true).is_none());
     }
 }
 
@@ -189,7 +175,6 @@ fn safe_mode_rechecks_the_installation_and_rejects_protected_packages() {
 #[test]
 fn uninstall_keeps_data_by_default_and_needs_a_fresh_click_after_switching() {
     let mut overlays = OverlayState::default();
-    let mut fields = TextInputBuffers::default();
     let displayed = BuiltinDialog::uninstall(UninstallTarget::SafeMode(record()));
     overlays.open_dialog_over_settings(displayed.clone());
     assert!(matches!(
@@ -203,28 +188,21 @@ fn uninstall_keeps_data_by_default_and_needs_a_fresh_click_after_switching() {
         panic!("uninstall expected")
     };
     *keep_data = false;
-    assert!(
-        displayed
-            .answer(&mut overlays, &mut fields, true, true)
-            .is_none()
-    );
+    assert!(displayed.answer(overlays.dialog.as_ref(), true).is_none());
     let delete_all = overlays.dialog.clone().unwrap();
     assert!(matches!(
-        delete_all.answer(&mut overlays, &mut fields, true, true),
+        delete_all.answer(overlays.dialog.as_ref(), true),
         Some(Answer::Uninstall {
             keep_data: false,
             ..
         })
     ));
+    assert!(overlays.close_dialog(&mut TextInputBuffers::default()));
     let replacement = BuiltinDialog::uninstall(UninstallTarget::SafeMode(record()));
     overlays.open_dialog_over_settings(replacement.clone());
-    assert!(
-        displayed
-            .answer(&mut overlays, &mut fields, true, true)
-            .is_none()
-    );
+    assert!(displayed.answer(overlays.dialog.as_ref(), true).is_none());
     assert!(matches!(
-        replacement.answer(&mut overlays, &mut fields, true, true),
+        replacement.answer(overlays.dialog.as_ref(), true),
         Some(Answer::Uninstall {
             keep_data: true,
             ..
@@ -256,4 +234,69 @@ fn history_prompts_explain_distinct_consequences_without_logging_the_media() {
         );
     }
     assert!(!format!("{:?}", dialog(recent)).contains("private-film"));
+}
+
+#[test]
+fn backup_confirmation_reports_the_snapshot_and_never_accepts_a_stale_or_cancelled_prompt() {
+    let present = BackupSelection {
+        keymap: true,
+        settings: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let prompt = || {
+        let (tx, rx) = oneshot::channel();
+        let action = DestructiveAction::RestoreBackup {
+            present,
+            shortcut_count: 7,
+            confirmed: Cell::new(Some(tx)),
+        };
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            assert_eq!(
+                action.labels(loc).1,
+                s_bk::confirm_restore_warning(loc, present, 7)
+            );
+        }
+        (dialog(action), rx)
+    };
+    let (old, mut old_result) = prompt();
+    let (current, mut current_result) = prompt();
+    assert!(old.answer(Some(&current), true).is_none());
+    assert!(matches!(
+        current.answer(Some(&current), false),
+        Some(Answer::Cancelled)
+    ));
+    drop(old);
+    drop(current);
+    assert!(old_result.try_recv().is_err());
+    assert!(current_result.try_recv().is_err());
+}
+
+#[test]
+fn restore_uses_only_validated_sections_and_rejects_partial_supersession() {
+    let bytes = br#"{"schema_version":1,"app_version":"0.0.1","sections":{"settings_conf":"theme_id = daylight","keymap_json":"broken","bookmarks":[]}}"#;
+    let selected = BackupSelection {
+        keymap: false,
+        ..BackupSelection::all()
+    };
+    let present = selected_sections(bytes, selected).unwrap();
+    assert_eq!(
+        present,
+        BackupSelection {
+            presets: false,
+            ..selected
+        }
+    );
+    assert!(selected_sections(bytes, BackupSelection::all()).is_err());
+    assert!(selected_sections(b"{", selected).is_err());
+    assert!(still_selected(selected, selected, present, Some(selected)));
+    // A later presets-only save did not touch any section in this file.
+    assert!(still_selected(selected, selected, present, Some(present)));
+    let replaced = BackupSelection {
+        bookmarks: false,
+        ..selected
+    };
+    assert!(!still_selected(selected, selected, present, Some(replaced)));
+    assert!(!still_selected(replaced, selected, present, Some(selected)));
+    assert!(!still_selected(selected, selected, present, None));
 }

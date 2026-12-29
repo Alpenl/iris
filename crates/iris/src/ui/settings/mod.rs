@@ -4,7 +4,6 @@ mod about;
 mod account;
 mod appearance;
 mod backup;
-pub(in crate::ui) use self::backup::BackupRestore;
 mod file_associations;
 mod general;
 mod playback;

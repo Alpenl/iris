@@ -10,12 +10,12 @@ use iris_core::logging;
 use iris_core::settings::path as settings_path;
 
 use super::super::WindowShell;
-use super::super::dialogs::confirm::DestructiveAction;
 use super::super::kit::form::{segmented, setting_row, toggle};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
     text_label, vstack,
 };
+use super::super::state::confirm::DestructiveAction;
 use super::super::state::{BuiltinDialog, GeneralView, PortableImportPromptMode};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
