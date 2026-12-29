@@ -330,6 +330,8 @@ fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
                             ("auth".into(), auth.into()),
                             ("username".into(), "test".into()),
                             (secret_field.into(), "new-secret".into()),
+                            ("more_options".into(), "true".into()),
+                            ("base_path".into(), "/Movies".into()),
                         ]),
                         action: None,
                     },
@@ -343,7 +345,7 @@ fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
             &mut host,
             1,
             "https://nas.example",
-            "https://nas.example/dav/",
+            "https://nas.example/dav/Movies/",
             false,
         );
         assert!(probe_cmds.is_empty());
@@ -377,9 +379,19 @@ fn long_names_and_duplicate_name_suffixes_allow_credentialed_connections() {
         };
         let saved = config::decode_servers(Some(&raw)).unwrap();
         assert_eq!(saved[1].id, format!("{name}-2"));
+        assert_eq!(saved[1].base_path, "/Movies");
         assert_eq!(saved[1].credential_key.as_deref(), Some(key.as_str()));
         assert!(!raw.contains("new-secret"));
-        assert!(is_valid_id(&modal::build_modal(Some(&saved[1]), true).id));
+        let form = modal::build_modal(Some(&saved[1]));
+        assert!(is_valid_id(&form.id));
+        let mut fields = edit_fields();
+        fields.insert("auth".into(), auth.into());
+        fields.insert(secret_field.into(), String::new());
+        let edit =
+            modal::validate_modal_submit(&saved, &form.id, Some(&saved[1].id), &fields).unwrap();
+        assert!(edit.secret.is_none());
+        assert_eq!(config::secret_key(&edit.conn), Some(key.as_str()));
+        assert_eq!(edit.conn.base_path, "/Movies");
         plugin
             .event(
                 scoped(
@@ -706,7 +718,7 @@ fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host
         credential_key: None,
     };
     for conn in [&bidi_conn, &max_name_conn] {
-        let m = modal::build_modal(Some(conn), false);
+        let m = modal::build_modal(Some(conn));
         assert!(
             m.title.len() <= 256 && validate_single_line(&m.title, 256).is_ok(),
             "edit modal title must stay valid single-line <= 256 bytes, got {}B",

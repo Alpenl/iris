@@ -1,8 +1,7 @@
-//! Bounded WebDAV connection probe run before saving or on "Test Connection".
+//! Bounded WebDAV connection check required before each save.
 use super::{
-    browse::{self, PropfindOp, PropfindStep},
+    browse::{PropfindOp, PropfindStep},
     modal::ValidatedServer,
-    protocol::{WebDavAuth, WebDavConnection},
 };
 use iris_plugin_sdk::{
     api::v2::{ErrorCode, HostCommand, Id},
@@ -14,13 +13,6 @@ use serde_json::Value;
 /// sequential `SourceBrowse` / `SourceResolve` request IDs (`1, 2, 3, ...`),
 /// while staying strictly within `1..=i64::MAX`.
 const PROBE_ORIGIN_ID_BASE: u64 = 1 << 48;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProbeReceipt {
-    pub conn: WebDavConnection,
-    pub secret: Option<String>,
-    pub item_count: usize,
-}
 
 pub(super) enum Progress {
     Pending {
@@ -37,7 +29,6 @@ pub(super) struct ProbeJob {
     pub seq: u64,
     pub origin_request_id: Id,
     pub modal_id: String,
-    pub save_after: bool,
     pub validated: ValidatedServer,
     op: PropfindOp,
 }
@@ -46,7 +37,6 @@ impl ProbeJob {
     pub fn start(
         seq: u64,
         modal_id: String,
-        save_after: bool,
         validated: ValidatedServer,
         host: &mut impl Host,
     ) -> Result<(Self, Id), ErrorCode> {
@@ -56,7 +46,6 @@ impl ProbeJob {
                 seq,
                 origin_request_id: Id(PROBE_ORIGIN_ID_BASE | (seq & 0xFFFF_FFFF)),
                 modal_id,
-                save_after,
                 validated,
                 op,
             },
@@ -114,8 +103,4 @@ impl ProbeJob {
             PropfindStep::CachedReady => Err(ErrorCode::BadState),
         }
     }
-}
-
-pub(super) fn error_message(code: ErrorCode, auth: Option<&WebDavAuth>) -> &'static str {
-    browse::failure_message_for_auth(code, auth)
 }

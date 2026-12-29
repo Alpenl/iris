@@ -74,10 +74,16 @@ pub(super) struct Transaction {
     servers: Vec<WebDavConnection>,
     new_key: Option<String>,
     old_key: Option<String>,
-    modal: Option<String>,
-    saved_id: Option<String>,
-    probe_items: Option<usize>,
-    open_after_save: bool,
+    change: Change,
+}
+enum Change {
+    Connect {
+        modal: String,
+        source_id: String,
+        item_count: usize,
+    },
+    Remove,
+    Cancelled,
 }
 impl Transaction {
     fn cleanup(key: Option<String>, host: &mut impl Host) {
@@ -89,15 +95,22 @@ impl Transaction {
     }
 }
 impl WebDav {
-    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cancel_submission(&mut self, window: Id, id: &str) {
+        if let ConfigState::Saving { owner, tx } = &mut self.config
+            && *owner == window
+            && matches!(&tx.change, Change::Connect { modal, .. } if modal == id)
+        {
+            // Keep tracking the receipt. An issued StateWrite may already be durable.
+            tx.change = Change::Cancelled;
+        }
+    }
     pub(super) fn commit_validated_config(
         &mut self,
         window: Id,
         state: &mut WindowState,
-        modal: &str,
+        modal: String,
         mut validated: modal::ValidatedServer,
-        probe_items: Option<usize>,
-        open_after_save: bool,
+        item_count: usize,
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
         if !self.config.is_loaded() {
@@ -107,9 +120,10 @@ impl WebDav {
         if self.config.is_saving() {
             return modal::toast("另一个位置的设置正在保存。等它保存完再试。");
         }
+        // The configuration can change in another window while PROPFIND is pending.
         let mut servers = self.servers.clone();
         let existing = servers.iter().find(|c| c.id == validated.conn.id);
-        if modal == modal::ADD_MODAL_ID {
+        let old_key = if modal == modal::ADD_MODAL_ID {
             if servers.len() >= 32 {
                 return modal::toast("最多只能添加 32 个 WebDAV 位置。先移除不用的再添加。");
             }
@@ -117,37 +131,36 @@ impl WebDav {
                 validated.conn.id =
                     modal::allocate_id(&servers, &validated.conn.name, &validated.conn.endpoint);
             }
+            None
         } else if modal == modal::EDIT_MODAL_ID {
             let Some(old) = existing else {
                 return modal::toast("这个位置已经被移除了。需要的话重新添加一次。");
             };
-            if validated.secret.is_none()
-                && validated.conn.auth != WebDavAuth::None
-                && (old.auth != validated.conn.auth
-                    || secret_key(old).is_none()
-                    || secret_key(old) != validated.conn.credential_key.as_deref())
-            {
-                return modal::toast("这个位置的凭据刚在另一个窗口改过。请重新打开编辑后再保存。");
+            if state.editing.as_deref() != Some(old.id.as_str()) {
+                return modal::toast("这个位置已在另一个窗口更改。请重新打开编辑。");
             }
-        }
-        let saved_id = validated.conn.id.clone();
-        let old = servers.iter().find(|c| c.id == validated.conn.id);
-        let old_key = old.and_then(secret_key).map(str::to_owned);
+            secret_key(old).map(str::to_owned)
+        } else {
+            return modal::toast("这个表单已经过期。请关掉它重新打开。");
+        };
+        let source_id = validated.conn.id.clone();
         let mut new_key = None;
         if validated.secret.is_some() {
             let mut entropy = [0; 16];
             if let Err(e) = host.random(&mut entropy) {
                 return modal::toast(format!(
-                    "密码没能保存（{}），设置没有改动。稍后再点一次保存。",
+                    "凭据没能保存（{}），设置没有改动。请稍后重新连接。",
                     iris_plugin_sdk::error_message(e)
                 ));
             }
             let suffix: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
             let key = format!("cred.{suffix}");
+            if servers.iter().any(|c| secret_key(c) == Some(key.as_str())) {
+                return modal::toast("无法创建新凭据，设置没有改动。请重新连接。");
+            }
             validated.conn.credential_key = Some(key.clone());
             new_key = Some(key);
         }
-        let old_key = old_key.filter(|old| Some(old) != validated.conn.credential_key.as_ref());
         if let Some(c) = servers.iter_mut().find(|c| c.id == validated.conn.id) {
             *c = validated.conn;
         } else {
@@ -158,7 +171,7 @@ impl WebDav {
             return modal::toast("WebDAV 设置序列化失败，设置没有改动。");
         };
         if decode_servers(Some(&encoded)).is_err() {
-            return modal::toast("WebDAV 设置太多，存不下了。先移除不用的位置再保存。");
+            return modal::toast("WebDAV 设置太多，存不下了。先移除不用的位置再连接。");
         }
         let (phase, operation) = if let Some(key) = &new_key {
             (
@@ -187,16 +200,17 @@ impl WebDav {
                         servers,
                         new_key,
                         old_key,
-                        modal: Some(modal.into()),
-                        saved_id: Some(saved_id),
-                        probe_items,
-                        open_after_save,
+                        change: Change::Connect {
+                            modal,
+                            source_id,
+                            item_count,
+                        },
                     },
                 };
                 Vec::new()
             }
             Err(e) => modal::toast(format!(
-                "设置还没保存（{}）。稍后再点一次保存。",
+                "设置还没保存（{}）。请稍后重新连接。",
                 iris_plugin_sdk::error_message(e)
             )),
         }
@@ -240,10 +254,7 @@ impl WebDav {
                         servers,
                         new_key: None,
                         old_key,
-                        modal: None,
-                        saved_id: None,
-                        probe_items: None,
-                        open_after_save: false,
+                        change: Change::Remove,
                     },
                 };
                 Vec::new()
@@ -268,19 +279,22 @@ impl WebDav {
                 return Err(ErrorCode::StaleHandle);
             }
         };
+        if matches!(tx.phase, Phase::Secret) && matches!(tx.change, Change::Cancelled) {
+            // The new key was never published. The original connection remains authoritative.
+            Transaction::cleanup(tx.new_key, host);
+            return Ok(Vec::new());
+        }
         if !completed::<StoreWrite>(result).is_ok_and(|v| v.stored) {
             if matches!(tx.phase, Phase::Secret) {
                 Transaction::cleanup(tx.new_key, host);
-                return Ok(modal::toast(
-                    "密码没能存进系统钥匙串，设置没有改动。稍后再点一次保存。",
-                ));
+                return Ok(modal::toast("凭据没能保存，设置没有改动。请稍后重新连接。"));
             }
             // A failed StateWrite has no commit receipt. Keep both versions: a
             // cancelled atomic write may already be durable. Reload to reconcile.
             self.config = ConfigState::Unloaded;
             let _ = self.ensure_window_load(window, state, host);
             return Ok(modal::toast(
-                "没收到保存成功的确认，正在重新读取设置，原来的密码还在。读完后看一下改动有没有生效。",
+                "没收到保存成功的确认，正在重新读取设置。读完后看一下改动有没有生效。",
             ));
         }
         match tx.phase {
@@ -298,7 +312,7 @@ impl WebDav {
                     Err(e) => {
                         Transaction::cleanup(tx.new_key, host);
                         return Ok(modal::toast(format!(
-                            "新设置还没保存（{}），原来的设置没变。稍后再点一次保存。",
+                            "新设置还没保存（{}），原来的设置没变。请稍后重新连接。",
                             iris_plugin_sdk::error_message(e)
                         )));
                     }
@@ -306,29 +320,36 @@ impl WebDav {
                 Ok(Vec::new())
             }
             Phase::State => {
-                self.servers = tx.servers;
-                self.reconcile_windows_after_server_change(Some(state));
-                Transaction::cleanup(tx.old_key, host);
+                self.replace_servers(tx.servers, Some(state));
+                let unused = tx.old_key.filter(|key| {
+                    !self
+                        .servers
+                        .iter()
+                        .any(|c| secret_key(c) == Some(key.as_str()))
+                });
+                Transaction::cleanup(unused, host);
                 let mut commands = modal::source_commands(&self.servers);
-                if let Some(id) = tx.modal {
-                    if id == modal::EDIT_MODAL_ID {
-                        state.editing = None;
-                    }
-                    commands.push(ui::close_modal(Some(id)));
-                }
-                if tx.open_after_save
-                    && let Some(source_id) = tx.saved_id
-                {
-                    commands.push(HostCommand::OpenSourceFolder {
+                match tx.change {
+                    Change::Connect {
+                        modal,
                         source_id,
-                        folder_id: None,
-                    });
+                        item_count,
+                    } => {
+                        if modal == modal::EDIT_MODAL_ID {
+                            state.editing = None;
+                        }
+                        commands.push(ui::close_modal(Some(modal)));
+                        commands.push(HostCommand::OpenSourceFolder {
+                            source_id,
+                            folder_id: None,
+                        });
+                        commands.push(ui::toast(format!(
+                            "已连通 · {item_count} 项，已保存 WebDAV 位置"
+                        )));
+                    }
+                    Change::Remove => commands.push(ui::toast("已移除 WebDAV 位置")),
+                    Change::Cancelled => {}
                 }
-                let msg = match tx.probe_items {
-                    Some(count) => format!("已连通 · {count} 项，已保存 WebDAV 位置"),
-                    None => "已保存 WebDAV 位置".into(),
-                };
-                commands.extend(modal::toast(msg));
                 Ok(commands)
             }
         }

@@ -291,9 +291,15 @@ impl PropfindOp {
                         })
                     } else if status == 404 {
                         Some(PropfindHttpError {
-                            message: "找不到这个目录（HTTP 404）。检查地址和「从哪个文件夹开始」写得对不对。",
+                            message: "找不到这个文件夹（HTTP 404）。请检查地址和「更多选项」里的起始文件夹。",
                             kind: SourceErrorKind::NotFound,
-                            focus_field: Some("base_path"),
+                            focus_field: Some(
+                                if conn.base_path.is_empty() || conn.base_path == "/" {
+                                    "endpoint"
+                                } else {
+                                    "base_path"
+                                },
+                            ),
                         })
                     } else if status == 405 {
                         Some(PropfindHttpError {
@@ -517,7 +523,7 @@ pub(super) fn auth_focus_field(auth: &WebDavAuth) -> Option<String> {
 pub(super) fn failure_message_for_auth(code: ErrorCode, auth: Option<&WebDavAuth>) -> &'static str {
     match code {
         ErrorCode::Denied => {
-            "还没允许 Iris 连接这台服务器，或者地址是 http:// 而没允许明文发送密码。重新打开这个位置并在弹出的确认里允许；能用 https:// 的话换成 https://。"
+            "没有获得连接授权。请确认服务器地址和授权，使用 HTTP 发送密码或令牌还需允许明文传输。"
         }
         ErrorCode::AuthFailed => match auth {
             Some(WebDavAuth::Bearer) => {
@@ -526,11 +532,11 @@ pub(super) fn failure_message_for_auth(code: ErrorCode, auth: Option<&WebDavAuth
             Some(WebDavAuth::None) => {
                 "这台服务器需要登录后才能访问。请编辑设置并选择账号密码或令牌登录。"
             }
-            _ => "服务器说用户名或密码不对。如果最近在 NAS 上改过密码，这里也要更新。",
+            _ => "用户名或密码不对。最近改过 NAS 密码的话，这里也要更新。",
         },
         ErrorCode::Backpressure => "同时在读的文件夹太多了。稍等几秒再试。",
         ErrorCode::QuotaExceeded => {
-            "这个文件夹里的东西太多，一次读不完。把「从哪个文件夹开始」改到更深一层再试。"
+            "这个文件夹里的内容太多。请在「更多选项」里选择更深一层的起始文件夹。"
         }
         ErrorCode::StaleHandle => "文件夹内容刚刚变了，这份列表已经过期。刷新一下这个文件夹。",
         ErrorCode::Cancelled => "已停止读取这个文件夹。需要时重新打开就行。",
