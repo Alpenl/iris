@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Verify and restore a trusted Iris source pair in an empty directory, without Git."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from typing import BinaryIO
+
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+from package_manifest import RUST_TARGETS
+from run_evidence import parse_evidence_json
+
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+VENDOR_CONFIG = """[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "rust-vendor"
+"""
+
+
+@contextmanager
+def _checked_file(path: Path, digest: str):
+    """Consume the same open file whose bytes and identity we verified."""
+    if path.is_symlink() or not path.is_file() or not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("Expected a regular file and a trusted SHA-256")
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError(f"Input digest mismatch: {path.name}")
+        stream.seek(0)
+        yield stream
+        after = os.fstat(stream.fileno())
+        if (not os.path.samestat(before, path.lstat()) or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+            raise ValueError(f"Input changed during verification: {path.name}")
+
+
+def archive_files(path: Path | BinaryIO, destination: Path | None = None):
+    """The release writer emits regular files only. Never extract links or overwrite files."""
+    seen = set()
+    reader = tarfile.open(fileobj=path, mode="r|gz") if hasattr(path, "read") else tarfile.open(path, "r|gz")
+    with reader as archive:
+        for item in archive:
+            name = item.name
+            parts = name.split("/")
+            if (not item.isfile() or name.casefold() in seen or "\\" in name or ":" in name
+                    or any(not p or p.endswith((" ", ".")) or
+                           re.fullmatch(r"(?i)(aux|con|prn|nul|com[1-9]|lpt[1-9])(\..*)?", p) for p in parts)):
+                raise RuntimeError(f"Unsafe or duplicate source entry: {name!r}")
+            seen.add(name.casefold())
+            with archive.extractfile(item) as stream:
+                if destination is None:
+                    yield name, stream
+                    continue
+                output = destination / name
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with output.open("xb") as file:
+                    shutil.copyfileobj(stream, file)
+                if item.mode & 0o111:
+                    output.chmod(0o755)
+                with output.open("rb") as file:
+                    yield name, file
+
+
+def locked_crates(lock: bytes) -> dict:
+    locked = {}
+    for row in tomllib.loads(lock.decode("utf-8"))["package"]:
+        if "source" not in row:
+            continue  # Workspace and patched local crates belong to the Iris source archive.
+        name = f"{row['name']}-{row['version']}"
+        if (row["source"] != REGISTRY or name in locked
+                or not re.fullmatch("[0-9a-f]{64}", row.get("checksum", ""))):
+            raise RuntimeError(f"Unexpected registry source or checksum in Cargo.lock: {name}")
+        locked[name] = row
+    if not locked:
+        raise RuntimeError("No locked registry dependencies in Cargo.lock")
+    return locked
+
+
+def verify_vendor_archive(path: Path | BinaryIO, lock: bytes, *, destination: Path | None = None) -> dict:
+    """Bind complete versioned vendor directories to the independently verified application lock."""
+    locked = locked_crates(lock)
+    actual, expected, packages, manifests = {}, {}, {}, {}
+    for name, stream in archive_files(path, destination):
+        base, _, relative = name.partition("/")
+        if base not in locked or not relative:
+            raise RuntimeError(f"Unexpected dependency outside Cargo.lock: {name}")
+        if relative == ".cargo-checksum.json":
+            record = parse_evidence_json(stream.read())
+            if not isinstance(record, dict) or record.get("package") != locked[base]["checksum"]:
+                raise RuntimeError(f"Archived vendored source checksum mismatch against Cargo.lock: {base}")
+            files = record.get("files")
+            if not isinstance(files, dict) or "Cargo.toml" not in files:
+                raise RuntimeError(f"Missing Cargo.toml checksum: {base}")
+            packages[base] = files
+            expected.update({base + "/" + member: digest for member, digest in files.items()})
+        elif relative == "Cargo.toml":
+            contents = stream.read()
+            manifest = tomllib.loads(contents.decode("utf-8")).get("package", {})
+            if any(manifest.get(k) != locked[base][k] for k in ("name", "version")):
+                raise RuntimeError(f"Vendored Cargo.toml differs from Cargo.lock: {base}")
+            manifests[base] = dict(manifest, source=REGISTRY)
+            actual[name] = hashlib.sha256(contents).hexdigest()
+        else:
+            actual[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if missing := locked.keys() - packages.keys():
+        raise RuntimeError(f"Missing Cargo.lock dependencies or checksums: {sorted(missing)[:5]}")
+    if actual != expected:
+        raise RuntimeError("Archived vendored source checksum mismatch")
+    # The selected rusqlite bundled feature needs the amalgamation and generated
+    # bindings even if a truncated vendor tree arrives with a rewritten files map.
+    for base, files in packages.items():
+        if locked[base]["name"] in ("libsqlite3-sys", "sqlite-wasm-rs"):
+            needed = {"build.rs", "src/lib.rs", "sqlite3/sqlite3.c", "sqlite3/sqlite3.h"}
+            if locked[base]["name"] == "libsqlite3-sys":
+                needed.add("sqlite3/bindgen_bundled_version.rs")
+            if missing := needed - files.keys():
+                raise RuntimeError(f"Missing bundled SQLite inputs for {base}: {sorted(missing)}")
+    return {base: (manifests[base], files) for base, files in packages.items()}
+
+
+def verify_notices(raw, lock, vendor, application, notices):
+    """Bind the ZIP's license inventory and actual bytes to the two source archives."""
+    import package
+
+    rows = parse_evidence_json(raw)
+    if not isinstance(rows, list):
+        raise ValueError("Invalid Rust license manifest")
+    local = {}
+    for item in tomllib.loads(lock.decode())["package"]:
+        prefix = f"third_party/{item['name']}/"
+        if "source" not in item and prefix + "Cargo.toml" in application:
+            raw_manifest = (package.ROOT / prefix / "Cargo.toml").read_bytes()
+            manifest = tomllib.loads(raw_manifest.decode("utf-8"))["package"]
+            if (hashlib.sha256(raw_manifest).hexdigest() != application[prefix + "Cargo.toml"]
+                    or any(manifest.get(k) != item[k] for k in ("name", "version"))):
+                raise ValueError("Local dependency does not match the verified Iris source or Cargo.lock")
+            local[f"{item['name']}-{item['version']}"] = manifest, {
+                key.removeprefix(prefix): digest for key, digest in application.items() if key.startswith(prefix)}
+    expected, seen = {}, set()
+    fields = {"name", "version", "license", "license_file", "notice_basis", "notices"}
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != fields:
+            raise ValueError("Invalid Rust license record")
+        base = f"{row['name']}-{row['version']}"
+        if base in seen or base not in vendor and base not in local:
+            raise ValueError(f"Unexpected or duplicate Rust license entry: {base}")
+        seen.add(base)
+        manifest, files = vendor[base] if base in vendor else local[base]
+        if (any(row[key] != manifest.get(key) for key in ("name", "version", "license"))
+                or row["license_file"] != manifest.get("license-file")):
+            raise ValueError(f"Rust license declaration mismatch: {base}")
+        names = package.license_files(files)
+        if row["license_file"]:
+            names.add(Path(row["license_file"]).as_posix())
+        basis = "upstream-files"
+        if not names and base in vendor:
+            shared = package._shared_workspace_license(manifest, (m for m, _ in vendor.values()))
+            if shared:
+                sibling, digest = shared
+                if sibling not in vendor or vendor[sibling][1].get("LICENSE") != digest:
+                    raise ValueError(f"Missing shared upstream license for {base}")
+                names.add("LICENSE")
+                files = {"LICENSE": digest}
+            elif row["name"] in package.METADATA_LICENSE_CRATES and row["license"]:
+                names.add("Cargo.toml")
+                basis = "published-SPDX-declaration"
+        if not names or not names <= files.keys() or row["notice_basis"] != basis or row["notices"] != sorted(names):
+            raise ValueError(f"Incorrect Rust license file list: {base}")
+        for name in names:
+            expected[f"{base}/{name}"] = files[name]
+    if seen != vendor.keys() | local.keys() or notices != expected:
+        raise ValueError("Rust license inventory differs from the source archives")
+
+
+def restore_sources(app, app_digest, rust, rust_digest, output):
+    """Only publish a restored tree once both archives pass. No Git or Cargo required."""
+    from verify_payload import required_inputs
+
+    if output.is_symlink() or output.exists():
+        raise ValueError("Use a fresh output directory")
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        source = Path(directory) / "source"
+        with _checked_file(app, app_digest) as iris_stream, _checked_file(rust, rust_digest) as rust_stream:
+            names = {name for name, _ in archive_files(iris_stream, source)}
+            manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
+            required = required_inputs(manifest)
+            for name in names:
+                base = name.split("/")[0].casefold()
+                if (base in (".cargo", ".git", "rust-vendor", "target", "out", "docs")
+                        or (base == "tests" and name not in required)):
+                    raise ValueError(f"Unexpected build state or non-release file in Iris source: {name}")
+            if missing := required - names:
+                raise ValueError(f"Missing required rebuild inputs: {sorted(missing)}")
+            lock = (source / "Cargo.lock").read_bytes()
+            vendor = verify_vendor_archive(rust_stream, lock, destination=source / "rust-vendor")
+        (source / ".cargo").mkdir()
+        (source / ".cargo/config.toml").write_text(VENDOR_CONFIG, encoding="utf-8", newline="\n")
+        output.mkdir()
+        source.rename(output / "source")
+    print(f"Restored {len(names)} application files and {len(vendor)} locked registry packages")
+    return lock
+
+
+def _build_environment(output):
+    if any((p / ".cargo" / filename).exists() for p in output.parents for filename in ("config.toml", "config")):
+        raise ValueError("Refusing inherited Cargo configuration; use a clean parent directory")
+    toolchain = tomllib.loads((output / "source/rust-toolchain.toml").read_text(encoding="utf-8"))
+    version = toolchain["toolchain"]["channel"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Expected a pinned Rust toolchain")
+    keep = {"PATH", "HOME", "USERPROFILE", "RUSTUP_HOME", "SYSTEMROOT", "WINDIR", "PATHEXT",
+            "TMP", "TEMP", "TMPDIR", "DEVELOPER_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+            "LIB", "LIBPATH", "INCLUDE", "VCINSTALLDIR", "VCTOOLSINSTALLDIR", "WINDOWSSDKDIR",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "COMSPEC", "SYSTEMDRIVE", "UNIVERSALCRTSDKDIR",
+            "WINDOWSSDKVERSION", "VSINSTALLDIR", "VSCMD_ARG_TGT_ARCH", "VSCMD_ARG_HOST_ARCH"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    (output / "cargo-home").mkdir()
+    (output / "target").mkdir()
+    env.update(CARGO_HOME=str(output / "cargo-home"), CARGO_TARGET_DIR=str(output / "target"),
+               RUSTUP_AUTO_INSTALL="0", RUSTUP_TOOLCHAIN=version, CARGO_NET_OFFLINE="true",
+               CARGO_INCREMENTAL="0", NoDefaultCurrentDirectoryInExePath="1")
+    return env
+
+
+def verify_metadata(source, lock, env):
+    for tool in ("cargo", "rustc"):
+        version = subprocess.run([tool, "--version"], check=True, cwd=source, env=env,
+                                 stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout
+        if version.split()[:2] != [tool, env["RUSTUP_TOOLCHAIN"]]:
+            raise ValueError(f"Installed {tool} does not match rust-toolchain.toml")
+    command = ["cargo", "metadata", "--offline", "--locked", "--all-features", "--format-version", "1"]
+    data = subprocess.run(command, check=True, cwd=source, env=env, stdout=subprocess.PIPE)
+    graph = parse_evidence_json(data.stdout)
+    if not graph.get("resolve") or Path(graph["workspace_root"]).resolve() != source:
+        raise ValueError("Expected a complete Cargo resolution in the restored workspace")
+    root = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
+    expected = {source / m / "Cargo.toml" for m in root["workspace"]["members"]}
+    patches = {source / spec["path"] / "Cargo.toml" for group in root.get("patch", {}).values()
+               for spec in group.values() if isinstance(spec, dict) and "path" in spec}
+    local = {(row["name"], row["version"]) for row in tomllib.loads(lock.decode())["package"]
+             if "source" not in row}
+    ids = {p["id"] for p in graph["packages"]}
+    nodes = graph["resolve"]["nodes"]
+    if (len(ids) != len(graph["packages"]) or len(nodes) != len(ids) or {n["id"] for n in nodes} != ids
+            or not set(graph["workspace_members"]) <= ids):
+        raise ValueError("Incomplete or duplicate Cargo resolution nodes")
+    members, registry, resolved, local_paths = set(), set(), set(), set()
+    for crate in graph["packages"]:
+        manifest = Path(crate["manifest_path"]).resolve(strict=True)
+        if crate["source"] is None:
+            resolved.add((crate["name"], crate["version"]))
+            if crate["id"] in graph["workspace_members"]:
+                members.add(manifest)
+            elif not manifest.is_relative_to(source / "third_party"):
+                raise ValueError("Unexpected local package outside restored third_party")
+            else:
+                local_paths.add(manifest)
+        else:
+            slug = f"{crate['name']}-{crate['version']}"
+            if (crate["source"] != REGISTRY or slug in registry
+                    or manifest != source / "rust-vendor" / slug / "Cargo.toml"):
+                raise ValueError(f"Unexpected package outside restored vendor directory: {slug}")
+            registry.add(slug)
+    if (registry != locked_crates(lock).keys() or members != expected or local_paths != patches
+            or len(graph["workspace_members"]) != len(expected) or resolved != local
+            or (source / "Cargo.lock").read_bytes() != lock):
+        raise ValueError("Resolved Cargo metadata differs from the restored workspace or lock")
+    print(f"Resolved {len(members)} workspace members and {len(registry)} local registry packages offline")
+
+
+def build_unsigned(source, lock, env, target, sdk, digest):
+    import package
+
+    windows = target == "windows-x86_64"
+    if sys.platform != ("win32" if windows else "darwin"):
+        raise ValueError("Rebuild on the target operating system")
+    compliance = sdk / "compliance"
+    path = compliance / "build-manifest.json"
+    media = source / "scripts/release/sources.lock.json"
+    if (compliance / media.name).read_bytes() != media.read_bytes():
+        raise ValueError("SDK source lock mismatch")
+    prefix = sdk / "prefix"
+    # The original SDK consumer already enforces target-specific sources, file inventory,
+    # license flags and PE/Mach-O architecture without loading any candidate library.
+    recipe = runpy.run_path(str(Path(__file__).with_name("fetch-media-sdk.py")))
+    if prefix.is_symlink() or any(p.is_symlink() and not p.resolve().is_relative_to(prefix)
+                                  for p in prefix.rglob("*")):
+        raise ValueError("SDK link escapes its prefix")
+    with _checked_file(path, digest) as stream:
+        manifest = parse_evidence_json(stream.read())
+        package.media_source(compliance, manifest, lock_path=media)
+        recipe["_verify_build_inputs"](sdk, target)
+    triple = RUST_TARGETS[target]
+    command = package.release_build_command(triple, prefix, env)
+    subprocess.run([*command, "--offline"], check=True, cwd=source, env=env)
+    if (source / "Cargo.lock").read_bytes() != lock:
+        raise ValueError("Cargo.lock changed during rebuild")
+    for name in (("iris.exe", "iris-updater.exe") if windows else ("iris",)):
+        path = Path(env["CARGO_TARGET_DIR"]) / triple / "release" / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing unsigned build output: {name}")
+        print(f"{package.sha(path)}  {name}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for kind in ("iris", "rust"):
+        parser.add_argument(f"--{kind}-source", type=Path, required=True)
+        parser.add_argument(f"--{kind}-sha256", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--metadata", action="store_true", help="Also resolve all locked packages offline")
+    mode.add_argument("--build", action="store_true", help="Resolve and compile unsigned desktop binaries offline")
+    parser.add_argument("--sdk", type=Path)
+    parser.add_argument("--sdk-manifest-sha256")
+    parser.add_argument("--target", choices=RUST_TARGETS)
+    args = parser.parse_args(argv)
+    if any((v is not None) != args.build for v in (args.target, args.sdk, args.sdk_manifest_sha256)):
+        parser.error("--build requires --sdk, --sdk-manifest-sha256 and --target together")
+    output = args.output.parent.resolve() / args.output.name
+    lock = restore_sources(args.iris_source, args.iris_sha256, args.rust_source, args.rust_sha256, output)
+    if args.metadata or args.build:
+        env = _build_environment(output)
+        verify_metadata(output / "source", lock, env)
+        if args.build:
+            build_unsigned(output / "source", lock, env, args.target, args.sdk.resolve(), args.sdk_manifest_sha256)
+
+
+if __name__ == "__main__":
+    main()

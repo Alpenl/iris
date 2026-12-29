@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -10,15 +11,419 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "release"))
 import verify_payload as payload
+import rebuild
+
+
+def vendor_fixture(root: Path) -> tuple[Path, bytes]:
+    vendor = root / "rust-vendor"
+    crate = vendor / "libsqlite3-sys-0.40.0"
+    (crate / "sqlite3").mkdir(parents=True)
+    inputs = {"Cargo.toml": b'[package]\nname="libsqlite3-sys"\nversion="0.40.0"\nlicense="MIT"\n',
+              "sqlite3/sqlite3.c": b"fixture", "sqlite3/sqlite3.h": b"header", "src/lib.rs": b"// fixture",
+              "build.rs": b"fn main() {}", "sqlite3/bindgen_bundled_version.rs": b"// fixture",
+              "LICENSE": b"fixture MIT notice"}
+    for name, body in inputs.items():
+        (crate / name).parent.mkdir(exist_ok=True)
+        (crate / name).write_bytes(body)
+    checks = {name: hashlib.sha256(body).hexdigest() for name, body in inputs.items()}
+    (crate / ".cargo-checksum.json").write_text(json.dumps({"files": checks, "package": "a" * 64}))
+    lock = ('version = 4\n[[package]]\nname="libsqlite3-sys"\nversion="0.40.0"\n'
+            f'source="{rebuild.REGISTRY}"\nchecksum="{"a" * 64}"\n').encode()
+    return vendor, lock
+
+
+class RebuildTests(unittest.TestCase):
+    def setUp(self):
+        import package
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.iris = self.root / "iris.tar.gz"
+        self.rust = self.root / "rust.tar.gz"
+        self.tree = self.root / "tree"
+        self.out = self.root / "cold"
+        self.vendor, self.lock = vendor_fixture(self.root)
+        package.source_archive(self.vendor, self.rust, 0)
+        manifest = ('[workspace]\nmembers = ["apps/desktop", "crates/iris-data", "crates/iris-plugin-host", "tools/cli"]\n'
+                    '[workspace.package]\nversion = "0.0.67"\n'
+                    '[patch.crates-io]\nrenderer = { path = "third_party/renderer" }\n')
+        self.members = tomllib.loads(manifest)["workspace"]["members"]
+        for name in payload.required_inputs(tomllib.loads(manifest)):
+            path = self.tree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        for member in self.members + ["third_party/renderer"]:
+            self.lock += f'[[package]]\nname="{Path(member).name}"\nversion="0.0.67"\n'.encode()
+            (self.tree / member / "Cargo.toml").write_text(
+                f'[package]\nname="{Path(member).name}"\nversion="0.0.67"\n')
+        (self.tree / "Cargo.toml").write_text(manifest)
+        (self.tree / "Cargo.lock").write_bytes(self.lock)
+        (self.tree / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.100.0"\n')
+        self.media_lock = Path(rebuild.__file__).with_name("sources.lock.json").read_bytes()
+        (self.tree / "scripts/release/sources.lock.json").write_bytes(self.media_lock)
+        package.source_archive(self.tree, self.iris, 0)
+
+    def arguments(self):
+        return ["--iris-source", str(self.iris), "--iris-sha256", payload.sha256(self.iris),
+                "--rust-source", str(self.rust), "--rust-sha256", payload.sha256(self.rust),
+                "--output", str(self.out)]
+
+    def test_prepare_iris_only_requires_one_clean_commit_and_no_signing_or_build(self):
+        import package
+
+        commit = "a" * 40
+        expected = package.tree_hashes(self.tree)
+        args = ["package.py", "--prepare-iris-only", "--version", "0.0.67",
+                "--commit", commit, "--output", str(self.out)]
+        with (patch.object(package, "ROOT", self.tree), patch.object(sys, "argv", args),
+              patch.object(package, "source_state") as revision,
+              patch.object(payload, "source_manifest", return_value=expected) as inventory,
+              patch.dict(os.environ, {}, clear=True), patch.object(package.subprocess, "run") as run):
+            for bad in (args[:4] + args[6:], [*args, "--mode", "release"], [*args, "--resume"],
+                        [*args, "--sdk", "old"], [*args, "--reuse-rust", "old"],
+                        [*args, "--prepare-rust-only"]):
+                with (self.subTest(args=bad), patch.object(sys, "argv", bad),
+                      patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as result):
+                    package.main()
+                self.assertEqual(result.exception.code, 2)
+            for state in ((commit, True), (None, None), ("b" * 40, False)):
+                revision.return_value = state
+                with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "clean"):
+                    package.main()
+                self.assertFalse(self.out.exists())
+            revision.return_value = (commit, False)
+            with patch.dict(os.environ, {"IRIS_WINDOWS_PFX": "fixture"}), self.assertRaisesRegex(RuntimeError, "signing"):
+                package.main()
+            inventory.return_value = {**expected, "apps/desktop/src/main.rs": "wrong"}
+            with self.assertRaisesRegex(ValueError, "changed"):
+                package.main()
+            self.assertFalse(self.out.exists())
+            inventory.return_value = expected
+            revision.side_effect = [(commit, False), (commit, True)]
+            with self.assertRaisesRegex(RuntimeError, "clean"):
+                package.main()
+            revision.side_effect = None
+            self.assertFalse(self.out.exists())
+            package.main()
+            self.assertEqual(list(p.name for p in self.out.iterdir()), ["iris-corresponding-source.tar.gz"])
+            lock = payload.verify_app_source(self.out / "iris-corresponding-source.tar.gz", expected)
+            self.assertEqual(lock, self.lock)
+            with self.assertRaisesRegex(ValueError, "fresh"):
+                package.main()
+            run.assert_not_called()
+
+    def test_only_restores_checked_sources_by_default_and_never_reuses_output(self):
+        args = self.arguments()
+        with patch.object(rebuild.subprocess, "run") as run:
+            for key in ("--iris-sha256", "--rust-sha256"):
+                bad = args.copy()
+                bad[bad.index(key) + 1] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    rebuild.main(bad)
+                self.assertFalse(self.out.exists())
+            rebuild.main(args)
+            with self.assertRaisesRegex(ValueError, "fresh output"):
+                rebuild.main(args)
+            run.assert_not_called()
+        source = self.out / "source"
+        self.assertEqual((source / ".cargo/config.toml").read_text(), rebuild.VENDOR_CONFIG)
+        self.assertEqual((source / "Cargo.lock").read_bytes(), self.lock)
+        self.assertEqual((source / "rust-vendor/libsqlite3-sys-0.40.0/sqlite3/sqlite3.c").read_bytes(), b"fixture")
+        self.assertFalse((self.out / "target").exists())
+
+    def test_source_changed_after_hashing_never_reaches_output_or_cargo(self):
+        original = rebuild.verify_vendor_archive
+
+        def mutate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with self.iris.open("ab") as file:
+                file.write(b"changed after verification")
+            return result
+
+        with (patch.object(rebuild.subprocess, "run") as run,
+              patch.object(rebuild, "verify_vendor_archive", side_effect=mutate),
+              self.assertRaisesRegex(ValueError, "Input changed")):
+            rebuild.main(self.arguments() + ["--metadata"])
+        self.assertFalse(self.out.exists())
+        run.assert_not_called()
+
+    def test_rehashed_incomplete_app_or_contaminated_tree_cannot_enter_cargo(self):
+        import package
+
+        with patch.object(rebuild.subprocess, "run") as run:
+            for name in ("scripts/release/REBUILD.md", "scripts/release/build-media.py", "scripts/check-windows-installer.py",
+                         "tests/probes/plugin_ui/panel.jsx", "tests/probes/media/timeline.mkv", "apps/desktop/app.manifest",
+                         "tools/cli/src/main.rs", "crates/iris-data/src/lib.rs", "crates/iris-plugin-host/Cargo.toml",
+                         "third_party/renderer/Cargo.toml", "scripts/release/build-delta.py",
+                         "Resources/NextInstall/windows.iss.in"):
+                path = self.tree / name
+                data = path.read_bytes()
+                path.unlink()
+                package.source_archive(self.tree, self.iris, 0)
+                with self.subTest(name), self.assertRaisesRegex(ValueError, "Missing required rebuild inputs"):
+                    rebuild.main(self.arguments() + ["--metadata"])
+                self.assertFalse(self.out.exists())
+                path.write_bytes(data)
+            for name in (".cargo/config.toml", "docs/PLUGINS.md", "tests/fixtures/sdk/0.0.9/en.md",
+                         "tests/probes/feed/private.rs", "out/local.mkv"):
+                path = self.tree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"not a release input")
+                package.source_archive(self.tree, self.iris, 0)
+                with self.subTest(name), self.assertRaisesRegex(ValueError, "Unexpected build"):
+                    rebuild.main(self.arguments() + ["--metadata"])
+                path.unlink()
+            run.assert_not_called()
+
+    def test_archives_reject_ambiguous_paths_links_and_duplicated_json(self):
+        import package
+
+        for name in ("../outside", "a/../b", "/absolute", "folder\\file", "NUL.txt", "file:stream", "Link"):
+            with tarfile.open(self.iris, "w:gz") as archive:
+                entry = tarfile.TarInfo(name)
+                if name == "Link":
+                    entry.type, entry.linkname = tarfile.SYMTYPE, "../outside"
+                archive.addfile(entry, io.BytesIO())
+            with self.subTest(name), self.assertRaisesRegex(RuntimeError, "Unsafe"):
+                rebuild.main(self.arguments())
+            self.assertFalse(self.out.exists())
+        package.source_archive(self.tree, self.iris, 0)
+        path = self.vendor / "libsqlite3-sys-0.40.0/.cargo-checksum.json"
+        path.write_text('{"files": {}, ' + path.read_text()[1:])
+        package.source_archive(self.vendor, self.rust, 0)
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            rebuild.main(self.arguments())
+        self.assertFalse(self.out.exists())
+
+    def fake_cargo(self, command, *, cwd, env, check, **kwargs):
+        self.assertTrue(check)
+        self.assertEqual(cwd, self.out / "source")
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+        self.assertEqual(env["CARGO_HOME"], str(self.out / "cargo-home"))
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(self.out / "target"))
+        for name in ("RUSTC_WRAPPER", "CARGO_REGISTRIES_CRATES_IO_TOKEN", "IRIS_WINDOWS_PFX"):
+            self.assertNotIn(name, env)
+        if command in (["cargo", "--version"], ["rustc", "--version"]):
+            return subprocess.CompletedProcess(command, 0, stdout=f"{command[0]} 1.100.0 (fixture)")
+        self.assertIn("--locked", command)
+        self.assertIn("--offline", command)
+        if command[:2] == ["cargo", "metadata"]:
+            self.assertIn("--all-features", command)
+            self.assertNotIn("--no-deps", command)
+            rows = [dict(id=m, name=Path(m).name, version="0.0.67", source=None, manifest_path=str(cwd / m / "Cargo.toml"))
+                    for m in self.members + ["third_party/renderer"]]
+            rows.append(dict(id="sqlite", name="libsqlite3-sys", version="0.40.0", source=rebuild.REGISTRY,
+                             manifest_path=str(cwd / "rust-vendor/libsqlite3-sys-0.40.0/Cargo.toml")))
+            graph = dict(workspace_root=str(cwd), resolve=dict(nodes=[dict(id=row["id"]) for row in rows]),
+                         workspace_members=self.members, packages=rows)
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(graph).encode())
+        self.assertEqual(command[:4], ["cargo", "build", "--locked", "--release"])
+        triple = command[command.index("--target") + 1]
+        windows = "windows" in triple
+        self.assertEqual("iris-updater" in command, windows)
+        self.assertIn("+crt-static" if windows else "headerpad_max_install_names", env["RUSTFLAGS"])
+        self.assertEqual(env["MPV_LIB_DIR"], str(self.root / "sdk/prefix/lib"))
+        output = self.out / "target" / triple / "release"
+        output.mkdir(parents=True)
+        for name in (("iris.exe", "iris-updater.exe") if windows else ("iris",)):
+            (output / name).write_bytes(b"test double")
+        return subprocess.CompletedProcess(command, 0)
+
+    def test_metadata_requires_pinned_tools_and_full_resolution_without_global_cache(self):
+        contaminated = dict(RUSTC_WRAPPER="wrapper", CARGO_HOME="old", CARGO_TARGET_DIR="old",
+                            IRIS_WINDOWS_PFX="excluded", CARGO_REGISTRIES_CRATES_IO_TOKEN="excluded")
+        with (patch.dict(os.environ, contaminated),
+              patch.object(rebuild.subprocess, "run", side_effect=self.fake_cargo) as run):
+            rebuild.main(self.arguments() + ["--metadata"])
+            self.assertEqual(run.call_count, 3)
+        source = self.out / "source"
+        env = run.call_args.kwargs["env"]
+        for fault in ("toolchain", "checkout", "missing", "unresolved", "outside", "patch", "node", "version"):
+            def mismatch(command, **kwargs):
+                result = self.fake_cargo(command, **kwargs)
+                if command[1] == "--version":
+                    if fault == "toolchain":
+                        result.stdout = "cargo 1.99.0"
+                    return result
+                data = json.loads(result.stdout)
+                if fault == "checkout":
+                    data["packages"][-1]["manifest_path"] = str(self.tree / "Cargo.toml")
+                elif fault == "missing":
+                    data["packages"].pop()
+                elif fault == "outside":
+                    data["packages"][-2]["manifest_path"] = str(self.tree / "Cargo.toml")
+                elif fault == "unresolved":
+                    data["resolve"] = None
+                elif fault == "patch":
+                    data["packages"].pop(-2)
+                    data["resolve"]["nodes"].pop(-2)
+                elif fault == "node":
+                    data["resolve"]["nodes"].pop()
+                elif fault == "version":
+                    data["packages"][0]["version"] = "0.0.1"
+                result.stdout = json.dumps(data).encode()
+                return result
+            with (self.subTest(fault), patch.object(rebuild.subprocess, "run", side_effect=mismatch),
+                  self.assertRaises(ValueError)):
+                rebuild.verify_metadata(source, self.lock, env)
+
+    def test_inherited_cargo_config_rejected_without_starting_tools(self):
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo/config").write_text("[build]\nrustc-wrapper = 'unexpected'\n")
+        with (patch.object(rebuild.subprocess, "run") as run,
+              self.assertRaisesRegex(ValueError, "inherited Cargo configuration")):
+            rebuild.main(self.arguments() + ["--metadata"])
+        run.assert_not_called()
+
+    def test_build_uses_release_flags_and_verifies_native_sdk_inventory(self):
+        import package
+
+        sdk = self.root / "sdk"
+        compliance = sdk / "compliance"
+        compliance.mkdir(parents=True)
+        (compliance / "sources.lock.json").write_bytes(self.media_lock)
+        lock = json.loads(self.media_lock)
+        path = compliance / "build-manifest.json"
+        lib = sdk / "prefix/lib"
+        lib.mkdir(parents=True)
+        header = sdk / "prefix/include/mpv/client.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"header")
+        (sdk / "prefix/bin").mkdir()
+        for platform, target in (("darwin", "macos-arm64"), ("win32", "windows-x86_64")):
+            self.out = self.root / target
+            windows = platform == "win32"
+            link = lib / ("mpv.lib" if windows else "libmpv.dylib")
+            runtime = sdk / "prefix/bin/mpv.dll" if windows else link
+            if windows:
+                link.write_bytes(b"link fixture")
+                runtime.write_bytes(b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0\x64\x86")
+            else:
+                runtime.write_bytes(b"\xcf\xfa\xed\xfe\x0c\0\0\x01")
+            windows_only = {"shaderc", "spirv-cross", "spirv-headers", "spirv-tools", "glslang",
+                            "llvm-mingw", "mingw-w64", "llvm-runtime"}
+            sources = {key: value for key, value in lock["sources"].items() if windows or key not in windows_only}
+            manifest = dict(schema=1, target=target, source_date_epoch=lock["source_date_epoch"],
+                            sources=sources, files=package.tree_hashes(sdk / "prefix"),
+                            mpv=dict(gpl=False, libmpv=True, cplayer=False, d3d11=windows),
+                            ffmpeg=dict(gpl=False, version3=False, nonfree=False, chromaprint=False, shared=True))
+            path.write_text(json.dumps(manifest))
+            args = self.arguments() + ["--build", "--target", target, "--sdk", str(sdk),
+                                       "--sdk-manifest-sha256", payload.sha256(path)]
+            with (self.subTest(platform), patch.object(sys, "platform", platform),
+                  patch.object(rebuild.subprocess, "run", side_effect=self.fake_cargo) as run):
+                rebuild.main(args)
+                self.assertEqual(run.call_count, 4)
+                env = run.call_args.kwargs["env"]
+                run.reset_mock()
+                for fault in ("unapproved", "target", "sources", "license", "extra", "changed", "architecture"):
+                    altered = dict(manifest)
+                    if fault == "target":
+                        altered["target"] = "macos-x86_64"
+                    elif fault == "sources":
+                        altered["sources"] = {k: v for k, v in sources.items() if k != "mpv"}
+                    elif fault == "license":
+                        altered["mpv"] = dict(manifest["mpv"], gpl=True)
+                    elif fault == "extra":
+                        (lib / "extra").write_bytes(b"unexpected")
+                    elif fault == "changed":
+                        link.write_bytes(b"changed library")
+                    elif fault == "architecture":
+                        runtime.write_bytes(b"wrong architecture" + bytes(48))
+                        altered["files"] = package.tree_hashes(sdk / "prefix")
+                    path.write_text(json.dumps(altered))
+                    digest = "0" * 64 if fault == "unapproved" else payload.sha256(path)
+                    with self.subTest(fault), self.assertRaises((ValueError, RuntimeError)):
+                        rebuild.build_unsigned(self.out / "source", self.lock, env, target, sdk, digest)
+                    (lib / "extra").unlink(missing_ok=True)
+                run.assert_not_called()
+            link.unlink()
+            if windows:
+                runtime.unlink()
 
 
 class VerifyPayload(unittest.TestCase):
+    def test_packaged_tools_start_without_checkout_imports_or_cargo(self):
+        import package
+
+        paths = {path.relative_to(package.ROOT).as_posix(): path for path in package._application_input_paths()}
+        for name in payload.required_inputs({"workspace": {"members": []}}):
+            if name.startswith("Resources/") or (name.startswith("scripts/") and name.endswith((".py", ".iss", ".json"))):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(paths[name].read_bytes())
+        for entry in ("release/rebuild.py", "release/verify_payload.py", "release/package.py",
+                      "check-windows-installer.py", "release/next_install.py"):
+            with self.subTest(entry):
+                subprocess.run([sys.executable, "-E", "-S", "-B", f"scripts/{entry}", "--help"],
+                               cwd=self.root, check=True, env={**os.environ, "PATH": ""},
+                               stdout=subprocess.DEVNULL)
+        # Run the packaged assembly tests from the isolated subset, including templates and tree hashes.
+        staged = subprocess.run([sys.executable, "-E", "-S", "-B", "scripts/test_next_install.py"],
+                                cwd=self.root, env={**os.environ, "PATH": ""}, capture_output=True)
+        self.assertEqual(staged.returncode, 0, staged.stderr.decode(errors="replace")[-1600:])
+
+    def test_local_patch_notice_is_bound_to_its_manifest_and_contents(self):
+        import package
+
+        directory = self.root / "third_party/renderer"
+        directory.mkdir(parents=True)
+        (directory / "Cargo.toml").write_text('[package]\nname="renderer"\nversion="0.3.0"\nlicense="Apache-2.0"\n')
+        (directory / "LICENSE").write_bytes(b"upstream text")
+        lock = b'[[package]]\nname="renderer"\nversion="0.3.0"\n'
+        row = dict(name="renderer", version="0.3.0", license="Apache-2.0", license_file=None,
+                   notice_basis="upstream-files", notices=["LICENSE"])
+        app = package.tree_hashes(self.root)
+        notices = {"renderer-0.3.0/LICENSE": app["third_party/renderer/LICENSE"]}
+        with patch.object(package, "ROOT", self.root):
+            rebuild.verify_notices(json.dumps([row]), lock, {}, app, notices)
+            with self.assertRaisesRegex(ValueError, "Rust license declaration"):
+                rebuild.verify_notices(json.dumps([dict(row, license="MIT")]), lock, {}, app, notices)
+            with self.assertRaisesRegex(ValueError, "Rust license inventory"):
+                rebuild.verify_notices(json.dumps([row]), lock, {}, app, {})
+            (directory / "Cargo.toml").write_text('[package]\nname="renderer"\nversion="0.3.0"\nlicense="MIT"\n')
+            with self.assertRaisesRegex(ValueError, "Local dependency"):
+                rebuild.verify_notices(json.dumps([dict(row, license="MIT")]), lock, {}, app, notices)
+
+    def test_every_literal_rust_include_is_available_in_the_source_inputs(self):
+        import package
+        import re
+
+        sources = set(package._application_input_paths())
+        root = package.ROOT
+        missing = set()
+        for path in sources:
+            if path.suffix == ".rs":
+                source = path.read_text(encoding="utf-8")
+                includes = re.findall(r'include(?:_bytes|_str)?!\(\s*"([^"]+)"', source)
+                includes += re.findall(r'#\[path\s*=\s*"(\.\./[^"]+)"\]', source)
+                for rel in includes:
+                    target = (path.parent / rel).resolve()
+                    if target not in sources:
+                        missing.add(target.relative_to(root).as_posix())
+        self.assertEqual(missing, set())
+
+    def test_cli_sdk_replay_inputs_exclude_engineering_and_site_pages(self):
+        import package
+
+        paths = {p.relative_to(package.ROOT).as_posix() for p in package._application_input_paths()}
+        self.assertFalse(any(name.startswith("docs/") for name in paths))
+        self.assertEqual({name.removeprefix("tests/fixtures/sdk/") for name in paths
+                          if name.startswith("tests/fixtures/sdk/")}, {
+            "replay.rs", "reviewed.sha256", "0.0.3/plugin.json", "0.0.9/plugin.json",
+            "0.0.9/commands.json", "0.0.9/optional.json", "0.0.9/settled.json",
+            "0.0.9/bindings.rs", "0.0.9/bindings.d.ts",
+        })
+
     def test_git_source_inventory_does_not_trust_packager(self):
         import package
 
@@ -55,6 +460,24 @@ class VerifyPayload(unittest.TestCase):
         inputs = {
             "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
             "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+            "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
+            "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
+            "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
+            *("scripts/release/" + f for f in (
+                "REBUILD.md", "rebuild.py", "verify_payload.py", "package.py", "package_manifest.py",
+                "macos_identity.py", "thumbnails.py", "plugin_runtime.py", "windows-installer.iss",
+                "build-delta.py", "check-release-gate.py", "install-inno.ps1",
+                "build-media.py", "verify-media.py", "fetch-media-sdk.py", "sources.lock.json",
+                "media-sdk-prebuilt.lock.json", "fixtures/audio-switch.m4a", "fixtures/audio-switch.mka",
+                "fixtures/avs3-8k.ts",
+            )),
+            "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
+            "examples/plugins/slate-minimal/plugin.json", "examples/plugins/playback-desk/plugin.json",
+            "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/command.js",
+            "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
+            "tests/fixtures/sdk/0.0.3/plugin.json",
+            *("tests/fixtures/sdk/0.0.9/" + f for f in (
+                "plugin.json", "commands.json", "settled.json", "optional.json", "bindings.rs", "bindings.d.ts")),
             *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
         }
         extra = {
@@ -66,6 +489,8 @@ class VerifyPayload(unittest.TestCase):
             "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
         }
         unrelated = {"out/local.mkv", "tests/probes/media/debug.mkv", "tests/probes/media/out/local.mkv",
+                     "docs/PLUGINS.md", "tests/fixtures/sdk/0.0.9/en.md", "tests/probes/feed/private.rs",
+                     "tests/probes/plugin_ui/private.js", "examples/plugins/reading-layout/assets/local.json",
                      "scripts/fixtures/unrelated.json"}
         for name in inputs | extra | unrelated:
             f = root / name
@@ -210,27 +635,63 @@ class VerifyPayload(unittest.TestCase):
         self.assertEqual(commands[1][-2], commands[-1][-1])
 
     def test_sidecars_are_bound_to_both_package_and_checkout(self):
+        import package
+
         stem = "Iris-0.0.35-macos-arm64"
         prefix = "Iris.app/Contents/Resources/compliance/"
         media = self.root / f"{stem}.corresponding-source.tar.gz"
         rust = self.root / f"{stem}.rust-corresponding-source.tar.gz"
         app = self.root / f"{stem}.iris-corresponding-source.tar.gz"
         media.write_bytes(b"media")
-        rust.write_bytes(b"rust")
-        with tarfile.open(app, "w:gz") as tar:
-            entry = tarfile.TarInfo("Cargo.toml")
-            entry.size = 4
-            tar.addfile(entry, io.BytesIO(b"iris"))
-        refs = "".join(f"{payload.sha256(p)}  {p.name}\n" for p in (media, rust, app))
-        expected = {"Cargo.toml": hashlib.sha256(b"iris").hexdigest()}
-        with zipfile.ZipFile(self.root / (stem + ".zip"), "w") as z:
-            z.writestr(prefix + "sources.lock.json", b"lock")
-            z.writestr(prefix + "CORRESPONDING-SOURCE.txt", refs)
+        vendor, lock = vendor_fixture(self.root)
+        package.source_archive(vendor, rust, 0)
+        source = self.root / "source"
+        source.mkdir()
+        (source / "Cargo.toml").write_bytes(b"iris")
+        (source / "Cargo.lock").write_bytes(lock)
+        package.source_archive(source, app, 0)
+        expected = package.tree_hashes(source)
+        record = dict(name="libsqlite3-sys", version="0.40.0", license="MIT", license_file=None,
+                      notice_basis="upstream-files", notices=["LICENSE"])
+
+        def write_zip(*, config=rebuild.VENDOR_CONFIG, rows=(record,), body=b"fixture MIT notice"):
+            refs = "".join(f"{payload.sha256(p)}  {p.name}\n" for p in (media, rust, app))
+            with zipfile.ZipFile(self.root / (stem + ".zip"), "w") as z:
+                z.writestr(prefix + "sources.lock.json", b"lock")
+                z.writestr(prefix + "CORRESPONDING-SOURCE.txt", refs)
+                z.writestr(prefix + "cargo-vendor-config.toml", config)
+                z.writestr(prefix + "rust-license-manifest.json", json.dumps(rows))
+                z.writestr(prefix + "rust-licenses/libsqlite3-sys-0.40.0/LICENSE", body)
+
+        write_zip()
         payload.verify_sources(self.root, stem, expected, b"lock")
         with self.assertRaisesRegex(ValueError, "media lock"):
             payload.verify_sources(self.root, stem, expected, b"new")
         with self.assertRaisesRegex(ValueError, "changed=.*Cargo.toml"):
-            payload.verify_sources(self.root, stem, {"Cargo.toml": "wrong"}, b"lock")
+            payload.verify_sources(self.root, stem, {**expected, "Cargo.toml": "wrong"}, b"lock")
+        for changes in (dict(config=rebuild.VENDOR_CONFIG.replace("rust-vendor", "../old")),
+                        dict(rows=[dict(record, name="libsqlite3", version="sys-0.40.0")]),
+                        dict(rows=[dict(record, unexpected=True)]),
+                        dict(rows=[]), dict(rows=[record, record]), dict(rows=[dict(record, license="ISC")]),
+                        dict(rows=[dict(record, notices=[])]), dict(body=b"other")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "Cargo source|Rust license"):
+                write_zip(**changes)
+                payload.verify_sources(self.root, stem, expected, b"lock")
+        # Rehashing all three references cannot hide a missing native SQLite input.
+        (vendor / "libsqlite3-sys-0.40.0/sqlite3/sqlite3.c").unlink()
+        package.source_archive(vendor, rust, 0)
+        write_zip()
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            payload.verify_sources(self.root, stem, expected, b"lock")
+        # Even a rewritten checksum map cannot omit an input known to the bundled SQLite build.
+        path = vendor / "libsqlite3-sys-0.40.0/.cargo-checksum.json"
+        checks = json.loads(path.read_bytes())
+        del checks["files"]["sqlite3/sqlite3.c"]
+        path.write_text(json.dumps(checks))
+        package.source_archive(vendor, rust, 0)
+        write_zip()
+        with self.assertRaisesRegex(RuntimeError, "SQLite"):
+            payload.verify_sources(self.root, stem, expected, b"lock")
         rust.write_bytes(b"else")
         with self.assertRaisesRegex(ValueError, "changed=.*rust-corresponding"):
             payload.verify_sources(self.root, stem, expected, b"lock")

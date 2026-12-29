@@ -14,6 +14,8 @@ Windows requires MSVC, the Windows SDK, and Inno Setup 6 (ISCC in PATH).
 Signing prefers PowerShell 7 and falls back to inbox Windows PowerShell.
 macOS bundles resolve relocated SDK dylibs through the verified manifest.
 Rust compliance requires cargo-deny 0.22.0 and the workspace Cargo.lock.
+Use --prepare-iris-only --commit <full SHA> to export just the verified
+application source from a clean checkout, without Cargo or an SDK.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -39,11 +41,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "scripts")]
 import macos_identity
 import thumbnails
 from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
 from plugin_runtime import verify_runtime_receipt
+from rebuild import VENDOR_CONFIG, verify_notices, verify_vendor_archive
+from run_evidence import COMMIT, source_state
 from importlib.util import spec_from_file_location, module_from_spec
 _spec = spec_from_file_location("media_recipe", Path(__file__).with_name("build-media.py"))
 _media = module_from_spec(_spec)
@@ -249,14 +253,33 @@ def _application_input_paths():
             "LICENSE-APACHE",
             "CHANGELOG.md",
             "examples/registry.json",
+            "examples/plugins/playback-desk/plugin.json",
+            "examples/plugins/reading-layout/plugin.json",
+            "examples/plugins/reading-layout/assets/main.json",
+            "examples/plugins/slate-minimal/plugin.json",
             "tests/fixtures/preview/README.md",
             "tests/fixtures/preview/generate.py",
             "tests/fixtures/preview/plain.jxl",
             "tests/fixtures/preview/alpha.jxl",
             "tests/fixtures/preview/right.dng",
+            "tests/fixtures/sdk/replay.rs",
+            "tests/fixtures/sdk/reviewed.sha256",
+            "tests/fixtures/sdk/0.0.3/plugin.json",
+            "tests/fixtures/sdk/0.0.9/plugin.json",
+            "tests/fixtures/sdk/0.0.9/commands.json",
+            "tests/fixtures/sdk/0.0.9/settled.json",
+            "tests/fixtures/sdk/0.0.9/optional.json",
+            "tests/fixtures/sdk/0.0.9/bindings.rs",
+            "tests/fixtures/sdk/0.0.9/bindings.d.ts",
+            "tests/probes/feed/player.rs",
             "tests/probes/media/timeline.mkv",
             "tests/probes/media/generate.py",
+            "tests/probes/plugin_ui/command.js",
+            "tests/probes/plugin_ui/panel.jsx",
+            "tests/probes/plugin_ui/plugin.json",
             "scripts/build-official-plugins.py",
+            "scripts/check-windows-installer.py",
+            "scripts/test_next_install.py",
             "scripts/iris-plugin.py",
             "scripts/legacy_snapshot.py",
             "scripts/docs_baseline.py",
@@ -299,25 +322,6 @@ def save_checkpoint(path, state):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8", newline="\n")
     temporary.replace(path)
-
-
-def verify_vendor_archive(path):
-    expected, actual = {}, {}
-    with tarfile.open(os.fspath(path), mode="r|gz") as archive:
-        for member in archive:
-            if not member.isfile():
-                if not member.isdir():
-                    raise RuntimeError(f"Unexpected non-file entry in vendored archive: {member.name}")
-                continue
-            file = archive.extractfile(member)
-            if member.name.endswith("/.cargo-checksum.json"):
-                checksum = json.load(file)
-                base = member.name.rsplit("/", 1)[0]
-                expected.update({base + "/" + name: digest for name, digest in checksum["files"].items()})
-            else:
-                actual[member.name] = hashlib.file_digest(file, "sha256").hexdigest()
-    if not expected or actual != expected:
-        raise RuntimeError("Archived vendored source checksum mismatch")
 
 
 def imports_pe(path):
@@ -577,6 +581,11 @@ def _verified_vendor_files(directory):
     return checksums.keys()
 
 
+def license_files(names):
+    return {name for name in names if re.fullmatch(
+        r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?", Path(name).name)}
+
+
 def rust_notices(destination, env, checkpoint, state):
     if state.get("rust_notices"):
         if not (destination / "rust-license-manifest.json").is_file():
@@ -587,14 +596,19 @@ def rust_notices(destination, env, checkpoint, state):
         vendored = subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", str(vendor)],
                                   cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
                                   text=True, encoding="utf-8", errors="replace")
-        config = vendored.stdout.replace(str(vendor).replace("\\", "\\\\"), "rust-vendor")
-        (destination / "cargo-vendor-config.toml").write_text(config, encoding="utf-8", newline="\n")
+        config = tomllib.loads(vendored.stdout)
+        expected = tomllib.loads(VENDOR_CONFIG)
+        directory = config.get("source", {}).get("vendored-sources", {}).get("directory")
+        expected["source"]["vendored-sources"]["directory"] = directory
+        if config != expected or not isinstance(directory, str) or ROOT / directory != vendor:
+            raise RuntimeError("Unexpected Cargo vendor source configuration")
+        (destination / "cargo-vendor-config.toml").write_text(VENDOR_CONFIG, encoding="utf-8", newline="\n")
         state["vendor"] = True
         save_checkpoint(checkpoint, state)
     if not vendor.is_dir() or not (destination / "cargo-vendor-config.toml").is_file():
         raise RuntimeError("Completed vendor checkpoint artifacts are missing")
     # Cargo diagnostics belong on stderr; only stdout is a JSON document.
-    metadata_result = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
+    metadata_result = subprocess.run(["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"],
                                      cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
                                      text=True, encoding="utf-8", errors="replace")
     metadata = json.loads(metadata_result.stdout)
@@ -618,13 +632,11 @@ def rust_notices(destination, env, checkpoint, state):
             directory = vendor / crate_dir
             crate_files = _verified_vendor_files(directory)
         files = []
-        for relative in crate_files:
-            file = directory / relative
-            if re.match(r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?$", file.name):
-                target = notices / crate_dir / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(file, target)
-                files.append(relative)
+        for relative in license_files(crate_files):
+            target = notices / crate_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(directory / relative, target)
+            files.append(relative)
         if package["license_file"]:
             custom = Path(package["license_file"])
             if custom.is_absolute() or ".." in custom.parts:
@@ -688,7 +700,7 @@ def rust_notices(destination, env, checkpoint, state):
 
 
 def application_source(destination):
-    # Bundle explicit application and workspace build inputs (never docs/, non-member examples/, or web assets).
+    # Include selected non-member fixtures referenced at compile time, never the whole examples or tests tree.
     app = destination / "iris-source"
     app.mkdir(parents=True, exist_ok=True)
     created_dirs = {app}
@@ -707,6 +719,17 @@ def tree_hashes(folder):
     files = [p for p in sorted(folder.rglob("*")) if p.is_file()]
     digests = _hash_files(files)
     return {p.relative_to(folder).as_posix(): digests[p] for p in files}
+
+
+def verify_rust_materials(archive, notices, application):
+    lock = (ROOT / "Cargo.lock").read_bytes()
+    if hashlib.sha256(lock).hexdigest() != application.get("Cargo.lock"):
+        raise RuntimeError("Rust source lock changed during preparation")
+    vendor = verify_vendor_archive(archive, lock)
+    if tomllib.loads((notices / "cargo-vendor-config.toml").read_text(encoding="utf-8")) != tomllib.loads(VENDOR_CONFIG):
+        raise RuntimeError("Invalid Cargo vendor source configuration")
+    verify_notices((notices / "rust-license-manifest.json").read_bytes(), lock, vendor, application,
+                   tree_hashes(notices / "rust-licenses"))
 
 
 def completed_file(state, file):
@@ -731,6 +754,8 @@ def _rust_reuse_inputs(application):
             "Cargo.lock",
             "deny.toml",
             "scripts/release/package.py",
+            "scripts/release/rebuild.py",
+            "rust-toolchain.toml",
             "scripts/release/sources.lock.json",
             "LICENSE-MIT",
             "LICENSE-APACHE",
@@ -760,13 +785,45 @@ def reuse_rust(prior, state, notices, archive_dir, *, source_date_epoch=None):
     archive = unsigned / "source/rust-corresponding-source.tar.gz"
     if not archive.is_file() or previous.get("rust_source") != sha(archive):
         raise RuntimeError("Prior Rust corresponding source archive changed or disappeared")
-    verify_vendor_archive(archive)
-    shutil.copy2(archive, archive_dir / archive.name)
     old_notices = unsigned / "compliance"
+    verify_rust_materials(archive, old_notices, state["identity"]["application"])
+    shutil.copy2(archive, archive_dir / archive.name)
     for name in ("rust-license-manifest.json", "cargo-vendor-config.toml", "LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copy2(old_notices / name, notices / name)
     shutil.copytree(old_notices / "rust-licenses", notices / "rust-licenses", dirs_exist_ok=True)
     state.update(license_gate=True, rust_notices=True, rust_source=sha(archive))
+
+
+def prepare_iris_only(output, commit):
+    from verify_payload import require_same, source_manifest, verify_app_source
+
+    if output.is_symlink() or output.exists():
+        raise ValueError("Use a fresh application source output directory")
+    if any(os.environ.get(key) for key in SIGNING_ENV):
+        raise RuntimeError("Source preparation must not receive signing credentials")
+    if source_state(ROOT) != (commit, False):
+        raise RuntimeError("Expected a clean checkout at the requested commit")
+    expected = source_manifest(ROOT)
+    require_same("Iris source inputs", expected, application_inputs())
+    lock = json.loads((ROOT / "scripts/release/sources.lock.json").read_bytes())
+    _media.validate_lock(lock)
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        application_source(work)
+        archive = work / "iris-corresponding-source.tar.gz"
+        source_archive(work / "iris-source", archive, lock["source_date_epoch"])
+        verify_app_source(archive, expected)
+        if source_state(ROOT) != (commit, False):
+            raise RuntimeError("Checkout must remain clean at the requested commit during preparation")
+        output.mkdir(parents=True)
+        destination = output / archive.name
+        with archive.open("rb") as src, destination.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        digest = sha(destination)
+        if digest != sha(archive):
+            raise RuntimeError("Application source changed during transfer")
+        print(f"Source commit {commit}")
+        print(f"{digest}  {archive.name}")
 
 
 def prepare_rust_only(output, version, mode, resume, parser):
@@ -814,7 +871,7 @@ def prepare_rust_only(output, version, mode, resume, parser):
             if not vendor_dir.is_dir():
                 raise RuntimeError("Vendored Rust source directory missing")
             source_archive(vendor_dir, target_archive, epoch)
-            verify_vendor_archive(target_archive)
+            verify_rust_materials(target_archive, notices, identity["application"])
             state["rust_source"] = sha(target_archive)
             save_checkpoint(checkpoint, state)
         elif not target_archive.is_file() or sha(target_archive) != state["rust_source"]:
@@ -1211,8 +1268,8 @@ def verify_sdk_files(prefix, files):
             raise RuntimeError("SDK checksum mismatch: " + relative)
 
 
-def media_source(compliance, manifest):
-    lock = json.loads(_media.LOCK.read_text(encoding="utf-8"))
+def media_source(compliance, manifest, *, lock_path=None):
+    lock = json.loads((lock_path or _media.LOCK).read_text(encoding="utf-8"))
     _media.validate_lock(lock)
     sdk_lock = json.loads((compliance / _media.LOCK.name).read_text(encoding="utf-8"))
     if sdk_lock != lock or any(lock["sources"].get(name) != pin for name, pin in manifest["sources"].items()):
@@ -1222,14 +1279,40 @@ def media_source(compliance, manifest):
     return compliance / "corresponding-source.tar.gz"
 
 
+def verify_sdk_inputs(prefix, manifest):
+    verify_sdk_files(prefix, manifest["files"])
+    if manifest["ffmpeg"] != {"gpl": False, "version3": False, "nonfree": False, "chromaprint": False, "shared": True}:
+        raise RuntimeError("Media manifest license gate rejected")
+    for key, value in (("gpl", False), ("libmpv", True), ("cplayer", False)):
+        if manifest["mpv"].get(key) != value:
+            raise RuntimeError("mpv manifest license gate rejected")
+
+
+def release_build_command(target, prefix, env):
+    """Use identical compiler and linker settings for preparation and offline comparison."""
+    env["MPV_LIB_DIR"] = str(prefix / "lib")
+    env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
+    cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
+    if target == RUST_TARGETS["windows-x86_64"]:
+        # Avoid shipping an untracked VCRUNTIME DLL and strip the host PDB path.
+        env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
+        cmd += ["-p", "iris-updater", "--bins"]
+    else:
+        # Header padding is required for install_name_tool to rewrite load commands.
+        env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
+    return cmd
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk", type=Path, help="Path to verified media SDK (required unless --prepare-rust-only)")
+    parser.add_argument("--sdk", type=Path, help="Path to verified media SDK (required for distribution phases)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True, help="Must match the authorized 0.0.x workspace version")
-    parser.add_argument("--mode", choices=["local", "release"], help="Distribution signing mode (required unless --prepare-rust-only)")
+    parser.add_argument("--mode", choices=["local", "release"], help="Distribution signing mode (required for distribution phases)")
+    parser.add_argument("--commit", help="Full trusted commit for --prepare-iris-only")
     parser.add_argument("--resume", action="store_true", help="Resume only when application and SDK inputs are unchanged")
     phases = parser.add_mutually_exclusive_group()
+    phases.add_argument("--prepare-iris-only", action="store_true", help="Verify and archive the clean application source only")
     phases.add_argument("--prepare-rust-only", action="store_true", help="Run cargo-deny and collect deterministic Rust notices/source archive without an SDK")
     phases.add_argument("--prepare-only", action="store_true", help="Compile and collect unsigned release inputs without signing credentials")
     phases.add_argument("--verify-media-only", action="store_true", help="Execute deferred media SDK runtime verification on the native target host without signing credentials; requires --resume")
@@ -1258,14 +1341,20 @@ def main():
             parser.error("--warm-cache-only cannot be combined with --resume")
     if args.defer_rust_source and args.reuse_rust is not None:
         parser.error("--defer-rust-source cannot be combined with --reuse-rust")
-    if args.prepare_rust_only:
+    if args.prepare_iris_only:
+        if (not COMMIT.fullmatch(args.commit or "") or args.mode == "release" or args.sdk is not None
+                or args.resume or args.reuse_rust is not None):
+            parser.error("--prepare-iris-only requires --commit and cannot sign, use an SDK or resume")
+    elif args.commit is not None:
+        parser.error("--commit is only for --prepare-iris-only")
+    elif args.prepare_rust_only:
         if args.reuse_rust is not None:
             parser.error("--reuse-rust cannot be combined with --prepare-rust-only")
     else:
         if args.sdk is None:
-            parser.error("--sdk is required unless --prepare-rust-only is set")
+            parser.error("--sdk is required for distribution phases")
         if args.mode is None:
-            parser.error("--mode is required unless --prepare-rust-only is set")
+            parser.error("--mode is required for distribution phases")
     if args.verify_media_only:
         if not args.resume:
             parser.error("--verify-media-only requires --resume")
@@ -1282,6 +1371,9 @@ def main():
         workspace_version = tomllib.load(file)["workspace"]["package"]["version"]
     if not re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)", args.version) or args.version != workspace_version:
         parser.error(f"only the current 0.0.x workspace version ({workspace_version}) is authorized")
+    if args.prepare_iris_only:
+        prepare_iris_only(args.output, args.commit)
+        return
     output = args.output.resolve()
     if args.prepare_rust_only:
         prepare_rust_only(output, args.version, args.mode, args.resume, parser)
@@ -1305,25 +1397,12 @@ def main():
     if output.exists() and not args.resume:
         parser.error("Use a fresh output directory or --resume")
     if args.warm_cache_only:
-        verify_sdk_files(prefix, manifest["files"])
-        if manifest["ffmpeg"] != {"gpl": False, "version3": False, "nonfree": False, "chromaprint": False, "shared": True}:
-            raise RuntimeError("Media manifest license gate rejected")
-        for key, value in (("gpl", False), ("libmpv", True), ("cplayer", False)):
-            if manifest["mpv"].get(key) != value:
-                raise RuntimeError("mpv manifest license gate rejected")
+        verify_sdk_inputs(prefix, manifest)
         env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
-        env["MPV_LIB_DIR"] = str(prefix / "lib")
-        env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
         target = RUST_TARGETS[manifest["target"]]
-        if windows:
-            env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
-        else:
-            env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
         cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
         env["CARGO_TARGET_DIR"] = str(cargo_target)
-        build_cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
-        if windows:
-            build_cmd += ["-p", "iris-updater", "--bins"]
+        build_cmd = release_build_command(target, prefix, env)
         run(build_cmd, ROOT, env)
         return
     checkpoint = output / "package-checkpoint.json"
@@ -1367,12 +1446,7 @@ def main():
                 "Completed media runtime verification is missing; run --verify-media-only or --finalize-unsigned with --resume before packaging"
             )
     # Verify the entire SDK before compiling, including import libraries and headers.
-    verify_sdk_files(prefix, manifest["files"])
-    if manifest["ffmpeg"] != {"gpl": False, "version3": False, "nonfree": False, "chromaprint": False, "shared": True}:
-        raise RuntimeError("Media manifest license gate rejected")
-    for key, value in (("gpl", False), ("libmpv", True), ("cplayer", False)):
-        if manifest["mpv"].get(key) != value:
-            raise RuntimeError("mpv manifest license gate rejected")
+    verify_sdk_inputs(prefix, manifest)
     built = output / "unsigned" / ("iris.exe" if windows else "iris")
     built_updater = (output / "unsigned" / "iris-updater.exe") if windows else None
     prepared = output / "unsigned"
@@ -1446,15 +1520,8 @@ def main():
                 raise RuntimeError("Completed corresponding source archive changed: rust-corresponding-source.tar.gz")
         return
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
-    env["MPV_LIB_DIR"] = str(prefix / "lib")
-    env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
     target = RUST_TARGETS[manifest["target"]]
-    if windows:
-        # Avoid shipping an untracked VCRUNTIME DLL; strip host absolute PDB path from PE debug directory.
-        env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
-    else:
-        # Header padding is required for install_name_tool to rewrite load commands.
-        env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
+    build_cmd = release_build_command(target, prefix, env)
     cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
     env["CARGO_TARGET_DIR"] = str(cargo_target)
     if not state.get("build"):
@@ -1464,9 +1531,6 @@ def main():
         else:
             verify_official_plugins(env, output)
             state.pop("official_plugins_deferred", None)
-        build_cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
-        if windows:
-            build_cmd += ["-p", "iris-updater", "--bins"]
         run(build_cmd, ROOT, env)
         built.parent.mkdir(exist_ok=True)
         if windows:
@@ -1525,6 +1589,8 @@ def main():
             target_archive = archive_dir / archive
             if not state.get(flag):
                 source_archive(notices / directory, target_archive, manifest["source_date_epoch"])
+                if flag == "rust_source":
+                    verify_rust_materials(target_archive, notices, identity["application"])
                 state[flag] = sha(target_archive)
                 save_checkpoint(checkpoint, state)
             elif not target_archive.is_file() or sha(target_archive) != state[flag]:

@@ -978,25 +978,38 @@ class NotarizationAndArchiveTests(unittest.TestCase):
             archive_path = Path(directory) / "vendor.tar.gz"
             src = b"pub fn ok() {}\n"
             digest = hashlib.sha256(src).hexdigest()
-            checksum = json.dumps({"files": {"src/lib.rs": digest}}).encode("utf-8")
+            manifest = b'[package]\nname = "demo"\nversion = "0.1.0"\n'
+            lock = ('[[package]]\nname = "demo"\nversion = "0.1.0"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'checksum = "{"a" * 64}"\n').encode()
+            checksum = json.dumps({"files": {"src/lib.rs": digest, "Cargo.toml": hashlib.sha256(manifest).hexdigest()},
+                                   "package": "a" * 64}).encode()
 
-            def write_archive(extra=False):
+            def write_archive(extra=None):
                 with tarfile.open(archive_path, "w:gz") as tar:
-                    for name, data in (("demo-0.1.0/src/lib.rs", src), ("demo-0.1.0/.cargo-checksum.json", checksum)):
+                    for name, data in (("demo-0.1.0/src/lib.rs", src), ("demo-0.1.0/Cargo.toml", manifest),
+                                       ("demo-0.1.0/.cargo-checksum.json", checksum)):
                         info = tarfile.TarInfo(name)
                         info.size = len(data)
                         tar.addfile(info, io.BytesIO(data))
                     if extra:
                         untracked = b"untracked"
-                        info = tarfile.TarInfo("demo-0.1.0/injected.rs")
+                        info = tarfile.TarInfo(extra)
                         info.size = len(untracked)
                         tar.addfile(info, io.BytesIO(untracked))
 
-            write_archive(extra=False)
-            package.verify_vendor_archive(archive_path)
-            write_archive(extra=True)
-            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
-                package.verify_vendor_archive(archive_path)
+            write_archive()
+            package.verify_vendor_archive(archive_path, lock)
+            for wrong in (lock.replace(b"a" * 64, b"b" * 64), lock.replace(b"demo", b"other"),
+                          lock + lock.replace(b"demo", b"sqlite-wasm-rs")):
+                with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
+                    package.verify_vendor_archive(archive_path, wrong)
+            for extra in ("demo-0.1.0/injected.rs", "demo-0.1.0/../override", "demo-0.1.0/src/lib.rs",
+                          "demo-0.1.0/.cargo-checksum.json", "DEMO-0.1.0/src/lib.rs"):
+                with self.subTest(extra=extra):
+                    write_archive(extra)
+                    with self.assertRaises(RuntimeError):
+                        package.verify_vendor_archive(archive_path, lock)
 
 
 class Avs3SourceTests(unittest.TestCase):
@@ -1522,8 +1535,15 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 self.assertEqual((source_root / renderer / name).read_bytes(),
                                  (package.ROOT / renderer / name).read_bytes())
             self.assertFalse((source_root / "docs").exists())
-            for path in ("CHANGELOG.md", "examples/registry.json", "scripts/iris-plugin.py",
+            for path in ("CHANGELOG.md", "examples/registry.json", "scripts/iris-plugin.py", "scripts/check-windows-installer.py",
+                         "scripts/release/rebuild.py", "scripts/release/REBUILD.md", "tools/cli/templates/deno.lock",
+                         "scripts/test_next_install.py", "scripts/release/next_install.py",
+                         "crates/iris-plugin-host/Cargo.toml", "crates/iris-data/Cargo.toml",
+                         "examples/plugins/playback-desk/plugin.json", "examples/plugins/slate-minimal/plugin.json",
+                         "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
+                         "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                          "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
+                         "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/0.0.9/bindings.d.ts",
                          "tests/fixtures/preview/alpha.jxl",
                          "tests/fixtures/preview/plain.jxl", "tests/fixtures/preview/right.dng"):
                 with self.subTest(path=path):
@@ -1531,7 +1551,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                     self.assertEqual((source_root / path).read_bytes(), (package.ROOT / path).read_bytes())
             self.assertFalse((source_root / "examples/plugins/cinema-ui").exists())
             # Load the recovery tools and their frozen inputs without the original checkout on PYTHONPATH.
-            for script in ("plugin_rollback", "community_plugins", "verify_upgrade"):
+            for script in ("plugin_rollback", "community_plugins", "verify_upgrade", "rebuild", "verify_payload"):
                 with self.subTest(script=script):
                     subprocess.run([sys.executable, "-E", "-B", f"scripts/release/{script}.py", "--help"],
                                    cwd=source_root, check=True, stdout=subprocess.DEVNULL)
@@ -1550,7 +1570,8 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 ).stdout
             )
             names = {pkg["name"] for pkg in metadata["packages"]}
-            self.assertTrue({"iris", "iris-example-watch-stats", "iris-example-virtual-audio"} <= names)
+            self.assertTrue({"iris", "iris-cli", "iris-data", "iris-plugin-host", "iris-example-watch-stats",
+                             "iris-example-virtual-audio"} <= names)
 
         reuse_inputs = package._rust_reuse_inputs(package.application_inputs())
         self.assertIn("examples/plugins/watch-stats/Cargo.toml", reuse_inputs)
@@ -4567,7 +4588,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8", newline="\n"
         )
         (root / "Cargo.lock").write_text(
-            'version = 4\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n',
+            'version = 4\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            f'checksum = "{"a" * 64}"\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -4627,10 +4650,14 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             (crate_dir / "src").mkdir(parents=True)
             lib_rs = crate_dir / "src/lib.rs"
             lic = crate_dir / "LICENSE-MIT"
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_bytes(b'[package]\nname = "demo"\nversion = "0.1.0"\nlicense = "MIT"\n')
             lib_rs.write_text("pub fn ok() {}\n", encoding="utf-8", newline="\n")
             lic.write_text("MIT\n", encoding="utf-8", newline="\n")
             checksums = {
+                "package": "a" * 64,
                 "files": {
+                    "Cargo.toml": package.sha(manifest),
                     "src/lib.rs": package.sha(lib_rs),
                     "LICENSE-MIT": package.sha(lic),
                 }
@@ -4638,7 +4665,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             (crate_dir / ".cargo-checksum.json").write_text(
                 json.dumps(checksums) + "\n", encoding="utf-8", newline="\n"
             )
-            config = f'[source.vendored-sources]\ndirectory = "{str(vendor_dir).replace(chr(92), chr(92) * 2)}"\n'
+            config = ('[source.crates-io]\nreplace-with = "vendored-sources"\n'
+                      f'[source.vendored-sources]\ndirectory = "{str(vendor_dir).replace(chr(92), chr(92) * 2)}"\n')
             return subprocess.CompletedProcess(cmd, 0, stdout=config, stderr="")
         if cmd[:2] == ["cargo", "metadata"]:
             meta = {
@@ -4661,6 +4689,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             fake_root = tmp / "repo"
             fake_root.mkdir()
             lock_path, lock = self._make_fake_workspace(fake_root)
+            self.enterContext(patch.object(package, "ROOT", fake_root))
             rust_out = tmp / "rust-source"
             ran = []
 
@@ -4698,7 +4727,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             self.assertFalse((rust_out / "unsigned/compliance/rust-vendor").exists())
             archive = rust_out / "unsigned/source/rust-corresponding-source.tar.gz"
             self.assertTrue(archive.is_file())
-            package.verify_vendor_archive(archive)
+            package.verify_vendor_archive(archive, (fake_root / "Cargo.lock").read_bytes())
             with tarfile.open(archive, "r:gz") as tf:
                 members = tf.getmembers()
                 self.assertTrue(members)
@@ -4736,6 +4765,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 "Cargo.lock",
                 "deny.toml",
                 "scripts/release/package.py",
+                "rust-toolchain.toml",
+                "scripts/release/rebuild.py",
                 "scripts/release/sources.lock.json",
                 "crates/iris/Cargo.toml",
                 "LICENSE-MIT",
@@ -4788,6 +4819,13 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             shutil.copytree(rust_out, tampered_prior)
             (tampered_prior / "unsigned/compliance/rust-license-manifest.json").write_text("[]\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "valid preparation checkpoint"):
+                package.reuse_rust(tampered_prior, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+            # Rehashing the outer checkpoint cannot conceal removed upstream notices.
+            checkpoint_path = tampered_prior / "package-checkpoint.json"
+            checkpoint = json.loads(checkpoint_path.read_bytes())
+            checkpoint["prepared"] = package.tree_hashes(tampered_prior / "unsigned")
+            checkpoint_path.write_text(json.dumps(checkpoint))
+            with self.assertRaisesRegex(ValueError, "Rust license inventory"):
                 package.reuse_rust(tampered_prior, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
 
             # Tampering archive contents AND recomputing tree_hashes/rust_source still fails verify_vendor_archive.

@@ -1,0 +1,40 @@
+; Offline Next assembly. No running instance is closed and no file types are claimed.
+[Setup]
+AppId=$app_id
+AppName=$name
+AppVersion=$version
+AppPublisher=Alpenl
+PrivilegesRequired=lowest
+DefaultDirName={localappdata}\Programs\$name
+DefaultGroupName=$name
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+UsePreviousAppDir=no
+UsePreviousGroup=no
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayIcon={app}\iris.exe
+CloseApplications=no
+RestartApplications=no
+OutputDir=candidate
+OutputBaseFilename=$stem-setup
+Compression=lzma2
+SolidCompression=yes
+
+[Files]
+$files
+
+[Icons]
+Name: "{group}\$name"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Destination: String;
+begin
+  Result := '';
+  Destination := ExpandConstant('{localappdata}\Programs\$name');
+  if (CompareText(ExpandConstant('{app}'), Destination) <> 0) or
+     DirExists(Destination) or FileExists(Destination) then
+    Result := 'A fresh, separate Iris Next directory is required.';
+end;

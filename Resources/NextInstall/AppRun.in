@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run the colocated executable only. Extracted trees do not self-update.
+set -eu
+case "$0" in
+    /*) root=${0%/*} ;;
+    */*) root=./${0%/*} ;;
+    *) exit 1 ;;
+esac
+test -n "$root" || exit 1
+exec "$root/usr/bin/iris" "$@"

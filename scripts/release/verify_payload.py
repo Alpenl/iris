@@ -9,13 +9,13 @@ import re
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import tomllib
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import macos_identity
+import rebuild
 import thumbnails
 
 
@@ -119,17 +119,57 @@ def verify_dmg(dmg: Path, archive: Path) -> None:
         mount.rmdir()
 
 
-def source_manifest(root: Path) -> dict:
-    """Build the verifier's inventory from Git, independently of the packager's file walk."""
+def required_inputs(manifest: dict) -> set[str]:
     required = {
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
         "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
         "scripts/iris-plugin.py", "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
         "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py",
+        "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
+        "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
+        "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
+        *("scripts/release/" + f for f in (
+            "REBUILD.md", "rebuild.py", "verify_payload.py", "package.py", "package_manifest.py",
+            "macos_identity.py", "thumbnails.py", "plugin_runtime.py", "windows-installer.iss",
+            "build-delta.py", "check-release-gate.py", "install-inno.ps1",
+            "build-media.py", "verify-media.py", "fetch-media-sdk.py", "sources.lock.json",
+            "media-sdk-prebuilt.lock.json", "fixtures/audio-switch.m4a", "fixtures/audio-switch.mka",
+            "fixtures/avs3-8k.ts",
+        )),
+        "examples/plugins/playback-desk/plugin.json", "examples/plugins/slate-minimal/plugin.json",
+        "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
+        "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/plugin.json",
         "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
+        "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
+        "tests/fixtures/sdk/0.0.3/plugin.json",
+        *("tests/fixtures/sdk/0.0.9/" + f for f in (
+            "plugin.json", "commands.json", "settled.json", "optional.json", "bindings.rs", "bindings.d.ts")),
         *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
     }
+    # Cargo vendor does not provide workspace members or local patches.
+    required.update((Path(m) / "Cargo.toml").as_posix() for m in manifest["workspace"]["members"]
+                    if not any(c in m for c in "*?["))
+    for member, names in {
+        "apps/desktop": ("src/main.rs", "build.rs", "app.ico", "app.manifest"),
+        "tools/cli": ("src/main.rs", "src/author_lint.js", "templates/.deno-version", "templates/deno.lock"),
+        "crates/iris-data": ("src/lib.rs",),
+        "crates/iris-plugin-host": ("src/lib.rs",),
+        "crates/iris-mpv": ("src/lib.rs", "build.rs"),
+        "crates/iris-updater": ("src/lib.rs", "src/bin/iris-updater.rs"),
+    }.items():
+        if member in manifest["workspace"]["members"]:
+            required.update(f"{member}/{name}" for name in names)
+    for patches in manifest.get("patch", {}).values():
+        for dependency in patches.values():
+            if isinstance(dependency, dict) and "path" in dependency:
+                required.add((Path(dependency["path"]) / "Cargo.toml").as_posix())
+    return required
+
+
+def source_manifest(root: Path) -> dict:
+    """Build the verifier's inventory from Git, independently of the packager's file walk."""
     manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    required = required_inputs(manifest)
     members = manifest["workspace"]["members"]
     directories = {
         "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
@@ -142,12 +182,6 @@ def source_manifest(root: Path) -> dict:
         prefix = directory + "/"
         if any(n.casefold().startswith(prefix.casefold()) and not n.startswith(prefix) for n in names):
             raise ValueError(f"Wrong case in Git, expected {prefix}")
-    # Cargo vendor does not provide workspace members or local patches.
-    required.update((Path(m) / "Cargo.toml").as_posix() for m in members if not any(c in m for c in "*?["))
-    for patches in manifest.get("patch", {}).values():
-        for dependency in patches.values():
-            if isinstance(dependency, dict) and "path" in dependency:
-                required.add((Path(dependency["path"]) / "Cargo.toml").as_posix())
     if missing := required - names:
         raise ValueError(f"missing required source inputs in Git: {sorted(missing)}")
     expected = {}
@@ -159,25 +193,33 @@ def source_manifest(root: Path) -> dict:
     return expected
 
 
-def verify_app_source(archive: Path, expected: dict) -> None:
+def verify_app_source(archive: Path, expected: dict) -> bytes:
     actual = {}
-    with tarfile.open(archive, "r|gz") as source:
-        for item in source:
-            if not item.isfile() or item.name in actual or item.name not in expected:
-                raise ValueError(f"unexpected Iris source entry: {item.name!r}")
-            with source.extractfile(item) as stream:
-                actual[item.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    lock = b""
+    for name, stream in rebuild.archive_files(archive):
+        if name == "Cargo.lock":
+            lock = stream.read()
+            actual[name] = hashlib.sha256(lock).hexdigest()
+        else:
+            actual[name] = hashlib.file_digest(stream, "sha256").hexdigest()
     require_same("Iris corresponding source", expected, actual)
+    if not lock:
+        raise ValueError("Iris source archive has no Cargo.lock")
     print(f"Matched {len(actual)} source files against the checkout")
+    return lock
 
 
 def verify_sources(dist: Path, stem: str, expected: dict, media_lock: bytes) -> None:
     compliance = ("Iris/compliance/" if stem.endswith("-windows-x86_64")
                   else "Iris.app/Contents/Resources/compliance/")
     with zipfile.ZipFile(dist / (stem + ".zip")) as package:
+        root, relative = compliance.split("/", 1)
+        payload = zip_files(package, root)
         if package.read(compliance + "sources.lock.json") != media_lock:
             raise ValueError("embedded media lock differs from the checkout")
         lines = package.read(compliance + "CORRESPONDING-SOURCE.txt").decode().splitlines()
+        vendor_config = package.read(compliance + "cargo-vendor-config.toml")
+        notices = package.read(compliance + "rust-license-manifest.json")
     actual = {}
     for line in lines:
         if match := re.fullmatch(r"([a-f0-9]{64})  (.+)", line):
@@ -189,7 +231,14 @@ def verify_sources(dist: Path, stem: str, expected: dict, media_lock: bytes) -> 
                 "iris-corresponding-source.tar.gz")
     required = {f"{stem}.{s}": sha256(dist / f"{stem}.{s}") for s in suffixes}
     require_same("source archive references", required, actual)
-    verify_app_source(dist / f"{stem}.iris-corresponding-source.tar.gz", expected)
+    lock = verify_app_source(dist / f"{stem}.iris-corresponding-source.tar.gz", expected)
+    vendor = rebuild.verify_vendor_archive(dist / f"{stem}.rust-corresponding-source.tar.gz", lock)
+    if tomllib.loads(vendor_config.decode()) != tomllib.loads(rebuild.VENDOR_CONFIG):
+        raise ValueError("embedded Cargo source configuration must use the local rust-vendor directory")
+    rebuild.verify_notices(notices, lock, vendor, expected, {
+        name.removeprefix(relative + "rust-licenses/"): digest
+        for name, (digest, _) in payload.items() if name.startswith(relative + "rust-licenses/")
+    })
 
 
 def main() -> None:

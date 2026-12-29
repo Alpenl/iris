@@ -1,0 +1,790 @@
+"""Never launch, install, register or sign the fixture executables."""
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import plistlib
+import stat
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zipfile
+
+if __package__:
+    from .release import next_install as install
+else:
+    from release import next_install as install
+
+
+def header(target):
+    """Only enough bytes to exercise the native architecture check."""
+    data = bytearray(512)
+    if target.startswith("windows"):
+        data[:2] = b"MZ"
+        struct.pack_into("<I", data, 60, 128)
+        struct.pack_into("<4sHH12xHHH", data, 128, b"PE\0\0", 0x8664, 1, 240, 2, 0x20b)
+    elif target.startswith("macos"):
+        machine = 0x100000c if target.endswith("arm64") else 0x1000007
+        struct.pack_into("<IIII", data, 0, 0xfeedfacf, machine, 0, 2)
+    else:
+        data[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHI", data, 16, 3, 62, 1)
+    return bytes(data)
+
+
+class _Fixture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix=""))).resolve()
+        self.payload = self.root / "inputs"
+        self.payload.mkdir()
+        self.build = self.root / "build.json"
+        self.out = self.root / "stage"
+
+    def source(self, target="windows-x86_64", form="windows-setup", channel="dev"):
+        identity = install.identity(target, form, channel)
+        manifest = dict(schema=1, version="0.0.68", commit="a1" * 20, build=7,
+                        identity=identity, files={})
+        for name, data in [(identity["executable"], header(target)),
+                           (identity["compliance"] + "/LICENSE", b"fixture notice")]:
+            path = self.payload / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            manifest["files"][name] = dict(size=len(data), sha256=sha256(data).hexdigest(),
+                                           executable=name == identity["executable"])
+        return manifest
+
+    def stage(self, manifest):
+        raw = json.dumps(manifest, sort_keys=True).encode()
+        self.build.write_bytes(raw)
+        digest = sha256(raw).hexdigest()
+        result = install.stage(self.payload, self.build, digest, self.out)
+        self.assertEqual(result, install.verify(self.out, digest))
+        return result, digest
+
+
+class NextInstallTests(_Fixture):
+    def test_unpacked_input_keeps_its_original_modification_time(self):
+        self.build.write_bytes(b"pinned")
+        archived = 946684800123456700
+        os.utime(self.build, ns=(archived, archived))
+        before = self.build.lstat()
+        self.assertEqual(install._small(self.build), b"pinned")
+        self.assertEqual(self.build.lstat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_windows_path_and_handle_validate_their_own_change_times(self):
+        # Python 3.12 on Windows can expose different ctimes for a single
+        # extracted file. All other common fields must match before any read.
+        self.build.write_bytes(b"pinned")
+        attrs = dict(st_mode=stat.S_IFREG | 0o644, st_file_attributes=0, st_nlink=1,
+                     st_dev=4, st_ino=2**70 + 3, st_size=6, st_mtime_ns=14, st_birthtime_ns=12)
+
+        def snapshot(ctime, **changes):
+            return SimpleNamespace(**(attrs | dict(st_ctime_ns=ctime) | changes))
+
+        lstat = Path.lstat
+
+        def read(*, path_changes=None, handle_changes=None, mismatch=None):
+            paths = iter([snapshot(12), snapshot(12), snapshot(12, **(path_changes or {}))])
+            handles = [snapshot(20, **(mismatch or {})), snapshot(20, **(handle_changes or {}))]
+            with patch.object(Path, "lstat", lambda p: next(paths) if p == self.build else lstat(p)), \
+                    patch.object(os, "fstat", side_effect=handles):
+                return install._small(self.build)
+
+        self.assertEqual(read(), b"pinned")
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "before read"):
+                read(mismatch={field: attrs[field] + 1})
+        for side in ("path_changes", "handle_changes"):
+            with self.subTest(side=side), self.assertRaisesRegex(ValueError, "during read"):
+                read(**{side: {"st_ctime_ns": 21}})
+        for change in [dict(st_nlink=2), dict(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                       dict(st_reparse_tag=0xA0000003)]:  # IO_REPARSE_TAG_MOUNT_POINT
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "linked"):
+                read(mismatch=change)
+        with self.assertRaisesRegex(ValueError, "missing file identity"):
+            read(mismatch={"st_ino": 0})
+
+    def test_windows_streams_and_remote_paths_are_never_local_inputs(self):
+        install._local(PureWindowsPath("C:/build/input.json"))
+        for name in ["C:/build/input:alternate", "build:alternate", "C:/build:meta/file",
+                     "//server/share/package", "//?/C:/stage", "C:/build/../stage"]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                install._local(PureWindowsPath(name))
+
+    def test_windows_limits_count_utf16_and_preserve_each_install_name(self):
+        # Exclude the terminating NUL. A non-BMP character consumes two units.
+        root = PureWindowsPath("C:/")
+        install._windows_tree(root, ["x" * 254 + "\U0001f31f"], ["d" * 244])
+        with self.assertRaisesRegex(ValueError, "Windows path too long"):
+            install._windows_tree(root, ["x" * 255 + "\U0001f31f"])
+        with self.assertRaisesRegex(ValueError, "Windows path too long"):
+            install._windows_tree(root, ["d" * 245 + "/f"])
+        with self.assertRaisesRegex(ValueError, "Windows path too long"):
+            install._windows_tree(root, directories=["d" * 245])
+        local = root / "Users" / ("a" * 32) / "AppData/Local"
+        for channel, expected in (("stable", "Iris Next"), ("dev", "Iris Next Dev"),
+                                  ("preview", "Iris Next Preview")):
+            item = install.identity("windows-x86_64", "windows-setup", channel)
+            self.assertEqual(item["install"], "LOCALAPPDATA/Programs/" + expected)
+            install._windows_tree(local / "Programs" / expected, [item["executable"],
+                                  "compliance/LICENSE", "compliance/next-install.json"])
+
+    def test_path_too_long_never_means_missing_embedded_identity(self):
+        manifest = self.source()
+        raw = json.dumps(manifest).encode()
+        self.build.write_bytes(raw)
+        marker = self.payload / "compliance/next-install.json"
+        lstat = Path.lstat
+
+        def too_long(path):
+            if path == marker:
+                error = FileNotFoundError("private path omitted")
+                error.winerror = 206
+                raise error
+            return lstat(path)
+
+        stderr = io.StringIO()
+        with patch.object(Path, "lstat", too_long), redirect_stderr(stderr), self.assertRaises(SystemExit):
+            install.main(["stage", "--payload", str(self.payload), "--build-json", str(self.build),
+                          "--sha256", sha256(raw).hexdigest(), "--output", str(self.out)])
+        self.assertIn("Windows path too long", stderr.getvalue())
+        self.assertNotIn(self.root.name, stderr.getvalue())
+        self.assertFalse(self.out.exists())
+
+    def test_input_replaced_between_inspection_and_open_is_rejected_before_read(self):
+        self.build.write_bytes(b"pinned")
+        other = self.root / "other"
+        other.write_bytes(self.build.read_bytes())
+        os.utime(other, ns=(self.build.stat().st_atime_ns, self.build.stat().st_mtime_ns))
+        original_open = os.open
+
+        def swap(path, flags):
+            other.replace(path)
+            return original_open(path, flags)
+
+        with patch.object(os, "open", swap), self.assertRaisesRegex(ValueError, "before read"):
+            with install._open(self.build, 6):
+                self.fail("replacement was exposed")
+
+    def test_hard_links_are_rejected_on_input_and_output(self):
+        manifest = self.source()
+        alias = self.root / "other"
+        os.link(self.payload / "iris.exe", alias)
+        with self.assertRaisesRegex(ValueError, "linked"):
+            self.stage(manifest)
+        self.assertFalse(self.out.exists())
+        alias.unlink()
+        _, pin = self.stage(manifest)
+        os.link(self.out / "assembly.json", alias)
+        with self.assertRaisesRegex(ValueError, "linked"):
+            install.verify(self.out, pin)
+
+    def test_channel_domains_and_non_replacing_handoff(self):
+        for target, form in [
+            ("windows-x86_64", "windows-setup"), ("windows-x86_64", "windows-zip"),
+            ("macos-arm64", "macos-app"), ("macos-x86_64", "macos-app"),
+            ("linux-x86_64", "linux-appimage"), ("linux-x86_64", "linux-extracted"),
+        ]:
+            rows = [install.identity(target, form, channel) for channel in ["stable", "preview", "dev"]]
+            for field in ["app_id", "install", "profile", "portable_profile", "credential_prefix",
+                          "instance_lock", "ipc", "plugin_activation", "registration", "update_namespace"]:
+                self.assertEqual(len({r[field].casefold() for r in rows}), 3, field)
+            for row in rows:
+                self.assertFalse(any(row["system_integration"].values()))
+                self.assertFalse(row["legacy_notice"])
+                self.assertFalse(row["auto_update"])
+                self.assertFalse(row["replace_legacy"])
+                self.assertFalse(row["portable_default"])
+                self.assertIsNone(row["manifest_url"])
+                self.assertIsNone(row["signing_identity"])
+                self.assertNotIn("latest", json.dumps(row).lower())
+                self.assertNotIn("portable_data", row["portable_profile"].lower())
+
+    def test_cli_binds_all_four_steps_without_disclosing_local_paths(self):
+        def run(*argv):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                install.main([str(x) for x in argv])
+            self.assertNotIn(self.root.name, output.getvalue())
+            return json.loads(output.getvalue())
+
+        manifest = self.source()
+        self.assertEqual(run("identity", "--target", "windows-x86_64", "--install-type", "windows-setup",
+                             "--channel", "dev"), manifest["identity"])
+        raw = json.dumps(manifest).encode()
+        self.build.write_bytes(raw)
+        common = ["--output", self.out, "--sha256", sha256(raw).hexdigest()]
+        stage = run("stage", "--payload", self.payload, "--build-json", self.build, *common)
+        self.assertEqual(run("verify", *common), stage)
+        self.assertEqual(stage["assembly_sha256"], sha256((self.out / "assembly.json").read_bytes()).hexdigest())
+        scratch = self.root / "rehearsal"
+        result = run("layout", "--scratch", scratch, "--portable", *common)
+        self.assertEqual(result, json.loads((scratch / "layout.json").read_bytes()))
+        self.assertEqual(result["program_tree_sha256"], stage["program_tree_sha256"])
+        self.assertFalse(result["release_eligible"])
+
+    def test_wrong_identity_promotion_old_pointer_or_untrusted_build_does_not_stage(self):
+        for key, value in [("channel", "stable"), ("app_id", "io.github.alpenl.iris"),
+                           ("profile", "APPDATA/Iris"), ("legacy_notice", True),
+                           ("auto_update", 0), ("signing_identity", "borrowed"),
+                           ("manifest_url", "https://api.github.com/repos/Alpenl/iris/releases/latest")]:
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                manifest = self.source()
+                manifest["identity"][key] = value
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+        self.build.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            install.stage(self.payload, self.build, "0" * 64, self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_windows_source_is_current_user_and_never_takes_over_legacy(self):
+        manifest = self.source()
+        self.assertFalse(self.out.exists())
+        result, _ = self.stage(manifest)
+        setup = (self.out / "windows.iss").read_text(encoding="utf-8-sig")
+        self.assertIn("AppId=io.github.alpenl.iris-next.dev\n", setup)
+        self.assertIn("PrivilegesRequired=lowest\n", setup)
+        self.assertIn("DefaultDirName={localappdata}\\Programs\\Iris Next Dev\n", setup)
+        self.assertIn('Source: "payload\\Iris Next Dev\\iris.exe"', setup)
+        self.assertIn("DirExists(Destination)", setup)
+        for forbidden in ["[Registry]", "[Run]", "[InstallDelete]", "[UninstallDelete]",
+                          "D8B2D853", "Iris.Media", "iris-updater", "\\*"]:
+            self.assertNotIn(forbidden, setup)
+        self.assertFalse(result["release_eligible"])
+        self.assertEqual((self.out / "payload/Iris Next Dev/iris.exe").read_bytes(), header("windows-x86_64"))
+        self.assertEqual((self.payload / "iris.exe").read_bytes(), header("windows-x86_64"))
+
+    def test_existing_preview_bundle_cannot_be_relabelled_as_stable(self):
+        preview, _ = self.stage(self.source(channel="preview"))
+        bundled = self.out / "payload" / preview["identity"]["root"]
+        stable = self.source(channel="stable")
+        self.payload = bundled
+        self.out = self.root / "renamed"
+        with self.assertRaisesRegex(ValueError, "already assembled"):
+            self.stage(stable)
+        self.assertFalse(self.out.exists())
+
+    def test_fresh_reproducible_windows_zip_and_no_unlisted_input(self):
+        self.payload.joinpath("credential_index.json").write_text("not part of the inventory")
+        build = self.source(form="windows-zip", channel="preview")
+        first, digest = self.stage(build)
+        archive = next(self.out.glob("*.zip"))
+        original = archive.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(original)) as entries:
+            self.assertIsNone(entries.testzip())
+            self.assertEqual(sorted(entries.namelist()), [
+                "Iris Next Preview/compliance/LICENSE",
+                "Iris Next Preview/compliance/next-install.json",
+                "Iris Next Preview/iris.exe",
+            ])
+        self.assertFalse((self.out / "windows.iss").exists())
+        self.out = self.root / "again"
+        second, other = self.stage(build)
+        self.assertEqual(other, digest)
+        self.assertEqual(first, second)
+        self.assertEqual(next(self.out.glob("*.zip")).read_bytes(), original)
+
+    def test_each_mac_architecture_gets_one_unsigned_app_without_system_registration(self):
+        for target in ["macos-arm64", "macos-x86_64"]:
+            self.out = self.root / target
+            result, _ = self.stage(self.source(target, "macos-app", "stable"))
+            app = self.out / "payload/Iris Next.app/Contents"
+            self.assertEqual((app / "MacOS/iris").read_bytes(), header(target))
+            info = plistlib.loads((app / "Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleIdentifier"], "io.github.alpenl.iris-next.stable")
+            self.assertEqual(info["CFBundleVersion"], "7")
+            self.assertEqual(info["CFBundleShortVersionString"], "0.0.68")
+            self.assertNotIn("CFBundleDocumentTypes", info)
+            self.assertNotIn("CFBundleURLTypes", info)
+            self.assertTrue((app / "Resources/AppIcon.icns").is_file())
+            binding = json.loads((app / "Resources/compliance/next-install.json").read_bytes())
+            self.assertEqual(binding["identity"], result["identity"])
+            self.assertEqual(binding["stage"], "offline-unsigned")
+            self.assertFalse((app / "_CodeSignature").exists())
+            self.assertFalse(any(self.out.glob("*.dmg")))
+
+    def test_linux_appdir_and_extracted_run_use_only_the_colocated_entry(self):
+        for form in ["linux-appimage", "linux-extracted"]:
+            self.out = self.root / form
+            result, _ = self.stage(self.source("linux-x86_64", form))
+            root = self.out / "payload/Iris Next Dev.AppDir"
+            entry = root / "AppRun"
+            self.assertIn('exec "$root/usr/bin/iris" "$@"', entry.read_text())
+            if os.name != "nt":
+                self.assertTrue(entry.stat().st_mode & 0o111)
+            self.assertTrue((root / "usr/bin/iris").is_file())
+            self.assertTrue((root / "usr/share/iris/compliance/next-install.json").is_file())
+            app_id = result["identity"]["app_id"]
+            self.assertTrue((root / (app_id + ".svg")).is_file())
+            desktop = (root / (app_id + ".desktop")).read_text()
+            self.assertIn("Exec=AppRun %F\n", desktop)
+            self.assertNotIn("MimeType=", desktop)
+            self.assertEqual((root / ".DirIcon").read_bytes(), (root / (app_id + ".svg")).read_bytes())
+            self.assertEqual(result["identity"]["update_owner"], "manual" if form.endswith("extracted") else "unbound")
+            self.assertFalse(result["identity"]["auto_update"])
+
+    def test_bad_revision_duplicate_keys_numbers_and_unknown_signing_fields_fail_closed(self):
+        legacy = "a0453e7320117f7a67bff1612b89a83cf6a1cd97"
+        for patch in [dict(schema=True), dict(build=True), dict(build=-1), dict(version="1.0.0"),
+                      dict(version="0.0.001"), dict(commit=legacy), dict(commit="main"), dict(sign=True)]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                self.stage(self.source() | patch)
+            self.assertFalse(self.out.exists())
+        for raw in [b'{"schema": 1, "schema": 2}', b'{"schema": NaN}']:
+            self.build.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                install.stage(self.payload, self.build, sha256(raw).hexdigest(), self.out)
+        for args in [("linux-arm64", "linux-appimage", "dev"),
+                     ("windows-x86_64", "macos-app", "stable"),
+                     ("linux-x86_64", "linux-appimage", "latest")]:
+            with self.assertRaises(ValueError):
+                install.identity(*args)
+
+    def test_private_reserved_untrusted_paths_and_generated_file_collisions_abort(self):
+        for name in ["../escape", "/absolute", r"folder\out", "C:/out", "com¹.txt", "Aux.mp4",
+                     "ending. ", "quoted\"cmd", "{app}/nested", "x:y", "credential_index.json",
+                     "unins001.exe", "unins002.dat", "recent.sqlite3-wal", "app.sqlite-shm",
+                     "PORTABLE_DATA/settings.conf", "latest.json.sig", "key.pfx", "bad\u202ecmd",
+                     "IRIS.EXE", "iris.exe/child", "COMPLIANCE/a", "compliance/next-install.json"]:
+            manifest = self.source()
+            manifest["files"][name] = dict(size=1, sha256="0" * 64, executable=False)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+        self.assertFalse((self.root / "escape").exists())
+
+    def test_rejects_wrong_native_cpu_and_mismatched_or_missing_files(self):
+        for target, form, other in [("windows-x86_64", "windows-zip", "linux-x86_64"),
+                                    ("macos-arm64", "macos-app", "macos-x86_64"),
+                                    ("linux-x86_64", "linux-appimage", "macos-arm64")]:
+            manifest = self.source(target, form)
+            exe = manifest["identity"]["executable"]
+            data = header(other)
+            (self.payload / exe).write_bytes(data)
+            manifest["files"][exe]["sha256"] = sha256(data).hexdigest()
+            with self.assertRaises(ValueError):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+        manifest = self.source()
+        (self.payload / "iris.exe").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.stage(manifest)
+        self.assertFalse(self.out.exists())
+        (self.payload / "iris.exe").unlink()
+        with self.assertRaises(OSError):
+            self.stage(manifest)
+        self.assertFalse(self.out.exists())
+
+    def test_primary_output_cannot_be_reused_or_placed_inside_input(self):
+        manifest = self.source()
+        self.stage(manifest)
+        sentinel = self.out / "works"
+        sentinel.write_bytes(b"keep")
+        with self.assertRaises(ValueError):
+            self.stage(manifest)
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        self.out = self.payload / "another"
+        with self.assertRaises(ValueError):
+            self.stage(manifest)
+        self.assertFalse(self.out.exists())
+
+    @unittest.skipIf(os.name == "nt", "ordinary Windows accounts may lack symlink privilege")
+    def test_input_and_output_links_cannot_escape(self):
+        manifest = self.source()
+        leaf = self.payload / "iris.exe"
+        other = self.root / "unselected"
+        leaf.rename(other)
+        leaf.symlink_to(other)
+        with self.assertRaises(ValueError):
+            self.stage(manifest)
+        leaf.unlink()
+        other.rename(leaf)
+        destination = self.root / "existing"
+        destination.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(destination, target_is_directory=True)
+        self.out = alias / "out"
+        with self.assertRaises(ValueError):
+            self.stage(manifest)
+        self.assertFalse(list(destination.iterdir()))
+        self.out = self.root / "real"
+        _, digest = self.stage(manifest)
+        (self.out / "extra").symlink_to(other)
+        with self.assertRaises(ValueError):
+            install.verify(self.out, digest)
+
+    def test_exact_tree_verification_refuses_missing_extra_altered_or_rebound_outputs(self):
+        _, digest = self.stage(self.source(form="windows-zip"))
+        for path in [self.out / "payload/Iris Next Dev/iris.exe", self.out / "assembly.json",
+                     self.out / "payload/Iris Next Dev/compliance/next-install.json",
+                     next(self.out.glob("*.zip")), self.out / "next-build.json"]:
+            data = path.read_bytes()
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            with self.subTest(path=path.name), self.assertRaises(ValueError):
+                install.verify(self.out, digest)
+            path.write_bytes(data)
+        extra = self.out / "payload/Iris Next Dev/config"
+        extra.mkdir()
+        with self.assertRaises(ValueError):
+            install.verify(self.out, digest)
+        extra.rmdir()
+        (self.out / "assembly.json").unlink()
+        with self.assertRaises(ValueError):
+            install.verify(self.out, digest)
+
+    def test_standalone_layout_has_no_selector_legacy_state_or_shared_data(self):
+        index, digest = self.stage(self.source())
+        legacy = self.root / "Iris"
+        legacy.mkdir()
+        work = legacy / "work"
+        work.write_bytes(b"old profile and user files")
+        for portable in (True, False):
+            scratch = self.root / ("portable" if portable else "normal")
+            report = install.layout(self.out, digest, scratch, portable=portable)
+            self.assertEqual(json.loads((scratch / "layout.json").read_bytes()), report)
+            self.assertEqual(report["program_tree_sha256"], index["program_tree_sha256"])
+            roots = report["paths"]
+            self.assertEqual(roots.keys(), {"control", "programs", "staging", "profiles",
+                                            "revocations", "activations"})
+            self.assertEqual(len(set(roots.values())), len(roots))
+            for path in roots.values():
+                self.assertTrue(path.startswith("BESIDE/" if portable else "APPDATA/"))
+                self.assertFalse(list((scratch / path).iterdir()))
+            with self.assertRaises(ValueError):
+                install.layout(self.out, digest, scratch, portable=portable)
+            self.assertEqual(work.read_bytes(), b"old profile and user files")
+        with self.assertRaises(ValueError):
+            install.layout(self.out, digest, self.out / "new")
+
+    def test_unwritable_portable_data_never_falls_back_and_can_retry(self):
+        _, digest = self.stage(self.source())
+        scratch = self.root / "scratch"
+        mkdir = Path.mkdir
+
+        def refuse_portable(path, *args, **kwargs):
+            if "BESIDE" in path.parts:
+                raise PermissionError("read only")
+            return mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", refuse_portable), self.assertRaises(PermissionError):
+            install.layout(self.out, digest, scratch, portable=True)
+        self.assertFalse(scratch.exists())
+        self.assertFalse((self.root / "APPDATA").exists())
+        self.assertTrue(install.layout(self.out, digest, scratch, portable=True)["portable"])
+
+    def test_program_tree_uses_the_updater_rows_and_separate_executable_check(self):
+        result, digest = self.stage(self.source("linux-x86_64", "linux-extracted"))
+        base = self.out / "payload" / result["identity"]["root"]
+        rows = []
+        for path in base.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                name = path.relative_to(base).as_posix()
+                rows.append(f"F\t{name}\t{len(data)}\t{sha256(data).hexdigest()}\n")
+        self.assertEqual(result["program_tree_sha256"], sha256("".join(sorted(rows)).encode()).hexdigest())
+        if os.name != "nt":
+            (base / "AppRun").chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "executable"):
+                install.verify(self.out, digest)
+
+
+class NextRehearsalTests(_Fixture):
+    """Use only a fresh directory and package copies. Never invoke the programs."""
+
+    def candidate(self, channel, build=7, target="windows-x86_64", form="windows-zip"):
+        self.out = self.root / f"out-{target}-{form}-{channel}-{build}"
+        manifest = self.source(target, form, channel)
+        manifest["build"] = build
+        manifest["commit"] = f"{build:040x}"
+        name = manifest["identity"]["executable"]
+        data = header(target) + f" candidate {channel} b{build}".encode()
+        (self.payload / name).write_bytes(data)
+        manifest["files"][name] = dict(size=len(data), sha256=sha256(data).hexdigest(), executable=True)
+        _, digest = self.stage(manifest)
+        return self.out, digest
+
+    def test_copied_channels_and_prior_versions_leave_every_profile_and_work_intact(self):
+        inputs = [self.candidate(channel, number) for number in (7, 8)
+                  for channel in ("stable", "preview", "dev")]
+        for portable in (True, False):
+            scratch = self.root / ("portable" if portable else "regular")
+            trial = install._Rehearsal(inputs, scratch, portable=portable)
+            originals = {}
+            for base in ["LOCALAPPDATA/Programs/Iris", "APPDATA/Iris", "BESIDE/portable_data",
+                         "APPDATA/Iris Next/profiles", "BESIDE/iris-next-preview-data/profiles",
+                         "APPDATA/Iris Next Dev/security/revocations"]:
+                work = scratch / base / "project" / "old-work.txt"
+                work.parent.mkdir(parents=True)
+                work.write_bytes(base.encode())
+                originals[work] = work.stat(), work.read_bytes()
+            trial.populate()
+            trial.probe()
+            self.assertEqual(len(trial.copies), 6)
+            for instance in trial.copies:
+                self.assertTrue(instance.folder.is_relative_to(scratch))
+                if instance.build == 7:
+                    self.assertEqual(instance.folder.parent, scratch / "EXTRACT")
+                else:
+                    self.assertIn("BESIDE" if portable else "APPDATA", instance.folder.parts)
+                player = instance.folder / "iris.exe"
+                suffix = f" candidate {instance.channel} b{instance.build}".encode()
+                self.assertEqual(player.read_bytes(), header("windows-x86_64") + suffix)
+                self.assertEqual(player.stat().st_nlink, 1)
+            roots = [copy.folder for copy in trial.copies]
+            trial.retire_previous()
+            self.assertEqual([copy.build for copy in trial.copies], [8, 8, 8])
+            self.assertTrue(all(not root.exists() for root in roots[:3]))
+            trial.probe()
+            for copy in trial.copies:
+                work = copy.folder.parent.parent / "my-new-work.txt"
+                work.write_bytes(b"new work")
+                originals[work] = work.stat(), work.read_bytes()
+            trial.clear()
+            self.assertFalse(trial.copies)
+            self.assertTrue(all(not root.exists() for root in roots))
+            for work, (before, data) in originals.items():
+                self.assertTrue(os.path.samestat(work.stat(), before))
+                self.assertEqual(work.read_bytes(), data)
+            for output, digest in inputs:
+                install.verify(output, digest)
+
+    def test_windows_mac_and_linux_keep_legacy_siblings_through_retirement(self):
+        cases = [
+            ("windows-x86_64", "windows-setup", "LOCALAPPDATA/Programs", "Iris/iris.exe"),
+            ("windows-x86_64", "windows-zip", "EXTRACT", "Iris/iris.exe"),
+            ("macos-arm64", "macos-app", "Applications", "Iris.app/Contents/MacOS/iris"),
+            ("macos-x86_64", "macos-app", "Applications", "Iris.app/Contents/MacOS/iris"),
+            ("linux-x86_64", "linux-appimage", "APPIMAGE_DIR", "other.AppImage"),
+            ("linux-x86_64", "linux-extracted", "EXTRACT", "other.AppDir/AppRun"),
+        ]
+        for case, (target, form, parent, previous) in enumerate(cases):
+            with self.subTest(target=target, form=form):
+                inputs = [self.candidate(channel, build, target, form)
+                          for channel, build in [("stable", 7), ("preview", 7), ("dev", 7), ("stable", 8)]]
+                # Leave the full channel, generation and package paths intact
+                # even when the runner already uses a deeply nested TEMP.
+                scratch = self.root / str(case)
+                trial = install._Rehearsal(inputs, scratch)
+                legacy = scratch / parent / previous
+                legacy.parent.mkdir(parents=True)
+                legacy.write_bytes(b"previous version")
+                old_profile = {"windows": "APPDATA/Iris", "linux": "XDG_CONFIG_HOME/other",
+                               "macos": "HOME/Library/Application Support/Iris"}[target.split("-")[0]]
+                work = scratch / old_profile / "project" / "my-work.txt"
+                work.parent.mkdir(parents=True)
+                work.write_bytes(b"private project")
+                trial.populate()
+                trial.probe()
+                self.assertEqual(len(trial.copies), 4)
+                for copy in trial.copies:
+                    item = install.identity(target, form, copy.channel)
+                    if copy.build == 7:
+                        self.assertEqual(copy.folder, scratch / parent / item["root"])
+                    data = (copy.folder / item["executable"]).read_bytes()
+                    self.assertEqual(data, header(target) + f" candidate {copy.channel} b{copy.build}".encode())
+                    binding = json.loads((copy.folder / item["compliance"] / "next-install.json").read_bytes())
+                    self.assertEqual(binding["identity"], item)
+                    self.assertEqual(binding["build"], copy.build)
+                    self.assertFalse(binding["release_eligible"])
+                retired = trial.copies[0].folder
+                trial.retire_previous()
+                self.assertFalse(retired.exists())
+                self.assertEqual([(copy.channel, copy.build) for copy in trial.copies],
+                                 [("preview", 7), ("dev", 7), ("stable", 8)])
+                trial.clear()
+                self.assertEqual(legacy.read_bytes(), b"previous version")
+                self.assertEqual(work.read_bytes(), b"private project")
+                self.assertEqual({p for p in scratch.rglob("*") if p.is_file()}, {legacy, work})
+
+    def test_cli_reports_a_completed_rehearsal_only_after_file_removal(self):
+        scratch = self.root / "rehearsal"
+        arguments = ["rehearse", "--scratch", str(scratch), "--portable"]
+        for channel, build in [("stable", 7), ("dev", 7), ("preview", 7), ("dev", 8)]:
+            output, pin = self.candidate(channel, build)
+            arguments.extend(["--candidate", str(output), pin])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            install.main(arguments)
+        self.assertNotIn(self.root.name, stdout.getvalue())
+        report = json.loads(stdout.getvalue())
+        path = scratch / "rehearsal.json"
+        self.assertEqual(report, json.loads(path.read_bytes()))
+        self.assertFalse(report["release_eligible"])
+        self.assertEqual(report["stage"], "offline-rehearsal")
+        self.assertTrue(report["portable"])
+        self.assertEqual(report["verified_copies"], 4)
+        self.assertEqual(report["after_retirement"], 3)
+        self.assertEqual(report["removed_files"], 12)
+        self.assertEqual([row["build"] for row in report["channels"]["dev"]], [7, 8])
+        self.assertEqual([p for p in scratch.rglob("*") if p.is_file()], [path])
+
+    def test_mixed_targets_or_nonascending_generations_never_create_a_scratch_root(self):
+        a = self.candidate("dev")
+        b = self.candidate("dev", 8)
+        c = self.candidate("dev", 9)
+        setup = self.candidate("stable", form="windows-setup")
+        mac = self.candidate("stable", target="macos-arm64", form="macos-app")
+        root = self.root / "scratch"
+        for records in [[], [a, a], [b, a], [a, b, c], [a, setup], [a, mac]]:
+            with self.assertRaises(ValueError):
+                install.rehearse(records, root)
+            self.assertFalse(root.exists())
+        with self.assertRaises(ValueError):
+            install.rehearse([a], a[0] / "scratch")
+
+    def test_overlong_second_generation_stops_before_first_copy(self):
+        inputs = [self.candidate("preview", build) for build in (7, 8)]
+        scratch = self.root / "trial"
+        original_check = install._windows_tree
+        # Map only this fresh root to a deep Windows path. The first
+        # installation fits, but the upgrade under programs/ will not.
+        deep = PureWindowsPath("C:/") / ("p" * 157)
+        checked = []
+
+        def check(root, files=(), directories=()):
+            if root.is_relative_to(scratch):
+                root = deep / root.relative_to(scratch).as_posix()
+                if "iris.exe" in files:
+                    checked.append(root)
+            original_check(root, files, directories)
+
+        with patch.object(install, "_windows_tree", check), self.assertRaisesRegex(ValueError, "Windows path too long"):
+            install.rehearse(inputs, scratch)
+        self.assertEqual(checked, [deep / "EXTRACT/Iris Next Preview",
+                                  deep / "APPDATA/Iris Next Preview/installations/windows-zip/programs"
+                                  / "0.0.68-b8/Iris Next Preview"])
+        self.assertFalse(scratch.exists())
+        for source, pin in inputs:
+            install.verify(source, pin)
+
+    def test_zip_changed_after_inspection_does_not_fall_back_to_an_unpacked_copy(self):
+        candidate = self.candidate("stable")
+        root = self.root / "scratch"
+        trial = install._Rehearsal([candidate], root)
+        archive = next(candidate[0].glob("*.zip"))
+        data = archive.read_bytes()
+        archive.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "digest"):
+            trial.populate()
+        self.assertFalse((root / "EXTRACT/Iris Next").exists())
+        self.assertFalse(any(p.is_file() for p in root.rglob("*")))
+
+    @unittest.skipIf(os.name == "nt", "ordinary Windows accounts may lack symlink privilege")
+    def test_redirected_install_or_cleanup_path_cannot_reach_a_sibling(self):
+        candidate = self.candidate("stable")
+        root = self.root / "trial"
+        trial = install._Rehearsal([candidate], root)
+        elsewhere = self.root / "outside"
+        elsewhere.mkdir()
+        work = elsewhere / "iris.exe"
+        work.write_bytes(b"keep")
+        (root / "EXTRACT").symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            trial.populate()
+        self.assertEqual(list(elsewhere.iterdir()), [work])
+        (root / "EXTRACT").unlink()
+        trial.populate()
+        installed = trial.copies[0].folder
+        installed.rename(self.root / "moved")
+        installed.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            trial.clear()
+        self.assertEqual(work.read_bytes(), b"keep")
+        self.assertTrue((self.root / "moved/iris.exe").is_file())
+
+    def test_missing_upgrade_file_stops_retirement_before_previous_is_touched(self):
+        previous = self.candidate("stable")
+        upgrade = self.candidate("stable", 8)
+        scratch = self.root / "trial"
+        trial = install._Rehearsal([previous, upgrade], scratch)
+        trial.populate()
+        old, new = trial.copies
+        missing = new.folder / "compliance/LICENSE"
+        missing.unlink()
+        for check in (trial.probe, trial.retire_previous, trial.clear):
+            with self.assertRaises((OSError, ValueError)):
+                check()
+            self.assertTrue((old.folder / "iris.exe").is_file())
+            self.assertTrue((new.folder / "iris.exe").is_file())
+        self.assertFalse((scratch / "rehearsal.json").exists())
+
+    def test_cleanup_denied_does_not_report_success_or_touch_originals(self):
+        candidate = self.candidate("dev")
+        scratch = self.root / "trial"
+        unlink = Path.unlink
+
+        def deny_removal(path, *args, **kwargs):
+            if path.is_relative_to(scratch / "EXTRACT"):
+                raise PermissionError("locked")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", deny_removal), self.assertRaises(PermissionError):
+            install.rehearse([candidate], scratch)
+        self.assertFalse((scratch / "rehearsal.json").exists())
+        self.assertTrue((scratch / "EXTRACT/Iris Next Dev/iris.exe").is_file())
+        install.verify(*candidate)
+        with self.assertRaises(ValueError):
+            install.rehearse([candidate], scratch)
+        result = install.rehearse([candidate], self.root / "retry")
+        self.assertEqual(result["removed_files"], 3)
+
+    def test_handoff_refuses_a_preexisting_install_destination(self):
+        originals = [self.candidate("dev"), self.candidate("stable")]
+        scratch = self.root / "trial"
+        trial = install._Rehearsal(originals, scratch)
+        project = scratch / "EXTRACT/Iris Next/project.mp4"
+        project.parent.mkdir(parents=True)
+        project.write_bytes(b"existing project")
+        with self.assertRaises((OSError, ValueError)):
+            trial.populate()
+        self.assertEqual(project.read_bytes(), b"existing project")
+        self.assertFalse((scratch / "EXTRACT/Iris Next Dev").exists())
+        self.assertFalse(trial.copies)
+
+    def test_missing_packaged_input_or_existing_output_is_never_replaced(self):
+        original = self.candidate("preview")
+        upgrade = self.candidate("preview", 8)
+        scratch = self.root / "existing"
+        scratch.mkdir()
+        work = scratch / "work.mp4"
+        work.write_bytes(b"old project")
+        with self.assertRaises(ValueError):
+            install.rehearse([original, upgrade], scratch)
+        self.assertEqual(work.read_bytes(), b"old project")
+        next(upgrade[0].glob("*.zip")).unlink()
+        with self.assertRaises((ValueError, OSError)):
+            install.rehearse([original, upgrade], self.root / "new")
+        self.assertFalse((self.root / "new").exists())
+        install.verify(*original)
+
+    def test_extra_work_or_replaced_identical_file_blocks_cleanup(self):
+        original = self.candidate("dev")
+        other = self.candidate("preview")
+        trial = install._Rehearsal([original, other], self.root / "new")
+        trial.populate()
+        first, second = trial.copies
+        work = second.folder / "project.mp4"
+        work.write_bytes(b"private")
+        with self.assertRaises(ValueError):
+            trial.clear()
+        self.assertEqual(work.read_bytes(), b"private")
+        self.assertTrue((first.folder / "iris.exe").is_file())
+        work.rename(self.root / "saved-work")
+        path = second.folder / "compliance/LICENSE"
+        temporary = self.root / "replacement"
+        temporary.write_bytes(path.read_bytes())
+        temporary.chmod(0o644)
+        temporary.replace(path)
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            trial.clear()
+        self.assertTrue(path.is_file())
+        self.assertTrue((first.folder / "iris.exe").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()
