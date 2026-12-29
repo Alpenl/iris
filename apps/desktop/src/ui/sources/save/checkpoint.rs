@@ -41,6 +41,9 @@ impl Slot {
         token: CancelToken,
         expires: Instant,
     ) -> Result<Self, DownloadError> {
+        if !client.persistent() {
+            return Err(UNAVAILABLE);
+        }
         let mut key = String::from("download/1/");
         for byte in target.checkpoint_key() {
             write!(key, "{byte:02x}").map_err(|_| UNAVAILABLE)?;
@@ -110,6 +113,20 @@ impl Slot {
             return Err(UNAVAILABLE);
         }
         Ok(self.token.clone())
+    }
+
+    /// A loaded row is a snapshot, never permission to act in a later
+    /// profile session. A missing row must still be missing for a new save.
+    pub async fn check(&self) -> Result<(), DownloadError> {
+        let key = self.key.clone();
+        let expected = self.revision;
+        self.run(move |db| {
+            if db.get(Collection::Queue, &key)?.map(|row| row.revision) != expected {
+                return Err(DbError::Stale);
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub fn saved(&self) -> Option<&FileCheckpoint> {

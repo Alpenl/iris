@@ -2,7 +2,7 @@
 //! and on-disk stage across two independent profile and source sessions.
 use super::*;
 use crate::{
-    profile::ProfileWorker,
+    profile::{Location, ProfileWorker},
     ui::sources::session::{
         Review, Selection, Session,
         tests::{
@@ -22,7 +22,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod conflicts;
+mod decisions;
+
 const TOTAL: u64 = MAX_READ_BYTES as u64 + 4;
+
+fn persistent(parent: &Path, expected: Option<u64>) -> ProfileWorker {
+    let location = if expected.is_some() {
+        Location::Reopen {
+            parent: parent.to_owned(),
+            portable: false,
+            expected,
+            inspect: false,
+        }
+    } else {
+        Location::Create {
+            parent: parent.to_owned(),
+            portable: false,
+        }
+    };
+    let (writer, ()) = block_on(ProfileWorker::start_with(
+        location,
+        ProfileMode::Normal,
+        |_, _| ((), None),
+    ))
+    .unwrap();
+    assert!(writer.client().persistent());
+    writer
+}
 
 fn load(client: ProfileClient, path: &Path) -> Slot {
     block_on(Slot::load(
@@ -104,12 +131,21 @@ fn retain(client: ProfileClient, path: &Path) -> TcpListener {
 }
 
 fn run(file: Selection, path: &Path, slot: Slot, start: Start) -> Result<Outcome, DownloadError> {
+    run_at(file, NewFile::selected(path).unwrap(), slot, start)
+}
+
+fn run_at(
+    file: Selection,
+    target: NewFile,
+    slot: Slot,
+    start: Start,
+) -> Result<Outcome, DownloadError> {
     let (_send, control) = async_channel::bounded(1);
     let (events, receive) = async_channel::bounded(1);
     drop(receive); // The requested final step must not wait on a hidden prompt.
     block_on(worker::save(
         file,
-        NewFile::selected(path).unwrap(),
+        target,
         start,
         Some(slot),
         control,
@@ -122,21 +158,14 @@ fn reapprove_reselect_and_rehash_before_only_the_tail_can_be_requested() {
     let profile = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
     let path = output.path().join("selected.bin");
-    let open = || {
-        block_on(ProfileWorker::start(
-            profile.path().to_owned(),
-            ProfileMode::Normal,
-        ))
-        .unwrap()
-    };
-    let first = open();
+    let first = persistent(profile.path(), None);
     let client = first.client();
     let server = retain(client.clone(), &path);
     let stored = load(client.clone(), &path);
     assert_eq!(stored.saved().unwrap().confirmed(), MAX_READ_BYTES as u64);
     first.shutdown().unwrap();
 
-    let second = open();
+    let second = persistent(profile.path(), Some(client.profile_id()));
     let next = second.client();
     assert_eq!(client.profile_id(), next.profile_id());
     assert_ne!(client.session_id(), next.session_id());
@@ -146,11 +175,7 @@ fn reapprove_reselect_and_rehash_before_only_the_tail_can_be_requested() {
             .is_none()
     );
     let other_profile = tempfile::tempdir().unwrap();
-    let other = block_on(ProfileWorker::start(
-        other_profile.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let other = persistent(other_profile.path(), None);
     assert!(load(other.client(), &path).saved().is_none());
     other.shutdown().unwrap();
 
@@ -238,11 +263,7 @@ fn explicit_local_discard_uses_no_get_and_cancelled_or_expired_windows_cannot_cl
     let profile = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
     let path = output.path().join("selected.bin");
-    let worker = block_on(ProfileWorker::start(
-        profile.path().to_owned(),
-        ProfileMode::Normal,
-    ))
-    .unwrap();
+    let worker = persistent(profile.path(), None);
     let client = worker.client();
     let server = retain(client.clone(), &path);
     let token = CancelToken::new();

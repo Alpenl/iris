@@ -17,7 +17,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 mod checkpoint;
-pub use checkpoint::{FileCheckpoint, checkpoint_digest};
+pub use checkpoint::{DiscardProbe, FileCheckpoint, checkpoint_digest};
 
 /// Standard SHA-256 of raw content. Unlike a checkpoint key, a file digest
 /// must match external content-addressed names without a framing prefix.

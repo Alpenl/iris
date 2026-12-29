@@ -58,6 +58,7 @@ enum Action {
     ResumeSave,
     KeepSave,
     RestoreSave,
+    ReviewDiscard,
     DiscardSave,
     CancelSave,
     Row(usize),
@@ -351,6 +352,7 @@ impl Desktop {
             | Action::ResumeSave
             | Action::KeepSave
             | Action::RestoreSave
+            | Action::ReviewDiscard
             | Action::DiscardSave
             | Action::CancelSave => {
                 panel.save_action(action, self.profile.clone(), window, cx);

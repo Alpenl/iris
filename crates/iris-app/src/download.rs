@@ -141,6 +141,9 @@ impl Download {
             Ok(file) => file,
             Err(error) => {
                 reader.check()?;
+                if !reader.cacheable() {
+                    return Err(DownloadError::NotResumable);
+                }
                 return Err(error.into());
             }
         };
@@ -207,11 +210,23 @@ impl Download {
         let result = shared
             .reader
             .read_at(range.start, (range.end - range.start) as usize);
-        let reusable = shared.reader.cacheable();
+        // No-store or Vary can disable sharing during a successful request.
+        // A rejected HTTP request revokes the whole source instead.
+        let no_reuse =
+            !shared.reader.cacheable() && matches!(shared.reader.check(), Err(ReadError::Denied));
         drop(shared);
-        if !reusable && matches!(result, Ok(_) | Err(ReadError::Denied)) {
-            // The response itself can forbid reuse. Never fan out those bytes.
+        if no_reuse && matches!(result, Ok(_) | Err(ReadError::Denied)) {
             return (self.advance(), other.advance());
+        }
+        if let Err(error @ (ReadError::Changed | ReadError::InvalidResponse | ReadError::Denied)) =
+            result
+        {
+            // read_at already withdrew the source. Checking its recipients
+            // again here would hide the failed validator behind Revoked.
+            self.cancel();
+            other.cancel();
+            let failed = Err(DownloadError::Read(error));
+            return (failed, failed);
         }
         let result = result.as_deref().map_err(|error| *error);
         (
@@ -318,10 +333,9 @@ impl Drop for ReopenedDownload {
 impl ReopenedDownload {
     pub fn check(&self) -> Result<(), DownloadError> {
         let transfer = self.0.as_ref().ok_or(DownloadError::Closed)?;
-        transfer.reader.check()?;
-        if !transfer.reader.cacheable() {
-            return Err(DownloadError::NotResumable);
-        }
+        // Recheck the selected leaf, directory, stage and live grant on
+        // both sides of the profile writer's asynchronous claim.
+        transfer.next_range()?;
         Ok(())
     }
 
@@ -329,10 +343,7 @@ impl ReopenedDownload {
     /// cancellation and any subsequent failure must now discard this prefix.
     pub fn claim(mut self) -> Result<Download, DownloadError> {
         let transfer = self.0.take().ok_or(DownloadError::Closed)?;
-        transfer.reader.check()?;
-        if !transfer.reader.cacheable() {
-            return Err(DownloadError::NotResumable);
-        }
+        transfer.next_range()?;
         Ok(Download::active(transfer))
     }
 }
@@ -440,6 +451,8 @@ impl SharedRead {
 
 #[cfg(test)]
 mod tests {
+    mod recovery;
+
     use super::*;
     use crate::resources::{ReadSource, ResourceId};
     use std::{

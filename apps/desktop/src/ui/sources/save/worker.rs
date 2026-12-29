@@ -8,6 +8,7 @@ use iris_app::{
 };
 use iris_base::fs_util::new_file::NewFile;
 use iris_plugin_host::ProfileMode;
+use std::time::Instant;
 
 #[derive(Debug, Copy, Clone)]
 pub(super) enum Command {
@@ -49,6 +50,17 @@ async fn notify(events: &Sender<Update>, update: Update) -> Result<(), DownloadE
     events.send(update).await.map_err(|_| DownloadError::Closed)
 }
 
+async fn command(commands: &Receiver<Command>, expires: Instant) -> Result<Command, DownloadError> {
+    let next = commands.recv().await.map_err(|_| ReadError::Revoked)?;
+    if commands.is_closed() {
+        return Err(ReadError::Revoked.into());
+    }
+    if Instant::now() >= expires {
+        return Err(ReadError::Expired.into());
+    }
+    Ok(next)
+}
+
 pub(super) async fn save(
     file: Selection,
     target: NewFile,
@@ -75,15 +87,30 @@ pub(super) async fn save(
     if commands.is_closed() {
         return Err(DownloadError::Closed);
     }
+    if Instant::now() >= file.expires {
+        return Err(ReadError::Expired.into());
+    }
     let saved = slot.as_ref().and_then(Slot::saved);
     let confirmed = match (start, saved) {
         (Start::New, None) => 0,
-        (Start::Restore, Some(receipt)) => receipt.confirmed(),
+        (Start::Restore, Some(receipt)) => {
+            if !Download::matches_checkpoint(&file.source, &target, receipt) {
+                return Err(ReadError::Changed.into());
+            }
+            receipt.confirmed()
+        }
         (Start::Discard, Some(receipt)) => {
-            // A local discard must not mint even a short-lived download grant.
-            target.discard_checkpoint(receipt, || {
-                !commands.is_closed() && std::time::Instant::now() < file.expires
-            })?;
+            // Check the owner before opening a stage. Then keep the file lock
+            // across the second revision check: another window may have claimed
+            // and re-retained even an identical prefix since this picker ran.
+            let owner = slot.as_ref().ok_or(DownloadError::CheckpointUnavailable)?;
+            owner.check().await?;
+            let allowed = || !commands.is_closed() && Instant::now() < file.expires;
+            let probe = target.prepare_discard(receipt, allowed)?;
+            owner.check().await?;
+            probe.discard(allowed)?;
+            // A discard never mints a download grant. If clearing the record
+            // fails, an explicit retry can retire the already absent stage.
             slot.as_mut()
                 .ok_or(DownloadError::CheckpointUnavailable)?
                 .replace(None)
@@ -109,9 +136,12 @@ pub(super) async fn save(
             },
         )
         .await?;
-        if !matches!(commands.recv().await, Ok(Command::Resume)) || commands.is_closed() {
+        if !matches!(command(&commands, file.expires).await?, Command::Resume) {
             return Err(ReadError::Revoked.into());
         }
+    }
+    if let Some(owner) = &slot {
+        owner.check().await?;
     }
     let mut download = if let Some(receipt) = saved {
         let probe = Download::reopen(ProfileMode::Normal, grant()?, target, receipt)?;
@@ -139,9 +169,9 @@ pub(super) async fn save(
                 )
                 .await?;
                 // A queued pause takes effect before the next read.
-                match commands.recv().await {
-                    Ok(Command::Continue) => continue,
-                    Ok(Command::Pause) => None,
+                match command(&commands, file.expires).await? {
+                    Command::Continue => continue,
+                    Command::Pause => None,
                     _ => return Err(ReadError::Revoked.into()),
                 }
             }
@@ -166,9 +196,9 @@ pub(super) async fn save(
                 },
             )
             .await?;
-            match commands.recv().await {
-                Ok(Command::Resume) if !commands.is_closed() => break,
-                Ok(Command::Keep) if can_retain && !commands.is_closed() => {
+            match command(&commands, file.expires).await? {
+                Command::Resume => break,
+                Command::Keep if can_retain => {
                     let receipt = paused.checkpoint()?;
                     let slot = slot.as_mut().ok_or(DownloadError::CheckpointUnavailable)?;
                     if let Err(error) = slot.replace(Some(receipt)).await {
@@ -183,6 +213,9 @@ pub(super) async fn save(
                 _ => return Err(ReadError::Revoked.into()),
             }
         }
+        if let Some(owner) = &slot {
+            owner.check().await?;
+        }
         download = paused.resume(ProfileMode::Normal, grant()?)?;
     }
 }
@@ -193,6 +226,28 @@ mod tests {
     use iris_app::resources::{MAX_READ_BYTES, ReadSource, ResourceId};
     use iris_base::rt::CancelToken;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_expired_or_withdrawn_decision_cannot_be_resumed_from_the_command_queue() {
+        for next in [
+            Command::Resume,
+            Command::Keep,
+            Command::Continue,
+            Command::Pause,
+        ] {
+            let (send, control) = async_channel::bounded(1);
+            send.try_send(next).unwrap();
+            let result = futures::executor::block_on(command(&control, Instant::now()));
+            assert_eq!(result.err(), Some(DownloadError::Read(ReadError::Expired)));
+            send.try_send(next).unwrap();
+            send.close();
+            let result = futures::executor::block_on(command(
+                &control,
+                Instant::now() + Duration::from_secs(30),
+            ));
+            assert_eq!(result.err(), Some(DownloadError::Read(ReadError::Revoked)));
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum AfterPause {

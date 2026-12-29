@@ -7,7 +7,7 @@ mod recovery;
 mod target;
 mod worker;
 
-use super::{Action, Desktop, Mode, Panel, Phase, Target, message};
+use super::{Action, Desktop, Mode, Panel, Phase, Session, Target, message};
 use crate::profile::ProfileClient;
 use checkpoint::Slot;
 use gpui::{Context, Task, Window};
@@ -15,6 +15,17 @@ use iris_app::{download::DownloadError, resources::ReadError};
 use iris_base::{fs_util::new_file::NewFile, rt::CancelToken};
 use std::{io::ErrorKind, path::Path};
 use worker::{Command, Outcome, Start, Update};
+
+// A pause command is sampled between exact reads. Once the last request
+// has begun, an outstanding cancellation can still stop publication, but
+// there is no later boundary at which to pause.
+fn pause_after_next(session: Option<&Session>, row: usize, confirmed: u64) -> bool {
+    matches!(
+        session.and_then(|session| session.rows().get(row)).map(|item|&item.target),
+        Some(Target::File {size: Some(total),..})
+            if total.saturating_sub(confirmed) > iris_app::resources::MAX_READ_BYTES as u64
+    )
+}
 
 pub(super) struct Save {
     token: CancelToken,
@@ -29,7 +40,7 @@ pub(super) struct Save {
 
 enum Stage {
     Picking,
-    Ready(NewFile),
+    Ready { target: NewFile, discard: bool },
     Writing { can_pause: bool },
     Pausing,
     Paused { can_retain: bool },
@@ -60,13 +71,14 @@ impl Save {
             add(Action::CancelSave);
         }
         match self.stage {
-            Stage::Ready(_) if self.slot.as_ref().and_then(Slot::saved).is_some() => {
+            Stage::Ready { discard: true, .. } => add(Action::DiscardSave),
+            Stage::Ready { .. } if self.slot.as_ref().and_then(Slot::saved).is_some() => {
                 if self.restore_matches {
                     add(Action::RestoreSave);
                 }
-                add(Action::DiscardSave);
+                add(Action::ReviewDiscard);
             }
-            Stage::Ready(_) => add(Action::ConfirmSave),
+            Stage::Ready { .. } => add(Action::ConfirmSave),
             Stage::Writing { can_pause: true } => add(Action::PauseSave),
             Stage::Paused { can_retain } => {
                 add(Action::ResumeSave);
@@ -79,13 +91,28 @@ impl Save {
     }
 
     pub fn target(&self) -> Option<&str> {
-        matches!(self.stage, Stage::Picking | Stage::Ready(_)).then_some(&self.name)
+        (!matches!(self.stage, Stage::Picking)).then_some(&self.name)
     }
 
     pub fn description(&self, total: u64) -> String {
         let label = match self.stage {
             Stage::Picking => "请选择文件名和保存位置",
-            Stage::Ready(_) => {
+            Stage::Ready { discard: true, .. } => {
+                let retained = self
+                    .slot
+                    .as_ref()
+                    .and_then(Slot::saved)
+                    .map_or(0, |receipt| receipt.confirmed());
+                let scope = if self.restore_matches {
+                    "上次断点属于当前文件。"
+                } else {
+                    "上次断点属于其他来源或版本。"
+                };
+                return format!(
+                    "{scope}确认后将删除此位置已保留的 {retained} 字节临时数据和本机断点记录，无法撤销。不会下载新文件或删除已有的另存文件。"
+                );
+            }
+            Stage::Ready { .. } => {
                 if let Some(receipt) = self.slot.as_ref().and_then(Slot::saved) {
                     if !self.restore_matches {
                         return "此位置有其他来源或版本的断点，无法恢复。请选择原文件，或丢弃断点后重新下载。".to_owned();
@@ -95,12 +122,16 @@ impl Save {
                         receipt.confirmed()
                     );
                 }
-                "确认后下载到此位置。只新建文件，不覆盖已有文件。"
+                if self.slot.is_none() {
+                    "只新建文件，不覆盖已有文件。当前资料仅能在本次会话中暂停和继续，无法保留跨重启断点。"
+                } else {
+                    "确认后下载到此位置。只新建文件，不覆盖已有文件。"
+                }
             }
             Stage::Writing { can_pause: true } => {
                 "正在另存，可申请在本段结束后暂停。来源拒绝保留时将停止下载"
             }
-            Stage::Writing { can_pause: false } => "正在另存，尚无可用断点",
+            Stage::Writing { can_pause: false } => "正在另存，当前不能暂停，可取消",
             Stage::Pausing => "当前分段完成后暂停",
             Stage::Paused { can_retain: true } => {
                 "已暂停。保留断点会将临时文件留在此位置，并在本机资料中保存核对记录。下次需重新授权并选择相同文件与位置"
@@ -110,11 +141,43 @@ impl Save {
             Stage::Discarding => "正在核对并清理上次保留的断点",
             Stage::Cancelling => "正在停止并清理临时文件",
         };
-        if matches!(self.stage, Stage::Picking | Stage::Ready(_)) {
+        if matches!(self.stage, Stage::Picking | Stage::Ready { .. }) {
             format!("{label} 共 {total} 字节。")
         } else {
             format!("{label}。已确认 {} / {total} 字节。", self.confirmed)
         }
+    }
+
+    fn review_discard(&mut self) {
+        if let Stage::Ready { discard, .. } = &mut self.stage
+            && self.slot.as_ref().and_then(Slot::saved).is_some()
+        {
+            *discard = true;
+        }
+    }
+
+    fn take_target(&mut self, start: Start) -> Option<NewFile> {
+        let Stage::Ready { discard, .. } = self.stage else {
+            return None;
+        };
+        let retained = self.slot.as_ref().and_then(Slot::saved).is_some();
+        let allowed = match start {
+            Start::New => !discard && !retained,
+            Start::Restore => !discard && retained && self.restore_matches,
+            Start::Discard => discard && retained,
+        };
+        if !allowed {
+            return None;
+        }
+        let stage = if start == Start::Discard {
+            Stage::Discarding
+        } else {
+            Stage::Writing { can_pause: false }
+        };
+        let Stage::Ready { target, .. } = std::mem::replace(&mut self.stage, stage) else {
+            return None;
+        };
+        Some(target)
     }
 
     fn command(&mut self, command: Command) {
@@ -131,8 +194,8 @@ impl Save {
 
 fn failure(error: DownloadError) -> &'static str {
     match error {
-        DownloadError::WaitingForNetwork => "网络暂不可用。恢复后可手动继续。",
-        DownloadError::WaitingForSpace => "磁盘空间不足。请先释放空间。",
+        DownloadError::WaitingForNetwork => "连接中断或来源暂时限流。请稍后手动继续。",
+        DownloadError::WaitingForSpace => "目标空间或写入额度不足。请先释放空间或恢复额度。",
         DownloadError::Output(ErrorKind::AlreadyExists) => {
             "目标已存在或位置已改变。没有覆盖文件，请另选位置。"
         }
@@ -145,7 +208,7 @@ fn failure(error: DownloadError) -> &'static str {
         }
         DownloadError::NotResumable => "此来源不允许沿用断点。请重新确认另存。",
         DownloadError::CheckpointUnavailable => {
-            "无法更新本机断点，可能有其他窗口正在操作。请重新核对。"
+            "无法核对本机断点或资料已被其他窗口更新。请重新选择同一位置核对。"
         }
         _ => "无法完成另存，未自动重试。",
     }
@@ -198,17 +261,24 @@ impl Panel {
             _ => {
                 let Some(save) = &mut self.save else { return };
                 match action {
+                    Action::ReviewDiscard => save.review_discard(),
                     Action::PauseSave => save.stage = Stage::Pausing,
                     Action::KeepSave => {
                         save.stage = Stage::Keeping;
                         save.command(Command::Keep);
                     }
                     Action::ResumeSave => {
-                        save.stage = Stage::Writing { can_pause: false };
+                        save.stage = Stage::Writing {
+                            can_pause: pause_after_next(
+                                self.session.as_ref(),
+                                index,
+                                save.confirmed,
+                            ),
+                        };
                         save.command(Command::Resume);
                     }
                     Action::CancelSave
-                        if matches!(save.stage, Stage::Picking | Stage::Ready(_)) =>
+                        if matches!(save.stage, Stage::Picking | Stage::Ready { .. }) =>
                     {
                         self.save = None;
                         self.notice = Some("已取消，没有下载文件。");
@@ -264,7 +334,7 @@ impl Panel {
                 Ok(Ok(None)) => Ok(None),
                 _ => Err(ErrorKind::InvalidInput.into()),
             };
-            let slot = match (client, &output) {
+            let slot = match (client.filter(ProfileClient::persistent), &output) {
                 (Some(client), Ok(Some((target, _)))) => {
                     Some(Slot::load(client, target, watch.clone(), expires).await)
                 }
@@ -276,32 +346,33 @@ impl Panel {
                 };
                 match output {
                     Ok(Some((target, label))) => {
-                        if let Some(save) = &mut panel.save {
+                        if matches!(slot, Some(Err(_))) {
+                            panel.save = None;
+                            panel.notice = Some(
+                                "无法核对这个位置的本机断点，未下载或清除任何文件。请稍后重选。",
+                            );
+                        } else if let Some(save) = &mut panel.save {
                             save.name = label;
-                            match slot {
-                                Some(Ok(found)) => {
-                                    if let Some(receipt) = found.saved() {
-                                        save.restore_matches = panel
-                                            .session
-                                            .as_mut()
-                                            .and_then(|session| session.select(index).ok())
-                                            .is_some_and(|file| {
-                                                iris_app::download::Download::matches_checkpoint(
-                                                    &file.source,
-                                                    &target,
-                                                    receipt,
-                                                )
-                                            });
-                                    }
-                                    save.slot = Some(found);
+                            if let Some(Ok(found)) = slot {
+                                if let Some(receipt) = found.saved() {
+                                    save.restore_matches = panel
+                                        .session
+                                        .as_mut()
+                                        .and_then(|session| session.select(index).ok())
+                                        .is_some_and(|file| {
+                                            iris_app::download::Download::matches_checkpoint(
+                                                &file.source,
+                                                &target,
+                                                receipt,
+                                            )
+                                        });
                                 }
-                                Some(Err(_)) => {
-                                    panel.notice =
-                                        Some("无法核对上次断点。新下载仅可在当前会话中暂停。")
-                                }
-                                None => {}
+                                save.slot = Some(found);
                             }
-                            save.stage = Stage::Ready(target);
+                            save.stage = Stage::Ready {
+                                target,
+                                discard: false,
+                            };
                         }
                     }
                     Ok(None) => panel.save = None,
@@ -334,14 +405,7 @@ impl Panel {
     ) -> Result<(), &'static str> {
         const LOST: &str = "另存授权已失效，请重新选择。";
         let save = self.save.as_mut().ok_or(LOST)?;
-        let Stage::Ready(target) =
-            std::mem::replace(&mut save.stage, Stage::Writing { can_pause: false })
-        else {
-            return Err(LOST);
-        };
-        if start == Start::Discard {
-            save.stage = Stage::Discarding;
-        }
+        let target = save.take_target(start).ok_or(LOST)?;
         let slot = save.slot.take();
         let file = self
             .session
@@ -358,8 +422,7 @@ impl Panel {
             // Accept a pause during the first request, including two-segment
             // files. The response itself still decides whether bytes may stay.
             save.stage = Stage::Writing {
-                can_pause: file.size.saturating_sub(save.confirmed)
-                    > iris_app::resources::MAX_READ_BYTES as u64,
+                can_pause: pause_after_next(self.session.as_ref(), index, save.confirmed),
             };
         }
         let (commands, control) = async_channel::bounded(1);
@@ -440,7 +503,9 @@ impl Panel {
                     Command::Continue
                 };
                 save.command(command);
-                if matches!(save.stage,Stage::Writing{can_pause:old} if old!=can_pause) {
+                let can_pause =
+                    can_pause && pause_after_next(self.session.as_ref(), index, confirmed);
+                if matches!(save.stage, Stage::Writing { can_pause: old } if old != can_pause) {
                     save.stage = Stage::Writing { can_pause };
                 } else {
                     cx.notify();

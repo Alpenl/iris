@@ -111,7 +111,7 @@ impl Panel {
                             .child(status),
                     )
                     .child(hint(
-                        "默认仅本次有效。暂停后可将断点留在普通资料中。取消、关闭或断开会清理当前未保留的临时文件。",
+                        "仅可写的持久普通资料支持跨重启保留断点。取消、关闭或断开会清理本次未保留的临时文件。",
                     ));
             }
             let playback = if self.manifest_selected() {
@@ -173,7 +173,8 @@ impl Panel {
             Action::ResumeSave => "继续下载",
             Action::KeepSave => "保留断点并断开",
             Action::RestoreSave => "确认恢复下载",
-            Action::DiscardSave => "丢弃上次断点",
+            Action::ReviewDiscard => "核对要丢弃的断点…",
+            Action::DiscardSave => "确认丢弃此断点",
             Action::CancelSave => "取消另存",
             Action::Up => "上级目录",
             Action::Refresh => "刷新",

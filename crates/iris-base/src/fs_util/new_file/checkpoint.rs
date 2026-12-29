@@ -144,12 +144,13 @@ impl NewFile {
         receipt: &FileCheckpoint,
         binding: [u8; 32],
         size: u64,
-        allowed: impl FnMut() -> bool,
+        mut allowed: impl FnMut() -> bool,
     ) -> io::Result<PendingFile> {
         if !receipt.matches(&self, binding, size) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        self.open_checked(receipt, true, allowed)
+        let locked = self.lock_checkpoint(receipt, true, &mut allowed)?;
+        self.open_checked(receipt, locked, allowed)
     }
 
     /// A separate local discard decision needs no renewed network grant. It
@@ -157,26 +158,40 @@ impl NewFile {
     pub fn discard_checkpoint(
         self,
         receipt: &FileCheckpoint,
-        allowed: impl FnMut() -> bool,
+        mut allowed: impl FnMut() -> bool,
     ) -> io::Result<()> {
+        self.prepare_discard(receipt, &mut allowed)?
+            .discard(allowed)
+    }
+
+    /// Hold the exact retained object while its owner checks the selected
+    /// profile and receipt revision. Dropping the probe only unlocks it.
+    pub fn prepare_discard<'a>(
+        self,
+        receipt: &'a FileCheckpoint,
+        allowed: impl FnMut() -> bool,
+    ) -> io::Result<DiscardProbe<'a>> {
         if !receipt.matches(&self, receipt.binding, receipt.size) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let path = self.folder().join(&receipt.leaf);
-        match self.open_checked(receipt, false, allowed) {
-            Ok(file) => drop(file),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
+        let locked = match self.lock_checkpoint(receipt, false, allowed) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error),
-        }
-        FileStamp::verify(&path, None)
+        };
+        Ok(DiscardProbe {
+            target: self,
+            receipt,
+            locked,
+        })
     }
 
-    fn open_checked(
-        self,
+    fn lock_checkpoint(
+        &self,
         receipt: &FileCheckpoint,
         check_space: bool,
         mut allowed: impl FnMut() -> bool,
-    ) -> io::Result<PendingFile> {
+    ) -> io::Result<(File, FileStamp)> {
         if !allowed() {
             return Err(ErrorKind::Interrupted.into());
         }
@@ -189,7 +204,7 @@ impl NewFile {
         if stamp.object_id() != Some(receipt.object) || stamp.len() != receipt.confirmed {
             return Err(changed());
         }
-        let mut file = self.open_retained(&path)?;
+        let file = self.open_retained(&path)?;
         if is_symlink_or_reparse(&file.metadata()?)
             || !single_link(&file)?
             || FileStamp::from_file(&file, &file.metadata()?)? != stamp
@@ -200,6 +215,16 @@ impl NewFile {
         if check_space && self.available()? < (receipt.size - receipt.confirmed).into() {
             return Err(ErrorKind::StorageFull.into());
         }
+        Ok((file, stamp))
+    }
+
+    fn open_checked(
+        self,
+        receipt: &FileCheckpoint,
+        (mut file, stamp): (File, FileStamp),
+        mut allowed: impl FnMut() -> bool,
+    ) -> io::Result<PendingFile> {
+        let path = self.folder().join(&receipt.leaf);
         let (digest, current) = digest_prefix(&mut file, receipt.confirmed, &mut allowed)?;
         if current != stamp || digest.clone().finish().as_ref() != receipt.sha256 {
             return Err(ErrorKind::InvalidData.into());
@@ -221,6 +246,32 @@ impl NewFile {
             digest,
             expected_sha256: receipt.expected,
         })
+    }
+}
+
+/// A local discard never grants access to a reader or a writable stage.
+pub struct DiscardProbe<'a> {
+    target: NewFile,
+    receipt: &'a FileCheckpoint,
+    locked: Option<(File, FileStamp)>,
+}
+
+impl DiscardProbe<'_> {
+    /// Only after the owning profile confirms this is still the reviewed
+    /// receipt. Recheck identity and hash the prefix under the same lock.
+    pub fn discard(self, mut allowed: impl FnMut() -> bool) -> io::Result<()> {
+        if !allowed() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        self.target.check()?;
+        if self.target.directory_id()? != self.receipt.directory {
+            return Err(changed());
+        }
+        let path = self.target.folder().join(&self.receipt.leaf);
+        if let Some(locked) = self.locked {
+            drop(self.target.open_checked(self.receipt, locked, allowed)?);
+        }
+        FileStamp::verify(&path, None)
     }
 }
 
@@ -364,6 +415,24 @@ mod tests {
         assert!(chosen.reopen(&receipt, BINDING, 6, || true).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"user");
         assert_eq!(fs::read(scratch).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_deferred_discard_only_locks_and_rechecks_after_the_owner_responds() {
+        let folder = tempdir().unwrap();
+        let path = folder.path().join("selected");
+        let receipt = retain(&path);
+        let select = || NewFile::selected(&path).unwrap();
+        let probe = select().prepare_discard(&receipt, || true).unwrap();
+        assert!(select().reopen(&receipt, BINDING, 6, || true).is_err());
+        drop(probe);
+        let probe = select().prepare_discard(&receipt, || true).unwrap();
+        assert!(probe.discard(|| false).is_err());
+        let probe = select().prepare_discard(&receipt, || true).unwrap();
+        fs::write(&path, b"keep").unwrap();
+        assert!(probe.discard(|| true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        assert_eq!(folder.path().read_dir().unwrap().count(), 2);
     }
 
     #[test]
