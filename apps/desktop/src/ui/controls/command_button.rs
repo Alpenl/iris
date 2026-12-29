@@ -12,11 +12,12 @@ pub(super) fn command_button<T: 'static>(
     cx: &Context<T>,
     invoke: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
 ) -> Stateful<Div> {
-    let id = id.into();
     let weak = cx.weak_entity();
     let click = invoke.clone();
     div()
-        .id(id.clone())
+        // The public name may recur after unmount. GPUI derives the system
+        // node from this element path, so use the live control's focus ID.
+        .id(focus)
         .track_focus(focus)
         .role(Role::Button)
         .accessibility_id(id)

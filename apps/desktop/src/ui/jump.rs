@@ -156,7 +156,9 @@ impl Desktop {
             .bg(rgba(0x00000066))
             .child(
                 div()
-                    .id("jump")
+                    // Reopening must not retarget a retained system action
+                    // from the previous dialog to a new field or button.
+                    .id(("jump", jump.field.entity_id()))
                     .role(Role::Dialog)
                     .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
                     .aria_label("跳转到指定时间")

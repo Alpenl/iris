@@ -51,7 +51,7 @@ python3 -B scripts/probe_plugin_ui.py --bin "${CARGO_TARGET_DIR:-target}/debug/e
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_probe.py
 ```
 
-[固定配置](../tests/probes/plugin_ui/plugin.json)重排三个槽位，不启动脚本引擎。扫描[单文件头](../tests/probes/plugin_ui/command.js)和拒权不执行脚本。[轻量 JSX](../tests/probes/plugin_ui/panel.jsx)离线编译后必须与配置生成相同控件，去掉名称即失败。第二个窗口用 Tab 聚焦后按空格，驱动收到唯一激活请求才运行该 JS，在原窗口再次检查命令、授权和视图身份。前两窗各核对系统按钮、权限拒绝、恢复布局、焦点及关闭。再开两个独立样本窗口，脚本已执行时由驱动暂扣真实命令，分别在撤权后、撤权并卸载再同号重挂授权后交付。每次都须确认旧回调没有写入、拒绝原因正确、当前按钮仍可用。收到失败、重复或顺序错误的激活事件时停止。只在试验进程执行固定样本。Deno、标准输入输出和样本布局均不定义产品运行时或插件协议。
+[固定配置](../tests/probes/plugin_ui/plugin.json)重排三个槽位，不启动脚本引擎。扫描[单文件头](../tests/probes/plugin_ui/command.js)和拒权不执行脚本。[轻量 JSX](../tests/probes/plugin_ui/panel.jsx)离线编译后必须与配置生成相同控件，去掉名称即失败。第二个窗口用 Tab 聚焦后按空格，驱动收到唯一激活请求才运行该 JS，在原窗口再次检查命令、授权和视图身份。前两窗各核对系统按钮、权限拒绝、恢复布局、焦点及关闭。保留第一次实际执行过的系统按钮引用，同号重挂后再用它触发一次。要求系统拒绝旧动作，重新查找的按钮仍能执行且只执行一次。再开两个独立样本窗口，脚本已执行时由驱动暂扣真实命令，分别在撤权后、撤权并卸载再同号重挂授权后交付。每次都须确认旧回调没有写入、拒绝原因正确、当前按钮仍可用。收到失败、重复或顺序错误的激活事件时停止。只在试验进程执行固定样本。Deno、标准输入输出和样本布局均不定义产品运行时或插件协议。
 
 **M0-6h 轨道与时间轴**
 

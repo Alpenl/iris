@@ -64,7 +64,7 @@ class PluginUiTests(unittest.TestCase):
 
     def test_script_runs_only_in_response_to_the_focused_button(self):
         expected = ["layout", "tab", "activate probe.mark", "keyboard", "assistive",
-                    "denied", "restored", "retired", "closed"]
+                    "denied", "restored", "retired AX rejected", "retired", "closed"]
         probe.validate_native(0, transcript(expected), scripted=True)
         with self.assertRaises(RuntimeError):
             probe.validate_native(0, transcript(expected))
@@ -174,7 +174,7 @@ class PluginUiTests(unittest.TestCase):
         ])
 
     def test_only_complete_native_evidence_counts(self):
-        expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired", "closed"]
+        expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired AX rejected", "retired", "closed"]
 
         def verify(tokens, status=0, diagnostics=""):
             probe.validate_native(status, "\n".join("plugin-ui: " + step for step in tokens), diagnostics)

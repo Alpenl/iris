@@ -22,12 +22,12 @@ mod native {
     use super::{command_button::command_button, macos_probe as ax};
     use gpui::{
         App, Application, Context, Entity, FocusHandle, KeyDownEvent, QuitMode, SharedString,
-        Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+        WeakFocusHandle, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
     };
     use std::{
         cell::Cell,
         io::{Read, Write},
-        rc::{Rc, Weak},
+        rc::Rc,
         time::{Duration, Instant},
     };
 
@@ -107,10 +107,9 @@ mod native {
         root: FocusHandle,
         close: FocusHandle,
         restore: FocusHandle,
-        mark: FocusHandle,
-        mounted: Option<Rc<()>>,
+        mounted: Option<FocusHandle>,
         granted: bool,
-        pending: Option<Weak<()>>,
+        pending: Option<WeakFocusHandle>,
         signal: Option<async_channel::Sender<()>>,
         activating: bool,
         bookmarks: usize,
@@ -119,15 +118,28 @@ mod native {
     }
 
     impl Workspace {
-        fn is_current(&self, source: &Weak<()>) -> bool {
+        fn remount(&mut self, cx: &mut Context<Self>) {
+            self.mounted = Some(cx.focus_handle().tab_stop(true));
+            self.granted = true;
+            if let Some(retired) = self.pending.take() {
+                self.bookmark(&retired);
+            }
+            cx.notify();
+        }
+
+        fn is_current(&self, source: &WeakFocusHandle) -> bool {
+            self.mounted.as_ref().is_some_and(|live| source == live)
+        }
+
+        fn mark_focused(&self, window: &Window) -> bool {
             self.mounted
                 .as_ref()
-                .is_some_and(|live| Weak::ptr_eq(source, &Rc::downgrade(live)))
+                .is_some_and(|mark| mark.is_focused(window))
         }
 
         // Only the experiment driver has the JS fixture. One focused key
         // asks it to activate. Never execute a script or wait on the UI thread.
-        fn press(&mut self, source: &Weak<()>, cx: &mut Context<Self>) {
+        fn press(&mut self, source: &WeakFocusHandle, cx: &mut Context<Self>) {
             if self.activating {
                 eprintln!("plugin-ui failed: duplicate activation");
                 return;
@@ -174,9 +186,9 @@ mod native {
             }
         }
 
-        // An action already in flight can retain its weak ticket after the same
-        // display ID has been mounted again. A ticket never owns the view.
-        fn bookmark(&mut self, source: &Weak<()>) {
+        // A reply can outlive the original control. Never resolve an in-flight
+        // operation by the reusable layout identifier alone.
+        fn bookmark(&mut self, source: &WeakFocusHandle) {
             if !self.is_current(source) {
                 self.expired += 1;
             } else if !self.granted {
@@ -219,9 +231,12 @@ mod native {
                 let (id, label, focus) = match slot {
                     Slot::Close => ("close", SharedString::from("关闭"), &self.close),
                     Slot::Restore => ("restore", SharedString::from("恢复默认"), &self.restore),
-                    Slot::Mark => ("mark", self.sample.label.clone(), &self.mark),
+                    Slot::Mark => {
+                        let Some(mark) = &self.mounted else { continue };
+                        ("mark", self.sample.label.clone(), mark)
+                    }
                 };
-                let source = self.mounted.as_ref().map(Rc::downgrade);
+                let source = focus.downgrade();
                 let button =
                     command_button(id, label.clone(), focus, cx, move |view, window, cx| {
                         match slot {
@@ -230,11 +245,7 @@ mod native {
                                 view.mounted = None;
                                 window.focus(&view.root, cx);
                             }
-                            Slot::Mark => {
-                                if let Some(owner) = &source {
-                                    view.press(owner, cx)
-                                }
-                            }
+                            Slot::Mark => view.press(&source, cx),
                         }
                         cx.notify();
                     });
@@ -272,6 +283,7 @@ mod native {
         root: Entity<Workspace>,
         waiting: async_channel::Receiver<()>,
         step: Step,
+        previous: Option<ax::Button>,
         deadline: Instant,
         success: Rc<Cell<bool>>,
     }
@@ -331,7 +343,7 @@ mod native {
                     ax::send_key("tab", window, cx)?;
                     Mark
                 }
-                Mark if view.mark.is_focused(window) => {
+                Mark if view.mark_focused(window) => {
                     println!("plugin-ui: tab");
                     ax::send_key("space", window, cx)?;
                     Keyboard
@@ -340,7 +352,7 @@ mod native {
                     if self.waiting.try_recv().is_err() {
                         return Ok(Some(Keyboard));
                     }
-                    if !view.granted || !view.mark.is_focused(window) {
+                    if !view.granted || !view.mark_focused(window) {
                         return Err("script started without permission or focus");
                     }
                     let delay = view.sample.delay.ok_or("unexpected pending reply")?;
@@ -354,11 +366,13 @@ mod native {
                         }
                     }
                 }
-                Keyboard if view.bookmarks == 1 && view.mark.is_focused(window) => {
+                Keyboard if view.bookmarks == 1 && view.mark_focused(window) => {
                     println!("plugin-ui: keyboard");
-                    if !ax::press(window, "mark")? {
+                    let target = ax::button(window, "mark")?.ok_or("AX button missing")?;
+                    if !target.perform_press() {
                         return Err("AX press missing");
                     }
+                    self.previous = Some(target);
                     Assistive
                 }
                 Assistive if view.bookmarks == 1 => Assistive,
@@ -388,14 +402,7 @@ mod native {
                 }
                 Default if view.close.is_focused(window) => {
                     println!("plugin-ui: restored");
-                    self.root.update(cx, |view, cx| {
-                        view.mounted = Some(Rc::new(()));
-                        view.granted = true;
-                        if let Some(retired) = view.pending.take() {
-                            view.bookmark(&retired);
-                        }
-                        cx.notify();
-                    });
+                    self.root.update(cx, Workspace::remount);
                     Reopened
                 }
                 Reopened if !named(window)? => Reopened,
@@ -409,6 +416,11 @@ mod native {
                     Late
                 }
                 Reopened if view.expired == 1 && view.bookmarks == 2 => {
+                    let old = self.previous.take().ok_or("missing old AX button")?;
+                    if old.perform_press() {
+                        return Err("retired AX button still active");
+                    }
+                    println!("plugin-ui: retired AX rejected");
                     if !ax::press(window, "mark")? {
                         return Err("new button is inert");
                     }
@@ -475,8 +487,7 @@ mod native {
                         root: focus,
                         close: cx.focus_handle().tab_stop(true),
                         restore: cx.focus_handle().tab_stop(true),
-                        mark: cx.focus_handle().tab_stop(true),
-                        mounted: Some(Rc::new(())),
+                        mounted: Some(cx.focus_handle().tab_stop(true)),
                         granted: true,
                         pending: None,
                         activating: false,
@@ -488,6 +499,7 @@ mod native {
                         root: root.clone(),
                         waiting,
                         step: Step::Layout,
+                        previous: None,
                         deadline: Instant::now() + Duration::from_secs(6),
                         success,
                     }

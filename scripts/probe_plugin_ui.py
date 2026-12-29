@@ -112,7 +112,7 @@ def validate_native(status: int, output: str, diagnostics: str = "", *, scripted
     if status or "plugin-ui failed:" in diagnostics or "plugin-ui failed:" in output:
         raise RuntimeError(f"native panel probe failed (exit {status})")
     events = [line.removeprefix("plugin-ui: ") for line in output.splitlines() if line.startswith("plugin-ui: ")]
-    expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired", "closed"]
+    expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired AX rejected", "retired", "closed"]
     if delay is not None:
         if not scripted or delay not in DELAY_STEPS:
             raise RuntimeError("unexpected late reply test")

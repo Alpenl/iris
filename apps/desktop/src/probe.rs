@@ -42,6 +42,7 @@ pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, fi
         deadline: Instant::now() + Duration::from_secs(14),
         sample: None,
         input: None,
+        old_cancel: None,
     }
     .schedule(window);
 }
@@ -63,6 +64,7 @@ enum Stage {
     PlayFocus,
     Resumed,
     Cancel,
+    Dismiss,
     Reopen,
     Ended,
     ReplayButton,
@@ -80,6 +82,7 @@ struct Probe {
     tick: usize,
     sample: Option<mpsc::Receiver<Result<macos_sample::Colors>>>,
     input: Option<mpsc::Receiver<Result<()>>>,
+    old_cancel: Option<macos_probe::Button>,
 }
 
 impl Probe {
@@ -364,6 +367,7 @@ impl Probe {
                     {
                         return Err("background controls still exposed behind the jump dialog");
                     }
+                    self.old_cancel = macos_probe::button(window, "jump-cancel")?;
                     println!("iris-probe: AX modal");
                     println!("iris-probe: overlay {r} {g} {b}");
                     self.stage = Stage::Input(0);
@@ -468,12 +472,29 @@ impl Probe {
                 self.stage = Stage::Cancel;
             }
             Stage::Cancel if macos_probe::input(window)? => {
-                if view
-                    .probe_draft(cx, 0)
-                    .is_none_or(|focus| !focus.is_focused(window))
-                {
-                    return Err("dialog did not reset its draft");
+                if !macos_probe::inspect(window, "jump-cancel", Some("取消"))? {
+                    return Err("cancel button missing");
                 }
+                if self
+                    .old_cancel
+                    .take()
+                    .ok_or("missing old cancel button")?
+                    .perform_press()
+                {
+                    return Err("retired AX button targets the new dialog");
+                }
+                self.stage = Stage::Dismiss;
+                window.refresh();
+            }
+            Stage::Dismiss => {
+                if !macos_probe::input(window)?
+                    || view
+                        .probe_draft(cx, 0)
+                        .is_none_or(|focus| !focus.is_focused(window))
+                {
+                    return Err("new dialog lost its draft or focus");
+                }
+                println!("iris-probe: retired AX cancel rejected");
                 send_key("escape", window, cx)?;
                 self.stage = Stage::Reopen;
             }

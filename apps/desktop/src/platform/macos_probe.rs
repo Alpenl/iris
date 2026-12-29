@@ -30,20 +30,43 @@ pub(crate) fn inspect(
     named(window, expected, "AXButton", label)
 }
 
-/// A true result means AX accepted the press. Verify its effect separately and never retry it.
-pub(crate) fn press(window: &Window, expected: &str) -> Result<bool, &'static str> {
-    // SAFETY: with_control supplies a retained button on the AppKit thread.
+/// Keep a platform control across frames just as a native client can. This
+/// owns the AX object, not the plugin view. It stays on the AppKit thread.
+pub(crate) struct Button(objc::rc::StrongPtr);
+
+impl Button {
+    pub(crate) fn perform_press(&self) -> bool {
+        // SAFETY: button() retained this AXButton. AccessKit resolves the
+        // target on each request, even if its view has since been removed.
+        let accepted: BOOL = unsafe { msg_send![*self.0, accessibilityPerformPress] };
+        accepted != NO
+    }
+}
+
+pub(crate) fn button(window: &Window, expected: &str) -> Result<Option<Button>, &'static str> {
+    let mut saved = None;
+    // SAFETY: with_control lends a live AXButton inside its autorelease pool.
+    // StrongPtr balances this explicit retain when the probe drops the handle.
     with_control(window, expected, "AXButton", None, |button| unsafe {
         let enabled: BOOL = msg_send![button, isAccessibilityEnabled];
         if enabled == NO {
             return Err("AX button disabled");
         }
-        let accepted: BOOL = msg_send![button, accessibilityPerformPress];
-        if accepted == NO {
-            return Err("AX press rejected");
-        }
+        saved = Some(Button(objc::rc::StrongPtr::retain(
+            std::ptr::from_ref(button).cast_mut(),
+        )));
         Ok(true)
-    })
+    })?;
+    Ok(saved)
+}
+
+/// A true result means AX accepted the press. Verify its effect separately and never retry it.
+pub(crate) fn press(window: &Window, expected: &str) -> Result<bool, &'static str> {
+    match button(window, expected)? {
+        None => Ok(false),
+        Some(target) if target.perform_press() => Ok(true),
+        Some(_) => Err("AX press rejected"),
+    }
 }
 
 pub(crate) fn input(window: &Window) -> Result<bool, &'static str> {
@@ -71,8 +94,8 @@ pub(super) fn with_control(
     }
     // SAFETY: On the main thread the borrowed GPUI handle keeps its NSView alive.
     // AccessKit subclasses the window's contentView, which owns the GPUI subview.
-    // Its accessibilityChildren arrays retain their PlatformNodes. All returned
-    // objects are borrowed synchronously inside this pool, including during press.
+    // Its accessibilityChildren arrays retain their PlatformNodes. The
+    // callback borrows them here and must retain any object it keeps.
     objc::rc::autoreleasepool(|| unsafe {
         let main: BOOL = msg_send![class!(NSThread), isMainThread];
         if main == NO {
