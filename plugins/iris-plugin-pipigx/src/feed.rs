@@ -271,7 +271,7 @@ pub fn build_feed_page(posts: Vec<ParsedPost>) -> (SourcePage, Vec<(String, Feed
 mod tests {
     use super::{GuestIdentity, PendingIdentity, build_feed_page, guest_request_body, parse_guest_response, recommend_request_body};
     use crate::parser::{MediaItem, MediaKind, ParsedPost};
-    use iris_plugin_sdk::serde_json::{self, json};
+    use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
     #[test]
     fn guest_bootstrap_and_feed_requests_include_native_metadata() {
