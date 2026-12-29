@@ -61,6 +61,7 @@ pub(super) struct Notes {
     dialog: FocusHandle,
     _window: [Subscription; 2],
     history: History,
+    excerpt: Option<String>,
     page: Page,
     field: Entity<SingleLine>,
     document: FocusHandle,
@@ -88,6 +89,9 @@ impl Notes {
     }
 
     fn preview(&self) -> bool {
+        if self.excerpt.is_some() {
+            return self.field() && matches!(self.page, Page::Edit(Edit::New(None)));
+        }
         (self.history.document.is_some() || self.page == Page::Interrupted)
             && self.pending.is_none()
             && !self.discard
@@ -248,6 +252,7 @@ impl Notes {
             return;
         }
         self.field = field;
+        self.excerpt = None;
         self.page = page;
         self.conflict = false;
         self.show("", window, cx);
@@ -287,12 +292,18 @@ impl Notes {
             }
             Ok(Reply::Saved(doc)) => {
                 let copy = doc.copy;
+                let annotated = self.excerpt.take().is_some();
                 self.history = History {
                     rows: vec![doc.selection.key],
                     document: Some(doc),
                     ..History::default()
                 };
-                if copy {
+                if annotated {
+                    a.label(
+                        "批注已保存。选择导出 ZIP 可取得原文摘录和批注。",
+                        "Annotation saved. Choose Export ZIP for the excerpt and your annotation.",
+                    )
+                } else if copy {
                     a.label(
                         "已保存为冲突副本，保留原作。",
                         "Saved a conflict copy. The original is safe.",
@@ -367,6 +378,39 @@ impl Desktop {
         self.submit_notes(Request::List(String::new()), window, cx);
     }
 
+    /// The viewer has explicitly handed the selected passage to this
+    /// window. Do not start a profile job until the user adds text and saves.
+    pub(in crate::ui) fn begin_viewer_annotation(
+        &mut self,
+        owner: (u64, u64),
+        excerpt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notes_owner() != Some(owner)
+            || self.modal_open()
+            || self.choosing
+            || !foreground(window)
+            || !source::valid_excerpt(&excerpt)
+        {
+            self.message = Some(self.appearance.label(
+                "无法为当前段落添加批注。未保存摘录。",
+                "This passage cannot be annotated. No excerpt was saved.",
+            ));
+            cx.notify();
+            return;
+        }
+        self.mount_notes(owner, window, cx);
+        if let Some(notes) = &mut self.study.notes {
+            notes.editing(Page::Edit(Edit::New(None)), "", window, cx);
+            notes.excerpt = Some(excerpt);
+            notes.show(self.appearance.label(
+                "请核对摘录并输入批注。选择保存后，两者才会写入本机笔记。",
+                "Review the excerpt and enter an annotation. Choose Save note to store both locally.",
+            ), window, cx);
+        }
+    }
+
     /// On revocation keep only the local text. Never use the former selection,
     /// plugin, staged payload or receipt to infer a new note destination.
     pub(super) fn retain_note_input(
@@ -405,6 +449,7 @@ impl Desktop {
             dialog: cx.focus_handle(),
             _window: Self::watch_study_window(window, cx),
             history: History::default(),
+            excerpt: None,
             page: Page::Browse,
             field: cx.new(|cx| {
                 SingleLine::new(

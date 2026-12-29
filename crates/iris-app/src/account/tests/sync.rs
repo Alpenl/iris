@@ -478,3 +478,214 @@ fn queued_identity_and_receipts_must_match_before_a_local_commit() {
     );
     assert_eq!(account.pending_count(later(now)), None);
 }
+
+#[test]
+fn a_reused_change_number_cannot_replace_or_clear_a_parked_edit_after_switching_back() {
+    let now = Instant::now();
+    let mut account = profile();
+    let plan = |a: &Account, who, base, remote_value| {
+        let mut row = edited(record(Category::Favorite, 7, Some(Value::Favorite)));
+        row.base = Some(id(base));
+        let observed = RemoteRow {
+            record: record(Category::Favorite, 7, remote_value),
+            revision: id(base),
+        };
+        preview(
+            a,
+            a.lease(Authority::Iris(space(who)), now).unwrap(),
+            &[Category::Favorite],
+            snapshot(stamp(who, 4), &[row]),
+            snapshot(stamp(who, 8), &[observed]),
+            now,
+        )
+        .unwrap()
+    };
+    let approve = |a: &mut Account, who, base| {
+        plan(a, who, base, None).confirm_pending(
+            a,
+            stamp(who, 4),
+            stamp(who, 8),
+            now,
+            EMPTY,
+            &new_change(7),
+        )
+    };
+    // The two principals can independently edit the same record with the
+    // same change number. Neither can rebase the other's parked change.
+    for (who, base) in [(10, 2), (11, 3)] {
+        login(&mut account, who, now);
+        assert_eq!(account.pending_count(now), Some(0));
+        approve(&mut account, who, base).unwrap();
+        assert_eq!(account.pending_count(now), Some(1));
+        assert!(account.logout().is_some());
+    }
+    login(&mut account, 10, now);
+    let ours = stamp(10, 4);
+    let theirs = stamp(10, 8);
+    let batch = approve(&mut account, 10, 2).unwrap();
+    let wrong = plan(&account, 10, 3, Some(Value::Favorite));
+    let mut committed = false;
+    let merged = wrong.merge(&mut account, ours, theirs, now, &[], |_| {
+        committed = true;
+        Some(id(5))
+    });
+    assert_eq!(account.pending_count(now), Some(1));
+    assert!(!committed);
+    assert!(matches!(merged, Err(PreviewError::InconsistentRecord)));
+    assert_eq!(
+        plan(&account, 10, 3, None).confirm(&account, ours, theirs, now, |_| panic!()),
+        Err(PreviewError::InconsistentRecord)
+    );
+    assert!(matches!(
+        approve(&mut account, 10, 3),
+        Err(PreviewError::InconsistentRecord)
+    ));
+    // An invalid review must not retire the still-valid approval either.
+    let (delivery, reply) = batch
+        .dispatch(&account, ours, theirs, now, |_, ids| ids.to_vec())
+        .unwrap();
+    delivery
+        .acknowledge(&mut account, ours, theirs, now, reply, |ids| ids == [id(7)])
+        .unwrap();
+    assert_eq!(account.pending_count(now), Some(0));
+    assert!(account.logout().is_some());
+    login(&mut account, 11, now);
+    assert_eq!(account.pending_count(now), Some(1));
+}
+
+#[test]
+fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate() {
+    let now = Instant::now();
+    let mut service = Service::default();
+    let start = |client: &mut Account, server: &mut Service, provider, who| {
+        let request = client.begin(Action::Login(provider), now, later(now))?;
+        client.accept_callback(&request, provider, now)?;
+        let response = client.exchange(&request, now, |r| server.reply(r, provider, who, now))?;
+        Ok::<_, Error>((request, response))
+    };
+    let mut offline = Account::for_profile(ProfileMode::Normal, local(), id(4), None);
+    assert!(matches!(
+        start(&mut offline, &mut service, GOOGLE, 10),
+        Err(Error::Disabled)
+    ));
+    assert_eq!(offline.pending_count(now), None);
+    assert_eq!(service.exchanges, 0);
+    assert!(service.saved.is_empty());
+
+    let mut client = profile();
+    let mut sent = Vec::new();
+    let mut send = |client: &mut Account, who| {
+        let local = stamp(who, 4);
+        let remote = stamp(who, 8);
+        let rows = [LocalRow {
+            record: record(Category::Favorite, who, Some(Value::Favorite)),
+            base: None,
+            change: Some(id(7)),
+        }];
+        let lease = client.lease(Authority::Iris(space(who)), now)?;
+        let batch = preview(
+            client,
+            lease,
+            &[Category::Favorite],
+            snapshot(local, &rows),
+            snapshot(remote, &[]),
+            now,
+        )
+        .unwrap()
+        .confirm_pending(client, local, remote, now, EMPTY, &new_change(7))
+        .unwrap();
+        Some(
+            batch
+                .dispatch(client, local, remote, now, |slot, ids| {
+                    sent.push((slot.authority, ids.to_vec()));
+                    ids.to_vec()
+                })
+                .unwrap(),
+        )
+    };
+    assert!(send(&mut client, 10).is_none());
+    let first = client
+        .begin(Action::Login(GOOGLE), now, later(now))
+        .unwrap();
+    service
+        .answer(&mut client, &first, GOOGLE, 10, now)
+        .unwrap();
+    let repo = authorize(&mut client, repository(), now);
+    let media = authorize(&mut client, source(9), now);
+    let (delivery_a, ack_a) = send(&mut client, 10).unwrap();
+    assert_eq!(client.pending_count(now), Some(1));
+    assert!(client.logout().is_some());
+    assert!(!repo.live(now) && !media.live(now));
+    assert_eq!(client.pending_count(now), None);
+
+    // Both exchanges succeed at the mock service with the same email and
+    // opaque credential number. Deliver A's result to B's new attempt first.
+    let (cancelled, late) = start(&mut client, &mut service, GOOGLE, 10).unwrap();
+    assert!(client.logout().is_none());
+    let (current, actual) = start(&mut client, &mut service, GITHUB, 11).unwrap();
+    assert!(!cancelled.live(now));
+    assert_eq!(
+        client.finish_response(&current, late, now, |_| panic!()),
+        Err(Error::Stale)
+    );
+    assert!(current.live(now));
+    assert_eq!(
+        client.finish_response(&current, actual, now, |slot| {
+            assert!(slot.authority == Authority::Iris(space(11)));
+            Err(VaultError::Unavailable)
+        }),
+        Ok(Retention::SessionOnly)
+    );
+    assert_eq!(service.exchanges, 3);
+    assert_eq!(service.saved.len(), 1);
+    assert_eq!(client.pending_count(now), Some(0));
+    assert!(send(&mut client, 10).is_none());
+
+    let source = Authority::External(source(9));
+    let current_source = client.lease(source, now).unwrap();
+    assert!(client.resolve(&media, source, now).is_none());
+    assert!(
+        client
+            .resolve(&current_source, Authority::Iris(space(11)), now)
+            .is_none()
+    );
+    assert!(client.revoke(repository()).is_some());
+    assert!(
+        client
+            .lease(Authority::External(repository()), now)
+            .is_none()
+    );
+    assert!(client.resolve(&current_source, source, now).is_some());
+
+    let (delivery_b, ack_b) = send(&mut client, 11).unwrap();
+    assert!(sent == [10, 11].map(|who| (Authority::Iris(space(who)), vec![id(7)])));
+    assert_eq!(
+        delivery_a.acknowledge(
+            &mut client,
+            stamp(10, 4),
+            stamp(10, 8),
+            now,
+            ack_a,
+            |_| panic!()
+        ),
+        Err(PreviewError::Stale)
+    );
+    assert_eq!(client.pending_count(now), Some(1));
+    delivery_b
+        .acknowledge(&mut client, stamp(11, 4), stamp(11, 8), now, ack_b, |ids| {
+            ids == [id(7)]
+        })
+        .unwrap();
+    assert_eq!(client.pending_count(now), Some(0));
+    assert!(client.logout().is_some());
+    let back = client
+        .begin(Action::Login(GOOGLE), now, later(now))
+        .unwrap();
+    service.answer(&mut client, &back, GOOGLE, 10, now).unwrap();
+    assert_eq!(client.pending_count(now), Some(1));
+    assert!(
+        client
+            .lease(Authority::External(repository()), now)
+            .is_none()
+    );
+}

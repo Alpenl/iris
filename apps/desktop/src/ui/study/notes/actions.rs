@@ -91,6 +91,7 @@ impl Desktop {
                 d.discard = action == Back && d.dirty(cx);
                 if !d.discard && action != Keep {
                     d.destination = None;
+                    d.excerpt = None;
                     d.page = Page::Browse;
                     d.media = current;
                 }
@@ -165,6 +166,19 @@ impl Desktop {
                 let text = draft.text.clone();
                 match d.page {
                     Page::Search if action == Find => Some(Request::List(text)),
+                    Page::Edit(Edit::New(None)) if action == Save && d.excerpt.is_some() => {
+                        if text.trim().is_empty() {
+                            d.show(
+                                a.label("请先输入批注。", "Enter an annotation first."),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        d.excerpt
+                            .clone()
+                            .map(|excerpt| Request::Annotate(excerpt, text))
+                    }
                     Page::Edit(edit) if action == SaveCopy && d.dirty(cx) => {
                         if !d.conflict {
                             return;

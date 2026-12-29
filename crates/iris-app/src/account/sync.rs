@@ -133,6 +133,10 @@ impl Row {
     pub fn key(&self) -> Key {
         self.key
     }
+
+    fn change_key(&self) -> (Key, Option<Id>) {
+        (self.key, self.local.and_then(|row| row.base))
+    }
 }
 
 fn compare(local: Option<LocalRow>, remote: Option<RemoteRow>) -> Result<Decision, PreviewError> {
@@ -339,6 +343,17 @@ impl Preview {
     ) -> Result<(), PreviewError> {
         if self.review(account, now).is_none() || local != self.local || remote != self.remote {
             return Err(PreviewError::Stale);
+        }
+        // Recheck at commit time. Another review may have parked an edit
+        // since this preview was created. A rebase requires a new change ID.
+        if let Some(pending) = account.outbox.pending.get(&local.space) {
+            for row in &self.summary.rows {
+                if let Some(id) = row.local.and_then(|local| local.change)
+                    && pending.get(&id).is_some_and(|old| *old != row.change_key())
+                {
+                    return Err(PreviewError::InconsistentRecord);
+                }
+            }
         }
         Ok(())
     }

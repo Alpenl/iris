@@ -1,0 +1,214 @@
+use super::super::{Action, CHANGED, Desktop, Profile, check_package, input::Local};
+use super::{Bookmark, Chapter, Control};
+use gpui::{Context, Window};
+use iris_plugin_host::runner::ViewerResult;
+use std::rc::Rc;
+
+fn foreground(window: &Window) -> bool {
+    window.is_window_active() && window.is_visible()
+}
+
+impl Desktop {
+    // viewer_action has already matched the exact controls, window, profile,
+    // installation and live grant. Only explicit local actions can retain text.
+    pub(in crate::ui::plugins::viewers) fn viewer_reading_action(
+        &mut self,
+        control: Control,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Control::*;
+        let Some(picker) = &mut self.viewer_picker else {
+            return;
+        };
+        if !foreground(window) || picker.reading.busy {
+            return;
+        }
+        let a = self.appearance;
+        match control {
+            Start | Full | Previous | Next | Smaller | Larger => {
+                let focus = if picker.document.is_focused(window) {
+                    Action::Back
+                } else {
+                    Action::Read(control)
+                };
+                picker.reading.turn(control);
+                picker.mount(focus, window, cx);
+                return;
+            }
+            Forget => {
+                if self
+                    .viewer_bookmark
+                    .as_ref()
+                    .is_some_and(|b| b.owned(picker.target.profile))
+                {
+                    self.viewer_bookmark = None;
+                    picker.reading.remembered = false;
+                    picker.reading.status =
+                        Some(a.label("已清除本窗口的书签。", "Window bookmark cleared."));
+                    picker.mount(Action::Back, window, cx);
+                }
+                return;
+            }
+            Remember | Locate | Annotate => {}
+        }
+        let Some(list) = picker.candidates.as_ref() else {
+            return;
+        };
+        let (Some(local), Some(installation), Ok(stop)) = (
+            list.selection.local(),
+            list.current(self.plugin_center.read(cx), picker.target.profile),
+            list.selection.input.token().child(),
+        ) else {
+            picker.stop(CHANGED, window, cx);
+            return;
+        };
+        picker.reading.busy = true;
+        picker.reading.status = Some(a.label("正在核对本地原件…", "Checking the local original…"));
+        picker.mount(Action::Back, window, cx);
+        let controls = picker.controls.clone();
+        // A background verification may finish after blur and activation.
+        // Remember both events so returning cannot revive the old click.
+        let active = stop.clone();
+        let visible = stop.clone();
+        let watches = [
+            cx.observe_window_activation(window, move |_, w, _| {
+                if !w.is_window_active() {
+                    active.cancel();
+                }
+            }),
+            cx.observe_window_visibility(window, move |_, v, _, _| {
+                if !v.is_visible() {
+                    visible.cancel();
+                }
+            }),
+        ];
+        let guard = stop.clone();
+        let job = cx.background_executor().spawn(async move {
+            check_package(installation, Some(local.clone()), &guard)?;
+            Ok::<_, &'static str>(local)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let _watches = watches;
+            let checked = job.await;
+            let _ = weak.update_in(cx, |host, window, cx| {
+                let Some(picker) = host.viewer_picker.as_ref().filter(|picker| {
+                    picker.reading.busy && Rc::ptr_eq(&controls, &picker.controls)
+                }) else {
+                    return;
+                };
+                let current =
+                    !stop.is_cancelled() && foreground(window) && host.viewer_current(picker, cx);
+                let Some(picker) = &mut host.viewer_picker else {
+                    return;
+                };
+                let Some(local) = checked.ok().filter(|_| current) else {
+                    picker.stop(CHANGED, window, cx);
+                    return;
+                };
+                if !host.apply_reading(control, local, window, cx)
+                    && let Some(picker) = &mut host.viewer_picker
+                {
+                    picker.stop(CHANGED, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_reading(
+        &mut self,
+        control: Control,
+        local: Local,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(picker) = &mut self.viewer_picker else {
+            return false;
+        };
+        let profile = picker.target.profile;
+        let Some(list) = picker.candidates.as_ref() else {
+            return false;
+        };
+        let Some((_, package, _)) = list.current(self.plugin_center.read(cx), profile) else {
+            return false;
+        };
+        let Some(ViewerResult::Display {
+            title,
+            text,
+            locator,
+            ..
+        }) = picker
+            .active
+            .as_ref()
+            .and_then(|active| active.page.as_ref())
+        else {
+            return false;
+        };
+        let chapter = Chapter {
+            profile,
+            revision: local.revision(),
+            package: package.sha256(),
+            locator: locator.clone(),
+        };
+        let a = self.appearance;
+        picker.reading.busy = false;
+        let sections = &picker.reading.sections;
+        match control {
+            Control::Remember => {
+                let Some(mark) = Bookmark::new(chapter, sections, text) else {
+                    return false;
+                };
+                self.viewer_bookmark = Some(mark);
+                picker.reading.remembered = true;
+                picker.reading.status = Some(a.label(
+                    "已记住本段原文。关闭窗口将清除书签。",
+                    "Passage bookmarked. Closing this window clears it.",
+                ));
+            }
+            Control::Locate => {
+                let Some(mark) = self.viewer_bookmark.as_ref() else {
+                    return false;
+                };
+                picker.reading.restore(a, mark, &chapter, text);
+            }
+            Control::Annotate => {
+                let Some(at) = sections.index() else {
+                    return false;
+                };
+                let Some(quote) = sections.selected(text) else {
+                    return false;
+                };
+                let excerpt = format!(
+                    "{} {} · {} · {} {} / {}\n{}\n\n{}",
+                    package.id(),
+                    package.version(),
+                    locator,
+                    a.label("段落", "Passage"),
+                    at + 1,
+                    sections.count(),
+                    title,
+                    quote,
+                );
+                self.open_reading_note(profile, excerpt, window, cx);
+                return true;
+            }
+            _ => return false,
+        }
+        picker.mount(Action::Back, window, cx);
+        true
+    }
+
+    fn open_reading_note(
+        &mut self,
+        profile: Profile,
+        excerpt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prior = self.viewer_picker.as_ref().and_then(|p| p.prior.upgrade());
+        self.release_viewer(cx);
+        window.focus(prior.as_ref().unwrap_or(&self.focus), cx);
+        self.begin_viewer_annotation(profile, excerpt, window, cx);
+    }
+}

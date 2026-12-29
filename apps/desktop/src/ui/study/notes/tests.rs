@@ -9,6 +9,79 @@ fn call(db: &mut Database<'_>, request: Request) -> Result<Reply, DbError> {
 }
 
 #[test]
+fn explicit_viewer_annotation_survives_restart_and_exports_guest_markup_as_literal_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let owner = (db.profile_id(), db.session_id());
+    let image = format!("![帧](attachment:{})", "e".repeat(64));
+    let quote =
+        format!("test.viewer 0.0.1 · chapter-1 · 段落 3 / 4\n标题\n\n{image}\r[跳转](#t=1)");
+    let request = || Request::Annotate(quote.clone(), "本段批注".into());
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        source::run(&mut db, owner, &cancelled, request()),
+        Err(DbError::Stale)
+    ));
+    assert!(matches!(
+        source::run(
+            &mut db,
+            (owner.0, owner.1.wrapping_add(1)),
+            &CancelToken::new(),
+            request()
+        ),
+        Err(DbError::Stale)
+    ));
+    for (excerpt, input) in [
+        ("".to_owned(), "批注"),
+        ("越权\u{202e}".to_owned(), "批注"),
+        ("a".repeat(4097), "批注"),
+        ("所选段落".to_owned(), " "),
+        ("所选段落".to_owned(), "两\n行"),
+    ] {
+        assert!(matches!(
+            call(&mut db, Request::Annotate(excerpt, input.into())),
+            Err(DbError::Invalid)
+        ));
+    }
+    assert!(db.search_notes("").unwrap().matches.is_empty());
+    assert!(db.drafts().unwrap().open.is_empty());
+    let Reply::Saved(saved) = call(&mut db, request()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(saved.target, NoteTarget::General);
+    assert!(
+        saved
+            .body()
+            .contains(&format!("    {image}\n    [跳转](#t=1)"))
+    );
+    assert!(saved.body().ends_with("本段批注"));
+    let expected = saved.body().to_owned();
+    drop(db);
+    drop(profile);
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let Reply::Loaded(found) = call(&mut db, Request::List("本段批注".into())).unwrap() else {
+        panic!()
+    };
+    let note = found.document.unwrap();
+    assert_eq!(note.body(), expected);
+    let zip = root.join("annotation.zip");
+    let export = Request::Export(note.selection, destination(zip.clone()).unwrap());
+    assert!(matches!(call(&mut db, export), Ok(Reply::Exported(0))));
+    let archive = fs::read(zip).unwrap();
+    for item in ["original.md", "note.md", "note.json", &expected] {
+        assert!(
+            archive
+                .windows(item.len())
+                .any(|bytes| bytes == item.as_bytes())
+        );
+    }
+}
+
+#[test]
 fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();

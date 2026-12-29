@@ -263,7 +263,7 @@ impl ReleaseVerifier for Guard<'_> {
     }
 }
 
-fn grouped(value: &str) -> String {
+pub(super) fn grouped(value: &str) -> String {
     value
         .as_bytes()
         .chunks(16)
@@ -274,7 +274,7 @@ fn grouped(value: &str) -> String {
 
 /// Show the exact UTC second, with no dependence on a profile's locale or
 /// system time zone. The supported calendar range also bounds the year loop.
-fn utc(time: SystemTime) -> String {
+pub(super) fn utc(time: SystemTime) -> String {
     let Ok(elapsed) = time.duration_since(UNIX_EPOCH) else {
         return "1970 年以前".into();
     };

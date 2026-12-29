@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod hls;
 mod http;
+mod related;
 
 use std::{
     ops::Range,

@@ -10,11 +10,14 @@ use std::{
     time::Instant,
 };
 
+// Only the stable record key and its original remote base are retained.
+type PendingEdits = BTreeMap<Id, (Key, Option<Id>)>;
+
 /// The Account is bound to one profile, channel and device for its lifetime.
 /// Each service/account/space keeps its own outstanding changes after logout.
 #[derive(Default)]
 pub(in crate::account) struct Outbox {
-    pub(super) pending: BTreeMap<Space, BTreeMap<Id, Key>>,
+    pub(super) pending: BTreeMap<Space, PendingEdits>,
     pub(super) latest: BTreeMap<Space, Id>,
     pub(super) scope: Arc<()>,
     approval: Arc<()>,
@@ -122,13 +125,7 @@ impl Preview {
         }
         let ids = quota.eligible(&offered, costs)?;
         let pending = outbox.pending.entry(local.space).or_default();
-        if offered
-            .iter()
-            .any(|(id, row)| pending.get(id).is_some_and(|old| *old != row.key()))
-        {
-            return Err(PreviewError::InconsistentRecord);
-        }
-        pending.extend(offered.into_iter().map(|(id, row)| (id, row.key())));
+        pending.extend(offered.into_iter().map(|(id, row)| (id, row.change_key())));
         if ids.is_empty() {
             return Err(PreviewError::OverQuota);
         }

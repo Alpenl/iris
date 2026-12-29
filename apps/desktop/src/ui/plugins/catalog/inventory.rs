@@ -1,5 +1,7 @@
 //! Only an independently checked package can supply an installed declaration.
 //! The profile writer opens its store. ZIP inspection runs on a background worker.
+mod bundled;
+
 use super::{Grant, Item, PluginCenter, Status, Tag, Target};
 use crate::ui::workspaces::Surface;
 use iris_base::rt::CancelToken;

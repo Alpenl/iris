@@ -1,5 +1,6 @@
 //! Native package review and removal. Only an explicitly isolated dev profile
 //! can enter the fixture branch. Neither file picker imports a trust root.
+pub(super) mod bundled;
 #[cfg(feature = "devtools")]
 mod installation;
 mod package;
@@ -10,7 +11,7 @@ use gpui::{Context, EntityId, PathPromptOptions, Window};
 use iris_app::Phase;
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{
-    catalog::LocalTrust,
+    catalog::{CatalogError, LocalTrust, bundled::Bundled},
     install::{InstallError, InstallStore},
 };
 use package::Management;
@@ -123,6 +124,7 @@ pub(super) struct Confirmation {
 }
 
 enum Finished {
+    Bundled(Result<Bundled, CatalogError>),
     Reviewed(Review),
     Applied(&'static str),
     Cancelled,
@@ -208,6 +210,7 @@ impl Desktop {
             return Err(STALE);
         }
         let management = match action {
+            Action::InspectBundled => return self.inspect_bundled(target, window, cx),
             Action::ReviewPackage => return self.pick_offline(target, store, trust, window, cx),
             Action::ReviewPin => Management::Pin,
             Action::ReviewUninstall => Management::Uninstall,
@@ -423,6 +426,7 @@ impl Desktop {
                 self.offline_list(message, window, cx);
                 self.read_plugins(false, Some(message), window, cx);
             }
+            Ok(Finished::Bundled(result)) => self.show_bundled(result, window, cx),
             Ok(Finished::Reviewed(review)) => self.show_offline(target, review, window, cx),
         }
     }

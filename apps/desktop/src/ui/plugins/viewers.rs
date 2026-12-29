@@ -3,6 +3,8 @@
 mod execution;
 mod input;
 mod presentation;
+mod reading;
+pub(in crate::ui) use reading::Bookmark;
 #[cfg(test)]
 pub(in crate::ui::plugins) mod tests;
 
@@ -109,6 +111,7 @@ enum Action {
     Open,
     PreviousPage,
     NextPage,
+    Read(reading::Control),
 }
 
 pub(in crate::ui) struct Picker {
@@ -118,6 +121,7 @@ pub(in crate::ui) struct Picker {
     cancel: CancelToken,
     candidates: Option<Candidates>,
     active: Option<execution::Active>,
+    reading: reading::State,
     withdrawal: Option<Task<()>>,
     notice: &'static str,
     controls: Rc<Vec<(Action, FocusHandle)>>,
@@ -136,6 +140,7 @@ impl Drop for Picker {
 impl Picker {
     fn stop(&mut self, reason: &'static str, window: &mut Window, cx: &mut Context<Desktop>) {
         self.cancel.cancel();
+        self.reading.load("");
         self.release_activation(cx);
         self.withdrawal = None;
         self.candidates = None;
@@ -283,6 +288,7 @@ impl Desktop {
             cancel: cancel.clone(),
             candidates: None,
             active: None,
+            reading: reading::State::new(self.viewer_bookmark.as_ref(), target.profile),
             withdrawal: None,
             notice: "正在核对所选文件和本机安装记录…",
             controls: Rc::default(),
@@ -395,6 +401,10 @@ impl Desktop {
         };
         if !current {
             picker.stop(CHANGED, window, cx);
+            return;
+        }
+        if let Action::Read(control) = action {
+            self.viewer_reading_action(control, window, cx);
             return;
         }
         if matches!(

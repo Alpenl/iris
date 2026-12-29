@@ -3,6 +3,9 @@
 use crate::{startup::Mode, ui::account::local_status};
 use iris_app::diagnostics::{Channel, Diagnostics, Fault, LocalPreview, Status};
 
+#[cfg(test)]
+mod replay;
+
 pub(super) fn inspect(
     mode: Mode,
     diagnostics: &Diagnostics,

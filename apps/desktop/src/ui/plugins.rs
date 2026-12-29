@@ -67,6 +67,8 @@ enum Action {
     #[cfg(feature = "devtools")]
     RevokeInstall,
     ReviewPackage,
+    InspectBundled,
+    BundleDetails(usize),
     ReviewUninstall,
     ReviewRevocation,
     ReviewPin,
@@ -80,11 +82,16 @@ enum Action {
     Change(Change),
 }
 
+enum Readout {
+    Notification(String, bool),
+    Bundled(Vec<String>),
+}
+
 struct Page {
     snapshot: Snapshot,
     review: Option<activation::Review>,
     run: Option<learning::Review>,
-    notification: Option<(String, bool)>,
+    readout: Option<Readout>,
     handles: Vec<(Action, FocusHandle)>,
     list: ScrollHandle,
     permissions: ScrollHandle,
@@ -120,6 +127,7 @@ impl Page {
         let fixture = false;
         if offline::ordinary(fixture, &snapshot) {
             add(Action::ReviewPackage);
+            add(Action::InspectBundled);
             if snapshot.current().is_some() {
                 add(Action::ReviewPin);
                 add(Action::ReviewUninstall);
@@ -160,7 +168,7 @@ impl Page {
             snapshot,
             review: None,
             run: None,
-            notification: None,
+            readout: None,
             handles,
             list: ScrollHandle::new(),
             permissions: ScrollHandle::new(),
@@ -185,7 +193,7 @@ impl Page {
             snapshot,
             review: Some(review),
             run: None,
-            notification: None,
+            readout: None,
             handles,
             list: ScrollHandle::new(),
             permissions: ScrollHandle::new(),
@@ -197,7 +205,7 @@ impl Page {
         if self.has(Action::ApproveInstall) {
             return true;
         }
-        self.review.is_some() || self.run.is_some() || self.notification.is_some()
+        self.review.is_some() || self.run.is_some() || self.readout.is_some()
     }
 
     fn has(&self, action: Action) -> bool {
@@ -235,7 +243,7 @@ impl Page {
         Self::run_page(
             snapshot,
             None,
-            Some((label, running)),
+            Some(Readout::Notification(label, running)),
             vec![Action::Refresh, Action::Close],
             cx,
         )
@@ -244,7 +252,7 @@ impl Page {
     fn run_page(
         snapshot: Snapshot,
         run: Option<learning::Review>,
-        notification: Option<(String, bool)>,
+        readout: Option<Readout>,
         actions: Vec<Action>,
         cx: &Context<Desktop>,
     ) -> Rc<Self> {
@@ -252,7 +260,7 @@ impl Page {
             snapshot,
             review: None,
             run,
-            notification,
+            readout,
             handles: actions
                 .into_iter()
                 .map(|a| (a, cx.focus_handle()))
@@ -273,6 +281,9 @@ impl Page {
     }
 
     fn focus(&self, action: Action, window: &mut Window, cx: &mut Context<Desktop>) {
+        if let Action::BundleDetails(row) = action {
+            self.list.scroll_to_item(row);
+        }
         if let Action::Select(row) = action {
             self.list.scroll_to_item(row % PAGE_SIZE);
         }
@@ -363,7 +374,9 @@ impl Desktop {
         {
             return;
         }
-        if matches!(action, Action::Close | Action::Refresh) && page.notification.is_some() {
+        if matches!(action, Action::Close | Action::Refresh)
+            && matches!(page.readout, Some(Readout::Notification(..)))
+        {
             self.cancel_preview_run(cx);
         }
         if action == Action::Close {
@@ -393,8 +406,11 @@ impl Desktop {
             focus = Action::Refresh;
         } else {
             match action {
-                Action::Close | Action::Permissions => return,
+                Action::Close | Action::Permissions | Action::BundleDetails(_) => return,
                 Action::Refresh => {
+                    if matches!(page.readout, Some(Readout::Bundled(_))) {
+                        focus = Action::InspectBundled;
+                    }
                     if directory.take().is_some() {
                         filters = Filters::default();
                         preferred = None;
@@ -413,6 +429,7 @@ impl Desktop {
                     focus = Action::Refresh;
                 }
                 Action::ReviewPackage
+                | Action::InspectBundled
                 | Action::ReviewUninstall
                 | Action::ReviewRevocation
                 | Action::ReviewPin

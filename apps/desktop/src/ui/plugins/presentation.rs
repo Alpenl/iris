@@ -1,8 +1,8 @@
 //! Every control uses the player's command button and a handle owned by one
 //! page. Permission labels are host copy, never text supplied by a plugin.
 use super::{
-    ACCENT, Action, Change, Desktop, Grant, HOVER, LINE, PAGE_SIZE, Page, Panel, SECONDARY, Status,
-    TEXT, command_button, profile,
+    ACCENT, Action, Change, Desktop, Grant, HOVER, LINE, PAGE_SIZE, Page, Panel, Readout,
+    SECONDARY, Status, TEXT, command_button, offline, profile,
 };
 use gpui::{Context, Div, Role, Stateful, Window, div, prelude::*, px, relative, rgb, rgba};
 use iris_plugin_host::Capability;
@@ -487,7 +487,9 @@ impl Desktop {
         let width = (f32::from(size.width) - 20.).clamp(280., 680.);
         let height = (f32::from(size.height) - 174.).clamp(86., 248.);
         let height = if page.has(Action::ReviewPackage) {
-            let controls = if width < 404. && data.current().is_some() {
+            let controls = if width < 318. && data.current().is_some() {
+                111.
+            } else if width < 520. && data.current().is_some() {
                 75.
             } else {
                 39.
@@ -507,9 +509,12 @@ impl Desktop {
         } else {
             "本地目录"
         };
-        let title = if live && page.notification.is_some() && self.waiting_for_comparison() {
+        let notification = matches!(page.readout, Some(Readout::Notification(..)));
+        let title = if live && matches!(page.readout, Some(Readout::Bundled(_))) {
+            "随附包核验"
+        } else if live && notification && self.waiting_for_comparison() {
             "照片比较 · Compare photos"
-        } else if live && page.notification.is_some() {
+        } else if live && notification {
             "插件通知预览"
         } else if live && page.run.is_some() {
             "本窗功能和权限"
@@ -527,7 +532,9 @@ impl Desktop {
         } else {
             title
         };
-        let (refresh, refresh_name) = if live && let Some((_, running)) = &page.notification {
+        let (refresh, refresh_name) = if live && matches!(page.readout, Some(Readout::Bundled(_))) {
+            ("返回", "返回插件列表")
+        } else if live && let Some(Readout::Notification(_, running)) = &page.readout {
             if *running {
                 ("取消", "取消执行并返回插件列表")
             } else {
@@ -611,7 +618,9 @@ impl Desktop {
             dialog = dialog.child(review_panel(page, review, height, cx));
         } else if let Some(run) = &page.run {
             dialog = dialog.child(run_review(page, run, height, cx));
-        } else if let Some((text, _)) = &page.notification {
+        } else if let Some(Readout::Bundled(details)) = &page.readout {
+            dialog = dialog.child(offline::bundled::report(page, details, height));
+        } else if let Some(Readout::Notification(text, _)) = &page.readout {
             dialog = dialog.child(
                 status("plugins-notification", text.clone())
                     .max_h(px(height))
@@ -655,6 +664,16 @@ impl Desktop {
                         cx,
                     )
                     .child("安装离线包…"),
+                );
+                row = row.child(
+                    button(
+                        page,
+                        Action::InspectBundled,
+                        "plugins-bundle-inspect",
+                        "核验随附包，查看来源和权限状态，不安装或运行插件",
+                        cx,
+                    )
+                    .child("核验随附包"),
                 );
                 if let Some(item) = data.current() {
                     for (action, id, label) in [

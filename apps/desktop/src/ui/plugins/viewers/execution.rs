@@ -164,6 +164,7 @@ impl Picker {
             return Err(CHANGED);
         }
         self.release_activation(cx);
+        self.reading.load("");
         let list = self.candidates.as_ref().ok_or(CHANGED)?;
         let (lease, pending) = center.update(cx, |center, cx| {
             let started = list.start(center, self.target.profile, locator);
@@ -193,9 +194,13 @@ impl Picker {
                 ready,
             )
         })?;
-        if !matches!(page, ViewerResult::Display { .. }) || page.validate().is_err() {
+        let ViewerResult::Display { text, .. } = &page else {
+            return Err(FAILED);
+        };
+        if page.validate().is_err() {
             return Err(FAILED);
         }
+        self.reading.load(text);
         active.page = Some(page);
         Ok(())
     }

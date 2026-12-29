@@ -2,7 +2,10 @@
 //! for imported Markdown with no matching media or installed extension.
 use super::super::{AppendTarget, NoteTarget, Target, work};
 use super::lines;
-use iris_base::{rt::CancelToken, text::has_control_or_bidi};
+use iris_base::{
+    rt::CancelToken,
+    text::{has_control_or_bidi, has_disallowed_multiline_char},
+};
 use iris_data::{
     annotations::{Draft, Note, NoteId},
     db::{Database, DbError},
@@ -148,6 +151,7 @@ pub(super) enum Request {
     List(String),
     Select(usize, Key),
     Write(Edit, String),
+    Annotate(String, String),
     SaveCopy(Edit, String, Arc<Note>),
     Export(Selection, super::Destination),
 }
@@ -197,6 +201,38 @@ fn editor(db: &Database<'_>, selection: Selection) -> Result<Draft> {
     }
 }
 
+pub(super) fn valid_excerpt(excerpt: &str) -> bool {
+    excerpt.len() <= 4096 && !excerpt.trim().is_empty() && !has_disallowed_multiline_char(excerpt)
+}
+
+fn validate_line(text: &str) -> Result<()> {
+    if text.chars().count() > 4000
+        || has_control_or_bidi(text)
+        || text.contains(['\u{2028}', '\u{2029}'])
+    {
+        return Err(DbError::Invalid);
+    }
+    Ok(())
+}
+
+// The viewer supplies literal text, never Markdown. Indent every line so
+// even attachment and time-link syntax cannot create active references.
+fn annotated_text(excerpt: &str, annotation: &str) -> Result<String> {
+    validate_line(annotation)?;
+    if !valid_excerpt(excerpt) || annotation.trim().is_empty() {
+        return Err(DbError::Invalid);
+    }
+    let mut text = String::new();
+    for line in excerpt.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        text.push_str("    ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push('\n');
+    text.push_str(annotation);
+    Ok(text)
+}
+
 fn save(
     db: &mut Database<'_>,
     edit: Edit,
@@ -204,12 +240,7 @@ fn save(
     original: Option<&Note>,
     stop: &CancelToken,
 ) -> Result<Document> {
-    if text.chars().count() > 4000
-        || has_control_or_bidi(&text)
-        || text.contains(['\u{2028}', '\u{2029}'])
-    {
-        return Err(DbError::Invalid);
-    }
+    validate_line(&text)?;
     let mut draft = match (edit, original) {
         (Edit::Append(to) | Edit::Line(to, _), Some(note))
             if to.key == Key::Saved(note.id()) && to.revision == note.revision() =>
@@ -277,6 +308,13 @@ pub(super) fn run(
         Request::List(query) => History::load(db, query.trim(), stop).map(Reply::Loaded),
         Request::Select(index, key) => Ok(Reply::Selected(index, Document::read(db, key)?)),
         Request::Write(edit, text) => save(db, edit, text, None, stop).map(Reply::Saved),
+        Request::Annotate(excerpt, annotation) => {
+            let body = annotated_text(&excerpt, &annotation)?;
+            let mut draft = Draft::new(db, NoteTarget::General)?;
+            draft.markdown = body;
+            check(stop)?;
+            Ok(Reply::Saved(Document::saved(draft.save(db)?)))
+        }
         Request::SaveCopy(edit, text, original) => {
             save(db, edit, text, Some(&original), stop).map(Reply::Saved)
         }

@@ -156,14 +156,10 @@ impl Preview {
         for row in &self.summary.rows {
             let next = row.merged(decisions.remove(&row.key()), &mut used)?;
             if let Some(id) = row.local.and_then(|r| r.change)
-                && let Some(key) = pending.and_then(|p| p.get(&id))
+                && next.local.change != Some(id)
+                && pending.is_some_and(|p| p.contains_key(&id))
             {
-                if *key != row.key() {
-                    return Err(PreviewError::InconsistentRecord);
-                }
-                if next.local.change != Some(id) {
-                    resolved.push(id);
-                }
+                resolved.push(id);
             }
             rows.push(next);
         }

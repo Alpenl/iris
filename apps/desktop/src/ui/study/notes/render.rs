@@ -47,6 +47,9 @@ impl Notes {
             Page::Search => a.label("搜索已保存笔记的正文", "Search saved note text"),
             Page::Picking(_) | Page::Confirm(_) => a.label("导出所选笔记", "Export selected note"),
             Page::Lines(_) => a.label("选择要编辑的行", "Select a line to edit"),
+            Page::Edit(Edit::New(None)) if self.excerpt.is_some() => {
+                a.label("为所选段落添加批注", "Annotate selected passage")
+            }
             Page::Edit(Edit::New(None)) => a.label("新建通用笔记", "New general note"),
             Page::Edit(Edit::New(Some(_))) => {
                 a.label("为当前媒体新建笔记", "New note for current media")
@@ -102,7 +105,15 @@ impl Notes {
             .text_color(rgb(p.text))
             .text_size(px(a.metrics().text))
             .child(div().text_size(px(a.metrics().text + 4.)).child(title));
-        if self.preview() && self.page == Page::Interrupted {
+        if self.preview()
+            && let Some(excerpt) = &self.excerpt
+        {
+            card = card.child(self.body(
+                "notes-viewer-excerpt",
+                a.label("所选原文", "Selected excerpt").into(),
+                excerpt.clone(),
+            ));
+        } else if self.preview() && self.page == Page::Interrupted {
             let body = self.field.read(cx).draft.text.clone();
             card = card.child(self.body("notes-retained", title.into(), body));
         } else if self.preview()

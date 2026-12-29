@@ -1,6 +1,8 @@
 //! Synthetic content, isolated signed fixtures and a single selected file.
 //! No new format or external service is part of the exercise.
 mod sample;
+#[cfg(feature = "devtools")]
+mod webdav;
 
 use super::*;
 use iris_app::resources::{ReadError, ResourceId};
@@ -24,6 +26,7 @@ pub(in crate::ui::plugins) fn exercise_viewer(
     key: (u64, u64),
     root: &Path,
 ) {
+    webdav::exercise(center, key);
     let path = root.join("untitled");
     fs::write(&path, b"first\nsecond").unwrap();
     let view = center.reserve_viewer(key).unwrap();

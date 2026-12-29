@@ -400,6 +400,52 @@ mod tests {
     }
 
     #[test]
+    fn disabled_counters_are_destroyed_before_another_opt_in_or_window_drop() {
+        // preview() hides disabled channels. Checking only the next opt-in
+        // would miss an implementation that kept the old batch until then.
+        for revoked in [Usage, Errors] {
+            for unavailable in [false, true] {
+                let mut d = configured(Scope::Normal);
+                for channel in [Usage, Errors] {
+                    d.set_consent(channel, true);
+                }
+                sample(&mut d);
+                let previous_usage = Arc::downgrade(&d.usage);
+                let previous_errors = Arc::downgrade(&d.errors);
+                let local = d.preview_local(|_| {}).unwrap();
+                if unavailable {
+                    d.set_available(revoked, false);
+                } else {
+                    d.set_consent(revoked, false);
+                }
+                assert_eq!(d.usage.is_empty(), revoked == Usage);
+                assert_eq!(d.errors.is_empty(), revoked == Errors);
+                assert_eq!(previous_usage.strong_count(), usize::from(revoked != Usage));
+                assert_eq!(
+                    previous_errors.strong_count(),
+                    usize::from(revoked != Errors)
+                );
+                assert!(d.current_local(&local));
+                sample(&mut d);
+                assert_eq!(
+                    d.usage.get(&Metric::Open).copied(),
+                    (revoked != Usage).then_some(2)
+                );
+                assert_eq!(
+                    d.errors.get(&Fault::Decoder).copied(),
+                    (revoked != Errors).then_some(2)
+                );
+                let pending = d.preview_local(|_| {}).unwrap();
+                d.close();
+                assert!(!pending.live());
+                assert!(d.usage.is_empty() && d.errors.is_empty() && d.local.is_empty());
+                sample(&mut d);
+                assert!(d.usage.is_empty() && d.errors.is_empty() && d.local.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn all_four_device_choices_are_independent_in_every_scope() {
         for scope in [Scope::Normal, Scope::Safe, Scope::Private] {
             for usage in [true, false] {

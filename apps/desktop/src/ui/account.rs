@@ -180,11 +180,14 @@ mod tests {
         let d = Diagnostics::new(Scope::Normal);
         let zh = notice(Mode::Normal, false, &d);
         let en = notice(Mode::Normal, true, &d);
+        // The separate diagnostics line also says "unavailable". It must
+        // not satisfy the sign-in, repository and sync availability check.
+        let zh = zh.lines().next().unwrap();
+        let en = en.lines().next().unwrap();
         for text in [
             "访客",
             "本地文件",
-            "私库授权",
-            "尚未启用",
+            "Google、GitHub 登录、私库授权和云同步尚未启用",
             "插件中心",
             "确认后的匿名只读",
         ] {
@@ -193,8 +196,7 @@ mod tests {
         for text in [
             "Guest",
             "local files",
-            "private repository",
-            "unavailable",
+            "Google and GitHub sign-in, private repository access and sync are unavailable",
             "Plugin center",
             "read-only after confirmation",
         ] {

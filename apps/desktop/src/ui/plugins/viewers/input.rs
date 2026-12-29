@@ -40,6 +40,10 @@ pub(super) struct Local {
 }
 
 impl Local {
+    pub(super) fn revision(&self) -> FileStamp {
+        self.stamp
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         if startup::resolve_local(&self.path).as_deref() != Some(self.path.as_path()) {
             return Err(CHANGED);

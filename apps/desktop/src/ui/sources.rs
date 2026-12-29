@@ -8,6 +8,10 @@ mod render;
 mod save;
 mod session;
 
+#[cfg(all(test, feature = "devtools"))]
+#[path = "../../../../tests/probes/webdav_viewer/source.rs"]
+pub(super) mod viewer_probe;
+
 use super::{
     Desktop,
     input::{Purpose, SingleLine},

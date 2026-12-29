@@ -1,7 +1,10 @@
 //! Rebuild native controls for each new target. Retained accessibility
 //! actions cannot select a different plugin after navigation.
-use super::{Action, CHANGED, Desktop, Picker};
-use crate::ui::{ACCENT, HOVER, LINE, TEXT, kit::command_button};
+use super::{Action, CHANGED, Desktop, Picker, reading::Control};
+use crate::ui::{
+    ACCENT, HOVER, LINE, TEXT,
+    kit::{Appearance, command_button},
+};
 use gpui::{
     Context, Div, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*, px, rgb, rgba,
 };
@@ -13,7 +16,7 @@ use iris_plugin_host::{
 use std::rc::Rc;
 
 impl Action {
-    fn label(self, active: bool) -> (&'static str, &'static str) {
+    fn label(self, active: bool, a: Appearance, remembered: bool) -> (&'static str, &'static str) {
         match self {
             Self::Back if active => ("viewer-return", "撤销并返回"),
             Self::Back => ("viewer-return", "返回原列表"),
@@ -23,6 +26,7 @@ impl Action {
             Self::Open => ("viewer-open", "允许读取此文件并打开"),
             Self::PreviousPage => ("viewer-page-previous", "允许读取上一页"),
             Self::NextPage => ("viewer-page-next", "允许读取下一页"),
+            Self::Read(control) => control.label(a, remembered),
         }
     }
 }
@@ -37,12 +41,19 @@ impl Picker {
     pub(super) fn mount(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Desktop>) {
         let mut actions = vec![Action::Back];
         if let Some(active) = &self.active {
-            if let Some(page) = active.page.as_ref() {
+            if let Some(page) = active.page.as_ref()
+                && !self.reading.busy
+            {
                 actions.extend(
                     [Action::PreviousPage, Action::NextPage]
                         .into_iter()
                         .filter(|action| action.locator(Some(page)).is_ok()),
                 );
+                let local = self
+                    .candidates
+                    .as_ref()
+                    .is_some_and(|list| list.selection.local().is_some());
+                self.reading.actions(&mut actions, local);
             }
         } else if let Some(list) = &self.candidates
             && !list.checking
@@ -69,7 +80,7 @@ impl Picker {
             .find(|(a, _)| *a == focus)
             .unwrap_or(&self.controls[0]);
         window.focus(
-            if self.showing_page() {
+            if self.showing_page() && !(matches!(focus, Action::Read(_)) && selected.0 == focus) {
                 &self.document
             } else {
                 &selected.1
@@ -98,7 +109,10 @@ impl Picker {
             return active
                 .page
                 .as_ref()
-                .and_then(|page| page_text(selected.id(), selected.version(), page))
+                .and_then(|page| {
+                    self.reading
+                        .visible(selected.id(), selected.version(), page, host.appearance)
+                })
                 .unwrap_or_else(|| "正在核验所选文件并请求本页内容…".to_owned());
         }
         let surface = match offer.surface() {
@@ -203,6 +217,17 @@ impl Desktop {
                 };
                 self.viewer_action(&controls, action, window, cx);
             }
+            key @ ("left" | "right") if picker.document.is_focused(window) => {
+                let action = Action::Read(if key == "left" {
+                    Control::Previous
+                } else {
+                    Control::Next
+                });
+                if !controls.iter().any(|(a, _)| *a == action) {
+                    return;
+                }
+                self.viewer_action(&controls, action, window, cx);
+            }
             key @ ("up" | "down" | "pageup" | "pagedown" | "home" | "end") => {
                 let mut offset = picker.scroll.offset();
                 match key {
@@ -236,7 +261,11 @@ impl Desktop {
         let mut row = div().flex().flex_wrap().gap(px(6.));
         for &(action, ref focus) in picker.controls.iter() {
             let controls = picker.controls.clone();
-            let (id, label) = action.label(picker.active.is_some());
+            let (id, label) = action.label(
+                picker.active.is_some(),
+                self.appearance,
+                picker.reading.remembered,
+            );
             row = row.child(
                 command_button(id, label, focus, cx, move |host, window, cx| {
                     host.viewer_action(&controls, action, window, cx);
@@ -253,7 +282,7 @@ impl Desktop {
         }
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 20.).clamp(260., 720.);
-        let height = (f32::from(size.height) - 180.).clamp(64., 600.);
+        let height = (f32::from(size.height) - if document { 280. } else { 180. }).clamp(64., 600.);
         let dialog = div()
             .id(&picker.controls[0].1)
             .role(Role::Dialog)
@@ -261,6 +290,8 @@ impl Desktop {
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
             .aria_label(heading)
             .w(px(width))
+            .max_h(px((f32::from(size.height) - 16.).max(80.)))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .p(px(16.))
@@ -275,7 +306,8 @@ impl Desktop {
                     .id("viewer-summary")
                     .accessibility_id("viewer-summary")
                     .when(document, |body| {
-                        body.track_focus(&picker.document)
+                        body.when_some(picker.reading.size(), |b, size| b.text_size(px(size)))
+                            .track_focus(&picker.document)
                             .role(Role::Document)
                             .aria_label("查看器正文")
                             .aria_value(text.clone())
@@ -291,6 +323,19 @@ impl Desktop {
                     .overflow_y_scroll()
                     .track_scroll(&picker.scroll)
                     .child(text),
+            )
+            .when_some(
+                picker.reading.status.filter(|_| document),
+                |card, message| {
+                    card.child(
+                        div()
+                            .id("viewer-reading-status")
+                            .role(Role::Status)
+                            .accessibility_id("viewer-reading-status")
+                            .aria_label(message)
+                            .child(message),
+                    )
+                },
             )
             .child(row);
         Some(

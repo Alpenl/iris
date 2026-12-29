@@ -54,6 +54,31 @@ impl Service {
         }
     }
 
+    fn reply(
+        &mut self,
+        request: &Request,
+        provider: Provider,
+        owner: u64,
+        now: Instant,
+    ) -> Result<Reply, Error> {
+        self.exchanges += 1;
+        let subject = Self::subject(provider, owner);
+        let identity = Identity {
+            space: space(subject.account),
+            methods: Methods::Only(subject.provider),
+        };
+        if matches!(request.action(), Action::Bind(_)) && request.origin() != Some(identity.space) {
+            Err(Error::OwnedElsewhere)
+        } else {
+            Ok(Reply {
+                credential: id(31),
+                device: local().device,
+                expires_at: later(now),
+                grant: Granted::Iris(identity),
+            })
+        }
+    }
+
     fn answer(
         &mut self,
         account: &mut Account,
@@ -63,24 +88,7 @@ impl Service {
         now: Instant,
     ) -> Result<Retention, Error> {
         account.accept_callback(request, provider, now)?;
-        self.exchanges += 1;
-        let subject = Self::subject(provider, owner);
-        let identity = Identity {
-            space: space(subject.account),
-            methods: Methods::Only(subject.provider),
-        };
-        let result = if matches!(request.action(), Action::Bind(_))
-            && request.origin() != Some(identity.space)
-        {
-            Err(Error::OwnedElsewhere)
-        } else {
-            Ok(Reply {
-                credential: id(31),
-                device: local().device,
-                expires_at: later(now),
-                grant: Granted::Iris(identity),
-            })
-        };
+        let result = self.reply(request, provider, owner, now);
         account.finish(request, result, now, |slot| {
             self.saved.push(slot);
             Ok(())

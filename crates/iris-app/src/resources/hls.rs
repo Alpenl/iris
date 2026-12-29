@@ -1,7 +1,8 @@
 //! Finite HLS playback from already approved local resources. Only the host
 //! sees the playlist and selects each separate grant. No URL resolution,
 //! retries, speculative segment requests, cache or offline rights.
-use super::{CancelToken, Data, MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose, ReadScope};
+use super::{CancelToken, Data, ReadError, ReadHandle, ReadPurpose, ReadScope, related};
+#[cfg(test)]
 use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
 use std::{
     net::SocketAddr,
@@ -214,19 +215,17 @@ impl Vod {
         let mut transport = transport::Transport::default();
         for (segment, name) in self.segments.iter().zip(&self.plan.playlist.names) {
             let start = bytes.len();
-            let mut offset = 0;
-            while offset < segment.size() {
-                self.check()?;
-                let length = ((segment.size() - offset) as usize).min(MAX_READ_BYTES);
-                bytes.extend_from_slice(&segment.read_at(offset, length)?);
-                offset += length as u64;
-            }
-            self.check()?;
+            // Only the already-approved playlist supplies this digest.
+            let digest = name.strip_suffix(".ts").ok_or(ReadError::Changed)?;
+            related::append_verified(
+                &self.plan.root,
+                segment,
+                digest,
+                &mut bytes,
+                MAX_VOD_BYTES,
+                || self.check(),
+            )?;
             let data = &bytes[start..];
-            let digest = hex_encode(&content_sha256(data));
-            if name.strip_suffix(".ts") != Some(digest.as_str()) {
-                return Err(ReadError::Changed);
-            }
             transport.segment(data, || self.check())?;
         }
         self.check()?;
