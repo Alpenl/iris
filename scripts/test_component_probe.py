@@ -1,4 +1,5 @@
 """M0-6e / V06. Synthetic subprocess exercise, never a production sandbox or PPTX sign-off."""
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import select
@@ -16,7 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = "tests/probes/component/worker.rs"
 SANDBOX = Path("/usr/bin/sandbox-exec")
 RGB = bytes.fromhex("ff0000 00ff00 0000ff ffffff")
-GRAYMAP = b"P5\n2 2\n255\n" + bytes((76, 149, 28, 255))
+HEADER = b"P5\n2 2\n255\n"
+GRAYMAP = HEADER + bytes((76, 149, 28, 255))
+
+if os.name == "nt":
+    if __package__:
+        from . import probe_component_windows as windows
+    else:
+        import probe_component_windows as windows
+
+
+def supported():
+    return sys.platform == "win32" or (sys.platform == "darwin" and SANDBOX.is_file())
 
 
 def command(worker):
@@ -34,37 +46,81 @@ def read_pipe(pipe, limit, timeout=3, phase="pipe read"):
     deadline = time.monotonic() + timeout
     data = bytearray()
     while len(data) < limit:
-        if not select.select([pipe], [], [], max(0, deadline - time.monotonic()))[0]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError(f"{phase} overdue")
-        part = os.read(pipe.fileno(), limit - len(data))
+        size = limit - len(data)
+        if sys.platform == "win32":
+            # Windows select() only accepts sockets. Never block waiting for a full frame.
+            available = windows.available(pipe)
+            if available is None:
+                break
+            if not available:
+                time.sleep(min(0.005, remaining))
+                continue
+            size = min(size, available)
+        elif not select.select([pipe], [], [], remaining)[0]:
+            raise TimeoutError(f"{phase} overdue")
+        part = os.read(pipe.fileno(), size)
         if not part:
             break
         data.extend(part)
     return bytes(data)
 
 
-def convert(worker, mode, pixels=RGB):
+def start_worker(worker, args, *, control, sid=None):
+    home = str(worker.parent)
+    env = {"HOME": home, "TMPDIR": home}
+    if sys.platform == "win32":
+        env.update(SystemRoot=os.environ.get("SystemRoot", ""), USERPROFILE=home, TEMP=home, TMP=home,
+                   LOCALAPPDATA=home, APPDATA=home)
+        if not control:
+            return windows.process(worker, args, env, sid)
+    argv = [worker] if control else command(worker)
+    return subprocess.Popen([*argv, *args], cwd=home, env=env, close_fds=True,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def convert(worker, mode, pixels=RGB, *, sid=None, report=False):
     if len(pixels) != 12:
         raise ValueError("invalid input size")
     control = mode == "control"
-    argv = [worker] if control else command(worker)
-    home = worker.parent
-    with socket.socket() as listener:
+    if not supported():
+        raise PermissionError("no tested isolation backend")
+    win = sys.platform == "win32"
+    with socket.socket() as listener, ExitStack() as endpoints:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        args = [*argv, "wait" if mode in ("cancel", "timeout") else mode, str(listener.getsockname()[1])]
-        with subprocess.Popen(args, cwd=home, env={"HOME": str(home), "TMPDIR": str(home)}, close_fds=True,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        args = ["wait" if mode in ("cancel", "timeout") else mode, str(listener.getsockname()[1])]
+        if win:
+            receiver = endpoints.enter_context(windows.endpoints(listener))
+            args.append(str(receiver.getsockname()[1]))
+        with start_worker(worker, args, control=control, sid=sid) as child:
             try:
-                permissions = read_pipe(child.stdout, 3)
+                permissions = read_pipe(child.stdout, 4 if win else 3)
                 if control:
                     if child.wait(timeout=3):
                         raise RuntimeError("failed control process")
+                    if win:
+                        accepted, _ = listener.accept()
+                        accepted.close()
+                        if receiver.recvfrom(2)[0] != b"W":
+                            raise RuntimeError("control datagram missing")
                     return permissions
                 if not permissions:
-                    raise RuntimeError("sandbox or native worker failed to start")
-                if permissions != b"DDD":
-                    raise PermissionError("expected OS denial of adjacent read, write and loopback connection")
+                    raise RuntimeError(f"sandbox or native worker failed to start (exit {child.wait(timeout=3)})")
+                expected = (b"DDDD", b"DDDA", b"DDTD", b"DDTA") if win else (b"DDD",)
+                if permissions not in expected:
+                    observed = "".join(chr(p) if p in b"ADT?" else "?" for p in permissions)
+                    raise PermissionError("expected OS denial of adjacent read, write and network isolation"
+                                          f" (received {observed})")
+                if win:
+                    windows.verify_no_delivery(listener, receiver, sid)
+                    if report:
+                        tcp = "denied" if permissions[2:3] == b"D" else "timed out"
+                        udp = "denied" if permissions[3:] == b"D" else "locally queued"
+                        print(f"M0-6e AppContainer SID verified, no capabilities or loopback exemption, "
+                              f"TCP {tcp}, UDP {udp}, neither delivered, both controls reached", flush=True)
                 child.stdin.write(pixels)
                 child.stdin.close()
                 if mode in ("cancel", "timeout"):
@@ -82,6 +138,8 @@ def convert(worker, mode, pixels=RGB):
                     raise ChildProcessError(f"worker exit {child.returncode}")
                 if len(output) != len(GRAYMAP):
                     raise ValueError("short output")
+                if not output.startswith(HEADER):
+                    raise ValueError("wrong graymap header")
                 return output
             finally:
                 if child.poll() is None:
@@ -102,57 +160,133 @@ class AdmissionTests(unittest.TestCase):
                     convert(Path("unused"), "convert", pixels)
             start.assert_not_called()
 
+    def test_windows_launch_failure_never_retries_unconfined(self):
+        with (patch.object(sys, "platform", "win32"), patch.object(socket, "socket"),
+              patch.object(subprocess, "Popen") as raw, patch(f"{__name__}.windows", create=True) as backend):
+            backend.process.side_effect = PermissionError("AppContainer blocked")
+            with self.assertRaisesRegex(PermissionError, "AppContainer blocked"):
+                convert(Path("unused.exe"), "convert")
+            backend.process.assert_called_once()
+            raw.assert_not_called()
+
+    def test_missing_ambiguous_or_partial_denial_never_receives_input(self):
+        for answer in (b"", b"D", b"DD?", b"DDT", b"DDT?", b"ADDD", b"DADD", b"DDAD", b"AAAA"):
+            with (self.subTest(answer=answer), patch.object(sys, "platform", "win32"),
+                  patch.object(socket, "socket"), patch(f"{__name__}.windows", create=True) as backend,
+                  patch(f"{__name__}.read_pipe", return_value=answer)):
+                with self.assertRaises(PermissionError if answer else RuntimeError):
+                    convert(Path("unused.exe"), "convert")
+                child = backend.process.return_value.__enter__.return_value
+                child.stdin.write.assert_not_called()
+                child.wait.assert_called_with(timeout=3)
+
+    def test_timeout_without_independent_network_evidence_cannot_grant_input(self):
+        for error in (TimeoutError("control unavailable"), PermissionError("packet delivered")):
+            with (self.subTest(error=error), patch.object(sys, "platform", "win32"),
+                  patch.object(socket, "socket"), patch(f"{__name__}.windows", create=True) as backend,
+                  patch(f"{__name__}.read_pipe", return_value=b"DDTA")):
+                backend.verify_no_delivery.side_effect = error
+                with self.assertRaisesRegex(type(error), str(error)):
+                    convert(Path("unused.exe"), "convert")
+                backend.process.return_value.__enter__.return_value.stdin.write.assert_not_called()
+
+    if sys.platform == "win32":
+        def test_existing_or_unavailable_profile_is_never_reused_or_deleted(self):
+            for result in (0x800700B7, 0x80070005):
+                with (self.subTest(result=result), patch.object(windows, "create_profile", return_value=result),
+                      patch.object(windows, "delete_profile") as delete, patch.object(windows, "grant_fixture") as grant):
+                    with self.assertRaisesRegex(PermissionError, "fresh AppContainer"):
+                        with windows.profile(Path("unused.exe")):
+                            self.fail("accepted an unowned identity")
+                    delete.assert_not_called()
+                    grant.assert_not_called()
+
 
 class NativeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if sys.platform != "darwin" or not SANDBOX.is_file():
+        if not supported():
             raise unittest.SkipTest("M0-6e native isolation not available here")
         home = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
         (home / "neighbor").write_bytes(b"unrelated")
-        cls.worker = home / "tile"
+        cls.worker = home / ("tile.exe" if sys.platform == "win32" else "tile")
         subprocess.run(["rustc", "--edition=2024", "-Dwarnings", "-Copt-level=s", "-Cstrip=symbols",
                         FIXTURE, "-o", cls.worker], cwd=ROOT, check=True, timeout=60,
                        env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
+        cls.sid = cls.enterClassContext(windows.profile(cls.worker)) if sys.platform == "win32" else None
+
+    def convert(self, mode):
+        return convert(self.worker, mode, sid=self.sid)
 
     def test_requires_actual_denials_before_receiving_input(self):
-        self.assertEqual(convert(self.worker, "control"), b"AAA")
-        with patch(f"{__name__}.command", return_value=[self.worker]):
+        self.assertEqual(self.convert("control"), b"AAAA" if sys.platform == "win32" else b"AAA")
+        original = start_worker
+        with patch(f"{__name__}.start_worker",
+                   side_effect=lambda worker, args, **kw: original(worker, args, control=True)):
             with self.assertRaisesRegex(PermissionError, "OS denial"):
-                convert(self.worker, "convert")
-        self.assertEqual(convert(self.worker, "convert"), GRAYMAP)
+                self.convert("convert")
+        started = time.monotonic()
+        self.assertEqual(convert(self.worker, "convert", sid=self.sid, report=__name__ == "__main__"), GRAYMAP)
+        if __name__ == "__main__":
+            elapsed = (time.monotonic() - started) * 1000
+            print(f"M0-6e {sys.platform} synthetic worker {self.worker.stat().st_size} bytes, "
+                  f"adjacent read/write denied, launch through cleanup {elapsed:.1f} ms", flush=True)
 
     def test_cleanup_after_abort_timeout_and_output_faults(self):
-        local_popen = subprocess.Popen
+        original = start_worker
         children = []
 
+        @contextmanager
         def observe(*args, **kwargs):
-            child = local_popen(*args, **kwargs)
-            children.append(child)
-            return child
+            with original(*args, **kwargs) as child:
+                children.append(child)
+                yield child
 
-        with patch.object(subprocess, "Popen", side_effect=observe):
-            self.assertEqual(convert(self.worker, "cancel"), -signal.SIGTERM)
+        win = sys.platform == "win32"
+        if win:
+            self.assertEqual(self.convert("convert"), GRAYMAP)
+            handles = windows.handle_count()
+        with patch(f"{__name__}.start_worker", new=observe):
+            self.assertEqual(self.convert("cancel"), windows.CANCELLED if win else -signal.SIGTERM)
             with self.assertRaisesRegex(TimeoutError, "conversion overdue"):
-                convert(self.worker, "timeout")
-            self.assertEqual(children[-1].returncode, -signal.SIGKILL)
+                self.convert("timeout")
+            self.assertEqual(children[-1].returncode, windows.ABORTED if win else -signal.SIGKILL)
             with self.assertRaisesRegex(ChildProcessError, "exit 17"):
-                convert(self.worker, "partial")
-            for mode, error in (("overrun", "excess output"), ("short", "short output")):
+                self.convert("partial")
+            for mode, error in (("overrun", "excess output"), ("short", "short output"),
+                                ("malformed", "wrong graymap header")):
                 with self.assertRaisesRegex(ValueError, error):
-                    convert(self.worker, mode)
-            self.assertEqual(convert(self.worker, "convert"), GRAYMAP)
-        self.assertEqual(len(children), 6)
+                    self.convert(mode)
+            self.assertEqual(self.convert("convert"), GRAYMAP)
+        self.assertEqual(len(children), 7)
         for child in children:
             self.assertTrue(child.stdin.closed and child.stdout.closed)
             self.assertIsNotNone(child.returncode)
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(child.pid, os.WNOHANG)
+            if not win:
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
+        if win:
+            self.assertEqual(windows.handle_count(), handles)
         self.assertEqual((self.worker.parent / "neighbor").read_bytes(), b"unrelated")
+        if __name__ == "__main__":
+            counts = f", parent handles stable at {handles}" if win else ""
+            print(f"M0-6e reaped {len(children)} workers, exits {[c.returncode for c in children]}{counts}",
+                  flush=True)
+
+    if sys.platform == "win32":
+        def test_unverified_suspended_worker_is_reaped(self):
+            self.assertEqual(self.convert("convert"), GRAYMAP)
+            handles = windows.handle_count()
+            with patch.object(windows, "equal_sid", return_value=False), patch.object(windows, "resume") as resume:
+                with self.assertRaisesRegex(PermissionError, "AppContainer SID"):
+                    self.convert("convert")
+                resume.assert_not_called()
+            self.assertEqual(windows.handle_count(), handles)
+            self.assertEqual(self.convert("convert"), GRAYMAP)
 
 
 if __name__ == "__main__":
     # The direct probe must not return success for an unsupported platform.
-    if sys.platform != "darwin" or not SANDBOX.is_file():
+    if not supported():
         sys.exit("M0-6e blocked: no tested native isolation backend")
     unittest.main()
