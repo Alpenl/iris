@@ -15,6 +15,7 @@ use gpui::{
 use iris_app::{PhotoColorFilter as Color, PhotoFilter, PhotoRatingFilter as Rating, UiLocale};
 use iris_core::library::{Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
+use iris_core::photo::FileVersion;
 
 use super::kit::list_row::interactive_scrollbar;
 use super::kit::{
@@ -58,6 +59,25 @@ enum GalleryMenu {
     Closed,
     Filter,
     Sort,
+}
+
+/// Keep a menu bound to the exact card and the file its thumbnail represents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Selection {
+    revision: u64,
+    index: usize,
+    pub(super) uri: MediaUri,
+    version: Option<FileVersion>,
+}
+
+impl Selection {
+    pub(super) fn local_file(&self) -> Option<(PathBuf, FileVersion)> {
+        let MediaUri::Local(path) = &self.uri else {
+            return None;
+        };
+        self.uri.may_share_identity().then_some(())?;
+        Some((path.clone(), self.version.clone()?))
+    }
 }
 
 #[derive(Default)]
@@ -198,6 +218,20 @@ impl Gallery {
 }
 
 impl WindowShell {
+    pub(super) fn gallery_selection(&self) -> Option<Selection> {
+        if !self.gallery_open() {
+            return None;
+        }
+        let grid = &self.catalog_ui.gallery;
+        let uri = grid.uris.get(grid.cursor)?;
+        Some(Selection {
+            revision: grid.revision,
+            index: grid.cursor,
+            uri: uri.clone(),
+            version: self.catalog_ui.thumbs.version(uri).cloned(),
+        })
+    }
+
     pub(super) fn gallery_open(&self) -> bool {
         self.catalog_ui.gallery.mode == Mode::Grid && self.can_open_gallery()
     }
@@ -324,7 +358,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn view_gallery_photo(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn view_gallery_photo(&mut self, cx: &mut Context<Self>) {
         let grid = &mut self.catalog_ui.gallery;
         let Some(uri) = grid.uris.get(grid.cursor).cloned() else {
             return;
@@ -448,6 +482,29 @@ fn gallery_row(
                     .border_color(if selected { t.accent } else { t.line })
                     .hover(|s| s.border_color(if selected { t.accent } else { t.text_dim }))
                     .tooltip(tip(name.clone(), None))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        model_listener(
+                            model,
+                            move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                let gallery = &mut this.catalog_ui.gallery;
+                                if !gallery.current(revision) || index >= gallery.uris.len() {
+                                    return;
+                                }
+                                gallery.menu = GalleryMenu::Closed;
+                                gallery.cursor = index;
+                                this.catalog_ui.sidebar_kb_active = false;
+                                if let Some(selection) = this.gallery_selection() {
+                                    this.open_context_menu_at(
+                                        ev.position,
+                                        super::state::ContextTarget::Gallery(selection),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        ),
+                    )
                     .on_click(model_listener(
                         model,
                         move |this, ev: &gpui::ClickEvent, window, cx| {
@@ -1086,6 +1143,52 @@ mod tests {
     use super::gallery_photo_id;
     use iris_core::media_uri::MediaUri;
     use std::path::PathBuf;
+
+    #[test]
+    fn file_actions_require_the_same_thumbnail_file_version_and_card() {
+        use super::Selection;
+        use iris_core::photo::{FileVersion, transfer::LocalPhoto};
+
+        let dir = std::env::temp_dir().join(format!("iris-grid-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.canonicalize().unwrap().join("selected.png");
+        std::fs::write(&path, b"sample").unwrap();
+        let mut selected = Selection {
+            revision: 1,
+            index: 2,
+            uri: MediaUri::from(path.clone()),
+            version: None,
+        };
+        assert!(selected.local_file().is_none());
+        selected.version = FileVersion::read(&path);
+        let (original, version) = selected.local_file().unwrap();
+        assert_eq!(original, path);
+        assert_ne!(
+            selected,
+            Selection {
+                index: 3,
+                ..selected.clone()
+            }
+        );
+        assert_ne!(
+            selected,
+            Selection {
+                revision: 2,
+                ..selected.clone()
+            }
+        );
+        std::fs::write(&path, b"changed file").unwrap();
+        assert!(LocalPhoto::capture(original, Some(&version)).is_err());
+        assert_ne!(
+            selected,
+            Selection {
+                version: FileVersion::read(&path),
+                ..selected.clone()
+            }
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn one_star_row_preserves_match_mode_and_allows_clearing() {

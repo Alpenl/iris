@@ -412,6 +412,12 @@ impl WindowShell {
     }
 
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
+        if self.gallery_open() {
+            if self.gallery_selection().is_none() {
+                return;
+            }
+            self.view_gallery_photo(cx);
+        }
         if self.overlays.toggle_info_card() {
             self.overlays.info_scroll.set_offset(Default::default());
             self.app

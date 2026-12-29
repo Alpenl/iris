@@ -110,6 +110,7 @@ impl DirectoryPopup {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum ContextTarget {
     Viewport,
+    Gallery(super::photo_gallery::Selection),
     Playlist(iris_app::sidebar_pages::PlaylistRowKey),
     PluginSource {
         plugin_id: String,
@@ -1293,6 +1294,10 @@ impl ThumbCache {
 
     pub(super) fn get(&self, uri: &MediaUri) -> Option<Arc<RenderImage>> {
         self.cache.get(uri).map(|(image, _)| image.clone())
+    }
+
+    pub(super) fn version(&self, uri: &MediaUri) -> Option<&FileVersion> {
+        self.cache.get(uri)?.1.as_ref()
     }
 
     /// A committed photo identifies the file behind all pages of the same archive.

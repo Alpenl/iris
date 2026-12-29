@@ -422,7 +422,18 @@ fn build_context_entries(
     scale_factor: f64,
 ) -> Vec<ContextEntry> {
     let mut entries = match target {
-        ContextTarget::Viewport => viewport_context_entries(m, scale_factor),
+        ContextTarget::Viewport => {
+            if m.gallery_open() {
+                return Vec::new();
+            }
+            viewport_context_entries(m, scale_factor)
+        }
+        ContextTarget::Gallery(card) => {
+            if m.gallery_selection().as_ref() != Some(card) {
+                return Vec::new();
+            }
+            viewport_context_entries(m, scale_factor)
+        }
         ContextTarget::PluginSource {
             plugin_id,
             source_id,
@@ -614,17 +625,21 @@ fn viewport_context_entries(m: &WindowShell, scale_factor: f64) -> Vec<ContextEn
     let selected = !m.photo_open_failed() && !m.media_load_pending() && !session.is_failed();
     let kind = session.kind().filter(|_| selected);
     let st = session.state();
-    let cur_uri = session.current_media_uri().filter(|_| selected);
-    let cur_local = session
-        .current()
-        .filter(|_| selected)
+    let gallery = m.gallery_open();
+    let cur_uri = if gallery {
+        m.gallery_selection().map(|s| s.uri)
+    } else {
+        session.current_media_uri().filter(|_| selected)
+    };
+    let cur_local = cur_uri
+        .as_ref()
+        .and_then(|uri| uri.as_local_path())
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
             cur_uri
                 .as_ref()
                 .and_then(|u| u.as_archive().map(|(archive, _)| archive.to_path_buf()))
         });
-    let gallery = m.gallery_open();
     let photo = !gallery && kind == Some(Kind::Photo);
     let av = !gallery && matches!(kind, Some(Kind::Audio | Kind::Video));
 
@@ -784,7 +799,7 @@ fn viewport_context_entries(m: &WindowShell, scale_factor: f64) -> Vec<ContextEn
         out.push(ContextEntry::item(
             Some(Icon::DeleteImage),
             action_title(loc, "photo_trash"),
-            m.key_hint("photo_trash"),
+            (!gallery).then(|| m.key_hint("photo_trash")).flatten(),
             false,
             ContextAction::TrashPhoto(m.playback().load_generation()),
         ));

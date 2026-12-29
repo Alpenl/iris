@@ -309,7 +309,19 @@ impl WindowShell {
         ))
     }
 
+    fn selected_photo_file(&self) -> Option<(PathBuf, FileVersion)> {
+        if self.gallery_open() {
+            return self.gallery_selection()?.local_file();
+        }
+        self.local_photo_identity()
+    }
+
     pub(super) fn can_copy_photo(&self) -> bool {
+        if self.gallery_open() {
+            return !self.settings().privacy_mode
+                && !self.media_load_pending()
+                && self.selected_photo_file().is_some();
+        }
         let session = self.playback_view();
         self.photo_interactive()
             && !self.settings().privacy_mode
@@ -319,7 +331,8 @@ impl WindowShell {
     }
 
     pub(super) fn can_copy_photo_pixels(&self) -> bool {
-        self.can_copy_photo()
+        !self.gallery_open()
+            && self.can_copy_photo()
             && (!self
                 .playback_view()
                 .current()
@@ -342,9 +355,10 @@ impl WindowShell {
         {
             return;
         }
-        let Some((path, version)) = self.local_photo_identity() else {
+        let Some((path, version)) = self.selected_photo_file() else {
             return;
         };
+        let selected = self.gallery_selection();
         self.photo_transfer.clipboard.cancel();
         let Some(board) = Clipboard::snapshot() else {
             self.show_error_toast(feedback::clipboard_unavailable(loc), cx);
@@ -395,6 +409,7 @@ impl WindowShell {
                 if !window.is_window_active()
                     || generation != this.playback().load_generation()
                     || epoch != this.app.privacy_epoch()
+                    || selected != this.gallery_selection()
                     || !this.can_copy_photo()
                 {
                     return;
@@ -418,7 +433,8 @@ impl WindowShell {
     }
 
     pub(super) fn can_set_desktop_background(&self) -> bool {
-        self.can_copy_photo()
+        !self.gallery_open()
+            && self.can_copy_photo()
             && self
                 .playback_view()
                 .current()
@@ -429,9 +445,8 @@ impl WindowShell {
         self.can_copy_photo()
             && !self.photo_transfer.trashing()
             && self
-                .playback_view()
-                .current()
-                .is_some_and(is_local_trashable_photo_path)
+                .selected_photo_file()
+                .is_some_and(|(path, _)| is_local_trashable_photo_path(&path))
     }
 
     fn has_live_text_input_focus(&self, window: &Window) -> bool {
@@ -462,7 +477,7 @@ impl WindowShell {
         self.trash_current_photo(window, cx);
     }
 
-    /// Moves the currently displayed verified local photo to the OS Recycle Bin / Trash
+    /// Moves the selected, version-checked local photo to the OS Recycle Bin / Trash
     /// on a background worker, then evicts caches, removes it from the active catalog/queue,
     /// and advances smoothly to the next (or previous) photo or clean idle state.
     pub(super) fn trash_current_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,12 +486,12 @@ impl WindowShell {
             || self.is_settings_window(window)
             || self.has_blocking_overlay()
             || self.overlays.dir_popup.is_open()
-            || self.gallery_open()
             || self.has_live_text_input_focus(window)
             || (self.catalog_ui.sidebar_kb_active
                 && self.catalog_ui.playlist_selection.focus().is_some())
             || self.photo_transfer.trashing()
-            || !self.photo_interactive()
+            || self.media_load_pending()
+            || !(self.photo_interactive() || self.gallery_open())
         {
             return;
         }
@@ -486,14 +501,14 @@ impl WindowShell {
             return;
         }
         let session = self.playback_view();
-        if !session.may_share_current_identity() {
+        if !self.gallery_open() && !session.may_share_current_identity() {
             self.show_error_toast(
                 trash_failed_toast(loc, TrashError::NotLocal, platform::IS_MACOS),
                 cx,
             );
             return;
         }
-        let Some((path, version)) = self.local_photo_identity() else {
+        let Some((path, version)) = self.selected_photo_file() else {
             self.show_error_toast(
                 trash_failed_toast(loc, TrashError::NotLocal, platform::IS_MACOS),
                 cx,
@@ -507,12 +522,15 @@ impl WindowShell {
             );
             return;
         }
-        let is_mpv_photo = session.native_photo_rotation().is_none();
+        let playing = session.current() == Some(path.as_path());
+        let is_mpv_photo = playing && session.native_photo_rotation().is_none();
 
         self.stop_slideshow();
         self.end_photo_peek(None, cx);
         self.photo_transfer.cancel_current();
-        self.photos.cancel();
+        if playing {
+            self.photos.cancel();
+        }
         let decode_lock = self.photos.decode_lock();
         let generation = self.playback().load_generation();
         let epoch = self.app.privacy_epoch();
