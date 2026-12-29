@@ -44,6 +44,8 @@ SCRIPT_INPUTS = {
     "scripts/photo_matrix_heic.swift",
     "scripts/acceptance_bundle.py",
     "scripts/check-project.py",
+    "scripts/docs_baseline.py",
+    "scripts/fixtures/iris-next-baseline.json",
     "scripts/check-windows-installer.py",
     "scripts/ci-deps-hash.py",
     "scripts/control-client.py",

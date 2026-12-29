@@ -1,5 +1,7 @@
 # 2026-11-24 · 插件系统 v2 战略转向与决策记录
 
+> **历史决定。** 下文状态与限制按当时的协议版本解读。Iris Next 请查[接口演进](PLUGINS.md#版本与契约演进)。
+
 > **状态：源码已切换 protocol: 2 并于 `0.0.2` 完成精简重构与沙箱加固（Wasmtime 切换为 `pulley64` 只读字节码解释执行、主进程零 JIT 可执行内存豁免；协议整数拆分为句柄 `Id` 与数值 `WireU64`；跨平台官方插件字节级确定性复现；移除零调用方的外部工具 BYOB、DASH 与受限 HLS 文本通道，收敛为 `VirtualHls`、`PixelGrid` + `ViewTimer`、`SourceDescriptor.badge` 与 `HostCommand::Log`），现已按零历史兼容准则升级至插件接口 `PLUGIN_API_VERSION = "0.0.2"`（严格 `decode_exact`、正交 `WindowFrame × DockStyle`、必填 `api_version`、单插件单预设，移除历史兼容垫片与旧组织单限，见 §4.10 及 [PLUGIN_API_0_0_1_MIGRATION.md](PLUGIN_API_0_0_1_MIGRATION.md)）。** 已实现产品行为以 [PLUGINS.md](PLUGINS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
 > 本文记录方向、取舍及复审结论；接口、配额、错误语义、迁移顺序与验收矩阵以 [PLUGIN_V2_ARCHITECTURE.md](PLUGIN_V2_ARCHITECTURE.md) 为准。开发入口的实现和验证记录见 [PLUGIN_V2_IMPLEMENTATION.md](PLUGIN_V2_IMPLEMENTATION.md)；未记录通过的契约仍待验收，性能目标不是实测结果。
 

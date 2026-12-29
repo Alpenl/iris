@@ -1,5 +1,7 @@
 # 社区插件与主题目录规范（`registry.json`）
 
+> **旧版目录规范。** 下文的收录 PR 和旧索引适用于原有目录。Iris Next 请查[作者自行发布与 Topic 发现](PLUGINS.md#社区发现与静态索引)。
+
 Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主题目录（**Community Directory**），用于发现纯声明式主题皮肤包和基于 `iris-plugin-sdk` 的社区 Wasm 插件，同时保持零新增下载信任边界。
 
 ---

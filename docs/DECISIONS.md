@@ -2,6 +2,8 @@
 
 ## Iris Next 生效决定
 
+2026-12-29 通过[决定 0003](decisions/0003-delivery-boundaries.md)。按[任务依赖](TASKS.md#开工与签收)分开核验桌面与独立启用能力。首次切换保护旧包与资料，以[架构场景](ARCHITECTURE-ACCEPTANCE.md)复核跨模块效果。
+
 2026-12-29 通过[决定 0002](decisions/0002-open-source-maintenance.md)。[开源治理](COMMUNITY.md)规定团队与独立作者分工、外部 PR、自动修复和受控合并。许可范围与实际运行情况分别核对。
 
 2026-12-29 已确认[决策 0001](decisions/0001-iris-next.md)，在 `codex/iris-next` 上采用新的[产品范围](PRODUCT.md)与[架构](ARCHITECTURE.md)。Windows、macOS、Linux 同期交付。配置、JS 和 Wasm 共用公开契约，TS 与轻量 JSX 编译为 JS。结构化用户资料使用 SQLite。目标决策与工程文档从[这里](README.md)进入，交付状态按[验收表](ACCEPTANCE.md)核对。

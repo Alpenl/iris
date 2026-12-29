@@ -2,7 +2,7 @@
 
 **2026-12-29 通过，适用于 `codex/iris-next`。** 本决策确定产品与工程取舍。实现依据[主题规范](../README.md)，交付依据[验收表](../ACCEPTANCE.md)。保留 [0.0.67 基线](https://github.com/Alpenl/iris/tree/a0453e73)与[历次决策](../DECISIONS.md)用于复现旧行为。
 
-后续[决定 0002](0002-open-source-maintenance.md)补充开源协作、插件发现、自动维护和授权边界。
+后续[决定 0002](0002-open-source-maintenance.md)补充开源协作、插件发现、自动维护和授权边界。[决定 0003](0003-delivery-boundaries.md)细化桌面交付、独立启用、原包交接和验证顺序。
 
 ## 为什么现在重写
 

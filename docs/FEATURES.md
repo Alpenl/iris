@@ -4,17 +4,17 @@
 
 共 45 组行为。逐项列出[动作表](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/keymap/catalog.rs#L165-L467)的 100 个绑定动作和[主设置宏](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/settings/mod.rs#L198-L451)的 98 个字段。两类计数不可相加当作功能总数。动作按归属涵盖 71 个保留、25 个重新实现、4 个由独立扩展承接。所有设置均有去向，设备状态与隐私选择不得因导入或登录自动扩散。另列菜单、系统集成、数据、文档和服务行为。尚未穷尽所有平台手势和隐含入口，M0 需要真机对照。
 
-保留表示继承产品行为，复用代码仍要重新验收。重写表示保留目标并更换实现。移出表示官方扩展接管，原入口提供发现、安装或重新绑定，不静默安装或授权。续用表示继续由来源和插件提供。阶段是首次验收节点，M5 在三端重新执行。短横线表示该组没有对应的主表项。组号稳定，用于关联执行任务。
+保留表示继承产品行为，复用代码仍要重新验收。重写表示保留目标并更换实现。移出表示官方扩展接管，原入口提供发现、安装或重新绑定，不静默安装或授权。续用表示继续由来源和插件提供。阶段标注首次验收节点。带“复验”的功能还须合并其余节点的真实结果，完整交付取所有适用场景的交集。桌面首发与独立能力按[任务范围](TASKS.md#开工与签收)分别核对，M5 对拟交付范围在三端复跑。短横线表示该组没有对应的主表项。组号稳定，用于关联执行任务。
 
 ## 播放、音轨与画面
 
 | 编号 | 去向 | 阶段 | 体验与交付条件 | 原绑定动作 | 原设置字段 |
 | --- | --- | --- | --- | --- | --- |
-| F01 | 保留 | M1 | <a id="f01"></a>[M1-1b](TASKS.md#m1-1b) **播放与定位**。小步、大步、逐帧、跳时及拖动预览。旧媒体的回调不能改变新画面。 | `toggle_pause` `seek_back` `seek_forward` `seek_back_large` `seek_forward_large` `frame_back` `frame_forward` `jump_to_time` | `seek_step` |
+| F01 | 保留 | M1 | <a id="f01"></a>[M1-1b](TASKS.md#m1-1b) **播放与定位**。小步、大步、逐帧、跳时及拖动预览。旧媒体的回调不能改变新画面。 复验 [M1-2b](TASKS.md#m1-2b)、[M2-1b](TASKS.md#m2-1b)。 | `toggle_pause` `seek_back` `seek_forward` `seek_back_large` `seek_forward_large` `frame_back` `frame_forward` `jump_to_time` | `seek_step` |
 | F02 | 保留 | M1 | <a id="f02"></a>[M1-1c](TASKS.md#m1-1c) **倍速与临时加速**。0.25× 至 4×、步长、按住加速、松开恢复与保调。切换窗口不遗留临时速度。 | `speed_down` `speed_up` `reset_speed` `hold_speed_boost` | `speed` `speed_step` `audio_pitch_correction` `hold_right_speed_boost` `hold_speed_boost_rate` |
-| F03 | 重写 | M1 | <a id="f03"></a>[M1-1b](TASKS.md#m1-1b) **队列切项与五种播完行为**。暂停、顺序播到尾、列表循环、单项循环、随机。切项失败不多推进。 | `toggle_loop` `cycle_playback_mode` `open_prev` `open_next` | `on_eof` |
+| F03 | 重写 | M1 | <a id="f03"></a>[M1-1b](TASKS.md#m1-1b) **队列切项与五种播完行为**。暂停、顺序播到尾、列表循环、单项循环、随机。切项失败不多推进。 复验 [M1-2b](TASKS.md#m1-2b)。 | `toggle_loop` `cycle_playback_mode` `open_prev` `open_next` | `on_eof` |
 | F04 | 保留 | M1 | <a id="f04"></a>[M1-1c](TASKS.md#m1-1c) **章节与 A-B 循环**。清除循环恢复原策略。章节指向正确会话，不以复用的序号跳到新片。 | `cycle_ab_loop` `clear_ab_loop` `prev_chapter` `next_chapter` | — |
-| F05 | 重写 | M2 | <a id="f05"></a>[M2-1e](TASKS.md#m2-1e) **续播、实播足迹与片头片尾**。按目录设跳过规则。更靠后的有效进度优先，拖动、缓冲、暂停不补记足迹，隐私窗口不落盘。 | — | `resume_playback` |
+| F05 | 重写 | M2 | <a id="f05"></a>[M2-1e](TASKS.md#m2-1e) **续播、实播足迹与片头片尾**。按目录设跳过规则。仅在续播位置与片头切点之间优先取更靠后的有效位置，主动重看和跨窗冲突按[播放仲裁](ARCHITECTURE.md#系统媒体键与续播位置)处理，拖动、缓冲、暂停不补记足迹，隐私窗口不落盘。 | — | `resume_playback` |
 | F06 | 保留 | M2 | <a id="f06"></a>[M2-1e](TASKS.md#m2-1e) **时间标记、章节与导出**。同一时刻的多个标记可独立选择。保留 Markdown 与 FFmetadata 复制，时间链接定位到同一媒体。 | `add_time_marker` `prev_time_marker` `next_time_marker` | — |
 | F07 | 重写 | M2 | <a id="f07"></a>[M2-2a](TASKS.md#m2-2a) **进度条与覆盖层**。传统进度、缓冲、预览、精细控制、曲线绘制和已看区间归桌面。没有高能插件时保留布局与偏好，回到可用的普通进度。 | — | `timeline_visibility` `timeline_curve` `dock_precision_controls` `osd_anchor` `fullscreen_clock` |
 | F08 | 移出 | M3 | <a id="f08"></a>[M3-2a](TASKS.md#m3-2a) **高能分析 → 高能片段**。采用来源热度、弹幕与点赞或授权响度数据。寻峰、连播、写入笔记按次授权。无数据、直播和无笔记目标时可降级。 | `next_highlight` `play_highlights` `note_highlight` | — |
@@ -41,12 +41,12 @@
 
 | 编号 | 去向 | 阶段 | 体验与交付条件 | 原绑定动作 | 原设置字段 |
 | --- | --- | --- | --- | --- | --- |
-| F22 | 重写 | M1 | <a id="f22"></a>[M1-1a](TASKS.md#m1-1a) **打开本地文件、文件夹与批量投放**。命令行、拖放、系统打开统一进入意图分派。混投字幕、PDF、媒体和插件包分别处理，未装查看器保留打开入口。跨类型组合在 M3 复验。 | `open_file` `open_folder` | — |
-| F23 | 保留 | M2 | <a id="f23"></a>[M2-1g](TASKS.md#m2-1g) **网址、网络流及归档**。受控 HTTP(S)、点播、直播、HLS、音画分轨和只读 ZIP/CBZ。代理、重定向、取消及资源限制统一处理。 | `open_url` | — |
+| F22 | 重写 | M1 | <a id="f22"></a>[M1-1a](TASKS.md#m1-1a) **打开本地文件、文件夹与批量投放**。命令行、拖放、系统打开统一进入意图分派。混投字幕、PDF、媒体和插件包分别处理，未装查看器保留打开入口。复验 [M1-2a](TASKS.md#m1-2a)、[M3-2c](TASKS.md#m3-2c)。 | `open_file` `open_folder` | — |
+| F23 | 保留 | M2 | <a id="f23"></a>[M2-1g](TASKS.md#m2-1g) **网址、网络流及归档**。受控 HTTP(S)、点播、直播、HLS、音画分轨和只读 ZIP/CBZ。代理、重定向、取消及资源限制统一处理。基本单文件下载属于桌面。完整离线包、录制与远端归档优化单独启用。 复验 [M2-1h](TASKS.md#m2-1h)。 | `open_url` | — |
 | F24 | 重写 | M2 | <a id="f24"></a>[M2-1c](TASKS.md#m2-1c) **浏览、媒体库与位置**。目录索引、刷新、搜索与筛选、自然排序、拍摄日期、收藏、最近和书签。离线磁盘不误删，来源位置可重新关联。 | `refresh_directory` `toggle_search` `toggle_favorite` | `sort_by` `sort_order` |
 | F25 | 重写 | M2 | <a id="f25"></a>[M2-1d](TASKS.md#m2-1d) **浏览与队列分离**。支持跨目录、跨来源、命名列表、重复项、拖入插入与重排、主动插播、返回原来源、重启和断网。导入 M3U/M3U8、导出 M3U8。 | — | — |
-| F26 | 重写 | M2 | <a id="f26"></a>[M2-1f](TASKS.md#m2-1f) **用户作品与随手记**。保留通用及按媒体保存的文字、时间链接、只读预览、基本编辑、备份、导出和草稿冲突检查。旧 URI 无法匹配时保留原件。 | — | — |
-| F27 | 移出 | M3 | <a id="f27"></a>[M3-2a](TASKS.md#m3-2a) **专业笔记与协作 → 媒体笔记**。富编辑、独立面板与学习工作区按需启用。跨插件追加锁定目标并确认。已保存作品仍由用户控制，不引入第二份笔记库。 | — | — |
+| F26 | 重写 | M2 | <a id="f26"></a>[M2-1f](TASKS.md#m2-1f) **用户作品与随手记**。保留通用及按媒体保存的文字、历史检索、已存帧图、字幕与转写引文、时间链接、只读预览、基本编辑、备份、导出和草稿冲突检查。支持多份笔记并存。附件与引用可随作品迁移，缺失项可定位。旧 URI 无法匹配时保留原件。 复验 [M3-2a](TASKS.md#m3-2a)。 | — | — |
+| F27 | 移出 | M3 | <a id="f27"></a>[M3-2a](TASKS.md#m3-2a) **专业笔记与协作 → 媒体笔记**。插入帧图、摘录字幕、转写跟随与检索、追加纪要、富编辑、独立面板与学习工作区按需启用。跨插件追加锁定目标并确认。已保存作品仍由用户控制，不引入第二份笔记库。 | — | — |
 | F28 | 移出 | M3 | <a id="f28"></a>[M3-2c](TASKS.md#m3-2c) **本地 PDF 和 PPTX → 文档查看器**。PDF 翻页、页码、适应窗口和演示控制，PPTX 调用受信转换组件做静态预览。取消时释放临时文件，翻页失败保留原页。无插件不丢原件。 | — | — |
 | F29 | 续用 | M3 | <a id="f29"></a>[M3-2d](TASKS.md#m3-2d) **来源业务与媒体增强**。WebDAV、网盘与站点适配各归原提供者。选季、目录分页、弹幕、字幕、章节、分集与续期由各插件请求公共能力，宿主保留统一列表与播放语义。 | — | — |
 
@@ -54,7 +54,7 @@
 
 | 编号 | 去向 | 阶段 | 体验与交付条件 | 原绑定动作 | 原设置字段 |
 | --- | --- | --- | --- | --- | --- |
-| F30 | 重写 | M1 | <a id="f30"></a>[M1-2b](TASKS.md#m1-2b) **窗口、媒体键与退出**。单实例转发、多窗口、同时播放或互斥、参考会话、后台任务和退出收尾。焦点、媒体键目标和主队列独立。 | `new_window` `quit` | `single_window` `simultaneous_playback` |
+| F30 | 重写 | M1 | <a id="f30"></a>[M1-2b](TASKS.md#m1-2b) **窗口、媒体键与退出**。单实例转发、多窗口、默认允许独立同时播放，可选互斥、参考会话、后台任务和退出收尾。焦点、媒体键目标和主队列独立。 复验 [M2-1b](TASKS.md#m2-1b)、[M3-2e](TASKS.md#m3-2e)。 | `new_window` `quit` | `single_window` `simultaneous_playback` |
 | F31 | 保留 | M2 | <a id="f31"></a>[M2-2d](TASKS.md#m2-2d) **启动恢复、窗口尺寸与置顶**。默认空窗，可选恢复位置与状态，离屏纠正、最大化、按播放置顶及多屏切换。 | `cycle_window_size` `toggle_always_on_top` | `remember_window_size` `window_width` `window_height` `window_x` `window_y` `window_maximized` `window_fullscreen` `always_on_top_mode` |
 | F32 | 重写 | M2 | <a id="f32"></a>[M2-2f](TASKS.md#m2-2f) **侧栏与焦点**。左右停靠、宽度和比例、密度、边缘悬停、全屏浮层、拖动取消。Tab 交给焦点，侧栏命令保留并提供改键说明。 | `toggle_directory` | `directory_side` `directory_width` `directory_width_auto` `directory_open` `sidebar_row_density` `windowed_edge_hover_sidebar` |
 | F33 | 保留 | M2 | <a id="f33"></a>[M2-2d](TASKS.md#m2-2d) **全屏、边框、底栏**。指定显示器按真实平台能力提供，全屏工具自动隐藏、浮动模式、无框与窗口控制。 | `toggle_fullscreen` `fullscreen_display_1` `fullscreen_display_2` `toggle_window_frame` | `fullscreen_hide_ms` `window_frame` `dock_style` |
@@ -68,13 +68,13 @@
 
 | 编号 | 去向 | 阶段 | 体验与交付条件 | 原绑定动作 | 原设置字段 |
 | --- | --- | --- | --- | --- | --- |
-| F39 | 重写 | M3 | <a id="f39"></a>[M3-1e](TASKS.md#m3-1e) **安装、更新与撤权**。本地、GitHub、安装目录、版本固定、升级、禁用、卸载、权限审计、故障诊断与恢复。旧禁用和固定记录不被新安装覆盖。 | — | `disabled_plugins` |
+| F39 | 重写 | M3 | <a id="f39"></a>[M3-1e](TASKS.md#m3-1e) **安装、更新与撤权**。本地、GitHub、安装目录、版本固定、升级、禁用、卸载、权限审计、故障诊断与恢复。旧禁用和固定记录不被新安装覆盖。 复验 [M3-2h](TASKS.md#m3-2h)。 | — | `disabled_plugins` |
 | F40 | 重写 | M3 | <a id="f40"></a>[M3-1b](TASKS.md#m3-1b) **开发与预览**。正式版保留受限本地预览和单文件编辑。诊断控制、模拟工作台与全量调试迁至独立开发工具。 | — | `plugin_developer_mode` |
 | F41 | 重写 | M2 | <a id="f41"></a>[M2-1a](TASKS.md#m2-1a) **备份、便携和旧资料导入**。配置分享、完整备份与迁移分开。未知字段和损坏原件受保护，重试不重复写入。保留原程序与原资料。 | — | — |
-| F42 | 重写 | M4 | <a id="f42"></a>[M4-1a](TASKS.md#m4-1a) **账号与私有插件**。保留 Google、GitHub 登录、绑定、退出、私有仓库独立授权。增加设备撤销、云端资料保护、同步预览与恢复。 | — | — |
-| F43 | 重写 | M4 | <a id="f43"></a>[M4-2a](TASKS.md#m4-2a) **统计、报告、反馈与帮助**。两项自动发送默认关闭。免登录反馈、预览和导出独立。保留关于、发行、源码、插件组织、GitHub 和安全报告入口。 | — | `telemetry_enabled` `telemetry_errors` |
+| F42 | 重写 | M4 | <a id="f42"></a>[M4-1a](TASKS.md#m4-1a) **账号与私有插件**。保留 Google、GitHub 登录、绑定、退出、私有仓库独立授权。先验访客、私库隔离及模拟客户端。真实登录、设备撤销、云端保护、同步预览与恢复按服务启用。 复验 [M4-1b](TASKS.md#m4-1b)、[M4-1c](TASKS.md#m4-1c)、[M4-1d](TASKS.md#m4-1d)、[M4-1e](TASKS.md#m4-1e)。 | — | — |
+| F43 | 重写 | M4 | <a id="f43"></a>[M4-2a](TASKS.md#m4-2a) **统计、报告、反馈与帮助**。两项自动发送默认关闭。免登录反馈预览与导出留在桌面，三类服务独立实测和启用。保留关于、发行、源码、插件组织、GitHub 和安全报告入口。 复验 [M4-2b](TASKS.md#m4-2b)、[M4-2c](TASKS.md#m4-2c)、[M4-2d](TASKS.md#m4-2d)、[M4-2e](TASKS.md#m4-2e)。 | — | `telemetry_enabled` `telemetry_errors` |
 | F44 | 保留 | M5 | <a id="f44"></a>[M5-1a](TASKS.md#m5-1a) **系统关联、缩略图与卸载**。关联与缩略图各自选择，默认不接管。Windows 缩略图要求安装版，macOS 验证 Finder，Linux 标明支持范围。 | — | — |
-| F45 | 重写 | M5 | <a id="f45"></a>[M5-1b](TASKS.md#m5-1b) **应用更新与回退**。检查并通知、预下载和关闭三种策略。区分程序与资料版本，验证签名、差分损坏、完整包、旧端迁移提示与回退。 | — | `auto_update` |
+| F45 | 重写 | M5 | <a id="f45"></a>[M5-1b](TASKS.md#m5-1b) **应用更新与回退**。检查并通知、预下载和关闭三种策略。区分程序与资料版本，验证签名、差分损坏、完整包、旧端迁移提示与回退。 复验 [M5-1c](TASKS.md#m5-1c)。 | — | `auto_update` |
 
 ## 旧入口变化与删除范围
 

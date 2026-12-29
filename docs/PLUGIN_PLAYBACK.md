@@ -1,5 +1,7 @@
 # 用宿主播放器搭建工作台
 
+> **旧版作者指南。** “当前宿主”和 SDK 版本均指编写时的环境。Iris Next 请查[会话与窗口](ARCHITECTURE.md#所有权与生命周期)。
+
 [播放工作台示例](../examples/plugins/playback-desk/assets/desk.json)没有 Wasm 和后台权限。它使用同一个播放会话浏览目录、播放整组、插播、看同步文本和切换布局。搭配[离线来源](../examples/plugins/virtual-audio/src/lib.rs)可以试用专辑和课程两种场景。退出工作台后，原生播放列表、快捷键和进度继续使用原会话。
 
 本页功能的最低清单接口为 `0.1.3`。当前宿主清单接口为 `0.1.4`，Rust 包 `iris-api` 和 `iris-plugin-sdk` 为 `0.4.0`。协议与 ABI 均为 2。发布前请核对[兼容矩阵](PLUGIN_API_0_0_1_MIGRATION.md)。普通显示、用户点击和 Wasm 主动控制有不同的授权范围。布局声明的文字、列表、封面、整轨文本和音频读数由宿主绘制，声明本身不赋予 Wasm 读取权限。程序主动控制播放仍须通过现有能力检查。

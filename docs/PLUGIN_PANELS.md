@@ -1,5 +1,7 @@
 # 开发可停靠面板和多行文本
 
+> **旧版作者指南。** 文中的工作树版本仅指编写时的检出。Iris Next 请查[控件与焦点](UI-CONTROLS.md#键盘输入法与跨视图焦点)。
+
 可用版本为当前工作树的 `iris-plugin-sdk` 和 `iris-api` `0.4.0`，清单最低接口 `0.1.4`，协议 2，ABI 2。使用源码路径依赖。参见[升级说明](PLUGIN_API_0_0_1_MIGRATION.md)、[SDK 构建器](../crates/iris-plugin-sdk/src/ui/panels.rs)和[协议类型](../crates/iris-api/src/panel.rs)。
 
 `DockPanel` 是一个可移动的内容容器。可以单独放列表、按钮、滑块或自己的控件组合。`Document` 也能单独放在原有插件侧栏或弹窗里。插件负责内容、业务和存储，用户选择位置，宿主负责窗口、输入和布局。
