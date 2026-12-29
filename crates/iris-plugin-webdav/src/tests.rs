@@ -4,7 +4,7 @@ use iris_plugin_sdk::{
         Generation, Role,
         task::{CredentialBucket, Task},
     },
-    testing::{MockHost, init_event, scoped_event},
+    testing::{MockHost, completed_err, init_event, scoped_event},
 };
 use serde_json::json;
 
@@ -65,7 +65,7 @@ fn complete_probe(
     read_stored_secret: bool,
 ) -> Vec<HostCommand> {
     let (origin_op, task) = host.pop();
-    assert!(matches!(task, Task::OriginLookup { .. }));
+    assert!(matches!(task, Task::OriginLookup { origin: requested } if requested == origin));
     plugin
         .event(
             scoped(
@@ -101,7 +101,19 @@ fn complete_probe(
             .unwrap();
     }
     let (http_op, task) = host.pop();
-    assert!(matches!(task, Task::HttpStart { method, .. } if method == "PROPFIND"));
+    assert!(matches!(task, Task::HttpStart {
+        method, url: requested, follow_redirects: false, timeout_ms: Some(15_000), ..
+    } if method == "PROPFIND" && requested == url));
+    finish_probe(plugin, host, window, http_op, url)
+}
+
+fn finish_probe(
+    plugin: &mut WebDav,
+    host: &mut Mock,
+    window: u64,
+    http_op: Id,
+    url: &str,
+) -> Vec<HostCommand> {
     plugin
         .event(
             scoped(
@@ -362,40 +374,13 @@ fn bounded_http_reads_produce_pages_and_cached_playback_without_extra_propfind()
 #[test]
 fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() {
     let (mut plugin, mut host) = fixture("https://nas.example/dav/");
-    let fields = BTreeMap::from([
-        ("name".into(), "Renamed".into()),
-        ("endpoint".into(), "https://nas.example/dav/".into()),
-        ("auth".into(), "basic".into()),
-        ("username".into(), "test".into()),
-        ("password".into(), "new-password".into()),
-    ]);
+    let mut fields = edit_fields();
+    fields.insert("name".into(), "Renamed".into());
+    fields.insert("password".into(), "new-password".into());
     for window in [1, 2] {
-        plugin
-            .event(
-                scoped(
-                    window,
-                    HostEvent::SourceManage {
-                        source_id: "nas".into(),
-                        action: iris_plugin_sdk::api::SourceManageAction::Configure,
-                    },
-                ),
-                &mut host,
-            )
-            .unwrap();
+        open_edit(&mut plugin, &mut host, window);
     }
-    plugin
-        .event(
-            scoped(
-                1,
-                HostEvent::ModalSubmit {
-                    id: "webdav.edit".into(),
-                    values: fields.clone(),
-                    action: None,
-                },
-            ),
-            &mut host,
-        )
-        .unwrap();
+    assert!(submit_edit(&mut plugin, &mut host, 1, fields.clone()).is_empty());
     let cmds = complete_probe(
         &mut plugin,
         &mut host,
@@ -410,19 +395,7 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
         matches!(task, Task::SecretWrite { key, value:Some(v), .. } if key.starts_with("cred.") && v == "new-password")
     );
     assert_eq!(plugin.servers[0].name, "NAS");
-    let busy = plugin
-        .event(
-            scoped(
-                2,
-                HostEvent::ModalSubmit {
-                    id: "webdav.edit".into(),
-                    values: fields,
-                    action: None,
-                },
-            ),
-            &mut host,
-        )
-        .unwrap();
+    let busy = submit_edit(&mut plugin, &mut host, 2, fields);
     assert!(matches!(&busy[0], HostCommand::ShowToast { .. }));
     assert!(host.tasks.is_empty());
     plugin
@@ -812,7 +785,7 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
 }
 
 #[test]
-fn probe_test_and_save_verify_connection_before_saving() {
+fn connect_verifies_before_writing_credentials_and_opens_only_after_commit() {
     let (mut plugin, mut host) = fixture("https://nas.example/dav/");
     let values = BTreeMap::from([
         ("name".into(), "Home NAS".into()),
@@ -827,8 +800,8 @@ fn probe_test_and_save_verify_connection_before_saving() {
                 1,
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
-                    values: values.clone(),
-                    action: Some(modal::TEST_ACTION_ID.into()),
+                    values,
+                    action: None,
                 },
             ),
             &mut host,
@@ -871,8 +844,9 @@ fn probe_test_and_save_verify_connection_before_saving() {
     let (http_op, task) = host.pop();
     assert!(matches!(
         task,
-        Task::HttpStart { method, origin_grant: Some(Id(501)), .. } if method == "PROPFIND"
+        Task::HttpStart { method, origin_grant: Some(Id(501)), follow_redirects: false, timeout_ms: Some(15_000), .. } if method == "PROPFIND"
     ));
+    assert!(host.tasks.is_empty());
     plugin
         .event(
             scoped(
@@ -885,13 +859,24 @@ fn probe_test_and_save_verify_connection_before_saving() {
             &mut host,
         )
         .unwrap();
-    let (read_op, _) = host.pop();
+    let (read_op, task) = host.pop();
+    assert!(matches!(
+        task,
+        Task::HttpRead {
+            handle: Id(880),
+            ..
+        }
+    ));
+    assert!(
+        host.tasks.is_empty(),
+        "HTTP 207 alone cannot authorize a write"
+    );
     host.blobs.insert(
         Id(881),
         b"<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Movies/</d:href><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:response><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
             .to_vec(),
     );
-    let tested = plugin
+    let checked = plugin
         .event(
             scoped(
                 1,
@@ -901,47 +886,12 @@ fn probe_test_and_save_verify_connection_before_saving() {
         )
         .unwrap();
     assert!(host.closed.contains(&Id(880)));
-    let [HostCommand::OpenModal { modal }] = tested.as_slice() else {
-        panic!("expected refreshed modal with probe status, got {tested:?}");
-    };
-    assert_eq!(modal.id, modal::ADD_MODAL_ID);
-    assert!(
-        modal
-            .status
-            .as_ref()
-            .is_some_and(|s| s.text.contains("已连通 · 2 项")),
-        "expected declarative modal.status, got {:?}",
-        modal.status
-    );
-    assert!(
-        !modal
-            .widgets
-            .iter()
-            .any(|w| matches!(w, iris_plugin_sdk::api::Widget::Badge { .. })),
-        "probe status must not hijack Widget::Badge"
-    );
-    // Test-only probe must NOT persist the server yet.
+    assert!(checked.is_empty());
     assert_eq!(plugin.servers.len(), 1);
-
-    // Primary submit (`action: None`) with identical values reuses the verified probe receipt
-    // and commits directly without an extra HTTP roundtrip.
-    let save_cmds = plugin
-        .event(
-            scoped(
-                1,
-                HostEvent::ModalSubmit {
-                    id: modal::ADD_MODAL_ID.into(),
-                    values,
-                    action: None,
-                },
-            ),
-            &mut host,
-        )
-        .unwrap();
-    assert!(save_cmds.is_empty());
     let (sec_op, task) = host.pop();
-    assert!(matches!(task, Task::SecretWrite { .. }));
-    plugin
+    assert!(matches!(task, Task::SecretWrite { value: Some(secret), .. } if secret == "pw"));
+    assert!(host.tasks.is_empty());
+    let pending = plugin
         .event(
             scoped(
                 1,
@@ -950,6 +900,8 @@ fn probe_test_and_save_verify_connection_before_saving() {
             &mut host,
         )
         .unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(plugin.servers.len(), 1);
     let (state_op, task) = host.pop();
     assert!(matches!(task, Task::StateWrite { .. }));
     let done_cmds = plugin
@@ -962,6 +914,11 @@ fn probe_test_and_save_verify_connection_before_saving() {
         )
         .unwrap();
     assert_eq!(plugin.servers.len(), 2);
+    assert_eq!(plugin.servers[1].base_path, "/");
+    assert!(host.tasks.is_empty());
+    assert!(done_cmds.iter().any(|c| matches!(
+        c, HostCommand::CloseModal { id: Some(id) } if id == modal::ADD_MODAL_ID
+    )));
     assert!(done_cmds.iter().any(|c| matches!(
         c,
         HostCommand::OpenSourceFolder { source_id, folder_id: None } if source_id == "home-nas"
@@ -1023,149 +980,449 @@ fn probe_auth_failure_reports_actionable_error_without_saving() {
         .unwrap();
     assert!(host.closed.contains(&Id(601)));
     assert_eq!(plugin.servers.len(), 1, "failed probe must not save server");
+    assert!(host.tasks.is_empty());
+    assert!(plugin.windows[&Id(1)].probe.is_none());
     assert!(matches!(
         err_cmds.as_slice(),
         [HostCommand::ShowToast { message }] if message.contains("用户名或密码不对")
     ));
 }
 
-#[test]
-fn probe_rejects_commit_and_test_refresh_if_edited_server_was_removed_mid_probe() {
-    for action in [None, Some(modal::TEST_ACTION_ID)] {
-        let (mut plugin, mut host) = fixture("https://nas.example/dav/");
-        // Window 1 opens Edit for "nas" and starts a probe reusing stored credentials.
-        let edit_cmds = plugin
-            .event(
-                scoped(
-                    1,
-                    HostEvent::SourceManage {
-                        source_id: "nas".into(),
-                        action: iris_plugin_sdk::api::SourceManageAction::Configure,
-                    },
-                ),
-                &mut host,
-            )
-            .unwrap();
-        assert!(matches!(
-            edit_cmds.as_slice(),
-            [HostCommand::OpenModal { .. }]
-        ));
-
-        let values = BTreeMap::from([
-            ("name".into(), "NAS Renamed".into()),
-            ("endpoint".into(), "https://nas.example/dav/".into()),
-            ("auth".into(), "basic".into()),
-            ("username".into(), "test".into()),
-            ("password".into(), String::new()),
-        ]);
-        plugin
-            .event(
-                scoped(
-                    1,
-                    HostEvent::ModalSubmit {
-                        id: modal::EDIT_MODAL_ID.into(),
-                        values,
-                        action: action.map(str::to_owned),
-                    },
-                ),
-                &mut host,
-            )
-            .unwrap();
-        let (origin_op, _) = host.pop();
-        plugin
-            .event(
-                scoped(
-                    1,
-                    done(
-                        origin_op,
-                        json!({"ok":{"origin":"https://nas.example","origin_grant":"700","insecure_auth":false}}),
-                    ),
-                ),
-                &mut host,
-            )
-            .unwrap();
-        let (sec_read_op, _) = host.pop();
-        plugin
-            .event(
-                scoped(1, done(sec_read_op, json!({"ok":{"store_value":"pw"}}))),
-                &mut host,
-            )
-            .unwrap();
-        let (http_op, _) = host.pop();
-
-        // While window 1's PROPFIND is in flight, window 2 removes "nas".
-        plugin
-            .event(
-                scoped(
-                    2,
-                    HostEvent::SourceManage {
-                        source_id: "nas".into(),
-                        action: iris_plugin_sdk::api::SourceManageAction::Remove,
-                    },
-                ),
-                &mut host,
-            )
-            .unwrap();
-        let (rm_state_op, _) = host.pop();
-        plugin
-            .event(
-                scoped(
-                    2,
-                    done(rm_state_op, json!({"ok":{"stored":true,"revision":"3"}})),
-                ),
-                &mut host,
-            )
-            .unwrap();
-        // Drain cleanup secret delete from Remove.
-        let _ = host.pop();
-        assert!(plugin.servers.is_empty());
-
-        // Now window 1's PROPFIND completes with 207 Multi-Status.
-        plugin
-            .event(
-                scoped(
-                    1,
-                    done(
-                        http_op,
-                        json!({"ok":{"state":"response","stream_handle":"701","status":207,"url":"https://nas.example/dav/","headers":[],"written":null}}),
-                    ),
-                ),
-                &mut host,
-            )
-            .unwrap();
-        let (read_op, _) = host.pop();
-        host.blobs.insert(
-            Id(702),
-            b"<d:multistatus xmlns:d='DAV:'></d:multistatus>".to_vec(),
-        );
-        let cmds = plugin
-            .event(
-                scoped(
-                    1,
-                    done(read_op, json!({"ok":{"eof":true,"text":null,"blob":"702"}})),
-                ),
-                &mut host,
-            )
-            .unwrap();
-        assert!(
-            plugin.servers.is_empty(),
-            "action={action:?}: removed server must never be resurrected"
-        );
-        assert!(
-            matches!(
-                cmds.as_slice(),
-                [HostCommand::ShowToast { message }] if message.contains("已经被移除")
+fn open_edit(
+    plugin: &mut WebDav,
+    host: &mut Mock,
+    window: u64,
+) -> iris_plugin_sdk::api::PluginModal {
+    let mut commands = plugin
+        .event(
+            scoped(
+                window,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Configure,
+                },
             ),
-            "action={action:?}: expected stale-removed error toast, got {cmds:?}"
+            host,
+        )
+        .unwrap();
+    let Some(HostCommand::OpenModal { modal }) = commands.pop() else {
+        panic!("expected an edit form");
+    };
+    assert!(commands.is_empty());
+    *modal
+}
+
+fn edit_fields() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("name".into(), "NAS Renamed".into()),
+        ("endpoint".into(), "https://nas.example/dav/".into()),
+        ("auth".into(), "basic".into()),
+        ("username".into(), "test".into()),
+        ("password".into(), String::new()),
+        ("more_options".into(), "false".into()),
+    ])
+}
+
+fn submit_edit(
+    plugin: &mut WebDav,
+    host: &mut Mock,
+    window: u64,
+    values: BTreeMap<String, String>,
+) -> Vec<HostCommand> {
+    plugin
+        .event(
+            scoped(
+                window,
+                HostEvent::ModalSubmit {
+                    id: modal::EDIT_MODAL_ID.into(),
+                    values,
+                    action: None,
+                },
+            ),
+            host,
+        )
+        .unwrap()
+}
+
+#[test]
+fn collapsed_edit_probes_and_persists_the_saved_folder_and_keeps_the_credential() {
+    use iris_plugin_sdk::api::Widget;
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    plugin.servers[0].base_path = "/Movies".into();
+    let form = open_edit(&mut plugin, &mut host, 1);
+    assert_eq!(form.title, "编辑「NAS」");
+    assert_eq!(form.submit_label.as_deref(), Some("连接"));
+    assert!(form.secondary_actions.is_empty());
+    assert!(form.widgets.iter().any(|w| matches!(
+        w, Widget::Toggle { id, checked: true, action_id: None, .. } if id == "more_options"
+    )));
+    assert!(form.widgets.iter().any(|w| matches!(
+        w, Widget::Input { id, value, visible_when: Some(cond), .. }
+            if id == "base_path" && value == "/Movies" && cond.field == "more_options" && cond.matches("true")
+    )));
+    assert!(form.widgets.iter().any(|w| matches!(
+        w, Widget::Input {id, value, secret: true, ..} if id == "password" && value.is_empty()
+    )));
+    assert!(submit_edit(&mut plugin, &mut host, 1, edit_fields()).is_empty());
+    assert!(
+        complete_probe(
+            &mut plugin,
+            &mut host,
+            1,
+            "https://nas.example",
+            "https://nas.example/dav/Movies/",
+            true
+        )
+        .is_empty()
+    );
+    let (write, task) = host.pop();
+    let Task::StateWrite {
+        value: Some(raw), ..
+    } = task
+    else {
+        panic!("expected a configuration write without changing the secret");
+    };
+    let saved = config::decode_servers(Some(&raw)).unwrap();
+    assert_eq!(saved[0].base_path, "/Movies");
+    assert_eq!(config::secret_key(&saved[0]), Some(FIXTURE_CRED_KEY));
+    let result = plugin
+        .event(
+            scoped(1, done(write, json!({"ok":{"stored":true}}))),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.servers, saved);
+    assert!(host.tasks.is_empty());
+    assert!(result.iter().any(|cmd| matches!(
+        cmd,
+        HostCommand::SetSources { sources }
+            if sources[0].subtitle.as_deref() == Some("https://nas.example/dav/ · /Movies")
+    )));
+    assert!(result.iter().any(|cmd| matches!(
+        cmd,
+        HostCommand::OpenSourceFolder { source_id, folder_id: None } if source_id == "nas"
+    )));
+
+    // An explicitly cleared field is distinct from an omitted field.
+    let mut fields = edit_fields();
+    fields.insert("more_options".into(), "true".into());
+    fields.insert("base_path".into(), String::new());
+    let reset =
+        modal::validate_modal_submit(&plugin.servers, modal::EDIT_MODAL_ID, Some("nas"), &fields)
+            .unwrap();
+    assert_eq!(reset.conn.base_path, "/");
+    assert_eq!(config::secret_key(&reset.conn), Some(FIXTURE_CRED_KEY));
+}
+
+#[test]
+fn undeclared_secondary_submission_cannot_start_a_connection() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    let form = open_edit(&mut plugin, &mut host, 1);
+    let commands = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalSubmit {
+                    id: form.id,
+                    values: edit_fields(),
+                    action: Some("unexpected".into()),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [HostCommand::ShowToast { .. }]
+    ));
+    assert!(host.tasks.is_empty());
+    assert!(plugin.windows[&Id(1)].probe.is_none());
+}
+
+#[test]
+fn changed_login_or_server_requires_matching_credentials_before_io() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    let original = plugin.servers.clone();
+    let form = open_edit(&mut plugin, &mut host, 1);
+    assert!(form.widgets.iter().any(|w| matches!(
+        w, iris_plugin_sdk::api::Widget::Toggle { id, checked: false, .. } if id == "more_options"
+    )));
+    for (field, value, message) in [
+        (
+            "endpoint",
+            "https://other.example/dav/",
+            "改了地址，密码要重新填一次",
+        ),
+        (
+            "endpoint",
+            "http://nas.example/dav/",
+            "改了地址，密码要重新填一次",
+        ),
+        (
+            "endpoint",
+            "https://nas.example:5006/dav/",
+            "改了地址，密码要重新填一次",
+        ),
+        ("endpoint", "https://nas.example/a%2Fb", "地址里的路径无效"),
+        (
+            "endpoint",
+            "https://user:secret@nas.example/dav/",
+            "不能带账号密码",
+        ),
+        ("username", "different", "改了用户名，密码要重新填一次"),
+        ("auth", "token", "改了登录方式，令牌要重新填一次"),
+    ] {
+        let mut fields = edit_fields();
+        fields.insert(field.into(), value.into());
+        let commands = submit_edit(&mut plugin, &mut host, 1, fields);
+        assert!(
+            matches!(commands.as_slice(), [HostCommand::ShowToast { message: text }] if text.contains(message)),
+            "{commands:?}"
         );
+        assert!(host.tasks.is_empty());
+        assert_eq!(plugin.servers, original);
     }
 }
 
 #[test]
-fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded() {
+fn edit_timeout_and_cancel_leave_original_untouched_and_retry_rechecks() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    let original = plugin.servers.clone();
+    open_edit(&mut plugin, &mut host, 1);
+    assert!(submit_edit(&mut plugin, &mut host, 1, edit_fields()).is_empty());
+    let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+    let failed = plugin
+        .event(
+            scoped(1, completed_err(http, ErrorCode::Timeout, None)),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        matches!(failed.as_slice(), [HostCommand::ShowToast { message }] if message.contains("太久没有回应"))
+    );
+    assert_eq!(plugin.servers, original);
+    assert!(host.tasks.is_empty());
+    assert!(plugin.windows[&Id(1)].probe.is_none());
+
+    assert!(submit_edit(&mut plugin, &mut host, 1, edit_fields()).is_empty());
+    let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+    let response = json!({"ok":{
+        "state":"response", "stream_handle":"701", "status":207,
+        "url":"https://nas.example/dav/", "headers":[]
+    }});
+    plugin
+        .event(scoped(1, done(http, response)), &mut host)
+        .unwrap();
+    let (read, task) = host.pop();
+    assert!(matches!(
+        task,
+        Task::HttpRead {
+            handle: Id(701),
+            ..
+        }
+    ));
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalCancel {
+                    id: modal::EDIT_MODAL_ID.into(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(host.closed.contains(&read) && host.closed.contains(&Id(701)));
+    let late = plugin
+        .event(
+            scoped(1, completed_err(read, ErrorCode::Cancelled, None)),
+            &mut host,
+        )
+        .unwrap();
+    assert!(late.is_empty());
+    assert!(host.tasks.is_empty());
+    assert_eq!(plugin.servers, original);
+}
+
+fn start_secret_update(plugin: &mut WebDav, host: &mut Mock) -> (Id, String) {
+    open_edit(plugin, host, 1);
+    let mut fields = edit_fields();
+    fields.insert("password".into(), "replacement".into());
+    assert!(submit_edit(plugin, host, 1, fields).is_empty());
+    let checked = complete_probe(
+        plugin,
+        host,
+        1,
+        "https://nas.example",
+        "https://nas.example/dav/",
+        false,
+    );
+    assert!(checked.is_empty());
+    let (write, task) = host.pop();
+    let Task::SecretWrite {
+        key,
+        value: Some(secret),
+        ..
+    } = task
+    else {
+        panic!("expected new secret");
+    };
+    assert_eq!(secret, "replacement");
+    assert_ne!(key, FIXTURE_CRED_KEY);
+    assert!(host.tasks.is_empty());
+    (write, key)
+}
+
+#[test]
+fn cancelling_during_storage_never_opens_a_folder_or_drops_the_committed_credential() {
+    for state_sent in [false, true] {
+        let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+        let original = plugin.servers.clone();
+        let (secret, new_key) = start_secret_update(&mut plugin, &mut host);
+        let stored = |op| scoped(1, done(op, json!({"ok":{"stored":true}})));
+        let pending = if state_sent {
+            assert!(plugin.event(stored(secret), &mut host).unwrap().is_empty());
+            let (write, task) = host.pop();
+            assert!(matches!(task, Task::StateWrite { .. }));
+            write
+        } else {
+            secret
+        };
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::ModalCancel {
+                        id: modal::EDIT_MODAL_ID.into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(host.tasks.is_empty());
+        let commands = plugin.event(stored(pending), &mut host).unwrap();
+        let unused = if state_sent {
+            assert_eq!(
+                config::secret_key(&plugin.servers[0]),
+                Some(new_key.as_str())
+            );
+            assert!(matches!(
+                commands.as_slice(),
+                [
+                    HostCommand::SetSources { .. },
+                    HostCommand::PublishSourceSummaries { .. }
+                ]
+            ));
+            FIXTURE_CRED_KEY
+        } else {
+            assert_eq!(plugin.servers, original);
+            assert!(commands.is_empty());
+            new_key.as_str()
+        };
+        assert!(
+            matches!(host.pop().1, Task::SecretWrite { key, value: None, .. } if key == unused)
+        );
+        assert!(host.tasks.is_empty());
+        assert!(!plugin.config.is_saving());
+    }
+}
+
+#[test]
+fn save_failure_discards_only_new_secret_and_identical_retry_rechecks() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    let original = plugin.servers.clone();
+    let (write, key) = start_secret_update(&mut plugin, &mut host);
+    let failed = plugin
+        .event(
+            scoped(1, done(write, json!({"ok":{"stored":false}}))),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(failed.as_slice(), [HostCommand::ShowToast { .. }]));
+    assert!(
+        matches!(host.pop().1, Task::SecretWrite { key: removed, value: None, .. } if removed == key)
+    );
+    assert!(host.tasks.is_empty());
+    assert_eq!(plugin.servers, original);
+    let mut fields = edit_fields();
+    fields.insert("password".into(), "replacement".into());
+    assert!(submit_edit(&mut plugin, &mut host, 1, fields).is_empty());
+    assert!(matches!(host.pop().1, Task::OriginLookup { .. }));
+    assert!(host.tasks.is_empty());
+}
+
+#[test]
+fn connect_rejects_commit_if_edited_server_was_removed_or_changed_mid_probe() {
+    for remove in [true, false] {
+        let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+        open_edit(&mut plugin, &mut host, 1);
+        assert!(submit_edit(&mut plugin, &mut host, 1, edit_fields()).is_empty());
+        let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+        if remove {
+            plugin
+                .event(
+                    scoped(
+                        2,
+                        HostEvent::SourceManage {
+                            source_id: "nas".into(),
+                            action: SourceManageAction::Remove,
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+        } else {
+            open_edit(&mut plugin, &mut host, 2);
+            let mut fields = edit_fields();
+            fields.insert("name".into(), "Other window".into());
+            assert!(submit_edit(&mut plugin, &mut host, 2, fields).is_empty());
+            assert!(
+                complete_probe(
+                    &mut plugin,
+                    &mut host,
+                    2,
+                    "https://nas.example",
+                    "https://nas.example/dav/",
+                    true
+                )
+                .is_empty()
+            );
+        }
+        let (write, task) = host.pop();
+        assert!(matches!(task, Task::StateWrite { .. }));
+        plugin
+            .event(
+                scoped(2, done(write, json!({"ok":{"stored":true,"revision":"3"}}))),
+                &mut host,
+            )
+            .unwrap();
+        let expected = if remove {
+            assert!(
+                matches!(host.pop().1, Task::SecretWrite { key, value: None, .. } if key == FIXTURE_CRED_KEY)
+            );
+            assert!(plugin.servers.is_empty());
+            "已经被移除"
+        } else {
+            assert_eq!(plugin.servers[0].name, "Other window");
+            "另一个窗口更改"
+        };
+        let current = plugin.servers.clone();
+        let commands = finish_probe(&mut plugin, &mut host, 1, http, "https://nas.example/dav/");
+        assert!(
+            matches!(commands.as_slice(),
+            [HostCommand::ShowToast { message }] if message.contains(expected)),
+            "{commands:?}"
+        );
+        assert_eq!(plugin.servers, current);
+        assert!(host.tasks.is_empty());
+    }
+}
+
+#[test]
+fn connect_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded() {
     let (mut plugin, mut host) = fixture("https://nas.example/dav/");
 
-    // Window 2 starts a ProbeJob { save_after: true } to add a second server.
+    // Window 2 starts connecting to a second server.
     let values = BTreeMap::from([
         ("name".into(), "Office NAS".into()),
         ("endpoint".into(), "https://office.example/dav/".into()),
@@ -1276,14 +1533,14 @@ fn stale_probe_seq_completion_preserves_active_probe() {
                 HostEvent::ModalSubmit {
                     id: modal::ADD_MODAL_ID.into(),
                     values,
-                    action: Some(modal::TEST_ACTION_ID.into()),
+                    action: None,
                 },
             ),
             &mut host,
         )
         .unwrap();
     let (active_op, _) = host.pop();
-    let ProbeState::Running(active_probe) = &plugin.windows.get(&Id(1)).unwrap().probe else {
+    let Some(active_probe) = &plugin.windows.get(&Id(1)).unwrap().probe else {
         panic!("expected running probe");
     };
     let active_seq = active_probe.seq;
@@ -1310,7 +1567,7 @@ fn stale_probe_seq_completion_preserves_active_probe() {
     assert!(
         matches!(
             &plugin.windows.get(&Id(1)).unwrap().probe,
-            ProbeState::Running(p) if p.seq == active_seq
+            Some(p) if p.seq == active_seq
         ),
         "stale probe completion must restore active probe instead of cancelling it"
     );
@@ -1321,8 +1578,8 @@ fn stale_probe_seq_completion_preserves_active_probe() {
 }
 
 #[test]
-fn manifest_and_declarative_modal_expose_0_0_3_contracts() {
-    use iris_plugin_sdk::api::{FieldCondition, ModalAction, Widget, v2::Manifest};
+fn manifest_and_add_modal_declare_one_primary_action_and_conditional_fields() {
+    use iris_plugin_sdk::api::{FieldCondition, Widget, v2::Manifest};
 
     let manifest: Manifest = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     manifest.validate().unwrap();
@@ -1338,15 +1595,13 @@ fn manifest_and_declarative_modal_expose_0_0_3_contracts() {
         Some("WebDAV")
     );
 
-    let add = modal::build_modal(None, false);
+    let add = modal::build_modal(None);
     assert_eq!(add.id, modal::ADD_MODAL_ID);
-    assert_eq!(
-        add.secondary_actions,
-        vec![ModalAction {
-            id: "test".into(),
-            label: "测试连接".into(),
-        }]
-    );
+    assert_eq!(add.title, "添加 WebDAV");
+    assert!(add.subtitle.is_none());
+    assert_eq!(add.submit_label.as_deref(), Some("连接"));
+    assert!(add.cancel_label.is_none(), "the host localizes Cancel");
+    assert!(add.secondary_actions.is_empty());
     assert!(add.status.is_none());
 
     let auth_options: Vec<String> = add
@@ -1389,26 +1644,16 @@ fn manifest_and_declarative_modal_expose_0_0_3_contracts() {
     );
     assert!(add.widgets.iter().any(|w| matches!(
         w,
-        Widget::Label {
-            muted: true,
-            visible_when: Some(cond),
-            ..
-        } if *cond == FieldCondition::equals_any("auth", ["basic", "token"])
+        Widget::Toggle {
+            id, label, checked: false, action_id: None, visible_when: None,
+        } if id == "more_options" && label == "更多选项"
     )));
-
-    let probed = modal::build_modal_with_probe(None, false, Some(7));
-    assert!(
-        probed
-            .status
-            .as_ref()
-            .is_some_and(|s| s.text == "已连通 · 7 项" && s.color.is_some())
+    assert_eq!(
+        find_input("base_path"),
+        (false, Some(FieldCondition::equals("more_options", "true")))
     );
-    assert!(
-        !probed
-            .widgets
-            .iter()
-            .any(|w| matches!(w, Widget::Badge { .. }))
-    );
+    assert_eq!(find_input("name"), (false, None));
+    assert_eq!(find_input("endpoint"), (false, None));
 
     // Legacy auth values and `secret` field are strictly rejected.
     for (auth, key) in [("bearer", "secret"), ("none", "secret")] {
@@ -1646,7 +1891,7 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
         }] if field == "endpoint"
     ));
 
-    // HTTP 404 -> NotFound + focus_field = Some("base_path").
+    // At the root the starting folder is hidden, so a 404 should focus the address.
     let cmds = run_http(
         &mut plugin,
         &mut host,
@@ -1662,6 +1907,28 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
         cmds.as_slice(),
         [HostCommand::SourceError {
             request_id: Id(15),
+            kind: SourceErrorKind::NotFound,
+            focus_field: Some(field),
+            message,
+        }] if field == "endpoint" && message.contains("更多选项")
+    ));
+
+    plugin.servers[2].base_path = "/Movies".into();
+    let cmds = run_http(
+        &mut plugin,
+        &mut host,
+        20,
+        "anon-nas",
+        "https://anon.example",
+        "https://anon.example/dav/Movies/",
+        false,
+        404,
+        json!([]),
+    );
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(20),
             kind: SourceErrorKind::NotFound,
             focus_field: Some(field),
             ..

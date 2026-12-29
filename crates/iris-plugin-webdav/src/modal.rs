@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use iris_plugin_sdk::{
     api::{
-        Color, FieldCondition, PluginModal, is_bidi_control, is_valid_id,
+        FieldCondition, PluginModal, is_bidi_control, is_valid_id,
         v2::{HostCommand, source::SourceDescriptor},
         validate_single_line,
     },
@@ -12,13 +12,11 @@ use iris_plugin_sdk::{
     ui::{self, ModalBuilder},
 };
 
-use super::protocol::validate_stream_url;
-
-use super::protocol::{WebDavAuth, WebDavConnection, normalize_dav_path};
+use super::protocol::{WebDavAuth, WebDavConnection, normalize_dav_path, validate_stream_url};
 
 pub(super) const ADD_MODAL_ID: &str = "webdav.add";
 pub(super) const EDIT_MODAL_ID: &str = "webdav.edit";
-pub(super) const TEST_ACTION_ID: &str = "test";
+const MORE_OPTIONS: &str = "more_options";
 /// Provider-level summary key under which configured connections are published, so the
 /// host can list them (e.g. "家庭 NAS") after a restart without waking this plugin.
 pub(super) const SUMMARY_SOURCE_ID: &str = "webdav";
@@ -132,20 +130,12 @@ pub(super) fn allocate_id(servers: &[WebDavConnection], name: &str, endpoint: &s
         .unwrap_or_else(|| format!("dav-{}", servers.len() + 1))
 }
 
-pub(super) fn build_modal(existing: Option<&WebDavConnection>, has_secret: bool) -> PluginModal {
-    build_modal_with_probe(existing, has_secret, None)
-}
-
-pub(super) fn build_modal_with_probe(
-    existing: Option<&WebDavConnection>,
-    has_secret: bool,
-    probe_items: Option<usize>,
-) -> PluginModal {
+pub(super) fn build_modal(existing: Option<&WebDavConnection>) -> PluginModal {
     let (modal_id, title) = match existing {
-        Some(c) => (
-            EDIT_MODAL_ID,
-            clean_descriptor_text(&format!("编辑 WebDAV · {}", display_name(c)), 256),
-        ),
+        Some(c) => {
+            let name = clean_descriptor_text(&display_name(c), 256 - "编辑「」".len());
+            (EDIT_MODAL_ID, format!("编辑「{name}」"))
+        }
         None => (ADD_MODAL_ID, "添加 WebDAV".into()),
     };
     let (auth_key, username) = match existing.map(|c| &c.auth) {
@@ -161,30 +151,20 @@ pub(super) fn build_modal_with_probe(
         .map(|c| clean_descriptor_text(&c.endpoint, 4096))
         .unwrap_or_default();
     let base_val = existing
-        .map(|c| {
-            let cleaned = clean_descriptor_text(&c.base_path, 4096);
-            if cleaned.is_empty() {
-                "/".into()
-            } else {
-                cleaned
-            }
-        })
+        .map(|c| clean_descriptor_text(&c.base_path, 4096))
+        .filter(|path| !path.is_empty())
         .unwrap_or_else(|| "/".into());
-    let sec_hint = if has_secret {
-        "已保存，留空就沿用。改了地址、登录方式或用户名，要重新填一次。"
-    } else {
-        "存进系统钥匙串，不写进配置文件"
-    };
-    let mut builder = ModalBuilder::new(modal_id, title)
-        .subtitle("NAS、Nextcloud、AList、dufs 这类 WebDAV 存储都可以。")
-        .input("name", "名称", name_val, "例如：家里的 NAS")
+    let saved_auth = existing
+        .filter(|c| super::config::secret_key(c).is_some())
+        .map(|c| &c.auth);
+    ModalBuilder::new(modal_id, title)
+        .input("name", "名称", name_val, "家里的 NAS")
         .input(
             "endpoint",
             "地址",
             endpoint_val,
             "https://nas.local:5006/dav",
         )
-        .label("不要把账号密码写进地址里", true, false)
         .select_pairs(
             "auth",
             Some("登录方式".into()),
@@ -200,39 +180,39 @@ pub(super) fn build_modal_with_probe(
             "username",
             "用户名",
             username,
-            "输入用户名",
+            "",
             FieldCondition::equals("auth", "basic"),
         )
         .secret_input_when(
             "password",
             "密码",
-            "输入密码",
+            if matches!(saved_auth, Some(WebDavAuth::Basic { .. })) {
+                "地址和用户名不变时可留空"
+            } else {
+                ""
+            },
             FieldCondition::equals("auth", "basic"),
         )
         .secret_input_when(
             "token",
             "令牌",
-            "输入访问令牌",
+            if matches!(saved_auth, Some(WebDavAuth::Bearer)) {
+                "地址不变时可留空"
+            } else {
+                ""
+            },
             FieldCondition::equals("auth", "token"),
         )
-        .label_when(
-            sec_hint,
-            true,
-            false,
-            FieldCondition::equals_any("auth", ["basic", "token"]),
+        .toggle(MORE_OPTIONS, "更多选项", base_val != "/", None)
+        .input_when(
+            "base_path",
+            "从哪个文件夹开始",
+            base_val,
+            "/Movies",
+            FieldCondition::equals(MORE_OPTIONS, "true"),
         )
-        .input("base_path", "从哪个文件夹开始", base_val, "/Movies")
-        .label("可留空，从根目录开始", true, false)
-        .secondary_action(TEST_ACTION_ID, "测试连接")
-        .submit_label("保存并连接")
-        .cancel_label("取消");
-    if let Some(count) = probe_items {
-        builder = builder.status(
-            format!("已连通 · {count} 项"),
-            Some(Color::Hex("#34D399".into())),
-        );
-    }
-    builder.build()
+        .submit_label("连接")
+        .build()
 }
 
 pub(super) struct ValidatedServer {
@@ -250,8 +230,7 @@ pub(super) fn validate_modal_submit(
     let edit = if modal_id == ADD_MODAL_ID {
         None
     } else if modal_id == EDIT_MODAL_ID {
-        let id = editing_id
-            .ok_or("未找到正在编辑的连接，它可能刚被移除。请关掉这个窗口重新打开编辑。")?;
+        let id = editing_id.ok_or("未找到正在编辑的连接，它可能已更改或移除。请重新打开编辑。")?;
         Some(
             servers
                 .iter()
@@ -267,6 +246,12 @@ pub(super) fn validate_modal_submit(
     let field = |key| values.get(key).map_or("", String::as_str);
     let name = field("name").trim();
     let endpoint = field("endpoint").trim();
+    // The host omits hidden fields. Only an explicitly cleared path resets an edit to root.
+    let base_path = values
+        .get("base_path")
+        .map(String::as_str)
+        .or_else(|| edit.map(|c| c.base_path.as_str()))
+        .unwrap_or_default();
     let username = field("username").trim();
     let (auth, secret) = match field("auth") {
         "anonymous" => (WebDavAuth::None, ""),
@@ -288,59 +273,67 @@ pub(super) fn validate_modal_submit(
         && (validate_single_line(username, 256).is_err() || username.contains(':'));
     let invalid_secret =
         auth != WebDavAuth::None && (secret.len() > 2048 || secret.contains(['\r', '\n', '\0']));
-    if name.is_empty()
-        || validate_single_line(name, 256).is_err()
+    if name.is_empty() {
+        return Err("请填写名称。".into());
+    }
+    if validate_single_line(base_path, 4096).is_err() {
+        return Err("「更多选项」里的起始文件夹含有不支持的字符，或者路径太长了。".into());
+    }
+    if validate_single_line(name, 256).is_err()
         || validate_single_line(endpoint, 4096).is_err()
-        || validate_single_line(field("base_path"), 4096).is_err()
         || invalid_basic_user
         || invalid_secret
     {
         return Err(
-            "名称、地址、用户名或凭据里有不支持的字符，或者太长了。检查一下再保存。".into(),
+            "名称、地址、用户名或凭据里有不支持的字符，或者太长了。检查一下再连接。".into(),
         );
     }
-    let mut url = validate_stream_url(endpoint).map_err(
-        |_| "地址要以 http:// 或 https:// 开头，而且不能带账号密码。账号密码请填在下面。",
-    )?;
+    let mut url = validate_stream_url(endpoint)
+        .map_err(|_| "请填写以 http:// 或 https:// 开头的 WebDAV 地址，地址里不能带账号密码。")?;
     url.set_query(None);
     url.set_fragment(None);
-    let reuse = edit.is_some_and(|old| {
-        old.auth == auth
-            && super::config::secret_key(old).is_some()
-            && url::Url::parse(&old.endpoint).is_ok_and(|u| u.origin() == url.origin())
-    });
-    if auth != WebDavAuth::None && secret.is_empty() && !reuse {
-        return Err(match auth {
-            WebDavAuth::Basic { .. } => {
-                "还没填密码。新添加的位置，或改了地址、登录方式、用户名后，都要重新填一次。"
-            }
-            WebDavAuth::Bearer => {
-                "还没填令牌。新添加的位置，或改了地址、登录方式后，都要重新填一次。"
-            }
-            WebDavAuth::None => unreachable!(),
+    let credential_key = if auth == WebDavAuth::None || !secret.is_empty() {
+        None
+    } else {
+        let label = if auth == WebDavAuth::Bearer {
+            "令牌"
+        } else {
+            "密码"
+        };
+        let Some(old) = edit else {
+            return Err(format!("请填写{label}。"));
+        };
+        if !url::Url::parse(&old.endpoint).is_ok_and(|u| u.origin() == url.origin()) {
+            return Err(format!("改了地址，{label}要重新填一次"));
         }
-        .into());
-    }
+        if old.auth != auth {
+            let changed = if matches!(
+                (&old.auth, &auth),
+                (WebDavAuth::Basic { .. }, WebDavAuth::Basic { .. })
+            ) {
+                "用户名"
+            } else {
+                "登录方式"
+            };
+            return Err(format!("改了{changed}，{label}要重新填一次"));
+        }
+        let key = super::config::secret_key(old).ok_or_else(|| format!("请重新填写{label}。"))?;
+        Some(key.to_owned())
+    };
     let id = edit.map_or_else(
         || allocate_id(servers, name, url.as_str()),
         |old| old.id.clone(),
     );
-    let credential_key = if reuse {
-        edit.and_then(super::config::secret_key).map(str::to_owned)
-    } else {
-        None
-    };
     let conn = WebDavConnection {
         id,
         name: name.into(),
         endpoint: url.into(),
-        base_path: normalize_dav_path(field("base_path")),
+        base_path: normalize_dav_path(base_path),
         auth,
         credential_key,
     };
-    conn.root_segments().map_err(
-        |_| "「从哪个文件夹开始」不是有效的路径。写成 /Movies 这样，或留空从根目录开始。",
-    )?;
+    conn.root_segments()
+        .map_err(|_| "WebDAV 地址里的路径无效，请检查地址。")?;
     let secret = (conn.auth != WebDavAuth::None && !secret.is_empty()).then(|| secret.into());
     Ok(ValidatedServer { conn, secret })
 }
