@@ -3281,15 +3281,20 @@ class LatestManifestScriptTests(unittest.TestCase):
 
 
 def _openssl_with_ed25519_rawin():
-    candidates = [os.environ.get("IRIS_TEST_OPENSSL"), shutil.which("openssl"), "/opt/homebrew/opt/openssl@3/bin/openssl"]
+    candidates = [
+        os.environ.get("IRIS_TEST_OPENSSL"), shutil.which("openssl"),
+        "/opt/homebrew/opt/openssl/bin/openssl", "/opt/homebrew/opt/openssl@3/bin/openssl",
+    ]
     for candidate in candidates:
-        if not candidate or not Path(candidate).exists():
+        if not candidate or not Path(candidate).is_file():
             continue
-        probe = subprocess.run(
-            [candidate, "version"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", check=False,
-        )
-        if probe.returncode == 0 and probe.stdout.startswith("OpenSSL 3"):
+        algorithms = subprocess.run([candidate, "list", "-public-key-algorithms"], capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace", timeout=10)
+        if algorithms.returncode or not re.search(r"\bED25519\b", algorithms.stdout, re.IGNORECASE):
+            continue
+        help_text = subprocess.run([candidate, "pkeyutl", "-help"], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", timeout=10)
+        if not help_text.returncode and "-rawin" in (help_text.stdout + "\n" + help_text.stderr).split():
             return candidate
     return None
 
@@ -3333,10 +3338,24 @@ class SignLatestManifestScriptTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.parse_public_keys(base64.b64encode(bytes(31)).decode())
 
+    def test_manifest_fixture_requires_ed25519_and_raw_input(self):
+        for algorithms, options, expected in (
+            ("ED25519", "-rawin", True), ("RSA", "-rawin", False),
+            ("ED25519", "-rawin-extra", False), ("ED25519", "-in", False),
+        ):
+            def probe(cmd, **kwargs):
+                data = {"version": "OpenSSL 4.1", "list": algorithms, "pkeyutl": options}
+                return subprocess.CompletedProcess(cmd, 0, data[cmd[1]], "")
+
+            with (self.subTest(algorithms=algorithms, options=options),
+                  patch.dict(os.environ, {"IRIS_TEST_OPENSSL": sys.executable}),
+                  patch.object(subprocess, "run", side_effect=probe)):
+                self.assertEqual(_openssl_with_ed25519_rawin() is not None, expected)
+
     def test_signs_and_rejects_key_not_listed(self):
         openssl = _openssl_with_ed25519_rawin()
         if openssl is None:
-            self.skipTest("OpenSSL 3 not available")
+            self.skipTest("OpenSSL with Ed25519 and pkeyutl -rawin not available")
         mod = self._load()
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
