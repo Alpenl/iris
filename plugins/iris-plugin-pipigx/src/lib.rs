@@ -1,4 +1,5 @@
 //! Pipi Gaoxiao share-link resolver and minimal media browser for Iris.
+mod crypto;
 mod parser;
 
 use std::collections::BTreeMap;
