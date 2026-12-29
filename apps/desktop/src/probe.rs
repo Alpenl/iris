@@ -394,6 +394,13 @@ impl Probe {
                 if !focus.is_focused(window) || phase != Phase::Paused || view.toggles != 1 {
                     return Err("input focus or playback changed");
                 }
+                if version == 0
+                    && !view
+                        .active_input(cx)
+                        .is_some_and(|field| field.caret_queried)
+                {
+                    return Err("no time field caret query before native composition");
+                }
                 if version > 0
                     && !macos_input::text_is(window, if version == 3 { "00:06" } else { "时间" })?
                 {

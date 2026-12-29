@@ -16,7 +16,7 @@ pub(crate) struct TimeField {
     pub draft: Draft,
     layout: Option<(ShapedLine, Point<Pixels>)>,
     ime_caret: Option<Bounds<Pixels>>,
-    #[cfg(all(feature = "devtools", not(target_os = "macos")))]
+    #[cfg(feature = "devtools")]
     pub(crate) caret_queried: bool,
 }
 
@@ -27,7 +27,7 @@ impl TimeField {
             draft: Draft::default(),
             layout: None,
             ime_caret: None,
-            #[cfg(all(feature = "devtools", not(target_os = "macos")))]
+            #[cfg(feature = "devtools")]
             caret_queried: false,
         }
     }
@@ -402,7 +402,7 @@ impl EntityInputHandler for TimeField {
             point(x(r.start), bounds.top()),
             point(x(r.end), bounds.bottom()),
         );
-        #[cfg(all(feature = "devtools", not(target_os = "macos")))]
+        #[cfg(feature = "devtools")]
         if r.is_empty()
             && rect.size.height > px(0.)
             && self
