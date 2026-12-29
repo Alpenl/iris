@@ -1,8 +1,10 @@
-"""M0-1a/c. Describe immutable Iris 0.0.67 inputs, never installing or running them.
+"""M0-1a/b/c. Describe immutable Iris 0.0.67 inputs, never installing or running them.
 
 Run with a local checkout that contains the frozen commit. With --artifacts DIR
 also check DIR/player/{latest.json,latest.json.sig}, any matching installer
 or delta files there, and DIR/<id>/{SHA256SUMS,<id>-<tag>.irisplugin}.
+The controls section maps frozen action and setting names to their fixture
+owners. Menus, gestures and behavior still require separate replay.
 All Git reads and file checks are offline. Output is inventory, never sign-off.
 """
 import argparse
@@ -68,6 +70,41 @@ def local_refs(root, source, tag):
             left, right = git(root, "rev-list", "--left-right", "--count", f"{source}...{commit}").split()
             refs[ref].update(only_in_frozen=int(left), only_in_ref=int(right))
     return refs
+
+
+def control_inventory(catalog, settings, baseline):
+    """Read only the declaration forms in 0.0.67. Assign F numbers after extracting the names."""
+    def block(text, declaration, end):
+        values = re.findall("^" + re.escape(declaration) + r"\n(.*?)^" + re.escape(end) + "$",
+                            text, re.MULTILINE | re.DOTALL)
+        require(len(values) == 1, f"expected one frozen declaration: {declaration}")
+        return values[0]
+
+    rating_ids = block(catalog, "pub const PHOTO_RATING_ACTIONS: [&str; 6] = [", "];")
+    ratings = re.findall(r'^    "(\w+)",$', rating_ids, re.MULTILINE)
+    require(len(ratings) == 6, "expected six frozen rating actions")
+    entries = block(catalog, "pub const ACTIONS: &[ActionEntry] = &[", "];")
+    actions = []
+    for name, index in re.findall(r'^    (?:act\(\s*"(\w+)",|rating\((\d+),)', entries, re.MULTILINE):
+        if index:
+            require(int(index) < len(ratings), "invalid slot in frozen rating actions")
+            name = ratings[int(index)]
+        actions.append(name)
+    fields = re.findall(r"^    (\w+): [^\n]*=>", block(settings, "settings! {", "}"), re.MULTILINE)
+    result = {}
+    for kind, names, count in (("actions", actions, 100), ("settings", fields, 98)):
+        owners = {}
+        for feature, items in baseline[kind].items():
+            for name in items:
+                require(name not in owners, f"duplicate owner for {kind}: {name}")
+                owners[name] = feature
+        duplicates = sorted(name for name, n in Counter(names).items() if n > 1)
+        require(not duplicates, f"duplicate frozen {kind}: {duplicates}")
+        missing, extra = owners.keys() - set(names), set(names) - owners.keys()
+        require(len(names) == count and not missing and not extra,
+                f"frozen {kind}: {len(names)}/{count}, missing {sorted(missing)}, extra {sorted(extra)}")
+        result[kind] = {name: owners[name] for name in names}
+    return result
 
 
 def read_pinned(directory, filename, expected, max_size):
@@ -165,6 +202,8 @@ def snapshot(root, artifacts):
              "scripts/release/build-media.py", "scripts/release/media-sdk-prebuilt.lock.json",
              "crates/iris-updater/update-signing.pub", "Resources/Plugins/index.json", "Resources/PluginRollback.json"]
     digests = {path: sha256(read(path)).hexdigest() for path in paths + files("third_party")}
+    catalog, settings = (baseline[key].split("#", 1)[0] for key in ("actions_source", "settings_source"))
+    controls = control_inventory(read(catalog).decode(), read(settings).decode(), baseline)
     sdk = parse_evidence_json(read("scripts/release/media-sdk-prebuilt.lock.json"))
     require(sdk["sources_lock_sha256"] == digests["scripts/release/sources.lock.json"]
             and sdk["build_media_sha256"] == digests["scripts/release/build-media.py"], "media recipe mismatch")
@@ -226,9 +265,9 @@ def snapshot(root, artifacts):
         "registry_commit": pins["registry_commit"], "registry_sha256": pins["registry_sha256"],
         "release": dict(player, signature_verified=True if artifacts is not None else None, verified_files=verified,
                         missing_files=sorted(player["downloads"].keys() - set(verified))),
-        "bundled": bundled, "community": community, "examples": examples,
+        "controls": controls, "bundled": bundled, "community": community, "examples": examples,
         "not_verified": ["platform_signatures", "installation", "portable", "profile_isolation", "second_instance",
-                         "offline_replay", "minimum_host", "enable_disable_pin", "webview_runtime",
+                         "offline_replay", "behavior_replay", "minimum_host", "enable_disable_pin", "webview_runtime",
                          "author_contact", "migration"],
     }
 

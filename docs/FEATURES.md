@@ -93,4 +93,6 @@
 | 来源和文档 | [插播与队列](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-app/src/catalog/tests/fencing_queue.rs#L939-L1268)、[本地文档](https://github.com/Alpenl/iris/blob/a0453e73/docs/ARCHITECTURE.md#L488-L494)、[选集与配套包](https://github.com/Alpenl/iris/blob/a0453e73/docs/TESTING.md#L111-L141)。 |
 | 账号、资料、恢复 | [账号诊断](https://github.com/Alpenl/iris/blob/a0453e73/docs/TESTING.md#L207-L245)和[备份及升级](https://github.com/Alpenl/iris/blob/a0453e73/docs/TESTING.md#L365-L405)。分别演练未登录、拒绝、切换身份、资料损坏、断网与升级失败。 |
 
+[冻结源码核对](../scripts/legacy_snapshot.py)按标识逐项归属 100 个可绑定动作（含 6 个评分动作）和 98 个顶层设置字段。历史工作簿的 97 项未列出 F08 的 `next_highlight`、`play_highlights`、`note_highlight`。这些动作也要保留用户绑定及待恢复状态。可绑定的动作数量与默认键位数量不同，静态清点还需用实装回放补证。
+
 本表只定义范围和预期。后续新增编号不得重排既有 F 编号。验证记录按[测试规范](TESTING.md)给出用例、提交、环境、观察结果及缺失项。合成输入通过、人工走查完成和对外发行分别记录。

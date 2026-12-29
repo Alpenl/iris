@@ -1,4 +1,4 @@
-"""M0-1a/c. Never download, install or execute code from a package in a test."""
+"""M0-1a/b/c. Never download, install or execute code from a package in a test."""
 from hashlib import sha256
 import io
 import json
@@ -145,6 +145,41 @@ class LegacyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "local release tag"):
             legacy.local_refs(self.root, old, "v0.0.67")
 
+    def test_control_names_come_from_source_and_each_matches_one_owner(self):
+        # Synthetic source keeps the counterexamples runnable in a shallow checkout.
+        direct = [f"action_{i}" for i in range(94)]
+        ratings = [f"star_{i}" for i in range(6)]
+        fields = [f"field_{i}" for i in range(98)]
+        owners = {"actions": {"F01": direct, "F02": ratings}, "settings": {"F03": fields}}
+        catalog = (
+            "pub const PHOTO_RATING_ACTIONS: [&str; 6] = [\n"
+            + "".join(f'    "{name}",\n' for name in ratings)
+            + "];\npub const ACTIONS: &[ActionEntry] = &[\n"
+            + "".join(f'    act(\n        "{name}", C_PLAY, PLAYBACK, ["a"; 4]),\n' for name in direct)
+            + "".join(f'    rating({i}, "x", "x"),\n' for i in range(6)) + "];\n"
+        )
+        settings = ("settings! {\n" + "".join(f"    {name}: bool => bool,\n" for name in fields)
+                    + "    (field_0, field_1),\n}\n    outside: bool => bool,\n")
+        result = legacy.control_inventory(catalog, settings, owners)
+        self.assertEqual(result["actions"]["star_2"], "F02")
+        self.assertEqual(result["settings"]["field_0"], "F03")
+        for kind, source, before, after in (
+            ("actions", catalog, '    act(\n        "action_0", C_PLAY, PLAYBACK, ["a"; 4]),\n', ""),
+            ("actions", catalog, '"action_0"', '"action_1"'),
+            ("actions", catalog, "rating(0,", "rating(1,"),
+            ("settings", settings, "    field_0: bool => bool,\n", ""),
+            ("settings", settings, "field_0:", "field_1:"),
+            ("settings", settings, "field_0:", "renamed:"),
+        ):
+            changed = source.replace(before, after)
+            self.assertNotEqual(changed, source)
+            with self.subTest(kind=kind, before=before), self.assertRaisesRegex(ValueError, kind):
+                legacy.control_inventory(changed if kind == "actions" else catalog,
+                                         changed if kind == "settings" else settings, owners)
+        owners["actions"]["F04"] = ["action_0"]
+        with self.assertRaisesRegex(ValueError, "actions"):
+            legacy.control_inventory(catalog, settings, owners)
+
     def test_complete_source_or_explicit_missing_history(self):
         source = legacy.inputs()[0]["source"]
         exists = (legacy.ROOT / ".git").exists() and not subprocess.run(
@@ -159,6 +194,10 @@ class LegacyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["source"]["commit"], source)
+        self.assertEqual(len(report["controls"]["actions"]), 100)
+        self.assertEqual(len(report["controls"]["settings"]), 98)
+        self.assertEqual(report["controls"]["actions"]["toggle_pause"], "F01")
+        self.assertIn("behavior_replay", report["not_verified"])
         self.assertEqual(len(report["bundled"]), 2)
         self.assertEqual(len(report["community"]), 6)
         self.assertEqual(len(report["examples"]), 21)
