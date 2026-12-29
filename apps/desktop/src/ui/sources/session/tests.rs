@@ -46,66 +46,100 @@ pub(in crate::ui::sources) fn exchange_bytes<T: Send>(
     on_request: impl FnOnce(),
     run: impl FnOnce() -> T + Send,
 ) -> T {
+    exchange_series(server, &[("opaque", path, response)], on_request, run)
+}
+
+// Check every exact leaf, range, version and request count for a series of
+// separately approved reads. No waiting on the peer for a negative case.
+pub(in crate::ui::sources) fn exchange_series<T: Send>(
+    server: &TcpListener,
+    requests: &[(&str, &str, &[u8])],
+    on_request: impl FnOnce(),
+    run: impl FnOnce() -> T + Send,
+) -> T {
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     let result = std::thread::scope(|scope| {
         let client = scope.spawn(run);
-        let expires = Instant::now() + Duration::from_secs(5);
-        let mut socket = loop {
-            match server.accept() {
-                Ok((socket, _)) => break socket,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    assert!(!client.is_finished() && Instant::now() < expires);
+        let mut on_request = Some(on_request);
+        for &(name, path, response) in requests {
+            let expires = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(!client.is_finished() && Instant::now() < expires);
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("loopback failed: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            let timeout = Some(Duration::from_secs(2));
+            socket.set_read_timeout(timeout).unwrap();
+            socket.set_write_timeout(timeout).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(headers.len() < 4096 && reader.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(!headers.to_lowercase().contains("authorization:"));
+            assert!(!headers.to_lowercase().contains("cookie:"));
+            if path.is_empty() {
+                assert!(headers.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
+                assert!(headers.contains("\r\nDepth: 1\r\n"));
+                let size: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(size < 1024);
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                assert!(std::str::from_utf8(&body).unwrap().contains("getetag"));
+            } else {
+                assert!(headers.starts_with(&format!("GET /dav/{name} HTTP/1.1\r\n")));
+                assert!(headers.contains(&format!("\r\nRange: bytes={path}\r\n")));
+                assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
+            }
+            drop(reader);
+            if let Some(callback) = on_request.take() {
+                callback();
+            }
+            if response.is_empty() {
+                // Keep the peer open. The last reader's cancellation must wake
+                // the blocked request without a timeout or server-side EOF.
+                while !client.is_finished() {
+                    assert!(Instant::now() < expires);
                     std::thread::park_timeout(Duration::from_millis(1));
                 }
-                Err(e) => panic!("loopback failed: {e}"),
+            } else {
+                socket.write_all(response).unwrap();
             }
-        };
-        socket.set_nonblocking(false).unwrap();
-        let timeout = Some(Duration::from_secs(2));
-        socket.set_read_timeout(timeout).unwrap();
-        socket.set_write_timeout(timeout).unwrap();
-        let mut reader = BufReader::new(&socket);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert!(headers.len() < 4096 && reader.read_line(&mut headers).unwrap() > 0);
+            drop(socket);
         }
-        assert!(!headers.to_lowercase().contains("authorization:"));
-        assert!(!headers.to_lowercase().contains("cookie:"));
-        if path.is_empty() {
-            assert!(headers.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
-            assert!(headers.contains("\r\nDepth: 1\r\n"));
-            let size: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("Content-Length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(size < 1024);
-            let mut body = vec![0; size];
-            reader.read_exact(&mut body).unwrap();
-            assert!(std::str::from_utf8(&body).unwrap().contains("getetag"));
-        } else {
-            assert!(headers.starts_with("GET /dav/opaque HTTP/1.1\r\n"));
-            assert!(headers.contains(&format!("\r\nRange: bytes={path}\r\n")));
-            assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
-        }
-        drop(reader);
-        on_request();
-        if response.is_empty() {
-            // Keep the peer open. The last reader's cancellation must wake
-            // the blocked request without a timeout or server-side EOF.
-            while !client.is_finished() {
-                assert!(Instant::now() < expires);
-                std::thread::park_timeout(Duration::from_millis(1));
-            }
-        } else {
-            socket.write_all(response).unwrap();
-        }
-        drop(socket);
         client.join().unwrap()
     });
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     result
+}
+
+#[test]
+fn a_public_playlist_is_not_offered_even_with_a_misleading_media_label() {
+    let mut session = Review::new("https://example.invalid/dav/")
+        .unwrap()
+        .approve(7)
+        .unwrap();
+    let url = session.folder().url().join("test.M3U8").unwrap();
+    session.rows.push(Entry {
+        name: "test.M3U8 · movie.mp4".into(),
+        target: Target::File {
+            url,
+            size: Some(285),
+            etag: Some("\"v1\"".into()),
+        },
+    });
+    assert!(!crate::ui::sources::media::offered(&session, 0));
 }
 
 #[test]

@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "iris-api"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-sdk"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "iris-api",
  "serde",

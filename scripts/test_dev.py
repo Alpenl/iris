@@ -449,7 +449,9 @@ class Reports(unittest.TestCase):
     def publish_plugins(self):
         packages = json.loads((SCRIPTS.parent / "Resources/Plugins/index.json").read_bytes())["packages"]
         system, arch = evidence.host()
-        api = json.loads((SCRIPTS.parent / "crates/iris-plugin-guides/plugin.json").read_bytes())["api_version"]
+        # The debug receipt describes the host. Released guests keep
+        # their lower API floor when the host adds optional capabilities.
+        api = "0.0.10"
         smoke = {"status": "ok", "protocol": 2, "abi": 2, "api_version": api, "engine": "pulley64",
                  "os": system, "arch": "aarch64" if arch == "arm64" else arch, "debug": True,
                  "plugins": [{"plugin": row["id"], "content_sha256": row["content_sha256"], "wasm_bytes": 100,
@@ -831,9 +833,12 @@ class Reports(unittest.TestCase):
         path = self.paths["jit-smoke"]
         raw = json.loads(path.read_bytes())
         crate = tomllib.loads((SCRIPTS.parent / "crates/iris-api/Cargo.toml").read_text(encoding="utf-8"))
-        if crate["package"]["version"] != raw["api_version"]:
+        floor = json.loads((SCRIPTS.parent / "crates/iris-plugin-guides/plugin.json").read_bytes())["api_version"]
+        self.assertEqual(floor, "0.0.9")
+        self.assertNotEqual(floor, raw["api_version"])
+        for stale in {floor, crate["package"]["version"]} - {raw["api_version"]}:
             sidecar = evidence.evidence_path(path)
-            sha = evidence.write_json(path, {**raw, "api_version": crate["package"]["version"]})
+            sha = evidence.write_json(path, {**raw, "api_version": stale})
             evidence.write_json(sidecar, {**json.loads(sidecar.read_bytes()), "result_sha256": sha})
             self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
 

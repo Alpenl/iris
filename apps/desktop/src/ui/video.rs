@@ -1,4 +1,5 @@
 //! The player has already routed modal input and modified shortcuts.
+pub(super) mod color;
 mod decode;
 
 pub(super) use decode::{DecodeChoice, Decoding, actual};

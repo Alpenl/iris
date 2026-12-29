@@ -1,0 +1,20 @@
+{
+  "event": "window",
+  "window": "2",
+  "generation": {
+    "media": "3",
+    "seek": "9",
+    "context": "4"
+  },
+  "body": {
+    "event": "viewer_input",
+    "input": {
+      "request_id": "11",
+      "size": "12",
+      "offset": "0",
+      "blob": "21",
+      "len": 12,
+      "locator": "line-2"
+    }
+  }
+}

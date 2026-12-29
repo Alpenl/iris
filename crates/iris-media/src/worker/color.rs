@@ -2,6 +2,7 @@
 //! applies user filters. Never use video-params or video-out-params here.
 use super::{Event, Format, Mpv, Value, decoder};
 use std::sync::Arc;
+pub(super) mod adjustment;
 
 const PARAMS: &str = "video-dec-params";
 

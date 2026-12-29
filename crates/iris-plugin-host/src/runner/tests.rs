@@ -17,6 +17,7 @@ use std::{
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 mod comparison;
+mod viewer;
 
 const ID: &str = "demo.notifications";
 const WINDOW: Scope = Scope::normal(1, 2, 3, 4);

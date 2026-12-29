@@ -27,6 +27,8 @@ impl Panel {
             browser.heading()
         } else if self.playing.is_some() {
             "WebDAV 点播"
+        } else if self.playlist.is_some() {
+            "核对 HLS 分片"
         } else if self.reading.is_some() {
             "正在准备点播"
         } else if self.save.is_some() {
@@ -46,7 +48,7 @@ impl Panel {
         }
         let body = div().flex().flex_col().flex_none().gap(px(6.));
         if self.playing.is_some() {
-            return body.child("当前窗口持有单个文件的临时点播授权。")
+            return body.child("当前窗口持有所选媒体的临时点播授权。")
                 .child(hint("断开会立即停播并清理临时文件。返回播放会保留授权，直至换片、关闭窗口或授权到期。"));
         }
         if let Some(review) = &self.review {
@@ -73,7 +75,24 @@ impl Panel {
             } = &item.target
         {
             let body = body.child(address(url.as_str()));
+            if let Some(playlist) = &self.playlist {
+                let mut body = body
+                    .child(playlist.summary())
+                    .child(address(session.folder().url().as_str()))
+                    .child(hint("确认后逐段读取并核对 SHA-256，最多将 16 MiB 媒体写入本次会话的私有临时目录后播放。在来源中停止并断开、换片、退出或授权到期后清理。"));
+                for (index, (name, bytes)) in playlist.entries().enumerate() {
+                    body = body
+                        .child(hint(format!("第 {} 段 · {bytes} 字节", index + 1)))
+                        .child(address(name));
+                }
+                return body;
+            }
             if self.reading.is_some() {
+                if self.manifest_selected() {
+                    return body.child(hint(
+                        "正在按本次授权读取 HLS 内容。取消将中止当前请求并清理临时文件。",
+                    ));
+                }
                 return body.child(hint(format!(
                     "正按范围读取 {size} 字节到本次会话的私有临时目录。取消会清理本次读取。"
                 )));
@@ -95,7 +114,16 @@ impl Panel {
                         "默认仅本次有效。暂停后可将断点留在普通资料中。取消、关闭或断开会清理当前未保留的临时文件。",
                     ));
             }
-            let playback = if *size <= media::MAX_BYTES {
+            let playback = if self.manifest_selected() {
+                if self
+                    .selected
+                    .is_some_and(|index| media::offered(session, index))
+                {
+                    "首次仅读取清单，确认分片后才读取媒体。仅支持本地直连的 HLS 点播。清单最多 64 KiB，声明时长最多 30 分钟。最多 32 个同目录、按 SHA-256 命名的 TS 分片（H.264 或 AAC），每段最多 8 MiB，合计最多 16 MiB。不支持直播、加密或外部地址。"
+                } else {
+                    "HLS 仅支持已确认的本地直连目录和 64 KiB 以内的非空清单，文件须有明确版本。"
+                }
+            } else if *size <= media::MAX_BYTES {
                 "点播会先按范围读取整个文件，写入本次会话的私有临时目录。仅支持 32 MiB 内的标准 16 位 PCM WAV 和自含 MP4（H.264、HEVC 或 AAC）。在“浏览 WebDAV 来源”中停止并断开，或换片、退出、授权到期后清理。"
             } else {
                 "文件超过 32 MiB，无法临时点播。"
@@ -134,7 +162,9 @@ impl Panel {
             Action::Back => "返回",
             Action::Open => "允许并以 PDF 打开",
             Action::Viewers => "核对查看器（不读取内容）",
+            Action::Play if self.manifest_selected() => "仅读取 HLS 清单",
             Action::Play => "允许临时读取并播放",
+            Action::ApprovePlaylist => "允许读取列出的分片并播放",
             Action::CancelPlay => "取消点播",
             Action::Stop => "停止点播并断开",
             Action::SaveAs => "另存为…",
@@ -218,6 +248,7 @@ impl Desktop {
                 Action::Open
                     | Action::Archive(archive::Action::Approve | archive::Action::Preview)
                     | Action::Play
+                    | Action::ApprovePlaylist
                     | Action::Approve
                     | Action::Check
                     | Action::ConfirmSave

@@ -21,7 +21,7 @@ pub use queue::{PlaybackMode, QueueAction, QueueStep, playlist};
 
 pub use iris_core::{
     AbLoop, Action, AudioTrack, Chapter, Command, DeinterlaceMode, Hwdec, LoadId, Phase, Receipt,
-    State, VideoAction,
+    State, VideoAction, VideoAdjustments,
 };
 use iris_core::{AudioLevels, Session};
 pub use iris_core::{SubtitleAction, SubtitleSlot, audio_output};

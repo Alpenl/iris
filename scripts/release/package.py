@@ -306,6 +306,12 @@ def _application_input_paths():
             "tests/fixtures/sdk/0.0.9/optional.json",
             "tests/fixtures/sdk/0.0.9/bindings.rs",
             "tests/fixtures/sdk/0.0.9/bindings.d.ts",
+            "tests/fixtures/sdk/0.0.10/plugin.json",
+            "tests/fixtures/sdk/0.0.10/viewer_input.json",
+            "tests/fixtures/sdk/0.0.10/viewer_read.json",
+            "tests/fixtures/sdk/0.0.10/viewer_display.json",
+            "tests/fixtures/sdk/0.0.10/bindings.rs",
+            "tests/fixtures/sdk/0.0.10/bindings.d.ts",
             "tests/probes/feed/player.rs",
             "tests/probes/media/timeline.mkv",
             "tests/probes/media/generate.py",
@@ -313,6 +319,7 @@ def _application_input_paths():
             "tests/probes/plugin_ui/panel.jsx",
             "tests/probes/plugin_ui/plugin.json",
             "scripts/build-official-plugins.py",
+            "scripts/official_source.py",
             "scripts/check-windows-installer.py",
             "scripts/test_next_install.py",
             "scripts/iris-plugin.py",
@@ -331,7 +338,14 @@ def _application_input_paths():
         "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
         "apps", "build", "contracts", "sdk", "tools", "plugins/bundled",
     ]
-    for member_dir in _workspace_member_dirs():
+    members = _workspace_member_dirs()
+    if "crates/iris-plugin-host" in members:
+        # Some targets in the frozen official workspace may cease to be
+        # members of the application workspace. Keep their pinned inputs.
+        from official_source import required_paths
+        files.update(ROOT / name for name in required_paths()
+                     if (ROOT / name).is_file() and (ROOT / name).resolve() == ROOT.resolve() / name)
+    for member_dir in members:
         if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
             directories.append(member_dir)
     for directory in directories:

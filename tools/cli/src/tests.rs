@@ -11,18 +11,27 @@ const MINIMAL: &str = r#"{
 }"#;
 
 fn manifest(text: &str) -> Result<&'static str, Diagnostic> {
-    package::inspect(Path::new("."), text.as_bytes(), Mode::Lint)
+    package::inspect(Path::new("."), text.as_bytes(), Mode::Lint).map(|(scope, _)| scope)
 }
 
 #[test]
 fn the_public_compatibility_matrix_is_not_an_ordinary_version_comparison() {
-    for version in ["0.0.3", "0.1.8", PLUGIN_API_VERSION] {
+    for version in [
+        "0.0.3",
+        "0.1.0",
+        "0.1.8",
+        "0.0.9",
+        "0.0.10",
+        PLUGIN_API_VERSION,
+    ] {
         assert!(
             manifest(&MINIMAL.replace("0.0.9", version)).is_ok(),
             "{version}"
         );
     }
-    for version in ["0.0.2", "0.0.99", "0.1.9", "00.0.9"] {
+    for version in [
+        "0.0.2", "0.0.4", "0.0.8", "0.0.11", "0.0.99", "0.1.9", "00.0.9",
+    ] {
         let err = manifest(&MINIMAL.replace("0.0.9", version)).unwrap_err();
         assert_eq!(
             (err.field.as_str(), err.code),
@@ -43,6 +52,61 @@ fn the_public_compatibility_matrix_is_not_an_ordinary_version_comparison() {
             .field,
         "abi"
     );
+}
+
+#[test]
+fn only_explicit_viewer_declarations_can_request_the_selected_resource() {
+    let mut valid: Value = serde_json::from_str(MINIMAL).unwrap();
+    valid["api_version"] = json!("0.0.10");
+    valid["entry"] = json!("plugin.wasm");
+    valid["permissions"] = json!(["read_selected_resource", "read_state"]);
+    valid["viewer"] = json!({"experiment":1,"extensions":["a1"],"magic_hex":null});
+    assert!(manifest(&valid.to_string()).is_ok());
+    for (key, value, field) in [
+        ("api_version", json!("0.1.8"), "api_version"),
+        ("api_version", json!("0.0.9"), "api_version"),
+        ("entry", Value::Null, "entry"),
+        ("permissions", json!(["read_state"]), "permissions"),
+        ("viewer", Value::Null, "viewer"),
+        ("viewer", json!([1, ["a"], null]), "viewer"),
+        ("viewer", json!({"extensions":["a"]}), "viewer"),
+        (
+            "viewer",
+            json!({"experiment":2,"extensions":["a"]}),
+            "viewer",
+        ),
+        (
+            "viewer",
+            json!({"experiment":1,"extensions":["a","a"]}),
+            "viewer",
+        ),
+        (
+            "viewer",
+            json!({"experiment":1,"extensions":null,"magic_hex":"aa"}),
+            "viewer",
+        ),
+        ("viewer", json!({"experiment":1,"magic_hex":"A0"}), "viewer"),
+        (
+            "viewer",
+            json!({"experiment":1,"magic_hex":"000"}),
+            "viewer",
+        ),
+        ("viewer", json!({"experiment":1,"extensions":[]}), "viewer"),
+        (
+            "viewer",
+            json!({"experiment":1,"magic_hex":"aa","path":"private-content"}),
+            "viewer",
+        ),
+    ] {
+        let mut candidate = valid.clone();
+        candidate[key] = value;
+        let issue = manifest(&candidate.to_string()).unwrap_err();
+        assert_eq!(issue.field, field, "{issue:?}");
+        assert!(!issue.reason.contains("private-content"));
+    }
+    valid.as_object_mut().unwrap().remove("viewer");
+    let issue = manifest(&valid.to_string()).unwrap_err();
+    assert_eq!(issue.field, "permissions");
 }
 
 #[test]

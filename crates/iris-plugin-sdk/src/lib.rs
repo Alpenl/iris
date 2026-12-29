@@ -13,6 +13,7 @@ pub mod source;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod testing;
 pub mod ui;
+pub mod viewer;
 pub mod window;
 pub mod workbench_view;
 

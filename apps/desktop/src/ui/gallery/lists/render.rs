@@ -13,6 +13,27 @@ impl Button {
                 "刷新播放列表",
                 "Refresh playlists",
             ),
+            Import => (
+                "import",
+                "导入",
+                "Import",
+                "预览导入本地 M3U 或 M3U8",
+                "Preview local M3U or M3U8 import",
+            ),
+            Export => (
+                "export",
+                "导出",
+                "Export",
+                "选择新 M3U8 文件并预览",
+                "Choose and review a new M3U8 file",
+            ),
+            Approve => (
+                "confirm-file",
+                "确认",
+                "Confirm",
+                "确认预览中的列表操作",
+                "Confirm the reviewed playlist action",
+            ),
             New => (
                 "new",
                 "新建",
@@ -101,7 +122,12 @@ impl View {
                 } else {
                     ""
                 };
-                format!("{prefix}{}. {title}", index + 1)
+                let availability = if self.unavailable.contains(&row.track.media) {
+                    a.label("失联或未授权 · ", "Missing or not granted · ")
+                } else {
+                    ""
+                };
+                format!("{prefix}{availability}{}. {title}", index + 1)
             }
         })
     }
@@ -252,7 +278,19 @@ impl View {
                     .child(text),
             );
         }
-        body = if let Some(name) = &self.name {
+        body = if let Some(review) = &self.review {
+            let message = review.message(a);
+            body.child(
+                div()
+                    .id("playlist-file-review")
+                    .role(Role::Status)
+                    .aria_label(message.clone())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .child(message),
+            )
+        } else if let Some(name) = &self.name {
             body.child(
                 div()
                     .flex_1()
@@ -295,7 +333,15 @@ impl View {
                     .h(px(26.))
                     .gap(px(3.))
                     .children(row.iter().map(|&(action, ref focus)| {
-                        let (id, text, label) = action.labels(a);
+                        let (id, text, label) = if self.review.is_some() && action == Button::Back {
+                            (
+                                "cancel-file",
+                                a.label("取消", "Cancel"),
+                                a.label("取消本次列表操作", "Cancel this playlist action"),
+                            )
+                        } else {
+                            action.labels(a)
+                        };
                         let origin = focus.clone();
                         command_button(
                             format!("playlist-{id}"),

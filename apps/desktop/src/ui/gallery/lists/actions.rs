@@ -1,7 +1,7 @@
 use super::*;
 
 impl Desktop {
-    fn playlist_scope(&self) -> Option<Scope> {
+    pub(super) fn playlist_scope(&self) -> Option<Scope> {
         if !self.library_available() {
             return None;
         }
@@ -51,14 +51,19 @@ impl Desktop {
         self.submit_list(Job::Catalog, Effect::Browse, window, cx);
     }
 
-    fn close_playlists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_playlists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gallery.lists.view = None;
         self.gallery.mount = Mount::default();
         self.gallery.focus_list(window, cx);
         cx.notify();
     }
 
-    fn list_notice(&mut self, message: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn list_notice(
+        &mut self,
+        message: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let load = self.command_owner();
         if let Some(view) = self.gallery.lists.view.as_mut() {
             view.status = message;
@@ -88,11 +93,13 @@ impl Desktop {
         }
         if action == Back {
             if view.pending.is_some()
-                || (view.name.is_none() && matches!(view.page, Page::Catalog(_)))
+                || (view.name.is_none()
+                    && view.review.is_none()
+                    && matches!(view.page, Page::Catalog(_)))
             {
                 return self.close_playlists(window, cx);
             }
-            if view.name.is_some() {
+            if view.name.is_some() || view.review.is_some() {
                 let load = self.command_owner();
                 let view = self.gallery.lists.view.as_mut().unwrap();
                 view.reset(load, cx);
@@ -133,6 +140,7 @@ impl Desktop {
         }
         let (job, effect) = match action {
             Back => return,
+            Import | Export | Approve => return self.playlist_file(action, window, cx),
             Refresh => (Job::Catalog, Effect::Browse),
             New => {
                 let field = cx.new(|cx| {
@@ -382,7 +390,7 @@ impl Desktop {
 }
 
 impl Desktop {
-    fn finish_list(
+    pub(super) fn finish_list(
         &mut self,
         outcome: Result<Page, DbError>,
         window: &mut Window,
@@ -526,6 +534,7 @@ impl Desktop {
                             &page,
                         );
                     }
+                    view.mark_unavailable(&page, self);
                     view.page = page;
                     view.cursor = cursor;
                     updated = true;

@@ -1,3 +1,4 @@
+use super::ViewerSpec;
 pub use super::enhance::{SubtitleTransferMode, SubtitleTransferSpec};
 use super::source::SourceDescriptor;
 use crate::i18n::PluginLocalesSpec;
@@ -42,6 +43,8 @@ pub enum Capability {
     /// Read bounded PCM segments of the current local file's selected audio track.
     ReadMediaAudio,
     ReadLocalFiles,
+    /// Read only the selected resource through an isolated viewer invocation.
+    ReadSelectedResource,
     UiStatus,
     UiOverlay,
     UiToolbar,
@@ -135,6 +138,13 @@ pub struct Manifest {
     /// [`Capability::ReadLocalFiles`]; the host lists them before installation.
     #[serde(default)]
     pub local_files: Vec<String>,
+    /// Experimental opt-in. A declaration never grants access to a file.
+    #[serde(
+        default,
+        deserialize_with = "ViewerSpec::deserialize_declared",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub viewer: Option<ViewerSpec>,
     #[serde(default)]
     pub commands: Vec<CommandSpec>,
     /// Playback surface bindings to declared commands, scoped to the current source.
@@ -221,6 +231,31 @@ impl Manifest {
     pub fn supports_content(&self) -> bool {
         self.has_content_api() && self.subscribe_events.iter().any(|event| event == "content")
     }
+    /// Static eligibility only. The host checks the actual grant for each opening.
+    pub fn supports_viewer(&self) -> bool {
+        self.viewer.is_some() && self.validate_viewer().is_ok()
+    }
+
+    fn validate_viewer(&self) -> Result<(), &'static str> {
+        let declared = self.permissions.contains(&Capability::ReadSelectedResource);
+        if declared != self.viewer.is_some() {
+            return Err("viewer and read_selected_resource must be declared together");
+        }
+        if let Some(spec) = &self.viewer {
+            if self.entry.as_deref() != Some("plugin.wasm")
+                || !self
+                    .api_version
+                    .as_deref()
+                    .and_then(crate::ApiVersion::parse)
+                    .is_some_and(|v| v.supports(crate::VIEWER_API))
+            {
+                return Err("viewer requires API 0.0.10 and Wasm");
+            }
+            spec.validate()?;
+        }
+        Ok(())
+    }
+
     pub fn has_content_api(&self) -> bool {
         self.requires_api_at_least(3)
     }
@@ -278,6 +313,7 @@ impl Manifest {
         if unique.len() != self.permissions.len() {
             return Err("duplicate permission");
         }
+        self.validate_viewer()?;
         if self.commands.len() > 256
             || self.url_patterns.len() > 64
             || self.sensitive_keys.len() > 64

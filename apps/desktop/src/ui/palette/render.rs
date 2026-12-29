@@ -37,6 +37,9 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> AnyElement {
         let result = &row.result;
+        if let Item::Color(choice) = result.item {
+            return self.color_row(choice, &row.focus, selected, cx);
+        }
         let id = match result.item {
             Item::Run(cmd) => format!("palette-{}", cmd.id()),
             Item::Page(Page::Editor(_, cmd)) => format!("binding-{}", cmd.id()),
@@ -52,6 +55,7 @@ impl Desktop {
             Item::Feed => "palette-feed".into(),
             Item::Page(Page::Appearance) => "palette-appearance".into(),
             Item::Page(Page::Decode) => "palette-video-decode".into(),
+            Item::Page(Page::Color) => "palette-video-color".into(),
             Item::Adjust(change) => format!("appearance-{}", change.id()),
             Item::Page(Page::Guide) => "palette-guide".into(),
             Item::Page(Page::Account) => "palette-account".into(),
@@ -89,8 +93,8 @@ impl Desktop {
                 "Regular windows share saved seek and simultaneous playback settings. Appearance and shortcuts stay in this window.",
             ),
             Page::Settings => a.label(
-                "更改只影响本窗口。播放时可调整速度、音频和视频解码。",
-                "This window only. Playback adds speed, audio and video decoding controls.",
+                "更改只影响本窗口。播放时可查看速度、音频、视频解码与色彩设置。",
+                "This window only. Playback adds speed, audio, video decoding and color settings.",
             ),
             Page::Account => {
                 return Some(crate::ui::account::notice(
@@ -100,6 +104,10 @@ impl Desktop {
                 ));
             }
             Page::Decode => return Some(self.decode_tip()),
+            Page::Color => a.label(
+                "仅对当前视频轨道生效。点按滑轨或用左右键微调，按住 Shift 每次调整 10。",
+                "This video track only. Click the track or use Left and Right. Hold Shift for steps of 10.",
+            ),
             Page::Appearance => a.label(
                 "选择一项即可切换。更改只影响当前窗口。",
                 "Select a row to cycle its value in this window.",
@@ -162,7 +170,7 @@ impl Desktop {
             .status
             .or((!panel.invalid && panel.rows.is_empty())
                 .then_some(a.label("没有匹配的命令", "No matching commands")))
-            .or_else(|| self.decode_status(panel));
+            .or_else(|| self.video_status(panel));
         div()
             .flex()
             .flex_col()

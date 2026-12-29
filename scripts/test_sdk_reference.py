@@ -1,5 +1,8 @@
 """Offline, mutation-based checks for the reviewed SDK reference."""
+import hashlib
+import json
 from pathlib import Path
+import runpy
 import shutil
 import tempfile
 import tomllib
@@ -51,8 +54,11 @@ class ReferenceTests(unittest.TestCase):
         sdk.export(build, artifacts, consumer=True)
         lock = tomllib.loads((build / "Cargo.lock").read_text(encoding="utf-8"))["package"]
         local = {p["name"]: p["version"] for p in lock if not p.get("source")}
-        self.assertEqual(local, {"iris-api": "0.0.9", "iris-plugin-sdk": "0.0.9", "iris-reference-test": "0.0.1"})
+        self.assertEqual(local, {"iris-api": "0.0.10", "iris-plugin-sdk": "0.0.10", "iris-reference-test": "0.0.1"})
         self.assertEqual((build / "src/replay.rs").read_bytes(), artifacts["replay.rs"])
+        self.assertEqual((build / "src/0.0.10/viewer_input.json").read_bytes(), artifacts["0.0.10/viewer_input.json"])
+        self.assertEqual((build / "vendor/iris-plugin-sdk/src/viewer.rs").read_bytes(),
+                         (sdk.ROOT / sdk.SDK / "src/viewer.rs").read_bytes())
         self.assertEqual((build / "vendor/iris-plugin-sdk/src/ui.rs").read_bytes(),
                          (sdk.ROOT / sdk.SDK / "src/ui.rs").read_bytes())
         self.assertFalse((build / "target").exists())
@@ -69,11 +75,87 @@ class ReferenceTests(unittest.TestCase):
             ("en.md", "../0.0.3/en.md", "../0.0.4/en.md"),
         ]:
             with self.subTest(filename=filename, text=old):
-                self.reject(self.snapshot / sdk.CURRENT / filename, old, new, field="generated")
-        (self.snapshot / sdk.CURRENT / "internal.rs").write_text("pub use iris_base::*;", encoding="utf-8")
+                self.reject(self.snapshot / "0.0.9" / filename, old, new, field="generated")
+        (self.snapshot / "0.0.9" / "internal.rs").write_text("pub use iris_base::*;", encoding="utf-8")
         with self.assertRaises(sdk.Drift) as caught:
             sdk.verify(self.root, self.snapshot)
         self.assertEqual(caught.exception.issue["field"], "public")
+
+    def test_candidate_preserves_every_prior_reference_byte_and_manifest_floor(self):
+        self.assertEqual(sdk.CURRENT, "0.0.10")
+        for version, expected in (
+            ("0.0.3", "cbbc98c9963d9cbb3e6e0a00c16f8b42c967dc8b48c26ca7d72353df5415ae86"),
+            ("0.0.9", "2f417cf772a816baef9c1bef0065b425ac8979d6248ebe5a45f1b156d329a1c3"),
+        ):
+            files = sorted((self.snapshot / version).iterdir())
+            raw = b"".join(path.name.encode() + b"\0" + path.read_bytes() for path in files)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), expected)
+        artifacts = sdk.verify(self.root, self.snapshot)
+        for version in ("0.0.3", "0.0.9", "0.0.10"):
+            self.assertEqual(json.loads(artifacts[f"{version}/plugin.json"])["api_version"], version)
+
+    def test_standalone_version_order_keeps_historical_01_and_rejects_unissued_minimums(self):
+        tools = runpy.run_path(str(sdk.ROOT / "scripts/iris-plugin.py"))
+        accepts = tools["compatible_api"]
+        self.assertEqual(tools["PLUGIN_API_VERSION"], "0.0.10")
+        for minimum in ("0.0.3", *(f"0.1.{i}" for i in range(9)), "0.0.9", "0.0.10"):
+            self.assertTrue(accepts(minimum), minimum)
+        for minimum in ("0.0.2", *(f"0.0.{i}" for i in range(4, 9)), "0.1.9", "0.0.11", "0.0.010"):
+            self.assertFalse(accepts(minimum), minimum)
+        for host in ("0.0.3", "0.1.8", "0.0.9"):
+            self.assertFalse(accepts("0.0.10", host))
+        self.assertFalse(accepts("0.0.9", "0.1.8"))
+        for version in ("0.0.3", "0.0.9", "0.0.10"):
+            manifest = json.loads((self.snapshot / version / "plugin.json").read_bytes())
+            tools["validate_manifest"](manifest)
+            self.assertEqual(manifest["api_version"], version)
+        viewer = json.loads((self.snapshot / "0.0.10/plugin.json").read_bytes())
+        for change in ({"api_version": "0.0.9"}, {"api_version": "0.1.8"}, {"permissions": []},
+                       {"viewer": None}, {"viewer": {"experiment": 2, "magic_hex": "01"}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                tools["validate_manifest"](viewer | change)
+
+    def test_viewer_reference_keeps_identity_ranges_navigation_and_experimental_scope(self):
+        for filename, old, new in (
+            ("plugin.json", "read_selected_resource", "read_state"),
+            ("bindings.rs", "dispatch", "internal_debug"),
+            ("bindings.d.ts", "offset: string", "offset: number"),
+            ("viewer_input.json", '"window": "2"', '"window": "1"'),
+            ("viewer_input.json", '"blob": "21"', '"blob": 21'),
+            ("viewer_read.json", '"offset": "6"', '"offset": "7"'),
+            ("viewer_display.json", '"request_id": "12"', '"request_id": "11"'),
+            ("viewer_display.json", '"locator": "line-2"', '"locator": "line-1"'),
+            ("en.md", "Experiment 1", "Stable"),
+            ("zh-Hans.md", "4 MiB", "40 MiB"),
+        ):
+            with self.subTest(sample=filename, token=old):
+                self.reject(self.snapshot / "0.0.10" / filename, old, new, field="generated")
+        (self.snapshot / "0.0.10" / "internal.rs").touch()
+        with self.assertRaises(sdk.Drift) as caught:
+            sdk.verify(self.root, self.snapshot)
+        self.assertEqual(caught.exception.issue["field"], "public")
+
+    def test_viewer_source_drift_blocks_generation_even_with_unchanged_artifacts(self):
+        for relative, old, new, field in (
+            (sdk.VIEWER / "Cargo.lock", 'version = "0.0.10"', 'version = "0.0.9"', "iris-api"),
+            (sdk.VIEWER / "Cargo.lock", ' "iris-api",', ' "iris-base",', "iris-plugin-sdk"),
+            (sdk.VIEWER / "Cargo.toml", "iris-plugin-sdk =", "iris-base =", "dependencies"),
+            (sdk.VIEWER / "plugin.json", "0.0.10", "0.0.9", "api_version"),
+            (sdk.VIEWER / "plugin.json", "read_selected_resource", "read_state", "viewer"),
+            (sdk.API / "src/version.rs", "(0, 1, 0..=8)", "(0, 1, 0..=9)", "release_order"),
+            (sdk.API / "src/integer.rs", "serializer.serialize_str(text)", "serializer.serialize_u64(value)",
+             "decimal_wire"),
+            (sdk.API / "src/lib.rs", "patch: 10,", "patch: 9,", "viewer_floor"),
+            (sdk.API / "src/v2/manifest.rs", "v.supports(crate::VIEWER_API)", "true", "viewer_gate"),
+            (sdk.API / "src/v2/wire.rs", "grants.contains(&Capability::ReadSelectedResource)",
+             "grants.contains(&Capability::ReadState)", "viewer_permission"),
+            (sdk.API / "src/v2/viewer.rs", "VIEWER_MAX_READS: usize = 8", "VIEWER_MAX_READS: usize = 9",
+             "viewer_wire"),
+            (sdk.SDK / "src/viewer.rs", "request_id: input.request_id", "request_id: input.blob",
+             "viewer_dispatch"),
+        ):
+            with self.subTest(field=field):
+                self.reject(self.root / relative, old, new, field=field)
 
     def test_method_signature_alone_does_not_establish_compatibility(self):
         for relative, old, new, field in [
@@ -98,7 +180,7 @@ class ReferenceTests(unittest.TestCase):
         self.reject(self.snapshot / "0.0.3/plugin.json", "0.0.3", "0.1.0", field="sha256")
         self.reject(self.root / sdk.EXAMPLE / "plugin.json", "0.0.9", "0.0.10", field="api_version")
         self.reject(self.root / sdk.SDK / "tests/fixtures/rust/Cargo.lock",
-                    'version = "0.0.9"', 'version = "0.0.3"', field="iris-api")
+                    'version = "0.0.10"', 'version = "0.0.3"', field="iris-api")
         self.reject(self.root / sdk.EXAMPLE / "Cargo.toml", "iris-plugin-sdk =", "iris-base =",
                     field="dependencies")
         self.reject(self.root / sdk.SDK / "Cargo.toml", "[dependencies]",

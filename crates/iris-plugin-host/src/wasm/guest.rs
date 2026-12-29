@@ -46,15 +46,22 @@ impl Gate {
 pub(super) struct State {
     pub gate: Gate,
     pub mode: Mode,
-    pub in_event: bool,
+    pub event: Option<std::ops::Range<usize>>,
+    pub blob: Option<super::viewer::Blob>,
     pub remaining: usize,
     limits: StoreLimits,
     cause: Option<ErrorCode>,
 }
 
 impl State {
+    pub(super) fn blob_failure(&mut self, cause: ErrorCode) -> i32 {
+        self.blob = None;
+        self.cause.get_or_insert(cause);
+        cause as i32
+    }
+
     pub fn reject(&mut self, cause: ErrorCode) -> wasmtime::Error {
-        self.cause = Some(cause);
+        self.cause.get_or_insert(cause);
         wasmtime::Error::msg("guest import rejected")
     }
 }
@@ -142,7 +149,8 @@ impl Guest {
             State {
                 gate,
                 mode,
-                in_event: false,
+                event: None,
+                blob: None,
                 remaining: MESSAGE_LIMIT,
                 limits,
                 cause: None,
@@ -198,6 +206,25 @@ impl Guest {
         self.store.set_fuel(FUEL).map_err(|_| ErrorCode::Internal)
     }
 
+    pub(super) fn check_viewer(&self) -> Result<(), ErrorCode> {
+        if self.store.data().mode != Mode::Viewer {
+            return Err(ErrorCode::Denied);
+        }
+        self.store.data().gate.check()
+    }
+
+    pub(super) fn invoke_viewer(
+        &mut self,
+        bytes: &[u8],
+        blob: super::viewer::Blob,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.check_viewer()?;
+        self.store.data_mut().blob = Some(blob);
+        let result = self.invoke(bytes);
+        self.store.data_mut().blob = None;
+        result
+    }
+
     pub fn invoke(&mut self, bytes: &[u8]) -> Result<Vec<u8>, ErrorCode> {
         if bytes.is_empty() {
             return Err(ErrorCode::InvalidArgument);
@@ -220,10 +247,14 @@ impl Guest {
             .write(&mut self.store, input.start, bytes)
             .map_err(|_| ErrorCode::RangeInvalid)?;
         self.store.data().gate.check()?;
-        self.store.data_mut().in_event = true;
+        self.store.data_mut().event = Some(input.clone());
         let result = self.event.call(&mut self.store, (ptr, len));
-        self.store.data_mut().in_event = false;
+        self.store.data_mut().event = None;
+        self.store.data_mut().blob = None;
         let packed = result.map_err(|e| trap(&self.store, e))? as u64;
+        if let Some(error) = self.store.data().cause {
+            return Err(error);
+        }
         self.store.data().gate.check()?;
         let output = if packed == 0 {
             br#"{"ok":[]}"#.to_vec()

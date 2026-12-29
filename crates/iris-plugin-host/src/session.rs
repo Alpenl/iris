@@ -151,8 +151,14 @@ impl Session {
         })
     }
 
-    pub fn is_enabled(&self, registration: &Registration) -> bool {
+    /// Installation identity survives disable and cancellation. This is
+    /// only for retiring records, never for authorizing a call.
+    pub fn registered_for(&self, registration: &Registration) -> bool {
         &self.registration == registration
+    }
+
+    pub fn is_enabled(&self, registration: &Registration) -> bool {
+        self.registered_for(registration)
             && matches!(self.scope, Scope::Normal { .. })
             && (matches!(self.state, State::Dormant) || self.is_active())
     }
@@ -286,6 +292,9 @@ impl Session {
             || (actual.outbound() && self.pending.iter().any(|c| c.binding.same_grant(binding)))
         {
             return Err(ErrorCode::Backpressure);
+        }
+        if actual.capability == Capability::ReadSelectedResource && !binding.claim_viewer() {
+            return Err(ErrorCode::Denied);
         }
         let starts_worker = matches!(self.state, State::Dormant);
         if starts_worker {

@@ -6,24 +6,45 @@ use gpui::{
     Context, Div, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*, px, rgb, rgba,
 };
 use iris_base::text::hex_encode;
-use iris_plugin_host::manifest::ViewerSurface;
+use iris_plugin_host::{
+    manifest::ViewerSurface,
+    runner::{CHUNK_LIMIT, VIEWER_MAX_BYTES, VIEWER_MAX_READS, ViewerResult},
+};
 use std::rc::Rc;
 
 impl Action {
-    fn label(self) -> (&'static str, &'static str) {
+    fn label(self, active: bool) -> (&'static str, &'static str) {
         match self {
+            Self::Back if active => ("viewer-return", "撤销并返回"),
             Self::Back => ("viewer-return", "返回原列表"),
             Self::Previous => ("viewer-previous", "上一个"),
             Self::Next => ("viewer-next", "下一个"),
             Self::Check => ("viewer-check", "核对此候选"),
+            Self::Open => ("viewer-open", "允许读取此文件并打开"),
+            Self::PreviousPage => ("viewer-page-previous", "允许读取上一页"),
+            Self::NextPage => ("viewer-page-next", "允许读取下一页"),
         }
     }
 }
 
 impl Picker {
+    fn showing_page(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.page.is_some())
+    }
+
     pub(super) fn mount(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Desktop>) {
         let mut actions = vec![Action::Back];
-        if let Some(list) = &self.candidates
+        if let Some(active) = &self.active {
+            if let Some(page) = active.page.as_ref() {
+                actions.extend(
+                    [Action::PreviousPage, Action::NextPage]
+                        .into_iter()
+                        .filter(|action| action.locator(Some(page)).is_ok()),
+                );
+            }
+        } else if let Some(list) = &self.candidates
             && !list.checking
         {
             if list.offers.len() > 1 {
@@ -31,6 +52,8 @@ impl Picker {
             }
             if !list.checked {
                 actions.push(Action::Check);
+            } else if list.offers[list.row].viewer().is_some() {
+                actions.push(Action::Open);
             }
         }
         self.controls = Rc::new(
@@ -45,7 +68,14 @@ impl Picker {
             .iter()
             .find(|(a, _)| *a == focus)
             .unwrap_or(&self.controls[0]);
-        window.focus(&selected.1, cx);
+        window.focus(
+            if self.showing_page() {
+                &self.document
+            } else {
+                &selected.1
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -64,10 +94,18 @@ impl Picker {
             return CHANGED.to_owned();
         };
         let offer = &list.offers[list.row];
+        if let Some(active) = &self.active {
+            return active
+                .page
+                .as_ref()
+                .and_then(|page| page_text(selected.id(), selected.version(), page))
+                .unwrap_or_else(|| "正在核验所选文件并请求本页内容…".to_owned());
+        }
         let surface = match offer.surface() {
-            ViewerSurface::Sidebar => "侧栏",
-            ViewerSurface::Dock => "停靠面板",
-            ViewerSurface::Modal => "对话框",
+            Some(ViewerSurface::Sidebar) => "侧栏",
+            Some(ViewerSurface::Dock) => "停靠面板",
+            Some(ViewerSurface::Modal) => "对话框",
+            None => "单文件查看器（实验）",
         };
         let mut text = format!(
             "{}\n候选 {} / {} · {} {}\n声明的内容入口 · {surface}\n",
@@ -86,15 +124,45 @@ impl Picker {
                 .collect::<Vec<_>>()
                 .join(" ");
             text.push_str(&format!(
-                "已核对安装包 · {}\nSHA-256 · {grouped}\n本版本尚不支持通过此内容入口打开任意文件。请返回原列表。",
-                selected.source().repository,
+                "已核对安装包 · {}\nSHA-256 · {grouped}\n",
+                selected.source().repository
             ));
+            if let Some(spec) = offer.viewer() {
+                let check = if spec.prefix_len() == 0 {
+                    "扩展名符合声明，实际内容仍需查看器确认。"
+                } else {
+                    "授权后，应用会先核对文件开头是否符合声明。"
+                };
+                text.push_str(&format!(
+                    "{check}\n仅允许插件读取所选文件，不授予目录、网络或写入权限。打开和每次翻页分别授权，单次最多读取 {VIEWER_MAX_READS} 块，每块 {} MiB，合计最多 {} MiB。退出或到期即撤销。",
+                    CHUNK_LIMIT / 1_048_576, VIEWER_MAX_BYTES / 1_048_576,
+                ));
+            } else {
+                text.push_str("此内容入口未声明单文件查看功能，不能打开所选文件。");
+            }
         } else {
             text.push_str("此插件声明了内容入口。能否处理所选格式尚未确认。");
         }
-        text.push_str("\n未运行插件，未读取文件内容，也未授予文件权限。");
+        text.push_str("\n尚未运行插件或读取文件内容。");
         text
     }
+}
+
+/// Render only the validated literal. Guest text cannot create a link,
+/// command, path or native control.
+pub(super) fn page_text(id: &str, version: &str, page: &ViewerResult) -> Option<String> {
+    let ViewerResult::Display {
+        title,
+        text,
+        locator,
+        ..
+    } = page
+    else {
+        return None;
+    };
+    Some(format!(
+        "{id} {version} · 位置 {locator}\n{title}\n\n{text}"
+    ))
 }
 
 impl Desktop {
@@ -115,13 +183,17 @@ impl Desktop {
         match stroke.key.as_str() {
             "escape" if !event.is_held => self.viewer_action(&controls, Action::Back, window, cx),
             "tab" | "f6" => {
-                let count = controls.len();
-                let current = controls
-                    .iter()
-                    .position(|(_, focus)| focus.is_focused(window));
+                let chain = picker
+                    .showing_page()
+                    .then_some(&picker.document)
+                    .into_iter()
+                    .chain(controls.iter().map(|(_, focus)| focus))
+                    .collect::<Vec<_>>();
+                let count = chain.len();
+                let current = chain.iter().position(|focus| focus.is_focused(window));
                 let step = if stroke.modifiers.shift { count - 1 } else { 1 };
                 let next = current.map_or(0, |row| (row + step) % count);
-                window.focus(&controls[next].1, cx);
+                window.focus(chain[next], cx);
             }
             key @ ("left" | "right") if controls.iter().any(|(a, _)| *a == Action::Next) => {
                 let action = if key == "left" {
@@ -155,10 +227,16 @@ impl Desktop {
     ) -> Option<Div> {
         let picker = self.viewer_picker.as_ref()?;
         let text = picker.summary(self, cx);
+        let document = picker.showing_page() && self.viewer_current(picker, cx);
+        let heading = if picker.active.is_some() {
+            "查看器 · 插件纯文本"
+        } else {
+            "核对内容查看器"
+        };
         let mut row = div().flex().flex_wrap().gap(px(6.));
         for &(action, ref focus) in picker.controls.iter() {
             let controls = picker.controls.clone();
-            let (id, label) = action.label();
+            let (id, label) = action.label(picker.active.is_some());
             row = row.child(
                 command_button(id, label, focus, cx, move |host, window, cx| {
                     host.viewer_action(&controls, action, window, cx);
@@ -174,13 +252,14 @@ impl Desktop {
             );
         }
         let size = window.viewport_size();
-        let width = (f32::from(size.width) - 20.).clamp(260., 560.);
-        let height = (f32::from(size.height) - 156.).clamp(64., 300.);
+        let width = (f32::from(size.width) - 20.).clamp(260., 720.);
+        let height = (f32::from(size.height) - 180.).clamp(64., 600.);
         let dialog = div()
             .id(&picker.controls[0].1)
             .role(Role::Dialog)
+            .accessibility_id("viewer-dialog")
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .aria_label("核对内容查看器")
+            .aria_label(heading)
             .w(px(width))
             .flex()
             .flex_col()
@@ -190,12 +269,24 @@ impl Desktop {
             .border_color(rgb(LINE))
             .bg(rgb(0x191a1d))
             .text_color(rgb(TEXT))
-            .child(div().text_size(px(16.)).child("核对内容查看器"))
+            .child(div().text_size(px(16.)).child(heading))
             .child(
                 div()
                     .id("viewer-summary")
-                    .role(Role::Status)
-                    .aria_label(text.clone())
+                    .accessibility_id("viewer-summary")
+                    .when(document, |body| {
+                        body.track_focus(&picker.document)
+                            .role(Role::Document)
+                            .aria_label("查看器正文")
+                            .aria_value(text.clone())
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                            .p(px(8.))
+                    })
+                    .when(!document, |body| {
+                        body.role(Role::Status).aria_label(text.clone())
+                    })
                     .max_h(px(height))
                     .overflow_y_scroll()
                     .track_scroll(&picker.scroll)

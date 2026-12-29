@@ -1,10 +1,10 @@
-//! A per-window review of the content surfaces declared by installed plugins.
-//! A surface is not a format claim. The public content event has no general
-//! binary-file callback, so this path never authorizes or runs a guest.
+//! Review installed declarations without opening a file. Only an explicit
+//! single-file decision can run the experimental viewer in this window.
+mod execution;
 mod input;
 mod presentation;
 #[cfg(test)]
-mod tests;
+pub(in crate::ui::plugins) mod tests;
 
 use super::{Desktop, Filters, PluginCenter, Snapshot, catalog::Scan};
 use crate::startup::Mode;
@@ -16,9 +16,8 @@ use iris_app::{LoadId, Phase, resources::ReadSource};
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{ProfileMode, catalog::viewers::Offer, grants::Scope, runner::Installation};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -27,7 +26,7 @@ type Profile = (u64, u64);
 
 const CHANGED: &str = "文件、查看器或授权已变化。请返回来源重新选择。";
 const UNAVAILABLE: &str = "无法核对安装记录。请在插件中心刷新后重试。";
-const EMPTY: &str = "没有已核验的插件声明内容视图。可在插件中心核验安装记录，或返回原列表。";
+const EMPTY: &str = "没有适用于此项的已核验查看器。可在插件中心核验安装记录，或返回原列表。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -58,6 +57,15 @@ impl Candidates {
                     .offers(index)
                     .into_iter()
                     .filter(|offer| {
+                        if let Some(spec) = offer.viewer() {
+                            let prefix = spec.prefix_len();
+                            if prefix as u64 > selection.input.size()
+                                || (prefix == 0
+                                    && !spec.matches(selection.extension.as_deref(), &[]))
+                            {
+                                return false;
+                            }
+                        }
                         center.installation(profile, offer.owner()).is_some_and(
                             |(_, selected, _)| offer.current(index, &selected, &selection.input),
                         )
@@ -98,6 +106,9 @@ enum Action {
     Previous,
     Next,
     Check,
+    Open,
+    PreviousPage,
+    NextPage,
 }
 
 pub(in crate::ui) struct Picker {
@@ -106,8 +117,11 @@ pub(in crate::ui) struct Picker {
     snapshot: Snapshot,
     cancel: CancelToken,
     candidates: Option<Candidates>,
+    active: Option<execution::Active>,
+    withdrawal: Option<Task<()>>,
     notice: &'static str,
     controls: Rc<Vec<(Action, FocusHandle)>>,
+    document: FocusHandle,
     scroll: ScrollHandle,
     _watch: Subscription,
     _deadline: Task<()>,
@@ -122,6 +136,8 @@ impl Drop for Picker {
 impl Picker {
     fn stop(&mut self, reason: &'static str, window: &mut Window, cx: &mut Context<Desktop>) {
         self.cancel.cancel();
+        self.release_activation(cx);
+        self.withdrawal = None;
         self.candidates = None;
         self.notice = reason;
         self.mount(Action::Back, window, cx);
@@ -160,7 +176,10 @@ impl Desktop {
         let center = self.plugin_center.read(cx);
         !picker.cancel.is_cancelled()
             && self.viewer_target(picker.target.gesture, cx) == Some(picker.target)
-            && center.current(ProfileMode::Normal, &picker.snapshot)
+            && picker.active.as_ref().map_or_else(
+                || center.current(ProfileMode::Normal, &picker.snapshot),
+                |active| active.current(center),
+            )
             && picker
                 .candidates
                 .as_ref()
@@ -188,12 +207,20 @@ impl Desktop {
     pub(in crate::ui) fn authorized_viewers(
         &mut self,
         source: ReadSource,
+        title: String,
         expires: Instant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.document.is_none() && self.sources.is_some() {
-            self.begin_viewers(Origin::Authorized(source), None, expires, window, cx);
+            let extension = input::extension(Path::new(&title));
+            self.begin_viewers(
+                Origin::Authorized(source, extension),
+                None,
+                expires,
+                window,
+                cx,
+            );
         }
     }
 
@@ -219,8 +246,9 @@ impl Desktop {
             return;
         };
         let snapshot = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let Ok(view) = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let Some(view) = self
+            .plugin_center
+            .update(cx, |center, _| center.reserve_viewer(target.profile))
         else {
             return;
         };
@@ -247,29 +275,18 @@ impl Desktop {
                 picker.stop(CHANGED, window, cx);
             }
         });
-        let guard = cancel.clone();
-        let delay = cx
-            .background_executor()
-            .timer(expires.saturating_duration_since(Instant::now()));
-        let deadline = cx.spawn_in(window, async move |host, cx| {
-            delay.await;
-            let _ = host.update_in(cx, |host, window, cx| {
-                if let Some(picker) = &mut host.viewer_picker
-                    && !guard.is_cancelled()
-                    && guard.same_token(&picker.cancel)
-                {
-                    picker.stop(CHANGED, window, cx);
-                }
-            });
-        });
+        let deadline = execution::deadline(cancel.clone(), expires, window, cx);
         let mut picker = Picker {
             target,
             prior,
             snapshot,
             cancel: cancel.clone(),
             candidates: None,
+            active: None,
+            withdrawal: None,
             notice: "正在核对所选文件和本机安装记录…",
             controls: Rc::default(),
+            document: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             _watch: watch,
             _deadline: deadline,
@@ -339,6 +356,13 @@ impl Desktop {
             .and_then(|selection| Candidates::collect(center, picker.target.profile, selection));
         match candidates {
             Ok(list) => {
+                if picker
+                    .watch_input(list.selection.input.token(), window, cx)
+                    .is_err()
+                {
+                    picker.stop(CHANGED, window, cx);
+                    return;
+                }
                 picker.candidates = Some(list);
                 picker.mount(Action::Back, window, cx);
             }
@@ -360,7 +384,7 @@ impl Desktop {
         };
         if action == Action::Back {
             let prior = picker.prior.upgrade().unwrap_or_else(|| self.focus.clone());
-            self.viewer_picker = None;
+            self.release_viewer(cx);
             window.focus(&prior, cx);
             cx.notify();
             return;
@@ -371,6 +395,13 @@ impl Desktop {
         };
         if !current {
             picker.stop(CHANGED, window, cx);
+            return;
+        }
+        if matches!(
+            action,
+            Action::Open | Action::PreviousPage | Action::NextPage
+        ) {
+            self.request_viewer_page(action, window, cx);
             return;
         }
         let Some(list) = &mut picker.candidates else {

@@ -3,7 +3,10 @@
 
 use iris_api::v2::Capability;
 use iris_base::rt::Deadline;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -97,6 +100,10 @@ impl Access {
     pub(crate) fn can_grant(self) -> bool {
         !matches!(self.requester, Requester::Page | Requester::Test)
             && self.outbound() == self.delivery.is_some()
+            && (self.capability != Capability::ReadSelectedResource
+                || (self.requester == Requester::User
+                    && self.source.is_some()
+                    && self.resource != 0))
     }
 }
 
@@ -108,11 +115,23 @@ pub struct Binding(Arc<Grant>);
 struct Grant {
     access: Access,
     expires: Deadline,
+    viewer_used: AtomicBool,
 }
 
 impl Binding {
     pub(crate) fn new(access: Access, expires: Deadline) -> Self {
-        Self(Arc::new(Grant { access, expires }))
+        Self(Arc::new(Grant {
+            access,
+            expires,
+            viewer_used: AtomicBool::new(false),
+        }))
+    }
+
+    /// A cancelled, failed or abandoned viewer request cannot be replayed via
+    /// a cloned binding. Another user action must issue a new decision.
+    pub(crate) fn claim_viewer(&self) -> bool {
+        self.0.access.capability == Capability::ReadSelectedResource
+            && !self.0.viewer_used.swap(true, Ordering::AcqRel)
     }
 
     pub(crate) fn access(&self) -> Access {

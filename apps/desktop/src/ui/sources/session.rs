@@ -80,6 +80,7 @@ impl Review {
             folder: self.folder,
             cancel: CancelToken::new(),
             expires: Instant::now() + Duration::from_secs(30 * 60),
+            listing: 0,
             rows: Vec::new(),
             objects: HashMap::new(),
         })
@@ -93,6 +94,7 @@ pub(super) struct Session {
     cancel: CancelToken,
     pub expires: Instant,
     folder: Folder,
+    listing: u64,
     rows: Vec<Entry>,
     objects: HashMap<String, identity::Object>,
 }
@@ -136,8 +138,18 @@ pub(super) struct Selection {
 }
 
 impl Session {
+    pub(super) fn confirmed_local(&self) -> bool {
+        matches!(self.destination, HttpDestination::ConfirmedLocal(_))
+    }
+
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// An approval involving multiple rows expires on any new listing,
+    /// including refreshes where the same row numbers still exist.
+    pub(super) fn listing_id(&self) -> (u64, u64) {
+        (self.id, self.listing)
     }
 
     pub fn rows(&self) -> &[Entry] {
@@ -178,6 +190,7 @@ impl Session {
 
     pub fn receive(&mut self, Listing(folder, rows): Listing) -> Result<(), Error> {
         self.check(&folder)?;
+        self.listing = self.listing.checked_add(1).ok_or(Error::Limit)?;
         self.folder = folder;
         self.rows = rows;
         Ok(())

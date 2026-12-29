@@ -6,10 +6,11 @@ use super::{
     json, samples,
 };
 use iris_api::{
-    ComponentContract, ENTRY_LIMIT, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog,
-    MAX_FONT_BYTES, MAX_SVG_BYTES, PROTOCOL_VERSION, VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchRole,
-    WorkbenchValidationContext, WorkbenchViewDoc, is_reserved_official_id, is_valid_id,
-    v2::{ABI_VERSION, Manifest},
+    ApiVersion, ComponentContract, ENTRY_LIMIT, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog,
+    MAX_FONT_BYTES, MAX_SVG_BYTES, PROTOCOL_VERSION, VIEW_JSON_LIMIT, VIEWER_API, WASM_LIMIT,
+    WorkbenchRole, WorkbenchValidationContext, WorkbenchViewDoc, is_reserved_official_id,
+    is_valid_id,
+    v2::{ABI_VERSION, Capability, Manifest, ViewerSpec},
     validate_package_path, validate_safe_svg, validate_sfnt_font,
 };
 use serde_json::Value;
@@ -49,12 +50,30 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
             "protocol"
         } else if manifest.abi != ABI_VERSION {
             "abi"
-        } else if manifest
-            .entry
-            .as_deref()
-            .is_some_and(|v| v != "plugin.wasm")
+        } else if (manifest.entry.is_some() || manifest.viewer.is_some())
+            && manifest.entry.as_deref() != Some("plugin.wasm")
         {
             "entry"
+        } else if manifest.viewer.is_some()
+            && manifest
+                .api_version
+                .as_deref()
+                .and_then(ApiVersion::parse)
+                .is_none_or(|version| !version.supports(VIEWER_API))
+        {
+            return Diagnostic::new(
+                MANIFEST,
+                "api_version",
+                "IRIS-PLUGIN-002",
+                "the experimental viewer requires API 0.0.10",
+                "Only opt in if you need the selected-resource viewer experiment.",
+            );
+        } else if manifest
+            .viewer
+            .as_ref()
+            .is_some_and(|spec| spec.validate().is_err())
+        {
+            "viewer"
         } else if manifest
             .workbench
             .as_ref()
@@ -67,8 +86,12 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
             .is_some_and(|v| v.validate().is_err())
         {
             "locales"
-        } else if manifest.permissions.iter().collect::<BTreeSet<_>>().len()
-            != manifest.permissions.len()
+        } else if manifest
+            .permissions
+            .contains(&Capability::ReadSelectedResource)
+            != manifest.viewer.is_some()
+            || manifest.permissions.iter().collect::<BTreeSet<_>>().len()
+                != manifest.permissions.len()
         {
             "permissions"
         } else {
@@ -76,6 +99,21 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
         };
         contract(field, reason)
     })
+}
+
+/// Surface exactly the reviewed selectors, including explicit empty defaults.
+/// A declaration describes a request. The CLI never opens a selected resource.
+pub(super) fn mark_viewer(report: &mut Value, wire: &Value) {
+    if let Some(viewer) = wire.get("viewer") {
+        report["experimental"] = serde_json::json!(true);
+        report["viewer"] = viewer.clone();
+        report["minimum_api"] = wire["api_version"].clone();
+        report["permissions"] = wire["permissions"].clone();
+        report["verification"] = serde_json::json!("UNVERIFIED");
+        report["publishable"] = serde_json::json!(false);
+        report["runtime_executed"] = serde_json::json!(false);
+        report["grants"] = serde_json::json!([]);
+    }
 }
 
 /// The terminal preview only consumes documents that passed the regular
@@ -321,7 +359,11 @@ impl Project<'_> {
     }
 }
 
-pub(super) fn inspect(root: &Path, data: &[u8], mode: Mode) -> Result<&'static str, Diagnostic> {
+pub(super) fn inspect(
+    root: &Path,
+    data: &[u8],
+    mode: Mode,
+) -> Result<(&'static str, Value), Diagnostic> {
     inspect_with_display(root, data, mode, None)
 }
 
@@ -330,18 +372,18 @@ pub(super) fn inspect_with_display(
     data: &[u8],
     mode: Mode,
     display: Option<&mut Display>,
-) -> Result<&'static str, Diagnostic> {
+) -> Result<(&'static str, Value), Diagnostic> {
     inspect_source(Root::Directory(root), data, mode, display)
 }
 
 pub(super) fn inspect_archive(
     files: &Files,
     display: Option<&mut Display>,
-) -> Result<(), Diagnostic> {
+) -> Result<Value, Diagnostic> {
     let manifest = files
         .get(MANIFEST)
         .ok_or_else(|| contract("$", "missing plugin.json"))?;
-    inspect_source(Root::Archive(files), manifest, Mode::Check, display).map(|_| ())
+    inspect_source(Root::Archive(files), manifest, Mode::Check, display).map(|(_, wire)| wire)
 }
 
 fn inspect_source(
@@ -349,23 +391,33 @@ fn inspect_source(
     data: &[u8],
     mode: Mode,
     display: Option<&mut Display>,
-) -> Result<&'static str, Diagnostic> {
-    let mut wire = json::parse(MANIFEST, data)?;
+) -> Result<(&'static str, Value), Diagnostic> {
+    let wire = json::parse(MANIFEST, data)?;
     if matches!(root, Root::Directory(_))
         && (wire.get("layout").is_some() || wire.get("button").is_some())
     {
-        return samples::workspace(data, &wire);
+        return Ok((samples::workspace(data, &wire)?, wire));
     }
     // Manifest denies unknown root fields on the original bytes, and omits
     // empty collections when serialized. Exclude these only from the extra
     // round-trip comparison. Nested tagged variants still need that check.
-    if let Some(root) = wire.as_object_mut() {
+    let mut comparable = wire.clone();
+    if let Some(root) = comparable.as_object_mut() {
         root.retain(|_, v| {
             !v.as_array().is_some_and(Vec::is_empty)
                 && !v.as_object().is_some_and(serde_json::Map::is_empty)
         });
     }
-    let manifest: Manifest = json::typed(MANIFEST, "$", data, &wire)?;
+    let manifest: Manifest =
+        json::typed(MANIFEST, "$", data, &comparable).map_err(|mut issue| {
+            if let Some(spec) = wire.get("viewer")
+                && (!spec.is_object()
+                    || serde_json::from_value::<ViewerSpec>(spec.clone()).is_err())
+            {
+                issue.field = "viewer".into();
+            }
+            issue
+        })?;
     validate(&manifest)?;
     if display.is_some() && manifest.entry.is_some() {
         return Err(contract(
@@ -396,8 +448,8 @@ fn inspect_source(
         } else if root.has_module()? {
             return Err(contract("entry", "undeclared Wasm entry"));
         }
-        Ok("unpacked_declarations_and_entry_header")
+        Ok(("unpacked_declarations_and_entry_header", wire))
     } else {
-        Ok("declarations_and_view_references")
+        Ok(("declarations_and_view_references", wire))
     }
 }

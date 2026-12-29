@@ -1,4 +1,4 @@
-"""Read-only release checks for the public seek and event examples, offline."""
+"""Offline reference for the published seek samples and experimental viewer candidate."""
 import argparse
 import hashlib
 import json
@@ -12,7 +12,9 @@ FIXTURES = Path("tests/fixtures/sdk")
 API = Path("crates/iris-api")
 SDK = Path("crates/iris-plugin-sdk")
 EXAMPLE = Path("examples/plugins/notebook")
-CURRENT = "0.0.9"
+VIEWER = SDK / "examples/viewer"
+CURRENT = "0.0.10"
+PLAYBACK = "0.0.9"
 LEGACY = "0.0.3"
 FROZEN = "b0319076f31378304868380620feeb41e5c6814fe3b088624675e0c4797f66fa"
 # Only these released methods are included in this reference. New public
@@ -25,6 +27,8 @@ SOURCES = (
     SDK / "src/lib.rs", EXAMPLE / "plugin.json", EXAMPLE / "Cargo.toml", EXAMPLE / "src/lib.rs",
     "examples/plugins/shared/playback.rs", "docs/PLUGINS.md", "docs/PLUGIN_PLAYBACK.md",
     "docs/PLUGIN_API_0_0_1_MIGRATION.md",
+    API / "src/version.rs", API / "src/integer.rs", API / "src/v2/manifest.rs", API / "src/v2/viewer.rs",
+    SDK / "src/viewer.rs", VIEWER / "Cargo.toml", VIEWER / "Cargo.lock", VIEWER / "plugin.json",
 )
 
 
@@ -68,12 +72,20 @@ def between(source, path, start, end):
 
 
 def check_versions(source):
-    for path in ("Cargo.lock", SDK / "tests/fixtures/rust/Cargo.lock"):
+    for path in ("Cargo.lock", SDK / "tests/fixtures/rust/Cargo.lock", VIEWER / "Cargo.lock"):
         packages = tomllib.loads(source[Path(path)])["package"]
         for name in ("iris-api", "iris-plugin-sdk"):
             locked = [pkg for pkg in packages if pkg["name"] == name]
             require(len(locked) == 1 and locked[0]["version"] == CURRENT and "source" not in locked[0],
                     path, name, "expected one matching local package in the release lock")
+            if name == "iris-plugin-sdk":
+                require(locked[0].get("dependencies", []).count("iris-api") == 1,
+                        path, name, "the locked SDK must resolve the candidate API")
+        if path == VIEWER / "Cargo.lock":
+            guest = [pkg for pkg in packages if pkg["name"] == "iris-viewer-example"]
+            require(len(guest) == 1 and guest[0].get("dependencies") == ["iris-plugin-sdk"]
+                    and "source" not in guest[0] and guest[0]["version"] == "0.0.1",
+                    path, "iris-viewer-example", "viewer must use the locked public SDK")
     for crate in (API, SDK):
         path = crate / "Cargo.toml"
         pkg = tomllib.loads(source[path])["package"]
@@ -89,10 +101,17 @@ def check_versions(source):
     manifest = tomllib.loads(source[EXAMPLE / "Cargo.toml"])
     require(manifest["dependencies"] == {"iris-plugin-sdk": {"path": "../../../crates/iris-plugin-sdk"}},
             EXAMPLE / "Cargo.toml", "dependencies", "example must use the public SDK only")
+    example = tomllib.loads(source[VIEWER / "Cargo.toml"])
+    require(example["dependencies"] == {"iris-plugin-sdk": {"path": "../.."}}
+            and example["package"]["name"] == "iris-viewer-example" and example["package"]["version"] == "0.0.1",
+            VIEWER / "Cargo.toml", "dependencies", "viewer must use the public SDK only")
     for path, token in (
         (API / "src/lib.rs", f'pub const PLUGIN_API_VERSION: &str = "{CURRENT}";'),
         (API / "src/lib.rs", "pub const PROTOCOL_VERSION: u32 = 2;"),
         (API / "src/v2/mod.rs", "pub const ABI_VERSION: u32 = 2;"),
+        (API / "src/v2/mod.rs", "pub const CHUNK_LIMIT: usize = 1024 * 1024;"),
+        (API / "src/v2/mod.rs", "pub const MESSAGE_LIMIT: usize = 64 * 1024;"),
+        (SDK / "src/lib.rs", "pub mod viewer;"),
         (SDK / "src/lib.rs", "pub use iris_api as api;"),
         (SDK / "README.md", 'init.supports("0.1.0", Capability::ReadState)'),
         (SDK / "README.md", 'iris-plugin-sdk = "=0.0.3"'),
@@ -145,11 +164,23 @@ def review_inputs(source, replay):
         ("revocation", ops, "/// Clear all entries WITHOUT", "pub fn state_read("),
         ("example_position", "examples/plugins/shared/playback.rs", "pub fn position(", "pub fn timestamp("),
         ("example_seek", EXAMPLE / "src/lib.rs", "fn seeked_event_updates_saved_note_timestamp_while_paused()", "\n    }\n"),
+        ("release_order", API / "src/version.rs", "pub fn supports(self,", "/// Parses a strict ASCII"),
+        ("viewer_floor", API / "src/lib.rs", "pub const VIEWER_API:", "};"),
+        ("viewer_gate", API / "src/v2/manifest.rs", "pub fn supports_viewer(", "pub fn has_content_api("),
+        ("viewer_declaration", API / "src/v2/manifest.rs", "/// Experimental opt-in.", "pub commands: Vec<CommandSpec>"),
+        ("viewer_validation", API / "src/v2/manifest.rs", "self.validate_viewer()?;", "if self.commands.len()"),
+        ("viewer_event", wire, "ViewerInput {", "ComponentUse {"),
+        ("viewer_command", wire, "ViewerResult {", "/// Only legal in the initiating component callback"),
+        ("viewer_permission", wire, "Self::ViewerResult { .. } =>", "Self::ContentResult { .. } =>"),
     ]
     evidence = {}
     for label, path, start, end in fragments:
         fragment = between(source, path, start, end)
         evidence[label] = digest(" ".join(fragment.split()).encode())
+    for label, path in (("decimal_wire", API / "src/integer.rs"), ("viewer_wire", API / "src/v2/viewer.rs"),
+                        ("viewer_dispatch", SDK / "src/viewer.rs")):
+        body = source[path].partition("#[cfg(test)]")[0]
+        evidence[label] = digest(" ".join(body.split()).encode())
     # Restrict the witness to each selected match arm. Adding an unrelated
     # command in the same impl must not invalidate old release examples.
     authorized = between(source, wire, "pub fn authorized(", "Self::ShowToast")
@@ -160,6 +191,7 @@ def review_inputs(source, replay):
         evidence[method] = digest(f"{field}:f64 {' '.join(arm.split())}".encode())
     evidence["behavior"] = digest(replay)
     evidence["notebook_manifest"] = digest(source[EXAMPLE / "plugin.json"].encode())
+    evidence["viewer_manifest"] = digest(source[VIEWER / "plugin.json"].encode())
     return "".join(f"{value}  {name}\n" for name, value in sorted(evidence.items())).encode()
 
 
@@ -169,7 +201,7 @@ def pretty(data):
 
 def page(version, english, plugin, functions):
     old = version == LEGACY
-    other = CURRENT if old else LEGACY
+    other = PLAYBACK if old else LEGACY
     lang = "en" if english else "zh-Hans"
     title = "Playback reference" if english else "播放定位参考"
     links = [
@@ -211,6 +243,97 @@ def page(version, english, plugin, functions):
     return ("\n".join(lines) + "\n").encode()
 
 
+def viewer_page(english):
+    lang = "en" if english else "zh-Hans"
+    title = "Selected resource viewer" if english else "查看用户选中的资源"
+    lines = [
+        f"# Iris {title} · {CURRENT}", "",
+        f"[English](en.md) · [简体中文](zh-Hans.md) · [{PLAYBACK}](../{PLAYBACK}/{lang}.md) · "
+        f"[{LEGACY}](../{LEGACY}/{lang}.md)", "",
+        "[plugin.json](plugin.json) · [Rust](bindings.rs) · [TypeScript](bindings.d.ts) · [Replay](../replay.rs)", "",
+    ]
+    if english:
+        lines += [
+            "## Experiment 1 · SDK 0.0.10", "",
+            "This candidate uses protocol 2 and ABI 2. A Wasm viewer needs API 0.0.10. Existing plugins "
+            "can keep their original minimum without republishing. The 0.0.10 host accepts 0.0.3, "
+            "0.1.0 through 0.1.8, 0.0.9 and 0.0.10.",
+            "",
+            "Declare viewer.experiment = 1 and read_selected_resource together. The host matches magic_hex "
+            "before any suffix. Opening requires a fresh user grant. A match alone gives no access.",
+            "",
+            "## Replay two lines", "",
+            "The SDK example displays both lines from one block, one line at a time. "
+            "This replay requests a second block to exercise the read command.", "",
+            "1. Pass the [window event](viewer_input.json) to iris_plugin_sdk::viewer::dispatch. The host "
+            "supplies the 12 bytes of `first\\nsecond` in Blob 21. IDs, sizes and offsets use unsigned decimal "
+            "strings. No path or credentials cross the boundary.",
+            "2. The [read result](viewer_read.json) asks for six bytes at offset 6. Reply once to request 11. "
+            "For this exercise the host sends a second input with request 12, Blob 22, offset 6 and length 6. "
+            "Keep the same window, generation and line-2 locator.",
+            "3. Return the [display result](viewer_display.json) for request 12. Only this reply commits plain "
+            "text. Discard stale requests and partial output on cancellation or loss of permission.",
+            "",
+            "One opening allows eight blocks and 4 MiB total, including the first block. Each block is at most "
+            "1 MiB and each control message at most 64 KiB. These offline samples cannot confirm a live grant.",
+        ]
+    else:
+        lines += [
+            "## 实验 1 · SDK 0.0.10", "",
+            "此候选使用协议 2 和 ABI 2。仅使用新查看器的 Wasm 插件需声明 API 0.0.10。"
+            "旧插件保留原最低要求，无需为此重发。0.0.10 宿主接纳 0.0.3、0.1.0 至 0.1.8、0.0.9 和 0.0.10。",
+            "",
+            "同时声明 viewer.experiment = 1 和 read_selected_resource。宿主优先核对 magic_hex。"
+            "匹配成功后仍需用户为本次打开授权。",
+            "",
+            "## 回放两行文本", "",
+            "SDK 示例用一个数据块逐行显示文本。本次回放额外请求第二块，验证续读命令。", "",
+            "1. 将[窗口事件](viewer_input.json)交给 iris_plugin_sdk::viewer::dispatch。"
+            "宿主通过 Blob 21 提供 `first\\nsecond` 共 12 字节。标识、大小和偏移使用无符号十进制字符串。"
+            "插件拿不到路径或凭据。",
+            "2. 对请求 11 只回复一次。[续读结果](viewer_read.json)从偏移 6 再读 6 字节。"
+            "本例第二次输入使用请求 12、Blob 22、偏移 6 和长度 6。窗口、代次和定位键 line-2 保持不变。",
+            "3. 向请求 12 返回[显示结果](viewer_display.json)，此时才提交纯文本。"
+            "取消或撤权时丢弃旧请求和未完成输出。",
+            "",
+            "每次打开含首块最多 8 块、总计 4 MiB，单块最多 1 MiB，单条控制消息最多 64 KiB。"
+            "离线回放不验证真实授权。",
+        ]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def viewer_artifacts(manifest, envelope):
+    folder = CURRENT + "/"
+    return {
+        folder + "plugin.json": manifest,
+        folder + "en.md": viewer_page(True),
+        folder + "zh-Hans.md": viewer_page(False),
+        folder + "viewer_input.json": pretty({
+            **envelope, "body": {"event": "viewer_input", "input": {
+                "request_id": "11", "size": "12", "offset": "0", "blob": "21", "len": 12, "locator": "line-2"}}}),
+        folder + "viewer_read.json": pretty({
+            "command": "viewer_result", "request_id": "11", "result": {"kind": "read", "offset": "6", "len": 6}}),
+        folder + "viewer_display.json": pretty({
+            "command": "viewer_result", "request_id": "12", "result": {
+                "kind": "display", "title": "Two lines", "text": "second", "locator": "line-2",
+                "previous": "line-1", "next": None}}),
+        folder + "bindings.rs": (
+            "// API 0.0.10, viewer experiment 1. The SDK validates each callback.\n"
+            "pub use iris_plugin_sdk::viewer::{ViewerInput, ViewerResult, ViewerSpec, dispatch};\n"
+        ).encode(),
+        folder + "bindings.d.ts": (
+            "// Viewer experiment 1. Wire examples only. The host validates grants and ranges.\n"
+            "export type ViewerInput = { request_id: string; size: string; offset: string; blob: string; "
+            "len: number; locator?: string | null };\n"
+            "export type ViewerResult =\n"
+            '  | { kind: "read"; offset: string; len: number }\n'
+            '  | { kind: "display"; title: string; text: string; locator: string; '
+            'previous?: string | null; next?: string | null };\n'
+            'export type ViewerCommand = { command: "viewer_result"; request_id: string; result: ViewerResult };\n'
+        ).encode(),
+    }
+
+
 def inputs(root):
     source = {Path(p): read(root, p).decode("utf-8") for p in SOURCES}
     check_versions(source)
@@ -219,18 +342,26 @@ def inputs(root):
     frozen = read(fixtures, f"{LEGACY}/plugin.json")
     require(digest(frozen) == FROZEN, f"{LEGACY}/plugin.json", "sha256", "v0.0.43 original changed")
     replay = read(fixtures, "replay.rs")
-    current = source[EXAMPLE / "plugin.json"].encode()
-    for raw, version in [(frozen, LEGACY), (current, CURRENT)]:
+    notebook = source[EXAMPLE / "plugin.json"].encode()
+    for raw, version in [(frozen, LEGACY), (notebook, PLAYBACK)]:
         manifest = json.loads(raw)
         require(manifest["api_version"] == version, f"{version}/plugin.json", "api_version",
                 "unexpected change to the minimum interface")
         for field, value in [("subscribe_events", "seeked"), ("permissions", "control_playback")]:
             require(value in manifest[field], f"{version}/plugin.json", field, "example cannot use the seek sample")
-    return source, functions, replay, frozen, current
+    viewer = source[VIEWER / "plugin.json"].encode()
+    spec = json.loads(viewer)
+    require(spec["api_version"] == CURRENT, VIEWER / "plugin.json", "api_version",
+            "selected resource access requires the experimental API")
+    require(spec["protocol"] == spec["abi"] == 2 and spec["entry"] == "plugin.wasm"
+            and spec["permissions"] == ["read_selected_resource"]
+            and spec["viewer"] == {"experiment": 1, "magic_hex": b"first\n".hex()},
+            VIEWER / "plugin.json", "viewer", "expected only the reviewed viewer grant and prefix")
+    return source, functions, replay, frozen, notebook, viewer
 
 
 def generate(root: Path) -> dict[str, bytes]:
-    source, functions, replay, frozen, current = inputs(root)
+    source, functions, replay, frozen, notebook, viewer = inputs(root)
     evidence = review_inputs(source, replay)
     expected = read(root / FIXTURES, "reviewed.sha256")
     if evidence != expected:
@@ -239,10 +370,11 @@ def generate(root: Path) -> dict[str, bytes]:
         changed = next((line.split()[-1] for line in new if line not in old), "reviewed.sha256")
         raise Drift("reviewed.sha256", changed, "release witness changed, review compatibility before regeneration")
     artifacts = {"replay.rs": replay, "reviewed.sha256": evidence,
-                 f"{LEGACY}/plugin.json": frozen, f"{CURRENT}/plugin.json": current}
+                 f"{LEGACY}/plugin.json": frozen, f"{PLAYBACK}/plugin.json": notebook}
     artifacts["README.md"] = (
         "# Iris SDK\n\n"
-        f"- {CURRENT} · [English]({CURRENT}/en.md) · [简体中文]({CURRENT}/zh-Hans.md)\n"
+        f"- {CURRENT} · Viewer experiment 1 / 查看器实验 1 · [English]({CURRENT}/en.md) · [简体中文]({CURRENT}/zh-Hans.md)\n"
+        f"- {PLAYBACK} · [English]({PLAYBACK}/en.md) · [简体中文]({PLAYBACK}/zh-Hans.md)\n"
         f"- {LEGACY} · [English]({LEGACY}/en.md) · [简体中文]({LEGACY}/zh-Hans.md)\n\n"
         "The [offline SDK tests](replay.rs) exercise selected playback bindings, grants, "
         "event routing and cancellation. The historical manifest comes from Iris v0.0.43, "
@@ -250,20 +382,20 @@ def generate(root: Path) -> dict[str, bytes]:
         "[离线 SDK 测试](replay.rs)覆盖选定的播放绑定、授权、事件路由和取消。"
         "旧清单取自 Iris v0.0.43 的 watch-stats 示例。原包、播放器和站点部署需另验。\n"
     ).encode()
-    for version, raw in ((LEGACY, frozen), (CURRENT, current)):
+    for version, raw in ((LEGACY, frozen), (PLAYBACK, notebook)):
         for lang in ("en", "zh-Hans"):
             artifacts[f"{version}/{lang}.md"] = page(version, lang == "en", json.loads(raw), functions)
     samples = [{"command": name, field: value}
                for (name, field), value in zip(functions, (120.0, -5.0, 50.0), strict=True)]
-    artifacts[f"{CURRENT}/commands.json"] = pretty(samples)
+    artifacts[f"{PLAYBACK}/commands.json"] = pretty(samples)
     generation = {"media": "3", "seek": "9", "context": "4"}
     envelope = {"event": "window", "window": "2", "generation": generation}
-    artifacts[f"{CURRENT}/settled.json"] = pretty({
+    artifacts[f"{PLAYBACK}/settled.json"] = pretty({
         **envelope, "body": {"event": "seeked", "generation": generation, "position": 119.75}})
-    artifacts[f"{CURRENT}/optional.json"] = pretty({
+    artifacts[f"{PLAYBACK}/optional.json"] = pretty({
         **envelope, "body": {"event": "future_event_not_in_this_release"}})
     exports = ", ".join(sorted(name for name, _ in functions))
-    artifacts[f"{CURRENT}/bindings.rs"] = (
+    artifacts[f"{PLAYBACK}/bindings.rs"] = (
         "// Generated by tools/cli/sdk_reference.py from public playback wrappers.\n"
         f"pub use iris_plugin_sdk::ui::playback::{{{exports}}};\n").encode()
     declarations = [
@@ -271,7 +403,8 @@ def generate(root: Path) -> dict[str, bytes]:
         "export type SeekCommand =",
         *[f'  | {{ command: "{name}"; {field}: number }}' for name, field in functions],
     ]
-    artifacts[f"{CURRENT}/bindings.d.ts"] = ("\n".join(declarations) + ";\n").encode()
+    artifacts[f"{PLAYBACK}/bindings.d.ts"] = ("\n".join(declarations) + ";\n").encode()
+    artifacts.update(viewer_artifacts(viewer, envelope))
     return artifacts
 
 
@@ -337,7 +470,7 @@ def main() -> int:
         print(json.dumps({"ok": False, "diagnostics": [{"code": "IRIS-PLUGIN-003",
                           "field": "reference", "reason": type(error).__name__}]}))
         return 1
-    print(json.dumps({"ok": True, "files": len(artifacts), "api_versions": [LEGACY, CURRENT],
+    print(json.dumps({"ok": True, "files": len(artifacts), "api_versions": [LEGACY, PLAYBACK, CURRENT],
                       "scope": "generated" if args.emit else "reference_drift",
                       "consumer_created": bool(args.export_example), "runtime_tested": False}))
     return 0

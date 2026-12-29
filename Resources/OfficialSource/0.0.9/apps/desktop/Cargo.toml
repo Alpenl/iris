@@ -1,0 +1,57 @@
+[package]
+name = "iris"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+devtools = ["dep:block2"]
+
+[dependencies]
+iris-app = { path = "../../crates/iris-app" }
+iris-base = { path = "../../crates/iris-base" }
+iris-media = { path = "../../crates/iris-media" }
+iris-data = { path = "../../crates/iris-data" }
+iris-plugin-host = { path = "../../crates/iris-plugin-host" }
+iris-updater = { path = "../../crates/iris-updater" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile = "3.27"
+async-channel = "2"
+gpui.workspace = true
+# GPUI exposes the action kind, its callback payload comes from AccessKit.
+accesskit = "=0.24.1"
+futures.workspace = true
+image = { workspace = true, features = ["png", "jpeg"] }
+unicode-segmentation = "1.14"
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+raw-window-handle = "0.6"
+objc = "0.2"
+block2 = { version = "0.6.2", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Media", "Win32_System_WinRT"] }
+windows-core = "=0.62.2"
+gpui_platform_windows = { workspace = true, features = ["d3d11"] }
+raw-window-handle = "0.6"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform_linux = { workspace = true, features = ["wayland", "x11"] }
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "plugin_ui_probe"
+required-features = ["devtools"]
+
+[[example]]
+name = "ui_gallery"
+required-features = ["devtools"]

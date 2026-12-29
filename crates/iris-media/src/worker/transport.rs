@@ -1,5 +1,6 @@
 //! Sequence commands without blocking the media event loop.
 use super::audio_output::{AudioOutput, Progress as OutputProgress};
+use super::color::adjustment;
 use super::{
     Error, Observed, decoder,
     levels::{self, Change, Write},
@@ -34,6 +35,7 @@ pub(super) struct Receipts {
     loop_change: Option<ab_loop::Change>,
     levels: Option<Change>,
     decoding: Option<decoder::Change>,
+    adjustment: Option<adjustment::Change>,
 }
 
 /// mpv can merge consecutive backsteps and a seek clears the native
@@ -176,11 +178,13 @@ impl Receipts {
     }
 
     pub(super) fn idle_wait(&self) -> Duration {
-        Duration::from_millis(if self.switching.is_some() || self.output.busy() {
-            10
-        } else {
-            250
-        })
+        Duration::from_millis(
+            if self.switching.is_some() || self.output.busy() || self.adjusting() {
+                10
+            } else {
+                250
+            },
+        )
     }
 
     fn restoring(&self) -> bool {
@@ -200,6 +204,10 @@ impl Receipts {
         let now = Instant::now();
         self.output.observe(event, now);
         self.audio_event(event, current, now);
+        if let Some(change) = &mut self.adjustment {
+            change.observe(self.last, event);
+            return Ok(None);
+        }
         if let Some(change) = &mut self.decoding {
             change.observe(self.last, event);
             return Ok(None);
@@ -250,6 +258,9 @@ impl Receipts {
         }
         if self.loop_change.is_some() {
             return self.poll_loop(Instant::now());
+        }
+        if self.adjusting() {
+            return Ok(self.poll_adjustment(client, current, Instant::now()));
         }
         if self.decoding.is_some() {
             return Ok(self.poll_decoder(current, Instant::now(), |id, request| {
@@ -327,6 +338,56 @@ impl Receipts {
             && self.loop_change.is_none()
             && self.levels.is_none()
             && self.decoding.is_none()
+            && !self.adjusting()
+    }
+
+    pub(super) fn adjusting(&self) -> bool {
+        self.adjustment.is_some()
+    }
+
+    pub(super) fn adjustment_redraw(&self) -> bool {
+        self.adjustment
+            .as_ref()
+            .is_some_and(adjustment::Change::redraw)
+    }
+
+    pub(super) fn adjustment_presented(&mut self, now: Instant) -> bool {
+        let Some(change) = self.adjustment.take_if(|c| c.presented(now)) else {
+            return false;
+        };
+        self.settle(change.restoring().then(|| change.action()));
+        true
+    }
+
+    fn poll_adjustment(
+        &mut self,
+        client: &Mpv,
+        current: &mut Observed,
+        now: Instant,
+    ) -> Option<Action> {
+        loop {
+            let serial = self.next_id();
+            let change = self.adjustment.as_mut()?;
+            match change.poll(current, now) {
+                adjustment::Progress::Send(request) => {
+                    let sent = request.send(client, serial);
+                    change.sent(request, sent);
+                    if sent {
+                        self.last = serial;
+                        return None;
+                    }
+                    // A failed enqueue may need to undo an earlier write.
+                    // A failed undo disables the controls for this load.
+                }
+                adjustment::Progress::Wait => return None,
+                adjustment::Progress::Unconfirmed => {
+                    current.adjustments.disable();
+                    break;
+                }
+                adjustment::Progress::Reject => break,
+            }
+        }
+        self.adjustment.take().map(|change| change.action())
     }
 
     pub(super) fn decoder_action(&self) -> Option<Action> {
@@ -577,6 +638,14 @@ impl Receipts {
                 .then_some(action);
             }
             Action::Subtitle(_) => return (!observed.subtitles.apply(command)).then_some(action),
+            Action::VideoAdjust(target) => {
+                let now = Instant::now();
+                let Some(change) = adjustment::Change::new(target, observed, now) else {
+                    return Some(action);
+                };
+                self.adjustment = Some(change);
+                return self.poll_adjustment(client, observed, now);
+            }
             Action::Hwdec(_) | Action::Deinterlace(_) => {
                 let now = Instant::now();
                 let Some(change) = decoder::Change::new(action, observed, now) else {

@@ -77,6 +77,8 @@ pub struct State {
     pub hwdec_active: Option<bool>,
     /// Confirmed filter policy, not a claim about a particular frame.
     pub deinterlace: Option<DeinterlaceMode>,
+    /// Confirmed controls on the actual renderer and current video track.
+    pub video_adjustments: Option<VideoAdjustments>,
     /// A timed video frame has been decoded in this load.
     pub can_step_frames: bool,
 }
@@ -93,6 +95,7 @@ impl State {
             return;
         }
         self.can_step_frames = false;
+        self.video_adjustments = None;
         self.duration = None;
         self.position = Duration::ZERO;
         self.ended = false;
@@ -151,6 +154,7 @@ impl Default for State {
             hwdec: None,
             hwdec_active: None,
             deinterlace: None,
+            video_adjustments: None,
             can_step_frames: false,
         }
     }
@@ -167,6 +171,32 @@ pub enum DeinterlaceMode {
     Auto,
     Yes,
     No,
+}
+
+/// Relative to the renderer defaults. Zero is neutral for all four controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoAdjustments {
+    pub revision: u64,
+    pub brightness: i8,
+    pub contrast: i8,
+    pub saturation: i8,
+    pub gamma: i8,
+}
+
+impl VideoAdjustments {
+    pub fn permits(self, target: Self) -> bool {
+        self.revision != 0
+            && self.revision == target.revision
+            && self != target
+            && [
+                target.brightness,
+                target.contrast,
+                target.saturation,
+                target.gamma,
+            ]
+            .into_iter()
+            .all(|value| (-100..=100).contains(&value))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +253,7 @@ pub enum Action {
     PitchCorrection(bool),
     Hwdec(Hwdec),
     Deinterlace(DeinterlaceMode),
+    VideoAdjust(VideoAdjustments),
     Video(VideoAction),
 }
 
@@ -348,13 +379,16 @@ impl Session {
             }
             Action::FrameForward if self.state.ended => return None,
             Action::FrameForward | Action::FrameBack if !self.state.can_step_frames => return None,
-            Action::Hwdec(_) | Action::Deinterlace(_)
+            Action::Hwdec(_) | Action::Deinterlace(_) | Action::VideoAdjust(_)
                 if !self.state.can_step_frames || self.state.ended =>
             {
                 return None;
             }
             Action::Hwdec(_) if self.state.hwdec.is_none() => return None,
             Action::Deinterlace(_) if self.state.deinterlace.is_none() => return None,
+            Action::VideoAdjust(target) if !self.state.video_adjustments?.permits(target) => {
+                return None;
+            }
             Action::Volume(volume) => Action::Volume(volume.min(self.state.volume_limit())),
             Action::AudioDelayMs(ms) => {
                 Action::AudioDelayMs(ms.clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS))
@@ -415,6 +449,70 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_adjustments_need_the_live_renderer_track_and_bounded_values() {
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let initial = VideoAdjustments {
+            revision: 7,
+            ..VideoAdjustments::default()
+        };
+        let valid = VideoAdjustments {
+            gamma: 100,
+            brightness: -100,
+            ..initial
+        };
+        let state = State {
+            can_step_frames: true,
+            video_adjustments: Some(initial),
+            ..State::default()
+        };
+        for invalid in [
+            State {
+                can_step_frames: false,
+                ..state
+            },
+            State {
+                ended: true,
+                ..state
+            },
+            State {
+                still_image: true,
+                ..state
+            },
+            State {
+                video_adjustments: None,
+                ..state
+            },
+        ] {
+            assert!(session.observe(id, invalid));
+            assert!(session.command(Action::VideoAdjust(valid)).is_none());
+        }
+        assert!(session.observe(id, state));
+        for invalid in [
+            initial,
+            VideoAdjustments {
+                revision: 8,
+                ..valid
+            },
+            VideoAdjustments {
+                contrast: 101,
+                ..valid
+            },
+            VideoAdjustments {
+                saturation: -101,
+                ..valid
+            },
+        ] {
+            assert!(session.command(Action::VideoAdjust(invalid)).is_none());
+        }
+        assert!(session.command(Action::VideoAdjust(valid)).is_some());
+        assert_eq!(session.state(), state);
+        let next = session.begin().unwrap();
+        assert!(session.observe(next, State::default()));
+        assert!(session.command(Action::VideoAdjust(valid)).is_none());
+    }
 
     #[test]
     fn decoder_choices_belong_only_to_a_live_observed_video() {

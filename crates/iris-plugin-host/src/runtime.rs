@@ -171,7 +171,7 @@ pub struct Invocation {
     declaration: ring::digest::Digest,
     binding: Binding,
     call: Call,
-    id: String,
+    command: Option<String>,
     capability: Capability,
     assigned: bool,
     dispatched: bool,
@@ -221,7 +221,42 @@ impl Invocation {
             declaration,
             binding: binding.clone(),
             call,
-            id: command.id.clone(),
+            command: Some(command.id.clone()),
+            capability: actual.capability,
+            assigned: false,
+            dispatched: false,
+            opened_chunks: false,
+        })
+    }
+
+    /// Reserved for the installed viewer runner. Never synthesize a command
+    /// name or let a caller-provided command transport acquire this capability.
+    pub(crate) fn begin_viewer(
+        session: &mut Session,
+        index: &ManifestIndex,
+        owner: &Registration,
+        binding: &Binding,
+        current: Scope,
+        actual: Access,
+        deadline: Instant,
+    ) -> Result<Self, ErrorCode> {
+        let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
+        if !manifest.supports_viewer()
+            || !session.is_enabled(owner)
+            || actual.capability != Capability::ReadSelectedResource
+            || actual.requester != Requester::User
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let declaration = fingerprint(manifest)?;
+        let call = session.begin(index, binding, current, actual, deadline)?;
+        Ok(Self {
+            registration: owner.clone(),
+            scope: current,
+            declaration,
+            binding: binding.clone(),
+            call,
+            command: None,
             capability: actual.capability,
             assigned: false,
             dispatched: false,
@@ -273,16 +308,37 @@ impl Invocation {
     /// deadline, and reject an oversized length before reading the body.
     /// It returns the existing v2 control reply, never raw media.
     pub fn exchange(
-        mut self,
+        self,
         transport: impl FnOnce(&mut Self, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
+    ) -> Completion {
+        self.dispatch(|job| {
+            let event = HostEvent::Command {
+                id: job.command.clone().ok_or(ErrorCode::Denied)?,
+                snapshot: None,
+            };
+            transport(job, event)
+        })
+    }
+
+    pub(crate) fn exchange_viewer(
+        self,
+        transport: impl FnOnce(&Self) -> Result<Vec<u8>, ErrorCode>,
+    ) -> Completion {
+        self.dispatch(|job| {
+            if job.command.is_some() || job.capability != Capability::ReadSelectedResource {
+                return Err(ErrorCode::Denied);
+            }
+            transport(job)
+        })
+    }
+
+    fn dispatch(
+        mut self,
+        transport: impl FnOnce(&mut Self) -> Result<Vec<u8>, ErrorCode>,
     ) -> Completion {
         let response = self.check().and_then(|()| {
             self.dispatched = true;
-            let event = HostEvent::Command {
-                id: self.id.clone(),
-                snapshot: None,
-            };
-            let bytes = transport(&mut self, event);
+            let bytes = transport(&mut self);
             self.check().and(bytes)
         });
         // A guest may report an operation error. Only the trusted transport
@@ -370,6 +426,19 @@ fn decode(bytes: &[u8], capability: Capability) -> Result<Vec<HostCommand>, Erro
         return Err(ErrorCode::QuotaExceeded);
     }
     let grants = BTreeSet::from([capability]);
+    if capability == Capability::ReadSelectedResource {
+        let [HostCommand::ViewerResult { request_id, result }] = ok.as_slice() else {
+            return Err(ErrorCode::Denied);
+        };
+        if request_id.0 == 0
+            || !matches!(result, iris_api::v2::ViewerResult::Display { .. })
+            || result.validate().is_err()
+            || !ok[0].authorized(&grants)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        return Ok(ok);
+    }
     if capability == Capability::UiModal {
         if !comparison_requested(&ok) || !ok.iter().all(|command| command.authorized(&grants)) {
             return Err(ErrorCode::Denied);

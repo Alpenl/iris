@@ -15,7 +15,7 @@ use iris_app::{
 };
 use std::{fs, net::TcpListener, sync::mpsc, time::Duration};
 
-fn scratch() -> (Scope, Scratch) {
+pub(super) fn scratch() -> (Scope, Scratch) {
     let scope = Scope::acquire(Mode::Normal).unwrap();
     let root = SourceRoot::capture(&scope)
         .for_window(Mode::Normal)
@@ -46,7 +46,7 @@ fn pcm() -> Vec<u8> {
     pcm
 }
 
-fn response(bytes: &[u8]) -> (String, Vec<u8>) {
+pub(super) fn response(bytes: &[u8]) -> (String, Vec<u8>) {
     let size = bytes.len();
     let range = format!("0-{}", size - 1);
     let mut wire = format!("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {range}/{size}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\n\r\n").into_bytes();

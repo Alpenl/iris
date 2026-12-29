@@ -103,7 +103,7 @@ impl Desktop {
                         cx,
                     );
                 } else {
-                    window.focus(&view.focus, cx);
+                    window.focus(view.list_focus(), cx);
                 }
             }
         } else if !focused {

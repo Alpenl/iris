@@ -1,6 +1,7 @@
 //! Host-owned, synchronous read capabilities. Only the application keeps the source.
 //! Dispatch reads on a managed I/O worker. Neither URLs nor credentials go to viewers.
 pub mod archive;
+pub mod hls;
 mod http;
 
 use std::{

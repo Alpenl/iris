@@ -89,6 +89,7 @@ struct Observed {
     state: State,
     decoder: decoder::Settings,
     color: color::Observation,
+    adjustments: color::adjustment::Controls,
     timeline: super::landmarks::Observed,
     subtitles: subtitles::Subtitles,
     output: OutputSnapshot,
@@ -517,6 +518,7 @@ fn pump(
     let mut waiting = Some(Instant::now());
     let mut current = Observed {
         decoder: decoder::Settings::new(!software),
+        adjustments: color::adjustment::Controls::open(&client, software),
         subtitles: subtitles::Subtitles::new(id, shared.subtitle_input.clone()),
         ..Observed::default()
     };
@@ -537,19 +539,30 @@ fn pump(
             let failure = receipts.observe(&client, &mut current, &event)?;
             receipts.settle(failure);
             current.color.observe(&client, &event);
+            current.adjustments.observe(&event);
             current.event(event)?;
         }
+        let visible = shared.visible.load(Ordering::Relaxed);
+        current.adjustments.set_visible(visible);
         let failure = receipts.dispatch(&client, &mut current, &commands)?;
         receipts.settle(failure);
         current.refresh_output(receipts.output.snapshot());
-        let visible = shared.visible.load(Ordering::Relaxed);
         let size = current.render_size(limit, software);
         let changed = old_layout != current.layout();
+        let redraw = receipts.adjustment_redraw();
+        // Keep the last complete surface while a multi-control edit or its
+        // restoration is in flight. Do not copy frames or alter the clock.
+        let hold = receipts.adjusting() && !redraw;
+        // Existing surface backpressure must keep its original deadline.
+        let draw = visible && (!hold || renderer.pending());
         let mut frame = renderer.present(
-            size.filter(|_| visible),
-            !was_visible || size != old_size || changed,
+            size.filter(|_| draw),
+            redraw || !was_visible || size != old_size || changed,
             Instant::now(),
         )?;
+        if hold || (redraw && frame.is_some() && !receipts.adjustment_presented(Instant::now())) {
+            frame = None;
+        }
         let video = frame
             .as_mut()
             .and_then(|frame| current.prepare_video(frame, &mut receipts.finished));
@@ -557,6 +570,9 @@ fn pump(
         current.state.can_step_frames = current.can_step_frames();
         if frame.is_some() && current.state.can_step_frames {
             current.color.frame(&client);
+        }
+        if !receipts.adjusting() {
+            current.state.video_adjustments = current.observed_adjustments();
         }
         current
             .decoder

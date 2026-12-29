@@ -10,7 +10,7 @@ use crate::{
     manifest::{ManifestIndex, Registration, ViewerSurface},
     session::{Call, Session},
 };
-use iris_api::v2::ErrorCode;
+use iris_api::v2::{ErrorCode, ViewerSpec};
 use iris_base::rt::CancelToken;
 use iris_core::resource::{ReadError, ReadPurpose, ReadScope, ResourceId};
 use std::{
@@ -104,6 +104,9 @@ pub struct Input {
 }
 
 impl Input {
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
     pub fn identity(&self) -> &ResourceId {
         &self.id
     }
@@ -127,22 +130,31 @@ impl Input {
             return Vec::new();
         }
         let mut offers = Vec::new();
+        let access = |capability| {
+            Access::local(capability, Requester::User, self.serial, self.id.revision)
+                .with_source(self.id.source, self.id.account)
+        };
+        for (owner, manifest) in index.declarations() {
+            if manifest.supports_viewer()
+                && let Some(spec) = &manifest.viewer
+            {
+                offers.push(Offer {
+                    owner: owner.clone(),
+                    kind: Kind::Reader(spec.clone()),
+                    access: access(Capability::ReadSelectedResource),
+                    input: self.cancel.clone(),
+                });
+            }
+        }
         for surface in [
             ViewerSurface::Sidebar,
             ViewerSurface::Dock,
             ViewerSurface::Modal,
         ] {
-            let access = Access::local(
-                surface.capability(),
-                Requester::User,
-                self.serial,
-                self.id.revision,
-            )
-            .with_source(self.id.source, self.id.account);
             offers.extend(index.content_viewers(surface).map(|owner| Offer {
                 owner: owner.clone(),
-                surface,
-                access,
+                kind: Kind::Panel(surface),
+                access: access(surface.capability()),
                 input: self.cancel.clone(),
             }));
         }
@@ -156,12 +168,18 @@ impl Drop for Input {
     }
 }
 
+#[derive(Clone)]
+enum Kind {
+    Panel(ViewerSurface),
+    Reader(ViewerSpec),
+}
+
 /// One explicit choice. A declaration, label, or a second opening of the same
 /// object cannot stand in for the installation and input originally offered.
 #[derive(Clone)]
 pub struct Offer {
     owner: Registration,
-    surface: ViewerSurface,
+    kind: Kind,
     access: Access,
     input: CancelToken,
 }
@@ -170,11 +188,20 @@ impl Offer {
     pub fn owner(&self) -> &Registration {
         &self.owner
     }
-    pub fn surface(&self) -> ViewerSurface {
-        self.surface
+    pub fn surface(&self) -> Option<ViewerSurface> {
+        match &self.kind {
+            Kind::Panel(surface) => Some(*surface),
+            Kind::Reader(_) => None,
+        }
+    }
+    pub fn viewer(&self) -> Option<&ViewerSpec> {
+        match &self.kind {
+            Kind::Reader(spec) => Some(spec),
+            Kind::Panel(_) => None,
+        }
     }
     pub fn capability(&self) -> Capability {
-        self.surface.capability()
+        self.access.capability
     }
     pub fn access(&self) -> Access {
         self.access
@@ -205,6 +232,7 @@ impl Offer {
         trust: &LocalTrust,
         input: &Input,
     ) -> Result<Viewer, ErrorCode> {
+        let surface = self.surface().ok_or(ErrorCode::Denied)?;
         if !self.current(index, selected, input) {
             return Err(ErrorCode::StaleHandle);
         }
@@ -213,7 +241,7 @@ impl Offer {
         }
         index
             .resolve(&self.owner, session, host)
-            .and_then(|contributions| contributions.viewer(self.surface))
+            .and_then(|contributions| contributions.viewer(surface))
             .map_err(|error| match error {
                 Unavailable::Runtime | Unavailable::Unsupported(_) | Unavailable::Missing => {
                     ErrorCode::Unsupported
@@ -241,7 +269,7 @@ impl Offer {
     }
 }
 
-fn trusted(trust: &LocalTrust, selected: &SelectedRelease) -> bool {
+pub(crate) fn trusted(trust: &LocalTrust, selected: &SelectedRelease) -> bool {
     verified_release(trust, selected.id(), selected.version(), selected.sha256())
         .is_ok_and(|release| &release.source == selected.source())
 }

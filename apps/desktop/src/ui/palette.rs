@@ -2,6 +2,7 @@
 //! Search results never carry executable callbacks or saved player state.
 mod bindings;
 mod catalog;
+mod color;
 mod decode;
 mod dispatch;
 mod files;
@@ -34,7 +35,7 @@ pub(super) struct Palette {
     rows: Vec<Row>,
     scroll: ScrollHandle,
     back: FocusHandle,
-    decode_resume: Option<FocusHandle>,
+    video_resume: Option<FocusHandle>,
     prompt: Option<Prompt>,
     status: Option<&'static str>,
 }
@@ -177,7 +178,7 @@ impl Desktop {
             rows,
             scroll,
             back: cx.focus_handle(),
-            decode_resume: None,
+            video_resume: None,
             prompt: None,
             status: None,
         });
@@ -344,13 +345,9 @@ impl Desktop {
         false
     }
 
-    fn activate_row(&mut self, origin: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = &self.palette else {
-            return;
-        };
-        let Some(row) = panel.rows.iter().find(|row| row.focus == *origin) else {
-            return;
-        };
+    fn live_row(&self, origin: &FocusHandle, cx: &Context<Self>) -> Option<Item> {
+        let panel = self.palette.as_ref()?;
+        let row = panel.rows.iter().find(|row| row.focus == *origin)?;
         let input = panel.field.read(cx);
         if panel.prompt.is_some()
             || input.draft.mark.is_some()
@@ -358,10 +355,16 @@ impl Desktop {
             || panel.query != input.draft.text
             || panel.invalid
         {
-            return;
+            return None;
         }
-        let owner = panel.nav.target.owner;
-        let item = row.result.item;
+        Some(row.result.item)
+    }
+
+    fn activate_row(&mut self, origin: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.live_row(origin, cx) else {
+            return;
+        };
+        let owner = self.palette.as_ref().and_then(|p| p.nav.target.owner);
         if !self.verify_palette(window, cx) || !self.palette_menu(cx).permits(item) {
             return;
         }
@@ -369,6 +372,7 @@ impl Desktop {
             Item::Page(page) => self.palette_page(page, window, cx),
             Item::Adjust(change) => self.apply_appearance(change, window, cx),
             Item::Decode(choice) => self.select_decode(choice, window, cx),
+            Item::Color(choice) => self.select_color(choice, origin, window, cx),
             Item::Playback(edit) => {
                 self.dismiss_palette(window, cx);
                 self.save_playback_choice(edit, window, cx);

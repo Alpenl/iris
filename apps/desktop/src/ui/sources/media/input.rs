@@ -3,7 +3,10 @@
 use super::{Mode, format};
 use crate::startup::Scope;
 use gpui::Global;
-use iris_app::resources::{MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose};
+use iris_app::resources::{
+    MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose,
+    hls::{MAX_VOD_BYTES, Vod},
+};
 use iris_base::fs_util::{
     FileStamp, is_symlink_or_reparse,
     new_file::{NewFile, PendingFile},
@@ -64,6 +67,7 @@ pub(super) enum Failure {
     Read(ReadError),
     Storage(io::ErrorKind),
     Format,
+    Hls,
 }
 
 impl From<ReadError> for Failure {
@@ -79,6 +83,16 @@ impl From<io::Error> for Failure {
 }
 
 impl Failure {
+    pub(super) fn hls(error: ReadError) -> Self {
+        match error {
+            ReadError::InvalidResponse
+            | ReadError::InvalidRange
+            | ReadError::LimitExceeded
+            | ReadError::Denied => Self::Hls,
+            other => Self::Read(other),
+        }
+    }
+
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::Read(ReadError::Changed | ReadError::InvalidResponse) => {
@@ -88,13 +102,37 @@ impl Failure {
             Self::Read(_) => "点播授权已失效或文件超出限制。请重新选择。",
             Self::Storage(io::ErrorKind::StorageFull) => "临时空间不足，已停止点播。",
             Self::Storage(_) => "无法核对或写入本次会话的临时目录，已停止点播。",
+            Self::Hls => {
+                "无法验证 HLS 清单或分片。仅支持同目录、按 SHA-256 命名且版本明确的有限 TS 点播，已停止读取。"
+            }
             Self::Format => "仅支持标准 16 位 PCM WAV 和自含 MP4 音视频。无法播放此文件。",
         }
     }
 }
 
+pub(super) enum Grant {
+    Single(ReadHandle),
+    Hls(Box<Vod>),
+}
+
+impl Grant {
+    pub(super) fn check(&self) -> Result<(), ReadError> {
+        match self {
+            Self::Single(file) => file.check(),
+            Self::Hls(vod) => vod.check(),
+        }
+    }
+
+    pub(super) fn revoke(&self) {
+        match self {
+            Self::Single(file) => file.revoke(),
+            Self::Hls(vod) => vod.cancel(),
+        }
+    }
+}
+
 pub(super) struct Input {
-    pub(super) grant: ReadHandle,
+    pub(super) grant: Grant,
     pub(super) stage: PendingFile,
     pub(super) path: PathBuf,
     stamp: FileStamp,
@@ -123,12 +161,7 @@ pub(super) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure
     {
         return Err(ReadError::Denied.into());
     }
-    root.check()?;
-    // This reserved leaf must remain absent. The random sibling lives only
-    // for the pending stage and is never published, moved or checkpointed.
-    let destination = NewFile::selected(&root.root.join(".source-playback"))?;
-    root.check()?;
-    let mut stage = destination.stage(size, None)?;
+    let mut stage = create(&root, size)?;
     while stage.confirmed() < size {
         stage.check()?;
         let offset = stage.confirmed();
@@ -140,6 +173,46 @@ pub(super) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure
         grant.check()?;
         stage.append(&bytes)?;
     }
+    finish(root, stage, Grant::Single(grant), size)
+}
+
+pub(super) fn prepare_vod(root: Scratch, vod: Box<Vod>) -> Result<Input, Failure> {
+    vod.check()?;
+    let size = vod.total_bytes();
+    if !(1..=MAX_VOD_BYTES as u64).contains(&size) {
+        return Err(Failure::Hls);
+    }
+    let mut stage = create(&root, size)?;
+    // Vod::read verifies the content hash, exact TS structure and program
+    // of every segment. Neither a manifest nor unchecked bytes reach disk.
+    let bytes = vod.read().map_err(Failure::hls)?;
+    if bytes.len() as u64 != size {
+        return Err(Failure::Hls);
+    }
+    for chunk in bytes.chunks(MAX_READ_BYTES) {
+        vod.check()?;
+        stage.check()?;
+        stage.append(chunk)?;
+    }
+    drop(bytes);
+    finish(root, stage, Grant::Hls(vod), size)
+}
+
+fn create(root: &Scratch, size: u64) -> Result<PendingFile, Failure> {
+    root.check()?;
+    // This reserved leaf must remain absent. The random sibling lives only
+    // for the pending stage and is never published, moved or checkpointed.
+    let destination = NewFile::selected(&root.root.join(".source-playback"))?;
+    root.check()?;
+    Ok(destination.stage(size, None)?)
+}
+
+fn finish(
+    root: Scratch,
+    mut stage: PendingFile,
+    grant: Grant,
+    size: u64,
+) -> Result<Input, Failure> {
     let (path, stamp) = stage.verified_input(|| grant.check().is_ok())?;
     let path = path.to_owned();
     grant.check()?;
@@ -150,7 +223,7 @@ pub(super) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure
         return Err(ReadError::Changed.into());
     }
     grant.check()?;
-    if !format::supported(&mut file, size) {
+    if matches!(grant, Grant::Single(_)) && !format::supported(&mut file, size) {
         return Err(Failure::Format);
     }
     root.check()?;

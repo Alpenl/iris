@@ -120,7 +120,8 @@ impl Installed {
         let mut candidates = input.offers(&self.index);
         assert_eq!(candidates.len(), 1);
         let offer = candidates.remove(0);
-        assert_eq!(offer.surface(), ViewerSurface::Sidebar);
+        assert_eq!(offer.surface(), Some(ViewerSurface::Sidebar));
+        assert!(offer.viewer().is_none());
         assert_eq!(offer.capability(), Capability::UiSidebar);
         assert!(offer.current(&self.index, &self.selected, input));
         offer

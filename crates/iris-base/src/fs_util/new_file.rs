@@ -19,6 +19,14 @@ use tempfile::NamedTempFile;
 mod checkpoint;
 pub use checkpoint::{FileCheckpoint, checkpoint_digest};
 
+/// Standard SHA-256 of raw content. Unlike a checkpoint key, a file digest
+/// must match external content-addressed names without a framing prefix.
+pub fn content_sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut value = [0; 32];
+    value.copy_from_slice(ring::digest::digest(&SHA256, bytes).as_ref());
+    value
+}
+
 /// One destination selected by the host. No directory creation or overwrite rights.
 pub struct NewFile {
     directory: File,
@@ -506,6 +514,15 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn content_hash_is_the_unframed_sha256_and_not_a_receipt_key() {
+        assert_eq!(
+            crate::text::hex_encode(&content_sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(content_sha256(b"abc"), checkpoint_digest(&[b"abc"]));
+    }
 
     #[test]
     fn batch_targets_are_new_single_leaves_and_never_transfer_the_grant() {

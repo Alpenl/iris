@@ -76,6 +76,7 @@ pub(crate) struct Desktop {
     pub(crate) retiring: Option<Shutdown>,
     pub(crate) video: platform::Video,
     decoding: video::Decoding,
+    colors: video::color::Colors,
     photo: photo::Photo,
     title: String,
     message: Option<&'static str>,
@@ -187,6 +188,7 @@ impl Desktop {
             retiring: None,
             video,
             decoding: video::Decoding::default(),
+            colors: video::color::Colors::default(),
             photo: photo::Photo::default(),
             title: String::new(),
             message: None,
@@ -301,8 +303,8 @@ impl Desktop {
         self.sources = None;
         self.palette = None;
         self.release_workspace(cx);
+        self.release_viewer(cx);
         self.plugins = None;
-        self.viewer_picker = None;
         #[cfg(feature = "devtools")]
         {
             self.plugin_examples = None;
@@ -397,6 +399,7 @@ impl Desktop {
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
         self.decoding = video::Decoding::default();
+        self.colors = video::color::Colors::new(request.id());
         self.subtitles = subtitles::Subtitles::new(cx);
         self.lyrics = lyrics::Lyrics::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
@@ -569,7 +572,7 @@ impl Desktop {
         self.observe_details(&update, window, cx);
         self.observe_lyrics(&update);
         self.observe_output(id, &update.output, &update.receipts, window, cx);
-        self.observe_decoding(id, &update.receipts, window, cx);
+        self.observe_video_controls(id, &update.receipts, window, cx);
         self.observe_subtitles(id, update.subtitles, window, cx);
         self.study_tick(&update.receipts, cx);
         if self.player.state().duration != previous_duration {
@@ -607,6 +610,10 @@ impl Desktop {
                 Action::Deinterlace(_) => self.appearance.label(
                     "去隔行设置未确认，请尝试其他选项",
                     "Deinterlace change unconfirmed. Try another mode.",
+                ),
+                Action::VideoAdjust(_) => self.appearance.label(
+                    "视频色彩调整未确认，请核对当前数值",
+                    "Video color adjustment unconfirmed. Check the current values.",
                 ),
                 Action::AudioOutput(_) | Action::AudioEffects { .. } => {
                     "未能确认音频输出，请检查设备或设置"
@@ -663,6 +670,7 @@ impl Desktop {
         let state = self.player.state();
         if self.player.phase() == Phase::Closed
             || (state.still_image && !(state.can_toggle_animation() && action == Action::Toggle))
+            || (matches!(action, Action::VideoAdjust(_)) && !self.permits_color(action))
         {
             return;
         }
@@ -674,6 +682,7 @@ impl Desktop {
                 Action::PitchCorrection(_) if self.speed.menu.is_some() => {}
                 Action::Subtitle(_) if self.subtitles.is_open() => {}
                 Action::Hwdec(_) | Action::Deinterlace(_) if self.permits_decode(action) => {}
+                Action::VideoAdjust(_) => {}
                 Action::AudioOutput(_) | Action::AudioEffects { .. }
                     if self.audio_output.is_open() => {}
                 Action::VolumeBoost(_) | Action::AudioDelayMs(_)
@@ -719,6 +728,7 @@ impl Desktop {
                 self.study_seek(command);
                 self.audio_output.submitted(command);
                 self.decoding.submitted(command);
+                self.colors.submitted(command);
                 self.submitted_progress(command, action);
                 if action != Action::Replay && self.reference_mode().claims(command.action()) {
                     self.transport_submitted(command, cx);

@@ -1,7 +1,8 @@
 //! Process-wide, inert plugin declarations. No user grants, file reads or module loading.
+pub use iris_api::v2::Manifest;
 use iris_api::{
     PLUGIN_API_VERSION,
-    v2::{Capability, MESSAGE_LIMIT, Manifest},
+    v2::{Capability, MESSAGE_LIMIT},
 };
 use iris_base::bounded_json::{self, BoundedJsonError};
 use iris_base::fs_util::FileStamp;

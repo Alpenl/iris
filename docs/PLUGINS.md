@@ -157,6 +157,16 @@ iris publish    预览待发布内容，确认后发布已验证的同一份包
 
 两种编辑器和命令行共用跨文件诊断，按实际需要再提供语言服务器。没有编辑器插件或 AI 也能独立开发。文档站按任务与版本索引 API，本地预览能导出工程，网页试验区只演示可模拟能力，不连接本机资料与插件。参考[独立测试宿主](https://code.visualstudio.com/api/working-with-extensions/testing-extension)、[Zed 本地扩展](https://zed.dev/docs/extensions/developing-extensions)和 [TypeScript JSX 运行时](https://www.typescriptlang.org/tsconfig/jsxImportSource.html)。
 
+### 单份资源的实验查看器
+
+本分支的 `iris-api` 与 `iris-plugin-sdk` 候选为 `0.0.10`。协议和 ABI 仍为 2。只使用已发布功能的插件保留原最低版本，四种普通模板仍声明 `0.0.9`。下文 Iris 0.0.67 的包和作者文档继续对应已发布的 `0.0.9`。本分支不代表新版本已发布。
+
+[示例清单](../crates/iris-plugin-sdk/examples/viewer/plugin.json)同时声明 `viewer.experiment = 1`、`read_selected_resource` 和 Wasm 入口。扩展名只能推荐候选。有文件特征时，宿主在用户许可后核对首部，失败不能靠文件名通过。普通内容面板、旧的事件订阅和安装确认均没有读取权。
+
+用户选定一个查看器和一份资源后，宿主发送 [ViewerInput](../crates/iris-api/src/v2/viewer.rs)。一次回调只能请求读取范围或交付纯文本页面。首块从零开始，同一页最多读取 8 块，单块不超过 1 MiB，合计不超过 4 MiB。首块和重叠范围计入额度。每次读使用新的请求标识，插件拿不到目录、路径、网址或凭据。翻页只接受当前页面给出的定位信息，由用户触发新的一次授权。窗口、资料、账号、来源、对象和修订必须匹配。取消、切换或撤权时拒绝迟到的结果并回收会话。
+
+[中文绑定参考](../tests/fixtures/sdk/0.0.10/zh-Hans.md)和[英文绑定参考](../tests/fixtures/sdk/0.0.10/en.md)配套[两行文本示例](../crates/iris-plugin-sdk/examples/viewer/src/lib.rs)。[实包验证](TESTING.md#离线查看器与逐页授权)覆盖安装、两页显示、相邻窗口撤权和卸载前的会话回收。独立作者按未预选的格式另行验收。桌面没有默认信任根。
+
 ## Next 社区、安装和兼容
 
 作者发行、目录展示、版本审核和设备授权分开管理。仓库分工见[开源治理](COMMUNITY.md#谁维护什么)。[Magpie 研究记录](references/MAGPIE.md)保存社区发现与责任划分的案例，另参考其[运行时设计](https://github.com/yetone/magpie/blob/17bf8e5ada3f059c21c0cf090eff81261860bf4a/docs/subsystems/plugin-runtime.md)中的服务依赖与按需激活。

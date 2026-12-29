@@ -1,19 +1,143 @@
-//! Only the synthetic archive is parsed. There is no viewer invocation,
-//! selected format, real NAS, directory traversal or network access here.
+//! Synthetic content, isolated signed fixtures and a single selected file.
+//! No new format or external service is part of the exercise.
 mod sample;
 
 use super::*;
-use iris_app::resources::ResourceId;
+use iris_app::resources::{ReadError, ResourceId};
 use iris_base::text::hex_encode;
 use iris_plugin_host::{
     catalog::{LocalApproval, LocalTrust},
     install::InstallStore,
     manifest::ViewerSurface,
+    runner::ViewerResult,
 };
 use sample::*;
 use std::{fs, path::Path, sync::Arc, time::SystemTime};
 
 const KEY: Profile = (7, 9);
+
+/// Called only by the isolated, explicitly signed SDK exercise. Use the
+/// production candidate, reader, lease and runner for both page turns.
+#[cfg(feature = "devtools")]
+pub(in crate::ui::plugins) fn exercise_viewer(
+    center: &mut PluginCenter,
+    key: (u64, u64),
+    root: &Path,
+) {
+    let path = root.join("untitled");
+    fs::write(&path, b"first\nsecond").unwrap();
+    let view = center.reserve_viewer(key).unwrap();
+    let prepared = Origin::Local(path).prepare(key.0, view).unwrap();
+    let selection = prepared
+        .bind(
+            Scope::normal(key.0, 5, view, 0),
+            Instant::now() + Duration::from_secs(60),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let mut list = Candidates::collect(center, key, selection).unwrap();
+    assert_eq!(list.offers.len(), 1);
+    assert!(list.offers[0].viewer().is_some());
+    assert!(list.start(center, key, None).is_err());
+    check_package(
+        list.current(center, key).unwrap(),
+        list.selection.local(),
+        list.selection.input.token(),
+    )
+    .unwrap();
+    list.checked = true;
+    assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
+    let mut locator = Action::Open.locator(None).unwrap();
+    for (at, value, action, to) in [
+        ("line-1", "first", Action::NextPage, "line-2"),
+        ("line-2", "second", Action::PreviousPage, "line-1"),
+    ] {
+        let (lease, pending) = list.start(center, key, locator).unwrap();
+        let ready = futures::executor::block_on(pending.recv()).unwrap();
+        let page = center
+            .finish_viewer(key, &lease, &list.offers[0], &list.selection.input, ready)
+            .unwrap();
+        assert!(
+            matches!(&page, ViewerResult::Display { title, text, locator, .. }
+            if title == "Two lines" && text == value && locator == at)
+        );
+        let (_, selected, _) = list.current(center, key).unwrap();
+        let visible = presentation::page_text(selected.id(), selected.version(), &page).unwrap();
+        assert_eq!(
+            visible,
+            format!("example.viewer 0.0.1 · 位置 {at}\nTwo lines\n\n{value}")
+        );
+        locator = action.locator(Some(&page)).unwrap();
+        assert_eq!(locator.as_deref(), Some(to));
+        assert!(center.release_activation(&lease.id));
+    }
+    let (lease, pending) = list.start(center, key, locator).unwrap();
+    let ready = futures::executor::block_on(pending.recv()).unwrap();
+    // A second, already authorized in-memory source has an independent
+    // resource and window. Its logout must not withdraw the first decision.
+    let logout = CancelToken::new();
+    let source = ReadSource::from_bytes(
+        ResourceId {
+            profile: key.0,
+            account: 3,
+            source: 5,
+            object: 9,
+            revision: 13,
+            representation: 2,
+        },
+        Arc::from(&b"first\nsecond"[..]),
+    );
+    source.revoke_with(&logout).unwrap();
+    let view = center.reserve_viewer(key).unwrap();
+    let peer = Origin::Authorized(source, None)
+        .prepare(key.0, view)
+        .unwrap()
+        .bind(
+            Scope::normal(key.0, 6, view, 0),
+            Instant::now() + Duration::from_secs(30),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let mut peer = Candidates::collect(center, key, peer).unwrap();
+    check_package(
+        peer.current(center, key).unwrap(),
+        None,
+        peer.selection.input.token(),
+    )
+    .unwrap();
+    peer.checked = true;
+    let (peer_lease, pending) = peer.start(center, key, None).unwrap();
+    let second = futures::executor::block_on(pending.recv()).unwrap();
+    logout.cancel();
+    assert!(peer.current(center, key).is_none());
+    assert!(
+        center
+            .finish_viewer(
+                key,
+                &peer_lease,
+                &peer.offers[0],
+                &peer.selection.input,
+                second
+            )
+            .is_err()
+    );
+    assert!(center.release_activation(&peer_lease.id));
+    assert!(list.current(center, key).is_some());
+    assert!(
+        center
+            .inspect(|index, sessions| sessions.iter().any(|s| lease.matches(index, s)))
+            .unwrap()
+    );
+    let active = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    assert!(center.revoke_fixture(key, &active));
+    assert!(
+        center
+            .finish_viewer(key, &lease, &list.offers[0], &list.selection.input, ready)
+            .is_err()
+    );
+    assert!(list.start(center, key, None).is_err());
+    assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
+}
 
 fn source(parent: &CancelToken) -> ReadSource {
     let source = ReadSource::from_bytes(
@@ -34,7 +158,7 @@ fn source(parent: &CancelToken) -> ReadSource {
 
 fn selection(window: u64, parent: &CancelToken) -> Selection {
     let scope = Scope::normal(KEY.0, window, window, 0);
-    Origin::Authorized(source(parent))
+    Origin::Authorized(source(parent), None)
         .prepare(KEY.0, window)
         .unwrap()
         .bind(
@@ -101,9 +225,13 @@ fn grants_do_not_follow_a_filename_profile_or_another_window() {
     left.cancel();
     assert!(!first.input.current());
     assert!(second.input.current());
-    assert!(Origin::Authorized(source(&right)).prepare(99, 1).is_err());
+    assert!(
+        Origin::Authorized(source(&right), None)
+            .prepare(99, 1)
+            .is_err()
+    );
     for scope in [Scope::Private, Scope::Safe, Scope::normal(99, 1, 1, 1)] {
-        let prepared = Origin::Authorized(source(&right))
+        let prepared = Origin::Authorized(source(&right), None)
             .prepare(KEY.0, 1)
             .unwrap();
         assert!(
@@ -112,7 +240,7 @@ fn grants_do_not_follow_a_filename_profile_or_another_window() {
                 .is_err()
         );
     }
-    let prepared = Origin::Authorized(source(&right))
+    let prepared = Origin::Authorized(source(&right), None)
         .prepare(KEY.0, 1)
         .unwrap();
     assert!(
@@ -144,9 +272,15 @@ fn an_extensionless_local_selection_rejects_replacement_even_at_equal_size() {
     assert!(proof.verify().is_ok());
     assert_eq!(selected.input.size(), 5);
     assert!(!selected.description().contains("untitled"));
+    assert!(selected.extension.is_none());
+    let mut reader = selected.reader().unwrap();
+    assert_eq!(reader.read_at(1, 3).unwrap(), b"irs");
+    let mut unopened = selected.reader().unwrap();
     fs::rename(&file, root.join("prior")).unwrap();
     fs::write(&file, b"other").unwrap();
     assert_eq!(proof.verify(), Err(CHANGED));
+    assert_eq!(reader.read_at(0, 1), Err(ReadError::Changed));
+    assert_eq!(unopened.read_at(0, 1), Err(ReadError::Changed));
     assert!(Origin::Local(root).prepare(KEY.0, 2).is_err());
 }
 
@@ -182,11 +316,14 @@ fn installed_choices_are_scoped_rechecked_and_never_auto_granted() {
     let owner = CancelToken::new();
     let mut candidates = Candidates::collect(&center, KEY, selection(1, &owner)).unwrap();
     assert_eq!(candidates.offers.len(), 2);
-    assert_eq!(candidates.offers[0].surface(), ViewerSurface::Sidebar);
+    assert_eq!(candidates.offers[0].surface(), Some(ViewerSurface::Sidebar));
+    candidates.checked = true;
+    assert!(candidates.start(&mut center, KEY, None).is_err());
+    assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
     candidates.step(true);
     assert_eq!(
         candidates.offers[candidates.row].surface(),
-        ViewerSurface::Modal
+        Some(ViewerSurface::Modal)
     );
     candidates.step(false);
     assert_eq!(candidates.row, 0);
@@ -229,6 +366,68 @@ fn installed_choices_are_scoped_rechecked_and_never_auto_granted() {
         Err(EMPTY)
     ));
     assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
+}
+
+#[test]
+fn a_page_cancels_only_its_handle_and_logout_stops_every_read() {
+    let owner = CancelToken::new();
+    let selection = selection(3, &owner);
+    let mut left = selection.reader().unwrap();
+    let mut right = selection.reader().unwrap();
+    assert_eq!(left.read_at(0, 1).unwrap(), b"s");
+    assert_eq!(left.read_at(3, 2), Err(ReadError::InvalidRange));
+    assert_eq!(right.read_at(1, 2).unwrap(), b"am");
+    left.cancel.cancel();
+    assert_eq!(left.read_at(0, 1), Err(ReadError::Revoked));
+    assert_eq!(right.read_at(3, 1).unwrap(), b"e");
+    owner.cancel();
+    assert_eq!(right.read_at(0, 1), Err(ReadError::Revoked));
+    assert!(selection.reader().is_err());
+}
+
+#[test]
+fn only_the_displayed_page_can_supply_paging_keys() {
+    let page = ViewerResult::Display {
+        title: "Two lines".into(),
+        text: "first".into(),
+        locator: "line-1".into(),
+        previous: None,
+        next: Some("line-2".into()),
+    };
+    assert!(Action::PreviousPage.locator(Some(&page)).is_err());
+    assert!(Action::NextPage.locator(None).is_err());
+    assert!(Action::Open.locator(Some(&page)).is_err());
+    assert_eq!(Action::Open.locator(None).unwrap(), None);
+    assert_eq!(
+        presentation::page_text("example.viewer", "0.0.1", &page).unwrap(),
+        "example.viewer 0.0.1 · 位置 line-1\nTwo lines\n\nfirst"
+    );
+    assert_eq!(
+        Action::NextPage.locator(Some(&page)).unwrap().as_deref(),
+        Some("line-2")
+    );
+    assert_eq!(
+        input::extension(Path::new("report.X")).as_deref(),
+        Some("X")
+    );
+    for name in [
+        "untitled",
+        ".secret",
+        "test.x?key=123",
+        "test.12345678901234567",
+    ] {
+        assert!(input::extension(Path::new(name)).is_none());
+    }
+}
+
+#[test]
+fn a_read_continuation_cannot_render_or_supply_navigation() {
+    let read: ViewerResult =
+        serde_json::from_str(r#"{"kind":"read","offset":"6","len":6}"#).unwrap();
+    assert!(presentation::page_text("example.viewer", "0.0.1", &read).is_none());
+    for action in [Action::Open, Action::PreviousPage, Action::NextPage] {
+        assert!(action.locator(Some(&read)).is_err());
+    }
 }
 
 #[test]

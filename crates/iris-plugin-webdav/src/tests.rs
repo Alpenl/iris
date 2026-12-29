@@ -1326,9 +1326,11 @@ fn manifest_and_declarative_modal_expose_0_0_3_contracts() {
 
     let manifest: Manifest = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     manifest.validate().unwrap();
-    assert_eq!(
-        manifest.api_version.as_deref(),
-        Some(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+    assert_eq!(manifest.api_version.as_deref(), Some("0.0.9"));
+    assert!(
+        manifest
+            .check_api_compatibility(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+            .is_compatible()
     );
     assert_eq!(
         manifest

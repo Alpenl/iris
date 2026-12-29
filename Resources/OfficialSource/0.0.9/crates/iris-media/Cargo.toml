@@ -1,0 +1,23 @@
+[package]
+name = "iris-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+gif = "0.14"
+image-webp = "0.2"
+png = "0.18"
+zune-jpeg = "0.5"
+iris-core = { path = "../iris-core" }
+iris-base = { path = "../iris-base" }
+iris-mpv = { path = "../iris-mpv" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

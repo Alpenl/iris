@@ -178,6 +178,22 @@ impl Remote {
         })
     }
 
+    /// For a reviewed local VOD, compare already granted endpoints. This
+    /// does not resolve an address or carry headers to another resource.
+    pub(super) fn local_vod_target(&self) -> Result<(&Url, SocketAddr), ReadError> {
+        let HttpDestination::ConfirmedLocal(peer) = self.destination else {
+            return Err(ReadError::Denied);
+        };
+        let url = self.scope.source();
+        if self.headers.contains_key("Authorization")
+            || url.query().is_some()
+            || !matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_)))
+        {
+            return Err(ReadError::Denied);
+        }
+        Ok((url, peer))
+    }
+
     pub(super) fn resume_binding(&self, id: &super::ResourceId) -> Option<[u8; 32]> {
         let url = self.scope.source();
         if id.profile == 0

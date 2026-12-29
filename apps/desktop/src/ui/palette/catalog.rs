@@ -1,6 +1,6 @@
 //! The same typed command and keymap supply labels, search and activation.
 use crate::ui::kit::{Appearance, Change};
-use crate::ui::video::DecodeChoice;
+use crate::ui::video::{DecodeChoice, color::Choice as ColorChoice};
 use crate::ui::windows::{PlaybackEdit, ReferenceMode};
 use iris_app::shortcuts::{Command, Content, Keymap, Scheme};
 
@@ -10,6 +10,7 @@ pub(super) enum Page {
     Settings,
     Appearance,
     Decode,
+    Color,
     Account,
     Guide,
     Schemes,
@@ -24,6 +25,7 @@ pub(super) enum Item {
     Audio,
     Speed,
     Decode(DecodeChoice),
+    Color(ColorChoice),
     Feedback,
     LocalRecording(bool),
     Playback(PlaybackEdit),
@@ -115,6 +117,7 @@ impl Page {
                 Self::Settings => "Settings".into(),
                 Self::Appearance => "Appearance".into(),
                 Self::Decode => "Video decoding and deinterlacing".into(),
+                Self::Color => "Video color".into(),
                 Self::Account => "Account and sync".into(),
                 Self::Guide => "Getting started".into(),
                 Self::Schemes => "Shortcut schemes".into(),
@@ -127,6 +130,7 @@ impl Page {
             Self::Settings => "设置".into(),
             Self::Appearance => "外观".into(),
             Self::Decode => "视频解码与去隔行".into(),
+            Self::Color => "视频色彩".into(),
             Self::Account => "账号与同步".into(),
             Self::Guide => "帮助与入门".into(),
             Self::Schemes => "快捷键方案".into(),
@@ -152,6 +156,9 @@ impl Item {
                     Page::Decode => {
                         "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 反交错"
                     }
+                    Page::Color => {
+                        "video color colour brightness contrast saturation gamma 调色 亮度 对比度 饱和度 伽马"
+                    }
                     Page::Appearance => {
                         "appearance theme language fonts size 主题 语言 字体 字号 界面大小"
                     }
@@ -176,6 +183,7 @@ impl Item {
             ),
             Self::Speed => ("播放速度设置".into(), "playback speed pitch 倍速 音调"),
             Self::Decode(choice) => (choice.name(Appearance::default()).into(), choice.keywords()),
+            Self::Color(choice) => (choice.names().0.into(), choice.names().1),
             Self::Playback(edit) => (edit.label(false), edit.keywords()),
             Self::Reference(ReferenceMode::Play) => {
                 ("新建参考窗…".into(), "new reference window compare 对比")
@@ -224,6 +232,7 @@ impl Item {
             Self::Audio => "Audio settings".into(),
             Self::Speed => "Playback speed".into(),
             Self::Decode(choice) => choice.name(a).into(),
+            Self::Color(choice) => choice.name(a).into(),
             Self::Playback(edit) => edit.label(true),
             Self::Reference(ReferenceMode::Play) => "New reference window…".into(),
             Self::Reference(ReferenceMode::Preview) => "New silent preview window…".into(),
@@ -367,7 +376,7 @@ pub(super) fn results(
         if available(Command::TogglePause) {
             items.extend([Item::Speed, Item::Audio]);
             if content == Content::Video {
-                items.push(Item::Page(Page::Decode));
+                items.extend([Item::Page(Page::Decode), Item::Page(Page::Color)]);
             }
         }
         if let Some(playback) = menu.playback {
@@ -424,6 +433,11 @@ pub(super) fn results(
         Page::Decode => {
             if content == Content::Video && available(Command::TogglePause) {
                 items.extend(DecodeChoice::ALL.map(Item::Decode));
+            }
+        }
+        Page::Color => {
+            if content == Content::Video && available(Command::TogglePause) {
+                items.extend(ColorChoice::ALL.map(Item::Color));
             }
         }
         Page::Account => {

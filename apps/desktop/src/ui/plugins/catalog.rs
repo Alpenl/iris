@@ -3,6 +3,8 @@
 mod configuration;
 mod contributions;
 mod inventory;
+#[path = "viewers/runtime.rs"]
+mod viewer_runtime;
 pub(super) use contributions::{Lease, Offer, Purpose};
 pub(super) use inventory::{Scan, discover};
 
@@ -395,7 +397,10 @@ impl PluginCenter {
                 (Tag::Workspace, manifest.workbench.is_some()),
                 (Tag::Preset, manifest.preset.is_some()),
                 (Tag::Theme, manifest.theme.is_some()),
-                (Tag::Viewer, manifest.supports_content()),
+                (
+                    Tag::Viewer,
+                    manifest.supports_content() || manifest.supports_viewer(),
+                ),
                 (Tag::Command, !manifest.commands.is_empty()),
                 (
                     Tag::Source,

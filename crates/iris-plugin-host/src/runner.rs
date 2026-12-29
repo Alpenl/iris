@@ -2,6 +2,8 @@
 //! The in-process interpreter is never an entry point for arbitrary packages,
 //! network or local media access. A command keeps the existing UI session.
 mod lane;
+mod viewer;
+pub use viewer::ViewerRequest;
 #[cfg(test)]
 mod tests;
 pub use crate::runtime::PHOTO_COMPARE;
@@ -14,7 +16,10 @@ use crate::{
     runtime::{Completion, Invocation},
     session::{Session, SessionId},
 };
-pub use iris_api::v2::{ErrorCode, HostCommand};
+pub use iris_api::v2::{
+    CHUNK_LIMIT, ErrorCode, HostCommand, VIEWER_MAX_BYTES, VIEWER_MAX_READS, ViewerResult,
+    ViewerSpec,
+};
 use iris_base::rt::{CancelToken, Deadline};
 use lane::Lane;
 use std::{
@@ -114,7 +119,33 @@ impl Runner {
         {
             return Err(ErrorCode::Denied);
         }
-        let (store, selected, trust) = &installation;
+        let existing = self.route(index, session, &installation, owner)?;
+        let invocation = Invocation::begin(
+            session,
+            index,
+            (owner, id),
+            binding,
+            scope,
+            access,
+            Deadline::at(deadline).min_duration(MAX_TIME).instant(),
+        )?;
+        self.enqueue(
+            session,
+            installation,
+            existing,
+            invocation,
+            Action::Command(mode),
+        )
+    }
+
+    fn route(
+        &mut self,
+        index: &ManifestIndex,
+        session: &Session,
+        installation: &Installation,
+        owner: &Registration,
+    ) -> Result<Option<usize>, ErrorCode> {
+        let (store, selected, trust) = installation;
         let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
         if !store.owns_selection(selected)
             || !selected.matches_registration(owner)
@@ -130,15 +161,17 @@ impl Runner {
             None if self.lanes.len() >= LANES => return Err(ErrorCode::Backpressure),
             _ => {}
         }
-        let mut invocation = Invocation::begin(
-            session,
-            index,
-            (owner, id),
-            binding,
-            scope,
-            access,
-            Deadline::at(deadline).min_duration(MAX_TIME).instant(),
-        )?;
+        Ok(existing)
+    }
+
+    fn enqueue(
+        &mut self,
+        session: &Session,
+        installation: Installation,
+        existing: Option<usize>,
+        mut invocation: Invocation,
+        action: Action,
+    ) -> Result<Pending, ErrorCode> {
         let identity = session.identity();
         let worker = invocation.call().worker().clone();
         let cancel = invocation.call().cancel_token().clone();
@@ -147,7 +180,7 @@ impl Runner {
             None => {
                 self.lanes.push(Lane::start(
                     identity.clone(),
-                    selected.clone(),
+                    installation.1.clone(),
                     worker.clone(),
                 )?);
                 self.lanes.last().ok_or(ErrorCode::Internal)?
@@ -166,7 +199,7 @@ impl Runner {
             installation,
             invocation,
             ticket,
-            mode,
+            action,
         })?;
         Ok(Pending {
             recv,
@@ -245,12 +278,17 @@ impl Ticket {
     }
 }
 
+enum Action {
+    Command(Mode),
+    Viewer(crate::wasm::ViewerWork, CancelToken),
+}
+
 struct Job {
     identity: SessionId,
     installation: Installation,
     invocation: Invocation,
     ticket: Arc<Ticket>,
-    mode: Mode,
+    action: Action,
 }
 
 #[must_use = "dropping the pending command cancels it"]
@@ -289,10 +327,26 @@ pub struct Ready {
     trust: LocalTrust,
     completion: Completion,
     ticket: Arc<Ticket>,
+    viewer_input: Option<CancelToken>,
 }
 
 impl Ready {
     pub fn finish<T>(
+        self,
+        index: &ManifestIndex,
+        session: &mut Session,
+        current: &SelectedRelease,
+        scope: Scope,
+        access: Access,
+        apply: impl FnOnce(&[HostCommand]) -> T,
+    ) -> Result<T, ErrorCode> {
+        if self.viewer_input.is_some() {
+            return Err(ErrorCode::Denied);
+        }
+        self.apply(index, session, current, scope, access, apply)
+    }
+
+    fn apply<T>(
         self,
         index: &ManifestIndex,
         session: &mut Session,

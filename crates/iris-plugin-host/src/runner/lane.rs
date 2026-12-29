@@ -1,6 +1,8 @@
 //! One serial worker per active grant holder, never per catalog entry.
 //! The epoch clock also releases waiters while another invocation is busy.
-use super::{CAPACITY, ErrorCode, Job, Mode, Ready, SelectedRelease, Session, SessionId, Ticket};
+use super::{
+    Action, CAPACITY, ErrorCode, Job, Mode, Ready, SelectedRelease, Session, SessionId, Ticket,
+};
 use crate::wasm::{Executor, Ticker};
 use async_channel::{Receiver, Sender};
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread, spawn_thread_named};
@@ -239,7 +241,7 @@ impl Clock {
             ticket,
             identity,
             invocation,
-            mode,
+            action,
         } = job;
         ticket.check()?;
         let package = store
@@ -257,11 +259,18 @@ impl Clock {
         };
         ticket.check()?;
         self.lock().active = Some((ticket.clone(), engine.ticker()));
-        let completion = match mode {
-            Mode::PreviewNotifications => {
+        let mut viewer_input = None;
+        let completion = match action {
+            Action::Command(Mode::PreviewNotifications) => {
                 engine.preview_notifications(&package, &trust, invocation)
             }
-            Mode::ComparePhotos { .. } => engine.compare_photos(&package, &trust, invocation),
+            Action::Command(Mode::ComparePhotos { .. }) => {
+                engine.compare_photos(&package, &trust, invocation)
+            }
+            Action::Viewer(work, token) => {
+                viewer_input = Some(token);
+                engine.view_resource(&package, &trust, invocation, work, &store, &selected)
+            }
         };
         self.lock().active = None;
         if let Some(error) = completion.transport_error() {
@@ -283,6 +292,7 @@ impl Clock {
             trust,
             completion,
             ticket,
+            viewer_input,
         })
     }
 }

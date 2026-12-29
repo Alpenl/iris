@@ -34,9 +34,11 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.0.9"
-SDK_CRATE_VERSION = "0.0.9"
-API_CRATE_VERSION = "0.0.9"
+PLUGIN_API_VERSION = "0.0.10"
+SDK_CRATE_VERSION = "0.0.10"
+API_CRATE_VERSION = "0.0.10"
+# None of the built-in templates uses the experimental viewer contract.
+TEMPLATE_API_VERSION = "0.0.9"
 SCAFFOLD_PINS = {"iris-api": API_CRATE_VERSION, "iris-plugin-sdk": SDK_CRATE_VERSION}
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
@@ -64,7 +66,7 @@ KNOWN_CAPABILITIES = frozenset({
     "ui_dock_panel",
     "ui_text_changes",
     "insert_video_frame", "read_subtitle_cue", "transcribe_audio",
-    "read_media_audio", "read_local_files",
+    "read_media_audio", "read_local_files", "read_selected_resource",
     "ui_status",
     "ui_overlay",
     "ui_toolbar",
@@ -133,7 +135,8 @@ MANIFEST_FIELDS = {
     "plugin": """id name version protocol abi api_version author description entry permissions network local_files
                  commands viewport_gestures sources source_provider theme url_patterns sensitive_keys subscribe_events
                  settings_command_id preset workbench locales subtitle_transfer component_slots dock_panels
-                 auto_rules dependencies delivery_contracts""",
+                 auto_rules dependencies delivery_contracts viewer""",
+    "viewer": "experiment extensions magic_hex",
     "network": "net_public net_hosts public_ports tcp_targets",
     "host_rule": "host schemes ports",
     "commands": "id title subtitle shortcut_hint context_menu",
@@ -259,6 +262,8 @@ def _check_fields(value, section):
 
 def _validate_manifest_fields(manifest):
     _check_fields(manifest, "plugin")
+    if "viewer" in manifest:
+        _check_fields(manifest["viewer"], "viewer")
     for section in ("source_provider", "theme", "preset", "workbench", "locales", "subtitle_transfer"):
         if manifest.get(section) is not None:
             _check_fields(manifest[section], section)
@@ -369,6 +374,29 @@ def _validate_dependencies(manifest):
                 raise ValueError("dependency github_spec must be unpinned owner/repo")
 
 
+def _validate_viewer(manifest, permissions):
+    declared = "viewer" in manifest
+    if declared != ("read_selected_resource" in permissions):
+        raise ValueError("viewer and read_selected_resource must be declared together")
+    if not declared:
+        return
+    if manifest.get("entry") != "plugin.wasm" or not compatible_api("0.0.10", manifest["api_version"]):
+        raise ValueError("viewer requires a plugin.wasm entry and api_version supporting 0.0.10")
+    viewer = manifest["viewer"]
+    if type(viewer.get("experiment")) is not int or viewer["experiment"] != 1:
+        raise ValueError("viewer.experiment must be the integer 1")
+    extensions = viewer.get("extensions", [])
+    if (not isinstance(extensions, list) or len(extensions) > 16
+            or not all(isinstance(s, str) and re.fullmatch(r"[a-z0-9]{1,16}", s) for s in extensions)
+            or len(set(extensions)) != len(extensions)):
+        raise ValueError("viewer.extensions must contain at most 16 distinct [a-z0-9]{1,16} suffixes")
+    magic = viewer.get("magic_hex")
+    if magic is not None and (not isinstance(magic, str) or not re.fullmatch(r"(?:[a-f0-9]{2}){1,32}", magic)):
+        raise ValueError("viewer.magic_hex must encode 1 to 32 bytes as lowercase hex pairs")
+    if not extensions and magic is None:
+        raise ValueError("viewer requires at least one extension or a magic_hex prefix")
+
+
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("plugin.json must be a JSON object")
@@ -412,11 +440,6 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     entry = manifest.get("entry")
     if entry is not None and entry != "plugin.wasm":
         raise ValueError(f"manifest 'entry' must be null or 'plugin.wasm', got {entry!r}")
-    if entry is None and not _has_declarative_contribution(manifest):
-        raise ValueError(
-            "declarative manifest (entry: null) must define 'theme', 'preset', 'workbench', or 'component_slots'"
-        )
-    permissions = manifest.get("permissions", [])
     if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
         raise ValueError("manifest 'permissions' must be a list of capability strings")
     if len(set(permissions)) != len(permissions):
@@ -424,6 +447,11 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     unknown = sorted(set(permissions) - KNOWN_CAPABILITIES)
     if unknown:
         raise ValueError(f"manifest declares unknown permissions: {unknown}")
+    _validate_viewer(manifest, permissions)
+    if entry is None and not _has_declarative_contribution(manifest):
+        raise ValueError(
+            "declarative manifest (entry: null) must define 'theme', 'preset', 'workbench', or 'component_slots'"
+        )
 
     gestures = manifest.get("viewport_gestures", {})
     if not isinstance(gestures, dict):
@@ -1124,7 +1152,7 @@ def _workbench_template(args: argparse.Namespace) -> tuple[dict, dict[str, str]]
         "id": args.id,
         "name": args.name,
         "version": args.version,
-        "api_version": PLUGIN_API_VERSION,
+        "api_version": TEMPLATE_API_VERSION,
         "protocol": PROTOCOL_VERSION,
         "abi": ABI_VERSION,
         "author": args.author,
@@ -1225,7 +1253,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
             "id": args.id,
             "name": args.name,
             "version": args.version,
-            "api_version": PLUGIN_API_VERSION,
+            "api_version": TEMPLATE_API_VERSION,
             "protocol": PROTOCOL_VERSION,
             "abi": ABI_VERSION,
             "author": args.author,
@@ -1261,7 +1289,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
             "id": args.id,
             "name": args.name,
             "version": args.version,
-            "api_version": PLUGIN_API_VERSION,
+            "api_version": TEMPLATE_API_VERSION,
             "protocol": PROTOCOL_VERSION,
             "abi": ABI_VERSION,
             "author": args.author,
@@ -1282,7 +1310,7 @@ def cmd_init(args: argparse.Namespace) -> Path:
             "id": args.id,
             "name": args.name,
             "version": args.version,
-            "api_version": PLUGIN_API_VERSION,
+            "api_version": TEMPLATE_API_VERSION,
             "protocol": PROTOCOL_VERSION,
             "abi": ABI_VERSION,
             "author": args.author,
@@ -1743,6 +1771,10 @@ def _enforce_validation(validation: Validation, args: argparse.Namespace, subjec
         print(f"warning: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
 
 
+def _viewer_details(manifest):
+    return {"experimental": True, "viewer": manifest["viewer"]} if "viewer" in manifest else {}
+
+
 def cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
     target = Path(args.path)
     if target.is_file() or target.suffix == ".irisplugin":
@@ -1759,12 +1791,14 @@ def cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
                             "version": report.get("version", identity.get("version"))}
             else:
                 manifest = _read_manifest(dest, allow_official=args.allow_official)
+                if (manifest.get("entry") == "plugin.wasm") != (dest / "plugin.wasm").is_file():
+                    raise ValueError("plugin.json entry does not match plugin.wasm in the archive")
     else:
         manifest, parts = collect_package_parts(target, release=not args.debug, no_build=args.no_build,
                                                 allow_official=args.allow_official)
         validation = validate_parts(parts, args)
     result = {"id": manifest["id"], "version": manifest["version"], "path": str(target),
-              **validation.as_dict()}
+              **validation.as_dict(), **_viewer_details(manifest)}
     if validation.status == VERIFIED:
         return result, 0
     if validation.status == REJECTED:
@@ -1808,6 +1842,7 @@ def cmd_pack(args: argparse.Namespace) -> dict:
         "entries": sorted(parts),
         "validation": validation.status,
         "validator": validation.validator,
+        **_viewer_details(manifest),
     }
 
 

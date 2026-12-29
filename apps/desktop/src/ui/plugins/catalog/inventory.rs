@@ -124,7 +124,7 @@ impl Inventory {
     pub(super) fn retire_untrusted(
         &mut self,
         index: &mut super::ManifestIndex,
-        sessions: &mut [super::Session],
+        sessions: &mut Vec<super::Session>,
     ) {
         let stale: Vec<_> = self
             .records
@@ -432,13 +432,14 @@ impl PluginCenter {
     }
 }
 
-fn retire(index: &mut super::ManifestIndex, sessions: &mut [super::Session], owner: &Registration) {
-    for session in sessions
-        .iter_mut()
-        .filter(|session| session.is_enabled(owner))
-    {
-        session.disable();
-    }
+fn retire(
+    index: &mut super::ManifestIndex,
+    sessions: &mut Vec<super::Session>,
+    owner: &Registration,
+) {
+    // Drop cancels workers and clears grants. A disabled session can no
+    // longer be released by its retired activation ID, so remove it too.
+    sessions.retain(|session| !session.registered_for(owner));
     index.remove(owner);
 }
 

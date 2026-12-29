@@ -1,23 +1,36 @@
-//! This is a metadata selection. A directory listing, file stamp and content
-//! subscription give no right to read the user's bytes or run an entry point.
+//! Selection retains the host's evidence. Only the explicit viewer action
+//! creates a reader, which opens the original object on the runner's worker.
 use super::{CHANGED, Result};
 use crate::startup;
-use iris_app::resources::{ReadSource, ResourceId};
+use iris_app::resources::{ReadError, ReadHandle, ReadPurpose, ReadSource, ResourceId};
 use iris_base::{
-    fs_util::FileStamp,
+    fs_util::{FileStamp, open_regular_file, selected_file::SelectedFile},
     rt::{CancelCallbackRegistration, CancelToken},
 };
 use iris_plugin_host::{
     catalog::viewers::{Directory, Input},
     grants::Scope,
 };
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 const INVALID: &str = "文件不可用或身份无法核对。请返回来源重新选择。";
 
 pub(super) enum Origin {
     Local(PathBuf),
-    Authorized(ReadSource),
+    Authorized(ReadSource, Option<String>),
+}
+
+pub(super) fn extension(path: &Path) -> Option<String> {
+    path.extension()?
+        .to_str()
+        .filter(|s| {
+            (1..=16).contains(&s.len()) && s.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .map(str::to_owned)
 }
 
 #[derive(Clone)]
@@ -35,15 +48,17 @@ impl Local {
     }
 }
 
+#[derive(Clone)]
 enum Evidence {
     Local(Local),
-    Authorized(ReadSource),
+    Authorized(Arc<ReadSource>),
 }
 
 pub(super) struct Prepared {
     id: ResourceId,
     size: u64,
     evidence: Evidence,
+    extension: Option<String>,
 }
 
 impl Origin {
@@ -76,17 +91,19 @@ impl Origin {
                         representation: 0,
                     },
                     size: stamp.len(),
+                    extension: extension(&path),
                     evidence: Evidence::Local(Local { path, stamp }),
                 })
             }
-            Self::Authorized(source) => {
+            Self::Authorized(source, extension) => {
                 if source.profile_id() != profile || source.size() == 0 {
                     return Err(CHANGED);
                 }
                 Ok(Prepared {
                     id: *source.identity(),
                     size: source.size(),
-                    evidence: Evidence::Authorized(source),
+                    evidence: Evidence::Authorized(Arc::new(source.no_store())),
+                    extension,
                 })
             }
         }
@@ -95,6 +112,7 @@ impl Origin {
 
 pub(super) struct Selection {
     pub(super) input: Input,
+    pub(super) extension: Option<String>,
     _directory: Directory,
     _withdrawal: Option<CancelCallbackRegistration>,
     evidence: Evidence,
@@ -132,6 +150,7 @@ impl Prepared {
         }
         Ok(Selection {
             input,
+            extension: self.extension,
             _directory: directory,
             _withdrawal: withdrawal,
             evidence: self.evidence,
@@ -140,6 +159,20 @@ impl Prepared {
 }
 
 impl Selection {
+    pub(super) fn reader(&self) -> Result<Reader> {
+        if !self.input.current() {
+            return Err(CHANGED);
+        }
+        Ok(Reader {
+            id: *self.input.identity(),
+            size: self.input.size(),
+            evidence: self.evidence.clone(),
+            expires: self.input.expires(),
+            cancel: self.input.token().child().map_err(|_| CHANGED)?,
+            handle: None,
+        })
+    }
+
     pub(super) fn local(&self) -> Option<Local> {
         match &self.evidence {
             Evidence::Local(local) => Some(local.clone()),
@@ -153,6 +186,82 @@ impl Selection {
             Evidence::Authorized(_) => "来源中已选文件",
         };
         format!("{source} · {} 字节", self.input.size())
+    }
+}
+
+/// One decision, one reader. Cancelling an invocation revokes its own handle
+/// without cancelling the source session or another invocation.
+pub(super) struct Reader {
+    id: ResourceId,
+    size: u64,
+    evidence: Evidence,
+    expires: Instant,
+    pub(super) cancel: CancelToken,
+    handle: Option<(Arc<ReadHandle>, CancelCallbackRegistration)>,
+}
+
+impl Reader {
+    fn verify(&self) -> std::result::Result<(), ReadError> {
+        if self.cancel.is_cancelled() {
+            return Err(ReadError::Revoked);
+        }
+        if Instant::now() >= self.expires {
+            return Err(ReadError::Expired);
+        }
+        if let Evidence::Local(local) = &self.evidence {
+            local.verify().map_err(|_| ReadError::Changed)?;
+        }
+        Ok(())
+    }
+
+    fn grant(
+        &self,
+    ) -> std::result::Result<(Arc<ReadHandle>, CancelCallbackRegistration), ReadError> {
+        let source = match &self.evidence {
+            Evidence::Authorized(source) => Arc::clone(source),
+            Evidence::Local(local) => {
+                let file = open_regular_file(&local.path)
+                    .map_err(|_| ReadError::Changed)?
+                    .ok_or(ReadError::Changed)?;
+                let file = SelectedFile::new(file).map_err(|_| ReadError::Changed)?;
+                if file.stamp() != local.stamp {
+                    return Err(ReadError::Changed);
+                }
+                Arc::new(ReadSource::from_file(self.id, file)?.no_store())
+            }
+        };
+        if source.identity() != &self.id || source.size() != self.size {
+            return Err(ReadError::Changed);
+        }
+        let handle = Arc::new(source.grant(ReadPurpose::Open, 0..self.size, self.expires)?);
+        if handle.identity() != &self.id
+            || handle.size() != self.size
+            || handle.purpose() != ReadPurpose::Open
+            || handle.range() != (0..self.size)
+        {
+            return Err(ReadError::Denied);
+        }
+        let revoke = Arc::clone(&handle);
+        let registration = self
+            .cancel
+            .register_callback(Arc::new(move || revoke.revoke()))
+            .map_err(|_| ReadError::Revoked)?;
+        Ok((handle, registration))
+    }
+
+    pub(super) fn read_at(
+        &mut self,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<Vec<u8>, ReadError> {
+        self.verify()?;
+        if self.handle.is_none() {
+            self.handle = Some(self.grant()?);
+        }
+        let (handle, _) = self.handle.as_ref().ok_or(ReadError::Denied)?;
+        let bytes = handle.read_at(offset, len)?;
+        self.verify()?;
+        Ok(bytes)
     }
 }
 

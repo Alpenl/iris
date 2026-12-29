@@ -210,6 +210,43 @@ fn install_culling_fixture() {
     export_release(&root, &bytes, &manifest.id, "offline/culling-fixture").unwrap();
 }
 
+/// The digest must be provided separately from the selected archive. No
+/// author-supplied approval or key is read from the delivery directory.
+#[test]
+#[ignore = "requires the SDK viewer package, expected digest and an empty private temporary directory"]
+fn install_viewer_fixture() {
+    let input = PathBuf::from(
+        env::var_os("IRIS_VIEWER_FIXTURE_PACKAGE").expect("set IRIS_VIEWER_FIXTURE_PACKAGE"),
+    );
+    let expected = env::var("IRIS_VIEWER_SHA256").expect("set IRIS_VIEWER_SHA256");
+    let output = env::var_os("IRIS_WASM_FIXTURE_DIR").expect("set IRIS_WASM_FIXTURE_DIR");
+    let root = output_dir(Path::new(&output)).expect("empty private directory under temp");
+    let (bytes, stamp) =
+        iris_base::fs_util::read_stamped_file_bounded(&input, iris_api::PACKAGE_LIMIT)
+            .unwrap()
+            .expect("existing SDK example");
+    assert_eq!(
+        hex_encode(digest(&SHA256, &bytes).as_ref()),
+        expected.to_ascii_lowercase()
+    );
+    let manifest = inspect_archive(&bytes).unwrap();
+    let example = iris_plugin_host::manifest::parse_manifest(include_bytes!(
+        "../../iris-plugin-sdk/examples/viewer/plugin.json"
+    ))
+    .unwrap();
+    assert_eq!(manifest.id, "example.viewer");
+    assert_eq!(manifest.version, VERSION);
+    assert_eq!(manifest.permissions, [Capability::ReadSelectedResource]);
+    assert!(manifest.commands.is_empty() && manifest.dependencies.is_empty());
+    assert!(manifest.supports_viewer());
+    assert_eq!(
+        serde_json::to_value(&manifest).unwrap(),
+        serde_json::to_value(example).unwrap()
+    );
+    iris_base::fs_util::FileStamp::verify(&input, Some(&stamp)).unwrap();
+    export_release(&root, &bytes, &manifest.id, "offline/viewer-fixture").unwrap();
+}
+
 // Only test-owned scratch directories are removed. The manual export never
 // adopts the caller's directory for cleanup.
 struct Scratch(PathBuf);

@@ -38,6 +38,10 @@ impl Project {
             "0.0.9/commands.json",
             "0.0.9/settled.json",
             "0.0.9/optional.json",
+            "0.0.10/plugin.json",
+            "0.0.10/viewer_input.json",
+            "0.0.10/viewer_read.json",
+            "0.0.10/viewer_display.json",
         ] {
             let path = self.0.join("reference").join(item);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -163,6 +167,64 @@ fn sdk_gate_refuses_changed_units_a_known_optional_event_and_missing_authority()
         p.save(file, original);
     }
     p.report(&check, 0);
+}
+
+#[test]
+fn sdk_replay_requires_the_experiment_and_fresh_handles_without_running_the_viewer() {
+    let p = Project::new();
+    p.reference();
+    let check = ["check", "--sdk-reference", "reference"];
+    let report = p.report(&check, 0);
+    assert_eq!(report["scope"], "sdk_wire_samples");
+    assert_eq!(report["experimental"], true);
+    assert_eq!(report["publishable"], false);
+    assert_eq!(report["runtime_executed"], false);
+    assert_eq!(report["grants"], json!([]));
+    for (file, pointer, wrong) in [
+        ("plugin", "/viewer/experiment", json!(2)),
+        (
+            "plugin",
+            "/permissions",
+            json!(["read_state", "read_selected_resource"]),
+        ),
+        ("viewer_input", "/window", json!("3")),
+        ("viewer_input", "/generation/media", json!("8")),
+        ("viewer_input", "/body/input/size", json!(12)),
+        ("viewer_input", "/body/input/blob", json!("021")),
+        ("viewer_read", "/request_id", json!("12")),
+        ("viewer_read", "/result/offset", json!("7")),
+        ("viewer_display", "/request_id", json!("11")),
+        ("viewer_display", "/result/locator", json!("line-1")),
+        ("viewer_display", "/result/text", json!("sensitive-sample")),
+    ] {
+        let file = format!("reference/0.0.10/{file}.json");
+        let original = fs::read(p.0.join(&file)).unwrap();
+        let mut value = p.json(&file);
+        *value.pointer_mut(pointer).unwrap() = wrong;
+        p.save(&file, value.to_string());
+        let issue = p.report(&check, 1);
+        assert_eq!(
+            issue["diagnostics"][0]["file"],
+            file.strip_prefix("reference/").unwrap()
+        );
+        assert!(!issue.to_string().contains("sensitive-sample"));
+        p.save(&file, original);
+    }
+    p.report(&check, 0);
+    let input = "reference/0.0.10/viewer_input.json";
+    let original = fs::read(p.0.join(input)).unwrap();
+    let mut extra = p.json(input);
+    extra["body"]["path"] = json!("sensitive-sample");
+    p.save(input, extra.to_string());
+    let issue = p.report(&check, 1);
+    assert_eq!(issue["diagnostics"][0]["file"], "0.0.10/viewer_input.json");
+    assert!(!issue.to_string().contains("sensitive-sample"));
+    p.save(input, original);
+    fs::remove_file(p.0.join("reference/0.0.10/viewer_read.json")).unwrap();
+    assert_eq!(
+        p.report(&check, 1)["diagnostics"][0]["file"],
+        "0.0.10/viewer_read.json"
+    );
 }
 
 #[test]

@@ -41,9 +41,13 @@ _verify_spec = spec_from_file_location("verify_media", RELEASE_DIR / "verify-med
 verify_media = module_from_spec(_verify_spec)
 _verify_spec.loader.exec_module(verify_media)
 
-_official_spec = spec_from_file_location("official_plugins", RELEASE_DIR.parent / "build-official-plugins.py")
-official_plugins = module_from_spec(_official_spec)
-_official_spec.loader.exec_module(official_plugins)
+import official_source
+# Exercise the original packager, including synthetic manifests and Wasm
+# from the existing negative tests, only after validating all replay inputs.
+with official_source.workspace() as frozen:
+    _official_spec = spec_from_file_location("official_plugins", frozen / official_source.BUILDER)
+    official_plugins = module_from_spec(_official_spec)
+    _official_spec.loader.exec_module(official_plugins)
 
 _installer_spec = spec_from_file_location("check_windows_installer", RELEASE_DIR.parent / "check-windows-installer.py")
 check_windows_installer = module_from_spec(_installer_spec)
@@ -1544,6 +1548,9 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                          "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                          "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
                          "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/0.0.9/bindings.d.ts",
+                         "tests/fixtures/sdk/0.0.10/viewer_read.json", "tests/fixtures/sdk/0.0.10/viewer_display.json",
+                         "tests/fixtures/sdk/0.0.10/viewer_input.json", "tests/fixtures/sdk/0.0.10/bindings.d.ts",
+                         "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
                          "tests/fixtures/preview/alpha.jxl",
                          "tests/fixtures/preview/plain.jxl", "tests/fixtures/preview/right.dng"):
                 with self.subTest(path=path):
@@ -2828,11 +2835,12 @@ class CheckProjectHelperTests(unittest.TestCase):
         with patch.object(sys, "argv", ["check-project.py", "--prepare"]), \
                 patch.object(check_project.subprocess, "run") as run:
             check_project.main()
-        self.assertEqual(run.call_count, 4)
+        self.assertEqual(run.call_count, 5)
         self.assertEqual(run.call_args_list[0].args[0][3:], check_project.IRIS_APP_TREE_ARGS)
         self.assertEqual(run.call_args_list[1].args[0][3:], check_project.IRIS_MEDIA_TREE_ARGS)
         self.assertIn("iris-plugin-sdk", run.call_args_list[2].args[0])
         self.assertIn(check_project.SDK_FIXTURE_MANIFEST, run.call_args_list[3].args[0])
+        self.assertIn("crates/iris-plugin-sdk/examples/viewer/Cargo.toml", run.call_args_list[4].args[0])
         for call in run.call_args_list:
             self.assertEqual(call.args[0][:3], ["cargo", "tree", "--locked"])
             self.assertNotIn("--offline", call.args[0])

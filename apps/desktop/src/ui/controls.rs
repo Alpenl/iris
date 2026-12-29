@@ -83,7 +83,7 @@ fn time_label(time: Duration) -> String {
     }
 }
 
-fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
+pub(super) fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
     let width = f32::from(bounds.size.width);
     let offset = f32::from(position - bounds.origin.x);
     (width.is_finite() && width > 0. && offset.is_finite()).then(|| (offset / width).clamp(0., 1.))

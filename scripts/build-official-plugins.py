@@ -806,7 +806,7 @@ def _select_backend(requested: str, needs_canonical: bool) -> tuple[str, str | N
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "target/plugin-v2/official")
-    parser.add_argument("--no-build", action="store_true", help="Package already-built artifacts")
+    parser.add_argument("--no-build", action="store_true", help="Only verify independent canonical output on a non-Linux host")
     parser.add_argument("--check", action="store_true", help="Check hashes and source freshness without building")
     parser.add_argument("--verify-embedded", action="store_true", help="Compare fresh build with checked-in distribution bytes")
     parser.add_argument("--backend", choices=("auto", "container", "wsl", "native"), default="auto")
@@ -816,66 +816,12 @@ def main():
     args = parser.parse_args()
     if args.container and args.native_host:
         parser.error("--container and --native-host are mutually exclusive")
-    if args.check:
-        print(json.dumps(check(args.output), indent=2))
-        return
-    embedded_dir = (ROOT / "Resources/Plugins").resolve()
-    output_resolved = args.output.resolve()
-    if args.verify_embedded and output_resolved == embedded_dir:
-        parser.error("--verify-embedded requires an output directory separate from Resources/Plugins")
-    crates = sorted(p.parent for p in (ROOT / "crates").glob("iris-plugin-*/plugin.json"))
-    if not crates:
-        raise SystemExit("No official plugin sources found")
-
-    requested_backend = "container" if args.container else ("native" if args.native_host else args.backend)
-    env_verified = os.environ.get("IRIS_VERIFIED_OFFICIAL_PLUGINS", "").strip()
-    verified_dir = args.verified_dir or (Path(env_verified) if env_verified else None)
-
-    target_dir = cargo_target_dir()
-    build_env = os.environ.copy()
-
-    # When a CI job on macOS/Windows receives the canonical Linux container output via
-    # IRIS_VERIFIED_OFFICIAL_PLUGINS, verify those fresh archives byte-for-byte against
-    # Resources/Plugins AND still compile native Wasm on this host to guard path/ABI hygiene.
-    if (
-        args.verify_embedded
-        and verified_dir is not None
-        and requested_backend == "auto"
-        and not _is_linux_x86_64()
-    ):
-        verified_resolved = verified_dir.resolve()
-        _require(verified_resolved != embedded_dir, "verified-dir must be separate from Resources/Plugins")
-        verified_index = check(verified_resolved)
-        verify_embedded(verified_index, crates, ROOT / "Resources/Plugins", fresh_dir=verified_resolved)
-        if not args.no_build:
-            build_env = _build_native(crates, target_dir, build_env)
-            native_index = {
-                "schema": 1,
-                "source_sha256": source_hash(),
-                "packages": [package(crate, args.output, target_dir, build_env) for crate in crates],
-            }
-            with (args.output / "index.json").open("w", encoding="utf-8", newline="\n") as fh:
-                fh.write(json.dumps(native_index, indent=2) + "\n")
-        print(json.dumps(verified_index, indent=2))
-        return
-
-    if not args.no_build:
-        needs_canonical = args.verify_embedded or output_resolved == embedded_dir
-        backend, runtime = _select_backend(requested_backend, needs_canonical)
-        if backend == "container":
-            assert runtime is not None
-            _build_in_container(runtime, crates, target_dir)
-        elif backend == "wsl":
-            _build_in_wsl(crates, target_dir)
-        else:
-            build_env = _build_native(crates, target_dir, build_env)
-
-    index = {"schema": 1, "source_sha256": source_hash(), "packages": [package(crate, args.output, target_dir, build_env) for crate in crates]}
-    with (args.output / "index.json").open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(index, indent=2) + "\n")
-    print(json.dumps(index, indent=2))
-    if args.verify_embedded:
-        verify_embedded(index, crates, ROOT / "Resources/Plugins", fresh_dir=args.output)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from official_source import run
+    try:
+        print(json.dumps(run(args), indent=2))
+    except (AssertionError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Official guest verification failed: {error}\n")
 
 
 if __name__ == "__main__":

@@ -63,7 +63,14 @@ pub use workbench_view::{
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.0.9";
+pub const PLUGIN_API_VERSION: &str = "0.0.10";
+
+/// First API supporting the explicitly selected read-only viewer experiment.
+pub const VIEWER_API: ApiVersion = ApiVersion {
+    major: 0,
+    minor: 0,
+    patch: 10,
+};
 
 pub const CATALOG_API: ApiVersion = ApiVersion {
     major: 0,

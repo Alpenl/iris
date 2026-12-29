@@ -176,7 +176,7 @@ fn a_release_cannot_supply_its_own_approval_or_replace_the_trust_directory() {
 
 /// The host-side wasm_fixture test emits a fresh key and detached signature.
 /// Copy only its four bounded outputs into disposable profile storage.
-fn signed_fixture() -> (tempfile::TempDir, Profile) {
+fn signed_fixture(archive: (&str, usize)) -> (tempfile::TempDir, Profile) {
     let input =
         PathBuf::from(std::env::var_os("IRIS_WASM_FIXTURE_DIR").expect("run wasm_fixture first"));
     let (dir, profile) = fixture();
@@ -187,7 +187,7 @@ fn signed_fixture() -> (tempfile::TempDir, Profile) {
         ("trust/approval.json", APPROVAL_LIMIT),
         ("release/SHA256SUMS", SUMS_LIMIT),
         ("release/SHA256SUMS.sig", 64),
-        ("release/demo.notice-v0.0.1.irisplugin", 1024 * 1024),
+        archive,
     ] {
         let (bytes, _) = read(&input.join(name), limit).unwrap();
         fs::write(dir.path().join(name), bytes).unwrap();
@@ -198,7 +198,7 @@ fn signed_fixture() -> (tempfile::TempDir, Profile) {
 #[test]
 #[ignore = "requires the independent, temporary IRIS_WASM_FIXTURE_DIR"]
 fn offline_review_does_not_transfer_trust_or_accept_replaced_inputs() {
-    let (dir, profile) = signed_fixture();
+    let (dir, profile) = signed_fixture(("release/demo.notice-v0.0.1.irisplugin", 1 << 20));
     let (_other, other) = fixture();
     let trust = LocalTrust::default();
     let token = CancelToken::new();
@@ -278,7 +278,7 @@ fn start_preview(center: &mut PluginCenter, key: Scope) -> (Lease, runner::Pendi
 #[test]
 #[ignore = "requires the independent, temporary IRIS_WASM_FIXTURE_DIR"]
 fn offline_signed_install_preview_and_revoke() {
-    let (_dir, profile) = signed_fixture();
+    let (_dir, profile) = signed_fixture(("release/demo.notice-v0.0.1.irisplugin", 1 << 20));
     let key = scope(&profile);
     let trust = LocalTrust::default();
     let token = CancelToken::new();
@@ -318,6 +318,97 @@ fn offline_signed_install_preview_and_revoke() {
     let blocked = center.snapshot(ProfileMode::Normal, Filters::default(), None);
     assert!(blocked.current().unwrap().status == Status::Unverified);
     assert!(blocked.offers.is_empty());
+    center.take_runner().shutdown().unwrap();
+}
+
+#[test]
+fn viewer_fixture_needs_an_isolated_read_only_declaration() {
+    let viewer = iris_plugin_host::manifest::parse_manifest(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/iris-plugin-sdk/examples/viewer/plugin.json"
+    )))
+    .unwrap();
+    assert!(supported(&viewer));
+    for permission in [
+        Capability::Notifications,
+        Capability::ReadLocalFiles,
+        Capability::NetHttp,
+        Capability::UiModal,
+        Capability::Annotations,
+    ] {
+        let mut mixed = viewer.clone();
+        mixed.permissions.push(permission);
+        assert!(!supported(&mixed));
+    }
+    let mut old = viewer.clone();
+    old.api_version = Some("0.0.9".into());
+    assert!(!supported(&old));
+    let mut legacy = viewer.clone();
+    legacy.viewer = None;
+    assert!(!supported(&legacy));
+    let mut networked = viewer.clone();
+    networked.network.net_public = true;
+    assert!(!supported(&networked));
+    let mut command = viewer;
+    command.commands.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "show", "title": "Show"
+        }))
+        .unwrap(),
+    );
+    assert!(!supported(&command));
+}
+
+#[test]
+#[ignore = "requires install_viewer_fixture and independently checked IRIS_VIEWER_SHA256"]
+fn signed_viewer_fixture_reads_and_turns_one_page() {
+    let (dir, profile) = signed_fixture(("release/example.viewer-v0.0.1.irisplugin", 32 << 20));
+    let key = scope(&profile);
+    let trust = LocalTrust::default();
+    let token = CancelToken::new();
+    let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
+    scan(&mut center, &profile);
+    let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    let (prior, authority) = center.installer(key, &list).unwrap();
+    let review = Source::open(&profile, key, prior, authority, &token)
+        .unwrap()
+        .review(&token)
+        .unwrap();
+    assert_eq!(review.proof.approval.plugin_id, "example.viewer");
+    assert_eq!(review.proof.approval.repository, "offline/viewer-fixture");
+    assert_eq!(review.proof.approval.version, "0.0.1");
+    assert_eq!(
+        hex_encode(&review.proof.approval.sha256),
+        std::env::var("IRIS_VIEWER_SHA256")
+            .unwrap()
+            .to_ascii_lowercase()
+    );
+    assert!(review.summary().contains("单文件只读"));
+    assert!(trust.verify("example.viewer", "0.0.1").is_err());
+    review.install(&profile, &token).unwrap();
+    scan(&mut center, &profile);
+    let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    let installed = list.current().unwrap();
+    assert!(installed.status == Status::Disabled);
+    assert!(
+        installed
+            .tags
+            .contains(&crate::ui::plugins::catalog::Tag::Viewer)
+    );
+    assert_eq!(
+        installed.permissions,
+        [(Capability::ReadSelectedResource, Grant::None)]
+    );
+    assert!(list.offers.is_empty());
+    crate::ui::plugins::viewers::tests::exercise_viewer(
+        &mut center,
+        key,
+        &dir.path().canonicalize().unwrap(),
+    );
+    assert!(matches!(
+        trust.verify("example.viewer", "0.0.1"),
+        Err(InstallError::Revoked)
+    ));
     center.take_runner().shutdown().unwrap();
 }
 

@@ -155,6 +155,37 @@ fn rejects_non_v2_guest_foreign_imports_and_oversized_initial_resources() {
 }
 
 #[test]
+fn old_modes_have_no_blob_access_even_inside_a_well_formed_event() {
+    let executor = Executor::new().unwrap();
+    let engine = &executor.timer.engine;
+    for (import, attempt) in [
+        (
+            r#"(import "iris_v2" "host_blob_len" (func $op (param i64)(result i64)))"#,
+            "i64.const 1 call $op",
+        ),
+        (
+            r#"(import "iris_v2" "host_blob_read" (func $op (param i64 i64 i32 i32)(result i64)))"#,
+            "i64.const 1 i64.const 0 i32.const 16 i32.const 1 call $op",
+        ),
+        (
+            r#"(import "iris_v2" "host_close" (func $op (param i64)(result i32)))"#,
+            "i64.const 1 call $op",
+        ),
+    ] {
+        let wasm = module(import, &format!("{attempt} drop i64.const 0"));
+        let code = guest::compile(engine, &wasm).unwrap();
+        for mode in [
+            Mode::Control,
+            Mode::PreviewNotifications,
+            Mode::ComparePhotos,
+        ] {
+            let mut guest = Guest::open(engine, &code, gate(&executor), mode).unwrap();
+            assert_eq!(guest.invoke(b"{}"), Err(ErrorCode::Denied));
+        }
+    }
+}
+
+#[test]
 fn loop_is_bounded_even_without_timer_and_cancelled_work_cannot_rearm() {
     let executor = Executor::new().unwrap();
     let wasm = module("", "loop $forever br $forever end i64.const 0");

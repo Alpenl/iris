@@ -159,7 +159,8 @@ class PathPolicyTests(unittest.TestCase):
             "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config", ".cargo/config.toml",
             "Resources/Plugins/index.json", "Resources/Plugins/README.md",
             "crates/iris-api/README.md", "crates/iris-plugin-sdk/README.md",
-            "scripts/build-official-plugins.py", "scripts/run-plugin-v2-ci.py", "scripts/rust_tests.py",
+            "scripts/build-official-plugins.py", "scripts/official_source.py", "Resources/OfficialSource/0.0.9/inputs.json",
+            "scripts/run-plugin-v2-ci.py", "scripts/rust_tests.py",
             "scripts/release/plugin_runtime.py", "scripts/ci-changes.py", ".github/workflows/check.yml",
         ]
         for name in self.crates:

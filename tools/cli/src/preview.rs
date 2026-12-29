@@ -119,9 +119,7 @@ fn prepare(
         .map_err(|e| Diagnostic::input(source.name(), "$", e))?;
     let mut display = Display::default();
     let (scope, wire) = if source.kind == Template::Config {
-        let scope =
-            package::inspect_with_display(&source.root, &data, Mode::Check, Some(&mut display))?;
-        (scope, json::parse(source.name(), &data)?)
+        package::inspect_with_display(&source.root, &data, Mode::Check, Some(&mut display))?
     } else if let Some(previous) = cache
         .as_ref()
         .filter(|entry| entry.data == data && entry.kind == source.kind)

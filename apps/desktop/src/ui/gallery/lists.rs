@@ -29,6 +29,7 @@ const ROW_HEIGHT: f32 = 30.;
 
 mod actions;
 mod keyboard;
+mod playlist;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -145,6 +146,9 @@ impl Offered {
 enum Button {
     Back,
     Refresh,
+    Import,
+    Export,
+    Approve,
     New,
     Create,
     Open,
@@ -181,6 +185,8 @@ pub(super) struct View {
     pending: Option<Pending>,
     status: &'static str,
     name: Option<Entity<SingleLine>>,
+    review: Option<Box<playlist::Review>>,
+    unavailable: HashSet<MediaKey>,
     mount: Mount,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -204,6 +210,8 @@ impl View {
             pending: None,
             status: "",
             name: None,
+            review: None,
+            unavailable: HashSet::new(),
             mount: Mount::default(),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle().tab_index(LIST_TAB).tab_stop(true),
@@ -234,12 +242,14 @@ impl View {
         use Button::*;
         let mut buttons = vec![Back];
         if self.pending.is_none() {
-            if self.name.is_some() {
+            if self.review.is_some() {
+                buttons.push(Approve);
+            } else if self.name.is_some() {
                 buttons.push(Create);
             } else {
                 match &self.page {
                     Page::Catalog(items) => {
-                        buttons.push(Refresh);
+                        buttons.extend([Refresh, Import]);
                         if !items.is_empty() {
                             buttons.push(Open);
                         }
@@ -272,6 +282,9 @@ impl View {
                         if self.offered.is_some() {
                             buttons.push(Append);
                         }
+                        if self.count() > 0 {
+                            buttons.push(Export);
+                        }
                     }
                 }
             }
@@ -300,6 +313,7 @@ impl View {
         self.focus = cx.focus_handle().tab_index(LIST_TAB).tab_stop(true);
         self.load = load;
         self.name = None;
+        self.review = None;
         self.controls(cx);
         self.reveal();
     }

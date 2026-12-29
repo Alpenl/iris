@@ -134,9 +134,11 @@ fn settings_command_syncs_sidebar_and_focuses_browse_tab() {
     let manifest: iris_plugin_sdk::api::v2::Manifest =
         iris_plugin_sdk::serde_json::from_str(include_str!("../plugin.json")).unwrap();
     manifest.validate().unwrap();
-    assert_eq!(
-        manifest.api_version.as_deref(),
-        Some(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+    assert_eq!(manifest.api_version.as_deref(), Some("0.0.9"));
+    assert!(
+        manifest
+            .check_api_compatibility(iris_plugin_sdk::api::PLUGIN_API_VERSION)
+            .is_compatible()
     );
 
     let mut plugin = Guides::default();

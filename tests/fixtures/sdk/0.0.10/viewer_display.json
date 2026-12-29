@@ -1,0 +1,12 @@
+{
+  "command": "viewer_result",
+  "request_id": "12",
+  "result": {
+    "kind": "display",
+    "title": "Two lines",
+    "text": "second",
+    "locator": "line-2",
+    "previous": "line-1",
+    "next": null
+  }
+}

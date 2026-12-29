@@ -10,7 +10,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-iris-plugin-sdk = { path = "../../../crates/iris-plugin-sdk", version = "=0.0.9" }
+iris-plugin-sdk = { path = "../../../crates/iris-plugin-sdk", version = "=0.0.10" }
 
 [lints]
 workspace = true

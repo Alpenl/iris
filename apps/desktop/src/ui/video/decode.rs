@@ -92,7 +92,7 @@ pub(in crate::ui) struct Decoding {
     issue: Option<(LoadId, Issue)>,
 }
 
-fn video_ready(state: State) -> bool {
+pub(super) fn video_ready(state: State) -> bool {
     state.can_step_frames && !state.still_image && !state.ended
 }
 

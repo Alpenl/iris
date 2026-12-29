@@ -123,7 +123,9 @@ class IrisPluginCliTests(unittest.TestCase):
             manifest = json.loads((proj / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["id"], pid)
             self.assertEqual(manifest["version"], "0.0.23")
-            self.assertEqual(manifest["api_version"], iris_plugin.PLUGIN_API_VERSION)
+            self.assertEqual(manifest["api_version"], "0.0.9")
+            self.assertNotIn("viewer", manifest)
+            self.assertNotIn("read_selected_resource", manifest["permissions"])
             self.assertEqual(manifest["protocol"], 2)
             self.assertEqual(manifest["abi"], 2)
             self.assertTrue((proj / ".github/workflows/release.yml").is_file())
@@ -233,6 +235,7 @@ class IrisPluginCliTests(unittest.TestCase):
         api = SCRIPT_DIR.parent / "crates/iris-api/src"
         types = {
             "plugin": ("v2/manifest.rs", "Manifest"),
+            "viewer": ("v2/viewer.rs", "ViewerSpec"),
             "network": ("v2/manifest.rs", "NetworkDeclaration"),
             "host_rule": ("v2/manifest.rs", "HostRule"),
             "sources": ("v2/source.rs", "SourceDescriptor"),
@@ -822,6 +825,12 @@ class IrisPluginCliTests(unittest.TestCase):
                 iris_plugin.validate_manifest(manifest | {"dock_panels": [panel | {"speech": speech}]})
 
     def test_minimum_api_is_independent_of_app_and_sdk_patch_versions(self):
+        self.assertEqual(iris_plugin.PLUGIN_API_VERSION, "0.0.10")
+        for required in ("0.0.3", *(f"0.1.{patch}" for patch in range(9)), "0.0.9", "0.0.10"):
+            self.assertTrue(iris_plugin.compatible_api(required), required)
+        for required in ("0.0.2", *(f"0.0.{patch}" for patch in range(4, 9)), "0.1.9", "0.0.11", "0.0.010"):
+            self.assertFalse(iris_plugin.compatible_api(required), required)
+        self.assertFalse(iris_plugin.compatible_api("0.0.10", "0.1.8"))
         for required in ("0.0.3", "0.1.0", "0.1.8", "0.0.9"):
             self.assertTrue(iris_plugin.compatible_api(required, "0.0.9"))
         for required in ("0.0.4", "0.0.8", "0.1.9", "0.0.10"):
@@ -831,6 +840,126 @@ class IrisPluginCliTests(unittest.TestCase):
             self.assertTrue(iris_plugin.compatible_api(required, "0.1.1"))
         for required in ("0.0.2", "0.0.4", "0.1.2", "0.2.0", "0.01.0", None):
             self.assertFalse(iris_plugin.compatible_api(required, "0.1.1"))
+
+    def test_viewer_minimum_entry_and_permission_must_agree(self):
+        base = dict(id="vendor.viewer", name="Reader", version="0.0.1", protocol=2, abi=2,
+                    api_version="0.0.10", entry="plugin.wasm")
+        viewer = {"experiment": 1, "extensions": ["demo"]}
+        grants = ["read_selected_resource"]
+        valid = dict(base, viewer=viewer, permissions=grants)
+        iris_plugin.validate_manifest(valid)
+        iris_plugin.validate_manifest(valid | {"subscribe_events": ["content"],
+                                                "permissions": grants + ["ui_sidebar"]})
+        with self.assertRaisesRegex(ValueError, "viewer requires a plugin.wasm entry"):
+            iris_plugin.validate_manifest(dict(valid, entry=None))
+        # An event subscription is not a declaration or a grant.
+        legacy = dict(base, api_version="0.0.9", subscribe_events=["viewer_input"])
+        iris_plugin.validate_manifest(legacy)
+        self.assertNotIn("viewer", legacy)
+        self.assertNotIn("permissions", legacy)
+        for invalid in (dict(base, viewer=viewer), dict(base, permissions=grants), dict(legacy, viewer=None),
+                        dict(legacy, permissions=grants), dict(valid, viewer=None),
+                        dict(valid, permissions=grants * 2), dict(valid, permissions=["read_state"]),
+                        dict(valid, permissions=["ui_sidebar"], subscribe_events=["content"]),
+                        dict(valid, permissions=["ui_sidebar", "net_http", "upload_selection"],
+                             subscribe_events=["content"]),
+                        dict(valid, permissions=["read_local_files"], local_files=["~/allowed.txt"]),
+                        dict(valid, entry=None, theme={}, permissions=grants + ["ui_theme"]),
+                        dict(valid, entry="other.wasm"), dict(valid, protocol=1), dict(valid, abi=1),
+                        *(dict(valid, api_version=v) for v in ("0.0.3", "0.1.8", "0.0.9", "0.0.11"))):
+            with self.subTest(manifest=invalid), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest(invalid)
+
+    def test_viewer_static_match_rules_are_bounded(self):
+        base = dict(id="vendor.viewer", name="Reader", version="0.0.1", protocol=2, abi=2,
+                    api_version="0.0.10", entry="plugin.wasm", permissions=["read_selected_resource"])
+        extensions = ["a" * 16, *(str(i) for i in range(15))]
+        minimal = {"experiment": 1, "magic_hex": "00"}
+        for spec in (minimal, dict(minimal, extensions=[]), {"experiment": 1, "extensions": extensions},
+                     {"experiment": 1, "extensions": ["abc"], "magic_hex": None},
+                     dict(minimal, extensions=extensions, magic_hex="af" * 32)):
+            iris_plugin.validate_manifest(dict(base, viewer=spec))
+        for spec in (
+            None, False, [], {}, {"extensions": ["demo"]}, {"experiment": 1}, dict(minimal, path="file"),
+            *(dict(minimal, experiment=bad) for bad in (True, 1.0, "1", 0, 2, None)),
+            *(dict(minimal, extensions=bad) for bad in (
+                None, "txt", [1], [[]], ["a", "a"], ["TXT"], [".txt"], ["a/b"], ["t-1"], ["文件"],
+                [""], ["a" * 17], extensions + ["extra"])),
+            *(dict(minimal, extensions=["other"], magic_hex=bad)
+              for bad in (False, 12, [], "", "f", "00ff0", "AB", "gg", "00 ", "0x01", "00" * 33)),
+            {"experiment": 1, "extensions": [], "magic_hex": None},
+        ):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "viewer"):
+                iris_plugin.validate_manifest(dict(base, viewer=spec))
+
+    def test_viewer_sdk_example_offline_package_and_rejection(self):
+        project = _copy_package(REPO / "crates/iris-plugin-sdk/examples/viewer", self.root / "reader", wasm=True)
+        path = project / "plugin.json"
+        original = path.read_bytes()
+        manifest = json.loads(original)
+        self.assertEqual(manifest["api_version"], "0.0.10")
+        self.assertEqual(manifest["permissions"], ["read_selected_resource"])
+        self.assertTrue(manifest["viewer"]["magic_hex"])
+        code, out, err = self._run_cli("pack", str(project), "--no-build", "--no-verify")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["validation"], iris_plugin.UNVERIFIED)
+        self.assertTrue(result["experimental"])
+        self.assertEqual(result["viewer"], manifest["viewer"])
+        archive = Path(result["archive"])
+        with zipfile.ZipFile(archive) as package:
+            self.assertEqual(set(package.namelist()), {"plugin.json", "plugin.wasm"})
+            self.assertEqual(json.loads(package.read("plugin.json")), manifest)
+        self.assertEqual(path.read_bytes(), original)
+        code, out, err = self._run_cli("check", str(archive), "--no-verify", "--require-verified")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["validation"], iris_plugin.UNVERIFIED)
+        self.assertEqual(json.loads(out)["viewer"], manifest["viewer"])
+        for invalid in (dict(manifest, api_version="0.0.9"), dict(manifest, permissions=[])):
+            with self.subTest(manifest=invalid):
+                path.write_text(json.dumps(invalid), encoding="utf-8")
+                code, _, err = self._run_cli("pack", str(project), "--no-build", "--no-verify")
+                self.assertNotEqual(code, 0)
+                self.assertIn("viewer", err)
+                self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), result["sha256"])
+
+    def test_viewer_archive_requires_exact_entry_and_unique_fields_without_validator(self):
+        raw = (REPO / "crates/iris-plugin-sdk/examples/viewer/plugin.json").read_bytes()
+        theme = (EXAMPLES / "amber-dial/plugin.json").read_bytes()
+        duplicate = raw.replace(b'"experiment":', b'"experiment":1,"experiment":')
+        self.assertNotEqual(duplicate, raw)
+        path = self.root / "invalid.irisplugin"
+        for parts, reason in (
+            ({"plugin.json": raw}, "plugin.wasm"),
+            ({"plugin.json": theme, "plugin.wasm": DUMMY_WASM}, "plugin.wasm"),
+            ({"plugin.json": duplicate, "plugin.wasm": DUMMY_WASM}, "duplicate field"),
+        ):
+            with self.subTest(reason=reason):
+                iris_plugin._write_archive(path, parts)
+                code, _, err = self._run_cli("check", str(path), "--no-verify")
+                self.assertNotEqual(code, 0)
+                self.assertIn(reason, err)
+
+    def test_pre_viewer_sdk_manifests_stay_unchanged_in_archives(self):
+        for api in ("0.0.3", "0.0.9"):
+            with self.subTest(api=api):
+                source = REPO / "tests/fixtures/sdk" / api / "plugin.json"
+                raw = source.read_bytes()
+                manifest = json.loads(raw)
+                self.assertEqual(manifest["api_version"], api)
+                iris_plugin.validate_manifest(manifest)
+                self.assertEqual(manifest, json.loads(raw))
+                path = self.root / f"legacy-{api}.irisplugin"
+                iris_plugin._write_archive(path, {"plugin.json": raw, "plugin.wasm": DUMMY_WASM})
+                before = path.read_bytes()
+                code, out, err = self._run_cli("check", str(path), "--no-verify")
+                self.assertEqual(code, 0, err)
+                result = json.loads(out)
+                self.assertEqual(result["version"], manifest["version"])
+                self.assertEqual(result["validation"], iris_plugin.UNVERIFIED)
+                self.assertNotIn("experimental", result)
+                self.assertNotIn("viewer", result)
+                self.assertEqual(path.read_bytes(), before)
 
     def test_content_events_and_file_upload_require_explicit_grants(self):
         manifest = {
@@ -914,6 +1043,7 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertEqual(iris_plugin.KNOWN_CAPABILITIES, expected)
         self.assertIn("read_chapters", expected)
         self.assertIn("subtitle_translate", expected)
+        self.assertIn("read_selected_resource", expected)
 
     def test_canonical_validator_accepts_every_positive_example(self):
         # Exercise the same complete manifest set as the example packer.
@@ -924,6 +1054,7 @@ class IrisPluginCliTests(unittest.TestCase):
         cases += [
             (REPO / "crates/iris-plugin-guides", True, True),
             (REPO / "crates/iris-plugin-webdav", True, True),
+            (REPO / "crates/iris-plugin-sdk/examples/viewer", True, False),
         ]
         reports = {}
         for src, wasm, official in cases:
@@ -1148,7 +1279,9 @@ class IrisPluginCliTests(unittest.TestCase):
         manifest = json.loads((proj / "plugin.json").read_text(encoding="utf-8"))
         self.assertIsNone(manifest["entry"])
         self.assertEqual(manifest["permissions"], [])
-        self.assertEqual(manifest["api_version"], iris_plugin.PLUGIN_API_VERSION)
+        self.assertEqual(manifest["api_version"], "0.0.9")
+        self.assertNotIn("viewer", manifest)
+        self.assertNotIn("read_selected_resource", manifest["permissions"])
         self.assertEqual(manifest["workbench"]["view"], "assets/player.json")
         workflow = (proj / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("rustup", workflow)

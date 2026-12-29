@@ -1,0 +1,13 @@
+[package]
+name = "iris-mpv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+links = "mpv"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,271 @@
+//! One user action per page. The runner owns package checks, Wasm execution,
+//! range budgets and result validation. GPUI owns selection and delivery.
+use super::{Action, CHANGED, Candidates, Desktop, Picker, PluginCenter, Profile, Result};
+use crate::ui::plugins::catalog::Lease;
+use gpui::{Context, Entity, Task, Window};
+use iris_base::rt::CancelToken;
+use iris_plugin_host::runner::{Pending, Ready, ViewerResult};
+use std::{sync::Arc, time::Instant};
+
+const FAILED: &str = "查看器未返回可显示的内容。请核对文件格式、来源与授权，或返回原列表。";
+
+pub(super) fn deadline(
+    guard: CancelToken,
+    expires: Instant,
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+) -> Task<()> {
+    let delay = cx
+        .background_executor()
+        .timer(expires.saturating_duration_since(Instant::now()));
+    cx.spawn_in(window, async move |host, cx| {
+        delay.await;
+        let _ = host.update_in(cx, |host, window, cx| {
+            if let Some(picker) = &mut host.viewer_picker
+                && !guard.is_cancelled()
+                && guard.same_token(&picker.cancel)
+            {
+                picker.stop(CHANGED, window, cx);
+            }
+        });
+    })
+}
+
+pub(super) struct Active {
+    center: Entity<PluginCenter>,
+    lease: Lease,
+    invocation: CancelToken,
+    pub(super) page: Option<ViewerResult>,
+}
+
+impl Active {
+    pub(super) fn current(&self, center: &PluginCenter) -> bool {
+        center.inspect(|index, sessions| {
+            sessions
+                .iter()
+                .any(|session| self.lease.matches(index, session))
+        }) == Some(true)
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.invocation.cancel();
+    }
+}
+
+impl Action {
+    /// Derive the target solely from the last validated response. A control
+    /// cannot inject a locator or reuse one after another page was mounted.
+    pub(super) fn locator(self, page: Option<&ViewerResult>) -> Result<Option<String>> {
+        match (self, page) {
+            (Self::Open, None) => Ok(None),
+            (
+                Self::PreviousPage,
+                Some(ViewerResult::Display {
+                    previous: Some(key),
+                    ..
+                }),
+            )
+            | (
+                Self::NextPage,
+                Some(ViewerResult::Display {
+                    next: Some(key), ..
+                }),
+            ) => Ok(Some(key.clone())),
+            _ => Err(CHANGED),
+        }
+    }
+}
+
+impl Candidates {
+    pub(super) fn start(
+        &self,
+        center: &mut PluginCenter,
+        profile: Profile,
+        locator: Option<String>,
+    ) -> Result<(Lease, Pending)> {
+        if !self.checked || self.checking {
+            return Err(CHANGED);
+        }
+        let offer = self
+            .offers
+            .get(self.row)
+            .filter(|offer| offer.viewer().is_some())
+            .ok_or(CHANGED)?;
+        let mut reader = self.selection.reader()?;
+        let cancel = reader.cancel.clone();
+        let (lease, pending) = center.start_viewer(
+            profile,
+            offer,
+            &self.selection.input,
+            self.selection.extension.clone(),
+            locator,
+            move |offset, len| reader.read_at(offset, len),
+        )?;
+        if pending.cancel_token().link(&cancel).is_err() {
+            center.release_activation(&lease.id);
+            return Err(CHANGED);
+        }
+        Ok((lease, pending))
+    }
+}
+
+impl Picker {
+    pub(super) fn watch_input(
+        &mut self,
+        token: &CancelToken,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Result<()> {
+        // Revocation must also clear a displayed page when the runner is idle.
+        let (send, receive) = async_channel::bounded(1);
+        let registration = token
+            .register_callback(Arc::new(move || {
+                let _ = send.try_send(());
+            }))
+            .map_err(|_| CHANGED)?;
+        let guard = self.cancel.clone();
+        self.withdrawal = Some(cx.spawn_in(window, async move |host, cx| {
+            let _registration = registration;
+            if receive.recv().await.is_ok() {
+                let _ = host.update_in(cx, |host, window, cx| {
+                    if let Some(picker) = &mut host.viewer_picker
+                        && !guard.is_cancelled()
+                        && picker.cancel.same_token(&guard)
+                    {
+                        picker.stop(CHANGED, window, cx);
+                    }
+                });
+            }
+        }));
+        Ok(())
+    }
+
+    pub(super) fn release_activation(&mut self, cx: &mut Context<Desktop>) {
+        if let Some(active) = self.active.take() {
+            active.invocation.cancel();
+            active.center.update(cx, |center, cx| {
+                if center.release_activation(&active.lease.id) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn submit(
+        &mut self,
+        action: Action,
+        center: Entity<PluginCenter>,
+        cx: &mut Context<Desktop>,
+    ) -> Result<Pending> {
+        let locator = action.locator(self.active.as_ref().and_then(|a| a.page.as_ref()))?;
+        if (action == Action::Open) != self.active.is_none() {
+            return Err(CHANGED);
+        }
+        self.release_activation(cx);
+        let list = self.candidates.as_ref().ok_or(CHANGED)?;
+        let (lease, pending) = center.update(cx, |center, cx| {
+            let started = list.start(center, self.target.profile, locator);
+            cx.notify();
+            started
+        })?;
+        let invocation = pending.cancel_token();
+        self.active = Some(Active {
+            center,
+            lease,
+            invocation,
+            page: None,
+        });
+        Ok(pending)
+    }
+
+    fn display(&mut self, ready: Ready, cx: &mut Context<Desktop>) -> Result<()> {
+        let active = self.active.as_mut().ok_or(CHANGED)?;
+        let list = self.candidates.as_ref().ok_or(CHANGED)?;
+        let offer = list.offers.get(list.row).ok_or(CHANGED)?;
+        let page = active.center.update(cx, |center, _| {
+            center.finish_viewer(
+                self.target.profile,
+                &active.lease,
+                offer,
+                &list.selection.input,
+                ready,
+            )
+        })?;
+        if !matches!(page, ViewerResult::Display { .. }) || page.validate().is_err() {
+            return Err(FAILED);
+        }
+        active.page = Some(page);
+        Ok(())
+    }
+}
+
+impl Desktop {
+    pub(in crate::ui) fn release_viewer(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut picker) = self.viewer_picker.take() {
+            picker.cancel.cancel();
+            picker.release_activation(cx);
+        }
+    }
+
+    pub(super) fn request_viewer_page(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = &mut self.viewer_picker else {
+            return;
+        };
+        let pending = match picker.submit(action, self.plugin_center.clone(), cx) {
+            Ok(pending) => pending,
+            Err(error) => return picker.stop(error, window, cx),
+        };
+        if action == Action::Open
+            && let Some(active) = &picker.active
+        {
+            picker._deadline = deadline(picker.cancel.clone(), active.lease.expires, window, cx);
+        }
+        let invocation = pending.cancel_token();
+        let local = picker
+            .candidates
+            .as_ref()
+            .and_then(|list| list.selection.local());
+        picker.mount(Action::Back, window, cx);
+        cx.spawn_in(window, async move |host, cx| {
+            let ready = pending.recv().await.map_err(|_| FAILED);
+            let ready = if let Some(local) = local.filter(|_| ready.is_ok()) {
+                cx.background_executor()
+                    .spawn(async move { local.verify() })
+                    .await
+                    .and(ready)
+            } else {
+                ready
+            };
+            let _ = host.update_in(cx, |host, window, cx| {
+                let Some(picker) = host.viewer_picker.as_ref().filter(|p| {
+                    p.active
+                        .as_ref()
+                        .is_some_and(|active| active.invocation.same_token(&invocation))
+                }) else {
+                    return;
+                };
+                let current = host.viewer_current(picker, cx);
+                let Some(picker) = &mut host.viewer_picker else {
+                    return;
+                };
+                let result = if current {
+                    ready.and_then(|receipt| picker.display(receipt, cx))
+                } else {
+                    Err(CHANGED)
+                };
+                match result {
+                    Ok(()) => picker.mount(action, window, cx),
+                    Err(error) => picker.stop(error, window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+}

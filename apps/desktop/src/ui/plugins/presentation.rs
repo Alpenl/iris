@@ -26,6 +26,7 @@ pub(super) fn permission_name(capability: Capability) -> &'static str {
         ReadSubtitleCue => "读取字幕片段",
         TranscribeAudio => "转写音频",
         ReadMediaAudio => "读取媒体音频片段",
+        ReadSelectedResource => "按需读取本次选中的资源片段",
         ReadLocalFiles => "读取指定本地文件",
         UiStatus => "显示状态项",
         UiOverlay => "叠加画面",

@@ -58,6 +58,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_profile_maintenance.py",
     "scripts/test_probe_drivers.py",
     "scripts/test_redelivery.py",
+    "scripts/test_official_source.py",
     "scripts/test_site_preview.py",
     "scripts/test_next_install.py",
     "scripts/test_verify_payload.py",
@@ -310,6 +311,10 @@ def is_standalone_test_file(path: Path, rel: Path) -> bool:
 NEXT_PACKAGE_ROOTS = ("apps", "tools", "sdk", "contracts", "plugins/bundled")
 SOURCE_ROOTS = ("crates", "examples", "scripts", "build", *NEXT_PACKAGE_ROOTS)
 SDK_FIXTURE_MANIFEST = "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml"
+SDK_STANDALONE_MANIFESTS = (
+    SDK_FIXTURE_MANIFEST,
+    "crates/iris-plugin-sdk/examples/viewer/Cargo.toml",
+)
 
 
 def project_sources(root: Path, pattern: str, *, directories=SOURCE_ROOTS):
@@ -328,7 +333,7 @@ def project_sources(root: Path, pattern: str, *, directories=SOURCE_ROOTS):
 def check_workspace_manifests(root: Path, packages: dict):
     """An unregistered local package cannot evade the workspace dependency rules."""
     on_disk = {path.relative_to(root).as_posix() for path in project_sources(root, "Cargo.toml")}
-    on_disk.discard(SDK_FIXTURE_MANIFEST)
+    on_disk.difference_update(SDK_STANDALONE_MANIFESTS)
     members = {Path(pkg["manifest_path"]).relative_to(root).as_posix() for pkg in packages.values()}
     _require(on_disk == members, f"Workspace manifest mismatch: {sorted(on_disk ^ members)}")
 
@@ -1527,7 +1532,7 @@ def main():
         for owner in ADAPTER_TREES:
             adapters.extend(["-p", owner])
         for target in (IRIS_APP_TREE_ARGS, IRIS_MEDIA_TREE_ARGS, [*adapters, *TREE_OPTIONS],
-                       ["--manifest-path", SDK_FIXTURE_MANIFEST]):
+                       *(["--manifest-path", path] for path in SDK_STANDALONE_MANIFESTS)):
             subprocess.run(["cargo", "tree", "--locked", *target], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         return
     os.environ["CARGO_NET_OFFLINE"] = "true"
@@ -1803,8 +1808,9 @@ def main():
             all(p["rust_version"] in allowed_msrv for p in pkgs.values()),
             "Workspace package rust-version must match the pinned toolchain",
         )
-        fixture_manifest = ROOT / SDK_FIXTURE_MANIFEST
-        if fixture_manifest.is_file():
+        for path in SDK_STANDALONE_MANIFESTS:
+            fixture_manifest = ROOT / path
+            _require(fixture_manifest.is_file(), f"Missing standalone SDK manifest {path}")
             with fixture_manifest.open("rb") as fh:
                 fixture_pkg = tomllib.load(fh).get("package", {})
             _require(

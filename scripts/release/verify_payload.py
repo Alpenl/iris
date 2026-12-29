@@ -130,6 +130,7 @@ def required_inputs(manifest: dict) -> set[str]:
     required = {
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
         "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+        "scripts/official_source.py",
         "scripts/iris-plugin.py", "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
         "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py", "scripts/iris_tasks.py",
         "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
@@ -152,6 +153,10 @@ def required_inputs(manifest: dict) -> set[str]:
         "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
         "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
         "tests/fixtures/sdk/0.0.3/plugin.json",
+        "crates/iris-plugin-sdk/examples/viewer/Cargo.toml", "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
+        "crates/iris-plugin-sdk/examples/viewer/src/lib.rs", "crates/iris-plugin-sdk/examples/viewer/plugin.json",
+        *("tests/fixtures/sdk/0.0.10/" + f for f in (
+            "plugin.json", "viewer_input.json", "viewer_read.json", "viewer_display.json", "bindings.rs", "bindings.d.ts")),
         *("tests/fixtures/sdk/0.0.9/" + f for f in (
             "plugin.json", "commands.json", "settled.json", "optional.json", "bindings.rs", "bindings.d.ts")),
         *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
@@ -178,6 +183,9 @@ def required_inputs(manifest: dict) -> set[str]:
         if member in manifest["workspace"]["members"]:
             required.update(f"{member}/{name}" for name in names)
     if "crates/iris-plugin-host" in manifest["workspace"]["members"]:
+        # Use the reviewed local inventory, never code found in an untrusted archive.
+        from official_source import required_paths
+        required.update(required_paths())
         # The installation and Pulley replays open the original archives by path.
         required.update(f"Resources/Plugins/{name}" for name in
                         ("index.json", "iris.guides.irisplugin", "iris.webdav.irisplugin"))

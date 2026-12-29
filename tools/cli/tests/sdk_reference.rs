@@ -20,7 +20,7 @@ fn sample(path: &str) -> Value {
 
 #[test]
 fn the_cli_accepts_the_frozen_and_current_minimums_without_wasm_or_upgrades() {
-    for version in ["0.0.3", "0.0.9"] {
+    for version in ["0.0.3", "0.0.9", "0.0.10"] {
         let dir = samples().join(version);
         let before = std::fs::read(dir.join("plugin.json")).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris-cli"));
@@ -36,6 +36,16 @@ fn the_cli_accepts_the_frozen_and_current_minimums_without_wasm_or_upgrades() {
         assert_eq!(report["scope"], "declarations_and_view_references");
         let manifest: Manifest = serde_json::from_slice(&before).unwrap();
         assert_eq!(manifest.api_version.as_deref(), Some(version));
+        if version == "0.0.10" {
+            assert!(manifest.supports_viewer());
+            assert_eq!(report["experimental"], true);
+            assert_eq!(report["viewer"]["experiment"], 1);
+            assert_eq!(report["grants"], json!([]));
+        } else {
+            assert!(!manifest.supports_viewer());
+            assert!(report.get("experimental").is_none());
+            assert!(report.get("viewer").is_none());
+        }
         assert_eq!(std::fs::read(dir.join("plugin.json")).unwrap(), before);
     }
 }

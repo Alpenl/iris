@@ -1,0 +1,9 @@
+{
+  "command": "viewer_result",
+  "request_id": "11",
+  "result": {
+    "kind": "read",
+    "offset": "6",
+    "len": 6
+  }
+}

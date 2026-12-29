@@ -31,6 +31,7 @@ pub(super) struct Panel {
     selected: Option<usize>,
     save: Option<save::Save>,
     reading: Option<Rc<ReadSource>>,
+    playlist: Option<media::Playlist>,
     playing: Option<LoadId>,
     archive: Option<archive::Browser>,
     notice: Option<&'static str>,
@@ -48,6 +49,7 @@ enum Action {
     Open,
     Viewers,
     Play,
+    ApprovePlaylist,
     CancelPlay,
     Stop,
     SaveAs,
@@ -111,6 +113,9 @@ impl Panel {
         } else if let Some(session) = &self.session {
             if self.reading.is_some() {
                 add(Action::CancelPlay);
+                if self.playlist.is_some() {
+                    add(Action::ApprovePlaylist);
+                }
             } else if self.loading.is_none() {
                 if let Some(save) = &self.save {
                     save.controls(&mut add);
@@ -118,15 +123,7 @@ impl Panel {
                     add(Action::Back);
                     add(Action::Open);
                     add(Action::Viewers);
-                    if session.rows().get(index).is_some_and(|item| {
-                        matches!(
-                            item.target,
-                            Target::File {
-                                size: Some(1..=media::MAX_BYTES),
-                                ..
-                            }
-                        )
-                    }) {
+                    if media::offered(session, index) {
                         add(Action::Play);
                     }
                     add(Action::Archive(archive::Action::Browse));
@@ -221,6 +218,7 @@ impl Desktop {
             save: None,
             archive: None,
             reading: None,
+            playlist: None,
             playing: self.source_playback.as_ref().map(|active| active.id),
             notice: None,
             controls: Rc::default(),
@@ -263,8 +261,8 @@ impl Desktop {
                 panel.archive_action(command, window, cx);
                 return;
             }
-            Action::Play => {
-                self.begin_source_media(window, cx);
+            Action::Play | Action::ApprovePlaylist => {
+                self.begin_source_media(action == Action::ApprovePlaylist, window, cx);
                 return;
             }
             Action::CancelPlay => panel.cancel_reading(),
@@ -364,7 +362,7 @@ impl Desktop {
                 };
                 match session.open(index) {
                     Ok(file) => {
-                        self.authorized_viewers(file.source, file.expires, window, cx);
+                        self.authorized_viewers(file.source, file.title, file.expires, window, cx);
                         return;
                     }
                     Err(error) => panel.notice = Some(message(error)),

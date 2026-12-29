@@ -9,6 +9,8 @@ pub mod source;
 pub mod stream;
 pub mod task;
 pub mod task_result;
+mod viewer;
+pub use viewer::{VIEWER_MAX_BYTES, VIEWER_MAX_READS, ViewerInput, ViewerResult, ViewerSpec};
 pub mod wire;
 pub use wire::{
     AspectMode, AudioChannelsMode, AudioEqPreset, AutoRuleValue, ComponentChange, ComponentFailure,

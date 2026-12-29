@@ -14,6 +14,7 @@ REBUILD_FILES = {
     "Cargo.toml",
     "rust-toolchain.toml",
     PLUGIN_BUILDER,
+    "scripts/official_source.py",
     "scripts/run-plugin-v2-ci.py",
     "scripts/run_evidence.py",
     "scripts/release/plugin_runtime.py",
@@ -133,7 +134,7 @@ WINDOW_FIXTURES = frozenset({
 def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
     if not paths:
         return full_rebuild("No changed files detected.")
-    rebuild_dirs = (".cargo/", "Resources/Plugins/", "contracts/", "sdk/", "plugins/bundled/",
+    rebuild_dirs = (".cargo/", "Resources/OfficialSource/", "Resources/Plugins/", "contracts/", "sdk/", "plugins/bundled/",
                     *(f"crates/{name}/" for name in crates))
     script = other = None
     for path in paths:

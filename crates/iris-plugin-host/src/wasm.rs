@@ -4,6 +4,8 @@
 mod guest;
 mod imports;
 mod memory;
+mod viewer;
+pub(crate) use viewer::ViewerWork;
 
 use crate::{
     grants::{Binding, Scope},
@@ -51,6 +53,7 @@ enum Mode {
     Control,
     PreviewNotifications,
     ComparePhotos,
+    Viewer,
 }
 
 /// At most one compiled image and control store. A preview never borrows
@@ -163,6 +166,33 @@ impl Executor {
         mode: Mode,
     ) -> Result<Vec<u8>, ErrorCode> {
         let input = request(package, job, event, mode)?;
+        self.prepare(package, trust, job)?;
+        let active = self.active.as_mut().ok_or(ErrorCode::Internal)?;
+        let gate = Gate::new(job.call(), &self.timer);
+        let mut guest = match active.control.take() {
+            Some((binding, mut guest))
+                if mode == Mode::Control && binding.same_grant(job.binding()) =>
+            {
+                guest.rearm(gate)?;
+                guest
+            }
+            _ => Guest::open(&self.timer.engine, &active.code, gate, mode)?,
+        };
+        let bytes = guest.invoke(&input)?;
+        self.check(package, trust, job)?;
+        let (reply, retain) = response(bytes, package, mode, job.capability())?;
+        if retain && let Some(active) = &mut self.active {
+            active.control = Some((job.binding().clone(), guest));
+        }
+        Ok(reply)
+    }
+
+    fn prepare(
+        &mut self,
+        package: &InstalledPackage,
+        trust: &impl ReleaseVerifier,
+        job: &Invocation,
+    ) -> Result<(), ErrorCode> {
         self.check(package, trust, job)?;
         let worker = job.call().worker();
         if self
@@ -197,24 +227,7 @@ impl Executor {
                 control: None,
             });
         }
-        let active = self.active.as_mut().ok_or(ErrorCode::Internal)?;
-        let gate = Gate::new(job.call(), &self.timer);
-        let mut guest = match active.control.take() {
-            Some((binding, mut guest))
-                if mode == Mode::Control && binding.same_grant(job.binding()) =>
-            {
-                guest.rearm(gate)?;
-                guest
-            }
-            _ => Guest::open(&self.timer.engine, &active.code, gate, mode)?,
-        };
-        let bytes = guest.invoke(&input)?;
-        self.check(package, trust, job)?;
-        let (reply, retain) = response(bytes, package, mode, job.capability())?;
-        if retain && let Some(active) = &mut self.active {
-            active.control = Some((job.binding().clone(), guest));
-        }
-        Ok(reply)
+        Ok(())
     }
 
     fn check(
@@ -261,12 +274,16 @@ fn request(
     {
         return Err(ErrorCode::Denied);
     }
+    window(job.scope(), event)
+}
+
+fn window(scope: Scope, event: HostEvent<()>) -> Result<Vec<u8>, ErrorCode> {
     let Scope::Normal {
         window,
         view,
         media,
         ..
-    } = job.scope()
+    } = scope
     else {
         return Err(ErrorCode::Denied);
     };

@@ -12,6 +12,12 @@
 
 [交付回读脚本](../scripts/release/redelivery.py)在本地比较已取得的两种语言的快照、固定摘要、支持清单和交付物。运行 `python3 -B scripts/release/redelivery.py --help` 查看必需参数。独立保管原始回执与公钥摘要。该脚本不访问线上服务。实际重取、验证安装和授权发布仍按 [M5-2c](ACCEPTANCE.md#m5-2c) 分别记录。
 
+### 复核随附包的冻结来源
+
+两个随附原包继续使用 `0.0.9` 的[输入清单](../Resources/OfficialSource/0.0.9/inputs.json)。[构建入口](../scripts/build-official-plugins.py)交给[来源核对工具](../scripts/official_source.py)，用逐项校验的历史文件和当前仍相同的输入重建隔离工作区，核对原锁、编译参数及供应依赖。当前宿主、候选 SDK 和示例另外编译。版本或内容漂移仍须单独处理，禁止把新构建的不同字节标成同一件原包。
+
+在工作树或冷还原源码运行 `python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins` 可离线核对原件。规范构建在完整检出的 Linux 环境中使用原固定容器并运行 `--container --verify-embedded`，其他平台核对该次独立产物。冷还原树不能直接运行容器编译，普通校验不能证明编译可复现。应同时保留同提交的规范构建结果和新版 SDK 兼容回放。旧站点的作者页只从冻结发行提交读取，禁止引用未发布的候选说明。
+
 ## 分支与渠道
 
 重写在 `codex/iris-next` 集中实现，保留 Git 历史和已发布标签。切换前该分支只生成隔离候选，原主线继续服务已有安装。确认全部必需证据后一次切换。正式发行前再次比对 `main` 的新增提交、已发布文件和真实插件目录，补验新增承诺及数据保护、授权、无障碍和更新问题。

@@ -93,6 +93,10 @@ pub enum HostEvent<T> {
     ContentAction {
         action: crate::content::ContentAction,
     },
+    /// Experimental. Delivered inside one Window, with a fresh read-only Blob.
+    ViewerInput {
+        input: super::ViewerInput,
+    },
     ComponentUse {
         use_id: Id,
         change: ComponentChange,
@@ -458,6 +462,11 @@ pub enum HostCommand {
         invocation_id: Id,
         outcome: crate::content::ContentOutcome,
         message: Option<String>,
+    },
+    /// The sole successful reply to the current viewer callback.
+    ViewerResult {
+        request_id: Id,
+        result: super::ViewerResult,
     },
     /// Only legal in the initiating component callback. Never queued as an action.
     ComponentResult {
@@ -917,6 +926,7 @@ impl HostCommand {
             Self::WriteTextArea { .. } | Self::ResolveTextAreaSubmit { .. } => {
                 grants.contains(&Capability::UiDockPanel) || grants.contains(&Capability::UiSidebar)
             }
+            Self::ViewerResult { .. } => grants.contains(&Capability::ReadSelectedResource),
             Self::ContentResult { .. } => {
                 grants.contains(&Capability::UiSidebar)
                     || grants.contains(&Capability::UiModal)
@@ -1074,6 +1084,7 @@ impl HostCommand {
             | Self::CollectionChanged { .. }
             | Self::CollectionError { .. }
             | Self::ContentResult { .. }
+            | Self::ViewerResult { .. }
             | Self::SetSidebar { .. }
             | Self::FocusSidebar { .. }
             | Self::SetStatuses { .. }

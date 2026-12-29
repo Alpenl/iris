@@ -26,9 +26,9 @@ fn move_among(indices: &[usize], at: Position, key: &str, shift: bool) -> Option
 }
 
 impl Desktop {
-    fn decode_owner(&self) -> Option<LoadId> {
+    pub(super) fn video_owner(&self, page: Page) -> Option<LoadId> {
         let panel = self.palette.as_ref()?;
-        if panel.page != Page::Decode
+        if panel.page != page
             || panel.nav.target.content != Content::Video
             || panel.prompt.is_some()
             || !panel.matches(self)
@@ -41,7 +41,7 @@ impl Desktop {
 
     fn decode_control(&self, choice: DecodeChoice) -> ControlState {
         self.decoding.control(
-            self.decode_owner(),
+            self.video_owner(Page::Decode),
             self.player.state(),
             choice,
             self.appearance,
@@ -71,7 +71,7 @@ impl Desktop {
             "This video only. Deinterlace shows the confirmed setting.",
         );
         let state = self.player.state();
-        if let Some(owner) = self.decode_owner()
+        if let Some(owner) = self.video_owner(Page::Decode)
             && self.decoding.show_decoder_in_tip(owner, state)
         {
             return format!("{} · {note}", video::actual(state, a));
@@ -79,12 +79,15 @@ impl Desktop {
         note.into()
     }
 
-    pub(super) fn decode_status(&self, panel: &Palette) -> Option<&'static str> {
+    pub(super) fn video_status(&self, panel: &Palette) -> Option<&'static str> {
+        if panel.page == Page::Color {
+            return self.colors.status(self.color_target(), self.appearance);
+        }
         if panel.page != Page::Decode {
             return None;
         }
         let a = self.appearance;
-        Some(match self.decode_owner() {
+        Some(match self.video_owner(Page::Decode) {
             Some(owner) => self.decoding.status(owner, self.player.state(), a),
             None => a.label(
                 "请在视频播放或暂停时调整。",
@@ -96,6 +99,7 @@ impl Desktop {
     fn row_enabled(&self, item: Item) -> bool {
         match item {
             Item::Decode(choice) => self.decode_control(choice).enabled(),
+            Item::Color(choice) => self.color_control(choice).enabled(),
             _ => true,
         }
     }
@@ -114,7 +118,7 @@ impl Desktop {
         key: &str,
         shift: bool,
     ) -> Option<Position> {
-        if panel.page != Page::Decode {
+        if !matches!(panel.page, Page::Decode | Page::Color) {
             return navigate(at, panel.rows.len(), key, shift);
         }
         let enabled: Vec<_> = panel
@@ -139,7 +143,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(owner) = self.decode_owner() else {
+        let Some(owner) = self.video_owner(Page::Decode) else {
             return;
         };
         if !self.permits_decode(choice.action()) {
@@ -148,18 +152,24 @@ impl Desktop {
         self.perform(choice.action(), cx);
         if !self.decoding.pending(owner) {
             self.decoding.not_queued(owner);
-        } else if let Some(panel) = self.palette.as_mut()
-            && let Some(row) = panel.rows.iter().find(|r| r.focus.is_focused(window))
-        {
-            // Busy rows have no GPUI focus target. The original handle is
-            // meaningful only while this exact list remains mounted.
-            panel.decode_resume = Some(row.focus.clone());
-            window.focus(&panel.back, cx);
+        } else {
+            self.wait_for_video(window, cx);
         }
         cx.notify();
     }
 
-    pub(in crate::ui) fn observe_decoding(
+    pub(super) fn wait_for_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.palette.as_mut()
+            && let Some(row) = panel.rows.iter().find(|r| r.focus.is_focused(window))
+        {
+            // Busy rows have no GPUI focus target. The original handle is
+            // meaningful only while this exact list remains mounted.
+            panel.video_resume = Some(row.focus.clone());
+            window.focus(&panel.back, cx);
+        }
+    }
+
+    pub(in crate::ui) fn observe_video_controls(
         &mut self,
         owner: LoadId,
         receipts: &[Receipt],
@@ -167,22 +177,28 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.decoding.observe(owner, self.player.state(), receipts);
-        let Some(panel) = self.palette.as_mut().filter(|p| p.page == Page::Decode) else {
+        self.colors.observe(owner, self.player.state(), receipts);
+        let Some(panel) = self.palette.as_mut() else {
             return;
         };
+        let pending = match panel.page {
+            Page::Decode => self.decoding.pending(owner),
+            Page::Color => self.colors.pending(owner),
+            _ => return,
+        };
         if !panel.back.is_focused(window) {
-            panel.decode_resume = None;
+            panel.video_resume = None;
         }
-        if self.decoding.pending(owner) {
+        if pending {
             return;
         }
-        let resume = panel.decode_resume.take();
-        if let Some(focus) = self.decode_focus(window, resume) {
+        let resume = panel.video_resume.take();
+        if let Some(focus) = self.video_focus(window, resume) {
             window.focus(&focus, cx);
         }
     }
 
-    fn decode_focus(&self, window: &Window, resume: Option<FocusHandle>) -> Option<FocusHandle> {
+    fn video_focus(&self, window: &Window, resume: Option<FocusHandle>) -> Option<FocusHandle> {
         let panel = self.palette.as_ref()?;
         for row in &panel.rows {
             if row.focus.is_focused(window) && !self.row_enabled(row.result.item) {

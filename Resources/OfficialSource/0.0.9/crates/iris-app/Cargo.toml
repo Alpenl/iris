@@ -1,0 +1,20 @@
+[package]
+name = "iris-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+iris-base = { path = "../iris-base" }
+url.workspace = true
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+iris-core = { path = "../iris-core" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

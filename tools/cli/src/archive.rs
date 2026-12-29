@@ -6,7 +6,6 @@ use crate::{
     Diagnostic, MANIFEST, PLUGIN_API_VERSION,
     author::Source,
     input::{self, InputError, Template},
-    json as wire_json,
     package::{self, Display, Files},
     starter,
 };
@@ -252,14 +251,13 @@ fn verify(
         ));
     }
     let files = decode(data)?;
-    package::inspect_archive(&files, display)?;
-    let wire = wire_json::parse(MANIFEST, &files[MANIFEST])?;
+    let wire = package::inspect_archive(&files, display)?;
     let wasm_check = if files.contains_key("plugin.wasm") {
         "header_only"
     } else {
         "no_entry"
     };
-    let report = json!({
+    let mut report = json!({
         "ok":true, "scope":"local_v2_archive", "api_version":PLUGIN_API_VERSION,
         "id":wire["id"], "version":wire["version"], "minimum_api":wire["api_version"],
         "wasm_check":wasm_check,
@@ -268,6 +266,7 @@ fn verify(
         "verification":"UNVERIFIED", "publishable":false, "signed":false,
         "runtime_executed":false, "grants":[], "diagnostics":[]
     });
+    package::mark_viewer(&mut report, &wire);
     Ok(Checked { wire, report })
 }
 
@@ -335,8 +334,7 @@ pub(super) fn pack(path: &Path, out: &Path) -> Result<Value, Diagnostic> {
     let mut inventory = Inventory::default();
     inventory.collect(&source.root, "")?;
     let mut files = inventory.finish()?;
-    package::inspect_archive(&files, None)?;
-    let mut manifest = wire_json::parse(MANIFEST, &files[MANIFEST])?;
+    let mut manifest = package::inspect_archive(&files, None)?;
     let version = manifest["version"].as_str().and_then(ApiVersion::parse);
     let Some(
         version @ ApiVersion {
@@ -366,4 +364,41 @@ pub(super) fn pack(path: &Path, out: &Path) -> Result<Value, Diagnostic> {
     result["scope"] = json!("local_v2_pack");
     result["archive"] = json!(filename);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exact_digest_cannot_authorize_a_malformed_viewer_manifest() {
+        // Build the container directly, bypassing pack's source checks.
+        let valid = json!({
+            "id":"demo.reader","name":"Reader","version":"0.0.1",
+            "protocol":2,"abi":2,"api_version":"0.0.10","entry":"plugin.wasm",
+            "permissions":["read_selected_resource"],"viewer":{"experiment":1,"extensions":["txt"]}
+        });
+        for (field, value) in [
+            ("api_version", json!("0.0.9")),
+            ("permissions", json!([])),
+            ("viewer", json!({"experiment":1,"extensions":[".txt"]})),
+            (
+                "viewer",
+                json!({"experiment":1,"extensions":["txt"],"unknown":[]}),
+            ),
+            ("viewer", Value::Null),
+        ] {
+            let mut wire = valid.clone();
+            wire[field] = value;
+            let bytes = encode(&Files::from([
+                (MANIFEST.to_owned(), serde_json::to_vec(&wire).unwrap()),
+                ("plugin.wasm".to_owned(), b"\0asm\x01\0\0\0".to_vec()),
+            ]))
+            .unwrap();
+            let Err(issue) = verify(&bytes, Some(&sha256(&bytes)), None) else {
+                panic!("invalid viewer accepted for {field}");
+            };
+            assert_eq!(issue.field, field);
+        }
+    }
 }

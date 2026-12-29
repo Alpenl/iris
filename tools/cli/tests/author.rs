@@ -1,6 +1,6 @@
 //! Exercise the distributable binary in fresh directories, without a checkout,
 //! network access, a PATH lookup or a JS tool installation.
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
@@ -40,6 +40,75 @@ impl Drop for Project {
 }
 
 #[test]
+fn experimental_viewer_round_trip_is_static_and_bound_to_the_reviewed_bytes() {
+    let project = Project::new();
+    let dir = project.0.join("reader");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("plugin.json");
+    let mut manifest = json!({
+        "id":"demo.reader","name":"Reader","version":"0.0.1",
+        "api_version":"0.0.10","protocol":2,"abi":2,"entry":"plugin.wasm",
+        "permissions":["read_selected_resource"],
+        "viewer":{"experiment":1,"extensions":[],"magic_hex":"0001"}
+    });
+    let original = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(&file, &original).unwrap();
+    let inspect = |report: &Value| {
+        assert_eq!(report["experimental"], true);
+        assert_eq!(report["viewer"], manifest["viewer"]);
+        assert_eq!(report["minimum_api"], "0.0.10");
+        assert_eq!(report["permissions"], json!(["read_selected_resource"]));
+        assert_eq!(report["verification"], "UNVERIFIED");
+        assert_eq!(report["runtime_executed"], false);
+        assert_eq!(report["publishable"], false);
+        assert_eq!(report["grants"], json!([]));
+    };
+    inspect(&project.run(&["lint", "reader"], 0));
+    assert_eq!(
+        project.run(&["check", "reader"], 1)["diagnostics"][0]["field"],
+        "entry"
+    );
+    fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    inspect(&project.run(&["check", "reader/plugin.json"], 0));
+    assert_eq!(
+        project.run(&["dev", "reader"], 1)["diagnostics"][0]["field"],
+        "entry"
+    );
+    let packed = project.run(&["pack", "--out", "out", "reader"], 0);
+    inspect(&packed);
+    assert_eq!(packed["wasm_check"], "header_only");
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let hash = packed["sha256"].as_str().unwrap();
+    let name = "out/demo.reader-v0.0.1.irisplugin";
+    let checked = project.run(&["check", "--sha256", hash, name], 0);
+    inspect(&checked);
+    assert_eq!(checked["digest_matched"], true);
+    let rejected = project.run(
+        &["test", "--expect-position", "5", "--sha256", hash, name],
+        1,
+    );
+    assert_eq!(rejected["diagnostics"][0]["field"], "entry");
+    // Another valid selector under the same identity must change the digest.
+    manifest["viewer"] = json!({"experiment":1,"extensions":["sample"],"magic_hex":null});
+    fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let changed = project.run(&["pack", "--out", "changed", "reader"], 0);
+    assert_ne!(changed["sha256"], hash);
+    manifest["permissions"] = json!(["read_state"]);
+    fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let denied = project.run(&["pack", "--out", "invalid", "reader"], 1);
+    assert_eq!(denied["diagnostics"][0]["field"], "permissions");
+    assert!(!project.0.join("invalid").exists());
+    fs::remove_dir_all(&dir).unwrap();
+    let replacement = "changed/demo.reader-v0.0.1.irisplugin";
+    let problem = project.run(&["check", "--sha256", hash, replacement], 1);
+    assert_eq!(problem["diagnostics"][0]["field"], "sha256");
+    assert_eq!(
+        project.run(&["check", replacement], 0)["viewer"],
+        manifest["viewer"]
+    );
+}
+
+#[test]
 fn offline_pack_is_reproducible_and_scenarios_follow_the_selected_archive() {
     let project = Project::new();
     project.run(&["create", "--template", "config", "review"], 0);
@@ -47,6 +116,9 @@ fn offline_pack_is_reproducible_and_scenarios_follow_the_selected_archive() {
     let raw = fs::read(&source).unwrap();
     fs::write(project.0.join("review/unrelated.txt"), b"private").unwrap();
     let first = project.run(&["pack", "--out", "out", "review"], 0);
+    assert_eq!(first["minimum_api"], "0.0.9");
+    assert!(first.get("viewer").is_none());
+    assert!(first.get("experimental").is_none());
     assert_eq!(first["verification"], "UNVERIFIED");
     assert_eq!(first["publishable"], false);
     assert_eq!(first["signed"], false);

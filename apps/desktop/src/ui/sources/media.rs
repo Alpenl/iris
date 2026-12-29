@@ -2,6 +2,7 @@
 //! queue or the library. Only a verified private stage reaches Playback.
 mod format;
 mod input;
+mod playlist;
 #[cfg(test)]
 mod tests;
 
@@ -10,12 +11,16 @@ use futures::{FutureExt, channel::oneshot};
 use gpui::{Context, Task, Window};
 pub(in crate::ui::sources) use input::MAX_BYTES;
 pub(in crate::ui) use input::SourceRoot;
-use input::{Failure, Input, prepare};
+use input::{Failure, Input, Scratch, prepare, prepare_vod};
 use iris_app::{
     LoadId, Phase,
-    resources::{ReadError, ReadPurpose, ReadSource},
+    resources::{
+        ReadError, ReadHandle, ReadPurpose, ReadSource,
+        hls::{Plan, Vod},
+    },
 };
 use iris_base::{fs_util::new_file::PendingFile, rt::CancelCallbackRegistration};
+pub(super) use playlist::{Playlist, offered};
 use std::{rc::Rc, time::Instant};
 
 pub(in crate::ui) struct Playing {
@@ -46,8 +51,35 @@ fn withdrawal(
     Ok((registration, withdrawn))
 }
 
+enum Job {
+    File(ReadHandle),
+    Manifest(ReadHandle),
+    Segments(Box<Vod>),
+}
+
+enum Prepared {
+    Input(Box<Input>),
+    Manifest(Plan),
+}
+
+impl Job {
+    fn run(self, root: Scratch) -> Result<Prepared, Failure> {
+        let input = match self {
+            Self::File(file) => prepare(root, file)?,
+            Self::Manifest(file) => {
+                return Plan::open(file)
+                    .map(Prepared::Manifest)
+                    .map_err(Failure::hls);
+            }
+            Self::Segments(vod) => prepare_vod(root, vod)?,
+        };
+        Ok(Prepared::Input(Box::new(input)))
+    }
+}
+
 impl Panel {
     pub(super) fn cancel_reading(&mut self) {
+        self.playlist = None;
         if let Some(source) = self.reading.take() {
             source.revoke_all();
             self.loading = None;
@@ -56,7 +88,12 @@ impl Panel {
 }
 
 impl Desktop {
-    pub(super) fn begin_source_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_source_media(
+        &mut self,
+        approve_segments: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let profile = self.source_profile();
         let Some(panel) = &mut self.sources else {
             return;
@@ -73,24 +110,49 @@ impl Desktop {
             cx.notify();
             return;
         };
-        let file = match session.open(index) {
-            Ok(file) if (1..=MAX_BYTES).contains(&file.size) => file,
-            Ok(_) => {
-                panel.notice = Some("临时点播仅支持不超过 32 MiB 的文件。");
-                cx.notify();
+        let (source, job) = if approve_segments {
+            let (Some(playlist), Some(source)) = (panel.playlist.take(), panel.reading.clone())
+            else {
+                return;
+            };
+            let result = if self.inputs.current(playlist.revision) {
+                playlist.approve(session, index, &source)
+            } else {
+                Err(Failure::Read(ReadError::Revoked))
+            };
+            match result {
+                Ok(vod) => (source, Job::Segments(Box::new(vod))),
+                Err(error) => {
+                    panel.cancel_reading();
+                    panel.notice = Some(error.message());
+                    panel.mount(window, cx);
+                    return;
+                }
+            }
+        } else {
+            if panel.reading.is_some() || !offered(session, index) {
                 return;
             }
-            Err(error) => {
-                panel.notice = Some(message(error));
+            let file = match session.open(index) {
+                Ok(file) => file,
+                Err(error) => {
+                    panel.notice = Some(message(error));
+                    cx.notify();
+                    return;
+                }
+            };
+            let source = Rc::new(file.source);
+            let Ok(grant) = source.grant(ReadPurpose::Open, 0..file.size, file.expires) else {
+                panel.notice = Some("文件的点播授权已失效，请重新选择。");
                 cx.notify();
                 return;
-            }
-        };
-        let source = Rc::new(file.source);
-        let Ok(grant) = source.grant(ReadPurpose::Open, 0..file.size, file.expires) else {
-            panel.notice = Some("文件的点播授权已失效，请重新选择。");
-            cx.notify();
-            return;
+            };
+            let job = if playlist::manifest(session, index) {
+                Job::Manifest(grant)
+            } else {
+                Job::File(grant)
+            };
+            (source, job)
         };
         let revision = self.inputs.request();
         // Cancelling a foreground task cannot interrupt a blocking read in
@@ -99,7 +161,7 @@ impl Desktop {
         let (owner, drained) = oneshot::channel::<()>();
         let work = cx
             .background_executor()
-            .spawn(async move { (prepare(root, grant), owner) });
+            .spawn(async move { (job.run(root), owner) });
         let earlier = self.retiring.take();
         self.retiring = Some(
             cx.spawn(async move |_, _| {
@@ -126,7 +188,7 @@ impl Desktop {
         &mut self,
         source: Rc<ReadSource>,
         revision: u64,
-        result: Result<Input, Failure>,
+        result: Result<Prepared, Failure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -154,23 +216,40 @@ impl Desktop {
             panel.mount(window, cx);
             return;
         };
+        let Some(session) = panel.session.as_ref() else {
+            return;
+        };
+        let identity = source.identity();
+        if identity.profile != profile.0 || identity.source != session.id() {
+            panel.disconnect();
+            panel.notice = Some("原点播会话已结束，请重新选择。");
+            panel.mount(window, cx);
+            return;
+        }
         let input = match result {
-            Ok(input) => input,
+            Ok(Prepared::Input(input)) => *input,
+            Ok(Prepared::Manifest(plan)) => {
+                let Some(row) = panel.selected else {
+                    return;
+                };
+                match Playlist::review(session, row, plan, revision) {
+                    Ok(playlist) => {
+                        panel.playlist = Some(playlist);
+                        panel.reading = Some(source);
+                    }
+                    Err(error) => panel.notice = Some(error.message()),
+                }
+                panel.mount(window, cx);
+                return;
+            }
             Err(error) => {
                 panel.notice = Some(error.message());
                 panel.mount(window, cx);
                 return;
             }
         };
-        let Some(session) = panel.session.as_ref() else {
-            return;
-        };
-        let identity = input.grant.identity();
-        let Some((revoke, withdrawn)) = withdrawal(&source).ok().filter(|_| {
-            identity.profile == profile.0
-                && identity.source == session.id()
-                && input.check().is_ok()
-        }) else {
+        let Some((revoke, withdrawn)) = withdrawal(&source).ok().filter(|_| input.check().is_ok())
+        else {
             panel.notice = Some("点播授权或临时文件已更改，已停止。");
             panel.mount(window, cx);
             return;

@@ -1,0 +1,114 @@
+//! Compiled inside catalog so that the runner and session list stay private.
+use super::{Lease, PluginCenter};
+use iris_app::resources::ReadError;
+use iris_plugin_host::{
+    Capability,
+    catalog::viewers::{Input, Offer},
+    grants::Scope,
+    install::ReleaseVerifier,
+    runner::{Pending, Ready, ViewerRequest, ViewerResult},
+};
+use std::time::{Instant, SystemTime};
+
+const DENIED: &str = "本次文件授权或安装记录已失效。请返回来源重新选择。";
+const FAILED: &str = "查看器未能打开此项。请检查所选格式和读取权限，或返回原列表。";
+
+impl PluginCenter {
+    /// A mounted input keeps this view across page turns. Reserve from the
+    /// same sequence as other activations, without publishing any session.
+    pub(in crate::ui::plugins) fn reserve_viewer(&mut self, profile: (u64, u64)) -> Option<u64> {
+        self.scan_request(profile)?;
+        self.next_view = self.next_view.checked_add(1)?;
+        Some(self.next_view)
+    }
+
+    pub(in crate::ui::plugins) fn start_viewer<F>(
+        &mut self,
+        profile: (u64, u64),
+        offer: &Offer,
+        input: &Input,
+        extension: Option<String>,
+        locator: Option<String>,
+        read: F,
+    ) -> Result<(Lease, Pending), &'static str>
+    where
+        F: FnMut(u64, usize) -> Result<Vec<u8>, ReadError> + Send + 'static,
+    {
+        let installation = self.installation(profile, offer.owner()).ok_or(DENIED)?;
+        if !matches!(input.scope(), Scope::Normal { profile: id, view, .. }
+                if id == profile.0 && view != 0 && view <= self.next_view)
+            || offer.capability() != Capability::ReadSelectedResource
+            || offer.viewer().is_none()
+            || !offer.current(&self.index, &installation.1, input)
+            || self.inspect(|_, _| ()).is_none()
+        {
+            return Err(DENIED);
+        }
+        // A release can expire before the selected resource. Bound this
+        // decision and the rendered result by the shorter lifetime.
+        let (_, selected, trust) = &installation;
+        let now = Instant::now();
+        let lifetime = trust
+            .verify(selected.id(), selected.version())
+            .map_err(|_| DENIED)?
+            .valid_until
+            .duration_since(SystemTime::now())
+            .map_err(|_| DENIED)?;
+        let expires = now + lifetime.min(input.expires().saturating_duration_since(now));
+        // Never reuse a previous page's grant, even for the same locator.
+        let (lease, mut session) = Lease::issue(
+            &self.index,
+            offer.owner(),
+            input.scope(),
+            expires,
+            [offer.access()],
+        )?;
+        let binding = session
+            .bind(&self.index, offer.access())
+            .map_err(|_| DENIED)?;
+        let pending = self
+            .runner
+            .submit_viewer(
+                &self.index,
+                &mut session,
+                installation,
+                ViewerRequest {
+                    offer,
+                    input,
+                    binding: &binding,
+                    extension,
+                    locator,
+                    read,
+                },
+            )
+            .map_err(|_| FAILED)?;
+        self.edit(|_, sessions| sessions.push(session))
+            .ok_or(DENIED)?;
+        Ok((lease, pending))
+    }
+
+    pub(in crate::ui::plugins) fn finish_viewer(
+        &mut self,
+        profile: (u64, u64),
+        lease: &Lease,
+        offer: &Offer,
+        input: &Input,
+        ready: Ready,
+    ) -> Result<ViewerResult, &'static str> {
+        let (_, selected, _) = self.installation(profile, &lease.owner).ok_or(DENIED)?;
+        if offer.owner() != &lease.owner
+            || lease.scope != input.scope()
+            || !offer.current(&self.index, &selected, input)
+        {
+            return Err(DENIED);
+        }
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| lease.matches(&self.index, s))
+            .ok_or(DENIED)?;
+        ready
+            .finish_viewer(&self.index, session, &selected, offer, input)
+            .map_err(|_| FAILED)
+    }
+}

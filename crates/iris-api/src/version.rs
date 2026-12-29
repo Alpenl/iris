@@ -190,6 +190,21 @@ mod tests {
     }
 
     #[test]
+    fn viewer_patch_extends_the_published_wire_in_release_order() {
+        for older in ["0.0.3", "0.1.0", "0.1.8", "0.0.9"] {
+            assert!(check_api_compatibility(Some(older), "0.0.10").is_compatible());
+            assert!(matches!(
+                check_api_compatibility(Some("0.0.10"), older),
+                ApiCompatibility::HostTooOld { .. }
+            ));
+        }
+        for unpublished in ["0.0.4", "0.0.8", "0.1.9", "0.0.11"] {
+            assert!(!check_api_compatibility(Some(unpublished), "0.0.10").is_compatible());
+        }
+        assert!(check_api_compatibility(Some("0.0.10"), "0.0.10").is_compatible());
+    }
+
+    #[test]
     fn compatibility_respects_contract_boundaries() {
         assert!(!check_api_compatibility(Some("0.0.4"), "0.1.0").is_compatible());
         for host in ["0.0.3", "0.1.0", "0.1.8"] {
@@ -206,7 +221,7 @@ mod tests {
             ApiCompatibility::InvalidApiVersion { raw: "bad".into() }
         );
 
-        // 0.0.x: exact match required.
+        // Before the shared contract, 0.0.x required an exact match.
         assert!(check_api_compatibility(Some("0.0.1"), "0.0.1").is_compatible());
         assert_eq!(
             check_api_compatibility(Some("0.0.1"), "0.0.2"),

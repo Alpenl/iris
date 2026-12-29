@@ -167,6 +167,10 @@ class RebuildTests(unittest.TestCase):
                          "crates/iris-plugin-host/src/wasm.rs", "crates/iris-plugin-host/src/wasm/guest.rs",
                          "crates/iris-plugin-host/src/wasm/imports.rs", "crates/iris-plugin-host/src/wasm/memory.rs",
                          "crates/iris-plugin-host/src/wasm/tests.rs", "crates/iris-plugin-host/tests/wasm.rs",
+                         "scripts/official_source.py", "Resources/OfficialSource/0.0.9/inputs.json",
+                         "Resources/OfficialSource/0.0.9/scripts/build-official-plugins.py",
+                         "Resources/OfficialSource/0.0.9/Cargo.lock", "Resources/OfficialSource/0.0.9/apps/desktop/Cargo.toml",
+                         "Resources/OfficialSource/0.0.9/crates/iris-api/src/lib.rs", "crates/iris-plugin-webdav/src/lib.rs",
                          "Resources/Plugins/index.json", "Resources/Plugins/iris.guides.irisplugin",
                          "Resources/Plugins/iris.webdav.irisplugin", "Resources/Fonts/SpaceGrotesk-OFL.txt",
                          "Resources/Fonts/IBMPlexMono-OFL.txt", "Resources/Fonts/IBMPlexMono-Regular.ttf",
@@ -500,6 +504,8 @@ class VerifyPayload(unittest.TestCase):
             "replay.rs", "reviewed.sha256", "0.0.3/plugin.json", "0.0.9/plugin.json",
             "0.0.9/commands.json", "0.0.9/optional.json", "0.0.9/settled.json",
             "0.0.9/bindings.rs", "0.0.9/bindings.d.ts",
+            "0.0.10/plugin.json", "0.0.10/viewer_input.json", "0.0.10/viewer_read.json",
+            "0.0.10/viewer_display.json", "0.0.10/bindings.rs", "0.0.10/bindings.d.ts",
         })
 
     def test_desktop_rebuild_requires_locked_patch_inputs_and_attribution(self):
@@ -548,6 +554,7 @@ class VerifyPayload(unittest.TestCase):
         inputs = {
             "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
             "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
+            "scripts/official_source.py",
             "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
             "scripts/release/redelivery.py", "scripts/release/publish_release.py",
             "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
@@ -567,6 +574,10 @@ class VerifyPayload(unittest.TestCase):
             "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/command.js",
             "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
             "tests/fixtures/sdk/0.0.3/plugin.json",
+            "crates/iris-plugin-sdk/examples/viewer/Cargo.toml", "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
+            "crates/iris-plugin-sdk/examples/viewer/src/lib.rs", "crates/iris-plugin-sdk/examples/viewer/plugin.json",
+            *("tests/fixtures/sdk/0.0.10/" + f for f in (
+                "plugin.json", "viewer_input.json", "viewer_read.json", "viewer_display.json", "bindings.rs", "bindings.d.ts")),
             *("tests/fixtures/sdk/0.0.9/" + f for f in (
                 "plugin.json", "commands.json", "settled.json", "optional.json", "bindings.rs", "bindings.d.ts")),
             *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),

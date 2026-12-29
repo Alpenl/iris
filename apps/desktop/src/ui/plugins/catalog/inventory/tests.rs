@@ -4,6 +4,29 @@ use iris_plugin_host::Capability;
 use std::fs;
 
 #[test]
+fn retirement_drops_every_matching_session_but_not_a_peer_with_the_same_plugin_id() {
+    use iris_plugin_host::grants::Scope;
+    let mut center = PluginCenter::for_profile(ProfileMode::Normal);
+    let mut peer = PluginCenter::for_profile(ProfileMode::Normal);
+    let manifest =
+        include_bytes!("../../../../../../../examples/plugins/content-reader/plugin.json");
+    let owner = center.index.register(manifest).unwrap();
+    let other = peer.index.register(manifest).unwrap();
+    let mut sessions = vec![
+        super::super::Session::enabled(owner.clone(), Scope::normal(1, 1, 1, 1)),
+        super::super::Session::enabled(other.clone(), Scope::normal(2, 1, 1, 1)),
+        super::super::Session::enabled(owner.clone(), Scope::normal(1, 2, 1, 1)),
+    ];
+    sessions[2].disable();
+    let survivor = sessions[1].identity();
+    retire(&mut center.index, &mut sessions, &owner);
+    assert!(center.index.get(&owner).is_none());
+    assert_eq!(sessions.len(), 1);
+    assert!(survivor.belongs_to(&sessions[0]) && sessions[0].is_enabled(&other));
+    assert!(peer.index.get(&other).is_some());
+}
+
+#[test]
 fn an_untrusted_listing_cannot_disable_or_revoke_a_registered_plugin_with_its_id() {
     let mut center = PluginCenter::for_profile(ProfileMode::Normal);
     let owner = center
