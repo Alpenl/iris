@@ -33,7 +33,7 @@ use super::super::{SearchQuery, WindowShell};
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{ThemeFonts, ThemeTokens};
-use crate::ui::dialogs::confirm::DestructiveAction;
+use crate::ui::state::confirm::DestructiveAction;
 
 pub(in crate::ui) fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocale) -> &'static str {
     s_ws::shortcut_scope_label(loc, entry.scope_mask(), entry.context.contains("Viewport"))

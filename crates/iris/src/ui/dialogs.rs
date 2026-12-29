@@ -1,6 +1,6 @@
 //! Built-in input and confirmation dialogs, plus Tab cycling across modal fields.
 
-pub(super) mod confirm;
+mod confirm;
 
 use std::path::Path;
 use std::rc::Rc;
@@ -167,14 +167,10 @@ impl WindowShell {
 
     fn dismiss_builtin_dialog_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlays.close_dialog(&mut self.text_inputs) {
-            self.after_builtin_dialog_closed(window, cx);
+            self.reconcile_input_focus(window, cx);
+            self.touch_dock_if_visible(cx);
+            self.notify_ui(cx);
         }
-    }
-
-    fn after_builtin_dialog_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reconcile_input_focus(window, cx);
-        self.touch_dock_if_visible(cx);
-        self.notify_ui(cx);
     }
 
     pub(super) fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

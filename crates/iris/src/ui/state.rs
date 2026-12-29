@@ -21,7 +21,8 @@ use iris_core::player::{
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
-use super::dialogs::confirm::{Confirmation, DestructiveAction, UninstallTarget};
+pub(super) mod confirm;
+use self::confirm::{Confirmation, DestructiveAction, UninstallTarget};
 use super::kit::text_buffer::TextInputBuffers;
 
 pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> FitWindowRect {

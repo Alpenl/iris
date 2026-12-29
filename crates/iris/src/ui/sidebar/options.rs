@@ -1,7 +1,7 @@
 //! Page actions are shared by docked, floating and detached Files panels.
 use super::menu::{self, Menu, item};
-use crate::ui::dialogs::confirm::DestructiveAction;
 use crate::ui::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
+use crate::ui::state::confirm::DestructiveAction;
 use crate::ui::{
     WindowShell,
     kit::{Button, ellipsis_text, hstack, stable_element_id, text_label, tip, vstack},

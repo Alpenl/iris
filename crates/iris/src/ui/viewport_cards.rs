@@ -18,10 +18,10 @@ use iris_core::store::Annotations;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
-use super::dialogs::confirm::HistoryOrigin;
 use super::kit::{bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip};
 use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::BrowsePage;
+use super::state::confirm::HistoryOrigin;
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};

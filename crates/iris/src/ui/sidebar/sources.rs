@@ -19,12 +19,12 @@ use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
 use super::super::context_menu::ContextTarget;
-use super::super::dialogs::confirm::HistoryOrigin;
 use super::super::kit::list_row::{media_row_id, middle_ellipsis_title};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, ellipsis_text, hbetween, hstack, icon, section_label,
     stable_element_id, stable_ui_hash, text_label, tip, vstack,
 };
+use super::super::state::confirm::HistoryOrigin;
 use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;

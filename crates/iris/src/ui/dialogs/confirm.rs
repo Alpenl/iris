@@ -1,12 +1,19 @@
 //! Host confirmations. Only an explicit response from the rendered session
 //! may commit. Escape, a stale button and ordinary form submission never do.
-use std::{fmt, rc::Rc};
+use std::{cell::Cell, rc::Rc};
+
+use futures::channel::oneshot;
 
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window,
     prelude::FluentBuilder, px,
 };
-use iris_core::{keymap::Keymap, locale::UiLocale, media_uri::MediaUri, preset::WorkspacePreset};
+use iris_core::{
+    backup::{BackupError, BackupSelection},
+    keymap::Keymap,
+    locale::UiLocale,
+    preset::WorkspacePreset,
+};
 use iris_plugin_host::SafeModePluginRecord;
 
 use super::DialogCx;
@@ -15,57 +22,17 @@ use crate::ui::{
     kit::{
         form::{setting_row, toggle},
         modal::ModalCallback,
-        text_buffer::TextInputBuffers,
         text_label, vstack,
     },
-    overlays::OverlayState,
-    settings::{BackupRestore, dependency_warnings},
+    settings::dependency_warnings,
     state::{
-        ActiveOverlayLayer, BrowsePage, BuiltinDialog, GeneralView, PluginInstallTarget,
-        SettingsTab,
+        ActiveOverlayLayer, BrowsePage, BuiltinDialog, GeneralView, SettingsTab,
+        confirm::{Confirmation, DestructiveAction, HistoryOrigin, UninstallTarget},
     },
-    strings::settings::{self as s, workspace as ws},
+    strings::settings::{self as s, backup as s_bk, workspace as ws},
     views::model_listener,
+    window_manager::{ProfileRequest, WindowManager},
 };
-
-/// Each opening owns a new allocation. Keep that allocation alive in the
-/// listener, even when a replacement has exactly the same contents. Payloads
-/// can include private history or backup bytes, so never format them for logs.
-pub(crate) struct Confirmation<T>(Rc<T>);
-
-impl<T> Confirmation<T> {
-    pub(super) fn identity(&self) -> *const T {
-        Rc::as_ptr(&self.0)
-    }
-}
-
-impl<T> Clone for Confirmation<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<T> PartialEq for Confirmation<T> {
-    fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl<T> Eq for Confirmation<T> {}
-
-impl<T> fmt::Debug for Confirmation<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Confirmation")
-    }
-}
-
-/// Remember the privacy interval seen by the trigger, including while
-/// a detached Files panel hands the request to its player window.
-pub(crate) enum HistoryOrigin {
-    Home(u64),
-    Sidebar(u64),
-    Settings(u64),
-}
 
 impl HistoryOrigin {
     fn current(&self, shell: &WindowShell) -> bool {
@@ -84,27 +51,6 @@ impl HistoryOrigin {
             }
         }
     }
-}
-
-pub(crate) enum DestructiveAction {
-    ClearRecent {
-        origin: HistoryOrigin,
-        recent: Vec<MediaUri>,
-    },
-    ClearProgress(HistoryOrigin),
-    ClearDiagnostics(PluginInstallTarget),
-    PruneMissing(HistoryOrigin),
-    DeletePreset(Box<WorkspacePreset>),
-    ResetShortcuts(Keymap),
-    RestoreBackup(BackupRestore),
-}
-
-pub(crate) enum UninstallTarget {
-    Installed {
-        installation: PluginInstallTarget,
-        name: String,
-    },
-    SafeMode(SafeModePluginRecord),
 }
 
 impl UninstallTarget {
@@ -126,23 +72,23 @@ impl UninstallTarget {
             }
         }
     }
-}
 
-pub(in crate::ui) fn safe_mode_removable(expected: &SafeModePluginRecord) -> bool {
-    !expected.bundled
-        && expected.record_error.is_none()
-        && expected
-            .installation_id
-            .as_ref()
-            .is_some_and(|id| !id.is_empty())
+    pub(in crate::ui) fn safe_mode_removable(expected: &SafeModePluginRecord) -> bool {
+        !expected.bundled
+            && expected.record_error.is_none()
+            && expected
+                .installation_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty())
+    }
 }
 
 fn safe_target_current(expected: &SafeModePluginRecord, records: &[SafeModePluginRecord]) -> bool {
-    safe_mode_removable(expected) && records.contains(expected)
+    UninstallTarget::safe_mode_removable(expected) && records.contains(expected)
 }
 
 impl DestructiveAction {
-    fn current(&self, shell: &WindowShell, cx: &mut Context<WindowShell>) -> bool {
+    fn current(&self, shell: &WindowShell) -> bool {
         match self {
             Self::ClearRecent { origin, recent } => {
                 origin.current(shell) && shell.catalog().store().recent() == recent.as_slice()
@@ -157,7 +103,7 @@ impl DestructiveAction {
                 preset_current(expected, shell.app.workbench().presets().get(&expected.id))
             }
             Self::ResetShortcuts(expected) => shortcuts_current(expected, shell.keymap()),
-            Self::RestoreBackup(restore) => restore.current(shell, cx),
+            Self::RestoreBackup { .. } => shell.backup_view_open(),
         }
     }
 
@@ -205,9 +151,9 @@ impl DestructiveAction {
                 ws::reset_shortcuts_warning(loc, keymap.custom_target_count()),
                 loc.pick("恢复默认", "Reset"),
             ),
-            Self::RestoreBackup(restore) => (
+            Self::RestoreBackup { present, shortcut_count, .. } => (
                 loc.pick("用备份覆盖当前数据", "Replace current data from backup").into(),
-                restore.warning(loc),
+                s_bk::confirm_restore_warning(loc, *present, *shortcut_count),
                 loc.pick("导入", "Import"),
             ),
         }
@@ -220,6 +166,35 @@ fn preset_current(expected: &WorkspacePreset, current: Option<&WorkspacePreset>)
 
 fn shortcuts_current(expected: &Keymap, current: &Keymap) -> bool {
     expected.has_overrides() && expected == current
+}
+
+fn selected_sections(
+    bytes: &[u8],
+    selection: BackupSelection,
+) -> Result<BackupSelection, BackupError> {
+    let bundle = iris_core::backup::inspect_selected_backup(bytes, selection)?;
+    Ok(BackupSelection {
+        settings: bundle.settings.is_some(),
+        keymap: bundle.keymap.is_some(),
+        bookmarks: bundle.bookmarks.is_some(),
+        presets: bundle.presets.is_some(),
+    })
+}
+
+fn still_selected(
+    selected: BackupSelection,
+    original: BackupSelection,
+    present: BackupSelection,
+    remaining: Option<BackupSelection>,
+) -> bool {
+    selected == original
+        && remaining.is_some_and(|live| {
+            present.any()
+                && (!present.settings || live.settings)
+                && (!present.keymap || live.keymap)
+                && (!present.presets || live.presets)
+                && (!present.bookmarks || live.bookmarks)
+        })
 }
 
 enum Answer<'a> {
@@ -246,16 +221,9 @@ impl BuiltinDialog {
         )
     }
 
-    // Resolve against the exact session and choice the user saw, then
-    // consume it before any callback can synchronously open another dialog.
-    fn answer(
-        &self,
-        overlays: &mut OverlayState,
-        fields: &mut TextInputBuffers,
-        in_settings: bool,
-        accept: bool,
-    ) -> Option<Answer<'_>> {
-        if overlays.dialog_in_settings != in_settings || overlays.dialog.as_ref() != Some(self) {
+    // Compare the rendered session and choice with the owning window's live dialog.
+    fn answer(&self, current: Option<&Self>, accept: bool) -> Option<Answer<'_>> {
+        if current != Some(self) {
             return None;
         }
         let answer = match self {
@@ -266,29 +234,22 @@ impl BuiltinDialog {
             },
             _ => return None,
         };
-        overlays.close_dialog(fields);
         Some(if accept { answer } else { Answer::Cancelled })
     }
 
     pub(super) fn confirmation_callback(&self, accept: bool) -> ModalCallback<WindowShell> {
         let displayed = self.clone();
         Rc::new(move |shell, w, cx| {
-            let in_settings = shell.is_settings_window(w);
-            if !in_settings
-                && (!shell.is_player_window(w)
-                    || shell.top_overlay_layer() != Some(ActiveOverlayLayer::BuiltinDialog))
+            if !shell.is_settings_window(w)
+                && shell.top_overlay_layer() != Some(ActiveOverlayLayer::BuiltinDialog)
             {
                 return;
             }
-            let Some(answer) = displayed.answer(
-                &mut shell.overlays,
-                &mut shell.text_inputs,
-                in_settings,
-                accept,
-            ) else {
+            let Some(answer) = displayed.answer(shell.builtin_dialog_for(w), accept) else {
                 return;
             };
-            shell.after_builtin_dialog_closed(w, cx);
+            // Consume this session before an action can open another dialog.
+            shell.dismiss_builtin_dialog_only(w, cx);
             match answer {
                 Answer::Cancelled => {}
                 Answer::Execute(action) => shell.apply_confirmed(action, w, cx),
@@ -307,7 +268,7 @@ impl WindowShell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if action.current(self, cx) {
+        if action.current(self) {
             self.open_builtin_dialog(
                 BuiltinDialog::ConfirmDestructive(Confirmation(Rc::new(action))),
                 w,
@@ -343,20 +304,101 @@ impl WindowShell {
         }
     }
 
+    fn backup_view_open(&self) -> bool {
+        self.overlays.settings_open
+            && self.overlays.settings_tab == SettingsTab::General
+            && matches!(
+                self.overlays.general_view,
+                GeneralView::Backup | GeneralView::BackupAdvanced
+            )
+    }
+
+    // Confirm the actual validated sections, after the file picker. Keep these
+    // exact bytes and the original request across the asynchronous prompt.
+    pub(in crate::ui) fn confirm_backup(
+        &mut self,
+        bytes: Vec<u8>,
+        request: ProfileRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_settings_window(window) || self.overlays.backup_selection != request.selected {
+            return;
+        }
+        let Some(selection) =
+            WindowManager::profile_imports(cx).remaining(&request, self.app.workbench())
+        else {
+            return;
+        };
+        let present = match selected_sections(&bytes, selection) {
+            Ok(present) => present,
+            Err(err) => {
+                self.show_error_toast(s_bk::backup_error_message(self.ui_locale(), &err), cx);
+                return;
+            }
+        };
+        // Keep the original import request and the inspected bytes together until
+        // the owning dialog accepts. Dropping the dialog cancels this import.
+        let shortcuts = present.keymap.then(|| self.keymap().clone());
+        let (tx, confirmed) = oneshot::channel();
+        self.confirm_action(
+            DestructiveAction::RestoreBackup {
+                present,
+                shortcut_count: shortcuts.as_ref().map_or(0, Keymap::custom_target_count),
+                confirmed: Cell::new(Some(tx)),
+            },
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if confirmed.await.is_err() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.is_settings_window(window)
+                    || !this.backup_view_open()
+                    || this.overlays.dialog.is_some()
+                {
+                    return;
+                }
+                if shortcuts
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot != this.keymap())
+                    || !still_selected(
+                        this.overlays.backup_selection,
+                        request.selected,
+                        present,
+                        WindowManager::profile_imports(cx)
+                            .remaining(&request, this.app.workbench()),
+                    )
+                {
+                    this.show_stale_confirmation(cx);
+                    return;
+                }
+                this.restore_selected_backup(&bytes, &request, present, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn show_stale_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.show_error_toast(
+            self.ui_locale().pick(
+                "数据已变化，请重新确认。",
+                "The data changed. Review it and try again.",
+            ),
+            cx,
+        );
+    }
+
     fn apply_confirmed(
         &mut self,
         action: &DestructiveAction,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !action.current(self, cx) {
-            self.show_error_toast(
-                self.ui_locale().pick(
-                    "数据已变化，请重新确认。",
-                    "The data changed. Review it and try again.",
-                ),
-                cx,
-            );
+        if !action.current(self) {
+            self.show_stale_confirmation(cx);
             return;
         }
         match action {
@@ -385,7 +427,11 @@ impl WindowShell {
                 self.delete_custom_preset(&preset.id, Some(w), cx)
             }
             DestructiveAction::ResetShortcuts(_) => self.reset_confirmed_shortcuts(w, cx),
-            DestructiveAction::RestoreBackup(restore) => restore.apply(self, w, cx),
+            DestructiveAction::RestoreBackup { confirmed, .. } => {
+                if let Some(tx) = confirmed.take() {
+                    let _ = tx.send(());
+                }
+            }
         }
     }
 

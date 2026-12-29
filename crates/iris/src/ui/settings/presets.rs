@@ -1,7 +1,7 @@
 //! One switchable row per preset. Additional actions stay with their owner.
 use super::MoreActions;
 use crate::theme::ThemeTokens;
-use crate::ui::dialogs::confirm::DestructiveAction;
+use crate::ui::state::confirm::DestructiveAction;
 use crate::ui::{
     WindowShell,
     kit::{
