@@ -118,8 +118,16 @@ fn thumbnail_retries_a_replacement_once_without_publishing_changed_pixels() {
             image
         });
         assert_eq!(attempts, if edits == 0 { 1 } else { 2 });
-        assert_eq!(version, backing_version(&uri));
         assert_eq!(decoded.is_some(), edits < 2);
+        if edits < 2 {
+            assert_eq!(version, backing_version(&uri));
+        } else {
+            let recovered = decode_thumbnail(&uri, Some((version, decoded)), |current| {
+                platform::decode_thumbnail_uri(&uri, 240, current)
+            });
+            assert_eq!(recovered.0, backing_version(&uri));
+            assert!(recovered.1.is_some());
+        }
     }
     let mut failures = 0;
     assert!(

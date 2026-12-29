@@ -56,7 +56,9 @@ pub(super) fn decode_thumbnail(
         }
         version = current;
     }
-    (version, None)
+    // Neither attempt decoded the latest version. Do not cache a failure
+    // against it, or refocusing would skip that version indefinitely.
+    (None, None)
 }
 
 fn uri_is_preview_format(uri: &MediaUri) -> bool {
