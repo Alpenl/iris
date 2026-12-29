@@ -2,8 +2,8 @@
 //! output device selection popover, driven by a single [`PopoverModel`] source of truth.
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use iris_app::UiLocale;
 use iris_app::playback::{audio_eq_preset_label, format_audio_delay, format_sub_delay};
@@ -17,7 +17,7 @@ use iris_core::settings::{
 use super::super::WindowShell;
 use super::super::kit::form::{StepAvailability, chip_button, segmented, stepper_for, toggle};
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
-use super::super::kit::{hbetween, text_label, tip, vstack};
+use super::super::kit::{hbetween, stable_element_id, text_label, tip, vstack};
 use super::super::strings::settings::media as settings_media;
 use super::super::views::model_listener;
 use super::{
@@ -52,39 +52,44 @@ pub(super) enum SubStatic {
     SecondaryPosition,
 }
 
-pub(super) enum SubAction {
-    Clear {
-        slot: SubtitleSlot,
-        active: bool,
-    },
-    Track {
-        id: i64,
-        slot: SubtitleSlot,
-        active: bool,
-    },
-    LoadExternal {
-        slot: SubtitleSlot,
-    },
-}
-
 pub(super) enum AudioStatic {
     EmptyTracks,
     ChannelsAndEq,
     OutputDeviceHeader,
 }
 
-pub(super) enum AudioAction {
-    VolumeBoost { enabled: bool },
-    Track { id: i64, active: bool },
-    Device { index: usize, active: bool },
+pub(super) struct TrackRow {
+    id: ElementId,
+    active: bool,
+}
+
+fn track_choice<S>(
+    target: impl std::hash::Hash,
+    label: impl Into<SharedString>,
+    action: PopoverAction,
+    active: bool,
+) -> ScrollNode<S, TrackRow> {
+    // GPUI keeps a pending press by ID across renders. A replacement device or
+    // track in the same slot must never inherit that press.
+    let label = label.into();
+    let id = stable_element_id(
+        "track-choice",
+        (std::mem::discriminant(&action), target, &label),
+    );
+    ScrollNode::Action {
+        label,
+        action,
+        row: TrackRow { id, active },
+    }
 }
 
 fn audio_volume_boost_label(loc: UiLocale) -> &'static str {
     loc.pick("音量增益放大 (最高 200%)", "Volume Boost (up to 200%)")
 }
 
-pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAction> {
+pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, TrackRow> {
     let loc = m.ui_locale();
+    let generation = m.playback().committed_generation();
     let session = m.playback_view();
     let state = session.state();
     let tracks = session.tracks_of(TrackKind::Sub);
@@ -117,14 +122,12 @@ pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAct
             ),
         };
         scroll_nodes.push(ScrollNode::Static(SubStatic::Header { slot }));
-        scroll_nodes.push(ScrollNode::Action {
-            label: clear_label.into(),
-            action: PopoverAction::ClearSubtitleSlot(slot),
-            row: SubAction::Clear {
-                slot,
-                active: !visible,
-            },
-        });
+        scroll_nodes.push(track_choice(
+            (generation, slot as u8),
+            clear_label,
+            PopoverAction::ClearSubtitleSlot(slot),
+            !visible,
+        ));
         if tracks.is_empty() {
             scroll_nodes.push(ScrollNode::Static(SubStatic::Empty));
         } else {
@@ -140,35 +143,34 @@ pub(super) fn build_sub_model(m: &WindowShell) -> PopoverModel<SubStatic, SubAct
                         secondary_visible && secondary_id == Some(id),
                     ),
                 };
-                scroll_nodes.push(ScrollNode::Action {
-                    label: super::super::strings::chrome::track_label(loc, tr).into(),
+                scroll_nodes.push(track_choice(
+                    (generation, id),
+                    super::super::strings::chrome::track_label(loc, tr),
                     action,
-                    row: SubAction::Track { id, slot, active },
-                });
+                    active,
+                ));
             }
         }
-        scroll_nodes.push(ScrollNode::Action {
-            label: load_label.into(),
-            action: PopoverAction::LoadExternalSubtitle(slot),
-            row: SubAction::LoadExternal { slot },
-        });
+        scroll_nodes.push(track_choice(
+            (generation, slot as u8),
+            load_label,
+            PopoverAction::LoadExternalSubtitle(slot),
+            false,
+        ));
         if matches!(slot, SubtitleSlot::Secondary) {
             scroll_nodes.push(ScrollNode::Static(SubStatic::SecondaryPosition));
         }
     }
 
-    PopoverModel {
-        leading_fixed: Vec::new(),
-        scroll_nodes,
-        trailing_fixed: Vec::new(),
-    }
+    PopoverModel::scroll_only(scroll_nodes)
 }
 
-pub(super) fn build_audio_model(m: &WindowShell) -> PopoverModel<AudioStatic, AudioAction> {
+pub(super) fn build_audio_model(m: &WindowShell) -> PopoverModel<AudioStatic, TrackRow> {
     let loc = m.ui_locale();
     let tracks = m.playback_view().tracks_of(TrackKind::Audio);
     build_audio_model_from_parts(
         loc,
+        m.playback().committed_generation(),
         m.settings().volume_boost,
         &tracks,
         m.playback().audio_devices(),
@@ -178,11 +180,12 @@ pub(super) fn build_audio_model(m: &WindowShell) -> PopoverModel<AudioStatic, Au
 
 fn build_audio_model_from_parts(
     loc: UiLocale,
+    generation: u64,
     volume_boost: bool,
     tracks: &[&Track],
     audio_devices: &[AudioDevice],
     current_device: &str,
-) -> PopoverModel<AudioStatic, AudioAction> {
+) -> PopoverModel<AudioStatic, TrackRow> {
     let cur_dev = if current_device.trim().is_empty() {
         "auto"
     } else {
@@ -192,8 +195,9 @@ fn build_audio_model_from_parts(
     let leading_fixed = vec![FixedAction {
         label: audio_volume_boost_label(loc).into(),
         action: PopoverAction::ToggleVolumeBoost,
-        row: AudioAction::VolumeBoost {
-            enabled: volume_boost,
+        row: TrackRow {
+            id: ("audio-vol-boost-row", usize::from(volume_boost)).into(),
+            active: volume_boost,
         },
     }];
 
@@ -202,33 +206,28 @@ fn build_audio_model_from_parts(
         scroll_nodes.push(ScrollNode::Static(AudioStatic::EmptyTracks));
     } else {
         for tr in tracks {
-            let id = tr.id;
-            scroll_nodes.push(ScrollNode::Action {
-                label: super::super::strings::chrome::track_label(loc, tr).into(),
-                action: PopoverAction::SelectAudioTrack(id),
-                row: AudioAction::Track {
-                    id,
-                    active: tr.selected,
-                },
-            });
+            scroll_nodes.push(track_choice(
+                (generation, tr.id),
+                super::super::strings::chrome::track_label(loc, tr),
+                PopoverAction::SelectAudioTrack(tr.id),
+                tr.selected,
+            ));
         }
     }
     scroll_nodes.push(ScrollNode::Static(AudioStatic::ChannelsAndEq));
     scroll_nodes.push(ScrollNode::Static(AudioStatic::OutputDeviceHeader));
 
-    for (index, dev) in audio_devices.iter().enumerate() {
+    for dev in audio_devices {
         let label = super::super::strings::chrome::audio_device_label(loc, dev, false);
-        scroll_nodes.push(ScrollNode::Action {
-            label: SharedString::from(label.clone()),
-            action: PopoverAction::SelectAudioDevice {
+        scroll_nodes.push(track_choice(
+            &dev.name,
+            label.clone(),
+            PopoverAction::SelectAudioDevice {
                 name: dev.name.clone(),
                 osd_label: label,
             },
-            row: AudioAction::Device {
-                index,
-                active: dev.name == cur_dev,
-            },
-        });
+            dev.name == cur_dev,
+        ));
     }
 
     PopoverModel {
@@ -238,72 +237,43 @@ fn build_audio_model_from_parts(
     }
 }
 
-fn render_sub_row(
+fn render_track_row(
     model: &Entity<WindowShell>,
-    item: RenderAction<SubAction>,
+    item: RenderAction<TrackRow>,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let TrackRow { id, active } = item.row;
     let action = item.action;
-    match item.row {
-        SubAction::Clear { slot, active } => {
-            let id = match slot {
-                SubtitleSlot::Primary => "sub-clear-p",
-                SubtitleSlot::Secondary => "sub-clear-s",
-            };
-            select_row(id, item.label, None, active, item.kb_focused, false, t, cx)
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.execute_popover_action(action.clone(), w, cx);
-                }))
-                .into_any_element()
+    let row = if matches!(action, PopoverAction::LoadExternalSubtitle(_)) {
+        with_kb_focus_ring(
+            div()
+                .id(id)
+                .flex_none()
+                .h(t.row_h)
+                .px(px(POPOVER_ROW_PAD_X))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(t.text_sm)
+                .text_color(t.accent)
+                .hover(|s| s.bg(t.hover))
+                .child(item.label),
+            item.kb_focused,
+            t,
+        )
+    } else {
+        let row = select_row(id, item.label, None, active, item.kb_focused, false, t, cx);
+        if matches!(action, PopoverAction::SelectAudioDevice { .. }) {
+            row.text_size(t.text_sm)
+        } else {
+            row
         }
-        SubAction::Track { id, slot, active } => {
-            let row_id = match slot {
-                SubtitleSlot::Primary => "sub-track-p",
-                SubtitleSlot::Secondary => "sub-track-s",
-            };
-            select_row(
-                (row_id, id as usize),
-                item.label,
-                None,
-                active,
-                item.kb_focused,
-                false,
-                t,
-                cx,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.execute_popover_action(action.clone(), w, cx);
-            }))
-            .into_any_element()
-        }
-        SubAction::LoadExternal { slot } => {
-            let id = match slot {
-                SubtitleSlot::Primary => "sub-load-p",
-                SubtitleSlot::Secondary => "sub-load-s",
-            };
-            with_kb_focus_ring(
-                div()
-                    .id(id)
-                    .flex_none()
-                    .h(t.row_h)
-                    .px(px(POPOVER_ROW_PAD_X))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(t.text_sm)
-                    .text_color(t.accent)
-                    .hover(|s| s.bg(t.hover))
-                    .on_click(model_listener(model, move |this, _, w, cx| {
-                        this.execute_popover_action(action.clone(), w, cx);
-                    }))
-                    .child(item.label),
-                item.kb_focused,
-                t,
-            )
-            .into_any_element()
-        }
-    }
+    };
+    row.on_click(model_listener(model, move |this, _, w, cx| {
+        this.execute_popover_action(action.clone(), w, cx);
+    }))
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,7 +385,7 @@ fn render_sub_adjustments(
 
 pub(super) fn render_sub_popover(
     model: &Entity<WindowShell>,
-    sub_model: PopoverModel<SubStatic, SubAction>,
+    sub_model: PopoverModel<SubStatic, TrackRow>,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
@@ -496,7 +466,7 @@ pub(super) fn render_sub_popover(
                     .into_any_element()
                 }
             }
-            RenderScrollNode::Action(item) => render_sub_row(model, item, t, cx),
+            RenderScrollNode::Action(item) => render_track_row(model, item, t, cx),
         })
         .collect();
 
@@ -562,7 +532,7 @@ fn section_header(loc: UiLocale, slot: SubtitleSlot, t: ThemeTokens) -> gpui::Di
 
 pub(super) fn render_audio_popover(
     model: &Entity<WindowShell>,
-    audio_model: PopoverModel<AudioStatic, AudioAction>,
+    audio_model: PopoverModel<AudioStatic, TrackRow>,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
@@ -581,13 +551,11 @@ pub(super) fn render_audio_popover(
     let parts = audio_model.into_render_parts(focused_ix);
     let (_, boost_hint) = settings_media::volume_boost_copy(loc);
 
-    let volume_boost_row = parts.leading.into_iter().next().and_then(|item| {
-        let AudioAction::VolumeBoost { enabled } = item.row else {
-            return None;
-        };
-        Some(with_kb_focus_ring(
+    let volume_boost_row = parts.leading.into_iter().next().map(|item| {
+        let enabled = item.row.active;
+        with_kb_focus_ring(
             div()
-                .id(("audio-vol-boost-row", usize::from(enabled)))
+                .id(item.row.id)
                 .py(px(TRACK_ADJ_PAD_Y))
                 .flex_none()
                 .px(px(POPOVER_ROW_PAD_X))
@@ -625,63 +593,23 @@ pub(super) fn render_audio_popover(
                 )),
             item.kb_focused,
             t,
-        ))
+        )
     });
 
     let scroll_children: Vec<AnyElement> = parts
         .scroll
         .into_iter()
-        .filter_map(|node| match node {
-            RenderScrollNode::Action(item) => {
-                let action = item.action;
-                match item.row {
-                    AudioAction::VolumeBoost { .. } => None,
-                    AudioAction::Track { id, active } => Some(
-                        select_row(
-                            ("audio-track", id as usize),
-                            item.label,
-                            None,
-                            active,
-                            item.kb_focused,
-                            false,
-                            t,
-                            cx,
-                        )
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.execute_popover_action(action.clone(), w, cx);
-                        }))
-                        .into_any_element(),
-                    ),
-                    AudioAction::Device { index, active } => Some(
-                        select_row(
-                            ("audio-dev", index),
-                            item.label,
-                            None,
-                            active,
-                            item.kb_focused,
-                            false,
-                            t,
-                            cx,
-                        )
-                        .text_size(t.text_sm)
-                        .on_click(model_listener(model, move |this, _, w, cx| {
-                            this.execute_popover_action(action.clone(), w, cx);
-                        }))
-                        .into_any_element(),
-                    ),
-                }
-            }
-            RenderScrollNode::Static(AudioStatic::EmptyTracks) => Some(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .px(px(POPOVER_ROW_PAD_X))
-                    .py(px(SPACE_SM))
-                    .text_size(t.text_sm)
-                    .text_color(t.text_faint)
-                    .child(loc.pick("当前媒体没有音轨", "No audio tracks in current media"))
-                    .into_any_element(),
-            ),
+        .map(|node| match node {
+            RenderScrollNode::Action(item) => render_track_row(model, item, t, cx),
+            RenderScrollNode::Static(AudioStatic::EmptyTracks) => div()
+                .w_full()
+                .flex_none()
+                .px(px(POPOVER_ROW_PAD_X))
+                .py(px(SPACE_SM))
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(loc.pick("当前媒体没有音轨", "No audio tracks in current media"))
+                .into_any_element(),
             RenderScrollNode::Static(AudioStatic::ChannelsAndEq) => {
                 let audio_eq_chips =
                     AudioEqPreset::ALL
@@ -706,72 +634,68 @@ pub(super) fn render_audio_popover(
                                 },
                             ))
                         });
-                Some(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .mt(px(SPACE_XS))
-                        .border_t_1()
-                        .border_color(t.line)
-                        .px(px(POPOVER_ROW_PAD_X))
-                        .py(px(SPACE_SM))
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_SM))
-                        .child(
-                            vstack(AUDIO_GROUP_GAP)
-                                .w_full()
-                                .child(text_label(
-                                    loc.pick("声道输出", "Channels"),
-                                    t.text_xs,
-                                    t.text_dim,
-                                ))
-                                .child(segmented(
-                                    "pop-audio-channels",
-                                    &channel_opts,
-                                    audio_channels,
-                                    t,
-                                    model,
-                                    |this, mode, _, cx| {
-                                        let (out, wb) = this.app.set_audio_channels(mode);
-                                        this.apply_playback_action(out, cx);
-                                        this.apply_workbench_changes(wb, None, cx);
-                                    },
-                                )),
-                        )
-                        .child(
-                            vstack(AUDIO_GROUP_GAP)
-                                .child(text_label(
-                                    loc.pick("音效预设", "Audio EQ"),
-                                    t.text_xs,
-                                    t.text_dim,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(SPACE_XS))
-                                        .children(audio_eq_chips),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            RenderScrollNode::Static(AudioStatic::OutputDeviceHeader) => Some(
                 div()
                     .w_full()
                     .flex_none()
+                    .mt(px(SPACE_XS))
                     .border_t_1()
                     .border_color(t.line)
-                    .min_h(t.control_h_sm)
                     .px(px(POPOVER_ROW_PAD_X))
+                    .py(px(SPACE_SM))
                     .flex()
-                    .items_center()
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(loc.pick("音频输出设备", "Output Device"))
-                    .into_any_element(),
-            ),
+                    .flex_col()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        vstack(AUDIO_GROUP_GAP)
+                            .w_full()
+                            .child(text_label(
+                                loc.pick("声道输出", "Channels"),
+                                t.text_xs,
+                                t.text_dim,
+                            ))
+                            .child(segmented(
+                                "pop-audio-channels",
+                                &channel_opts,
+                                audio_channels,
+                                t,
+                                model,
+                                |this, mode, _, cx| {
+                                    let (out, wb) = this.app.set_audio_channels(mode);
+                                    this.apply_playback_action(out, cx);
+                                    this.apply_workbench_changes(wb, None, cx);
+                                },
+                            )),
+                    )
+                    .child(
+                        vstack(AUDIO_GROUP_GAP)
+                            .child(text_label(
+                                loc.pick("音效预设", "Audio EQ"),
+                                t.text_xs,
+                                t.text_dim,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(SPACE_XS))
+                                    .children(audio_eq_chips),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            RenderScrollNode::Static(AudioStatic::OutputDeviceHeader) => div()
+                .w_full()
+                .flex_none()
+                .border_t_1()
+                .border_color(t.line)
+                .min_h(t.control_h_sm)
+                .px(px(POPOVER_ROW_PAD_X))
+                .flex()
+                .items_center()
+                .text_size(t.text_xs)
+                .text_color(t.text_dim)
+                .child(loc.pick("音频输出设备", "Output Device"))
+                .into_any_element(),
         })
         .collect();
 
@@ -832,13 +756,43 @@ mod tests {
     use iris_core::settings::BOOST_MAX_VOLUME;
 
     use super::{
-        AudioAction, PopoverAction, audio_volume_boost_label, build_audio_model_from_parts,
+        PopoverAction, RenderScrollNode, audio_volume_boost_label, build_audio_model_from_parts,
         settings_media,
     };
 
     #[test]
-    fn audio_popover_surfaces_volume_boost_toggle_at_leading_fixed_slot() {
-        let track = Track {
+    fn audio_device_press_follows_the_device_across_hotplug() {
+        let device = |name: &str| AudioDevice {
+            name: name.into(),
+            description: "Speakers".into(),
+        };
+        let device_ids = |devices: &[AudioDevice]| {
+            build_audio_model_from_parts(UiLocale::En, 1, false, &[], devices, "auto")
+                .into_render_parts(None)
+                .scroll
+                .into_iter()
+                .filter_map(|node| {
+                    let RenderScrollNode::Action(item) = node else {
+                        return None;
+                    };
+                    matches!(item.action, PopoverAction::SelectAudioDevice { .. })
+                        .then_some(item.row.id)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = device_ids(&[device("usb"), device("hdmi")]);
+        let after = device_ids(&[device("hdmi")]);
+        assert_ne!(before[0], after[0], "HDMI inherited the USB press");
+        assert_eq!(before[1], after[0], "HDMI changed identity when USB left");
+        let renamed = device_ids(&[AudioDevice {
+            description: "Headphones".into(),
+            ..device("hdmi")
+        }]);
+        assert_ne!(after[0], renamed[0]);
+    }
+
+    fn audio_track() -> Track {
+        Track {
             id: 1,
             kind: TrackKind::Audio,
             title: "English".into(),
@@ -848,14 +802,48 @@ mod tests {
             external: false,
             external_path: None,
             is_text_codec: false,
+        }
+    }
+
+    #[test]
+    fn track_press_expires_on_new_media_or_changed_track_but_not_selection() {
+        let row_id = |generation, track: &Track| {
+            let model = build_audio_model_from_parts(
+                UiLocale::En,
+                generation,
+                false,
+                &[track],
+                &[],
+                "auto",
+            );
+            let RenderScrollNode::Action(row) = model.into_render_parts(None).scroll.remove(0)
+            else {
+                panic!("expected an audio track");
+            };
+            row.row.id
         };
+        let mut track = audio_track();
+        let press = row_id(1, &track);
+        track.selected = false;
+        assert_eq!(press, row_id(1, &track));
+        assert_ne!(press, row_id(2, &track));
+        track.title = "Director commentary".into();
+        assert_ne!(press, row_id(1, &track));
+        track.title = "English".into();
+        track.id += 1;
+        assert_ne!(press, row_id(1, &track));
+    }
+
+    #[test]
+    fn audio_popover_surfaces_volume_boost_toggle_at_leading_fixed_slot() {
+        let track = audio_track();
         let devices = vec![AudioDevice {
             name: "auto".into(),
             description: "Auto".into(),
         }];
 
         let off_model =
-            build_audio_model_from_parts(UiLocale::ZhHans, false, &[&track], &devices, "auto");
+            build_audio_model_from_parts(UiLocale::ZhHans, 1, false, &[&track], &devices, "auto");
         let off_entries = off_model.entries();
         assert_eq!(off_entries.len(), 3);
         assert_eq!(off_entries[0].action, PopoverAction::ToggleVolumeBoost);
@@ -864,20 +852,14 @@ mod tests {
         assert_eq!(off_entries[1].action, PopoverAction::SelectAudioTrack(1));
         assert_eq!(off_entries[1].scroll_child, Some(0));
         assert_eq!(off_entries[2].scroll_child, Some(3));
-        assert!(matches!(
-            off_model.leading_fixed[0].row,
-            AudioAction::VolumeBoost { enabled: false }
-        ));
+        assert!(!off_model.leading_fixed[0].row.active);
 
-        let on_model = build_audio_model_from_parts(UiLocale::En, true, &[], &devices, "auto");
+        let on_model = build_audio_model_from_parts(UiLocale::En, 1, true, &[], &devices, "auto");
         let on_entries = on_model.entries();
         assert_eq!(on_entries.len(), 2);
         assert_eq!(on_entries[0].action, PopoverAction::ToggleVolumeBoost);
         assert_eq!(on_entries[0].label.as_ref(), "Volume Boost (up to 200%)");
-        assert!(matches!(
-            on_model.leading_fixed[0].row,
-            AudioAction::VolumeBoost { enabled: true }
-        ));
+        assert!(on_model.leading_fixed[0].row.active);
 
         let pct = format!("{:.0}%", BOOST_MAX_VOLUME);
         for loc in [UiLocale::ZhHans, UiLocale::En] {

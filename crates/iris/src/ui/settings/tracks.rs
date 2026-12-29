@@ -22,7 +22,9 @@ use iris_core::settings::{
 
 use super::super::WindowShell;
 use super::super::kit::form::chip_button;
-use super::super::kit::{ellipsis_text, hbetween, hstack, icon, section_label, text_label, vstack};
+use super::super::kit::{
+    ellipsis_text, hbetween, hstack, icon, section_label, stable_element_id, text_label, vstack,
+};
 use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
@@ -521,71 +523,59 @@ fn render_audio_page(
                         .child(text_label(dev_t, t.text_md, t.text))
                         .child(text_label(dev_h, t.text_sm, t.text_faint)),
                 )
-                .child(
-                    vstack(4.)
+                .child(vstack(4.).w_full().children(devices.into_iter().map(|dev| {
+                    let active = dev.name == cur_dev;
+                    let dev_name = dev.name.clone();
+                    let desc_toast =
+                        super::super::strings::chrome::audio_device_label(loc, &dev, false);
+                    let label_txt =
+                        super::super::strings::chrome::audio_device_label(loc, &dev, true);
+                    hbetween(AUDIO_DEV_PAD_X)
+                        .id(stable_element_id("audio-dev-row", (&dev.name, &label_txt)))
                         .w_full()
-                        .children(devices.into_iter().enumerate().map(|(di, dev)| {
-                            let active = dev.name == cur_dev;
-                            let dev_name = dev.name.clone();
-                            let desc_toast =
-                                super::super::strings::chrome::audio_device_label(loc, &dev, false);
-                            let label_txt =
-                                super::super::strings::chrome::audio_device_label(loc, &dev, true);
-                            hbetween(AUDIO_DEV_PAD_X)
-                                .id(("audio-dev-row", di))
-                                .w_full()
-                                .px(px(AUDIO_DEV_PAD_X))
-                                .py(px(AUDIO_DEV_PAD_Y))
-                                .rounded(t.radius_md)
-                                .cursor_pointer()
-                                .bg(if active { t.selected } else { t.window_bg })
-                                .border_1()
-                                .border_color(if active { t.accent } else { t.line })
-                                .hover(|st| st.bg(t.hover))
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    let (playback_out, wb) =
-                                        this.app.set_audio_device(dev_name.clone());
-                                    this.apply_playback_action(playback_out, cx);
-                                    this.apply_workbench_changes(wb, None, cx);
-                                    let cur = this.ui_locale();
-                                    this.show_toast(
-                                        s_media::audio_device_toast(cur, &desc_toast),
-                                        cx,
-                                    );
-                                }))
+                        .px(px(AUDIO_DEV_PAD_X))
+                        .py(px(AUDIO_DEV_PAD_Y))
+                        .rounded(t.radius_md)
+                        .cursor_pointer()
+                        .bg(if active { t.selected } else { t.window_bg })
+                        .border_1()
+                        .border_color(if active { t.accent } else { t.line })
+                        .hover(|st| st.bg(t.hover))
+                        .on_click(model_listener(model, move |this, _, _, cx| {
+                            let (playback_out, wb) = this.app.set_audio_device(dev_name.clone());
+                            this.apply_playback_action(playback_out, cx);
+                            this.apply_workbench_changes(wb, None, cx);
+                            let cur = this.ui_locale();
+                            this.show_toast(s_media::audio_device_toast(cur, &desc_toast), cx);
+                        }))
+                        .child(
+                            vstack(1.)
+                                .flex_1()
+                                .min_w_0()
                                 .child(
-                                    vstack(1.)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            hstack(0.).w_full().child(
-                                                ellipsis_text(label_txt)
-                                                    .flex_1()
-                                                    .text_size(t.text_md)
-                                                    .text_color(if active {
-                                                        t.text
-                                                    } else {
-                                                        t.text_muted
-                                                    }),
-                                            ),
-                                        )
-                                        .when(dev.name != "auto", |d| {
-                                            d.child(
-                                                hstack(0.).w_full().child(
-                                                    ellipsis_text(dev.name)
-                                                        .flex_1()
-                                                        .font_family(mono_font.clone())
-                                                        .text_size(t.text_xs)
-                                                        .text_color(t.text_faint),
-                                                ),
-                                            )
-                                        }),
+                                    hstack(0.).w_full().child(
+                                        ellipsis_text(label_txt)
+                                            .flex_1()
+                                            .text_size(t.text_md)
+                                            .text_color(if active { t.text } else { t.text_muted }),
+                                    ),
                                 )
-                                .when(active, |d| {
-                                    d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
-                                })
-                        })),
-                ),
+                                .when(dev.name != "auto", |d| {
+                                    d.child(
+                                        hstack(0.).w_full().child(
+                                            ellipsis_text(dev.name)
+                                                .flex_1()
+                                                .font_family(mono_font.clone())
+                                                .text_size(t.text_xs)
+                                                .text_color(t.text_faint),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .when(active, |d| {
+                            d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                        })
+                }))),
         )
         .into_any_element()
 }
