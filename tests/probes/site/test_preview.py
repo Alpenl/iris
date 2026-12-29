@@ -1,6 +1,8 @@
 """Offline source, export and cache challenges for M0-4h and M5-1h."""
 from base64 import b64encode
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import preview
+import site_delivery
 from scripts import test_next_install, test_user_docs as docs
 from scripts.test_package import _openssl_with_ed25519_rawin
 
@@ -402,6 +405,10 @@ class OfflineSiteTests(test_next_install._Fixture):
             self.assertNotIn("Setup / ZIP" if lang == "en" else "安装程序 / ZIP", home)
             self.assertIn("DMG / ZIP", home)
             self.assertIn("Windows x64", pages[f"{lang}/recovery.html"])
+            self.assertNotIn("Windows Setup" if lang == "en" else "Windows 的安装程序",
+                             pages[f"{lang}/guide.html"])
+            self.assertNotIn('id="install-windows-x86_64"', pages[f"{lang}/guide.html"])
+            self.assertIn('id="install-linux-x86_64"', pages[f"{lang}/guide.html"])
             for route in ("getting-started", "install", "plugins", "privacy", "whats-new"):
                 self.assertIn(f"/guide/{route}/index.html", pages[f"{lang}/history.html"])
         for name, page in pages.items():
@@ -448,7 +455,24 @@ class OfflineSiteTests(test_next_install._Fixture):
         for folder in ("mismatch", "absent", "mixed", "duplicate"):
             self.assertFalse((self.root / folder).exists())
 
-    def test_seven_local_files_are_bound_to_reviewed_roles_and_never_turned_into_downloads(self):
+    def test_cached_guide_or_recovery_from_another_build_must_not_match(self):
+        manifest = self.source()
+        _, first = self.stage(manifest)
+        old, _, _ = preview.prepare_offline(now=50, assemblies=[(self.out, first)])
+        self.out = self.root / "later"
+        _, second = self.stage(dict(manifest, build=8))
+        updated, current, _ = preview.prepare_offline(now=50, assemblies=[(self.out, second)])
+        directory = self.root / "site"
+        preview.stage(directory, updated, current, now=51)
+        for path in ("en/guide.html", "zh-Hans/recovery.html", "iris-website/en/guide/install/index.html"):
+            with self.subTest(path=path):
+                (directory / path).write_bytes(old[path].encode())
+                with self.assertRaises(ValueError):
+                    preview.readback(directory, current, now=52)
+                (directory / path).write_bytes(updated[path].encode())
+        self.assertEqual(preview.readback(directory, current, now=52), current.identity)
+
+    def _seven(self):
         # These bytes deliberately contain no actual executable or publisher material.
         # A digest check must never make a signature or installation claim.
         build = "Iris-Next-stable-0.0.68-b23-"
@@ -465,6 +489,10 @@ class OfflineSiteTests(test_next_install._Fixture):
             records[build + suffix] = dict(role=role, sha256=sha256(raw).hexdigest(), size=len(raw))
         manifest = dict(schema=1, revision="a1" * 20, version="0.0.68", build=23, channel="stable",
                         legacy_notice=False, files=records)
+        return build, names, records, manifest
+
+    def test_seven_local_files_are_bound_to_reviewed_roles_and_never_turned_into_downloads(self):
+        build, names, records, manifest = self._seven()
 
         def inputs(**changes):
             # The private fields of the artifact inventory must stay out of the preview.
@@ -505,6 +533,159 @@ class OfflineSiteTests(test_next_install._Fixture):
         with self.assertRaisesRegex(ValueError, "missing"):
             preview.export_offline(bad, packages=files)
         self.assertFalse(bad.exists())
+
+    def _candidate(self, tag="stable-v0.0.68"):
+        _, _, records, source = self._seven()
+        source.update(repository="test-only/offline-review", tag=tag)
+        base = f"https://github.com/{source['repository']}/releases/"
+        prefix = f"{base}download/{tag}/"
+        assets = []
+        for name, row in records.items():
+            row["url"] = prefix + name
+            assets.append(dict(name=name, url=row["url"], sha256=row["sha256"], size=row["size"]))
+        return source, dict(schema=1, tag=tag, html_url=base + "tag/" + tag, version="0.0.68", assets=assets,
+                            notes="private-note-never-export"), prefix
+
+    def _pin(self, source, feed, prefix):
+        # Local unsigned data. Re-pin even malformed documents to test the contents independently.
+        raw = feed if isinstance(feed, bytes) else json.dumps(feed).encode()
+        (self.payload / "offline.json").write_bytes(raw)
+        source["files"]["offline.json"] = dict(role="manifest", url=prefix + "offline.json", size=len(raw),
+                                                sha256=sha256(raw).hexdigest())
+        data = json.dumps(dict(redelivery=source)).encode()
+        self.build.write_bytes(data)
+        return self.payload, self.build, sha256(data).hexdigest()
+
+    def test_local_asset_check_and_cached_single_platform_withdrawal(self):
+        source, feed, prefix = self._candidate()
+        inputs = self._pin(source, feed, prefix)
+        args = ["--packages", *map(str, inputs), "--check-manifest", "--withdraw", "macos-arm64"]
+        with redirect_stdout(StringIO()) as out:
+            preview.main(["--offline", str(self.out), *args])
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["asset_fields_checked"])
+        self.assertEqual(result["manifest_sha256"], source["files"]["offline.json"]["sha256"])
+        self.assertFalse(result["cache_only"])
+        for flag in ("manifest_signature_checked", "platform_signatures_checked", "signatures_checked",
+                     "release_eligible", "feed_decoded", "public_fetch_verified", "downloads_enabled"):
+            self.assertIs(result[flag], False)
+        pages = {n: (self.out / n).read_text(encoding="utf-8") for n, _, _ in result["review"]["files"]}
+        for name, page in pages.items():
+            self.assertNotIn("private-note-never-export", page, name)
+            self.assertNotIn("https:", page, name)
+            self.assertNotIn("install-macos-arm64", page, name)
+            self.assertNotIn("macos-arm64.dmg", page, name)
+            self.assertIn("0.0.68", page, name)
+        for lang in ("zh-Hans", "en"):
+            home = pages[f"{lang}/index.html"]
+            self.assertIn("macos-x86_64.dmg", home)
+            self.assertIn("recovery.html#withdrawal", home)
+            self.assertIn("guide.html#install-macos-x86_64", home)
+            self.assertIn('id="install-macos-x86_64"', pages[f"{lang}/guide.html"])
+            self.assertIn("未核对清单签名" if lang == "zh-Hans" else "signature was not checked", home)
+        stamps = {n: (self.out / n).stat().st_mtime_ns for n in pages}
+        with redirect_stdout(StringIO()) as out:
+            preview.main(["--check-site", str(self.out), *args])
+        self.assertTrue(json.loads(out.getvalue())["cache_only"])
+        self.assertEqual(stamps, {n: (self.out / n).stat().st_mtime_ns for n in pages})
+        with self.assertRaises(ValueError):
+            preview.export_offline(self.out, packages=inputs, check_manifest=True, check_site=True)
+        # A refreshed inventory can differ outside the seven desktop roles.
+        changed = self._pin(dict(source, enabled=[]), feed, prefix)
+        with self.assertRaises(ValueError):
+            preview.export_offline(self.out, packages=changed, check_manifest=True,
+                                   withdrawn=["macos-arm64"], check_site=True)
+        revised = self._pin(source, dict(feed, notes="changed"), prefix)
+        with self.assertRaises(ValueError):
+            preview.export_offline(self.out, packages=revised, check_manifest=True,
+                                   withdrawn=["macos-arm64"], check_site=True)
+        for lang in ("zh-Hans", "en"):
+            self.assertIn(result["manifest_sha256"], pages[f"{lang}/index.html"])
+
+    def test_repinning_a_stale_or_ambiguous_manifest_does_not_make_its_entries_match(self):
+        source, feed, prefix = self._candidate()
+        first, *rest = feed["assets"]
+        wrong = [dict(feed, version="0.0.67"), dict(feed, schema=True), dict(feed, tag="preview"),
+                 dict(feed, html_url=feed["html_url"] + "/other"), dict(feed, channel="dev"),
+                 dict(feed, assets=rest), dict(feed, assets=[rest[0], *rest]),
+                 b"not an asset document", b'{"schema":2,' + json.dumps(feed).encode()[1:]]
+        for change in (dict(name=first["name"].replace("b23", "b24")), dict(size=True), dict(sha256="0" * 64),
+                       dict(role="windows-x64-zip"), dict(platform="macos-arm64"), dict(url=rest[0]["url"])):
+            wrong.append(dict(feed, assets=[dict(first, **change), *rest]))
+        for index, document in enumerate(wrong):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                site_delivery.package_files(self._pin(source, document, prefix), docs.BASELINE["source"], True)
+        for tag in ("preview", "stable-v0.0.67", "latest"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                site_delivery.package_files(self._pin(*self._candidate(tag)), docs.BASELINE["source"], True)
+        inputs = self._pin(source, feed, prefix)
+        with self.assertRaises(ValueError):
+            preview.export_offline(self.out, packages=inputs)
+        path = self.payload / "offline.json"
+        path.write_bytes(path.read_bytes()[::-1])
+        with self.assertRaisesRegex(ValueError, "digest"):
+            preview.export_offline(self.out, packages=inputs, check_manifest=True)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            preview.export_offline(self.out, packages=inputs, check_manifest=True)
+        self.assertFalse(self.out.exists())
+
+    def _delta(self, source, prefix, platform, kind, full):
+        name = f"Iris-Next-0.0.67-to-0.0.68-{platform}.delta.zip"
+        item = dict(name=name, url=prefix + name, size=2, sha256=sha256(b"dx").hexdigest())
+        (self.payload / name).write_bytes(b"dx")
+        source["files"][name] = dict(role="delta", url=item["url"], size=item["size"], sha256=item["sha256"])
+        return dict(item, from_version="0.0.67", platform=platform, target_kind=kind,
+                    full_size=full, target_tree_sha256="b7" * 32)
+
+    def test_windows_delta_uses_smaller_of_setup_and_zip_like_release_builder(self):
+        source, feed, prefix = self._candidate()
+        setup = next(a for a in feed["assets"] if a["name"].endswith("-setup.exe"))
+        raw = b"small test"
+        (self.payload / setup["name"]).write_bytes(raw)
+        for row in (setup, source["files"][setup["name"]]):
+            row.update(size=len(raw), sha256=sha256(raw).hexdigest())
+        delta = self._delta(source, prefix, "windows-x86_64", "windows_dir", len(raw))
+        feed["deltas"] = [dict(delta, inno_compatible=True)]
+        site_delivery.package_files(self._pin(source, feed, prefix), docs.BASELINE["source"], True)
+        full = next(a["size"] for a in feed["assets"] if a["name"].endswith("-windows-x86_64.zip"))
+        self.assertGreater(full, len(raw))
+        feed["deltas"][0]["full_size"] = full
+        with self.assertRaises(ValueError):
+            site_delivery.package_files(self._pin(source, feed, prefix), docs.BASELINE["source"], True)
+
+    def test_delta_must_match_the_physical_file_and_the_correct_update_zip(self):
+        source, feed, prefix = self._candidate()
+        full = next(a["size"] for a in feed["assets"] if a["name"].endswith("-macos-arm64.zip"))
+        delta = self._delta(source, prefix, "macos-arm64", "mac_app_zip", full)
+
+        def check(deltas):
+            inputs = self._pin(source, dict(feed, deltas=deltas), prefix)
+            return site_delivery.package_files(inputs, docs.BASELINE["source"], True)
+
+        self.assertEqual(check([delta])[0], ("0.0.68", 23, source["revision"], "stable"))
+        for change in (dict(from_version="0.0.68"), dict(platform="macos-x86_64"), dict(platform="linux-x86_64"),
+                       dict(inno_compatible=True), dict(full_size=full + 1), dict(target_kind="windows_dir"),
+                       dict(target_tree_sha256="0"), dict(size=3)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check([dict(delta, **change)])
+        with self.assertRaises(ValueError):
+            check([])
+        (self.payload / delta["name"]).unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            check([delta])
+
+    def test_no_incomplete_signed_or_local_review_can_fall_back_to_an_empty_site(self):
+        missing = str(self.root / "missing")
+        for options, status in ((["--captures", missing], 2), (["--check-manifest"], 2), (
+            ["--captures", str(self.payload), "--receipt", missing, "--artifact", missing, "--support", missing,
+             "--next-keys", missing, "--receipt-sha256", "unknown", "--next-keys-sha256", "unknown",
+             "--revision", "unknown", "--version", "unknown", "--build", "0"], 1)):
+            with self.subTest(options=options), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as exit:
+                preview.main(["--offline", str(self.out), *options])
+            self.assertEqual(exit.exception.code, status)
+            self.assertNotIn(missing, err.getvalue())
+            self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

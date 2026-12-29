@@ -2,7 +2,7 @@
 use crate::ui::kit::{Appearance, Change};
 use crate::ui::video::{DecodeChoice, color::Choice as ColorChoice};
 use crate::ui::windows::{PlaybackEdit, ReferenceMode};
-use iris_app::shortcuts::{Command, Content, Keymap, Scheme};
+use iris_app::shortcuts::{Command, Content, Gesture, GestureAction, Keymap, Scheme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Page {
@@ -15,8 +15,10 @@ pub(super) enum Page {
     #[cfg(feature = "devtools")]
     AccountTrial,
     Guide,
+    Maintenance,
     Schemes,
     Keys(Content),
+    Gesture(Content, Gesture),
     Editor(Content, Command),
 }
 
@@ -29,6 +31,7 @@ pub(super) enum Item {
     Decode(DecodeChoice),
     Color(ColorChoice),
     Feedback,
+    Maintenance(super::maintenance::Topic),
     LocalRecording(bool),
     #[cfg(feature = "devtools")]
     Trial(crate::ui::account::trial::Choice),
@@ -37,12 +40,14 @@ pub(super) enum Item {
     Reference(ReferenceMode),
     Notes,
     TimeMarkers,
+    Resume(crate::progress::Choice),
     PhotoMarks,
     Plugins,
     Sources,
     Feed,
     Adjust(Change),
     Scheme(Scheme),
+    AssignGesture(Option<GestureAction>),
     Record {
         add: bool,
     },
@@ -58,6 +63,7 @@ pub(super) struct Menu {
     pub normal: bool,
     pub reference: Option<ReferenceMode>,
     pub profile: bool,
+    pub legacy_preview: bool,
     #[cfg(feature = "devtools")]
     pub trial: bool,
     pub local_recording: Option<bool>,
@@ -69,10 +75,13 @@ impl Menu {
     pub fn permits(self, item: Item) -> bool {
         match item {
             Item::Reference(_) => self.normal && self.reference.is_none(),
-            Item::Feed | Item::PhotoMarks | Item::TimeMarkers => {
+            Item::Feed | Item::PhotoMarks | Item::TimeMarkers | Item::Resume(_) => {
                 self.normal && self.profile && self.reference != Some(ReferenceMode::Preview)
             }
             Item::Notes => self.normal && self.profile,
+            Item::Maintenance(topic) if topic.preview() => {
+                self.normal && self.profile && self.reference.is_none() && self.legacy_preview
+            }
             Item::Sources => self.normal,
             #[cfg(feature = "devtools")]
             Item::Page(Page::AccountTrial) | Item::Trial(_) => {
@@ -144,8 +153,12 @@ impl Page {
                 #[cfg(feature = "devtools")]
                 Self::AccountTrial => "Offline account exercise".into(),
                 Self::Guide => "Getting started".into(),
+                Self::Maintenance => "Import and recovery".into(),
                 Self::Schemes => "Shortcut schemes".into(),
                 Self::Keys(content) => format!("{} shortcuts", content_en(content)),
+                Self::Gesture(scope, gesture) => {
+                    format!("{} · {}", content_en(scope), gesture.en())
+                }
                 Self::Editor(content, cmd) => format!("{} · {}", content_en(content), cmd.en()),
             };
         }
@@ -159,8 +172,10 @@ impl Page {
             #[cfg(feature = "devtools")]
             Self::AccountTrial => "离线账号演练".into(),
             Self::Guide => "帮助与入门".into(),
+            Self::Maintenance => "资料导入与恢复".into(),
             Self::Schemes => "快捷键方案".into(),
             Self::Keys(content) => format!("{}快捷键", content_name(content)),
+            Self::Gesture(scope, gesture) => format!("{} · {}", content_name(scope), gesture.zh()),
             Self::Editor(content, cmd) => format!("{} · {}", content_name(content), cmd.zh()),
         }
     }
@@ -194,15 +209,25 @@ impl Item {
                     #[cfg(feature = "devtools")]
                     Page::AccountTrial => "offline account exercise 模拟账号",
                     Page::Guide => "help getting started tutorial 引导",
+                    Page::Maintenance => {
+                        "import and recovery backup restore repair legacy profile queue favorites preferences 维护 导入旧资料 旧资料迁入 资料备份 修补 还原 恢复 收藏 播放队列 偏好 旧版笔记"
+                    }
                     Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
                     Page::Keys(scope) => match scope {
-                        Content::Audio => "audio shortcuts",
-                        Content::Image => "image photo shortcuts",
+                        Content::Audio => {
+                            "audio shortcuts mouse gestures wheel pointer 鼠标 手势 滚轮 侧键 中键"
+                        }
+                        Content::Image => {
+                            "image photo shortcuts mouse gestures pointer 鼠标 手势 侧键 中键"
+                        }
                         Content::Document => "document shortcuts",
-                        Content::Video => "video shortcuts",
+                        Content::Video => {
+                            "video shortcuts mouse gestures wheel pointer 鼠标 手势 滚轮 侧键 中键"
+                        }
                         Content::Idle => "idle shortcuts",
                     },
                     Page::Editor(_, cmd) => cmd.en(),
+                    Page::Gesture(_, gesture) => gesture.en(),
                 },
             ),
             Self::Audio => (
@@ -234,6 +259,7 @@ impl Item {
             ),
             #[cfg(feature = "devtools")]
             Self::Trial(choice) => (choice.names().0.into(), choice.names().1),
+            Self::Maintenance(topic) => (topic.title(false).into(), topic.title(true)),
             Self::Feedback => (
                 "离线反馈".into(),
                 "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数",
@@ -242,6 +268,10 @@ impl Item {
             Self::PhotoMarks => (
                 "当前照片评分与色标".into(),
                 "photo rating marks color label reject undo redo 标记 淘汰 撤销 重做",
+            ),
+            Self::Resume(choice) => (
+                choice.label(false),
+                "resume position conflict candidate playback 进度 冲突 候选",
             ),
             Self::TimeMarkers => (
                 "时间标记与导出".into(),
@@ -255,6 +285,8 @@ impl Item {
             Self::Feed => ("浏览合成信息流".into(), "browse sample feed"),
             Self::Adjust(change) => (change.names().0.into(), change.names().1),
             Self::Scheme(s) => (scheme_name(s).into(), s.id()),
+            Self::AssignGesture(Some(action)) => (action.zh().into(), action.en()),
+            Self::AssignGesture(None) => ("清除此手势".into(), "clear reset gesture"),
             Self::Record { add: false } => ("录制主快捷键".into(), "record replace"),
             Self::Record { add: true } => ("添加备用快捷键".into(), "record add"),
             Self::Reset => ("恢复此项默认键位".into(), "reset default"),
@@ -283,8 +315,10 @@ impl Item {
             Self::LocalRecording(true) => "Resume error counts in this window".into(),
             #[cfg(feature = "devtools")]
             Self::Trial(choice) => choice.names().1.into(),
+            Self::Maintenance(topic) => topic.title(true).into(),
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
+            Self::Resume(choice) => choice.label(true),
             Self::TimeMarkers => "Time markers and export".into(),
             Self::Notes => "Local notes and export".into(),
             Self::PhotoMarks => "Current photo rating and color label".into(),
@@ -292,6 +326,8 @@ impl Item {
             Self::Feed => "Browse sample feed".into(),
             Self::Adjust(change) => a.title(change).into(),
             Self::Scheme(s) => scheme_name(s).into(),
+            Self::AssignGesture(Some(action)) => action.en().into(),
+            Self::AssignGesture(None) => "Clear this gesture".into(),
             Self::Record { add: false } => "Record primary shortcut".into(),
             Self::Record { add: true } => "Add alternate shortcut".into(),
             Self::Reset => "Restore default shortcut".into(),
@@ -302,8 +338,9 @@ impl Item {
     }
 }
 
-fn candidate(
+pub(super) fn candidate(
     a: Appearance,
+    page: Page,
     item: Item,
     content: Content,
     map: &Keymap,
@@ -340,6 +377,16 @@ fn candidate(
             }
             labels.join(" · ")
         }
+        (_, Item::Page(Page::Gesture(scope, gesture))) => map
+            .gesture(scope, gesture)
+            .map_or_else(
+                || a.label("未设置", "Unassigned"),
+                |action| a.label(action.zh(), action.en()),
+            )
+            .into(),
+        (_, Item::AssignGesture(action)) if matches!(page, Page::Gesture(scope, gesture) if map.gesture(scope, gesture) == action) => {
+            a.label("当前设置", "Current").into()
+        }
         (_, Item::Scheme(scheme)) if scheme == map.scheme() => {
             a.label("当前方案", "Current").into()
         }
@@ -354,10 +401,12 @@ fn candidate(
                 format!("仅{}", content_name(scope))
             }
         }
+        (_, Item::Maintenance(topic)) if topic.preview() => a.label("只读预览", "Read only").into(),
+        (_, Item::Maintenance(_)) => a.label("操作说明", "Instructions").into(),
         (_, Item::Page(_)) => "›".into(),
         (_, Item::Adjust(setting)) => a.value(setting).into(),
         (_, Item::Playback(_)) => a.label("保存到资料", "Save to profile").into(),
-        (_, Item::FolderSkip(_)) => a.label("核对后应用", "Review first").into(),
+        (_, Item::FolderSkip(_) | Item::Resume(_)) => a.label("核对后应用", "Review first").into(),
         (_, Item::Reference(ReferenceMode::Play)) => a
             .label(
                 "队列独立，随主窗关闭",
@@ -446,6 +495,9 @@ pub(super) fn results(
             Item::Page(Page::Guide),
             Item::Feedback,
         ]);
+        if !query.trim().is_empty() {
+            items.push(Item::Page(Page::Maintenance));
+        }
     };
     match page {
         Page::Commands => {
@@ -518,13 +570,14 @@ pub(super) fn results(
         #[cfg(feature = "devtools")]
         Page::AccountTrial => items.extend(crate::ui::account::trial::Choice::ALL.map(Item::Trial)),
         Page::Guide => {
-            items.push(Item::Feedback);
+            items.extend([Item::Feedback, Item::Page(Page::Maintenance)]);
             for cmd in [OpenFile, OpenFolder, Command::JumpToTime, OpenSettings] {
                 if available(cmd) {
                     items.push(Item::Run(cmd));
                 }
             }
         }
+        Page::Maintenance => items.extend(super::maintenance::Topic::ALL.map(Item::Maintenance)),
         Page::Schemes => {
             items.extend(Scheme::ALL.map(Item::Scheme));
             items.extend([Item::Import(None), Item::Export(None)]);
@@ -532,12 +585,31 @@ pub(super) fn results(
         Page::Keys(scope) => {
             items.extend([Item::Import(Some(scope)), Item::Export(Some(scope))]);
             items.extend(
+                Gesture::ALL
+                    .iter()
+                    .copied()
+                    .filter(|gesture| !gesture.choices(scope).is_empty())
+                    .map(|gesture| Item::Page(Page::Gesture(scope, gesture))),
+            );
+            items.extend(
                 Command::ALL
                     .iter()
                     .copied()
                     .filter(|cmd| cmd.applies(scope) && !cmd.awaits_extension())
                     .map(|cmd| Item::Page(Page::Editor(scope, cmd))),
             );
+        }
+        Page::Gesture(scope, gesture) => {
+            items.extend(
+                gesture
+                    .choices(scope)
+                    .iter()
+                    .copied()
+                    .map(|action| Item::AssignGesture(Some(action))),
+            );
+            if map.gesture(scope, gesture).is_some() {
+                items.push(Item::AssignGesture(None));
+            }
         }
         Page::Editor(..) => items.extend([
             Item::Record { add: false },
@@ -549,7 +621,7 @@ pub(super) fn results(
     items
         .into_iter()
         .filter(|item| menu.permits(*item))
-        .filter_map(|item| candidate(menu.appearance, item, content, map, query))
+        .filter_map(|item| candidate(menu.appearance, page, item, content, map, query))
         .collect()
 }
 
@@ -937,6 +1009,57 @@ mod tests {
             row.item,
             Item::Run(Command::OpenFile | Command::OpenFolder) | Item::Feedback
         )));
+    }
+
+    #[test]
+    fn the_mouse_editor_lists_only_actions_that_the_stage_can_dispatch() {
+        let menu = Menu {
+            normal: true,
+            ..Menu::default()
+        };
+        let mut map = Keymap::default();
+        let page = Page::Gesture(Content::Video, Gesture::Middle);
+        let choose = Item::AssignGesture(Some(GestureAction::Mute));
+        let rows = results(
+            menu,
+            Page::Keys(Content::Video),
+            Content::Idle,
+            &map,
+            "中键 middle",
+            |_| false,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item, Item::Page(page));
+        let actions = results(menu, page, Content::Idle, &map, "mute", |_| false);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].item, choose);
+        map.confirm(
+            map.edit_gesture(Content::Video, Gesture::Middle, Some(GestureAction::Mute))
+                .unwrap(),
+        )
+        .unwrap();
+        let edits = results(menu, page, Content::Idle, &map, "", |_| false);
+        assert!(
+            edits
+                .iter()
+                .any(|row| row.item == Item::AssignGesture(None))
+        );
+        assert!(
+            edits
+                .iter()
+                .any(|row| row.item == choose && row.hint == "当前设置")
+        );
+        assert!(
+            results(
+                menu,
+                Page::Keys(Content::Image),
+                Content::Video,
+                &map,
+                "wheel",
+                |_| false
+            )
+            .is_empty()
+        );
     }
 
     #[test]

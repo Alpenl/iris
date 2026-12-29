@@ -3,29 +3,8 @@
 use super::{
     Action, CHANGED, Context, Desktop, Page, ProfileMode, Rc, Scope, Window, culling, runner,
 };
-use iris_plugin_host::install::ReleaseVerifier;
-use std::time::{Duration, Instant, SystemTime};
 
 const FAILED: &str = "插件未能请求照片比较。请重新检查命令和授权。";
-
-// A publisher approval can expire before the user's one-hour session.
-// Carry the earlier deadline into both permits so background writes also
-// stop when the window has not received a fresh event.
-pub(super) fn lease_deadline(installation: &runner::Installation) -> Result<Instant, &'static str> {
-    let (_, selected, trust) = installation;
-    let release = trust
-        .verify(selected.id(), selected.version())
-        .map_err(|_| CHANGED)?;
-    if release.sha256 != selected.sha256() || &release.source != selected.source() {
-        return Err(CHANGED);
-    }
-    let now = Instant::now();
-    let remaining = release
-        .valid_until
-        .duration_since(SystemTime::now())
-        .map_err(|_| CHANGED)?;
-    Ok(now + remaining.min(Duration::from_secs(3600)))
-}
 
 impl Desktop {
     pub(in crate::ui::plugins) fn waiting_for_comparison(&self) -> bool {

@@ -222,3 +222,151 @@ fn a_remote_whole_body_response_is_refused_with_no_second_request() {
     let result = exchange(&server, "387-408", &response, || worker::list(reader));
     assert!(result.is_err());
 }
+
+fn fail_image(
+    server: &std::net::TcpListener,
+    directory: &worker::Directory,
+    status: &str,
+) -> ReadError {
+    use session::tests::exchange_series;
+    let block = |start: usize, end: usize| {
+        let bytes = &SAMPLE[start..=end];
+        let mut data = format!("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/409\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n", bytes.len()).into_bytes();
+        data.extend_from_slice(bytes);
+        data
+    };
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+    exchange_series(
+        server,
+        &[
+            ("opaque", "0-29", &block(0, 29)),
+            ("opaque", "30-41", &block(30, 41)),
+            ("opaque", "42-111", response.as_bytes()),
+        ],
+        || {},
+        || worker::preview(&directory.archive, 0),
+    )
+    .err()
+    .unwrap()
+}
+
+#[test]
+fn temporary_directory_and_member_failures_allow_only_a_manual_retry_of_the_same_selection() {
+    use session::tests::{exchange, listener, save::select_at};
+    let (server, review) = listener();
+    let (mut session, _) = select_at(&server, review, 7, SAMPLE.len() as u64, "v1");
+    let stage = Stage::Review(session.open(0).unwrap());
+    let Stage::Review(file) = &stage else {
+        unreachable!()
+    };
+    let result = exchange(
+        &server,
+        "387-408",
+        "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+        || worker::list(grant(&file.source)),
+    );
+    assert_eq!(result.err(), Some(ReadError::Transport));
+    assert!(stage.retry_notice().is_some());
+    let directory = ranges(&server, &[(387, 408), (216, 386)], || {
+        worker::list(grant(&file.source))
+    })
+    .unwrap();
+    let mut book = Book::new(directory);
+    assert_eq!(book.page.visible(), &[0, 1, 2]);
+    book.choose(0).unwrap();
+    assert_eq!(book.page.prefix, "pages/");
+    assert!(book.row().is_none());
+    assert_eq!(book.choose(2), Err(ReadError::Denied));
+    book.choose(0).unwrap();
+    assert_eq!(book.row().unwrap().name, "pages/01.png");
+    assert_eq!(
+        fail_image(&server, &book.directory, "503 Unavailable"),
+        ReadError::Transport
+    );
+    let stage = Stage::Book(book);
+    assert!(stage.retry_notice().is_some());
+    let Stage::Book(mut book) = stage else {
+        unreachable!()
+    };
+    assert_eq!(book.selected, Some(0));
+    assert!(book.preview.is_none());
+    let archive = &book.directory.archive;
+    let image = ranges(&server, &[(0, 29), (30, 41), (42, 111)], || {
+        worker::preview(archive, 0)
+    })
+    .unwrap();
+    check_pixel(image);
+    book.back().unwrap();
+    assert_eq!(book.page.visible(), &[0]);
+    book.back().unwrap();
+    assert_eq!(book.page.visible(), &[0, 1, 2]);
+    assert!(book.page.prefix.is_empty());
+    assert!(!session.rows().is_empty());
+}
+
+#[test]
+fn a_changed_member_retires_just_that_listing_and_never_invalidates_its_replacement() {
+    use session::tests::{
+        exchange, listener,
+        save::{local, select_at},
+    };
+    let (server, review) = listener();
+    let (mut session, _) = select_at(&server, review, 7, SAMPLE.len() as u64, "v1");
+    let file = session.open(0).unwrap();
+    let old = session.selection_key(0);
+    let mut selected = Some(0);
+    let directory = ranges(&server, &[(387, 408), (216, 386)], || {
+        worker::list(grant(&file.source))
+    })
+    .unwrap();
+    let mut book = Book::new(directory);
+    book.choose(0).unwrap();
+    book.choose(0).unwrap();
+    assert_eq!(
+        fail_image(&server, &book.directory, "412 Changed"),
+        ReadError::Changed
+    );
+    assert!(!book.directory.archive.is_active());
+    assert!(Stage::Book(book).retry_notice().is_none());
+    assert!(!old.current(Some(&session), Some(1)));
+    assert!(old.invalidate(&mut session, &mut selected));
+    assert_eq!(selected, None);
+    assert!(!old.current(Some(&session), Some(0)));
+    local(&server, || {
+        assert!(session.open(0).is_err());
+        assert!(session.select(0).is_err());
+    });
+    // Only the user's explicit refresh replaces the listing. The same
+    // address, size and row number are insufficient to accept an old reply.
+    let xml = r#"<multistatus xmlns="DAV:"><response><href>/dav/opaque</href><propstat>
+        <prop><getcontentlength>409</getcontentlength><getetag>"v2"</getetag></prop>
+        <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
+    let reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+    let request = session.request(session.folder().clone()).unwrap();
+    session
+        .receive(exchange(&server, "", &reply, || request.run()).unwrap())
+        .unwrap();
+    selected = Some(0);
+    assert!(!old.current(Some(&session), selected));
+    assert!(!old.invalidate(&mut session, &mut selected));
+    assert_eq!(selected, Some(0));
+    assert!(session.selection_key(0).current(Some(&session), selected));
+    let fresh = local(&server, || session.open(0)).unwrap();
+    assert_eq!(
+        fresh.source.identity().object,
+        file.source.identity().object
+    );
+    assert_ne!(
+        fresh.source.identity().revision,
+        file.source.identity().revision
+    );
+    assert!(
+        file.source
+            .grant(ReadPurpose::Open, 0..file.size, file.expires)
+            .is_err()
+    );
+    assert!(grant(&fresh.source).check().is_ok());
+}

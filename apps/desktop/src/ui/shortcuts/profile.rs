@@ -1,19 +1,36 @@
 //! Byte conversion only. The profile owner or an authorized picker supplies
 //! the input and decides whether an approved change may be saved.
-use iris_app::shortcuts::{Bindings, Content, Error, Keymap, Preview, Scheme};
+use iris_app::shortcuts::{
+    Bindings, Content, Error, Gesture, GestureAction, Keymap, Preview, Scheme,
+};
 use iris_base::bounded_json::{self, BoundedJsonError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 256 * 1024;
+fn scope_id(content: Content) -> &'static str {
+    match content {
+        Content::Video => "video",
+        Content::Audio => "audio",
+        Content::Image => "image",
+        Content::Document => "document",
+        Content::Idle => "idle",
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     scheme: String,
+    // Legacy flat documents have no scope. New projections keep their
+    // destination even if moved, renamed or emptied before reimport.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    scope: String,
     overrides: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     extra_bindings: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gestures: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,12 +49,34 @@ impl From<BoundedJsonError> for FileError {
     }
 }
 
-fn parse(bytes: &[u8]) -> Result<Bindings, FileError> {
+fn parse(bytes: &[u8], target: Option<Content>) -> Result<Bindings, FileError> {
     let data: Document = bounded_json::decode_exact(bytes, MAX_BYTES)?;
+    if !data.scope.is_empty() && target.map(scope_id) != Some(data.scope.as_str()) {
+        return Err(FileError::Binding(Error::Scoped));
+    }
+    let mut gestures = BTreeMap::new();
+    for (scope, rows) in data.gestures {
+        let content = Content::ALL
+            .into_iter()
+            .find(|&item| scope_id(item) == scope)
+            .ok_or(FileError::Invalid)?;
+        if target.is_some_and(|expected| expected != content) {
+            return Err(FileError::Binding(Error::Scoped));
+        }
+        if rows.is_empty() {
+            return Err(FileError::Invalid);
+        }
+        for (name, choice) in rows {
+            let gesture = Gesture::from_id(&name).ok_or(FileError::Invalid)?;
+            let action = GestureAction::from_id(&choice).ok_or(FileError::Invalid)?;
+            gestures.insert((content, gesture), action);
+        }
+    }
     let profile = Bindings {
         scheme: Scheme::from_id(&data.scheme).ok_or(FileError::Invalid)?,
         overrides: data.overrides,
         extra_bindings: data.extra_bindings,
+        gestures,
     };
     Ok(profile)
 }
@@ -48,33 +87,47 @@ pub fn preview_for_json(
     bytes: &[u8],
 ) -> Result<Preview, FileError> {
     let preview = current
-        .import_for(content, parse(bytes)?)
+        .import_for(content, parse(bytes, Some(content))?)
         .map_err(FileError::Binding)?;
     export_for_json(preview.candidate(), content)?;
     Ok(preview)
 }
 
 pub fn preview_json(current: &Keymap, bytes: &[u8]) -> Result<Preview, FileError> {
-    let preview = current.import(parse(bytes)?).map_err(FileError::Binding)?;
+    let preview = current
+        .import(parse(bytes, None)?)
+        .map_err(FileError::Binding)?;
     // Bound the encoded bytes as well as the source before asking for consent.
     export_json(preview.candidate())?;
     Ok(preview)
 }
 
 pub fn export_json(current: &Keymap) -> Result<Vec<u8>, FileError> {
-    encode(current.export().map_err(FileError::Binding)?)
+    encode(current.export().map_err(FileError::Binding)?, None)
 }
 
 pub fn export_for_json(current: &Keymap, content: Content) -> Result<Vec<u8>, FileError> {
-    encode(current.export_for(content).map_err(FileError::Binding)?)
+    encode(
+        current.export_for(content).map_err(FileError::Binding)?,
+        Some(content),
+    )
 }
 
-fn encode(profile: Bindings) -> Result<Vec<u8>, FileError> {
-    let document = Document {
+fn encode(profile: Bindings, scope: Option<Content>) -> Result<Vec<u8>, FileError> {
+    let mut document = Document {
         scheme: profile.scheme.id().into(),
+        scope: scope.map_or("", scope_id).into(),
         overrides: profile.overrides,
         extra_bindings: profile.extra_bindings,
+        gestures: BTreeMap::new(),
     };
+    for ((content, gesture), action) in profile.gestures {
+        document
+            .gestures
+            .entry(scope_id(content).into())
+            .or_default()
+            .insert(gesture.id().into(), action.id().into());
+    }
     Ok(bounded_json::encode(&document, MAX_BYTES)?)
 }
 
@@ -82,6 +135,108 @@ fn encode(profile: Bindings) -> Result<Vec<u8>, FileError> {
 mod tests {
     use super::*;
     use iris_app::shortcuts::Command;
+
+    #[test]
+    fn a_scoped_file_cannot_be_renamed_into_a_full_import_or_another_category() {
+        use iris_app::shortcuts::Edit;
+        let mut map = Keymap::default();
+        map.confirm(
+            map.edit(Command::TogglePause, Content::Video, Edit::Replace("f8"))
+                .unwrap(),
+        )
+        .unwrap();
+        let other = Keymap::default();
+        for content in Content::ALL {
+            let bytes = export_for_json(&map, content).unwrap();
+            assert!(matches!(
+                preview_json(&other, &bytes),
+                Err(FileError::Binding(Error::Scoped))
+            ));
+            for destination in Content::ALL {
+                let review = preview_for_json(&other, destination, &bytes);
+                if content == destination {
+                    let candidate = review.unwrap();
+                    assert_eq!(
+                        candidate.candidate().export_for(content),
+                        map.export_for(content)
+                    );
+                    assert_eq!(
+                        candidate
+                            .candidate()
+                            .recorded(Command::TogglePause, Content::Audio),
+                        ["space"]
+                    );
+                } else {
+                    assert!(matches!(review, Err(FileError::Binding(Error::Scoped))));
+                }
+            }
+        }
+        let legacy = br#"{"scheme":"iris_default","overrides":{"toggle_pause":"f8"}}"#;
+        let scoped = preview_for_json(&other, Content::Video, legacy).unwrap();
+        assert_eq!(
+            scoped
+                .candidate()
+                .recorded(Command::TogglePause, Content::Video),
+            ["f8"]
+        );
+        assert_eq!(
+            scoped
+                .candidate()
+                .recorded(Command::TogglePause, Content::Audio),
+            ["space"]
+        );
+        assert!(preview_json(&other, legacy).is_ok());
+    }
+
+    #[test]
+    fn legacy_files_stay_sparse_and_only_an_explicit_import_restores_window_gestures() {
+        let mut map = Keymap::default();
+        let legacy = export_json(&map).unwrap();
+        assert!(!std::str::from_utf8(&legacy).unwrap().contains("gestures"));
+        let sample = br#"{"scheme":"iris_default","overrides":{},"gestures":{"video":{"middle_click":"toggle_mute","side_buttons":"media_prev_next"},"audio":{"ctrl_wheel":"volume"}}}"#;
+        let preview = preview_json(&map, sample).unwrap();
+        assert_eq!(preview.gesture_changes().len(), 3);
+        assert_eq!(map.export(), Ok(Bindings::default()));
+        map.confirm(preview).unwrap();
+        let saved = export_json(&map).unwrap();
+        let next = Keymap::default();
+        let review = preview_json(&next, &saved).unwrap();
+        assert_eq!(review.candidate().export(), map.export());
+        let video = export_for_json(&map, Content::Video).unwrap();
+        assert!(!std::str::from_utf8(&video).unwrap().contains("ctrl_wheel"));
+        assert!(matches!(
+            preview_for_json(&next, Content::Audio, &video),
+            Err(FileError::Binding(Error::Scoped))
+        ));
+        let reset = preview_for_json(&map, Content::Video, &legacy).unwrap();
+        assert_eq!(reset.gesture_changes().len(), 2);
+        map.confirm(reset).unwrap();
+        assert_eq!(map.gesture(Content::Video, Gesture::Middle), None);
+        assert_eq!(
+            map.gesture(Content::Audio, Gesture::ControlWheel),
+            Some(GestureAction::Volume)
+        );
+    }
+
+    #[test]
+    fn a_file_cannot_bind_quit_privacy_or_a_duplicate_mouse_action() {
+        let current = Keymap::default();
+        for rows in [
+            r#"{"video":{"middle_click":"quit"}}"#,
+            r#"{"video":{"middle_click":"toggle_privacy_mode"}}"#,
+            r#"{"image":{"middle_click":"photo_trash"}}"#,
+            r#"{"video":{"middle_click":"open_file"}}"#,
+            r#"{"video":{"side_buttons":"open_palette"}}"#,
+            r#"{"video":{"video_wheel":"volume","video_\u0077heel":"speed"}}"#,
+            r#"{"video":{"single_click_pause":"toggle_playback","video_double_click":"toggle_fullscreen"}}"#,
+            r#"{"document":{"side_buttons":"media_prev_next"}}"#,
+        ] {
+            let bytes =
+                format!(r#"{{"scheme":"iris_default","overrides":{{}},"gestures":{rows}}}"#);
+            assert!(preview_json(&current, bytes.as_bytes()).is_err());
+        }
+        assert_eq!(current.export(), Ok(Bindings::default()));
+    }
 
     #[test]
     fn existing_files_round_trip_including_navigation_and_dormant_actions() {

@@ -489,6 +489,87 @@ fn playback_yields_interaction_prioritizes_foreground_and_revocation_releases_pa
 }
 
 #[test]
+fn cancelled_work_releases_the_slot_and_entire_pcm_budget_before_the_next_idle_turn() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.reclaim");
+    let pcm = Sample::audio(-200, 750);
+    let budget = LOUD.len() + 12 + pcm.data.len();
+    let mut queue = Jobs::new(1, ProfileMode::Normal, budget).unwrap();
+    Sample::new(LOUD).install(&fx, &mut queue, &owner);
+    let req = pcm.request(&owner, 1);
+    let mut first = fx.authorize(&req);
+    queue
+        .start(&fx.host(), &mut first, req, Persistence::Temporary)
+        .unwrap();
+    assert_eq!(queue.bytes_in_use(), budget);
+    let stale = queue.control(1).unwrap();
+    stale.set_paused(true);
+    let mut second = fx.authorize(&pcm.request(&owner, 1));
+    assert_eq!(
+        queue.start(
+            &fx.host(),
+            &mut second,
+            pcm.request(&owner, 1),
+            Persistence::Temporary
+        ),
+        Err(Error::Pending)
+    );
+    stale.cancel();
+    // No advance call between cancellation and submitting the same id again.
+    queue
+        .start(
+            &fx.host(),
+            &mut second,
+            pcm.request(&owner, 1),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    stale.cancel();
+    assert_eq!(queue.bytes_in_use(), budget);
+    assert_eq!(queue.advance(&fx.host(), Pressure::Playback), Ok(None));
+    assert_eq!(queue.advance(&fx.host(), Pressure::Interactive), Ok(None));
+    let current = queue.control(1).unwrap();
+    assert!(!current.paused());
+    current.cancel();
+    let mut update = Sample::new(QUIET);
+    update.id.revision = 2;
+    update.install(&fx, &mut queue, &owner);
+    assert_eq!(queue.bytes_in_use(), QUIET.len() + 12);
+    assert_eq!(queue.uninstall(&owner), QUIET.len() + 12);
+    assert_eq!(queue.bytes_in_use(), 0);
+}
+
+#[test]
+fn a_stopped_invocation_does_not_block_discarding_the_reviewed_local_checkpoint() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.discard");
+    let mut queue = jobs();
+    Sample::new(LOUD).install(&fx, &mut queue, &owner);
+    let pcm = Sample::audio(200, 2);
+    let req = pcm.request(&owner, 3);
+    let mut session = fx.authorize(&req);
+    let mut journal = Records::default();
+    queue
+        .start(
+            &fx.host(),
+            &mut session,
+            req,
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: None,
+            },
+        )
+        .unwrap();
+    let saved = queue.local_checkpoint(&journal, 3).unwrap();
+    let current = queue.control(3).unwrap();
+    assert_eq!(queue.cancel_local(&mut journal, saved), Err(Error::Pending));
+    current.cancel();
+    queue.cancel_local(&mut journal, saved).unwrap();
+    assert_eq!(queue.local_checkpoint(&journal, 3), Err(Error::Closed));
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+}
+
+#[test]
 fn an_explicit_pause_survives_restart_and_stale_controls_cannot_cancel_its_successor() {
     let mut fx = Fixture::new();
     let owner = fx.register("sample.pause");

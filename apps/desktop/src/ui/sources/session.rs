@@ -137,7 +137,54 @@ pub(super) struct Selection {
     pub expires: Instant,
 }
 
+/// A row number is meaningful only for this approved listing. A refresh,
+/// even at the same URL and length, requires another explicit selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectionKey {
+    listing: (u64, u64),
+    row: usize,
+}
+
+impl SelectionKey {
+    pub(super) fn current(self, session: Option<&Session>, selected: Option<usize>) -> bool {
+        selected == Some(self.row)
+            && session.is_some_and(|s| {
+                s.listing_id() == self.listing
+                    && s.check(&s.folder).is_ok()
+                    && matches!(
+                        s.rows.get(self.row).map(|item| &item.target),
+                        Some(Target::File {
+                            size: Some(1..),
+                            etag: Some(_),
+                            ..
+                        })
+                    )
+            })
+    }
+
+    /// Retire only this row. A fresh PROPFIND can make it selectable
+    /// again, but a failed GET never starts a refresh or opens a new grant.
+    pub(super) fn invalidate(self, session: &mut Session, selected: &mut Option<usize>) -> bool {
+        if !self.current(Some(session), *selected) {
+            return false;
+        }
+        let Target::File { etag, .. } = &mut session.rows[self.row].target else {
+            return false;
+        };
+        *etag = None;
+        *selected = None;
+        true
+    }
+}
+
 impl Session {
+    pub(super) fn selection_key(&self, row: usize) -> SelectionKey {
+        SelectionKey {
+            listing: self.listing_id(),
+            row,
+        }
+    }
+
     pub(super) fn confirmed_local(&self) -> bool {
         matches!(self.destination, HttpDestination::ConfirmedLocal(_))
     }

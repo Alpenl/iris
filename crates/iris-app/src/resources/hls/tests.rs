@@ -191,6 +191,32 @@ fn only_reviewed_segments_reach_the_viewer_once_and_authorization_outlives_deliv
 }
 
 #[test]
+fn a_lost_destination_withdraws_remaining_segments_without_touching_sibling_grants() {
+    let listener = listener();
+    let [root, first, second] = selections(&listener, TWO.len());
+    let sibling = grant(&first);
+    let vod = open(&listener, &root)
+        .approve(vec![grant(&first), grant(&second)])
+        .unwrap();
+    let result = serve(&listener, &[(&name(ONE), ONE, Reply::Exact)], || {
+        let permit = std::cell::Cell::new(true);
+        let mut reported = Vec::new();
+        let result = vod.read_checked(
+            || permit.get(),
+            |bytes| {
+                reported.push(bytes);
+                permit.set(false);
+            },
+        );
+        (result, reported)
+    });
+    assert_eq!(result, (Err(ReadError::Revoked), vec![ONE.len() as u64]));
+    assert_eq!(vod.check(), Err(ReadError::Revoked));
+    assert_eq!(sibling.check(), Ok(()));
+    assert_eq!(grant(&second).check(), Ok(()));
+}
+
+#[test]
 fn same_validator_with_replaced_bytes_or_one_missing_final_pes_loses_the_entire_result() {
     let mut replaced = TWO.to_vec();
     replaced[500] ^= 1;

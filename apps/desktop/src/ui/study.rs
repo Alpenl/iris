@@ -52,6 +52,7 @@ pub(super) struct Study {
     panel: Option<Panel>,
     marks: marks::State,
     notes: Option<notes::Notes>,
+    note_return: Option<notes::Citation>,
     deliveries: Deliveries,
     pending_seek: Option<iris_app::Command>,
     seek: u64,

@@ -87,10 +87,24 @@ struct Output {
 
 pub(super) struct Plan {
     display: std::sync::Weak<super::Permit>,
+    selection: Selection,
+    batch: Batch,
+}
+
+pub(super) struct Publication {
+    pub(super) status: String,
+    pub(super) retry: Option<Retry>,
+}
+
+/// Retain the original directory handle and exact reviewed selection. This
+/// cannot publish anything until a new review has completed.
+pub(super) struct Retry(Plan);
+
+struct Batch {
     anchor: NewFile,
     folder: PathBuf,
-    selection: Selection,
     files: Vec<Output>,
+    completed: usize,
     renamed: usize,
     bytes: u64,
 }
@@ -216,29 +230,102 @@ impl Review {
         }
         Ok(Plan {
             display,
-            anchor: anchor.ok_or(EMPTY)?,
-            folder,
             selection,
-            files,
-            renamed,
-            bytes,
+            batch: Batch {
+                anchor: anchor.ok_or(EMPTY)?,
+                folder,
+                files,
+                completed: 0,
+                renamed,
+                bytes,
+            },
         })
+    }
+}
+
+impl Output {
+    fn current(&self) -> bool {
+        startup::resolve_local(&self.source).as_ref() == Some(&self.source)
+            && FileStamp::verify(&self.source, Some(&self.stamp)).is_ok()
+    }
+}
+
+impl Batch {
+    fn pending(&self) -> &[Output] {
+        &self.files[self.completed..]
+    }
+
+    fn publish(&mut self, allowed: impl Fn() -> bool) -> io::Result<()> {
+        while let Some(output) = self.files.get(self.completed) {
+            copy_one(&self.anchor, output, &allowed)?;
+            self.completed += 1;
+        }
+        Ok(())
+    }
+
+    /// The previous anchor may already have been published. Each sibling
+    /// must still belong to that very directory, even if its name was reused.
+    fn replan(mut self, allowed: impl Fn() -> bool) -> Result<Self, &'static str> {
+        let mut anchor = Some(self.anchor);
+        let mut names = Names::default();
+        self.renamed = 0;
+        self.bytes = 0;
+        for output in &mut self.files[self.completed..] {
+            if !allowed() {
+                return Err(STOPPED);
+            }
+            if !output.current() {
+                return Err(CHANGED);
+            }
+            let original = output
+                .source
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or(CHANGED)?;
+            output.name = target(&mut names, &mut anchor, &self.folder, original, &allowed)
+                .map_err(|_| TARGET)?;
+            self.renamed += usize::from(output.name != original);
+            self.bytes = self.bytes.checked_add(output.stamp.len()).ok_or(TARGET)?;
+        }
+        self.anchor = anchor.ok_or(TARGET)?;
+        Ok(self)
+    }
+}
+
+impl Retry {
+    pub(super) async fn review(
+        self,
+        profile: ProfileClient,
+        photos: Arc<[Photo]>,
+        filter: PhotoFilter,
+        job: Job,
+    ) -> Result<Plan, &'static str> {
+        let mut plan = self.0;
+        plan.check(&profile, photos, filter, &job).await?;
+        plan.batch = plan.batch.replan(|| job.check().is_ok())?;
+        Ok(plan)
     }
 }
 
 impl Plan {
     pub(super) fn review(&self) -> String {
+        let batch = &self.batch;
+        let prefix = if batch.completed == 0 {
+            String::new()
+        } else {
+            format!("已复制 {} 张。仅确认剩余照片。", batch.completed)
+        };
         format!(
-            "向 {} 新建 {} 张照片，共 {} 字节。同名避让 {} 张，不覆盖已有文件。",
-            self.folder.display(),
-            self.files.len(),
-            self.bytes,
-            self.renamed
+            "{prefix}向 {} 新建 {} 张照片，共 {} 字节。同名避让 {} 张，不覆盖已有文件。",
+            batch.folder.display(),
+            batch.pending().len(),
+            batch.bytes,
+            batch.renamed
         )
     }
 
     pub(super) fn names(&self) -> impl ExactSizeIterator<Item = String> {
-        self.files.iter().map(|file| {
+        self.batch.pending().iter().map(|file| {
             let source = startup::file_title(&file.source);
             if source == file.name {
                 source
@@ -248,41 +335,57 @@ impl Plan {
         })
     }
 
+    async fn check(
+        &self,
+        profile: &ProfileClient,
+        photos: Arc<[Photo]>,
+        filter: PhotoFilter,
+        job: &Job,
+    ) -> Result<(), &'static str> {
+        job.check_origin(&self.display)?;
+        if self.selection != selection(profile, photos, filter, job).await?
+            || startup::resolve_local(&self.batch.folder).as_ref() != Some(&self.batch.folder)
+        {
+            return Err(ALTERED);
+        }
+        job.check()
+    }
+
     pub(super) async fn publish(
-        self,
+        mut self,
         profile: ProfileClient,
         photos: Arc<[Photo]>,
         filter: PhotoFilter,
         job: Job,
-    ) -> Result<String, &'static str> {
-        job.check_origin(&self.display)?;
-        if self.selection != selection(&profile, photos, filter, &job).await?
-            || startup::resolve_local(&self.folder).as_ref() != Some(&self.folder)
-        {
-            return Err(ALTERED);
+    ) -> Result<Publication, &'static str> {
+        self.check(&profile, photos, filter, &job).await?;
+        let result = self.batch.publish(|| job.check().is_ok());
+        let done = self.batch.completed;
+        if let Err(error) = result {
+            let stopped = &self.batch.files[done].name;
+            let conflict = error.kind() == io::ErrorKind::AlreadyExists && job.check().is_ok();
+            let status = if conflict {
+                format!(
+                    "已复制 {done} 张。「{stopped}」已被占用或目标已更改。按 R 重新核对剩余 {} 张的文件名。",
+                    self.batch.pending().len()
+                )
+            } else {
+                format!("已复制 {done} 张。在「{stopped}」处停止，请核对目标文件夹后重新确认。")
+            };
+            return Ok(Publication {
+                status,
+                retry: conflict.then_some(Retry(self)),
+            });
         }
-        let allowed = || job.check().is_ok();
-        for (done, output) in self.files.iter().enumerate() {
-            if !allowed() || copy_one(&self.anchor, output, allowed).is_err() {
-                return Ok(format!(
-                    "已复制 {done} 张。在「{}」处停止，请核对目标文件夹后重新确认。",
-                    output.name
-                ));
-            }
-        }
-        Ok(format!(
-            "已复制 {} 张照片，原图保持不变。",
-            self.files.len()
-        ))
+        Ok(Publication {
+            status: format!("已复制 {done} 张照片，原图保持不变。"),
+            retry: None,
+        })
     }
 }
 
 fn copy_one(anchor: &NewFile, output: &Output, allowed: impl Fn() -> bool) -> io::Result<()> {
-    let unchanged = || {
-        allowed()
-            && startup::resolve_local(&output.source).as_ref() == Some(&output.source)
-            && FileStamp::verify(&output.source, Some(&output.stamp)).is_ok()
-    };
+    let unchanged = || allowed() && output.current();
     if !unchanged() {
         return Err(io::ErrorKind::Interrupted.into());
     }

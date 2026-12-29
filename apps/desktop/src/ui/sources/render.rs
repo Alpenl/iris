@@ -88,6 +88,17 @@ impl Panel {
                 return body;
             }
             if self.reading.is_some() {
+                if let Some(progress) = self.media_progress {
+                    let status = progress.description();
+                    return body.child(
+                        div()
+                            .id("source-playback-status")
+                            .role(Role::Status)
+                            .aria_label(status.clone())
+                            .text_color(rgb(SECONDARY))
+                            .child(status),
+                    );
+                }
                 if self.manifest_selected() {
                     return body.child(hint(
                         "正在按本次授权读取 HLS 内容。取消将中止当前请求并清理临时文件。",

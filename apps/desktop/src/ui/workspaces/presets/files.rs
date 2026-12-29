@@ -266,6 +266,24 @@ mod tests {
     }
 
     #[test]
+    fn a_theme_export_does_not_change_the_other_windows_layout_or_grant_a_plugin() {
+        let root = tempfile::tempdir().unwrap();
+        let token = CancelToken::new();
+        let other = Slot::Compare.layout(None).unwrap();
+        let mut draft = other.clone();
+        draft.change(super::super::Edit::Theme);
+        draft.change(super::super::Edit::Theme);
+        assert_eq!(transfer(root.path(), Some(draft.clone()), &token), Ok(None));
+        let file = root.path().join(NAME);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains(r#""oled""#));
+        assert_eq!(transfer(&file, None, &token), Ok(Some(draft)));
+        std::fs::write(&file, saved.replace("oled", "self")).unwrap();
+        assert_eq!(transfer(&file, None, &token), Err(Notice::Read));
+        assert_eq!(other, Slot::Compare.layout(None).unwrap());
+    }
+
+    #[test]
     fn dropping_an_editor_with_a_pending_picker_revokes_only_that_transfer() {
         let first = CancelToken::new();
         let other = CancelToken::new();

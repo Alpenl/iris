@@ -19,10 +19,13 @@ enum Button {
     Format,
     Copy,
     Save,
+    Retry,
+    Discard,
     Close,
 }
 
-const ACTIONS: [Button; 8] = [
+const RECOVER: &[Button] = &[Button::Retry, Button::Discard, Button::Close];
+const ACTIONS: &[Button] = &[
     Button::Previous,
     Button::Next,
     Button::Jump,
@@ -61,6 +64,9 @@ impl Panel {
         if action == Button::Close {
             return true;
         }
+        if !self.buttons.iter().any(|(b, _)| *b == action) {
+            return false;
+        }
         let Some(items) = items.filter(|_| !self.busy) else {
             return false;
         };
@@ -69,6 +75,8 @@ impl Panel {
                 self.neighbor(items, action == Button::Next).is_some()
             }
             Button::Jump | Button::Scope => self.selected.is_some(),
+            Button::Discard => true,
+            Button::Retry => items.items().len() < Markers::LIMIT,
             _ => self.selected.is_some() || (self.all && !self.chapters.is_empty()),
         }
     }
@@ -80,10 +88,9 @@ impl Panel {
             .iter()
             .find(|(_, f)| f.is_focused(window))
             .map(|(a, _)| *a);
-        self.buttons = ACTIONS
-            .into_iter()
-            .map(|b| (b, cx.focus_handle()))
-            .collect();
+        for (_, focus) in &mut self.buttons {
+            *focus = cx.focus_handle();
+        }
         if let Some(button) = previous {
             let focus = self
                 .buttons
@@ -162,10 +169,14 @@ impl Desktop {
         let panel = Panel {
             previous: window.focused(cx).map(|handle| handle.downgrade()),
             document: cx.focus_handle(),
-            buttons: ACTIONS
-                .into_iter()
-                .map(|b| (b, cx.focus_handle()))
-                .collect(),
+            buttons: if self.timeline.notes.draft.is_some() {
+                RECOVER
+            } else {
+                ACTIONS
+            }
+            .iter()
+            .map(|&b| (b, cx.focus_handle()))
+            .collect(),
             selected: None,
             format: Format::Markdown,
             all: false,
@@ -232,8 +243,13 @@ impl Desktop {
             "标记或媒体已变化，请重新打开时间标记。",
             "The media or markers changed. Reopen time markers.",
         ));
+        let same_cut = self.timeline.notes.cut == self.marker_cut();
+        let draft = self.timeline.notes.draft.take();
         self.timeline.notes.cut = None;
         self.refresh_markers(cx);
+        if same_cut {
+            self.timeline.notes.draft = draft;
+        }
     }
 
     fn marker_panel_action(&mut self, action: Button, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,6 +287,19 @@ impl Desktop {
                     Format::Ffmetadata => Format::Markdown,
                 }
             }
+            Button::Discard => {
+                self.timeline.notes.draft = None;
+                self.close_markers(window, cx);
+                self.message = Some(self.appearance.label(
+                    "已放弃本窗待保存的标记。",
+                    "Discarded this window’s pending marker.",
+                ));
+                return;
+            }
+            Button::Retry => {
+                self.retry_marker(window, cx);
+                return;
+            }
             Button::Jump | Button::Copy | Button::Save => {
                 self.submit_marker_action(action, window, cx);
                 return;
@@ -279,6 +308,28 @@ impl Desktop {
         }
         panel.status = "";
         panel.rebind(window, cx);
+    }
+
+    fn retry_marker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notes = &self.timeline.notes;
+        let (Some(cut), Some(draft), Some(row)) =
+            (self.marker_cut(), notes.draft.clone(), notes.row.as_ref())
+        else {
+            return;
+        };
+        let Some(save) = self
+            .marker_access()
+            .and_then(|access| access.retry_marker(&self.player, cut.0, row, &draft))
+        else {
+            self.markers_changed(window, cx);
+            return;
+        };
+        self.close_markers(window, cx);
+        self.read_markers(cut, save, Some(draft), cx);
+        self.message = Some(
+            self.appearance
+                .label("正在追加原位置的标记…", "Adding marker at original time…"),
+        );
     }
 
     pub(in crate::ui) fn marker_panel_key(

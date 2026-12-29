@@ -71,11 +71,21 @@ impl FeedbackPreview {
     }
 
     pub fn include_errors(&mut self, diagnostics: &Diagnostics) -> bool {
+        self.include_errors_localized(diagnostics, false)
+    }
+
+    /// Localize only the fixed heading. The preview owns the reviewed text
+    /// and exact counts for both copy and export.
+    pub fn include_errors_localized(&mut self, diagnostics: &Diagnostics, english: bool) -> bool {
         if self.local.is_some() {
             return false;
         }
         self.local = diagnostics.preview_local(|counts| {
-            self.text.push_str("\n\n本机错误摘要\n");
+            self.text.push_str(if english {
+                "\n\nLocal error summary\n"
+            } else {
+                "\n\n本机错误摘要\n"
+            });
             self.text.push_str(counts);
         });
         self.local.is_some()
@@ -178,6 +188,28 @@ mod tests {
         local.clear_local();
         assert!(!report.current(&local));
         assert!(!report.live());
+    }
+
+    #[test]
+    fn heading_language_preserves_the_authored_line_and_revocable_counts() {
+        use crate::diagnostics::{Diagnostics, Fault, Scope};
+        for (english, heading) in [(true, "Local error summary"), (false, "本机错误摘要")] {
+            let mut d = Diagnostics::new(Scope::Normal);
+            let author = "  本机错误摘要 · Local error summary ⭐  ";
+            let mut report = FeedbackPreview::new(author).unwrap();
+            assert!(!report.include_errors_localized(&d, english));
+            assert_eq!(report.text(), author);
+            d.record_error(Fault::Open);
+            assert!(report.include_errors_localized(&d, english));
+            assert!(!report.include_errors_localized(&d, !english));
+            assert_eq!(report.author(), author);
+            assert_eq!(
+                report.text(),
+                format!("{author}\n\n{heading}\nplayer open 1\n")
+            );
+            d.clear_local();
+            assert!(!report.live());
+        }
     }
 
     #[test]

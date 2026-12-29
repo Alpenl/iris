@@ -90,14 +90,14 @@ fn name(scope: Option<Content>) -> &'static str {
 fn import_message(scope: Option<Content>, a: crate::ui::kit::Appearance) -> String {
     match scope {
         Some(content) if a.english() => format!(
-            "This import replaces shortcuts for {} only.",
+            "This import replaces shortcuts and gestures for {} only.",
             super::catalog::content_label(content, a)
         ),
-        Some(content) => format!("导入将替换{}快捷键。", super::catalog::content_label(content, a)),
+        Some(content) => format!("导入将替换{}快捷键和手势。", super::catalog::content_label(content, a)),
         None => a
             .label(
-                "完整导入将替换本窗口全部快捷键，包括单独调整的内容类别。",
-                "This replaces every shortcut in this window, including changes for individual content types.",
+                "完整导入将替换本窗口全部快捷键和手势，包括单独调整的内容类别。",
+                "This replaces every shortcut and gesture in this window, including changes for individual content types.",
             )
             .to_owned(),
     }
@@ -120,7 +120,7 @@ fn transfer(
     if token.is_cancelled() {
         return Err(Issue::Cancelled);
     }
-    if !path.is_absolute() {
+    if !path.is_absolute() || !crate::startup::is_local_path(path) {
         return Err(Issue::NonLocal);
     }
     if export {
@@ -151,7 +151,7 @@ fn transfer(
 }
 
 impl Desktop {
-    fn still_picking(
+    pub(super) fn still_picking(
         &mut self,
         token: &CancelToken,
         window: &mut Window,
@@ -172,7 +172,8 @@ impl Desktop {
     ) {
         let token = CancelToken::new();
         let a = self.appearance;
-        let (title, body) = if export {
+        let keep_file = export && self.mode == crate::startup::Mode::Private;
+        let (title, mut body) = if export {
             (
                 a.label("导出快捷键", "Export shortcuts"),
                 if a.english() {
@@ -194,6 +195,12 @@ impl Desktop {
                 .to_owned(),
             )
         };
+        if keep_file {
+            body.push_str(a.label(
+                "关闭隐私窗口后，导出的文件仍会保留。",
+                " The exported file remains after this private window closes.",
+            ));
+        }
         self.present_prompt(
             title,
             body,
@@ -205,7 +212,9 @@ impl Desktop {
             files: !export,
             directories: export,
             multiple: false,
-            prompt: Some(if export {
+            prompt: Some(if keep_file {
+                a.label("导出并保留文件", "Export and keep file").into()
+            } else if export {
                 format!("{} {}", a.label("导出", "Export"), name(scope)).into()
             } else {
                 a.label("预览导入", "Preview import").into()
@@ -296,6 +305,23 @@ mod tests {
         assert!(import_message(None, a).contains("individual content types"));
         assert_eq!(Issue::from(FileError::Binding(Error::Scoped)), Issue::Scope);
         assert_eq!(Issue::from(FileError::TooLarge), Issue::TooLarge);
+    }
+
+    #[test]
+    fn nonlocal_picker_results_are_rejected_before_opening_anything() {
+        let map = Keymap::default();
+        for export in [true, false] {
+            assert!(matches!(
+                transfer(
+                    Path::new("//host/share/keymap.json"),
+                    &map,
+                    None,
+                    export,
+                    &CancelToken::new()
+                ),
+                Err(Issue::NonLocal)
+            ));
+        }
     }
 
     #[test]

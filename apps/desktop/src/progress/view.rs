@@ -1,7 +1,7 @@
 //! Window hooks for the profile-wide progress coordinator.
 use super::Desktop;
 use crate::{
-    progress::{Checkpoint, folders::Folder},
+    progress::{Checkpoint, Choice, Resolution, folders::Folder},
     startup::Mode,
 };
 use futures::FutureExt;
@@ -158,6 +158,12 @@ impl Desktop {
                     Some((target, Ok(track))) if track.current(&view.player, target) => {
                         view.target = Some(target);
                         if view.current_progress().is_some() {
+                            if track.has_candidates()
+                                && !view.reference_mode().preview()
+                                && view.source_playback.is_none()
+                            {
+                                view.message = Some(view.resume_notice());
+                            }
                             view.tracking = Some(track);
                         } else {
                             view.target = None;
@@ -290,7 +296,16 @@ impl Desktop {
                 Some(task) => task.await,
                 None => Ok(()),
             };
-            if save.await.is_err() {
+            let outcome = save.await;
+            if outcome == Ok(true) {
+                let _ = view.update(cx, |view, cx| {
+                    if view.current_progress() == target && !view.resume_choices().is_empty() {
+                        view.message = Some(view.resume_notice());
+                        cx.notify();
+                    }
+                });
+            }
+            if outcome.is_err() {
                 let closed = view
                     .update(cx, |view, cx| {
                         if view.target == target {
@@ -309,5 +324,88 @@ impl Desktop {
             prior
         });
         self.retiring = Some(task.shared());
+    }
+}
+
+impl Desktop {
+    fn resume_notice(&self) -> &'static str {
+        self.appearance.label(
+            "已保留多个进度，可在命令面板搜索“选择续播位置”。",
+            "Multiple positions retained. Search Commands for “Use resume position”.",
+        )
+    }
+
+    pub(super) fn resume_choices(&self) -> Vec<Choice> {
+        if self.choosing || self.reference_mode().preview() || self.source_playback.is_some() {
+            return Vec::new();
+        }
+        let Some(target) = self
+            .current_progress()
+            .filter(|target| self.command_owner() == Some(target.load))
+        else {
+            return Vec::new();
+        };
+        self.tracking
+            .as_ref()
+            .map(|track| track.resume_choices(&self.player, target))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn review_resume(&self, choice: Choice) -> Option<(Resolution, String)> {
+        if !self.resume_choices().contains(&choice) {
+            return None;
+        }
+        let review = self.tracking.as_ref()?.review_choice(
+            &self.player,
+            self.current_progress()?,
+            choice,
+        )?;
+        let a = self.appearance;
+        let labels = review
+            .positions()
+            .map(|item| {
+                let prefix = if item == choice { "→ " } else { "   " };
+                format!("{prefix}{}", item.label(a.english()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = a.label(
+            "无法确定哪个进度较新。确认后跳到箭头所示的位置。播放器确认定位后，以实际落点替换所有候选，保留本片的实播足迹。取消则保留全部候选。",
+            "These positions have no known order. Apply to seek to the arrow. Once the player confirms the seek, its actual position replaces all choices. Watched intervals are kept. Cancel to keep all choices.",
+        );
+        Some((review, format!("{detail}\n\n{labels}")))
+    }
+
+    pub(super) fn apply_resume(&mut self, review: Resolution, cx: &mut Context<Self>) {
+        let Some(target) = self.current_progress() else {
+            return;
+        };
+        let choice = review.choice();
+        if !self.resume_choices().contains(&choice)
+            || !self
+                .tracking
+                .as_ref()
+                .is_some_and(|t| t.accepts_resolution(&self.player, target, &review))
+            || self.modal_open()
+        {
+            self.message = Some(self.appearance.label(
+                "候选已变化，请重新核对续播位置。",
+                "Resume choices changed. Review them again.",
+            ));
+            cx.notify();
+            return;
+        }
+        self.perform(Action::Seek(choice.position()), cx);
+        if !self
+            .tracking
+            .as_mut()
+            .is_some_and(|t| t.bind_resolution(&self.player, target, review))
+        {
+            self.message = Some(self.appearance.label(
+                "定位尚未提交，已保留候选。",
+                "Seek not submitted. Positions kept.",
+            ));
+            cx.notify();
+        }
     }
 }

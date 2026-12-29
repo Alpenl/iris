@@ -8,7 +8,7 @@ use crate::profile::ProfileClient;
 use futures::future::LocalBoxFuture;
 use iris_app::{
     Player,
-    resume::{Markers, Target},
+    resume::{Markers, Target, TimeMarker},
 };
 use iris_data::{
     db::{Change, Collection, Database, DbError, Record},
@@ -30,6 +30,49 @@ pub(crate) struct Row {
     duration: Duration,
     digest: String,
     record: Option<Record>,
+}
+
+/// A failed conditional append retains the time at the original click.
+/// The retry is a new append against a freshly displayed row, never a replay
+/// of the previously encoded collection or a read of the moving playhead.
+#[derive(Clone)]
+pub(crate) struct Draft {
+    target: Target,
+    duration: Duration,
+    digest: String,
+    position_ms: u64,
+}
+
+impl Draft {
+    fn capture(player: &Player, target: Target, row: &Row) -> Option<Self> {
+        let state = player.state();
+        target.marker_key(player)?;
+        if target != row.target
+            || state.duration != Some(row.duration)
+            || state.position > row.duration
+        {
+            return None;
+        }
+        Some(Self {
+            target,
+            duration: row.duration,
+            digest: row.digest.clone(),
+            position_ms: u64::try_from(state.position.as_millis()).ok()?,
+        })
+    }
+
+    pub(crate) fn position(&self) -> Duration {
+        Duration::from_millis(self.position_ms)
+    }
+
+    fn id(&self, row: &Row) -> String {
+        let revision = row.record.as_ref().map_or(0, |r| r.revision);
+        format!("m-{revision}-{}", self.position_ms)
+    }
+
+    fn matches(&self, row: &Row) -> bool {
+        self.target == row.target && self.duration == row.duration && self.digest == row.digest
+    }
 }
 
 impl Row {
@@ -98,21 +141,62 @@ impl Access<'_> {
         }))
     }
 
-    pub(crate) fn add_marker(&self, player: &Player, target: Target, row: &Row) -> Option<Read> {
+    pub(crate) fn add_marker(
+        &self,
+        player: &Player,
+        target: Target,
+        row: &Row,
+    ) -> Option<(Draft, Read)> {
+        let draft = Draft::capture(player, target, row)?;
+        let mut items = row.decode(target, player)?;
+        if !target.add_marker(
+            player,
+            &row.digest,
+            &mut items,
+            draft.id(row),
+            String::new(),
+            None,
+        ) {
+            return None;
+        }
+        let save = self.commit_markers(player, target, row, items)?;
+        Some((draft, save))
+    }
+
+    pub(crate) fn retry_marker(
+        &self,
+        player: &Player,
+        target: Target,
+        row: &Row,
+        draft: &Draft,
+    ) -> Option<Read> {
+        if !draft.matches(row) {
+            return None;
+        }
+        let mut items = row.decode(target, player)?;
+        if !items.insert(TimeMarker {
+            id: draft.id(row),
+            position_ms: draft.position_ms,
+            label: String::new(),
+            color: None,
+        }) {
+            return None;
+        }
+        self.commit_markers(player, target, row, items)
+    }
+
+    fn commit_markers(
+        &self,
+        player: &Player,
+        target: Target,
+        row: &Row,
+        items: Markers,
+    ) -> Option<Read> {
         if !self.current(player, target) || !self.markers_ready() {
             return None;
         }
         let key = target.marker_key(player)?;
-        let mut items = row.decode(target, player)?;
         let expected = row.record.as_ref().map(|record| record.revision);
-        let id = format!(
-            "m-{}-{}",
-            expected.unwrap_or_default(),
-            player.state().position.as_millis()
-        );
-        if !target.add_marker(player, &row.digest, &mut items, id, String::new(), None) {
-            return None;
-        }
         let value = target.encode_markers(player, &row.digest, &items)?;
         let active = self.tracking.map(|tracking| tracking.row.active.clone());
         let duration = row.duration;

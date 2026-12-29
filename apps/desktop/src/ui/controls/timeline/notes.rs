@@ -3,7 +3,7 @@
 mod panel;
 
 use super::{Desktop, scale};
-use crate::progress::markers::{Access, Read, Row};
+use crate::progress::markers::{Access, Draft, Read, Row};
 use futures::FutureExt;
 use gpui::{Context, Task};
 use iris_app::{
@@ -23,6 +23,7 @@ pub(super) struct Notes {
     row: Option<Row>,
     items: Option<Rc<Markers>>,
     pending: bool,
+    draft: Option<Draft>,
     pressed: Option<String>,
     panel: Option<panel::Panel>,
     _read: Option<Task<bool>>,
@@ -56,8 +57,10 @@ impl Desktop {
             return false;
         }
         if command == Command::AddTimeMarker {
-            self.timeline_notes()
-                .is_some_and(|items| items.items().len() < Markers::LIMIT)
+            self.timeline.notes.draft.is_none()
+                && self
+                    .timeline_notes()
+                    .is_some_and(|items| items.items().len() < Markers::LIMIT)
         } else {
             self.marker_seek(command).is_some()
         }
@@ -124,7 +127,8 @@ impl Desktop {
         notes.items.clone()
     }
 
-    fn read_markers(&mut self, cut: Cut, work: Read, saving: bool, cx: &mut Context<Self>) {
+    fn read_markers(&mut self, cut: Cut, work: Read, edit: Option<Draft>, cx: &mut Context<Self>) {
+        let saving = edit.is_some();
         self.timeline.notes.pending = true;
         let mount = self.timeline.notes.mount.clone();
         let receipt = cx.spawn(async move |weak, cx| {
@@ -146,7 +150,9 @@ impl Desktop {
                             notes.pressed = None;
                             notes.items = Some(Rc::new(items));
                             notes.row = Some(row);
-                            if saving {
+                            if saving && notes.draft.take().is_some() {
+                                view.message = Some(a.label("已在原位置追加标记","Added the marker at the original time"));
+                            } else if saving {
                                 view.message = Some(a.label(
                                     "已在当前播放位置添加标记",
                                     "Marked the current position",
@@ -163,11 +169,15 @@ impl Desktop {
                     }
                     Err(DbError::Conflict) if saving => {
                         view.message = Some(a.label(
-                            "其他窗口已修改标记，正在重新读取",
-                            "Another window changed the markers. Reloading.",
+                            "标记有冲突。已保留原位置，请打开“时间标记与导出”核对。",
+                            "Marker conflict. Original time retained. Open Time markers and export.",
                         ));
-                        notes.cut = None;
-                        view.refresh_markers(cx);
+                        notes.draft = edit;
+                        notes.row = None;
+                        notes.items = None;
+                        if let Some(load) = view.marker_access().and_then(|access| access.load_markers(&view.player,cut.0)) {
+                            view.read_markers(cut,load,None,cx);
+                        }
                     }
                     Err(_) => {
                         notes.row = None;
@@ -224,7 +234,7 @@ impl Desktop {
                 .marker_access()
                 .and_then(|t| t.load_markers(&self.player, cut.0))
         {
-            self.read_markers(cut, load, false, cx);
+            self.read_markers(cut, load, None, cx);
         }
     }
 
@@ -236,6 +246,11 @@ impl Desktop {
             a.label(
                 "正在更新标记，请稍后重试",
                 "Updating markers. Try again in a moment.",
+            )
+        } else if notes.draft.is_some() {
+            a.label(
+                "请先在“时间标记与导出”核对待保存的标记。",
+                "Review your pending marker in Time markers and export first.",
             )
         } else if current.is_none() {
             a.label(
@@ -250,11 +265,11 @@ impl Desktop {
                 "Reloading markers. Try again in a moment.",
             )
         } else if let Some(cut) = current
-            && let Some(save) = self
+            && let Some((draft, save)) = self
                 .marker_access()
                 .and_then(|t| t.add_marker(&self.player, cut.0, notes.row.as_ref()?))
         {
-            self.read_markers(cut, save, true, cx);
+            self.read_markers(cut, save, Some(draft), cx);
             a.label("正在保存时间标记", "Saving marker")
         } else {
             a.label(

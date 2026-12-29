@@ -161,6 +161,10 @@ fn palette(base: Colors, spec: &UiThemeSpec) -> Option<Colors> {
 }
 
 fn builtin(id: &str) -> Option<Colors> {
+    builtin_appearance(id).map(Appearance::colors)
+}
+
+pub(super) fn builtin_appearance(id: &str) -> Option<Appearance> {
     let index = BUILTIN_THEME_IDS
         .iter()
         .position(|candidate| *candidate == id)?;
@@ -168,7 +172,7 @@ fn builtin(id: &str) -> Option<Colors> {
     for _ in 0..index {
         base.apply(Change::Theme);
     }
-    Some(base.colors())
+    Some(base)
 }
 
 #[derive(Clone, Debug, PartialEq)]

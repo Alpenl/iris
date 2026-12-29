@@ -12,6 +12,7 @@ mod render;
 use super::{
     Desktop,
     input::{Purpose, SingleLine},
+    kit::Appearance,
 };
 use crate::startup::Mode;
 use flow::{Command, Page, Storage};
@@ -56,6 +57,7 @@ impl Drop for Job {
 
 pub(super) struct Feedback {
     owner: Owner,
+    appearance: Appearance,
     prior: gpui::WeakFocusHandle,
     prior_load: Option<iris_app::LoadId>,
     field: Entity<SingleLine>,
@@ -86,10 +88,25 @@ impl Feedback {
     }
 
     fn mount(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.mount_at(None, window, cx);
+    }
+
+    fn mount_at(
+        &mut self,
+        preferred: Option<Command>,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         self.document = cx.focus_handle();
         self.scroll = ScrollHandle::new();
         self.rebuild_actions(cx);
-        let focus = self.primary(cx).clone();
+        // A late IME update can arrive while the native picker is closing.
+        // Only the editor can finish that composition and resume navigation.
+        let preferred = preferred
+            .filter(|_| self.page != Page::Edit || self.field.read(cx).draft.mark.is_none());
+        let focus = flow::return_target(&self.buttons, preferred)
+            .unwrap_or_else(|| self.primary(cx))
+            .clone();
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -155,6 +172,7 @@ impl Feedback {
     }
 
     fn prepare_review(&mut self, diagnostics: &Diagnostics, cx: &mut Context<Desktop>) {
+        let a = self.appearance;
         let field = self.field.read(cx);
         if field.draft.mark.is_some() || field.draft.error.is_some() {
             return;
@@ -163,18 +181,29 @@ impl Feedback {
             Ok(report) => report,
             Err(error) => {
                 self.status = match error {
-                    FeedbackError::Empty => "请先填写反馈内容。",
-                    FeedbackError::TooLong => "反馈最多 4,000 字。",
-                    FeedbackError::PrivateDetails => "请移除路径、网址、联系方式或凭据后再预览。",
+                    FeedbackError::Empty => {
+                        a.label("请先填写反馈内容。", "Enter your feedback first.")
+                    }
+                    FeedbackError::TooLong => {
+                        a.label("反馈最多 4,000 字。", "Use up to 4,000 characters.")
+                    }
+                    FeedbackError::PrivateDetails => a.label(
+                        "请移除路径、网址、联系方式或凭据后再预览。",
+                        "Remove paths, links, contact details or credentials before previewing.",
+                    ),
                 };
                 return;
             }
         };
         if let Some(ticket) = &self.errors
-            && (!diagnostics.current_local(ticket) || !report.include_errors(diagnostics))
+            && (!diagnostics.current_local(ticket)
+                || !report.include_errors_localized(diagnostics, a.english()))
         {
             self.errors = None;
-            self.status = "错误摘要已变化，请重新查看并选择。";
+            self.status = a.label(
+                "错误摘要已变化，请重新查看并选择。",
+                "The error counts changed. Review them again before attaching.",
+            );
             return;
         }
         let png = self.picture.as_ref().map(|p| p.png.clone());
@@ -183,23 +212,35 @@ impl Feedback {
     }
 
     fn restore(&mut self, cx: &mut Context<Desktop>, window: &mut Window) {
+        let a = self.appearance;
         let Some(body) = self.drafts.shown() else {
             return;
         };
         let field = cx.new(|cx| {
-            let mut input = SingleLine::new(Purpose::Feedback, cx);
+            let mut input = SingleLine::new(
+                Purpose::Feedback {
+                    english: a.english(),
+                },
+                cx,
+            );
             input.draft.edit(None, body, false, None);
             input
         });
         if field.read(cx).draft.error.is_some() || FeedbackPreview::new(body).is_err() {
-            self.status = "无法恢复此草稿，当前文字未改变。";
+            self.status = a.label(
+                "无法恢复此草稿，当前文字未改变。",
+                "Cannot restore this draft. Your text is unchanged.",
+            );
             return;
         }
         self.field = field;
         self.remove_picture(window);
         self.errors = None;
         self.edit(window);
-        self.status = "已恢复文字。此前选择的截图与错误摘要均已移除。";
+        self.status = a.label(
+            "已恢复文字。此前选择的截图与错误摘要均已移除。",
+            "Text restored. The previous screenshot and error summary were removed.",
+        );
     }
 }
 
@@ -225,12 +266,20 @@ impl Desktop {
         self.photo.release(cx);
         let mut dialog = Feedback {
             owner: self.feedback_owner(),
+            appearance: self.appearance,
             prior: window
                 .focused(cx)
                 .unwrap_or_else(|| self.help_focus.clone())
                 .downgrade(),
             prior_load: self.command_owner(),
-            field: cx.new(|cx| SingleLine::new(Purpose::Feedback, cx)),
+            field: cx.new(|cx| {
+                SingleLine::new(
+                    Purpose::Feedback {
+                        english: self.appearance.english(),
+                    },
+                    cx,
+                )
+            }),
             drafts: jobs::Drafts::default(),
             review: None,
             picture: None,
@@ -298,7 +347,19 @@ impl Desktop {
             return;
         }
         dialog.status = "";
+        let a = dialog.appearance;
+        let mut preferred = None;
         match command {
+            Back if dialog.page == Page::Picture => {
+                preferred = Some(flow::picture_return(command, dialog.pending_picture));
+                if dialog.pending_picture {
+                    dialog.status = a.label(
+                        "已放弃截图，未添加到反馈。",
+                        "Screenshot discarded. Nothing was attached.",
+                    );
+                }
+                dialog.edit(window);
+            }
             Back if dialog.page == Page::Draft && dialog.review.is_some() => {
                 dialog.page = Page::Review;
             }
@@ -314,18 +375,29 @@ impl Desktop {
             Source | Release | Security | Plugins => {
                 if let Some(url) = command.url() {
                     cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
-                    dialog.status = "已复制网址，未访问网站。";
+                    dialog.status = a.label(
+                        "已复制网址，未访问网站。",
+                        "Link copied. No website was opened.",
+                    );
                 }
             }
             Cancel => {
-                dialog.status = match dialog.work.take().map(|job| job.command) {
+                let cancelled = dialog.work.take().map(|job| job.command);
+                preferred = cancelled.filter(|cmd| matches!(cmd, Pick | Export));
+                dialog.status = match cancelled {
                     Some(Save | Replace | Delete) => {
                         dialog.drafts.forget();
                         dialog.edit(window);
-                        "已请求停止写入，请重新读取草稿以核对结果。"
+                        a.label(
+                            "已请求停止写入，请重新读取草稿以核对结果。",
+                            "Requested cancellation. Reload the draft to check what was saved.",
+                        )
                     }
-                    Some(Export) => "已请求取消导出，请核对所选文件夹。",
-                    _ => "已取消。",
+                    Some(Export) => a.label(
+                        "已请求取消导出，请核对所选文件夹。",
+                        "Requested cancellation. Check the selected folder for the export.",
+                    ),
+                    _ => a.label("已取消。", "Cancelled."),
                 };
             }
             Retry | ShowDraft | Restore | Save | Replace | Delete => {
@@ -337,18 +409,26 @@ impl Desktop {
                 dialog.page = Page::Picture;
             }
             Remove => {
+                preferred = Some(flow::picture_return(command, dialog.pending_picture));
                 dialog.remove_picture(window);
-                dialog.status = "截图已移除。";
+                dialog.status = a.label("截图已移除。", "Screenshot removed.");
             }
             Zoom => dialog.enlarged = !dialog.enlarged,
             Keep => {
+                preferred = Some(flow::picture_return(command, dialog.pending_picture));
+                if dialog.pending_picture {
+                    dialog.status = a.label(
+                        "截图已添加，可查看或移除。",
+                        "Screenshot attached. You can inspect or remove it.",
+                    );
+                }
                 dialog.pending_picture = false;
                 dialog.edit(window);
             }
             InspectErrors => dialog.inspect_errors(&self.diagnostics),
             Recording(enabled) => {
                 dialog.status =
-                    privacy::change_recording(self.mode, &mut self.diagnostics, enabled);
+                    privacy::change_recording(self.mode, &mut self.diagnostics, enabled, a);
                 dialog.inspect_errors(&self.diagnostics);
             }
             Privacy => {
@@ -384,13 +464,16 @@ impl Desktop {
                     .take()
                     .filter(|p| self.diagnostics.current_local(p));
                 if dialog.errors.is_none() {
-                    dialog.status = "错误摘要已变化，请重新查看。";
+                    dialog.status = a.label(
+                        "错误摘要已变化，请重新查看。",
+                        "The error counts changed. Review them again.",
+                    );
                 }
                 dialog.edit(window);
             }
             DetachErrors => {
                 dialog.errors = None;
-                dialog.status = "已移除错误摘要。";
+                dialog.status = a.label("已移除错误摘要。", "Error summary removed.");
             }
             CopyErrors => {
                 let copied = dialog
@@ -400,10 +483,16 @@ impl Desktop {
                 if let Some(text) = copied {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     dialog.inspected = self.diagnostics.preview_local(|_| {});
-                    dialog.status = "已复制所示错误计数，未添加到反馈。";
+                    dialog.status = a.label(
+                        "已复制所示错误计数，未添加到反馈。",
+                        "Error counts copied. They were left out of your feedback.",
+                    );
                 } else {
                     dialog.edit(window);
-                    dialog.status = "错误摘要已变化，未复制。请重新查看。";
+                    dialog.status = a.label(
+                        "错误摘要已变化，未复制。请重新查看。",
+                        "The error counts changed. Nothing was copied. Review them again.",
+                    );
                 }
             }
             ClearErrors => {
@@ -413,9 +502,15 @@ impl Desktop {
                     .is_some_and(|p| self.diagnostics.current_local(p))
                 {
                     self.diagnostics.clear_local();
-                    "已清空本窗口的本机错误计数。"
+                    a.label(
+                        "已清空本窗口的本机错误计数。",
+                        "Cleared the local error counts for this window.",
+                    )
                 } else {
-                    "错误摘要已变化，未清空。请重新查看。"
+                    a.label(
+                        "错误摘要已变化，未清空。请重新查看。",
+                        "The error counts changed. Nothing was cleared. Review them again.",
+                    )
                 };
                 dialog.errors = None;
                 dialog.edit(window);
@@ -429,20 +524,23 @@ impl Desktop {
                 {
                     dialog.edit(window);
                     dialog.errors = None;
-                    dialog.status = "错误摘要已失效，请重新预览。";
+                    dialog.status = a.label(
+                        "错误摘要已失效，请重新预览。",
+                        "The error summary expired. Preview your feedback again.",
+                    );
                 } else if command == Copy {
                     if let Some(review) = &dialog.review {
                         cx.write_to_clipboard(ClipboardItem::new_string(
                             review.report.text().to_owned(),
                         ));
-                        dialog.status = "已复制预览中的文字。";
+                        dialog.status = a.label("已复制预览中的文字。", "Preview text copied.");
                     }
                 } else {
                     self.export_feedback(&mut dialog, window, cx);
                 }
             }
         }
-        dialog.mount(window, cx);
+        dialog.mount_at(preferred, window, cx);
         self.feedback = Some(dialog);
     }
 

@@ -245,7 +245,14 @@ NOTES = r"""
                 if ($null -eq $owner) { return }
                 if ($owner -ne $player.Id) { throw 'wrong owner' }
                 $name = $doc.Current.Name
-                if (!$name.StartsWith($prefix) -or !$doc.Current.HasKeyboardFocus) { return }
+                if (!$name.StartsWith($prefix)) {
+                    $script:stage = 'document-' + $tag + '-label'
+                    return
+                }
+                if (!$doc.Current.HasKeyboardFocus) {
+                    $script:stage = 'document-' + $tag + '-focus'
+                    return
+                }
                 $rev = $name.Substring($prefix.Length)
                 $body = $doc.GetCurrentPattern($value).Current
                 if ($doc.Current.ControlType -ne $types::Document -or !$body.IsReadOnly -or
@@ -308,7 +315,9 @@ NOTES = r"""
         Read-Draft $draft $false
         Choose-Note 'notes-save-copy' '另存冲突副本'
         Test-Notice '已保存为冲突副本，保留原作。' 'copied'
-        Test-Document '冲突副本' '1 / 1' $copy 'copy'
+        Test-Document '冲突副本' '1 / 2' $copy 'copy'
+        Choose-Note 'notes-next' '下一份'
+        Test-Document '通用笔记' '2 / 2' $original 'original'
     } else {
         Test-Notice $history 'history'
         Test-Document '冲突副本' '1 / 2' $copy 'copy'
@@ -462,7 +471,9 @@ def validate_notes(pid, stage, output, previous):
         notice("作品已有更新或草稿。可将打开时的修订和本次编辑另存为副本，原作和已有草稿都会保留。")
         wanted.extend(["draft retained", button("notes-save-copy", "另存冲突副本")])
         notice("已保存为冲突副本，保留原作。")
-        document("copy", "1 / 1")
+        document("copy", "1 / 2")
+        wanted.append(button("notes-next", "下一份"))
+        document("original", "2 / 2")
         if state["copy"] <= state["original"]:
             raise RuntimeError("missing independent conflict copy")
     else:

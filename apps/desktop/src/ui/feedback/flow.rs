@@ -108,6 +108,23 @@ pub(crate) fn choices(
     controls
 }
 
+/// Resolve a command against the freshly mounted controls. A picker or a
+/// second window can outlive the original control, even on the same page.
+pub(super) fn return_target<T>(buttons: &[(Command, T)], preferred: Option<Command>) -> Option<&T> {
+    let command = preferred?;
+    buttons
+        .iter()
+        .find_map(|(action, target)| (*action == command).then_some(target))
+}
+
+pub(super) fn picture_return(action: Command, pending: bool) -> Command {
+    match action {
+        Command::Remove => Command::Pick,
+        Command::Back if pending => Command::Pick,
+        _ => Command::Inspect,
+    }
+}
+
 /// Index zero is the text field, document or image. F6 crosses regions.
 pub(crate) fn next(at: usize, count: usize, shift: bool, region: bool) -> usize {
     if region && at != 0 {
@@ -123,6 +140,55 @@ pub(crate) fn next(at: usize, count: usize, shift: bool, region: bool) -> usize 
 mod tests {
     use super::*;
     use Command::*;
+
+    #[test]
+    fn screenshot_and_export_focus_follow_the_new_controls_not_the_old_index() {
+        for storage in [
+            Storage::Off,
+            Storage::Retry,
+            Storage::Written,
+            Storage::Reviewed,
+        ] {
+            let controls = |page, attached, busy| {
+                choices(page, storage, attached, false, false, busy)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, command)| (command, index + 1))
+                    .collect::<Vec<_>>()
+            };
+            for (action, pending, expected) in [
+                (Back, true, Pick),
+                (Keep, true, Inspect),
+                (Back, false, Inspect),
+                (Keep, false, Inspect),
+                (Remove, false, Pick),
+            ] {
+                let buttons = controls(Page::Edit, expected == Inspect, false);
+                let preferred = picture_return(action, pending);
+                let index = *return_target(&buttons, Some(preferred)).unwrap();
+                assert_eq!(buttons[index - 1].0, expected);
+                assert_eq!(next(index, buttons.len() + 1, false, true), 0);
+            }
+            for (page, retry) in [(Page::Edit, Pick), (Page::Review, Export)] {
+                let buttons = controls(page, false, false);
+                let index = *return_target(&buttons, Some(retry)).unwrap();
+                assert_eq!(buttons[index - 1].0, retry);
+                assert_eq!(
+                    return_target(&controls(page, false, true), Some(retry)),
+                    None
+                );
+                assert_eq!(return_target(&buttons, None), None);
+            }
+            assert_eq!(
+                return_target(&controls(Page::Edit, false, false), Some(Export)),
+                None
+            );
+            assert_eq!(
+                return_target(&controls(Page::Edit, true, false), Some(Pick)),
+                None
+            );
+        }
+    }
 
     #[test]
     fn private_feedback_has_no_draft_actions_and_no_implicit_attachment() {

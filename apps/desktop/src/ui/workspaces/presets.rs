@@ -115,6 +115,7 @@ impl Mounted {
                 Action::Change(Edit::Buttons),
                 Action::Change(Edit::Source),
                 Action::Change(Edit::Reference),
+                Action::Change(Edit::Theme),
                 Action::Import,
                 Action::Export,
                 Action::Apply,
@@ -212,16 +213,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let surface = saved.layout.surface();
+        let colors = saved.layout.theme().map(Appearance::colors);
         self.restore_workspace(window, cx);
         let origin = Origin::Host(Mounted {
             slot,
             saved,
             editor: None,
         });
-        let active = Active::new(origin, Some(surface), Rc::new(()), cx);
-        window.focus(&active.handles[0], cx);
-        self.workspace.active = Some(active);
-        cx.notify();
+        let active = Active::new(origin, Some(surface), colors, Rc::new(()), cx);
+        self.show_workspace(active, window, cx);
     }
 
     fn rebind_preset(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Self>) {

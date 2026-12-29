@@ -23,7 +23,7 @@ struct Settings {
 
 /// Both original file revisions stay on the profile writer until shutdown.
 /// Only an owned snapshot and the in-memory layout edits cross threads.
-fn prepare<'p>(
+fn prepare<'p, const RECOVER_POSITION: bool>(
     profile: &'p Profile,
     config: Option<&Config<'p>>,
 ) -> (Settings, Option<Finish<'p>>) {
@@ -35,7 +35,7 @@ fn prepare<'p>(
         base: Some(config.revision()),
         ..Settings::default()
     };
-    let Ok(layout) = Layout::open(Mode::Normal, profile, config) else {
+    let Ok(layout) = Layout::open(Mode::Normal, profile, config, RECOVER_POSITION) else {
         return (state, None);
     };
     state.layout = Some(layout.state());
@@ -117,6 +117,18 @@ impl Session {
             #[cfg(not(feature = "devtools"))]
             Location::Temporary(parent)
         };
+        // Verification and initialization must still reject malformed layouts.
+        let prepare = if session.scope.mode == Mode::Normal
+            && session
+                .scope
+                .persistent
+                .as_ref()
+                .is_some_and(|p| p.action == ProfileAction::Window)
+        {
+            prepare::<true>
+        } else {
+            prepare::<false>
+        };
         match ProfileWorker::start_with(location, ProfileMode::Normal, prepare).await {
             Ok((worker, settings)) => {
                 session.worker = Some(worker);
@@ -173,7 +185,7 @@ impl Session {
     }
 
     /// Initialization and verification take the normal writer lease and
-    /// validate the same data as a window. Report success only after join.
+    /// require a readable layout. Report success only after join.
     pub(super) fn finish_maintenance(self) -> Result<(), &'static str> {
         let action = self.scope.persistent.as_ref().map(|p| p.action);
         self.finish()?;
@@ -365,6 +377,66 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_windows_keep_playback_preferences_when_the_device_layout_is_invalid() {
+        use iris_data::config::Change;
+        let sandbox = tempfile::tempdir().unwrap();
+        let parent = sandbox.path().canonicalize().unwrap();
+        let open = |action| block_on(Session::activate(selected(&parent, action)));
+        open(Some("--init-profile"))
+            .unwrap()
+            .finish_maintenance()
+            .unwrap();
+        let layout = parent.join("iris-next/window-layout.json");
+        fs::write(&layout, b"{").unwrap();
+        assert!(open(None).is_err());
+        assert!(open(Some("--verify-profile")).is_err());
+        assert_eq!(fs::read(&layout).unwrap(), b"{");
+
+        // Only a decoded snapshot with unusable bounds may fall back.
+        let broken =
+            br#"{"normal":[0,10,-1,600],"display":null,"maximized":false,"fullscreen":false}"#;
+        fs::write(&layout, broken).unwrap();
+        assert!(open(Some("--verify-profile")).is_err());
+        let mut first = open(None).unwrap();
+        let edit = first
+            .client()
+            .unwrap()
+            .edit_preferences(
+                first.editable_revision().unwrap(),
+                vec![Change::SeekStep(10.)],
+            )
+            .unwrap();
+        assert_eq!(block_on(edit.recv()).unwrap().unwrap().1.seek_step, 10.);
+        assert!(first.take_layout().unwrap().invalid_layout);
+        first.finish().unwrap();
+        let mut next = open(None).unwrap();
+        assert_eq!(next.playback().step, std::time::Duration::from_secs(10));
+        assert!(next.take_layout().unwrap().invalid_layout);
+        next.finish().unwrap();
+        assert!(open(Some("--verify-profile")).is_err());
+        assert_eq!(fs::read(&layout).unwrap(), broken);
+
+        // A repaired file is eligible again on the next launch.
+        let fixed =
+            br#"{"normal":[0,10,900,600],"display":null,"maximized":false,"fullscreen":false}"#;
+        fs::write(&layout, fixed).unwrap();
+        open(Some("--verify-profile"))
+            .unwrap()
+            .finish_maintenance()
+            .unwrap();
+        let mut repaired = open(None).unwrap();
+        assert!(!repaired.take_layout().unwrap().invalid_layout);
+        repaired.finish().unwrap();
+        assert_eq!(fs::read(&layout).unwrap(), fixed);
+
+        // An unsafe path is not a recoverable layout decoding error.
+        fs::rename(&layout, parent.join("saved.json")).unwrap();
+        fs::create_dir(&layout).unwrap();
+        assert!(open(None).is_err());
+        assert!(layout.is_dir());
+    }
+
+    #[test]
     fn normal_windows_share_one_temporary_database_per_launch() {
         let scope = Scope::acquire(Mode::Normal).unwrap();
         let root = scope.profile_parent().unwrap();
@@ -420,7 +492,7 @@ mod tests {
         let (worker, settings_state) = block_on(ProfileWorker::start_with(
             dir.path().to_owned(),
             ProfileMode::Normal,
-            prepare,
+            prepare::<false>,
         ))
         .unwrap();
         assert!(settings_state.layout.is_none());

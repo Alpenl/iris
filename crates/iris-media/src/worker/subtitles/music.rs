@@ -119,8 +119,10 @@ impl Subtitles {
     pub(super) fn song(
         &self,
         selected: [Option<&SubtitleTrack>; 2],
-        reference: Option<&SubtitleTrack>,
+        starts: &[u64],
+        clipped: Option<u64>,
         clock: Option<u64>,
+        point: Option<(u64, bool)>,
     ) -> Option<Song> {
         if !self.tags.audio {
             return None;
@@ -135,19 +137,33 @@ impl Subtitles {
             plain: selected.map(|track| track.and_then(|t| t.plain.clone())),
             rows: Vec::new(),
         };
-        if let Some(track) = reference {
+        if clipped.is_some() || !starts.is_empty() {
             // Keep the highlighted lyric in the middle where possible.
             // During an interlude the upcoming line remains visible but
             // nothing is marked active until the clock reaches it.
-            let current = clock.and_then(|ms| track.active_start(ms));
-            let starts = &track.starts;
+            let current = point.map(|point| point.0);
+            let restored = point.and_then(|(start, restored)| restored.then_some(start));
             let anchor = current.or(clock).unwrap_or(0);
-            let center = starts.partition_point(|start| *start < anchor);
-            let first = center.saturating_sub(2).min(starts.len().saturating_sub(5));
-            for &start in starts.iter().skip(first).take(5) {
+            let split = starts.partition_point(|start| *start < anchor);
+            let center = split + usize::from(clipped.is_some_and(|start| start < anchor));
+            let count =
+                starts.len() + usize::from(clipped.is_some()) + usize::from(restored.is_some());
+            let first = center.saturating_sub(2).min(count.saturating_sub(5));
+            for start in clipped
+                .into_iter()
+                .chain(starts[..split].iter().copied())
+                .chain(restored)
+                .chain(starts[split..].iter().copied())
+                .skip(first)
+                .take(5)
+            {
                 let active = Some(start) == current;
                 let sample = if active {
                     clock.unwrap_or(start)
+                } else if Some(start) == clipped {
+                    // Sample both tracks at the reachable seek target. The
+                    // translation may have changed during the clipped interval.
+                    u64::from(self.delay_ms.unsigned_abs())
                 } else {
                     start
                 };

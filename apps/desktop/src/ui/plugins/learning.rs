@@ -14,15 +14,44 @@ use iris_plugin_host::{
     Capability, HostSupport, ProfileMode,
     culling::{self, Folder},
     grants::{Access, Requester, Scope},
+    install::ReleaseVerifier,
     runner::{self, Runner},
 };
 use std::{
     rc::Rc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const CHANGED: &str = "媒体、插件或授权已变化，请重新选择。";
 const NO_ROUTE: &str = "当前版本不能执行这项操作。不会授予权限。";
+
+fn learning_duration(state: iris_app::State) -> Option<u64> {
+    let millis = u64::try_from(state.duration?.as_millis()).ok()?;
+    (!state.still_image && millis != 0).then_some(millis)
+}
+
+// The install may expire while an otherwise valid panel is still awaiting
+// confirmation or a write is queued. Bound the grant itself, not just its UI.
+fn approval_window(until: SystemTime, now: SystemTime) -> Result<Duration, &'static str> {
+    until
+        .duration_since(now)
+        .ok()
+        .filter(|remaining| !remaining.is_zero())
+        .map(|remaining| remaining.min(Duration::from_secs(3600)))
+        .ok_or(CHANGED)
+}
+
+fn lease_deadline(installation: &runner::Installation) -> Result<Instant, &'static str> {
+    let (_, selected, trust) = installation;
+    let release = trust
+        .verify(selected.id(), selected.version())
+        .map_err(|_| CHANGED)?;
+    if release.sha256 != selected.sha256() || &release.source != selected.source() {
+        return Err(CHANGED);
+    }
+    let now = Instant::now();
+    Ok(now + approval_window(release.valid_until, SystemTime::now())?)
+}
 
 #[derive(Default)]
 pub(in crate::ui) struct Contributions {
@@ -34,6 +63,7 @@ pub(in crate::ui) struct Contributions {
 struct Active {
     lease: Lease,
     context: ContextKey,
+    duration_ms: Option<u64>,
     comparison: Option<Approval>,
     cancel: Option<CancelToken>,
     _watch: Subscription,
@@ -63,6 +93,7 @@ pub(super) struct Review {
     pub(super) optional: Vec<Capability>,
     pub(super) blocked: Option<&'static str>,
     context: ContextKey,
+    duration_ms: Option<u64>,
     scope: Scope,
     view: u64,
     folder: Option<Folder>,
@@ -193,12 +224,19 @@ impl Desktop {
         let scope = Scope::normal(context.profile.0, window, view, media);
         let comparison = offer.purpose == Purpose::Compare;
         let folder = comparison.then(|| self.culling_folder(scope)).flatten();
+        let duration_ms = match offer.purpose {
+            Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
+                learning_duration(self.player.state())
+            }
+            Purpose::Notifications | Purpose::Compare => None,
+        };
         let mut review = Review {
             index,
             offer,
             optional: vec![],
             blocked: None,
             context,
+            duration_ms,
             scope,
             view,
             folder,
@@ -223,12 +261,7 @@ impl Desktop {
             || self.player.state().still_image
         {
             Some("请先打开资料库中的本地影音。")
-        } else if self
-            .player
-            .state()
-            .duration
-            .is_none_or(|duration| duration.as_millis() == 0)
-        {
+        } else if duration_ms.is_none() {
             Some("直播或时长不确定的媒体无法使用此功能。")
         } else {
             None
@@ -317,6 +350,9 @@ impl Desktop {
         let active = self.contributions.active.as_ref()?;
         if active.lease.expires <= Instant::now()
             || self.contribution_context(cx) != Some(active.context)
+            || active
+                .duration_ms
+                .is_some_and(|d| learning_duration(self.player.state()) != Some(d))
             || active.comparison.as_ref().is_some_and(|review| {
                 active.lease.scope != review.folder.scope
                     || self.culling_folder(active.lease.scope) != Some(review.folder)
@@ -387,6 +423,7 @@ impl Desktop {
         let current = self.review_contribution(&page.snapshot, review.index, cx)?;
         if current.scope != review.scope
             || current.context != review.context
+            || current.duration_ms != review.duration_ms
             || current.offer != review.offer
             || current.folder != review.folder
             || current.blocked.is_some()
@@ -429,6 +466,7 @@ impl Desktop {
         self.contributions.active = Some(Active {
             lease,
             context: review.context,
+            duration_ms: review.duration_ms,
             comparison: review.folder.map(|folder| Approval {
                 folder,
                 command: review.offer.command.clone(),
@@ -567,8 +605,9 @@ impl PluginCenter {
         let decisions = review.decisions()?;
         let expires = match review.offer.purpose {
             Purpose::Notifications => Instant::now() + Duration::from_secs(10),
-            Purpose::Compare => comparison::lease_deadline(&selected)?,
-            _ => Instant::now() + Duration::from_secs(3600),
+            Purpose::Compare | Purpose::Highlights | Purpose::Study | Purpose::Minutes => {
+                lease_deadline(&selected)?
+            }
         };
         let (lease, mut session) = self
             .inspect(|index, _| Lease::issue(index, owner, review.scope, expires, decisions))
@@ -613,5 +652,38 @@ impl PluginCenter {
         };
         self.publish_activation(review.view, &lease, session)?;
         Ok(Started { lease, bound })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_learning_panel_is_limited_by_both_the_approval_and_the_media_clock() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
+        assert!(approval_window(wall - Duration::from_secs(1), wall).is_err());
+        assert!(approval_window(wall, wall).is_err());
+        for (lifetime, expected) in [(3, 3), (7200, 3600)] {
+            assert_eq!(
+                approval_window(wall + Duration::from_secs(lifetime), wall),
+                Ok(Duration::from_secs(expected))
+            );
+        }
+        let mut state = iris_app::State::default();
+        assert_eq!(learning_duration(state), None);
+        for duration in [Duration::ZERO, Duration::from_micros(999), Duration::MAX] {
+            state.duration = Some(duration);
+            assert_eq!(learning_duration(state), None);
+        }
+        state.duration = Some(Duration::from_millis(1257));
+        let approved = learning_duration(state);
+        assert_eq!(approved, Some(1257));
+        state.position = Duration::from_millis(632);
+        assert_eq!(learning_duration(state), approved);
+        state.duration = Some(Duration::from_millis(1258));
+        assert_ne!(learning_duration(state), approved);
+        state.still_image = true;
+        assert_eq!(learning_duration(state), None);
     }
 }

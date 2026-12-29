@@ -60,6 +60,9 @@ pub(super) struct Binding {
     load: LoadId,
     label: String,
     shared: Rc<Cell<Published>>,
+    // A held review must never become another window's undo slot.
+    held: Option<Review>,
+    saving: bool,
     untracked: Option<Untracked>,
 }
 
@@ -143,6 +146,8 @@ impl Desktop {
             load: request.id(),
             label: file_title(parent),
             shared,
+            held: None,
+            saving: false,
             untracked,
         });
     }

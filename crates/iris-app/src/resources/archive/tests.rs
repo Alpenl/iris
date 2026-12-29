@@ -130,9 +130,13 @@ enum Reply {
     Exact,
     Whole,
     Cancel,
+    Split,
+    ChangedTail,
+    WholeTail,
+    CancelTail,
 }
 
-// Real loopback HTTP with a synthetic small archive. Calculate expected
+// Real loopback HTTP with a synthetic archive. Calculate expected
 // requests from the independent writer, not from the reader's catalog.
 fn http_case(reply: Reply) {
     use crate::resources::{HttpDestination, HttpSelection};
@@ -141,24 +145,50 @@ fn http_case(reply: Reply) {
         io::{BufRead, BufReader, ErrorKind},
         net::{Ipv4Addr, TcpListener},
     };
-    let bytes = archive_with_prefix(8);
+    let split = matches!(
+        reply,
+        Reply::Split | Reply::ChangedTail | Reply::WholeTail | Reply::CancelTail
+    );
+    let bytes = if split {
+        archive_bytes()
+    } else {
+        archive_with_prefix(8)
+    };
     let trailer = bytes.len() - 22;
     let central =
         u32::from_le_bytes(bytes[trailer + 16..trailer + 20].try_into().unwrap()) as usize;
+    let selected = if split {
+        b"pages/01.bin"
+    } else {
+        b"pages/02.png"
+    };
     let name = bytes
-        .windows(12)
-        .position(|raw| raw == b"pages/02.png")
+        .windows(selected.len())
+        .position(|raw| raw == selected)
         .unwrap();
     let header = name - 30;
-    let data = name + 12 + u16::from_le_bytes(bytes[name - 2..name].try_into().unwrap()) as usize;
+    let data = name
+        + selected.len()
+        + u16::from_le_bytes(bytes[name - 2..name].try_into().unwrap()) as usize;
     let packed = u32::from_le_bytes(bytes[header + 18..header + 22].try_into().unwrap()) as usize;
-    let allowed = [
+    let mut allowed = vec![
         trailer..bytes.len(),
         central..trailer,
         header..name,
         name..data,
-        data..data + packed,
     ];
+    if split {
+        // The seven bytes stop immediately before an unapproved sibling.
+        // No short decoder read may induce a fresh HTTP request.
+        assert_eq!(packed, MAX_READ_BYTES + 7);
+        allowed.extend([
+            data..data + MAX_READ_BYTES,
+            data + MAX_READ_BYTES..data + packed,
+        ]);
+        assert_eq!(&bytes[data + packed..data + packed + 4], b"PK\x03\x04");
+    } else {
+        allowed.push(data..data + packed);
+    }
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -182,7 +212,14 @@ fn http_case(reply: Reply) {
     let cancel = handle.cancellation();
     let mut seen = 0;
     let result = std::thread::scope(|scope| {
-        let task = scope.spawn(move || Archive::open(handle)?.read(1, 13));
+        let task = scope.spawn(move || {
+            let archive = Archive::open(handle)?;
+            if split {
+                archive.read(0, MAX_READ_BYTES + 7)
+            } else {
+                archive.read(1, 13)
+            }
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !task.is_finished() {
             let mut socket = match listener.accept() {
@@ -216,8 +253,25 @@ fn http_case(reply: Reply) {
                 range.start,
                 range.end - 1
             )));
-            if matches!(reply, Reply::Cancel) && seen == allowed.len() {
+            if matches!(reply, Reply::Cancel | Reply::CancelTail) && seen == allowed.len() {
                 cancel.cancel();
+                continue;
+            }
+            if matches!(reply, Reply::ChangedTail) && seen == allowed.len() {
+                socket
+                    .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                continue;
+            }
+            if matches!(reply, Reply::WholeTail) && seen == allowed.len() {
+                // Send just the headers. The reply must be refused before
+                // accepting a full body or delivering the earlier prefix.
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nETag: \"selected\"\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
                 continue;
             }
             if matches!(reply, Reply::Whole) {
@@ -241,6 +295,28 @@ fn http_case(reply: Reply) {
         task.join().unwrap()
     });
     match reply {
+        Reply::Split => {
+            assert_eq!(seen, 6);
+            assert_eq!(result.unwrap(), vec![11; MAX_READ_BYTES + 7]);
+            assert_eq!(sibling.check(), Ok(()));
+        }
+        Reply::ChangedTail | Reply::WholeTail => {
+            assert_eq!(seen, 6);
+            assert_eq!(
+                result,
+                Err(if matches!(reply, Reply::ChangedTail) {
+                    ReadError::Changed
+                } else {
+                    INVALID
+                })
+            );
+            assert_eq!(sibling.check(), Err(ReadError::Revoked));
+        }
+        Reply::CancelTail => {
+            assert_eq!(seen, 6);
+            assert_eq!(result, Err(ReadError::Revoked));
+            assert_eq!(sibling.check(), Ok(()));
+        }
         Reply::Whole => {
             assert_eq!(seen, 1);
             assert_eq!(result, Err(INVALID));
@@ -256,6 +332,18 @@ fn http_case(reply: Reply) {
             assert_eq!(result.unwrap(), b"selected page");
             assert_eq!(sibling.check(), Ok(()));
         }
+    }
+}
+
+#[test]
+fn a_split_member_never_reads_its_neighbor_or_delivers_a_prefix_after_tail_failure() {
+    for reply in [
+        Reply::Split,
+        Reply::ChangedTail,
+        Reply::WholeTail,
+        Reply::CancelTail,
+    ] {
+        http_case(reply);
     }
 }
 

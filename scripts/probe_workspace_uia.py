@@ -139,7 +139,8 @@ WORKSPACE = r"""
         # File, source, reference, import and export buttons are never invoked.
         if ($id -cnotin 'open-palette', 'palette-cycle_preset', 'workspace-toggle_pause',
             'workspace-next', 'workspace-edit', 'workspace-side', 'workspace-buttons',
-            'workspace-source-choice', 'workspace-reference-choice', 'workspace-apply', 'workspace-restore' -or
+            'workspace-source-choice', 'workspace-reference-choice', 'workspace-theme',
+            'workspace-apply', 'workspace-restore' -or
             $item.Current.AutomationId -cne $id -or !$item.Current.HasKeyboardFocus -or
             !$item.Current.IsEnabled -or !$item.Equals((Find-IrisNode $id))) { throw 'unsafe action' }
         if ($enter) { Send-IrisKey 13 } else { Invoke-IrisButton $item }
@@ -240,6 +241,9 @@ CONFIGURE = r"""
     Confirm-WorkspaceEdit 'workspace-source-choice' '来源 · 隐藏' $false
     $null = Get-IrisTab 'workspace-reference-choice' '双窗 · 新建静音预览窗…'
     Confirm-WorkspaceEdit 'workspace-reference-choice' '双窗 · 隐藏' $false
+    $null = Get-IrisTab 'workspace-theme' '主题 · 跟随本窗'
+    Confirm-WorkspaceEdit 'workspace-theme' '主题 · 石墨模块' $true
+    Confirm-WorkspaceEdit 'workspace-theme' '主题 · OLED 纯黑暗房' $false
     $apply = Get-IrisFocus 'workspace-apply' '保存并应用到本窗' $true
     $oldApply = $apply.GetCurrentPattern($invoke)
     Invoke-Workspace 'workspace-apply' $true
@@ -386,6 +390,11 @@ def validate(pid, hwnd, stage, output, previous=0):
         button("workspace-reference-choice", "双窗 · 新建静音预览窗…")
         button("workspace-reference-choice", "双窗 · 隐藏")
         expected.append("retired reference-choice rejected")
+        button("workspace-theme", "主题 · 跟随本窗")
+        button("workspace-theme", "主题 · 石墨模块")
+        expected.append("retired theme rejected")
+        button("workspace-theme", "主题 · OLED 纯黑暗房")
+        expected.append("retired theme rejected")
         button("workspace-apply", "保存并应用到本窗")
         group("我的预设", "right")
         expected.append("retired apply rejected")

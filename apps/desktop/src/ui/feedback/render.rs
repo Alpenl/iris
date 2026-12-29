@@ -1,4 +1,4 @@
-use super::{Command, Desktop, Feedback, Page, Picture, Storage, help, privacy};
+use super::{Appearance, Command, Desktop, Feedback, Page, Picture, Storage, help, privacy};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, controls::command_button};
 use gpui::{
     AnyElement, Context, Div, FocusHandle, ObjectFit, Role, SharedString, div, img, prelude::*, px,
@@ -6,56 +6,18 @@ use gpui::{
 };
 use iris_app::diagnostics::Status;
 
-impl Command {
-    fn label(self, d: &Feedback) -> (&'static str, &'static str) {
-        use Command::*;
-        match self {
-            Help => ("feedback-help", "关于与报告渠道"),
-            Source => ("feedback-source", "复制源码网址"),
-            Release => ("feedback-releases", "复制发行说明网址"),
-            Security => ("feedback-security", "复制私密安全报告网址"),
-            Plugins => ("feedback-plugin-source", "复制插件组织网址"),
-            Back if d.page == Page::Edit => ("feedback-cancel", "关闭"),
-            Back if d.pending_picture => ("feedback-discard", "放弃截图"),
-            Back if d.page == Page::Review => ("feedback-edit", "返回修改"),
-            Back => ("feedback-back", "返回"),
-            Cancel => ("feedback-stop", "取消操作"),
-            Retry => ("feedback-retry", "重新读取草稿"),
-            ShowDraft => ("feedback-draft", "查看文字草稿"),
-            Restore => ("feedback-restore", "用草稿替换当前文字"),
-            Delete => ("feedback-delete", "删除已存草稿"),
-            Save => ("feedback-save", "保存文字草稿"),
-            Replace => ("feedback-replace", "替换已存文字草稿"),
-            Review => ("feedback-preview", "预览反馈"),
-            Copy => ("feedback-copy", "复制文字"),
-            Export => ("feedback-export", "选择文件夹并导出"),
-            Pick => ("feedback-pick", "选择截图…"),
-            Inspect => ("feedback-inspect", "查看截图"),
-            Remove => ("feedback-remove", "移除截图"),
-            Zoom if d.enlarged => ("feedback-fit", "适应窗口"),
-            Zoom => ("feedback-zoom", "原始尺寸"),
-            Keep if d.pending_picture => ("feedback-keep", "添加这张截图"),
-            Keep => ("feedback-done", "完成"),
-            InspectErrors => ("feedback-errors", "本机诊断"),
-            Recording(false) => ("feedback-pause-errors", "暂停本窗口的错误计数"),
-            Recording(true) => ("feedback-resume-errors", "恢复本窗口的错误计数"),
-            Privacy => ("feedback-privacy", "自动上报与隐私"),
-            #[cfg(feature = "devtools")]
-            Rehearse(action) => action.label(),
-            IncludeErrors => ("feedback-include-errors", "附上以上错误摘要"),
-            DetachErrors => ("feedback-detach-errors", "移除错误摘要"),
-            ClearErrors => ("feedback-clear-errors", "清空错误计数"),
-            CopyErrors => ("feedback-copy-errors", "复制错误计数"),
-        }
-    }
-}
-
 fn button(d: &Feedback, cmd: Command, focus: &FocusHandle, cx: &Context<Desktop>) -> AnyElement {
-    let (id, label) = cmd.label(d);
+    let (id, label) = cmd.label(d.appearance, d.page, d.pending_picture, d.enlarged);
     let origin = focus.clone();
     let primary = matches!(cmd, Command::Review | Command::Export | Command::Keep);
     let button = command_button(id, label, focus, cx, move |view, window, cx| {
         view.feedback_action(&origin, window, cx)
+    })
+    .when(cmd == Command::Help, |v| {
+        v.aria_description(d.appearance.label(
+            "查看键盘操作、截图、草稿、离线导出步骤和项目网址。",
+            "Find keyboard controls, screenshot, draft and offline export instructions, and project links.",
+        ))
     })
     .border_1()
     .border_color(rgb(LINE))
@@ -79,13 +41,48 @@ fn button(d: &Feedback, cmd: Command, focus: &FocusHandle, cx: &Context<Desktop>
     button.into_any_element()
 }
 
-fn picture_name(picture: &Picture) -> String {
-    format!(
-        "已选 PNG 截图，{} × {} 像素，{} KiB",
+pub(super) fn picture_name(a: Appearance, picture: &Picture, pending: bool) -> String {
+    let what = if pending {
+        a.label("待确认的 PNG 截图，尚未添加", "PNG preview, not attached")
+    } else {
+        a.label("已添加 PNG 截图", "Attached PNG screenshot")
+    };
+    let (w, h, kib) = (
         picture.width,
         picture.height,
-        picture.png.len().div_ceil(1024)
-    )
+        picture.png.len().div_ceil(1024),
+    );
+    if a.english() {
+        format!("{what}, {w} × {h} pixels, {kib} KiB")
+    } else {
+        format!("{what}，{w} × {h} 像素，{kib} KiB")
+    }
+}
+
+fn picture_description(a: Appearance, pending: bool, enlarged: bool) -> String {
+    let zoom = if enlarged {
+        a.label(
+            "原始尺寸。用方向键平移。",
+            "Actual size. Pan with the arrow keys.",
+        )
+    } else {
+        a.label(
+            "已适应窗口。选“原始尺寸”后可用方向键平移。",
+            "Fit to window. Select Actual size to pan with the arrow keys.",
+        )
+    };
+    let back = if pending {
+        a.label(
+            "选“添加这张截图”确认，按 Esc 放弃。",
+            "Choose Attach screenshot to confirm. Esc discards it.",
+        )
+    } else {
+        a.label(
+            "按 Esc 返回编辑并保留截图。",
+            "Esc returns to editing with the screenshot attached.",
+        )
+    };
+    format!("{zoom} {back}")
 }
 
 // A Label's accessible name comes from its value. Keep these static hints
@@ -100,20 +97,25 @@ fn note(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
         .child(text)
 }
 
-fn status(state: Status) -> &'static str {
+fn status(state: Status, a: Appearance) -> &'static str {
     match state {
-        Status::Unavailable => "服务未启用",
-        Status::Off => "已关闭",
-        Status::On => "已开启",
+        Status::Unavailable => a.label("服务未启用", "unavailable"),
+        Status::Off => a.label("已关闭", "off"),
+        Status::On => a.label("已开启", "on"),
     }
 }
 
 // No verified service in this build. Expose each state without registering
 // a focus target or an action that could grant a future permission.
-fn service(id: &'static str, label: &'static str, state: Status) -> impl IntoElement {
+fn service(
+    id: &'static str,
+    label: &'static str,
+    state: Status,
+    a: Appearance,
+) -> impl IntoElement {
     let reason = match state {
-        Status::Unavailable => "已关闭，服务未启用",
-        _ => status(state),
+        Status::Unavailable => a.label("已关闭，服务未启用", "Off, service unavailable"),
+        _ => status(state, a),
     };
     div()
         .id(id)
@@ -155,14 +157,15 @@ impl Desktop {
     }
 
     fn feedback_body(&self, d: &Feedback) -> (&'static str, Div) {
+        let a = d.appearance;
         let content = div().flex().flex_col().gap(px(7.));
         match d.page {
             Page::Edit => {
-                let hint = help::retention(d.storage());
+                let hint = help::retention(d.storage(), a);
                 (
-                    "帮助与离线反馈",
+                    a.label("帮助与离线反馈", "Help and offline feedback"),
                     content
-                        .child(note("feedback-local", help::LOCAL))
+                        .child(note("feedback-local", help::local(a)))
                         .child(d.field.clone())
                         .child(
                             div()
@@ -170,45 +173,49 @@ impl Desktop {
                                 .child(note("feedback-retention", hint)),
                         )
                         .when_some(d.picture.as_ref(), |v, p| {
-                            v.child(note("feedback-selected-picture", picture_name(p)))
+                            v.child(note("feedback-selected-picture", picture_name(a,p,false)))
                         })
                         .when(d.errors.is_some(), |v| {
                             v.child(note(
                                 "feedback-selected-summary",
-                                "已选本机错误摘要，预览后可返回移除。",
+                                a.label("已选本机错误摘要，预览后可返回移除。", "Local error summary attached. Return here after previewing to remove it."),
                             ))
                         }),
                 )
             }
             Page::Help => {
-                let help = help::document(d.storage());
+                let help = help::document(
+                    d.storage(),
+                    a,
+                    crate::ui::account::local_status(self.mode, &self.diagnostics).is_some(),
+                );
                 (
-                    "关于与报告渠道",
+                    a.label("关于与报告渠道", "Help and reporting"),
                     content
-                        .child(self.feedback_document(d, "项目与安全报告地址", help))
+                        .child(self.feedback_document(d, a.label("项目与安全报告地址", "Project and security report links"), help))
                         .child(note(
                             "feedback-link-note",
-                            "用方向键或翻页键阅读。网址按钮只复制，不打开网页或转交反馈。",
+                            a.label("用方向键或翻页键阅读。网址按钮只复制，不打开网页或转交反馈。", "Use arrow keys or Page Up and Page Down to read. Link buttons only copy addresses. They never open a site or send feedback."),
                         )),
                 )
             }
             Page::Draft => {
                 let body = d.drafts.shown().unwrap_or_default().to_owned();
                 (
-                    "本机文字草稿",
+                    a.label("本机文字草稿", "Local text draft"),
                     content
-                        .child(self.feedback_document(d, "已保存的原文", body))
+                        .child(self.feedback_document(d, a.label("已保存的原文", "Saved text"), body))
                         .child(note(
                             "feedback-draft-note",
-                            "恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。",
+                            a.label("恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。", "Restoring replaces the text and removes attachments. Deleting only removes the saved draft."),
                         )),
                 )
             }
             Page::Picture => {
                 let Some(p) = &d.picture else {
-                    return ("截图不可用", content);
+                    return (a.label("截图不可用", "Screenshot unavailable"), content);
                 };
-                let label = picture_name(p);
+                let label = picture_name(a, p, d.pending_picture);
                 let image = img(p.image.clone())
                     .object_fit(ObjectFit::Contain)
                     .when(d.enlarged, |v| {
@@ -216,7 +223,7 @@ impl Desktop {
                     })
                     .when(!d.enlarged, |v| v.size_full());
                 (
-                    "截图预览",
+                    a.label("截图预览", "Screenshot preview"),
                     content
                         .child(
                             div()
@@ -225,7 +232,7 @@ impl Desktop {
                                 .track_focus(&d.document)
                                 .aria_label(label.clone())
                                 .accessibility_id("feedback-picture")
-                                .aria_description("查看原始尺寸时可用方向键平移。")
+                                .aria_description(picture_description(a,d.pending_picture,d.enlarged))
                                 .track_scroll(&d.scroll)
                                 .overflow_scroll()
                                 .h(px(198.))
@@ -236,32 +243,49 @@ impl Desktop {
                                 .child(image),
                         )
                         .child(label)
-                        .child("仅导出预览像素。已去除元数据，透明区域以白色显示。"),
+                        .child(note("feedback-picture-info", a.label("仅导出预览像素。已去除元数据，透明区域以白色显示。", "Only the pixels shown are exported. Metadata is removed. Transparent areas are white."))),
                 )
             }
             Page::Errors(recording) => {
                 let counts = if d.counts.is_empty() {
-                    "本窗口没有可附加的错误计数。"
+                    a.label(
+                        "本窗口没有可附加的错误计数。",
+                        "This window has no error counts to attach.",
+                    )
                 } else {
                     &d.counts
                 };
-                let [usage, errors] = privacy::services(self.mode, &self.diagnostics).map(status);
+                let [usage, errors] =
+                    privacy::services(self.mode, &self.diagnostics).map(|state| status(state, a));
                 (
-                    "本机诊断",
+                    a.label("本机诊断", "Local diagnostics"),
                     content
                         .child(note(
                             "feedback-recording",
-                            privacy::recording_note(recording),
+                            privacy::recording_note(recording, a),
                         ))
                         .child(note(
                             "feedback-services",
-                            format!("使用统计{usage}。自动错误摘要{errors}。"),
+                            if a.english() {
+                                format!(
+                                    "Usage statistics {usage}. Automatic error reports {errors}."
+                                )
+                            } else {
+                                format!("使用统计{usage}。自动错误摘要{errors}。")
+                            },
                         ))
                         .child(note(
                             "feedback-services-note",
-                            "只有下方的类别、代码和次数可由你手动附加。",
+                            a.label(
+                                "只有下方的类别、代码和次数可由你手动附加。",
+                                "You can attach only the categories, codes and counts below.",
+                            ),
                         ))
-                        .child(self.feedback_document(d, "本机错误计数", counts.to_owned())),
+                        .child(self.feedback_document(
+                            d,
+                            a.label("本机错误计数", "Local error counts"),
+                            counts.to_owned(),
+                        )),
                 )
             }
             Page::Privacy => {
@@ -278,18 +302,27 @@ impl Desktop {
                 }
                 let services = privacy::services(self.mode, &self.diagnostics);
                 (
-                    "自动上报与隐私",
+                    a.label("自动上报与隐私", "Automatic reports and privacy"),
                     content
-                        .child(service("feedback-usage", "使用统计", services[0]))
+                        .child(service(
+                            "feedback-usage",
+                            a.label("使用统计", "Usage statistics"),
+                            services[0],
+                            a,
+                        ))
                         .child(service(
                             "feedback-automatic-errors",
-                            "自动错误摘要",
+                            a.label("自动错误摘要", "Automatic error reports"),
                             services[1],
+                            a,
                         ))
                         .child(self.feedback_document(
                             d,
-                            "接收方、留存与字段示例",
-                            privacy::document(services),
+                            a.label(
+                                "接收方、留存与字段示例",
+                                "Recipient, retention and sample fields",
+                            ),
+                            privacy::document(services, a),
                         )),
                 )
             }
@@ -299,20 +332,28 @@ impl Desktop {
                     .as_ref()
                     .map_or_else(String::new, |review| review.report.text().to_owned());
                 let hint = if d.picture.is_some() {
-                    "导出 iris-feedback.zip，内含以上文字和截图。"
+                    a.label(
+                        "导出 iris-feedback.zip，内含以上文字和截图。",
+                        "iris-feedback.zip will contain the text and screenshot shown here.",
+                    )
                 } else {
-                    "仅导出以上文字到 iris-feedback.txt。"
+                    a.label(
+                        "仅导出以上文字到 iris-feedback.txt。",
+                        "Only the text shown here will be exported to iris-feedback.txt.",
+                    )
                 };
                 (
-                    "反馈预览",
+                    a.label("反馈预览", "Feedback preview"),
                     content
-                        .child(self.feedback_document(d, "导出文字", body))
+                        .child(self.feedback_document(d, a.label("导出文字", "Text to export"), body))
                         .when_some(d.picture.as_ref(), |v, p| {
                             v.child(
                                 div()
                                     .id("feedback-included-image")
+                                    .accessibility_id("feedback-included-image")
+                                    .aria_description(a.label("按 Esc 返回编辑，可查看或移除截图。","Press Esc to return to editing and inspect or remove the screenshot."))
                                     .role(Role::Image)
-                                    .aria_label(picture_name(p))
+                                    .aria_label(picture_name(a,p,false))
                                     .h(px(80.))
                                     .child(
                                         img(p.image.clone())
@@ -325,7 +366,7 @@ impl Desktop {
                         .when(d.storage() == Storage::Written, |v| {
                             v.child(note(
                                 "feedback-revision",
-                                "已存在文字草稿。请先查看，返回预览后可选择替换。",
+                                a.label("已存在文字草稿。请先查看，返回预览后可选择替换。", "View the existing draft first. Return to this preview to replace it."),
                             ))
                         })
                         .when(
@@ -333,7 +374,7 @@ impl Desktop {
                             |v| {
                                 v.child(note(
                                     "feedback-save-note",
-                                    "草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。",
+                                    a.label("草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。", "Drafts keep only your text. Temporary profiles are cleared on exit. Screenshots and error summaries are saved only on export."),
                                 ))
                             },
                         ),
@@ -347,13 +388,20 @@ impl Desktop {
         d: &Feedback,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let a = d.appearance;
         let current = d.owner == self.feedback_owner();
         #[cfg(feature = "devtools")]
         let current = current && (d.rehearsal.is_none() || self.is_dev_profile(cx));
         let (title, body) = if current {
             self.feedback_body(d)
         } else {
-            ("反馈已失效", div().child("资料已切换，按 Esc 关闭反馈。"))
+            (
+                a.label("反馈已失效", "Feedback expired"),
+                div().child(a.label(
+                    "资料已切换，按 Esc 关闭反馈。",
+                    "Profile changed. Press Esc to close feedback.",
+                )),
+            )
         };
         div()
             .absolute()
@@ -389,7 +437,11 @@ impl Desktop {
                         v.child(
                             div()
                                 .id("feedback-status")
+                                .accessibility_id("feedback-status")
                                 .role(Role::Status)
+                                .a11y_synthetic_children(|tree| {
+                                    tree.parent_node().set_live(accesskit::Live::Polite)
+                                })
                                 .aria_label(d.status)
                                 .text_color(rgb(SECONDARY))
                                 .child(d.status),
@@ -406,5 +458,32 @@ impl Desktop {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_and_escape_instructions_follow_attachment_consent() {
+        let mut en = Appearance::default();
+        en.apply(crate::ui::kit::Change::Language);
+        for a in [Appearance::default(), en] {
+            for enlarged in [true, false] {
+                let pending = picture_description(a, true, enlarged);
+                let included = picture_description(a, false, enlarged);
+                assert!(pending.contains(a.label("按 Esc 放弃", "Esc discards")));
+                assert!(pending.contains(Command::Keep.label(a, Page::Picture, true, enlarged).1));
+                assert!(included.contains(a.label("保留截图", "screenshot attached")));
+                for description in [pending, included] {
+                    assert!(description.contains(a.label("方向键", "arrow keys")));
+                    assert_eq!(
+                        description.contains(a.label("已适应窗口", "Fit to window")),
+                        !enlarged
+                    );
+                }
+            }
+        }
     }
 }

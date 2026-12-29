@@ -60,6 +60,24 @@ fn run(f: &Fixture, runner: &mut Runner, session: &mut Session, grant: &Binding)
 }
 
 #[test]
+fn a_slow_comparison_consumer_drops_revoked_requests_before_panel_work() {
+    let f = Fixture::with_manifest(test_module(REQUEST), DECLARATION);
+    let mut runner = Runner::default();
+    let (mut session, grant) = authorized(&f);
+    let sent = runner
+        .submit(
+            &f.index,
+            &mut session,
+            f.installation.clone(),
+            command(&f, &grant),
+        )
+        .unwrap();
+    let reply = receive_after(sent, || session.revoke(Capability::UiModal));
+    assert!(matches!(reply, Err(ErrorCode::Cancelled)));
+    runner.shutdown().unwrap();
+}
+
+#[test]
 fn signed_command_requires_folder_grant_and_never_grants_annotations() {
     let f = Fixture::with_manifest(test_module(REQUEST), DECLARATION);
     let mut runner = Runner::default();

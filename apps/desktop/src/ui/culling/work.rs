@@ -11,7 +11,7 @@ enum Reply {
     Replayed(Box<reference::Rating>),
     Selected(copy::Review),
     Preview(Plan),
-    Copied(String),
+    Copied(copy::Publication),
 }
 
 impl Desktop {
@@ -55,6 +55,7 @@ impl Desktop {
         let filter = panel.filter;
         let photos = panel.album.photos();
         let mut plan = None;
+        let mut retry = None;
         let mut replay = None;
         panel.status = match action {
             Action::Reload => {
@@ -72,6 +73,10 @@ impl Desktop {
                     .label("正在核对并恢复评分…", "Checking and restoring the rating…")
             }
             Action::Pick => "正在筛选目录中的照片…",
+            Action::Retry if panel.retry.is_some() => {
+                retry = panel.retry.take();
+                "正在核对剩余照片和目标文件夹…"
+            }
             Action::Commit if panel.plan.is_some() => {
                 plan = panel.plan.take();
                 "正在复制。关闭将停止剩余操作，已完成的副本会保留。"
@@ -83,8 +88,11 @@ impl Desktop {
         self.mount_culling(window, cx);
         // A native directory picker can take focus during selection. Only
         // an actual write is bound to the uninterrupted foreground action.
-        let watching = matches!(action, Action::Rate(_) | Action::Replay(_) | Action::Commit)
-            .then(|| Self::watch_culling_job(&job.stop, window, cx));
+        let watching = matches!(
+            action,
+            Action::Rate(_) | Action::Replay(_) | Action::Retry | Action::Commit
+        )
+        .then(|| Self::watch_culling_job(&job.stop, window, cx));
         cx.spawn_in(window, async move |view, cx| {
             let worker = job.clone();
             let candidate = row.clone();
@@ -112,6 +120,11 @@ impl Desktop {
                         Action::Pick => copy::Review::selected(profile, photos, filter, worker)
                             .await
                             .map(Reply::Selected),
+                        Action::Retry => retry
+                            .ok_or(STOPPED)?
+                            .review(profile, photos, filter, worker)
+                            .await
+                            .map(Reply::Preview),
                         Action::Commit => plan
                             .ok_or(STOPPED)?
                             .publish(profile, photos, filter, worker)
@@ -255,7 +268,10 @@ impl Desktop {
                 panel.plan = Some(plan);
                 panel.page = 0;
             }
-            Ok(Reply::Copied(status)) => panel.status = status,
+            Ok(Reply::Copied(result)) => {
+                panel.status = result.status;
+                panel.retry = result.retry;
+            }
             Err(error) => {
                 if matches!(action, Action::Rate(_) | Action::Replay(_)) {
                     panel.stamp = None;

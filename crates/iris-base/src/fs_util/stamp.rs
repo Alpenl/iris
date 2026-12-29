@@ -129,6 +129,30 @@ impl FileStamp {
         }
     }
 
+    /// A device-local revision witness for a reopened passage. This does
+    /// not grant access or replace a fresh FileStamp::verify on the source.
+    pub fn revision_key(&self) -> [u8; 32] {
+        let nanos = match self.modified.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        };
+        let (volume, object) = self.object_id().unwrap_or_default();
+        super::new_file::checkpoint_digest(&[
+            b"iris/file-revision/v1",
+            std::env::consts::OS.as_bytes(),
+            &volume.to_le_bytes(),
+            &object.to_le_bytes(),
+            &self.size.to_le_bytes(),
+            &nanos.to_le_bytes(),
+            #[cfg(unix)]
+            &self.unix.2.to_le_bytes(),
+            #[cfg(unix)]
+            &self.unix.3.to_le_bytes(),
+            #[cfg(windows)]
+            &self.windows.3.to_le_bytes(),
+        ])
+    }
+
     fn from_metadata(
         meta: &Metadata,
         #[cfg(windows)] windows: (u32, u32, u32, i64),

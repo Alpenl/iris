@@ -6,6 +6,7 @@ mod color;
 mod decode;
 mod dispatch;
 mod files;
+mod maintenance;
 mod navigation;
 mod prompt;
 mod render;
@@ -197,6 +198,7 @@ impl Desktop {
             normal: self.mode == crate::startup::Mode::Normal,
             reference: self.reference.map(|_| self.reference_mode()),
             profile: self.profile.is_some(),
+            legacy_preview: self.can_preview_legacy(cx),
             #[cfg(feature = "devtools")]
             trial: self.is_dev_profile(cx),
             local_recording: super::account::local_status(self.mode, &self.diagnostics)
@@ -234,6 +236,22 @@ impl Desktop {
         )
         .into_iter()
         .filter(|row| row.item != Item::TimeMarkers || self.can_open_markers());
+        let candidates = candidates.chain(
+            (page == Page::Commands)
+                .then(|| self.resume_choices())
+                .into_iter()
+                .flatten()
+                .filter_map(|choice| {
+                    catalog::candidate(
+                        self.appearance,
+                        page,
+                        Item::Resume(choice),
+                        target.content,
+                        &self.keymap,
+                        query,
+                    )
+                }),
+        );
         #[cfg(feature = "devtools")]
         let candidates = candidates.filter(|row| match row.item {
             Item::Trial(choice) => nav.trial.as_ref().is_some_and(|client| {
@@ -412,6 +430,24 @@ impl Desktop {
             Item::Adjust(change) => self.apply_appearance(change, window, cx),
             Item::Decode(choice) => self.select_decode(choice, window, cx),
             Item::Color(choice) => self.select_color(choice, origin, window, cx),
+            Item::Resume(choice) => {
+                if let Some((review, body)) = self.review_resume(choice) {
+                    self.present_prompt(
+                        self.appearance
+                            .label("核对续播位置", "Review resume position"),
+                        body,
+                        prompt::Intent::Resume(review),
+                        window,
+                        cx,
+                    );
+                } else if let Some(panel) = self.palette.as_mut() {
+                    panel.status = Some(self.appearance.label(
+                        "进度已变化，请重新打开命令面板。",
+                        "Progress changed. Reopen Commands.",
+                    ));
+                    cx.notify();
+                }
+            }
             Item::FolderSkip(edit) => match self.preview_folder(edit) {
                 Ok((review, body)) => self.present_prompt(
                     self.appearance
@@ -453,9 +489,11 @@ impl Desktop {
             Item::Run(Command::OpenSettings) => self.palette_page(Page::Settings, window, cx),
             Item::Import(scope) => self.pick_keymap(scope, false, window, cx),
             Item::Export(scope) => self.pick_keymap(scope, true, window, cx),
-            Item::Scheme(_) | Item::Record { .. } | Item::Disable | Item::Reset => {
-                self.edit_keymap(item, window, cx)
-            }
+            Item::Scheme(_)
+            | Item::Record { .. }
+            | Item::Disable
+            | Item::Reset
+            | Item::AssignGesture(_) => self.edit_keymap(item, window, cx),
             Item::Run(command) => {
                 self.dismiss_palette(window, cx);
                 if !self.execute_command(command, owner, window, cx) {
@@ -508,6 +546,7 @@ impl Desktop {
                 location.focused = Some(Item::LocalRecording(!enabled));
                 self.mount_palette(panel.nav, location, window, cx);
             }
+            Item::Maintenance(topic) => self.open_maintenance(topic, window, cx),
             Item::Feedback => {
                 self.dismiss_palette(window, cx);
                 self.begin_feedback(window, cx);

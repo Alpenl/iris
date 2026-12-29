@@ -1,6 +1,7 @@
 //! Translate physical GPUI events after modal/composition routing and before
 //! the player's local controls. No raw fallback for an unbound shortcut.
 mod dispatch;
+mod pointer;
 mod profile;
 
 use super::Desktop;
@@ -129,6 +130,7 @@ impl Desktop {
                 regions.push(&self.toggle_focus);
             }
         }
+        regions.extend(self.workspace.region(window));
         let at = regions.iter().position(|handle| handle.is_focused(window));
         let len = regions.len();
         let next = match (at, reverse) {

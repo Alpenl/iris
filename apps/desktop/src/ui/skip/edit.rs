@@ -15,6 +15,8 @@ enum Cut {
     NoOutro,
     Clear,
     Undo,
+    Retry,
+    Discard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,24 +27,26 @@ pub(in crate::ui) struct Edit {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::ui) struct Choices(Published);
+pub(in crate::ui) struct Choices(Published, Option<Review>);
 
 impl Choices {
     pub(in crate::ui) fn edits(self) -> impl Iterator<Item = Edit> {
         let rule = self.0.snapshot.rule;
         let intro = rule.intro_seconds != 0;
         let outro = rule.outro_seconds != 0;
-        [
-            Some(Cut::Intro),
-            Some(Cut::Outro),
-            intro.then_some(Cut::NoIntro),
-            outro.then_some(Cut::NoOutro),
-            (intro && outro).then_some(Cut::Clear),
-            self.0.undo.map(|_| Cut::Undo),
-        ]
-        .into_iter()
-        .flatten()
-        .map(move |cut| Edit {
+        let edits = if self.1.is_some() {
+            [Some(Cut::Retry), Some(Cut::Discard), None, None, None, None]
+        } else {
+            [
+                Some(Cut::Intro),
+                Some(Cut::Outro),
+                intro.then_some(Cut::NoIntro),
+                outro.then_some(Cut::NoOutro),
+                (intro && outro).then_some(Cut::Clear),
+                self.0.undo.map(|_| Cut::Undo),
+            ]
+        };
+        edits.into_iter().flatten().map(move |cut| Edit {
             revision: self.0.snapshot.revision,
             rule,
             cut,
@@ -63,6 +67,8 @@ impl Choices {
             Cut::NoOutro => next.outro_seconds = 0,
             Cut::Clear => next = FolderSkip::default(),
             Cut::Undo => next = self.0.undo?,
+            Cut::Retry => return self.1?.rebase(self.0.snapshot, duration),
+            Cut::Discard => return self.1.map(|_| edit.rule),
         }
         // Clearing an existing cut is always possible, even if this episode
         // is too short for a previously valid rule from the same directory.
@@ -86,6 +92,8 @@ impl Edit {
             Cut::NoOutro => "folder-skip-clear-outro",
             Cut::Clear => "folder-skip-clear",
             Cut::Undo => "folder-skip-undo",
+            Cut::Retry => "folder-skip-retry",
+            Cut::Discard => "folder-skip-discard",
         }
     }
 
@@ -107,19 +115,49 @@ impl Edit {
             (Cut::Clear, true) => "Folder · Clear intro and credits skips".into(),
             (Cut::Undo, false) => "本目录 · 撤销上一次跳过规则更改".into(),
             (Cut::Undo, true) => "Folder · Undo last skip change".into(),
+            (Cut::Retry, false) => "本目录 · 核对待保存的跳过规则".into(),
+            (Cut::Retry, true) => "Folder · Review pending skip change".into(),
+            (Cut::Discard, false) => "本目录 · 放弃本窗待保存的跳过规则".into(),
+            (Cut::Discard, true) => "Folder · Discard this window’s pending skip change".into(),
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::ui) struct Review {
     load: LoadId,
     duration: Duration,
     base: Snapshot,
     next: FolderSkip,
-    undo: bool,
+    cut: Cut,
 }
 
 impl Review {
+    /// Reapply only changed fields. A cleared side stays cleared if the
+    /// retained edit concerned the other side. Even an old Undo becomes a
+    /// new preview, never an instruction to roll back a peer's revision.
+    fn rebase(self, latest: Snapshot, duration: Duration) -> Option<FolderSkip> {
+        if latest.folder != self.base.folder || duration != self.duration {
+            return None;
+        }
+        let mut rule = latest.rule;
+        if self.next.intro_seconds != self.base.rule.intro_seconds {
+            rule.intro_seconds = self.next.intro_seconds;
+        }
+        if self.next.outro_seconds != self.base.rule.outro_seconds {
+            rule.outro_seconds = self.next.outro_seconds;
+        }
+        if (rule.intro_seconds > latest.rule.intro_seconds
+            || rule.outro_seconds > latest.rule.outro_seconds)
+            && Duration::from_secs(
+                u64::from(rule.intro_seconds) + u64::from(rule.outro_seconds) + 1,
+            ) > duration
+        {
+            return None;
+        }
+        Some(rule)
+    }
+
     fn body(&self, a: Appearance, folder: &str) -> String {
         let old = self.base.rule;
         let new = self.next;
@@ -161,7 +199,8 @@ impl Desktop {
         {
             return None;
         }
-        Some(Choices(self.current_folder()?.shared.get()))
+        let binding = self.current_folder()?;
+        (!binding.saving).then(|| Choices(binding.shared.get(), binding.held))
     }
 
     pub(in crate::ui) fn preview_folder(
@@ -176,19 +215,45 @@ impl Desktop {
         }
         let state = self.player.state();
         let next = choices.selected(edit, state).ok_or_else(|| {
+            if edit.cut == Cut::Retry {
+                return a.label(
+                    "当前时长或目录规则与保留的更改不兼容，请核对后放弃或重试。",
+                    "The retained cut conflicts with this duration or rule. Review or discard it.",
+                );
+            }
             a.label(
-            "请移动到新的切点，取整后须至少跳过一秒，片头与片尾间至少保留一秒。",
-            "Pick a different cut. Skip at least one whole second and leave a second between cuts.",
-        )
+                "请移动到新的切点，取整后须至少跳过一秒，片头与片尾间至少保留一秒。",
+                "Pick a different cut. Skip at least one whole second and leave a second between cuts.",
+            )
         })?;
         let review = Review {
             load: binding.load,
             base: choices.0.snapshot,
             next,
             duration: state.duration.ok_or_else(|| changed(a))?,
-            undo: edit.cut == Cut::Undo,
+            cut: edit.cut,
         };
-        let body = review.body(a, &binding.label);
+        let body = match edit.cut {
+            Cut::Discard => a.label(
+                "仅放弃本窗口未保存的修改。已保存的目录规则和其他窗口的操作保持不变。",
+                "Discard only this window’s pending change. Saved folder skips and other windows are unaffected.",
+            ).to_owned(),
+            Cut::Retry => {
+                let intro = if review.base.rule == review.next {
+                    a.label(
+                        "最新规则已包含本次更改。确认后结束待办，不重复写入。",
+                        "The latest rule already includes your change. Apply to finish without another write.",
+                    )
+                } else {
+                    a.label(
+                        "下方从最新规则开始，仅重试上次改动的切点。取消会保留本窗的待办，换片后清除。",
+                        "Review your previous cuts against the current rule below. Cancel keeps this edit until you change media.",
+                    )
+                };
+                format!("{intro}\n\n{}", review.body(a, &binding.label))
+            }
+            _ => review.body(a, &binding.label),
+        };
         Ok((review, body))
     }
 
@@ -196,13 +261,13 @@ impl Desktop {
         let a = self.appearance;
         let Some((binding, client)) =
             self.current_folder()
-                .zip(self.profile.as_ref())
-                .filter(|(binding, _)| {
-                    binding.load == review.load
+                .zip(self.profile.clone())
+                .filter(|(b, _)| {
+                    b.load == review.load
+                        && b.shared.get().snapshot.folder == review.base.folder
+                        && b.held.is_some() == matches!(review.cut, Cut::Retry | Cut::Discard)
                         && self.player.state().duration == Some(review.duration)
-                        && self
-                            .folder_choices()
-                            .is_some_and(|choices| choices.0.snapshot == review.base)
+                        && self.folder_choices().is_some()
                 })
         else {
             self.message = Some(changed(a));
@@ -210,39 +275,76 @@ impl Desktop {
             return;
         };
         let shared = binding.shared.clone();
-        let Ok(pending) = review.base.write(client, review.next) else {
-            self.message = Some(failed(a));
+        let current = shared.get().snapshot;
+        let Some(binding) = self.skip.as_mut() else {
+            return;
+        };
+        if review.cut == Cut::Discard || (current == review.base && review.next == current.rule) {
+            binding.held = None;
+            self.message = Some(a.label("已保留当前目录规则。", "Kept the current folder skips."));
             cx.notify();
             return;
+        }
+
+        // This window owns its unsaved delta. A second conflict while
+        // reviewing it must not replace that delta with the peer's values.
+        binding.held.get_or_insert(review);
+        binding.saving = true;
+        let submitted = if current == review.base {
+            review.base.write(&client, review.next)
+        } else {
+            Err(DbError::Conflict)
         };
         self.message = Some(a.label("正在保存目录规则…", "Saving folder skips…"));
         cx.notify();
         cx.spawn(async move |view, cx| {
-            let result = pending.recv().await;
+            let result = match submitted {
+                Ok(pending) => pending.recv().await.unwrap_or(Err(DbError::Storage)),
+                Err(error) => Err(error),
+            };
             let notice = match result {
-                Ok(Ok(snapshot)) => {
+                Ok(snapshot) => {
                     if shared.get().snapshot.revision <= snapshot.revision {
                         shared.set(Published {
                             snapshot,
-                            undo: (!review.undo).then_some(review.base.rule),
+                            undo: (review.cut != Cut::Undo).then_some(review.base.rule),
                         });
+                        a.label("本目录的跳过规则已保存", "Folder skips saved")
+                    } else {
+                        a.label(
+                            "已保存，其他窗口随后更新了目录规则。",
+                            "Saved. Another window has since updated this rule.",
+                        )
                     }
-                    a.label("本目录的跳过规则已保存", "Folder skips saved")
                 }
-                Ok(Err(DbError::Conflict | DbError::Stale)) => changed(a),
-                _ => failed(a),
+                Err(DbError::Conflict) => match review.base.folder.read(&client).await {
+                    Ok(latest) => {
+                        if shared.get().snapshot.revision < latest.revision {
+                            shared.set(Published { snapshot: latest, undo: None });
+                        }
+                        a.label(
+                            "目录规则有冲突，已重读。请在设置中核对或放弃本窗待保存的跳过规则。",
+                            "Folder skips changed. Review or discard this window’s pending change in Settings.",
+                        )
+                    }
+                    Err(_) => failed(a),
+                },
+                Err(_) => failed(a),
             };
             let _ = view.update(cx, |view, cx| {
-                if view.current_folder().is_some_and(|binding| {
-                    binding.load == review.load
-                        && binding.shared.get().snapshot.folder == review.base.folder
-                }) {
+                let same = view.current_folder().is_some_and(|b| {
+                    b.load == review.load && std::rc::Rc::ptr_eq(&b.shared, &shared)
+                });
+                if same && let Some(binding) = &mut view.skip {
+                    binding.saving = false;
+                    if result.is_ok() {
+                        binding.held = None;
+                    }
                     view.message = Some(notice);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }).detach();
     }
 }
 
@@ -267,10 +369,13 @@ mod tests {
             let request = Player::default().open(root.path().join("one.mkv")).unwrap();
             let folder = Folder::capture(&client, ProfileMode::Normal, &request).unwrap();
             let empty = folder.read(&client).await.unwrap();
-            let initial = Choices(Published {
-                snapshot: empty,
-                undo: None,
-            });
+            let initial = Choices(
+                Published {
+                    snapshot: empty,
+                    undo: None,
+                },
+                None,
+            );
             let at = |ms, seconds| State {
                 position: Duration::from_millis(ms),
                 duration: Some(Duration::from_secs(seconds)),
@@ -305,10 +410,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let active = Choices(Published {
-                snapshot,
-                undo: Some(first),
-            });
+            let active = Choices(
+                Published {
+                    snapshot,
+                    undo: Some(first),
+                },
+                None,
+            );
             assert!(active.selected(intro, at(20_000, 100)).is_none(), "old row");
             assert!(
                 active
@@ -334,6 +442,131 @@ mod tests {
                 );
             }
             assert_eq!(folder.read(&client).await.unwrap(), snapshot);
+            worker.shutdown().unwrap();
+        });
+    }
+}
+
+#[cfg(test)]
+mod conflicts {
+    use super::*;
+    use crate::{profile::ProfileWorker, progress::folders::Folder};
+    use futures::executor::block_on;
+    use iris_app::Player;
+    use iris_data::ProfileMode;
+    use tempfile::TempDir;
+
+    #[test]
+    fn retry_uses_original_seconds_but_never_reinstates_a_peers_cleared_intro() {
+        block_on(async {
+            let root = TempDir::new().unwrap();
+            let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            let open = Player::default()
+                .open(root.path().join("series/a.mkv"))
+                .unwrap();
+            let other = Player::default()
+                .open(root.path().join("other/a.mkv"))
+                .unwrap();
+            let folder = Folder::capture(&client, ProfileMode::Normal, &open).unwrap();
+            let different = Folder::capture(&client, ProfileMode::Normal, &other)
+                .unwrap()
+                .read(&client)
+                .await
+                .unwrap();
+            let initial = folder.read(&client).await.unwrap();
+            let original = FolderSkip {
+                intro_seconds: 10,
+                outro_seconds: 0,
+            };
+            let base = initial
+                .write(&client, original)
+                .unwrap()
+                .recv()
+                .await
+                .unwrap()
+                .unwrap();
+            let held = Review {
+                load: open.id(),
+                duration: Duration::from_secs(100),
+                base,
+                next: FolderSkip {
+                    intro_seconds: 10,
+                    outro_seconds: 12,
+                },
+                cut: Cut::Outro,
+            };
+            let cleared = base
+                .write(&client, FolderSkip::default())
+                .unwrap()
+                .recv()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                base.write(&client, held.next)
+                    .unwrap()
+                    .recv()
+                    .await
+                    .unwrap(),
+                Err(DbError::Conflict)
+            );
+            let choices = Choices(
+                Published {
+                    snapshot: cleared,
+                    undo: Some(original),
+                },
+                Some(held),
+            );
+            let items = choices.edits().collect::<Vec<_>>();
+            assert_eq!(items.len(), 2);
+            assert!(matches!(items[0].cut, Cut::Retry));
+            assert!(matches!(items[1].cut, Cut::Discard));
+            let later = State {
+                duration: Some(held.duration),
+                position: Duration::from_secs(80),
+                ..State::default()
+            };
+            let proposed = choices.selected(items[0], later).unwrap();
+            assert_eq!(
+                proposed,
+                FolderSkip {
+                    intro_seconds: 0,
+                    outro_seconds: 12
+                }
+            );
+            assert_eq!(
+                choices.selected(items[1], later),
+                Some(FolderSkip::default())
+            );
+            assert_eq!(
+                folder.read(&client).await.unwrap(),
+                cleared,
+                "review or discard must not write"
+            );
+            assert!(held.rebase(different, held.duration).is_none());
+            assert!(held.rebase(cleared, Duration::from_secs(90)).is_none());
+            let restored = cleared
+                .write(&client, original)
+                .unwrap()
+                .recv()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.rule, base.rule);
+            assert_ne!(restored.revision, base.revision);
+            assert_eq!(
+                cleared
+                    .write(&client, proposed)
+                    .unwrap()
+                    .recv()
+                    .await
+                    .unwrap(),
+                Err(DbError::Conflict)
+            );
+            assert_eq!(folder.read(&client).await.unwrap(), restored);
             worker.shutdown().unwrap();
         });
     }

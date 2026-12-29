@@ -88,10 +88,13 @@ iris-cli check review
 iris-cli pack --out candidate review
 iris-cli check candidate/demo.review-v0.0.1.irisplugin
 iris-cli check --sha256 "$REVIEWED_SHA256" candidate/demo.review-v0.0.1.irisplugin
+iris-cli preview --plain --sha256 "$REVIEWED_SHA256" candidate/demo.review-v0.0.1.irisplugin
 iris-cli test --expect-position 5 --sha256 "$REVIEWED_SHA256" candidate/demo.review-v0.0.1.irisplugin
 ```
 
-`pack` 按路径排序，固定 ZIP 时间与权限，收取 V2 清单、声明的 Wasm 入口和普通资产，同时生成 `SHA256SUMS`。本地回读只接受单盘、无注释、非 ZIP64 的 Stored ZIP。脚本模板仅作开发预览，Wasm 只查版本头。省略摘要时 `check` 返回 `digest_matched=false`，归档行为测试必须提供摘要。
+`pack` 按路径排序，固定 ZIP 时间与权限，收取 V2 清单、声明的 Wasm 入口和普通资产，同时生成 `SHA256SUMS`。本地回读只接受单盘、无注释、非 ZIP64 的 Stored ZIP。脚本模板仅作开发预览，Wasm 只查版本头。省略摘要时 `check` 返回 `digest_matched=false`，归档预览和行为测试必须提供摘要。
+
+即使没有源码目录或定位预设，也能用 `preview` 查看归档里声明的按钮、默认翻译和焦点。去掉 `--plain` 可同时读取 JSON 中的 `archive` 校验报告和 `preview` 结果。需要用参考落点时，在文件名前加 `--sdk-reference example-reference`。归档只做单次预览，不能使用 `--watch` 或 `--deno`。摘要不符、存在 Wasm 入口或请求超出离线预览范围的权限时不会展示控件。
 
 - 配置模板的最低 API 仍是 0.0.9。使用 [0.0.10 查看器实验](../../tests/fixtures/sdk/0.0.10/zh-Hans.md)时，需显式声明 `viewer`、`read_selected_resource` 和 `plugin.wasm`。用 `iris-cli --version` 核对检查器的 `api_version`，以归档报告的 `minimum_api` 核对插件要求。
 - 在 `plugin.json` 顶层加入 `"dependencies": []` 可复现草稿和交付检查的区别。`lint` 允许空占位，`check` 和 `pack` 会指出这个键。没有条目时省略 `dependencies`、`delivery_contracts` 和 `viewport_gestures`。`permissions: []` 仍可用于不请求权限的模板。
@@ -139,7 +142,9 @@ python3 -B author_archive.py --cli /opt/bin/iris-cli \
   --sdk-reference /opt/iris/example-reference
 ```
 
-第二条把同一份归档中的文件交给两个校验器。两者都应接受 0.0.9 时间笔记，只有 0.0.10 候选应接受查看器实验。两份样本使用公开清单和合成的八字节 Wasm 文件头，只验证打包与声明。回放还会替换同 ID、同版本包的权限，检查原摘要是否阻止对替换件的检查与行为测试。
+第一条会在临时目录里预览单文件 JS，确认脚本不能当作 V2 包打包。接着打包配置、删除源码，对照归档与源码预览，替换同 ID、同版本包的权限后用原摘要复查，检查、预览和行为测试都应拒绝替换件。
+
+第二条还会把同一份归档中的文件交给两个校验器。两者都应接受 0.0.9 时间笔记，只有 0.0.10 候选应接受查看器实验。两份样本使用公开清单和合成的八字节 Wasm 文件头，只验证打包与声明。即使摘要一致，这些带 Wasm 入口的包也不能在终端预览。
 
 双版本复验成功时，`sdk_checked`、`legacy_sdk_checked`、`reference_checked` 均为 `true`。省略可选输入时对应项为 `false`。显式传入缺失或版本错配的校验器会使复验失败。
 

@@ -1,6 +1,7 @@
 use super::{Action, Active, Appearance, Desktop, Edit, Layout, Mounted, Reference, Source};
-use crate::ui::kit::command_button;
+use crate::ui::kit::{Change, command_button};
 use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
+use iris_app::shortcuts::Command;
 
 impl Layout {
     fn source_label(&self, a: Appearance) -> &'static str {
@@ -52,6 +53,18 @@ impl Action {
                     a.label("时间 · 隐藏", "Time · Hidden")
                 },
             ),
+            Self::Change(Edit::Theme) => {
+                let label = layout.theme().map_or_else(
+                    || a.label("跟随本窗", "Use window theme"),
+                    |mut theme| {
+                        if a.english() {
+                            theme.apply(Change::Language);
+                        }
+                        theme.value(Change::Theme)
+                    },
+                );
+                return ("theme", format!("{} · {label}", a.title(Change::Theme)));
+            }
             Self::Change(Edit::Buttons) => {
                 return (
                     "buttons",
@@ -135,6 +148,7 @@ impl Mounted {
                 body = body.child(
                     div()
                         .id("workspace-no-reference")
+                        .accessibility_id("workspace-reference")
                         .flex_none()
                         .role(Role::Button)
                         .aria_label(format!("{label} · {reason}"))
@@ -145,6 +159,16 @@ impl Mounted {
                 continue;
             }
             let mount = active.mount.clone();
+            let shortcut = match action {
+                Action::Next => view.workspace_shortcut(Command::CyclePreset),
+                Action::Source if layout.source == Source::File => {
+                    view.workspace_shortcut(Command::OpenFile)
+                }
+                Action::Source if layout.source == Source::Folder => {
+                    view.workspace_shortcut(Command::OpenFolder)
+                }
+                _ => None,
+            };
             body = body.child(
                 command_button(
                     format!("workspace-{id}"),
@@ -153,6 +177,7 @@ impl Mounted {
                     cx,
                     move |view, window, cx| view.preset_action(&mount, owner, action, window, cx),
                 )
+                .when_some(shortcut, |v, keys| v.aria_description(keys))
                 .flex_none()
                 .cursor_pointer()
                 .px(px(6.))

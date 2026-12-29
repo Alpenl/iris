@@ -168,18 +168,25 @@ impl Feedback {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
+        let a = self.appearance;
         let composing = self.field.read(cx).draft.mark.is_some();
         let result = result.and_then(|saved| self.drafts.accept(saved, command, composing));
         match result {
             Ok(storage) => match command {
                 Command::ShowDraft if storage == Storage::Empty => {
-                    self.status = "当前没有已保存的文字草稿。"
+                    self.status = a.label(
+                        "当前没有已保存的文字草稿。",
+                        "There is no saved text draft.",
+                    )
                 }
                 Command::ShowDraft | Command::Restore if composing => {
                     // A late IME update must not lose the editor or an
                     // attached screenshot while the writer checks a restore.
                     self.edit(window);
-                    self.status = "输入完成后，请再次选择查看文字草稿。";
+                    self.status = a.label(
+                        "输入完成后，请再次选择查看文字草稿。",
+                        "Finish typing, then choose View text draft again.",
+                    );
                 }
                 Command::Restore => self.restore(cx, window),
                 Command::ShowDraft => {
@@ -187,14 +194,22 @@ impl Feedback {
                     self.status = "";
                 }
                 Command::Retry if storage == Storage::Written => {
-                    self.status = "本机有已保存的文字草稿，可先查看再恢复。"
+                    self.status = a.label(
+                        "本机有已保存的文字草稿，可先查看再恢复。",
+                        "A local text draft is available. View it before restoring.",
+                    )
                 }
                 Command::Retry => self.status = "",
                 Command::Delete => {
                     self.edit(window);
-                    self.status = "已删除本机文字草稿。";
+                    self.status = a.label("已删除本机文字草稿。", "Local text draft deleted.");
                 }
-                _ => self.status = "已保存填写的文字。截图与错误摘要不会随草稿保存。",
+                _ => {
+                    self.status = a.label(
+                        "已保存填写的文字。截图与错误摘要不会随草稿保存。",
+                        "Your text was saved. Drafts exclude screenshots and error summaries.",
+                    )
+                }
             },
             Err(error) => {
                 self.drafts.forget();
@@ -203,12 +218,12 @@ impl Feedback {
                 }
                 self.status = match error {
                     DbError::Conflict | DbError::Stale => {
-                        "草稿或资料已更换，请返回编辑后重新读取。"
+                        a.label("草稿或资料已更换，请返回编辑后重新读取。", "The draft or profile changed. Reload the draft in the editor.")
                     }
                     DbError::Corrupt | DbError::Unsupported => {
-                        "草稿无法读取，已保留原件。仍可离线导出。"
+                        a.label("草稿无法读取，已保留原件。仍可离线导出。", "Cannot read the draft. The original was preserved. Offline export is still available.")
                     }
-                    _ => "草稿状态未确认，请返回编辑后重新读取。仍可离线导出。",
+                    _ => a.label("草稿状态未确认，请返回编辑后重新读取。仍可离线导出。", "Draft status unknown. Reload it in the editor or export offline."),
                 };
             }
         }
@@ -236,7 +251,10 @@ fn draft_changed(cx: &mut App, owner: (u64, u64), generation: u64) {
             if dialog.owner.profile != Some(owner) || !dialog.drafts.changed(generation) {
                 return;
             }
-            let notice = "草稿已更新。请在编辑页重新读取，当前文字未改变。";
+            let notice = dialog.appearance.label(
+                "草稿已更新。请在编辑页重新读取，当前文字未改变。",
+                "Draft updated. Reload it in the editor. Your text is unchanged.",
+            );
             if dialog.page == Page::Draft {
                 dialog.work = None;
                 dialog.edit(window);
@@ -252,12 +270,10 @@ fn draft_changed(cx: &mut App, owner: (u64, u64), generation: u64) {
                     .map(|(cmd, _)| *cmd);
                 dialog.status = notice;
                 dialog.rebuild_actions(cx);
-                if let Some(prior) = previous {
-                    let target = dialog
-                        .buttons
-                        .iter()
-                        .find(|(cmd, _)| *cmd == prior)
-                        .map_or_else(|| dialog.primary(cx).clone(), |(_, focus)| focus.clone());
+                if previous.is_some() {
+                    let target = super::flow::return_target(&dialog.buttons, previous)
+                        .unwrap_or_else(|| dialog.primary(cx))
+                        .clone();
                     window.focus(&target, cx);
                 }
                 cx.notify();
@@ -305,16 +321,20 @@ impl Desktop {
             return;
         };
         let writing = matches!(&request, Request::Replace(..));
+        let a = dialog.appearance;
         let status = if writing {
-            "正在更新本机文字草稿…"
+            a.label("正在更新本机文字草稿…", "Updating local text draft…")
         } else {
-            "正在检查本机草稿…"
+            a.label("正在检查本机草稿…", "Checking for a local draft…")
         };
         let token = dialog.start(status, command);
         let guard = token.clone();
         let Ok(pending) = client.submit(move |db| request.run(db, profile, session, &guard)) else {
             dialog.work = None;
-            dialog.status = "资料队列暂不可用，可稍后重试或离线导出。";
+            dialog.status = a.label(
+                "资料队列暂不可用，可稍后重试或离线导出。",
+                "Profile temporarily unavailable. Retry later or export offline.",
+            );
             return;
         };
         cx.spawn_in(window, async move |view, cx| {
@@ -344,12 +364,19 @@ impl Desktop {
         if dialog.picture.is_some() {
             return;
         }
-        let token = dialog.start("请选择一张不超过 2 MiB 的 PNG 截图。", Command::Pick);
+        let a = dialog.appearance;
+        let token = dialog.start(
+            a.label(
+                "请选择一张不超过 2 MiB 的 PNG 截图。",
+                "Choose one PNG screenshot up to 2 MiB.",
+            ),
+            Command::Pick,
+        );
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("预览 PNG 截图".into()),
+            prompt: Some(a.label("预览 PNG 截图", "Preview PNG screenshot").into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = match selected.await {
@@ -365,24 +392,31 @@ impl Desktop {
                         .spawn(async move { picture::read(&paths[0], &guard) })
                         .await
                 }
-                Ok(Ok(None)) => Err("已取消截图选择。"),
-                _ => Err("无法选择截图。"),
+                Ok(Ok(None)) => Err(picture::SelectionError::Cancelled),
+                _ => Err(picture::SelectionError::Picker),
             };
             let _ = view.update_in(cx, |view, window, cx| {
                 let Some(dialog) = view.completed_feedback(&token) else {
                     return;
                 };
-                match result {
+                let preferred = match result {
                     Ok(selection) => {
                         dialog.picture = Some(selection.mount());
                         dialog.pending_picture = true;
                         dialog.enlarged = false;
                         dialog.page = Page::Picture;
-                        dialog.status = "确认没有路径、隐私或凭据后再添加，Esc 放弃。";
+                        dialog.status = a.label(
+                            "确认没有路径、隐私或凭据后再添加，Esc 放弃。",
+                            "Check for paths, personal details and credentials before attaching. Esc discards the screenshot.",
+                        );
+                        None
                     }
-                    Err(message) => dialog.status = message,
-                }
-                dialog.mount(window, cx);
+                    Err(error) => {
+                        dialog.status = error.message(a);
+                        Some(Command::Pick)
+                    }
+                };
+                dialog.mount_at(preferred, window, cx);
             });
         })
         .detach();
@@ -404,8 +438,12 @@ impl Desktop {
         let Some(pending) = review.for_picker(&self.diagnostics) else {
             return;
         };
-        let prompt = review.prompt();
-        let token = dialog.start("正在选择本机导出文件夹…", Command::Export);
+        let a = dialog.appearance;
+        let prompt = review.prompt(a);
+        let token = dialog.start(
+            a.label("正在选择本机导出文件夹…", "Choosing a local export folder…"),
+            Command::Export,
+        );
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -413,7 +451,7 @@ impl Desktop {
             prompt: Some(prompt.into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let message = match selected.await {
+            let result = match selected.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
                     if !view
                         .update(cx, |view, _| view.feedback_live(&token))
@@ -422,8 +460,7 @@ impl Desktop {
                         return;
                     }
                     let guard = token.clone();
-                    match cx
-                        .background_executor()
+                    cx.background_executor()
                         .spawn(async move {
                             pending
                                 .upgrade()
@@ -431,30 +468,33 @@ impl Desktop {
                                 .save(&paths[0], &guard)
                         })
                         .await
-                    {
-                        Ok(()) => "已导出到所选文件夹。未上传。",
-                        Err(SaveError::Exists) => "目标已存在或已更换，请选择其他文件夹。",
-                        Err(SaveError::Unavailable) => "无法安全导出，请选择可写的本机文件夹。",
-                        Err(SaveError::Cancelled) => "授权或预览已失效，未导出。请重新预览。",
-                    }
                 }
-                Ok(Ok(None)) => "已取消导出。",
-                _ => "无法选择导出文件夹。",
+                Ok(Ok(None)) => Err(SaveError::Dismissed),
+                _ => Err(SaveError::Picker),
             };
             let _ = view.update_in(cx, |view, window, cx| {
                 let Some(dialog) = view.completed_feedback(&token) else {
                     return;
                 };
-                if dialog
+                let expired = dialog
                     .review
                     .as_ref()
-                    .is_some_and(|review| !review.report.live())
-                {
+                    .is_none_or(|review| !review.report.live());
+                if expired {
                     dialog.edit(window);
                     dialog.errors = None;
                 }
-                dialog.status = message;
-                dialog.mount(window, cx);
+                // A completed write can precede a later revocation. Keep its
+                // success visible, but never focus an obsolete export action.
+                dialog.status = match result {
+                    Ok(()) => a.label(
+                        "已导出到所选文件夹。未上传。",
+                        "Exported to the selected folder. Nothing was uploaded.",
+                    ),
+                    Err(_) if expired => SaveError::Cancelled.message(a),
+                    Err(error) => error.message(a),
+                };
+                dialog.mount_at(result.is_err().then_some(Command::Export), window, cx);
             });
         })
         .detach();

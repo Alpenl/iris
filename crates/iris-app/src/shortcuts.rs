@@ -3,9 +3,11 @@
 mod catalog;
 mod chord;
 pub mod extension;
+mod gesture;
 
 pub use catalog::{Command, Content, Group, Scheme};
 pub use chord::{Chord, Focus, Host, HostKey};
+pub use gesture::{Gesture, GestureAction, GestureChange};
 use std::{collections::BTreeMap, sync::Arc};
 
 const MAX_BINDINGS: usize = 4;
@@ -17,6 +19,8 @@ pub struct Bindings {
     pub scheme: Scheme,
     pub overrides: BTreeMap<String, String>,
     pub extra_bindings: BTreeMap<String, Vec<String>>,
+    /// Pointer assignments are opt-in, scoped and independent of keyboard defaults.
+    pub gestures: BTreeMap<(Content, Gesture), GestureAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,11 +74,16 @@ pub struct Preview {
     previous: Arc<()>,
     next: Box<Keymap>,
     affected: Vec<Conflict>,
+    gestures: Vec<GestureChange>,
 }
 
 impl Preview {
     pub fn conflicts(&self) -> &[Conflict] {
         &self.affected
+    }
+
+    pub fn gesture_changes(&self) -> &[GestureChange] {
+        &self.gestures
     }
 
     /// The coordinator can validate and persist the proposal before commit.
@@ -321,6 +330,7 @@ impl Keymap {
             .collect();
         Preview {
             previous: self.revision.clone(),
+            gestures: self.gesture_changes(&next),
             next: Box::new(next),
             affected,
         }
@@ -340,7 +350,9 @@ impl Keymap {
     /// changes and unknown dynamic targets are profile-wide and require
     /// review via the full import path.
     pub fn import_for(&self, content: Content, bindings: Bindings) -> Result<Preview, Error> {
-        if self.scheme() != bindings.scheme {
+        if self.scheme() != bindings.scheme
+            || bindings.gestures.keys().any(|(scope, _)| *scope != content)
+        {
             return Err(Error::Scoped);
         }
         let full = self.import(bindings)?;
@@ -360,6 +372,10 @@ impl Keymap {
             return Err(Error::Scoped);
         }
         let mut next = self.clone();
+        next.source
+            .gestures
+            .retain(|(scope, _), _| *scope != content);
+        next.source.gestures.extend(&imported.source.gestures);
         next.selected.retain(|(scope, _), _| *scope != content);
         for &command in Command::ALL.iter().filter(|c| c.applies(content)) {
             let key = (content, command);
@@ -502,6 +518,7 @@ impl Keymap {
     /// Its caller must label the chosen context and retain that scope on import.
     pub fn export_for(&self, content: Content) -> Result<Bindings, Error> {
         let mut out = self.source.clone();
+        out.gestures.retain(|(scope, _), _| *scope == content);
         for (&(scope, command), row) in &self.edits {
             if scope == content {
                 out.set(command, row);
@@ -592,6 +609,7 @@ impl Bindings {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        self.validate_gestures()?;
         for id in self.overrides.keys().chain(self.extra_bindings.keys()) {
             if id.is_empty() || id.trim() != id || id.chars().any(chord::unsafe_char) {
                 return Err(Error::Invalid);

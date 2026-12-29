@@ -242,6 +242,13 @@ impl Jobs {
         Ok(())
     }
 
+    // The queue may see a new command before its next advance. A caller's
+    // cancellation is final even while playback prevents background work.
+    // Do not consult storage, drop paused live calls or touch the journal.
+    fn reap_stopped(&mut self) {
+        self.work.retain(Work::live);
+    }
+
     /// One active item per registration prevents a single plugin filling the
     /// queue. A restart must supply fresh resource bytes, session and approval.
     pub fn start(
@@ -251,6 +258,7 @@ impl Jobs {
         request: Request<'_>,
         persistence: Persistence<'_>,
     ) -> Result<(), Error> {
+        self.reap_stopped();
         let input = &request.pcm;
         let selection = self
             .selected

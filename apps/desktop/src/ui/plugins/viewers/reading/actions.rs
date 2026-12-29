@@ -1,5 +1,8 @@
 use super::super::{Action, CHANGED, Desktop, Profile, check_package, input::Local};
-use super::{Bookmark, Chapter, Control};
+use super::{
+    Bookmark, Chapter, Control, Passage,
+    storage::{Operation, Reply},
+};
 use gpui::{Context, Window};
 use iris_plugin_host::runner::ViewerResult;
 use std::rc::Rc;
@@ -36,21 +39,7 @@ impl Desktop {
                 picker.mount(focus, window, cx);
                 return;
             }
-            Forget => {
-                if self
-                    .viewer_bookmark
-                    .as_ref()
-                    .is_some_and(|b| b.owned(picker.target.profile))
-                {
-                    self.viewer_bookmark = None;
-                    picker.reading.remembered = false;
-                    picker.reading.status =
-                        Some(a.label("已清除本窗口的书签。", "Window bookmark cleared."));
-                    picker.mount(Action::Back, window, cx);
-                }
-                return;
-            }
-            Remember | Locate | Annotate => {}
+            Remember | Save | Locate | Forget | Annotate => {}
         }
         let Some(list) = picker.candidates.as_ref() else {
             return;
@@ -62,6 +51,40 @@ impl Desktop {
         ) else {
             picker.stop(CHANGED, window, cx);
             return;
+        };
+        let operation = if let super::Bookmarks::Local(slot) = picker.reading.storage
+            && matches!(control, Save | Locate | Forget)
+        {
+            let profile = picker.target.profile;
+            let Some(client) = self.profile.clone().filter(|c| c.persistent()) else {
+                return picker.stop(CHANGED, window, cx);
+            };
+            if !slot.owns(
+                profile,
+                local.reading_id(profile.0, &installation.1.sha256()),
+            ) {
+                return picker.stop(CHANGED, window, cx);
+            }
+            let op = match control {
+                Save => {
+                    let Some(ViewerResult::Display { text, locator, .. }) =
+                        picker.active.as_ref().and_then(|a| a.page.as_ref())
+                    else {
+                        return;
+                    };
+                    let Some(mark) =
+                        Passage::capture(local.revision(), &picker.reading.sections, text)
+                    else {
+                        return;
+                    };
+                    Operation::Replace(Some(slot.place(locator, mark)))
+                }
+                Forget => Operation::Replace(None),
+                _ => Operation::Read,
+            };
+            Some((slot, client, op))
+        } else {
+            None
         };
         picker.reading.busy = true;
         picker.reading.status = Some(a.label("正在核对本地原件…", "Checking the local original…"));
@@ -86,7 +109,15 @@ impl Desktop {
         let guard = stop.clone();
         let job = cx.background_executor().spawn(async move {
             check_package(installation, Some(local.clone()), &guard)?;
-            Ok::<_, &'static str>(local)
+            let stored = match operation {
+                Some((slot, client, op)) => {
+                    let reply = slot.submit(client, op, guard).await;
+                    local.verify()?;
+                    Some(reply)
+                }
+                None => None,
+            };
+            Ok::<_, &'static str>((local, stored))
         });
         cx.spawn_in(window, async move |weak, cx| {
             let _watches = watches;
@@ -102,11 +133,11 @@ impl Desktop {
                 let Some(picker) = &mut host.viewer_picker else {
                     return;
                 };
-                let Some(local) = checked.ok().filter(|_| current) else {
+                let Some((local, stored)) = checked.ok().filter(|_| current) else {
                     picker.stop(CHANGED, window, cx);
                     return;
                 };
-                if !host.apply_reading(control, local, window, cx)
+                if !host.apply_reading(control, local, stored, window, cx)
                     && let Some(picker) = &mut host.viewer_picker
                 {
                     picker.stop(CHANGED, window, cx);
@@ -120,6 +151,7 @@ impl Desktop {
         &mut self,
         control: Control,
         local: Local,
+        stored: Option<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -153,6 +185,11 @@ impl Desktop {
         };
         let a = self.appearance;
         picker.reading.busy = false;
+        if let Some(reply) = stored {
+            picker.reading.complete(a, control, reply, &chapter, text);
+            picker.mount(Action::Back, window, cx);
+            return true;
+        }
         let sections = &picker.reading.sections;
         match control {
             Control::Remember => {
@@ -162,8 +199,8 @@ impl Desktop {
                 self.viewer_bookmark = Some(mark);
                 picker.reading.remembered = true;
                 picker.reading.status = Some(a.label(
-                    "已记住本段原文。关闭窗口将清除书签。",
-                    "Passage bookmarked. Closing this window clears it.",
+                    "已记住本段位置与字号。关闭窗口将清除书签。",
+                    "Passage and text size bookmarked until this window closes.",
                 ));
             }
             Control::Locate => {
@@ -171,6 +208,23 @@ impl Desktop {
                     return false;
                 };
                 picker.reading.restore(a, mark, &chapter, text);
+            }
+            Control::Forget => {
+                if !self
+                    .viewer_bookmark
+                    .as_ref()
+                    .is_some_and(|b| b.belongs_to(&chapter))
+                {
+                    picker.reading.status = Some(a.label(
+                        "这是其他原件或查看器的书签，已保留。",
+                        "The bookmark belongs to another file or viewer and was kept.",
+                    ));
+                } else {
+                    self.viewer_bookmark = None;
+                    picker.reading.remembered = false;
+                    picker.reading.status =
+                        Some(a.label("已清除本窗口的书签。", "Window bookmark cleared."));
+                }
             }
             Control::Annotate => {
                 let Some(at) = sections.index() else {

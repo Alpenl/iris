@@ -1,6 +1,9 @@
 //! One user action per page. The runner owns package checks, Wasm execution,
 //! range budgets and result validation. GPUI owns selection and delivery.
-use super::{Action, CHANGED, Candidates, Desktop, Picker, PluginCenter, Profile, Result};
+use super::{
+    Action, CHANGED, Candidates, Desktop, Picker, PluginCenter, Profile, Result,
+    reading::storage::Slot,
+};
 use crate::ui::plugins::catalog::Lease;
 use gpui::{Context, Entity, Task, Window};
 use iris_base::rt::CancelToken;
@@ -237,6 +240,21 @@ impl Desktop {
             .candidates
             .as_ref()
             .and_then(|list| list.selection.local());
+        let lookup = self
+            .profile
+            .as_ref()
+            .filter(|client| client.persistent())
+            .zip(local.as_ref())
+            .map(|(client, local)| {
+                let profile = picker.target.profile;
+                let slot = picker
+                    .candidates
+                    .as_ref()
+                    .and_then(|list| list.current(self.plugin_center.read(cx), profile))
+                    .and_then(|(_, selected, _)| local.reading_id(profile.0, &selected.sha256()))
+                    .map(|id| Slot::new(profile, id));
+                (client.clone(), slot, picker.cancel.clone())
+            });
         picker.mount(Action::Back, window, cx);
         cx.spawn_in(window, async move |host, cx| {
             let ready = pending.recv().await.map_err(|_| FAILED);
@@ -248,17 +266,17 @@ impl Desktop {
             } else {
                 ready
             };
-            let _ = host.update_in(cx, |host, window, cx| {
+            let displayed = host.update_in(cx, |host, window, cx| {
                 let Some(picker) = host.viewer_picker.as_ref().filter(|p| {
                     p.active
                         .as_ref()
                         .is_some_and(|active| active.invocation.same_token(&invocation))
                 }) else {
-                    return;
+                    return false;
                 };
                 let current = host.viewer_current(picker, cx);
                 let Some(picker) = &mut host.viewer_picker else {
-                    return;
+                    return false;
                 };
                 let result = if current {
                     ready.and_then(|receipt| picker.display(receipt, cx))
@@ -266,8 +284,49 @@ impl Desktop {
                     Err(CHANGED)
                 };
                 match result {
-                    Ok(()) => picker.mount(action, window, cx),
-                    Err(error) => picker.stop(error, window, cx),
+                    Ok(()) => {
+                        if lookup.is_some() {
+                            picker.reading.checking(host.appearance);
+                        }
+                        picker.mount(action, window, cx);
+                        true
+                    }
+                    Err(error) => {
+                        picker.stop(error, window, cx);
+                        false
+                    }
+                }
+            });
+            // Finishing the guest receipt has its own deadline. A queued
+            // profile read must not consume it or delay the document.
+            let Some((client, slot, guard)) = lookup.filter(|_| matches!(displayed, Ok(true)))
+            else {
+                return;
+            };
+            let bookmark = match slot {
+                Some(slot) => slot.read(client, guard).await,
+                None => Err(iris_data::db::DbError::Invalid),
+            };
+            let _ = host.update_in(cx, |host, _, cx| {
+                let Some(picker) = host.viewer_picker.as_ref().filter(|p| {
+                    !p.reading.busy
+                        && p.active
+                            .as_ref()
+                            .is_some_and(|active| active.invocation.same_token(&invocation))
+                }) else {
+                    return;
+                };
+                if !host.viewer_current(picker, cx) {
+                    return;
+                }
+                if let Some(picker) = &mut host.viewer_picker
+                    && let Some(ViewerResult::Display { locator, .. }) = picker
+                        .active
+                        .as_ref()
+                        .and_then(|active| active.page.as_ref())
+                {
+                    picker.reading.opened(bookmark, locator, host.appearance);
+                    picker.refresh_reading(cx);
                 }
             });
         })

@@ -29,6 +29,7 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
     let mut stop_file = None;
     let mut deno = None;
     let mut reference = None;
+    let mut sha256 = None;
     let mut plain = false;
     let path = loop {
         let arg = args.next()?;
@@ -53,6 +54,9 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
             Some("--sdk-reference") if reference.is_none() => {
                 reference = Some(local_path(args.next()?)?)
             }
+            Some("--sha256") if sha256.is_none() => {
+                sha256 = Some(input::digest_arg(&args.next()?)?)
+            }
             Some("--plain") if !plain => plain = true,
             Some("--") => {
                 let path = args.next()?;
@@ -64,7 +68,13 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
             _ => break local_path(arg)?,
         }
     };
-    if args.next().is_some() || stop_file.is_some() && seconds.is_none() {
+    // A reviewed archive is a single immutable input. Never poll it, run
+    // external tools or fall back to resolving a neighboring source project.
+    if args.next().is_some()
+        || stop_file.is_some() && seconds.is_none()
+        || input::is_archive(&path) != sha256.is_some()
+        || sha256.is_some() && (seconds.is_some() || deno.is_some())
+    {
         return None;
     }
     let until = seconds.map(|s| Instant::now() + Duration::from_secs(s));
@@ -74,7 +84,7 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
         reference,
         plain,
         expected_position: None,
-        sha256: None,
+        sha256,
         deadline: Deadline { until, stop_file },
     })
 }
@@ -87,22 +97,16 @@ pub fn parse_scenario(args: &[OsString]) -> Option<Options> {
         return None;
     }
     let value = position.to_str()?.parse::<f64>().ok()?;
-    let (sha256, rest) = match rest {
-        [flag, hash, args @ ..] if flag == "--sha256" => (Some(input::digest_arg(hash)?), args),
-        _ => (None, rest),
-    };
     let mut options = parse(rest.to_vec())?;
     if !value.is_finite()
         || value < 0.0
         || options.plain
         || options.deadline.until.is_some()
         || options.deno.is_some()
-        || input::is_archive(&options.path) != sha256.is_some()
     {
         return None;
     }
     options.expected_position = Some(value);
-    options.sha256 = sha256;
     Some(options)
 }
 
@@ -242,6 +246,33 @@ mod tests {
         assert!(options.deadline.until.is_some());
         assert!(parse(&["p"]).unwrap().deadline.until.is_none());
     }
+    #[test]
+    fn preview_only_accepts_a_single_digest_for_a_one_shot_archive() {
+        let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
+        let hash = "AB".repeat(32);
+        let package = "preview.irisplugin";
+        let options = parse(&["--plain", "--sha256", &hash, "--", package]).unwrap();
+        assert_eq!(options.sha256, Some(hash.to_ascii_lowercase()));
+        assert!(options.plain);
+        for bad in [
+            &[package][..],
+            &["--sha256", "not-a-digest", package],
+            &["--sha256", &hash, "--sha256", &hash, package],
+            &["--sha256", &hash, "source"],
+            &["--sha256", &hash, "mark.js"],
+            &["--sha256", &hash, "--watch", "1", package],
+            &["--sha256", &hash, "--deno", "/bin/deno", package],
+            &[
+                "--sha256",
+                &hash,
+                "--",
+                "https://example.invalid/a.irisplugin",
+            ],
+        ] {
+            assert!(parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn archive_scenarios_require_a_digest_selected_outside_the_package() {
         let parse =

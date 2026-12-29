@@ -1,6 +1,6 @@
 //! One explicit picker selection. The background worker takes an immutable
 //! snapshot. Never keep the source path or re-open it during export.
-use super::pixels;
+use super::{Appearance, pixels};
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, Limits, RgbaImage,
     codecs::png::{CompressionType, FilterType, PngDecoder, PngEncoder},
@@ -12,9 +12,33 @@ use iris_base::{
 use iris_data::feedback::SCREENSHOT_BYTES;
 use std::{io::Cursor, path::Path, sync::Arc};
 
-const INVALID: &str = "请选择一张不超过 2 MiB 的静态 PNG 截图。";
-const SIZE: &str = "截图尺寸过大或编码后超过 2 MiB，请裁剪后重试。";
-const CANCELLED: &str = "已取消截图选择。";
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SelectionError {
+    Invalid,
+    TooLarge,
+    Cancelled,
+    Picker,
+}
+
+impl SelectionError {
+    pub(super) fn message(self, a: Appearance) -> &'static str {
+        match self {
+            Self::Invalid => a.label(
+                "请选择一张不超过 2 MiB 的静态 PNG 截图。",
+                "Choose a static PNG screenshot up to 2 MiB.",
+            ),
+            Self::TooLarge => a.label(
+                "截图尺寸过大或编码后超过 2 MiB，请裁剪后重试。",
+                "The image is too large or exceeds 2 MiB after conversion. Crop it and try again.",
+            ),
+            Self::Cancelled => a.label("已取消截图选择。", "Screenshot selection cancelled."),
+            Self::Picker => a.label(
+                "无法选择截图，请重新选择本机 PNG 文件。",
+                "Could not select a screenshot. Try a local PNG file.",
+            ),
+        }
+    }
+}
 
 pub(super) struct Picture {
     pub image: Arc<gpui::RenderImage>,
@@ -40,45 +64,48 @@ impl Selection {
     }
 }
 
-pub(super) fn read(path: &Path, token: &CancelToken) -> Result<Selection, &'static str> {
+pub(super) fn read(path: &Path, token: &CancelToken) -> Result<Selection, SelectionError> {
     if token.is_cancelled() {
-        return Err(CANCELLED);
+        return Err(SelectionError::Cancelled);
     }
     use std::path::Component;
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return Err(INVALID);
+        return Err(SelectionError::Invalid);
     }
-    let local = crate::startup::resolve_local(path).ok_or(INVALID)?;
+    let local = crate::startup::resolve_local(path).ok_or(SelectionError::Invalid)?;
     let path = local.as_path();
     let (bytes, stamp) = read_stamped_file_bounded(path, SCREENSHOT_BYTES)
         .ok()
         .flatten()
-        .ok_or(INVALID)?;
-    FileStamp::verify(path, Some(&stamp)).map_err(|_| INVALID)?;
+        .ok_or(SelectionError::Invalid)?;
+    FileStamp::verify(path, Some(&stamp)).map_err(|_| SelectionError::Invalid)?;
     decode(&bytes, token)
 }
 
-fn decode(bytes: &[u8], token: &CancelToken) -> Result<Selection, &'static str> {
+fn decode(bytes: &[u8], token: &CancelToken) -> Result<Selection, SelectionError> {
     if token.is_cancelled() {
-        return Err(CANCELLED);
+        return Err(SelectionError::Cancelled);
     }
     if bytes.len() > SCREENSHOT_BYTES {
-        return Err(SIZE);
+        return Err(SelectionError::TooLarge);
     }
-    let [width, height] = pixels::dimensions(bytes).ok_or(INVALID)?;
+    let [width, height] = pixels::dimensions(bytes).ok_or(SelectionError::Invalid)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(width);
     limits.max_image_height = Some(height);
     limits.max_alloc = Some(64 * 1024 * 1024);
-    let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits).map_err(|_| INVALID)?;
-    if decoder.dimensions() != (width, height) || decoder.is_apng().map_err(|_| INVALID)? {
-        return Err(INVALID);
+    let decoder =
+        PngDecoder::with_limits(Cursor::new(bytes), limits).map_err(|_| SelectionError::Invalid)?;
+    if decoder.dimensions() != (width, height)
+        || decoder.is_apng().map_err(|_| SelectionError::Invalid)?
+    {
+        return Err(SelectionError::Invalid);
     }
     let mut image = DynamicImage::from_decoder(decoder)
-        .map_err(|_| INVALID)?
+        .map_err(|_| SelectionError::Invalid)?
         .into_rgba8();
     if token.is_cancelled() {
-        return Err(CANCELLED);
+        return Err(SelectionError::Cancelled);
     }
     pixels::flatten(image.as_mut());
     // Fresh pixels only: remove text, Exif, profiles, thumbnails and trailing
@@ -87,14 +114,14 @@ fn decode(bytes: &[u8], token: &CancelToken) -> Result<Selection, &'static str> 
     let mut sink = Cursor::new(encoded.as_mut_slice());
     PngEncoder::new_with_quality(&mut sink, CompressionType::Default, FilterType::Adaptive)
         .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
-        .map_err(|_| SIZE)?;
+        .map_err(|_| SelectionError::TooLarge)?;
     let used = sink.position() as usize;
     encoded.truncate(used);
     if !encoded.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
-        return Err(SIZE);
+        return Err(SelectionError::TooLarge);
     }
     if token.is_cancelled() {
-        return Err(CANCELLED);
+        return Err(SelectionError::Cancelled);
     }
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -181,6 +208,20 @@ mod tests {
         );
         let actual = image::load_from_memory(&selected.png).unwrap().into_rgba8();
         assert_eq!(actual.as_raw(), &[255, 255, 255, 255, 22, 33, 44, 255]);
+        let picture = selected.mount();
+        let mut en = Appearance::default();
+        en.apply(crate::ui::kit::Change::Language);
+        for a in [Appearance::default(), en] {
+            use super::super::render::picture_name;
+            let pending = picture_name(a, &picture, true);
+            let included = picture_name(a, &picture, false);
+            assert!(pending.contains(a.label("尚未添加", "not attached")));
+            assert!(included.contains(a.label("已添加", "Attached")));
+            for label in [pending, included] {
+                assert!(label.contains("2 × 1"));
+                assert!(label.contains("1 KiB"));
+            }
+        }
     }
 
     #[test]
@@ -264,10 +305,13 @@ mod tests {
         assert_eq!(accepted.image.as_bytes(0).unwrap(), &[230, 71, 9, 255]);
         assert!(accepted.png.len() < SCREENSHOT_BYTES);
         token.cancel();
-        assert_eq!(read(&path, &token).err(), Some(CANCELLED));
+        assert_eq!(read(&path, &token).err(), Some(SelectionError::Cancelled));
         bytes.push(0);
         fs::write(&path, &bytes).unwrap();
-        assert_eq!(read(&path, &CancelToken::new()).err(), Some(INVALID));
+        assert_eq!(
+            read(&path, &CancelToken::new()).err(),
+            Some(SelectionError::Invalid)
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
@@ -277,6 +321,6 @@ mod tests {
         assert!(decode(&vec![0; SCREENSHOT_BYTES + 1], &token).is_err());
         assert!(decode(b"not a png", &token).is_err());
         token.cancel();
-        assert_eq!(decode(b"", &token).err(), Some(CANCELLED));
+        assert_eq!(decode(b"", &token).err(), Some(SelectionError::Cancelled));
     }
 }

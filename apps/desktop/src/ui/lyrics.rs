@@ -206,6 +206,8 @@ impl Desktop {
         } else if song.rows.is_empty() && song.plain.iter().all(Option::is_none) {
             let label = if self.subtitles.snapshot.tracks.is_empty() {
                 "暂无歌词，可选择本地 LRC、SRT、VTT 或 TXT"
+            } else if source.delay_ms < 0 && source.selected.iter().any(Option::is_some) {
+                "歌词已提前至音频开始前，请调整字幕延迟"
             } else {
                 "歌词已关闭，可在字幕面板选择轨道"
             };
@@ -313,7 +315,7 @@ impl Desktop {
             .when(!compact, |v| v.h_full())
             .child(words)
             .child(div().flex().flex_none().child(load));
-        stage.child(
+        stage.child(self.subtitle_surface()).child(
             div()
                 .id("music-card")
                 .accessibility_id("music-card")

@@ -162,6 +162,12 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
                         "permissions": manifest.get("permissions", []), "entry": manifest["entry"],
                     }, "wrong SDK result")
 
+    invoke("create", "--template", "js", "mark.js")
+    script = invoke("preview", "mark.js")
+    require(script["validation"] == "script_declaration" and script["preview"]["focus"] == "demo.mark"
+            and not script["runtime_executed"] and script["grants"] == [], "wrong script preview scope")
+    require(invoke("pack", "--out", "script", "mark.js", status=1)["diagnostics"][0]["field"] == "source"
+            and not (root / "script").exists(), "script packaged as a V2 project")
     invoke("create", "--template", "config", "review")
     project = root / "review"
     (project / "assets").mkdir()
@@ -171,6 +177,7 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
     require(manifest["api_version"] == "0.0.9", "starter raised the minimum API")
     files = {"plugin.json": canonical(manifest), "assets/notes.txt": b"offline fixture\n"}
     name = "demo.review-v0.0.1.irisplugin"
+    source_preview = invoke("preview", "review")["preview"]
     result = invoke("pack", "--out", "candidate", "review")
     require(result["archive"] == name and result["verification"] == "UNVERIFIED"
             and not result["publishable"] and not result["signed"], "wrong release boundary")
@@ -188,6 +195,10 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
             require(package.read(entry) == files[entry.filename], "unexpected bytes")
     checked = invoke("check", "--sha256", digest, candidate)
     require(checked["digest_matched"] and checked["verification"] == "UNVERIFIED", "unbound check")
+    preview = invoke("preview", "--sha256", digest, candidate)
+    require(preview["archive"] == checked and preview["preview"] == source_preview
+            and preview["preview"]["sample_seek_target_seconds"] == 5
+            and not preview["runtime_executed"] and preview["grants"] == [], "wrong archive preview")
     test = invoke("test", "--expect-position", "5", "--sha256", digest, candidate)
     require(test["archive"]["sha256"] == digest and not test["runtime_executed"], "wrong scenario input")
     require(checked["api_version"] == "0.0.10" and checked["minimum_api"] == "0.0.9",
@@ -196,6 +207,9 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
 
     if reference:
         invoke("check", "--sdk-reference", reference)
+        landed = invoke("dev", "--sha256", digest, "--sdk-reference", reference, candidate)
+        require(landed["archive"] == checked and landed["preview"]["sample_window"] == 2
+                and landed["preview"]["sample_seek_target_seconds"] == 124.75, "wrong SDK preview")
         for minimum, identity in (("0.0.9", "example.notebook"), ("0.0.10", "example.viewer")):
             source = (reference / minimum / "plugin.json").read_bytes()
             wire = json.loads(source)
@@ -214,6 +228,9 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
             archive = sample.read_bytes()
             selected = invoke("check", "--sha256", sha256(archive).hexdigest(), sample)
             require(selected["digest_matched"] and selected["sha256"] == built["sha256"], "wrong sample")
+            refused = invoke("preview", "--sha256", selected["sha256"], sample, status=1)
+            require(refused["diagnostics"][0]["field"] == "entry" and refused["preview"] is None
+                    and not refused["runtime_executed"] and refused["grants"] == [], "Wasm preview accepted")
             for report in (built, selected):
                 require(report["minimum_api"] == minimum and report["permissions"] == wire["permissions"]
                         and report.get("viewer") == wire.get("viewer") and report["wasm_check"] == "header_only"
@@ -234,10 +251,17 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
     unpinned = invoke("check", target)
     require(unpinned["permissions"] == ["read_state"] and not unpinned["digest_matched"]
             and not unpinned["publishable"], "replacement was implicitly accepted")
-    for command in (("check",), ("test", "--expect-position", "5")):
+    for command in (("check",), ("preview",), ("test", "--expect-position", "5")):
         refusal = invoke(*command, "--sha256", digest, target, status=1)
         require(refusal["diagnostics"][0]["field"] == "sha256", "wrong replacement diagnostic")
     require(target.read_bytes() == alternate, "replacement changed")
+    restricted = stored(files | {"plugin.json": canonical(manifest | {"permissions": ["annotations"]})})
+    target.write_bytes(restricted)
+    reviewed = sha256(restricted).hexdigest()
+    invoke("check", "--sha256", reviewed, target)
+    refused = invoke("preview", "--sha256", reviewed, target, status=1)
+    require(refused["diagnostics"][0]["field"] == "permissions" and refused["preview"] is None
+            and refused["archive"] is None and refused["grants"] == [], "digest granted preview permissions")
 
     # A valid digest cannot make an SDK-rejected declaration or tree portable.
     def rejected(inputs, field, reason):

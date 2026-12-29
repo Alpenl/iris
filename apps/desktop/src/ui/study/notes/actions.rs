@@ -1,5 +1,6 @@
 use super::{
-    Action, Context, Desktop, Edit, FocusHandle, Notes, Page, Request, Window, foreground, lines,
+    Action, Citation, Context, Desktop, Edit, FocusHandle, Notes, Page, Request, Window,
+    foreground, lines,
 };
 use gpui::{KeyDownEvent, px};
 
@@ -46,6 +47,7 @@ impl Desktop {
         use Action::*;
         let owner = self.notes_owner();
         let current = self.current_progress();
+        let cut = self.note_cut();
         let Some(d) = self.study.notes.as_mut() else {
             return;
         };
@@ -97,7 +99,13 @@ impl Desktop {
                     }
                     d.destination = None;
                     d.excerpt = None;
-                    d.page = Page::Browse;
+                    d.page = match d.page {
+                        Page::Edit(Edit::Line(_, index)) => Page::Lines(index),
+                        Page::Edit(Edit::Quote(link)) if cut == Some(link.cut) => {
+                            Page::Links(link.index)
+                        }
+                        _ => Page::Browse,
+                    };
                     d.media = current;
                 }
                 d.show("", window, cx);
@@ -133,6 +141,58 @@ impl Desktop {
                 d.editing(Page::Edit(Edit::Append(to)), "", window, cx);
                 return;
             }
+            Links | PreviousLink | NextLink => {
+                let Some(doc) = &d.history.document else {
+                    return;
+                };
+                let n = doc.links.len();
+                if n == 0 {
+                    return;
+                }
+                let index = match d.page {
+                    Page::Links(i) if action == NextLink => (i + 1) % n,
+                    Page::Links(i) => (i + n - 1) % n,
+                    _ => 0,
+                };
+                d.page = Page::Links(index);
+                d.scroll = gpui::ScrollHandle::new();
+                d.show("", window, cx);
+                return;
+            }
+            Jump | Quote => {
+                let (Page::Links(index), Some(selection)) = (d.page, selected) else {
+                    return;
+                };
+                let Some(cut) = cut.filter(|(t, _)| Some(*t) == d.media && d.link_available(index))
+                else {
+                    d.show(
+                        a.label(
+                            "请先打开关联的本地影音。",
+                            "Open the linked local media first.",
+                        ),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+                let link = Citation {
+                    index,
+                    selection,
+                    cut,
+                };
+                if action == Quote {
+                    d.editing(Page::Edit(Edit::Quote(link)), "", window, cx);
+                    return;
+                }
+                Some(Request::Seek(link))
+            }
+            Undo => {
+                d.page = Page::Undo;
+                d.scroll = gpui::ScrollHandle::new();
+                d.show("", window, cx);
+                return;
+            }
+            ConfirmUndo => d.history.undo.clone().map(Request::Undo),
             Lines | PreviousLine | NextLine => {
                 let Some(doc) = &d.history.document else {
                     return;
@@ -253,16 +313,25 @@ impl Desktop {
                     } else {
                         Action::PreviousLine
                     }),
+                    Page::Links(_) => Some(if next {
+                        Action::NextLink
+                    } else {
+                        Action::PreviousLink
+                    }),
                     _ => return,
                 }
             }
             "enter"
                 if !event.is_held
-                    && matches!(d.page, Page::Lines(_))
+                    && matches!(d.page, Page::Lines(_) | Page::Links(_))
                     && d.preview()
                     && d.document.is_focused(window) =>
             {
-                Some(Action::Change)
+                Some(if matches!(d.page, Page::Links(_)) {
+                    Action::Jump
+                } else {
+                    Action::Change
+                })
             }
             "enter" if d.field() && !event.is_held && d.field.read(cx).focus.is_focused(window) => {
                 Some(if d.page == Page::Search {

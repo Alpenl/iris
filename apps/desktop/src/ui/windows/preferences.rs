@@ -410,6 +410,64 @@ mod tests {
     }
 
     #[test]
+    fn matching_labels_after_two_peer_edits_do_not_restore_the_old_revision() {
+        use crate::ui::kit::{Appearance, Change as Display};
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (writer, mut windows) = open(&parent, None);
+        let first = writer.client();
+        let peer = writer.client();
+        let [seek, stale] = windows.choices(Mode::Normal, Some(&first)).unwrap();
+        let original = Appearance::default();
+        let mut appearance = original;
+        for change in [Display::Theme, Display::Size, Display::Language] {
+            assert!(appearance.apply(change));
+        }
+        assert_ne!(appearance.colors(), original.colors());
+        assert_ne!(appearance.metrics(), original.metrics());
+        assert_eq!(stale.label(original.english()), "仅允许一个普通窗口播放");
+        assert_eq!(
+            stale.label(appearance.english()),
+            "Play in one regular window at a time"
+        );
+        for expected in [false, true] {
+            let [_, choice] = windows.choices(Mode::Normal, Some(&peer)).unwrap();
+            let (order, reply) = windows
+                .submit_edit(Mode::Normal, Some(&peer), choice)
+                .unwrap();
+            let snapshot = block_on(reply.recv()).unwrap().unwrap();
+            assert!(windows.publish_edit(peer.session_id(), order, snapshot));
+            assert_eq!(windows.playback.simultaneous, expected);
+        }
+        let [_, current] = windows.choices(Mode::Normal, Some(&first)).unwrap();
+        assert_eq!(current.label(false), stale.label(false));
+        assert_ne!(current.base, stale.base);
+        let settings = parent.join("iris-next/settings.toml");
+        let saved = fs::read(&settings).unwrap();
+        let (_, rejected) = windows
+            .submit_edit(Mode::Normal, Some(&first), stale)
+            .unwrap();
+        assert_eq!(
+            block_on(rejected.recv()).unwrap().unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&settings).unwrap(), saved);
+        // The unchanged field from that same page can still be rebased.
+        let (order, reply) = windows
+            .submit_edit(Mode::Normal, Some(&first), seek)
+            .unwrap();
+        let snapshot = block_on(reply.recv()).unwrap().unwrap();
+        assert!(windows.publish_edit(first.session_id(), order, snapshot));
+        assert!(appearance.apply(Display::Reset));
+        assert_eq!(appearance, original);
+        writer.shutdown().unwrap();
+        let (reopened, current) = open(&parent, Some(first.profile_id()));
+        assert!(current.playback.simultaneous);
+        assert_eq!(current.playback.step, Duration::from_secs(10));
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
     fn a_replaced_configuration_is_never_overwritten_by_a_mounted_choice() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();

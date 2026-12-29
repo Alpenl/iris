@@ -65,7 +65,9 @@ notes-status ControlType.StatusBar 作品已有更新或草稿。可将打开时
 draft retained
 notes-save-copy ControlType.Button 另存冲突副本 focus=True
 notes-status ControlType.StatusBar 已保存为冲突副本，保留原作。 observed
-document copy 1 / 1 19
+document copy 1 / 2 19
+notes-next ControlType.Button 下一份 focus=True
+document original 2 / 2 12
 notes-close ControlType.Button 关闭 focus=True""",
     "history": "live 303\n" + NOTE_ENTRY + """notes-status ControlType.StatusBar 已保存笔记按最新修订排列，草稿在最后。 observed
 document copy 1 / 2 19
@@ -190,7 +192,9 @@ class PhotoMarks(unittest.TestCase):
             ("conflict", "live 101", "live 202"),
             ("conflict", "draft retained", "draft replaced"),
             ("conflict", "notes-save-copy", "notes-save"),
-            ("conflict", "copy 1 / 1 19", "copy 1 / 1 12"),
+            ("conflict", "copy 1 / 2 19", "copy 1 / 1 19"),
+            ("conflict", "copy 1 / 2 19", "copy 1 / 2 12"),
+            ("conflict", "original 2 / 2 12", "original 2 / 2 8"),
             ("history", "copy 1 / 2 19", "copy 1 / 2 20"),
             ("history", "original 2 / 2 12", "original 2 / 2 8"),
             ("history", "original 2 / 2 12", "copy 1 / 2 19"),

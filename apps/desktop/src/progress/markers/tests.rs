@@ -13,6 +13,7 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
     std::fs::write(&path, b"sample index entry").unwrap();
     block_on(async {
         let mut previous = None;
+        let mut retired = None;
         for pass in 0..=1 {
             let worker = ProfileWorker::start(parent.path().into(), ProfileMode::Normal)
                 .await
@@ -71,19 +72,39 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                 .await
                 .unwrap();
             let parsed = row.decode(target, &player).unwrap();
-            assert_eq!(parsed.items().len(), pass);
+            assert_eq!(parsed.items().len(), pass * 2);
             if pass == 0 {
-                let written = tracker
-                    .add_marker(&player, target, &row)
-                    .unwrap()
-                    .await
-                    .unwrap();
+                let (_, write) = tracker.add_marker(&player, target, &row).unwrap();
+                let written = write.await.unwrap();
                 assert_eq!(
                     written.decode(target, &player).unwrap().items()[0].position_ms,
                     7810
                 );
+                let (held, lost) = tracker.add_marker(&player, target, &row).unwrap();
+                assert!(matches!(lost.await, Err(DbError::Conflict)));
+                assert!(player.observe(
+                    target.load,
+                    State {
+                        position: Duration::from_secs(40),
+                        ..state
+                    }
+                ));
+                let retried = tracker
+                    .retry_marker(&player, target, &written, &held)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let marks = retried.decode(target, &player).unwrap();
+                let [peer, local] = marks.items() else {
+                    panic!("lost retained draft")
+                };
+                assert_ne!(peer.id, local.id);
+                assert_eq!((peer.position_ms, local.position_ms), (7810, 7810));
                 assert!(matches!(
-                    tracker.add_marker(&player, target, &row).unwrap().await,
+                    tracker
+                        .retry_marker(&player, target, &written, &held)
+                        .unwrap()
+                        .await,
                     Err(DbError::Conflict)
                 ));
                 let history_rows = client
@@ -94,9 +115,15 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                     .unwrap();
                 assert_eq!(history_rows, 0, "explicit markers do not turn resume on");
                 previous = Some(written);
+                retired = Some(held);
             } else {
                 assert_eq!(parsed.items()[0].position_ms, 7810);
                 assert!(previous.as_ref().unwrap().decode(target, &player).is_none());
+                assert!(
+                    tracker
+                        .retry_marker(&player, target, &row, retired.as_ref().unwrap())
+                        .is_none()
+                );
                 check_marker_exports(&tracker, &player, target, &row).await;
                 let changed = path.clone();
                 std::fs::write(&changed, b"different cut, same name").unwrap();
@@ -118,7 +145,7 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                     .await
                     .unwrap();
                 assert!(matches!(
-                    tracker.add_marker(&player, target, &row).unwrap().await,
+                    tracker.add_marker(&player, target, &row).unwrap().1.await,
                     Err(DbError::Stale)
                 ));
             }
@@ -156,7 +183,7 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
     });
 }
 
-/// Two paused-frame writes have the same link but independent selections.
+/// Three paused-frame writes have the same link but independent selections.
 /// Stage the first export before another window's append, then try to publish it.
 async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Target, old: &Row) {
     let dir = TempDir::new().unwrap();
@@ -166,6 +193,7 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
     let row = access
         .add_marker(player, target, old)
         .unwrap()
+        .1
         .await
         .unwrap();
     assert_eq!(
@@ -177,13 +205,15 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
     );
     assert!(!file.exists());
     let markers = row.decode(target, player).unwrap();
-    let [first, second] = markers.items() else {
+    let [first, second, third] = markers.items() else {
         panic!("lost a same-time annotation")
     };
     assert_ne!(first.id, second.id);
+    assert_ne!(second.id, third.id);
+    assert_eq!(markers.neighbor(&second.id, true), Some(third));
     assert_eq!(markers.neighbor(&first.id, true), Some(second));
     assert_eq!(markers.neighbor(&second.id, false), Some(first));
-    for (item, number) in [(first, 1), (second, 2)] {
+    for (item, number) in [(first, 1), (second, 2), (third, 3)] {
         assert_eq!(
             markers.seek(target.media, &item.id),
             Some(iris_app::Action::Seek(Duration::from_millis(7810)))
@@ -211,7 +241,7 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
     assert_eq!(
         all.matches(&format!("#t=7810&media={}", row.digest))
             .count(),
-        2
+        3
     );
     assert!(all.contains(&format!("#t=2000&media={}", row.digest)));
     assert!(!all.contains("markers.mkv"));
@@ -219,7 +249,7 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
         .render(Format::Ffmetadata, player, None, &chapters)
         .unwrap();
     assert!(ff.starts_with(&format!(";FFMETADATA1\nmedia={}\n", row.digest)));
-    assert_eq!(ff.matches("\nSTART=7810\n").count(), 2);
+    assert_eq!(ff.matches("\nSTART=7810\n").count(), 3);
     assert!(ff.contains("START=2000\nEND=7810\n"));
 
     let retired = iris_base::rt::CancelToken::new();

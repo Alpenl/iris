@@ -51,6 +51,7 @@ impl Action {
             Self::Preview => "允许预览此项",
             Self::Next => "下一页",
             Self::Previous => "上一页",
+            Self::Back if matches!(browser.map(|b| &b.stage), Some(Stage::Book(book)) if book.selected.is_none()) => "返回上级目录",
             Self::Back => "返回压缩包目录",
             Self::Exit if browser.is_some_and(|b| b.work.is_some()) => "取消并退出压缩包",
             Self::Exit => "退出压缩包",
@@ -61,8 +62,16 @@ impl Action {
                 let Some(row) = book.directory.rows.get(index) else {
                     return String::new();
                 };
+                let Some(slot) = book.page.visible().iter().position(|&i| i == index) else {
+                    return String::new();
+                };
+                let number = book.page.offset + slot + 1;
+                let name = &row.name[book.page.prefix.len()..];
+                if let Some((folder, _)) = name.split_once('/') {
+                    return format!("{number}　目录　{folder}");
+                }
                 let status = if row.eligible() { "" } else { " · 仅浏览" };
-                return format!("{}　{} · {} 字节{status}", index + 1, row.name, row.size);
+                return format!("{number}　{name} · {} 字节{status}", row.size);
             }
         }
         .to_owned()
@@ -77,8 +86,8 @@ impl Browser {
     pub(in crate::ui::sources) fn heading(&self) -> &'static str {
         match &self.stage {
             Stage::Picking => "选择 ZIP / CBZ",
+            Stage::Review(_) if self.work.is_some() => "正在查看压缩包目录",
             Stage::Review(_) => "确认只读压缩包",
-            Stage::Listing => "正在查看压缩包目录",
             Stage::Book(book) if book.preview.is_some() => "压缩包预览",
             Stage::Book(book) if book.selected.is_some() => "所选条目",
             Stage::Book(_) => "压缩包目录",
@@ -93,7 +102,7 @@ impl Browser {
         if self.work.is_some() {
             let notice = match self.stage {
                 Stage::Picking => "请选择单个本地文件。正在核对所选文件…",
-                Stage::Listing => "正在只读检查目录，不会将文件解压到磁盘。",
+                Stage::Review(_) => "正在只读检查目录，不会将文件解压到磁盘。",
                 _ => "正在仅读取已选条目，可取消并退出。",
             };
             return body.child(
@@ -114,15 +123,19 @@ impl Browser {
             _ => return body,
         };
         let Some(row) = book.row() else {
-            let count = book.directory.rows.len();
+            let count = book.page.len();
             if count == 0 {
                 return body.child("没有可列出的普通文件。");
             }
-            return body.child(format!(
-                "第 {}–{} 项，共 {count} 项。选择条目可查看读取范围。",
-                book.offset + 1,
-                book.visible().end
-            ));
+            return body
+                .when(!book.page.prefix.is_empty(), |body| {
+                    body.child(address(&book.page.prefix))
+                })
+                .child(format!(
+                    "第 {}–{} 项，共 {count} 项。选择目录进入，选择文件查看读取范围。",
+                    book.page.offset + 1,
+                    book.page.offset + book.page.visible().len()
+                ));
         };
         let body = body.child(address(&row.name));
         if let Some(preview) = &book.preview {

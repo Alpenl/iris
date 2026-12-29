@@ -79,7 +79,7 @@ pub(super) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics) -> St
     let clear = match (local, english) {
         (Some(LocalStatus { count: 1.., .. }), false) => "离线反馈 → 本机诊断 → 清空错误计数。",
         (Some(LocalStatus { count: 1.., .. }), true) => {
-            " Clear counts in Offline feedback → 本机诊断 → 清空错误计数."
+            " Go to Offline feedback → Local diagnostics → Clear error counts."
         }
         _ => "",
     };
@@ -115,7 +115,7 @@ mod tests {
             "Local diagnostics",
             "Usage statistics unavailable",
             "Automatic error reports unavailable",
-            "Offline feedback",
+            "Offline feedback → Local diagnostics → Clear error counts",
         ] {
             assert!(en.contains(part), "missing {part}");
         }

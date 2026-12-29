@@ -68,3 +68,35 @@ fn only_direct_controls_are_bound_and_time_fields_keep_their_order() {
     assert_eq!((surface.position, surface.duration), (Some(1), Some(2)));
     assert!(surface.tools && !surface.content);
 }
+
+#[test]
+fn closing_or_reloading_one_theme_only_retires_its_own_overlay() {
+    let mut index = ManifestIndex::default();
+    let owner = index
+        .register(include_bytes!(
+            "../../../../../../examples/plugins/slate-minimal/plugin.json"
+        ))
+        .unwrap();
+    let left = Appearance::default();
+    let mut right = left;
+    right.apply(Change::Theme);
+    let a = Plan::review(&index, &owner, None, left.colors()).unwrap();
+    let b = Plan::review(&index, &owner, None, right.colors()).unwrap();
+    assert_eq!(a.directory, Some(false));
+    assert_eq!(a.colors.unwrap().window, 0x0b0d10);
+    let first = Scope::normal(1, 7, 11, 0);
+    let second = Scope::normal(1, 8, 12, 0);
+    assert!(a.accept(&index, first, false).is_err());
+    let (mut session, binding, _) = a.accept(&index, first, true).unwrap();
+    let (mut peer, other, _) = b.accept(&index, second, true).unwrap();
+    assert!(!session.is_active() && !peer.is_active());
+    assert!(binding.current(&index, &session));
+    assert!(!binding.current(&index, &peer));
+    session.disable();
+    assert!(!binding.current(&index, &session));
+    assert!(other.current(&index, &peer));
+    peer.reload(second);
+    assert!(!other.current(&index, &peer));
+    assert_eq!(left.colors().window, 0x0e0f11);
+    assert_eq!(right.colors().window, 0x000000);
+}

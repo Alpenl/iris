@@ -7,13 +7,39 @@ pub(super) fn review(current: &Keymap, preview: &Preview, a: Appearance) -> Stri
     let candidate = preview.candidate();
     let old_scheme = scheme_name(current.scheme());
     let new_scheme = scheme_name(candidate.scheme());
-    let count = preview.conflicts().len();
+    let count = preview.conflicts().len()
+        + preview
+            .gesture_changes()
+            .iter()
+            .filter(|change| change.conflict)
+            .count();
     let mut lines = vec![if a.english() {
         let noun = if count == 1 { "conflict" } else { "conflicts" };
         format!("Scheme  {old_scheme} → {new_scheme}   ·   {count} {noun}")
     } else {
         format!("方案  {old_scheme} → {new_scheme}   ·   {count} 项冲突")
     }];
+    let gesture_action = |choice: Option<iris_app::shortcuts::GestureAction>| {
+        choice.map_or_else(
+            || a.label("未设置", "Unassigned"),
+            |action| a.label(action.zh(), action.en()),
+        )
+    };
+    for change in preview.gesture_changes() {
+        let warning = if change.conflict {
+            a.label("（替换原手势）", " (replaces the current gesture)")
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{} · {}    {} → {}{}",
+            content_label(change.content, a),
+            a.label(change.gesture.zh(), change.gesture.en()),
+            gesture_action(change.before),
+            gesture_action(change.after),
+            warning
+        ));
+    }
     let command = |cmd: Command| a.label(cmd.zh(), cmd.en());
     for conflict in preview.conflicts() {
         let reason = match conflict.with {
@@ -75,6 +101,33 @@ pub(super) fn review(current: &Keymap, preview: &Preview, a: Appearance) -> Stri
 mod tests {
     use super::*;
     use iris_app::shortcuts::{Command::*, Content::*, Edit, Scheme};
+
+    #[test]
+    fn gesture_review_names_the_old_and_new_action_before_any_change() {
+        use iris_app::shortcuts::{Gesture, GestureAction};
+        let mut map = Keymap::default();
+        map.confirm(
+            map.edit_gesture(Video, Gesture::Middle, Some(GestureAction::Mute))
+                .unwrap(),
+        )
+        .unwrap();
+        let change = map
+            .edit_gesture(Video, Gesture::Middle, Some(GestureAction::Fullscreen))
+            .unwrap();
+        let mut a = Appearance::default();
+        let summary = review(&map, &change, a);
+        assert!(summary.contains("1 项冲突"));
+        assert!(summary.contains("视频 · 鼠标中键") && summary.contains("切换静音 → 切换全屏"));
+        a.apply(crate::ui::kit::Change::Language);
+        let summary = review(&map, &change, a);
+        assert!(
+            summary.contains("1 conflict") && summary.contains("Toggle mute → Toggle fullscreen")
+        );
+        assert_eq!(
+            map.gesture(Video, Gesture::Middle),
+            Some(GestureAction::Mute)
+        );
+    }
 
     #[test]
     fn proposal_reports_navigation_conflicts_without_installing_anything() {

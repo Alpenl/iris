@@ -193,3 +193,56 @@ fn hidden_routes_and_stale_editor_actions_are_not_available_after_mount_changes(
     assert!(!host.actions().contains(&Action::Forget));
     assert!(!host.actions().contains(&Action::Apply));
 }
+
+#[test]
+fn built_in_colors_roundtrip_without_leaking_into_the_other_window_or_the_editor() {
+    use crate::ui::kit::Change;
+
+    let mut base = Appearance::default();
+    base.apply(Change::Size);
+    base.apply(Change::Language);
+    let peer = Slot::Compare.layout(None).unwrap();
+    let mut draft = Slot::Browse.layout(None).unwrap();
+    assert!(draft.theme().is_none());
+    assert!(serde_json::to_value(&draft).unwrap().get("theme").is_none());
+    let original_buttons = draft.buttons.clone();
+    for (id, expected) in [
+        ("graphite", 0x0e0f11),
+        ("oled", 0x000000),
+        ("studio", 0x141312),
+        ("glacier", 0x0b0e14),
+        ("daylight", 0xf5f6f8),
+        ("paper", 0xefece6),
+    ] {
+        draft.change(Edit::Theme);
+        let raw = serde_json::to_vec(&draft).unwrap();
+        let imported = Layout::read(&raw).unwrap();
+        assert_eq!(imported.theme.as_deref(), Some(id));
+        assert_eq!(imported.buttons, original_buttons);
+        let colors = imported.theme().unwrap().colors();
+        assert_eq!(colors.window, expected);
+        let overlay = base.with_palette(colors);
+        assert_eq!(overlay.metrics(), base.metrics());
+        assert!(overlay.english());
+        assert!(peer.theme().is_none());
+        assert_eq!(base.colors().window, 0x0e0f11);
+    }
+    draft.change(Edit::Theme);
+    assert_eq!(draft, Slot::Browse.layout(None).unwrap());
+    assert_eq!(peer, Slot::Compare.layout(None).unwrap());
+}
+
+#[test]
+fn a_personal_preset_cannot_name_a_plugin_theme_or_inject_colors() {
+    let mut value = serde_json::to_value(Slot::Compare.layout(None).unwrap()).unwrap();
+    for theme in [
+        serde_json::json!("self"),
+        serde_json::json!("plugin:example.slate-minimal"),
+        serde_json::json!("unrecognized"),
+        serde_json::json!({"window_bg": "#000000"}),
+        serde_json::Value::Null,
+    ] {
+        value["theme"] = theme;
+        assert!(Layout::read(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}

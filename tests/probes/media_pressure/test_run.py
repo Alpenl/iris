@@ -1,0 +1,465 @@
+"""Counterexamples only. No application, OS scheduling, PowerShell or desktop."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import unittest.mock
+import zlib
+
+import run
+
+
+def trace(number=1, base=5):
+    # Independent expected UIA quarter stops. Two complete zoom cycles.
+    scales = ([100] + [119, 141, 168, 200, 168, 141, 119, 100] * 2 if number else []) + [0, 0]
+    peer = 205 if number else 0
+    rows = []
+    for i, scale in enumerate(scales):
+        ms = 120 + i * 200 + (1400 if i == len(scales) - 1 else 0)
+        color = {0: "BRB" if i == len(scales) - 1 else "-",
+                 100: "RGB"[number - 1], 200: "GBR"[number - 1]}.get(scale, "-")
+        rows.append(f"17 101 {peer} {number} {i} {ms} {base + ms / 1000:.3f}/90.000 "
+                    f"{scale} {color} {20 if scale else 0} 31 {300 + i} 70000000 81000000")
+    return "\n".join(rows)
+
+
+def change(rows, index, field, value):
+    lines = rows.splitlines()
+    parts = lines[index].split()
+    parts[field] = str(value)
+    lines[index] = " ".join(parts)
+    return "\n".join(lines)
+
+
+def long_trace(number, base=5):
+    # Keep old quarter-stop expectations, then add two independent idle
+    # intervals. Reusing pictures must not reset the round identifier.
+    lines = trace((number - 1) % 3 + 1 if number else 0, base).splitlines()
+    rows = []
+    for line in lines:
+        fields = line.replace("/90.000", "/180.000").split()
+        fields[3] = str(number)
+        rows.append(" ".join(fields))
+    for offset in (1, 2):
+        fields = rows[-1].split()
+        fields[4] = str(int(fields[4]) + 1)
+        fields[5] = str(int(fields[5]) + 1600)
+        fields[6] = f"{base + int(fields[5]) / 1000:.3f}/180.000"
+        fields[8] = "RB" if offset == 1 else "BR"
+        fields[-1] = str(81000000 - offset * 50000)
+        rows.append(" ".join(fields))
+    return "\n".join(rows)
+
+
+class PressureTests(unittest.TestCase):
+    def check(self, rows, number=1):
+        return run.validate(17, 101, number, 4.2, rows)
+
+    def test_observations_include_peak_zoom_and_two_distinct_recoveries(self):
+        for number in range(4):
+            result = self.check(trace(number), number)
+            self.assertEqual(result["recovery_colors"], "BRB")
+            self.assertEqual(result["idle"]["handles"], 318 if number else 301)
+            if number:
+                self.assertEqual(result["observed_peak"]["handles"], 316)
+                self.assertEqual(len(result["zoom_ack_ms"]), 16)
+                self.assertEqual(result["zoom_colors"], ("RGRGR", "GBGBG", "BRBRB")[number - 1])
+
+    def test_bounded_long_trial_keeps_first_idle_and_both_later_samples(self):
+        for count in (6, 7, 8):
+            for number in range(count + 1):
+                report = run.validate(17, 101, number, 4, long_trace(number), count)
+                self.assertEqual(report["idle"]["private_bytes"], 81000000)
+                self.assertEqual([r["elapsed_ms"] for r in report["idle_samples"]], [1600, 3200, 4800])
+                self.assertEqual([r["private_bytes"] for r in report["idle_samples"]],
+                                 [81000000, 80950000, 80900000])
+                if number:
+                    self.assertEqual(report["zoom_colors"], ("RGRGR", "GBGBG", "BRBRB")[(number - 1) % 3])
+        for invalid in (0, 1, 4, 5, 9, 30):
+            with self.assertRaises(RuntimeError):
+                run.validate(17, 101, 1, 4, long_trace(1), invalid)
+
+    def test_late_sample_cannot_hide_stall_wrong_source_or_picture(self):
+        rows = long_trace(8)
+        for bad in ("\n".join(rows.splitlines()[:-1]), change(rows, -1, 8, "R"),
+                    change(rows, -2, 6, "10.120/180.000"), change(rows, -1, 6, "13.320/90.000"),
+                    change(rows, -1, 5, "8319"), change(rows, 4, 8, "G"), change(rows, 18, 3, 5)):
+            with self.assertRaises(RuntimeError):
+                run.validate(17, 101, 8, 4, bad, 8)
+
+    def test_failure_identifies_recovery_interval_and_preserves_original_samples(self):
+        rows = long_trace(2)
+        for i, field, value, reason in (
+            (-2, 8, "R", "r2-recover-i2 color-transition elapsed_ms=1600 clock_delta_ms=1600"),
+            (-1, 6, "11.720/180.000", "r2-recover-i3 clock elapsed_ms=1600 clock_delta_ms=0"),
+            (-1, 5, "8319", "r2-recover-i3 interval elapsed_ms=1599 clock_delta_ms=1600"),
+            (-1, 6, "11.000/180.000", "r2-recover-i3 invalid clock"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                run.validate(17, 101, 2, 4, change(rows, i, field, value), 8)
+        with self.assertRaisesRegex(RuntimeError, "r0-base-i1 color-transition"):
+            run.validate(17, 101, 0, 4, change(trace(0), -1, 8, "B"))
+
+    def test_invalid_pixel_fails_at_first_occurrence_with_redacted_timing(self):
+        ps = run.helper()
+        start = ps.index("if ($point -cnotin 'R','B')")
+        failure = ps[start:ps.index("throw 'invalid video color'", start)]
+        self.assertNotRegex(failure, r"Read-Point|PictureColor|Wait-Iris|Sleep|SetFocus|continue|break")
+        self.assertIn("::Active($live, $player.Id)", failure)
+        self.assertIn("Read-Playback", failure)
+        self.assertIn("$script:windowClock", failure)
+        self.assertIn("$sourcePhase + '-i' + $pass", ps)
+        self.assertIn("Start-Sleep -Milliseconds 80", ps)
+        self.assertIn("while ($idle.ElapsedMilliseconds -lt 1600)", ps)
+        self.assertIn("-g' + $gap", failure)
+        self.assertIn("-t' + $tick", failure)
+        for detail in ("r2-recover-i1-s0-green-t2-gna-v31200-31200-failed",
+                       "r2-recover-i3-s19-other-t1599-g85-v121200-122700-failed",
+                       "r0-base-i1-s8-other-t770-g82-v2700-na-failed"):
+            message = f"UIA {detail} line 392 RuntimeException"
+            rejected = unittest.mock.Mock(returncode=1, stderr=message)
+            with unittest.mock.patch.object(run.profile.subprocess, "run", return_value=rejected), \
+                    unittest.mock.patch.object(run.profile.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                    self.assertRaisesRegex(RuntimeError, "^" + message + "$"):
+                run.profile._command([], Path("."), {}, 30)
+
+    def test_transition_colors_are_only_diagnostics_after_the_original_guard(self):
+        helper = run.helper()
+        self.assertEqual(helper.count("value = GetPixel("), 1)
+        self.assertIn(run.animation.PIXEL.partition('    return "?";')[0], helper)
+        self.assertIn('return "?";', helper)
+        for code in ("black", "dark", "mix", "gray", "other"):
+            self.assertIn('"' + code + '"', helper)
+        self.assertIn("[IrisForward.Frame]::Unknown", helper)
+        # 90.9 s (frame 909) and 91.0 s (910) straddle a plate change,
+        # not a source crossfade.
+        with tempfile.TemporaryDirectory() as folder:
+            clip, _ = run.make_inputs(Path(folder), 8)
+            with clip.open("rb") as stream:
+                start = len(stream.readline())
+                for index, color in ((909, (81, 90, 240)), (910, (41, 240, 110))):
+                    stream.seek(start + index * 9222)
+                    self.assertEqual(stream.read(9222), b"FRAME\n" + bytes([color[0]]) * 6144
+                                     + bytes([color[1]]) * 1536 + bytes([color[2]]) * 1536)
+
+    def test_invalid_point_has_bounded_contrast_only_after_irrevocable_failure(self):
+        ps = run.helper()
+        self.assertEqual(ps.count("::FailurePoints("), 1)
+        fault = ps.index("if ($point -cnotin 'R','B')")
+        diagnostic = ps.index("::FailurePoints(")
+        self.assertLess(fault, diagnostic)
+        self.assertLess(diagnostic, ps.index("throw 'invalid video color'", fault))
+        self.assertIn("[IrisForward.Frame]::Gone($peer)", ps[fault:diagnostic])
+        self.assertIn("Read-Playback", ps[fault:diagnostic])
+        code = ps[ps.index("public static string FailurePoints("):ps.index("\n'@", ps.index("public static string FailurePoints("))]
+        for guard in ("Ready(hwnd, pid)", "Active(hwnd, pid)", "process.HasExited",
+                      "GetWindowRect", "GetClientRect", "PictureColor(hwnd, pid,", "250"):
+            self.assertIn(guard, code)
+        self.assertNotRegex(code, r"GetPixel|GetDC|SetForegroundWindow|Sleep|PostMessage|GetDesktopWindow")
+        self.assertEqual(ps.count("value = GetPixel("), 1)
+        self.assertEqual(ps.count("Start-Sleep -Milliseconds 80"), 1)
+
+    def test_supplementary_points_never_replace_failed_center_or_leak_unchecked_rows(self):
+        player = unittest.mock.Mock(pid=17)
+        player.poll.return_value = None
+        trial = run.Trial(Path("iris.exe"), Path("."), {"SYSTEMROOT": "windows"})
+        base = "\n".join(long_trace(8, 86.68).splitlines()[:18]) + "\n"
+        message = "UIA r8-recover-i1-s0-mix-t17-gna-v90200-90300-failed line 398 RuntimeException"
+        stamp = "contrast 17 101 8 1 0 B "
+
+        def replay(line):
+            trial.history = {}
+            failure = run.PressureFailed(message, base + line + "\n")
+            with unittest.mock.patch.object(run, "pressure_command", side_effect=failure), \
+                    self.assertRaisesRegex(RuntimeError, "^" + message + "$"):
+                trial.pressure(player, 101, 8, 86, 8)
+            partial = trial.history["partial_round"]
+            self.assertEqual(len(partial["samples"]), 18)
+            self.assertNotIn("private-token", json.dumps(partial))
+            return partial.get("failure_points")
+
+        for colors in (("rg", "mix", "rg"), ("mix", "mix", "mix"), ("r", "r", "r")):
+            probe = replay(stamp + f"{colors[0]} 27 {colors[1]} 45 {colors[2]} 63")
+            self.assertEqual(probe["ready"], "B")
+            self.assertEqual(probe["failed"], "mix")
+            self.assertEqual([probe[key]["class"] for key in ("left", "below", "right")], list(colors))
+            self.assertEqual(probe["right"]["elapsed_ms"], 63)
+        self.assertEqual(replay(stamp + "blocked")["status"], "blocked")
+        valid = stamp + "rg 27 mix 45 rg 63"
+        for line in (valid.replace("17 ", "18 "), valid.replace("101 ", "109 "),
+                     valid.replace("8 1 0", "8 1 1"), valid.replace("8 1 0", "7 1 0"),
+                     valid.replace(" B ", " X "), valid.replace("27", "81"),
+                     valid.replace("63", "270"), valid.replace("mix", "private-token"),
+                     valid + "\n" + valid, ""):
+            self.assertIsNone(replay(line))
+
+    def test_nonzero_exit_keeps_valid_prefix_without_disclosing_raw_streams(self):
+        problem = "UIA r8-recover-i1-s0-black-t18-gna-v90900-91000-failed line 391 RuntimeException"
+        for diagnostic in (problem, "private message"):
+            player = unittest.mock.Mock(pid=17)
+            player.poll.return_value = None
+            trial = run.Trial(Path("iris.exe"), Path("."), {"SYSTEMROOT": "windows"})
+            trial.history = {}
+            rows = long_trace(8, base=87).splitlines()[:18]
+            result = unittest.mock.Mock(returncode=1, stderr=diagnostic,
+                                        stdout="\n".join(rows + ["foreign-private"]))
+            with unittest.mock.patch.object(run.subprocess, "run", return_value=result), \
+                    unittest.mock.patch.object(run.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                    self.assertRaises(RuntimeError) as error:
+                trial.pressure(player, 101, 8, 86, 8)
+            samples = trial.history["partial_round"]["samples"]
+            self.assertEqual(len(samples), 18)
+            self.assertEqual(samples[-1]["step"], 17)
+            self.assertNotIn("private message", str(error.exception))
+            self.assertNotIn("foreign-private", json.dumps(trial.history))
+            if diagnostic == problem:
+                self.assertEqual(str(error.exception), problem)
+
+    def test_complete_rows_cannot_override_helper_failure_and_truncated_line_is_discarded(self):
+        trial = run.Trial(Path("iris.exe"), Path("."), {"SYSTEMROOT": "windows"})
+        player = unittest.mock.Mock(pid=17)
+        player.poll.return_value = None
+        for end, expected in (("\n", 21), ("", 20)):
+            trial.history = {}
+            raw = long_trace(8) + end
+            with unittest.mock.patch.object(run, "pressure_command",
+                                           side_effect=run.PressureFailed("failed", raw)), \
+                    self.assertRaisesRegex(RuntimeError, "failed"):
+                trial.pressure(player, 101, 8, 4, 8)
+            self.assertEqual(len(trial.history["partial_round"]["samples"]), expected)
+
+    def test_long_video_cannot_change_owner_hwnd_or_duration(self):
+        trial = run.Trial(Path("ordinary.exe"), Path("."), {})
+        player = unittest.mock.Mock(pid=17)
+        player.poll.return_value = None
+        first = "17 101 normal 0 0 96.100/180.000"
+        last = "17 101 normal 1 1600 97.700/180.000"
+        trial._uia = unittest.mock.Mock(return_value=first + "\n" + last)
+        prior = {180: (101, 96)}
+        self.assertEqual(trial.video(player, 180, prior), (101, 97.7))
+        for invalid in (last.replace("17 ", "18 "), last.replace("101", "102"), last.replace("180.", "90."),
+                        last.replace("97.700", "96.100"), last.replace("normal", "private"), ""):
+            trial._uia.return_value = first + "\n" + invalid
+            with self.assertRaises(RuntimeError):
+                trial.video(player, 180, prior)
+
+    def test_original_clock_alone_omitted_rows_or_reordered_work_fail(self):
+        output = trace()
+        rows = output.splitlines()
+        for bad in ("17 101 normal 0 0 1.000/90.000\n17 101 normal 1 1600 2.600/90.000",
+                    "\n".join(rows[:-1]), "\n".join(rows + rows[-1:]),
+                    "\n".join(rows[:4] + [rows[6], rows[5], rows[4]] + rows[7:])):
+            with self.assertRaises(RuntimeError):
+                self.check(bad)
+
+    def test_rejects_wrong_owner_primary_peer_epoch_and_replayed_clock(self):
+        for field, value in [(0, 18), (1, 109), (2, 101), (2, 210), (3, 2), (5, 75),
+                             (6, "3.000/90.000"), (6, "5.320/50.000"), (6, "nan/90.000")]:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.check(change(trace(), 1, field, value))
+
+    def test_rejects_frozen_playback_under_load_even_if_recovery_moves(self):
+        rows = trace()
+        for i in range(1, 9):
+            rows = change(rows, i, 6, "5.120/90.000")
+        with self.assertRaises(RuntimeError):
+            self.check(rows)
+
+    def test_stale_pixels_label_only_zoom_bad_resources_or_missing_recovery_fail(self):
+        for i, field, value in [(1, 7, 118), (4, 8, "R"), (0, 8, "?"), (8, 8, "G"),
+                                (8, 9, 8000), (10, 10, 0), (12, 11, 0), (0, 12, 0), (13, 13, -1),
+                                (17, 7, 100), (18, 8, "RR"), (18, 6, "8.520/90.000")]:
+            with self.subTest(i=i, field=field), self.assertRaises(RuntimeError):
+                self.check(change(trace(), i, field, value))
+
+    def test_helper_uses_owned_foreground_only_and_never_dispatches_global_input(self):
+        helper = run.helper()
+        for check in ("GetWindowThreadProcessId", "WindowFromPoint", "CheckPoint(", "Get-Frames",
+                      "Assert-Owner", "Assert-Photo", "photo-scale", "photo-actual", "photo-image",
+                      "Read-Frame $live", "GetForegroundWindow", "WindowPattern", "$player.HandleCount"):
+            self.assertIn(check, helper)
+        for forbidden in ("SendInput", "SetForegroundWindow", "PostMessage", "SendKeys", "Stop-Process",
+                          "GetDesktopWindow", "GetWindowDC", "CopyFromScreen", "MainWindowHandle"):
+            self.assertNotIn(forbidden, helper)
+        self.assertLess(len(helper.encode("utf-16-le")) // 2 + 512, 32767)
+
+    def test_visible_video_requires_both_flanks_before_sampling(self):
+        gate = run.PRESSURE.split("$readyColor = Wait-Iris 'visible-video' {", 1)[1].split(
+            "Write-Sample $step 0 '-' 0", 1)[0]
+        self.assertEqual(gate.count("Read-Point $live "), 3)
+        self.assertEqual(gate.count("return "), 1)
+        self.assertIn("if ($observedReady -cin 'R','B') {", gate)
+        self.assertIn("$left = Read-Point $live 0.35 0.5 ", gate)
+        self.assertIn("$right = Read-Point $live 0.65 0.5 ", gate)
+        self.assertIn("if ($left -ceq $observedReady -and $right -ceq $observedReady) {", gate)
+        self.assertNotIn("Start-Sleep", gate)
+        self.assertIn("return $observedReady", gate)
+
+    def test_hidden_window_must_not_satisfy_release(self):
+        helper = run.helper()
+        self.assertIn("GetWindowThreadProcessId(hwnd, out owner) == 0", helper)
+        self.assertEqual(helper.count("$pattern.Close()"), 1)
+        close = helper.index("$pattern.Close()")
+        self.assertLess(close, helper.index("[IrisForward.Frame]::Gone($peer)", close))
+        self.assertIn("Assert-Photo $image\n        $pattern.Close()", helper)
+
+    def test_foreground_loss_reports_round_and_pixel_call_site_without_retry(self):
+        helper = run.helper()
+        point = helper[helper.index("function Read-Point("):helper.index("function Read-ZoomColor(")]
+        self.assertIn("$script:editPhase = 'r' + $round + '-' + $phase", point)
+        self.assertIn("::Ready($frame, $player.Id)", point)
+        self.assertLess(point.index("::Active($frame, $player.Id)"), point.index("::PictureColor("))
+        self.assertEqual(point.count("::PictureColor("), 1)
+        self.assertNotRegex(point, r"SetFocus|Sleep|Wait-Iris|Get-Frames|while|WriteLine")
+        self.assertIn("'zoom-' + $step + '-p' + $observed", helper)
+        self.assertIn("Read-Point $peer $x $y $phase", helper)
+        self.assertIn("Read-Point $live 0.5 0.5 ($videoPhase + '-ready')", helper)
+        self.assertIn("Read-Point $live 0.5 0.5 ($videoPhase + '-s' + $index)", helper)
+        for phase in ("r0-base-ready", "r3-recover-s19", "r1-zoom-16-p100"):
+            for suffix in ("point-entry-inactive", "point-foreground-failed", "point-client-moved-failed"):
+                message = f"UIA {phase}-{suffix} line 223 RuntimeException"
+                # Exercise the real redacting watchdog used by Vicon.
+                failure = unittest.mock.Mock(returncode=1, stderr=message)
+                with unittest.mock.patch.object(run.profile.subprocess, "run", return_value=failure), \
+                        unittest.mock.patch.object(run.profile.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                        self.assertRaisesRegex(RuntimeError, "^" + message + "$"):
+                    run.profile._command([], Path("."), {}, 30)
+
+    def test_media_clock_and_color_witness_are_independent_of_the_player(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video, images = run.make_inputs(Path(tmp))
+            with video.open("rb") as stream:
+                self.assertIn(b" F10:1 ", stream.readline())
+                frames = [stream.read(9222) for _ in range(900)]
+                self.assertFalse(stream.read())
+            self.assertEqual([frame[6] for frame in frames], ([81] * 10 + [41] * 10) * 45)
+            self.assertEqual(len(images), 3)
+            colors = (b"\xff\0\0", b"\0\xff\0", b"\0\0\xff")
+            for index, path in enumerate(images):
+                png = path.read_bytes()
+                self.assertEqual(struct.unpack(">II", png[16:24]), (4096, 3072))
+                row = zlib.decompressobj().decompress(png[41:], 4096 * 3 + 1)
+                self.assertEqual(row[:1], b"\0")
+                for dx, wanted in ((96, colors[index]), (48, colors[(index + 1) % 3])):
+                    pos = 1 + (2048 + dx) * 3
+                    self.assertEqual(row[pos:pos + 3], wanted)
+
+    def test_unavailable_environment_does_not_pass_or_expose_paths(self):
+        stderr = io.StringIO()
+        with unittest.mock.patch.object(run.sys, "platform", "linux"), contextlib.redirect_stderr(stderr):
+            self.assertNotEqual(run.main(["--ordinary-bin", "secret-path/iris.exe"]), 0)
+        self.assertNotIn("secret-path", stderr.getvalue())
+
+    def test_ordinary_replay_requires_survivor_profile_release_and_unchanged_inputs(self):
+        for count, fault in ((3, None), (8, None), (8, "late"), (3, "release"),
+                             (3, "fixture"), (3, "owner")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                env = run.forward.restart.environment("windows", root, {"SYSTEMROOT": "windows"})
+                trial = run.Trial(root / "ordinary.exe", root, env)
+                player = unittest.mock.Mock(pid=17)
+                player.poll.return_value = None
+                forwarded, seen = [], []
+
+                def command(*args, rejected=False):
+                    if rejected:
+                        self.assertEqual(args, ("--probe-video",))
+                        return b"usage: iris [--check-startup]"
+                    self.assertEqual(args[:2], ("--profile-dir", root / "profile"))
+                    if args[2] == "--init-profile":
+                        profile = args[1] / "iris-next"
+                        profile.mkdir()
+                        (profile / "profile.id").write_bytes(b"isolated")
+                        return b"iris-next: profile initialized\n"
+                    if args[2] == "--verify-profile":
+                        if fault == "fixture":
+                            (root / "media" / "RG.png").write_bytes(b"changed")
+                        return b"" if fault == "release" else b"iris-next: profile verified\n"
+                    self.assertEqual(args[2], "--")
+                    forwarded.append(args[3].name)
+                    return b""
+
+                def inspect(argv, cwd, environment, timeout):
+                    self.assertEqual((cwd, timeout), (root, 30))
+                    self.assertEqual(environment["IRIS_UIA_LIVE"], "101")
+                    self.assertEqual(environment["IRIS_UIA_PID"], "17")
+                    self.assertEqual(argv[-1], run.helper())
+                    index = int(environment["IRIS_UIA_ROUND"])
+                    self.assertEqual(int(environment["IRIS_UIA_ROUNDS"]), count)
+                    seen.append(index)
+                    if count == 8:
+                        rows = long_trace(index, 5 + 12 * index)
+                        for i in (1, 2, 3):
+                            rows = change(rows, -i, 13, 81000000 + index * (2 - i) * 100)
+                        if fault == "late" and index == 8:
+                            raise run.PressureFailed("synthetic failure", "\n".join(rows.splitlines()[:18]) + "\n")
+                        return rows
+                    if fault == "owner" and index == 1:
+                        player.poll.return_value = 1
+                    return trace(index, 5 + 10 * index)
+
+                trial.run = command
+                trial.window = unittest.mock.Mock(return_value=contextlib.nullcontext(player))
+                trial.observe = unittest.mock.Mock(side_effect=[{90: (101, 4)}, {90: (101, 42)}])
+                trial._uia = unittest.mock.Mock(side_effect=[
+                    "17 101 normal 0 0 2.400/180.000\n17 101 normal 1 1600 4.000/180.000",
+                    "17 101 normal 0 0 110.400/180.000\n17 101 normal 1 1600 112.000/180.000",
+                ])
+                trial.close = unittest.mock.Mock()
+                with unittest.mock.patch.object(run.forward.restart, "check_initialized"), \
+                        unittest.mock.patch.object(run, "pressure_command", side_effect=inspect):
+                    if fault == "late":
+                        stdout, stderr = io.StringIO(), io.StringIO()
+
+                        def local_run(binary, count, history):
+                            return trial.exercise(count, history)
+
+                        with unittest.mock.patch.object(run, "run", side_effect=local_run), \
+                                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                            self.assertEqual(run.main(["--ordinary-bin", "iris.exe", "--rounds", "8"]), 1)
+                        failure = json.loads(stdout.getvalue())
+                        self.assertEqual(failure["status"], "failed")
+                        self.assertEqual(failure["schema"], "iris.media-pressure-failure/1")
+                        self.assertEqual(failure["completed_rounds"], 7)
+                        self.assertEqual(len(failure["rounds"]), 7)
+                        self.assertIn("idle_samples", failure["baseline"])
+                        self.assertEqual(failure["partial_round"]["number"], 8)
+                        self.assertEqual(len(failure["partial_round"]["samples"]), 18)
+                        self.assertNotIn("profile_released", failure)
+                        self.assertNotIn("final_position_s", failure)
+                        trial.close.assert_not_called()
+                        continue
+                    if fault:
+                        with self.assertRaises(RuntimeError):
+                            trial.exercise()
+                        if fault == "owner":
+                            self.assertEqual(seen, [0, 1])
+                            trial.close.assert_not_called()
+                        continue
+                    result = trial.exercise(count)
+                    if count == 8:
+                        self.assertEqual(seen, list(range(9)))
+                        self.assertEqual(forwarded, (["RG.png", "GB.png", "BR.png"] * 3)[:8])
+                        self.assertEqual(result["final_position_s"], 112)
+                        self.assertEqual(result["same_picture_private_delta_bytes"], [
+                            dict(round=i, previous_round=i - 3, by_idle_sample=[-300, 0, 300])
+                            for i in range(4, 9)
+                        ])
+                        trial.close.assert_called_once_with(player, {180: (101, 112)}, 180)
+                        continue
+                    self.assertNotIn("same_picture_private_delta_bytes", result)
+                    self.assertNotIn("idle_samples", result["baseline"])
+                    self.assertEqual(seen, [0, 1, 2, 3])
+                    self.assertEqual(forwarded, ["RG.png", "GB.png", "BR.png"])
+                    self.assertEqual(len(result["input_sha256"]), 4)
+                    self.assertEqual(result["final_position_s"], 42)
+                    self.assertEqual(trial.observe.call_args.args[2], {90: (101, 40.12)})
+                    trial.close.assert_called_once_with(player, {90: (101, 42)}, 90)
+
+
+if __name__ == "__main__":
+    unittest.main()

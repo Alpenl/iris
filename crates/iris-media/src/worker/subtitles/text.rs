@@ -99,7 +99,12 @@ impl SubtitleTrack {
                 active.remove(&key);
             }
             let visible = active.last().map(|&(_, i)| i);
-            changes.push((at, visible));
+            if changes
+                .last()
+                .is_none_or(|&(_, previous)| visible != previous)
+            {
+                changes.push((at, visible));
+            }
         }
         starts.dedup();
         Some(Self {
@@ -118,17 +123,27 @@ impl SubtitleTrack {
         self.cues.len()
     }
 
-    fn active(&self, millis: u64) -> Option<&Cue> {
+    fn visible(&self, millis: u64) -> Option<(u64, usize)> {
         let n = self.changes.partition_point(|(at, _)| *at <= millis);
-        self.cues.get(self.changes.get(n.checked_sub(1)?)?.1?)
+        let &(at, index) = self.changes.get(n.checked_sub(1)?)?;
+        Some((at, index?))
     }
 
-    pub(super) fn active_start(&self, millis: u64) -> Option<u64> {
-        Some(self.active(millis)?.start)
+    /// Prefer the original cue start. If another line occupied that point
+    /// (or the clipped origin), only its reappearance can seek to this text.
+    pub(super) fn seek_point(&self, millis: u64, origin: u64) -> Option<(u64, bool)> {
+        let (since, index) = self.visible(millis)?;
+        let start = self.cues[index].start;
+        let target = start.max(origin);
+        if since > target && self.visible(target)?.1 != index {
+            Some((since, true))
+        } else {
+            Some((start, false))
+        }
     }
 
     pub(super) fn at(&self, millis: u64) -> Option<Arc<str>> {
-        Some(Arc::clone(&self.active(millis)?.text))
+        Some(Arc::clone(&self.cues[self.visible(millis)?.1].text))
     }
 }
 

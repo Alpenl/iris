@@ -1,5 +1,5 @@
-//! Explicit offline commands. No window, worker, media, implicit profile or
-//! command-line switch that can bypass reviewing this particular operation.
+//! Explicit offline commands. A running window may inspect a selected source
+//! through its existing profile worker. Only the offline commands can publish.
 mod command;
 mod inventory;
 mod media;
@@ -21,6 +21,7 @@ use iris_data::{
 use std::{
     ffi::OsString,
     io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -29,6 +30,15 @@ const CHANGED: &str = "profile maintenance source or target changed, preview aga
 const CONFLICT: &str = "profile maintenance conflict, existing data cannot be overwritten";
 const INVALID: &str = "profile maintenance requires an existing normal profile and a separate, explicit local directory";
 const OUTPUT: &str = "profile maintenance output unavailable";
+
+/// Use the same absolute, non-aliased local selection in both entry points.
+/// This checks the filesystem and must run off the rendering thread.
+pub(crate) fn selected_folder(path: &Path) -> Option<PathBuf> {
+    if !command::explicit(path) {
+        return None;
+    }
+    checked_parent(path).ok()
+}
 
 fn database_error(error: DbError) -> &'static str {
     match error {
@@ -175,7 +185,7 @@ fn execute(
         return Err(INVALID);
     }
     let parent = scope.profile_parent().ok_or(INVALID)?;
-    let folder = checked_parent(request.directory).map_err(|_| INVALID)?;
+    let folder = selected_folder(request.directory).ok_or(INVALID)?;
     let profile = Profile::reopen(&parent, ProfileMode::Normal, false)
         .map_err(|e| database_error(e.into()))?;
     let root = profile.root().map_err(|_| CHANGED)?;
@@ -207,7 +217,7 @@ fn execute(
             return Ok(false);
         }
         if scope.profile_parent().as_ref() != Some(&parent)
-            || checked_parent(request.directory).ok().as_ref() != Some(&folder)
+            || selected_folder(request.directory).as_ref() != Some(&folder)
             || profile.root().is_err()
         {
             return Err(CHANGED);

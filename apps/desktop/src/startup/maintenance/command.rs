@@ -40,7 +40,7 @@ pub(super) struct Request<'a> {
     pub explain: bool,
 }
 
-fn explicit(path: &Path) -> bool {
+pub(super) fn explicit(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
 }
 

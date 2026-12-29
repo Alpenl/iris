@@ -3,6 +3,10 @@
 Paragraph digests limit the rehearsal. Publication remains disabled. The report
 and frozen registry stay outside the site. Use --keep for the historical preview
 or --offline NEW_DIR for a private, fully local bilingual Next review.
+Repeat with --check-site DIR and the same independent inputs for a cache
+check. --check-manifest compares schema-1 asset fields only, without verifying
+a signature. A full --captures comparison first runs the independent
+redelivery receipt and signature checks. Neither path authorizes an update.
 """
 import argparse
 from dataclasses import dataclass
@@ -14,6 +18,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -451,12 +456,12 @@ def readback(directory, active, *, now):
     return active.identity
 
 
-def prepare_offline(*, now, assemblies=(), withdrawn=(), packages=None):
+def prepare_offline(*, now, assemblies=(), withdrawn=(), packages=None, check_manifest=False, captures=None):
     """Rebuild facts from pinned inputs. A cached site cannot enable downloads."""
     import offline_site
     selected = sources()
     report = inspect_inputs(selected)
-    data = offline_site.facts(report, assemblies, withdrawn, packages)
+    data = offline_site.facts(report, assemblies, withdrawn, packages, check_manifest=check_manifest, captures=captures)
     routes = {lang: list(legacy_routes(lang, selected[name])) for lang, name in LANGUAGES.items()}
 
     def build(details, previous=None):
@@ -471,42 +476,71 @@ def prepare_offline(*, now, assemblies=(), withdrawn=(), packages=None):
     return draft, review, data
 
 
-def export_offline(directory, assemblies=(), withdrawn=(), packages=None):
+def export_offline(directory, assemblies=(), withdrawn=(), packages=None, *, check_manifest=False, captures=None,
+                   check_site=False):
     from scripts.release import next_install
     directory = Path(directory).absolute()
-    for folder, _ in assemblies:
-        next_install._fresh(directory, next_install._directory(Path(folder)))
-    if packages:
-        next_install._fresh(directory, next_install._directory(Path(packages[0])))
+    if check_site:
+        next_install._directory(directory)
+    else:
+        for folder, _ in assemblies:
+            next_install._fresh(directory, next_install._directory(Path(folder)))
+        if packages:
+            next_install._fresh(directory, next_install._directory(Path(packages[0])))
+        if captures:
+            next_install._fresh(directory, next_install._directory(captures["captures"]))
     draft, review, data = prepare_offline(now=int(time.time()), assemblies=assemblies, withdrawn=withdrawn,
-                                          packages=packages)
-    read = stage(directory, draft, review, now=int(time.time()))
-    return dict(data, index=str(directory / "index.html"), review=vars(review), readback=read)
+                                         packages=packages, check_manifest=check_manifest, captures=captures)
+    now = int(time.time())
+    read = readback(directory, review, now=now) if check_site else stage(directory, draft, review, now=now)
+    return dict(data, index=str(directory / "index.html"), review=vars(review), readback=read, cache_only=check_site)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--keep", action="store_true", help="keep a private temporary preview for local inspection")
     parser.add_argument("--artifacts", type=Path, help="optional local legacy_snapshot directory with all six installers")
-    parser.add_argument("--offline", type=Path, metavar="NEW_DIR", help="write a self-contained bilingual Next review")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--offline", type=Path, metavar="NEW_DIR", help="write a self-contained bilingual Next review")
+    destination.add_argument("--check-site", type=Path, metavar="DIR",
+                             help="compare every cached page with a fresh render without writing")
     parser.add_argument("--assembly", nargs=2, action="append", default=[], metavar=("DIR", "BUILD_SHA256"),
                         help="check a next_install assembly with an independently retained build digest")
     parser.add_argument("--packages", nargs=3, metavar=("DIR", "INVENTORY", "INVENTORY_SHA256"),
                         help="compare exactly seven local desktop files to a separately pinned redelivery inventory")
+    parser.add_argument("--check-manifest", action="store_true",
+                        help="also require the update manifest and any delta files in --packages DIR (no signature check)")
     parser.add_argument("--withdraw", action="append", default=[], metavar="TARGET",
                         help="rehearse a withdrawal (all, windows-x86_64, macos-arm64, macos-x86_64 or linux-x86_64)")
+    group = parser.add_argument_group("Signed bilingual captures", "Supply all redelivery controls together, as in scripts/release/redelivery.py.")
+    controls = ("captures", "receipt", "artifact", "support", "next_keys", "receipt_sha256",
+                "next_keys_sha256", "revision", "version", "build")
+    for name in controls:
+        kind = Path if name in controls[:5] else int if name == "build" else str
+        group.add_argument("--" + name.replace("_", "-"), type=kind)
     args = parser.parse_args(argv)
-    if args.offline is not None:
+    captures = {k: vars(args)[k] for k in controls if vars(args)[k] is not None}
+    if captures and (len(captures) != len(controls) or args.packages or args.assembly or args.check_manifest):
+        parser.error("use all signed capture controls together without --packages, --check-manifest or --assembly")
+    if args.check_manifest and not args.packages:
+        parser.error("--check-manifest requires --packages")
+    if args.offline is not None or args.check_site is not None:
         if args.keep or args.artifacts:
-            parser.error("--offline is separate from the historical --keep/--artifacts rehearsal")
+            parser.error("Next review is separate from the historical --keep/--artifacts rehearsal")
         try:
-            result = export_offline(args.offline, args.assembly, args.withdraw, args.packages)
-        except (ValueError, OSError) as error:
-            parser.exit(1, f"Offline preview failed: {error}\n")
+            result = export_offline(args.offline or args.check_site, args.assembly, args.withdraw, args.packages,
+                                    check_manifest=args.check_manifest, captures=captures or None,
+                                    check_site=args.check_site is not None)
+        except (ValueError, OSError, KeyError, TypeError, RecursionError, OverflowError, subprocess.SubprocessError) as error:
+            # Do not echo private paths, approval data or subprocess diagnostics.
+            reason = "invalid or changed inputs or output"
+            if type(error) is ValueError and not (captures or args.packages):
+                reason = str(error)
+            parser.exit(1, f"Offline preview failed: {reason}\n")
         print(json.dumps(result, indent=2, sort_keys=True))
         return
-    if args.assembly or args.withdraw or args.packages:
-        parser.error("--assembly, --packages and --withdraw require --offline")
+    if args.assembly or args.withdraw or args.packages or captures:
+        parser.error("Next material and withdrawal checks require --offline or --check-site")
     selected = sources()
     report = inspect_inputs(selected, args.artifacts)
     draft, review = prepare(report, now=int(time.time()))

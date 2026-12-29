@@ -40,6 +40,24 @@ pub(super) struct Local {
 }
 
 impl Local {
+    /// Keep a separate bookmark for each explicitly selected original. File
+    /// numbers can be recycled, and distinct hard links share a number.
+    pub(super) fn reading_id(&self, profile: u64, package: &[u8; 32]) -> Option<[u8; 32]> {
+        let (volume, object) = self.stamp.object_id()?;
+        if profile == 0 || volume == 0 || object == 0 {
+            return None;
+        }
+        Some(iris_base::fs_util::new_file::checkpoint_digest(&[
+            b"iris/reading/v1",
+            std::env::consts::OS.as_bytes(),
+            &profile.to_le_bytes(),
+            self.path.as_os_str().as_encoded_bytes(),
+            &volume.to_le_bytes(),
+            &object.to_le_bytes(),
+            package,
+        ]))
+    }
+
     pub(super) fn revision(&self) -> FileStamp {
         self.stamp
     }

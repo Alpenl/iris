@@ -44,12 +44,16 @@ impl Desktop {
             Item::Run(cmd) => format!("palette-{}", cmd.id()),
             Item::Page(Page::Editor(_, cmd)) => format!("binding-{}", cmd.id()),
             Item::Scheme(scheme) => format!("scheme-{}", scheme.id()),
+            Item::Page(Page::Gesture(_, gesture)) => format!("gesture-{}", gesture.id()),
+            Item::AssignGesture(Some(action)) => format!("gesture-assign-{}", action.id()),
+            Item::AssignGesture(None) => "gesture-clear".into(),
             Item::Feedback => "palette-feedback".into(),
             Item::LocalRecording(_) => "palette-local-recording".into(),
             Item::Playback(edit) => edit.id().into(),
             Item::FolderSkip(edit) => edit.id().into(),
             Item::Reference(mode) if mode.preview() => "palette-silent-preview".into(),
             Item::Reference(_) => "palette-reference".into(),
+            Item::Resume(choice) => format!("resume-choice-{}", choice.position().as_nanos()),
             Item::TimeMarkers => "palette-time-markers".into(),
             Item::Notes => "palette-notes".into(),
             Item::PhotoMarks => "palette-photo-marks".into(),
@@ -60,6 +64,8 @@ impl Desktop {
             Item::Page(Page::Decode) => "palette-video-decode".into(),
             Item::Page(Page::Color) => "palette-video-color".into(),
             Item::Adjust(change) => format!("appearance-{}", change.id()),
+            Item::Maintenance(topic) => topic.id().into(),
+            Item::Page(Page::Maintenance) => "palette-maintenance".into(),
             Item::Page(Page::Guide) => "palette-guide".into(),
             Item::Page(Page::Account) => "palette-account".into(),
             #[cfg(feature = "devtools")]
@@ -91,6 +97,7 @@ impl Desktop {
     fn page_tip(&self, panel: &Palette, cx: &Context<Self>) -> Option<String> {
         let a = self.appearance;
         let text = match panel.page {
+            Page::Maintenance => self.maintenance_tip(cx),
             Page::Guide => a.label(
                 "拖入文件或文件夹。播放时可用时间跳转代替拖动。Tab 遍历控件，F6 切换区域，Esc 返回。反馈可在本机预览和导出。",
                 "Drop a file or folder. Use Jump to seek by time. Tab moves focus, F6 switches regions and Esc goes back. Feedback stays local.",
@@ -128,12 +135,16 @@ impl Desktop {
                 "Select a row to cycle its value in this window.",
             ),
             Page::Schemes => a.label(
-                "完整导入会替换当前窗口的全部键位。只需一种内容时，请到对应快捷键页导入或导出。",
-                "Import replaces all shortcuts in this window. Each content type has its own import and export page.",
+                "完整导入会替换本窗口的全部键位和手势。要保留设置，请在关闭窗口前导出。",
+                "Import replaces all shortcuts and gestures in this window. Export to keep them after closing it.",
             ),
             Page::Keys(_) => a.label(
-                "导入和导出仅限此类别。可用命令取决于当前媒体和已启用的功能。",
-                "Import and export apply to this category. Commands depend on the current media and features.",
+                "导入和导出仅限此类别。键位和手势只在本窗口生效，关闭前可导出保存。",
+                "Import and export apply to this category. Shortcuts and gestures last until this window closes. Export to keep them.",
+            ),
+            Page::Gesture(_, _) => a.label(
+                "手势仅作用于当前窗口的媒体画面。单击和双击只能选一种。更改前可预览冲突。",
+                "Gestures apply to this window’s media area. Choose single or double click. Review conflicts before applying.",
             ),
             Page::Editor(scope, command) => {
                 let keys = self.keymap.keys(command, scope);

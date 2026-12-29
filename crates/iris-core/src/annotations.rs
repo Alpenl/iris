@@ -297,6 +297,19 @@ pub struct References<'a> {
 
 impl<'a> References<'a> {
     pub fn read(source: &'a str) -> Self {
+        Self::parse(source, None)
+    }
+
+    /// Same occurrences as read(), with zero-based source lines as counted
+    /// by str::lines. A repeated timestamp can refer to another passage.
+    pub fn timed_lines(source: &'a str) -> Vec<(usize, TimeLink)> {
+        let mut lines = Vec::new();
+        Self::parse(source, Some(&mut lines));
+        lines
+    }
+
+    fn parse(source: &'a str, mut timed: Option<&mut Vec<(usize, TimeLink)>>) -> Self {
+        let mut row = 0;
         let mut refs = Self {
             source,
             images: Vec::new(),
@@ -322,7 +335,11 @@ impl<'a> References<'a> {
                 fence = Some((first, trimmed.bytes().take_while(|c| *c == first).count()));
             } else {
                 refs.inline(line, offset);
+                if let Some(times) = &mut timed {
+                    times.extend(refs.times.drain(..).map(|link| (row, link)));
+                }
             }
+            row += usize::from(line.ends_with('\n'));
             offset += line.len();
         }
         refs
@@ -544,6 +561,21 @@ mod tests {
             NoteTarget::Unmatched(digest.clone())
                 .seek(&tagged, key(), &digest, duration)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn duplicate_timestamps_keep_their_real_source_lines_including_crlf() {
+        let text = "引言\r\n    [x](#t=7)\r\n[甲](#t=7) [乙](#t=7)\r\n~~~\n[x](#t=7)\n~~~\n\\[x](#t=7)\n[丙](#t=7)";
+        let lines = References::timed_lines(text);
+        assert_eq!(
+            lines.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+            [2, 2, 7]
+        );
+        assert_eq!(text.lines().nth(lines[2].0), Some("[丙](#t=7)"));
+        assert_eq!(
+            lines.into_iter().map(|(_, link)| link).collect::<Vec<_>>(),
+            References::read(text).times
         );
     }
 

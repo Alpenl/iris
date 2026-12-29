@@ -117,6 +117,7 @@ pub(crate) struct LayoutState {
     changes: Arc<Mutex<Changes>>,
     frozen: bool,
     writable: bool,
+    pub(in crate::ui) invalid_layout: bool,
 }
 
 impl Global for LayoutState {}
@@ -140,7 +141,7 @@ impl LayoutState {
     }
 
     pub(super) fn remember(&self, id: WindowId, value: Saved) {
-        if self.writable && self.active == Some(id) && value.normal.valid() {
+        if self.writable && !self.frozen && self.active == Some(id) && value.normal.valid() {
             self.changes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -174,6 +175,7 @@ impl<'profile> Layout<'profile> {
         mode: startup::Mode,
         profile: &'profile Profile,
         config: &Config<'_>,
+        recover_position: bool,
     ) -> io::Result<Self> {
         if mode != startup::Mode::Normal {
             return Ok(Self::disabled());
@@ -184,7 +186,17 @@ impl<'profile> Layout<'profile> {
         result.state.policy = Policy::from(prefs);
         if prefs.remember_window_size {
             let mut store = WindowLayout::open(profile)?;
-            result.state.original = store.read::<Snapshot>()?.map(Saved::try_from).transpose()?;
+            let original = store.read::<Snapshot>()?.map(Saved::try_from).transpose();
+            match original {
+                Ok(saved) => result.state.original = saved,
+                Err(error) if recover_position && error.kind() == io::ErrorKind::InvalidData => {
+                    // Keep the verified preferences, but drop the device file.
+                    // No resize, including on quit, may replace the original.
+                    result.state.invalid_layout = true;
+                    return Ok(result);
+                }
+                Err(error) => return Err(error),
+            }
             result.state.writable = true;
             result.store = Some(store);
         }
@@ -245,7 +257,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
         let mut config = Config::open(&profile).unwrap();
-        let layout = Layout::open(startup::Mode::Normal, &profile, &config).unwrap();
+        let layout = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
         let mut state = layout.state();
         let a = WindowId::from(1u64);
         let b = WindowId::from(2u64);
@@ -268,11 +280,13 @@ mod tests {
         state.activate(a);
         state.edit_pin(Pin::Never);
         state.remember(a, first);
+        // A close or delayed resize on the selected window cannot move it either.
+        state.remember(b, first);
         config
             .commit(config.revision(), &[Change::SeekStep(10.)])
             .unwrap();
         layout.finish(Some(&profile), Some(&mut config)).unwrap();
-        let reopened = Layout::open(startup::Mode::Normal, &profile, &config).unwrap();
+        let reopened = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
         assert_eq!(reopened.state().original, Some(last));
         assert_eq!(reopened.state().policy.pin, Pin::Always);
         assert_eq!(config.preferences().seek_step, 10.);
@@ -290,7 +304,7 @@ mod tests {
             #[cfg(feature = "devtools")]
             startup::Mode::Probe,
         ] {
-            let layout = Layout::open(mode, &profile, &config).unwrap();
+            let layout = Layout::open(mode, &profile, &config, true).unwrap();
             let mut state = layout.state();
             state.edit_pin(Pin::Always);
             assert!(!state.writable);
@@ -307,7 +321,7 @@ mod tests {
         let first = Profile::open(a.path(), iris_data::ProfileMode::Normal).unwrap();
         let second = Profile::open(b.path(), iris_data::ProfileMode::Normal).unwrap();
         let mut config = Config::open(&first).unwrap();
-        let layout = Layout::open(startup::Mode::Normal, &first, &config).unwrap();
+        let layout = Layout::open(startup::Mode::Normal, &first, &config, false).unwrap();
         layout.state().edit_pin(Pin::Always);
         assert_eq!(
             layout
@@ -325,7 +339,7 @@ mod tests {
         let profile = Profile::open(parent.path(), iris_data::ProfileMode::Normal).unwrap();
         let mut config = Config::open(&profile).unwrap();
         for enabled in [false, true] {
-            let layout = Layout::open(startup::Mode::Normal, &profile, &config).unwrap();
+            let layout = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
             let mut state = layout.state();
             assert_ne!(state.writable, enabled);
             let id = WindowId::from(1u64);
@@ -370,15 +384,32 @@ mod tests {
         }
         let parent = tempfile::tempdir().unwrap();
         let profile = Profile::open(parent.path(), iris_data::ProfileMode::Normal).unwrap();
-        let config = Config::open(&profile).unwrap();
+        let mut config = Config::open(&profile).unwrap();
         let mut store = WindowLayout::open(&profile).unwrap();
         assert!(store.read::<Snapshot>().unwrap().is_none());
         snapshot.normal[2] = -1.;
         store.commit(&snapshot).unwrap();
         assert!(matches!(
-            Layout::open(startup::Mode::Normal, &profile, &config),
+            Layout::open(startup::Mode::Normal, &profile, &config, false),
             Err(e) if e.kind() == io::ErrorKind::InvalidData
         ));
+        let layout = Layout::open(startup::Mode::Normal, &profile, &config, true).unwrap();
+        let mut state = layout.state();
+        assert!(state.invalid_layout && state.original.is_none());
+        assert!(!state.writable && layout.store.is_none());
+        let id = WindowId::from(1u64);
+        state.activate(id);
+        state.remember(
+            id,
+            Saved {
+                normal: Rect::new(24., 32., 1024., 576.),
+                display: None,
+                mode: Mode::Windowed,
+            },
+        );
+        state.edit_pin(Pin::Always);
+        layout.finish(Some(&profile), Some(&mut config)).unwrap();
+        assert_eq!(config.preferences().always_on_top_mode, "always");
         assert_eq!(
             WindowLayout::open(&profile)
                 .unwrap()

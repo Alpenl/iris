@@ -1,5 +1,7 @@
 //! Desktop progress coordination. Keep one shared Resume per media revision,
 //! and submit only owned database work to the ordinary profile's writer.
+mod choices;
+pub(crate) use choices::{Choice, Resolution};
 pub(crate) mod folders;
 pub(crate) mod markers;
 
@@ -215,6 +217,7 @@ impl Row {
                             .then_some(true)
                             .ok_or(DbError::Stale);
                     }
+                    Outcome::Conflict(_) if !save.current() => return Ok(false),
                     Outcome::Conflict(record) => {
                         if !row.resume.borrow_mut().merge_conflict(
                             &save,
@@ -266,8 +269,14 @@ fn commit(
     Ok(result?.map_or(Outcome::Skipped, Outcome::Written))
 }
 
+struct Request {
+    control: Control,
+    intent: Intent,
+    resolution: Option<Resolution>,
+}
+
 enum Flight {
-    User(Control, Intent),
+    User(Request),
     Automatic(Owner),
     Interrupt,
 }
@@ -281,7 +290,7 @@ pub struct Tracking {
     owner: Option<Owner>,
     folder_rule: Option<FolderSkip>,
     pending: Vec<(Command, Flight, Option<bool>)>,
-    confirmed: Option<(Control, Intent)>,
+    confirmed: Option<Request>,
     settled: bool,
     interrupted: bool,
     last_checkpoint: Option<Instant>,
@@ -346,7 +355,13 @@ impl Tracking {
                     .resume
                     .borrow_mut()
                     .control(player, target, control)
-                    .map(|i| Flight::User(control, i))
+                    .map(|intent| {
+                        Flight::User(Request {
+                            control,
+                            intent,
+                            resolution: None,
+                        })
+                    })
             })
             .unwrap_or(Flight::Interrupt);
         self.pending.push((command, flight, None));
@@ -368,9 +383,9 @@ impl Tracking {
         while let Some(applied) = self.pending.first().and_then(|(_, _, done)| *done) {
             let (_, flight, _) = self.pending.remove(0);
             match flight {
-                Flight::User(control, intent) if applied => {
+                Flight::User(request) if applied => {
                     self.opening = None;
-                    self.confirmed = Some((control, intent));
+                    self.confirmed = Some(request);
                 }
                 Flight::Automatic(owner) if applied && self.owner == Some(owner) => {
                     self.settled = true
@@ -417,7 +432,7 @@ impl Tracking {
         if self
             .confirmed
             .as_ref()
-            .is_some_and(|(control, _)| match control {
+            .is_some_and(|request| match request.control {
                 Control::Pause => !state.paused,
                 Control::Play => state.paused || state.ended,
                 Control::Seek => false,
@@ -425,12 +440,17 @@ impl Tracking {
         {
             return None;
         }
-        let intent = self
-            .confirmed
-            .take()
-            .map(|(_, i)| i)
-            .or_else(|| self.opening.take());
-        if let Some(intent) = intent {
+        if let Some(request) = self.confirmed.take() {
+            self.owner = match request.resolution {
+                Some(review) => self.resolve_landing(player, target, request.intent, review),
+                None => self
+                    .row
+                    .resume
+                    .borrow_mut()
+                    .confirm(player, target, request.intent),
+            };
+            self.settled = false;
+        } else if let Some(intent) = self.opening.take() {
             self.owner = self.row.resume.borrow_mut().confirm(player, target, intent);
             self.settled = false;
         }

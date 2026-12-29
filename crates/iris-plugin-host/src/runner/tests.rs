@@ -188,6 +188,73 @@ fn wait(mut pending: Pending) -> Receipt {
     result
 }
 
+// Wait for a real reply to be in the mailbox before changing the selection.
+// Poll the same public receive future as GPUI, before any call to finish.
+fn receive_after(pending: Pending, change: impl FnOnce()) -> Receipt {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    eventually(|| !pending.recv.is_empty());
+    change();
+    let mut poll = Context::from_waker(Waker::noop());
+    let Poll::Ready(reply) = pin!(pending.recv()).poll(&mut poll) else {
+        panic!("a buffered reply must not wait for another worker")
+    };
+    reply
+}
+
+fn eventually(mut condition: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < until, "runner failed to make progress");
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_slow_notification_consumer_cannot_accept_replaced_or_closed_work() {
+    let fixture = Fixture::install(test_module(TOAST));
+    let (mut session, grant) = fixture.session(WINDOW);
+    let mut runner = Runner::default();
+    let sent = fixture
+        .send(&mut runner, &mut session, &grant, WINDOW)
+        .unwrap();
+    let reply = receive_after(sent, || session.reload(WINDOW));
+    assert!(matches!(reply, Err(ErrorCode::Cancelled)));
+
+    let (mut other, binding) = fixture.session(SIBLING);
+    let current = fixture
+        .send(&mut runner, &mut other, &binding, SIBLING)
+        .unwrap();
+    let ready = receive_after(current, || {}).unwrap();
+    assert_eq!(
+        fixture.finish(ready, &mut other, SIBLING),
+        Ok("Ready".into())
+    );
+    let sent = fixture
+        .send(&mut runner, &mut other, &binding, SIBLING)
+        .unwrap();
+    let reply = receive_after(sent, || runner.shutdown().unwrap());
+    assert!(matches!(reply, Err(ErrorCode::Cancelled)));
+}
+
+#[test]
+fn a_buffered_receipt_is_not_an_approval_after_release_revocation() {
+    let fixture = Fixture::install(test_module(TOAST));
+    let (mut session, grant) = fixture.session(WINDOW);
+    let mut runner = Runner::default();
+    let sent = fixture
+        .send(&mut runner, &mut session, &grant, WINDOW)
+        .unwrap();
+    let cancel = sent.cancel_token();
+    let reply = receive_after(sent, || fixture.installation.2.revoke_version(ID, "0.0.1"));
+    assert!(matches!(reply, Err(ErrorCode::Denied)));
+    assert!(cancel.is_cancelled());
+    runner.shutdown().unwrap();
+}
+
 #[test]
 fn a_hundred_verified_archives_scan_without_starting_their_guests() {
     let mut runner = Runner::default();

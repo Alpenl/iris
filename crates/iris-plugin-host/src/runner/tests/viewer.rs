@@ -164,6 +164,78 @@ fn bytes(offset: u64, len: usize) -> Result<Vec<u8>, ReadError> {
 }
 
 #[test]
+fn a_revoked_viewer_receipt_never_starts_the_consumers_local_verification() {
+    let mut view = View::new(module(READ, "", ""));
+    let mut runner = Runner::default();
+    let pending = view.send(&mut runner, bytes).unwrap();
+    let read = pending.cancel_token().child().unwrap();
+    let released = receive_after(pending, || {
+        view.directory.revoke();
+        eventually(|| runner.lanes.iter().all(Lane::finished));
+    });
+    assert!(read.is_cancelled());
+    assert!(matches!(released, Err(ErrorCode::Cancelled)));
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn cancelled_reader_keeps_its_slot_until_the_actual_read_returns() {
+    use std::sync::mpsc::sync_channel;
+    let mut view = View::new(module(READ, "", ""));
+    let mut runner = Runner::default();
+    let (entered, first) = sync_channel(1);
+    let (release, exit) = sync_channel(1);
+    let source = CancelToken::new();
+    let reader = source.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let pending = view
+        .send(&mut runner, move |offset, len| {
+            count.fetch_add(1, Ordering::Relaxed);
+            entered.try_send(()).unwrap();
+            exit.recv_timeout(MAX_TIME).unwrap();
+            assert!(reader.is_cancelled());
+            bytes(offset, len)
+        })
+        .unwrap();
+    pending.cancel_token().link(&source).unwrap();
+    first.recv_timeout(MAX_TIME).unwrap();
+    view.directory.revoke();
+    assert!(matches!(
+        receive_after(pending, || {}),
+        Err(ErrorCode::Cancelled)
+    ));
+    assert!(source.is_cancelled());
+    assert!(!runner.lanes[0].finished());
+    release.send(()).unwrap();
+    eventually(|| runner.lanes[0].finished());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn displayed_pages_do_not_hold_all_workers_until_the_normal_idle_timeout() {
+    let mut runner = Runner::default();
+    let mut displayed = Vec::new();
+    for _ in 0..=LANES {
+        let mut view = View::new(module(READ, "", ""));
+        let ready = wait(view.send(&mut runner, bytes).unwrap()).unwrap();
+        assert!(matches!(
+            view.finish(ready),
+            Ok(ViewerResult::Display { .. })
+        ));
+        eventually(|| runner.lanes.iter().all(Lane::finished));
+        assert!(
+            view.session
+                .holds(&view.f.index, view.offer.access(), &view.binding)
+        );
+        displayed.push(view);
+    }
+    assert!(displayed.iter().all(|view| view.input.current()));
+    runner.shutdown().unwrap();
+}
+
+#[test]
 fn signed_read_requests_use_only_the_current_item_and_grant_once() {
     let mut view = View::new(module(READ, "", ""));
     let mut runner = Runner::default();

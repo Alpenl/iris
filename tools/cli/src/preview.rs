@@ -208,6 +208,12 @@ fn publish(
             writeln!(output, "{}", error.hint)?;
         }
         if let Some(frame) = &state.current {
+            if let Some(hash) = frame.archive.as_ref().and_then(|a| a["sha256"].as_str()) {
+                writeln!(
+                    output,
+                    "Archive · SHA-256 {hash} · UNVERIFIED · no execution or grants"
+                )?;
+            }
             let screen = &frame.screen;
             writeln!(
                 output,

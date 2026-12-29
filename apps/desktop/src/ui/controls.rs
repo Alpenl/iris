@@ -813,7 +813,8 @@ impl Render for Desktop {
             self.video
                 .compose_capture(stage, self.capture_cues(window, a.font()))
         };
-        let stage = stage
+        let stage = self
+            .stage_gestures(stage, cx)
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
             .when(active && !still && !self.show_lyrics(), |v| {
                 v.child(self.subtitle_lines())

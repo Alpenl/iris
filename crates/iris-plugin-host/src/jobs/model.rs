@@ -85,6 +85,7 @@ impl Jobs {
         if file.data.len() != approved.bytes || sha256(file.data) != approved.sha256 {
             return Err(Error::Digest);
         }
+        self.reap_stopped();
         let previous = self
             .selected
             .iter()

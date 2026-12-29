@@ -199,18 +199,38 @@ impl Vod {
     /// One bounded transfer per confirmation. No prefix is ever returned.
     /// The consumer must recheck the guard before publishing to its viewer.
     pub fn read(&self) -> Result<Vec<u8>> {
+        self.read_checked(|| true, |_| {})
+    }
+
+    /// Recheck the consumer's temporary destination between ranges. Report
+    /// only whole segments whose digest and transport have passed. Neither
+    /// callback receives any media or authority over the next object.
+    pub fn read_checked(
+        &self,
+        available: impl Fn() -> bool,
+        mut verified: impl FnMut(u64),
+    ) -> Result<Vec<u8>> {
         self.check()?;
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(ReadError::Denied);
         }
-        let result = self.read_all();
+        let check = || {
+            self.check()?;
+            available().then_some(()).ok_or(ReadError::Revoked)
+        };
+        let result = self.read_all(check, &mut verified);
         if result.is_err() {
             self.cancel();
         }
         result
     }
 
-    fn read_all(&self) -> Result<Vec<u8>> {
+    fn read_all(
+        &self,
+        check: impl Fn() -> Result<()>,
+        verified: &mut impl FnMut(u64),
+    ) -> Result<Vec<u8>> {
+        check()?;
         let mut bytes = Vec::with_capacity(self.total as usize);
         let mut transport = transport::Transport::default();
         for (segment, name) in self.segments.iter().zip(&self.plan.playlist.names) {
@@ -223,12 +243,14 @@ impl Vod {
                 digest,
                 &mut bytes,
                 MAX_VOD_BYTES,
-                || self.check(),
+                &check,
             )?;
             let data = &bytes[start..];
             transport.segment(data, || self.check())?;
+            check()?;
+            verified(bytes.len() as u64);
         }
-        self.check()?;
+        check()?;
         Ok(bytes)
     }
 }

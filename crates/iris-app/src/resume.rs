@@ -3,7 +3,8 @@ mod markers;
 use crate::{Action, LoadId, OpenRequest, Phase, PlaybackMode, Player, State};
 use iris_core::ProfileMode;
 pub use iris_core::{
-    history::{ColorLabel, FolderSkip, Progress, Watched},
+    annotations::References,
+    history::{ColorLabel, FolderSkip, Progress, TimeLink, Watched},
     library::{ContentId, ContentRevision, MediaKey, ProfileId},
 };
 pub use markers::{Markers, TimeMarker};

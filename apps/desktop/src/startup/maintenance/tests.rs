@@ -77,6 +77,65 @@ fn explain(parent: &Path, flag: &str, directory: &Path) -> Result<String> {
 }
 
 #[test]
+fn a_picker_selection_obeys_the_offline_absolute_directory_contract() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let old = legacy(&parent);
+    assert_eq!(selected_folder(&old).as_deref(), Some(old.as_path()));
+    // PathBuf::push normalizes ".." on verbatim Windows paths. Preserve
+    // the exact spelling handed to the application by a picker or shell.
+    let mut traversed = old.as_os_str().to_owned();
+    for component in ["..", "legacy"] {
+        traversed.push(std::path::MAIN_SEPARATOR_STR);
+        traversed.push(component);
+    }
+    for path in [
+        PathBuf::from("legacy"),
+        PathBuf::from(traversed),
+        old.join("missing"),
+        old.join("settings.conf"),
+    ] {
+        assert_eq!(selected_folder(&path), None);
+    }
+    #[cfg(unix)]
+    {
+        let alias = parent.join("alias");
+        std::os::unix::fs::symlink(&old, &alias).unwrap();
+        assert_eq!(selected_folder(&alias), None);
+    }
+}
+
+#[test]
+fn an_active_desktop_lease_blocks_restore_repair_and_import_before_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let old = legacy(&parent);
+    let root = initialize(&parent);
+    let backup = parent.join("backup");
+    fs::create_dir(&backup).unwrap();
+    operation(&parent, "--backup-profile", &backup, approve)
+        .unwrap()
+        .unwrap();
+    let active = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let db = Database::open_current(&active).unwrap();
+    let revision = db.revision().unwrap();
+    let library = root.join("library.sqlite3");
+    let stamp = FileStamp::read(&library).unwrap();
+    for (flag, directory) in [
+        ("--restore-profile", &backup),
+        ("--repair-profile", &backup),
+        ("--import-preferences", &old),
+        ("--import-note", &old),
+    ] {
+        assert_eq!(operation(&parent, flag, directory, unexpected), Err(BUSY));
+    }
+    assert_eq!(db.revision().unwrap(), revision);
+    assert_eq!(FileStamp::read(&library).unwrap(), stamp);
+    assert!(!root.join("settings.toml").exists());
+    assert!(!root.join("works").exists());
+}
+
+#[test]
 fn no_implicit_profile_and_no_replaying_a_previous_confirmation() {
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().canonicalize().unwrap();

@@ -2,6 +2,7 @@
 //! for imported Markdown with no matching media or installed extension.
 use super::super::{AppendTarget, NoteTarget, Target, work};
 use super::lines;
+use iris_app::resume::{References, TimeLink};
 use iris_base::{
     rt::CancelToken,
     text::{has_control_or_bidi, has_disallowed_multiline_char},
@@ -10,7 +11,7 @@ use iris_data::{
     annotations::{Draft, FrameIssue, Note, NoteId},
     db::{Database, DbError},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 type Result<T> = std::result::Result<T, DbError>;
 
@@ -26,10 +27,66 @@ pub(super) struct Selection {
     pub revision: u64,
 }
 
+// A link belongs to an occurrence in one exact note revision. Keep only
+// identities and the confirmed playback time base across a trip to the player.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::study) struct Citation {
+    pub(super) selection: Selection,
+    pub(super) index: usize,
+    pub(super) cut: (Target, Duration),
+}
+
+impl Citation {
+    pub(super) fn current(
+        &self,
+        cut: Option<(Target, Duration)>,
+        selection: Selection,
+        index: usize,
+    ) -> bool {
+        cut == Some(self.cut) && selection == self.selection && index == self.index
+    }
+
+    fn resolve(self, db: &Database<'_>, doc: &Document) -> Result<Duration> {
+        if doc.selection != self.selection {
+            return Err(DbError::Conflict);
+        }
+        let (target, duration) = self.cut;
+        let digest = work::digest(db, target)?;
+        let (_, link) = doc.links.get(self.index).ok_or(DbError::Stale)?;
+        match doc.target.seek(link, target.media, &digest, duration) {
+            Some(iris_app::Action::Seek(position)) => Ok(position),
+            _ => Err(DbError::Stale),
+        }
+    }
+}
+
+pub(super) fn stamp(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+fn append_quote(markdown: &mut String, at: &TimeLink, prior: usize, text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(DbError::Invalid);
+    }
+    markdown.push_str(&format!("\n\n[{}]({at}) {text}", stamp(at.position_ms)));
+    // An unclosed literal block must not swallow a newly quoted link.
+    if References::read(markdown).times.get(prior) != Some(at) {
+        return Err(DbError::Invalid);
+    }
+    Ok(())
+}
+
 pub(super) struct Document {
     pub selection: Selection,
     pub target: NoteTarget,
     pub copy: bool,
+    pub links: Vec<(usize, TimeLink)>,
     body: Body,
 }
 
@@ -49,6 +106,7 @@ impl Document {
             },
             target: note.target(),
             copy: note.conflict_of().is_some(),
+            links: References::timed_lines(note.markdown()),
             body: Body::Saved(Arc::new(note)),
         }
     }
@@ -82,6 +140,7 @@ impl Document {
                     },
                     target: draft.target(),
                     copy: false,
+                    links: References::timed_lines(&draft.markdown),
                     body: Body::Draft(draft.markdown),
                 })
             }
@@ -95,6 +154,32 @@ pub(super) struct History {
     pub at: usize,
     pub document: Option<Document>,
     pub unavailable: usize,
+    pub undo: Option<Undo>,
+}
+
+#[derive(Clone)]
+pub(super) struct Undo {
+    selection: Selection,
+    original: Arc<Note>,
+}
+
+impl Undo {
+    pub fn added<'a>(&self, doc: &'a Document) -> Option<&'a str> {
+        if self.selection != doc.selection
+            || self.selection.key != Key::Saved(self.original.id())
+            || self.selection.revision <= self.original.revision()
+        {
+            return None;
+        }
+        let prior = self.original.markdown();
+        let added = doc.body().strip_prefix(prior)?;
+        let added = if prior.is_empty() {
+            added
+        } else {
+            added.strip_prefix("\n\n")?
+        };
+        (!added.is_empty()).then_some(added)
+    }
 }
 
 impl History {
@@ -126,7 +211,42 @@ impl History {
             at: 0,
             document,
             unavailable,
+            undo: None,
         })
+    }
+
+    // Keep the user's result set in order until they explicitly refresh it.
+    // A saved draft may also have an older saved occurrence in this list.
+    pub fn remember(&mut self, doc: Document, edit: Option<Edit>) {
+        self.undo = match (edit, self.document.as_ref()) {
+            (Some(Edit::Append(to) | Edit::Quote(Citation { selection: to, .. })), Some(old))
+                if old.selection == to && doc.selection.key == to.key =>
+            {
+                if let Body::Saved(original) = &old.body {
+                    let undo = Undo {
+                        selection: doc.selection,
+                        original: original.clone(),
+                    };
+                    undo.added(&doc).is_some().then_some(undo)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let key = doc.selection.key;
+        if matches!(self.rows.get(self.at), Some(Key::Draft(_)))
+            && !matches!(edit, Some(Edit::New(_)))
+        {
+            self.rows.remove(self.at);
+        }
+        if let Some(index) = self.rows.iter().position(|k| *k == key) {
+            self.at = index;
+        } else {
+            self.at = self.at.min(self.rows.len());
+            self.rows.insert(self.at, key);
+        }
+        self.document = Some(doc);
     }
 
     pub fn adjacent(&self, forward: bool) -> Option<Request> {
@@ -143,12 +263,16 @@ impl History {
 pub(super) enum Edit {
     New(Option<Target>),
     Append(Selection),
+    Quote(Citation),
     Line(Selection, usize),
     Recover(Selection),
 }
 
 pub(super) enum Request {
     List(String),
+    Return(Citation),
+    Seek(Citation),
+    Undo(Undo),
     Select(usize, Key),
     Write(Edit, String),
     Annotate(String, String),
@@ -158,6 +282,8 @@ pub(super) enum Request {
 
 pub(super) enum Reply {
     Loaded(History),
+    Returned(History, Option<usize>),
+    Seek(Citation, Duration),
     Selected(usize, Document),
     Saved(Document),
     Exported(Vec<FrameIssue>),
@@ -283,15 +409,28 @@ fn save(
             Draft::new(db, target)?
         }
         (Edit::Append(selected) | Edit::Line(selected, _), None) => editor(db, selected)?,
+        (Edit::Quote(link), None) if matches!(link.selection.key, Key::Saved(_)) => {
+            editor(db, link.selection)?
+        }
         (Edit::Recover(selected), None)
             if matches!(selected.key, Key::Draft(_)) && text.is_empty() =>
         {
             editor(db, selected)?
         }
-        (Edit::Recover(_), None) => return Err(DbError::Invalid),
+        (Edit::Recover(_) | Edit::Quote(_), None) => return Err(DbError::Invalid),
     };
     match edit {
         Edit::Recover(_) => {}
+        Edit::Quote(link) => {
+            let doc = Document::read(db, link.selection.key)?;
+            link.resolve(db, &doc)?;
+            append_quote(
+                &mut draft.markdown,
+                &doc.links[link.index].1,
+                doc.links.len(),
+                &text,
+            )?;
+        }
         Edit::Line(_, index) => {
             if !lines::replace(&mut draft.markdown, index, &text) {
                 return Err(DbError::Invalid);
@@ -328,6 +467,36 @@ pub(super) fn run(
     check(stop)?;
     match request {
         Request::List(query) => History::load(db, query.trim(), stop).map(Reply::Loaded),
+        Request::Return(link) => {
+            let mut history = History::load(db, "", stop)?;
+            if let Some(at) = history
+                .rows
+                .iter()
+                .position(|key| *key == link.selection.key)
+            {
+                let doc = Document::read(db, link.selection.key)?;
+                if doc.selection == link.selection && link.index < doc.links.len() {
+                    history.at = at;
+                    history.document = Some(doc);
+                    return Ok(Reply::Returned(history, Some(link.index)));
+                }
+            }
+            Ok(Reply::Returned(history, None))
+        }
+        Request::Seek(link) => {
+            let doc = Document::read(db, link.selection.key)?;
+            let position = link.resolve(db, &doc)?;
+            check(stop)?;
+            Ok(Reply::Seek(link, position))
+        }
+        Request::Undo(undo) => {
+            let current = Document::read(db, undo.selection.key)?;
+            undo.added(&current).ok_or(DbError::Conflict)?;
+            let mut draft = editor(db, undo.selection)?;
+            draft.markdown = undo.original.markdown().to_owned();
+            check(stop)?;
+            draft.save(db).map(Document::saved).map(Reply::Saved)
+        }
         Request::Select(index, key) => Ok(Reply::Selected(index, Document::read(db, key)?)),
         Request::Write(edit, text) => save(db, edit, text, None, stop).map(Reply::Saved),
         Request::Annotate(excerpt, annotation) => {

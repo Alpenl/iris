@@ -61,6 +61,11 @@ retired source-choice rejected
 workspace-reference-choice ControlType.Button 双窗 · 新建静音预览窗… focus=True
 workspace-reference-choice ControlType.Button 双窗 · 隐藏 focus=True
 retired reference-choice rejected
+workspace-theme ControlType.Button 主题 · 跟随本窗 focus=True
+workspace-theme ControlType.Button 主题 · 石墨模块 focus=True
+retired theme rejected
+workspace-theme ControlType.Button 主题 · OLED 纯黑暗房 focus=True
+retired theme rejected
 workspace-apply ControlType.Button 保存并应用到本窗 focus=True
 workspace-bar ControlType.Group 当前窗口工作区 · 我的预设 right
 workspace-restore ControlType.Button 恢复此窗口原有设置 focus=True
@@ -109,6 +114,8 @@ class WorkspaceUIA(unittest.TestCase):
             ("retired buttons rejected", "retired buttons accepted"),
             ("retired source-choice rejected", "retired source-choice accepted"),
             ("retired reference-choice rejected", "retired reference-choice accepted"),
+            ("retired theme rejected", "retired theme accepted"),
+            ("主题 · OLED 纯黑暗房", "主题 · 跟随本窗"),
             ("来源 · 隐藏", "来源 · 浏览 WebDAV 来源…"), ("双窗 · 隐藏", "双窗 · 新建静音预览窗…"),
             ("2.700", "0.900"), ("2.700/3.600", "2.700/2.700"), ("3.600/3.600", "3.600/5.400"),
             ("compare paused 3.600/3.600", "compare paused 4.500/4.500"),

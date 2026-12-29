@@ -26,6 +26,7 @@ pub(super) enum Action {
     Rejects,
     Pick,
     Commit,
+    Retry,
     Cancel,
     Page(bool),
     Restore,
@@ -54,6 +55,7 @@ impl Action {
             Self::Rejects => "filter-rejected",
             Self::Pick => "copy-select",
             Self::Commit => "copy-confirm",
+            Self::Retry => "copy-remaining",
             Self::Cancel => "copy-cancel",
             Self::Page(false) => "copy-previous",
             Self::Page(true) => "copy-next",
@@ -186,6 +188,7 @@ impl Panel {
             }
             Action::Pick => a.label("复制筛选结果…", "Copy matches…"),
             Action::Commit => a.label("确认新建副本", "Confirm new copies"),
+            Action::Retry => a.label("核对剩余照片… R", "Review remaining… R"),
             Action::Cancel => a.label("取消复制", "Cancel copy"),
             Action::Page(false) => a.label("上一页", "Previous page"),
             Action::Page(true) => a.label("下一页", "Next page"),
@@ -294,6 +297,11 @@ impl Desktop {
                 actions.push(Page(true));
             }
             actions.push(Commit);
+        } else if panel.retry.is_some() {
+            // A conflict never focuses a write or reuses the previous
+            // confirmation. Escape returns to the full selection.
+            actions.insert(0, Cancel);
+            actions.push(Retry);
         } else if panel.pending.is_none() {
             if panel.album.photos().len() > 2 {
                 actions.extend([Step(false), Step(true)]);
@@ -429,7 +437,8 @@ impl Desktop {
             Rejects => panel.filter.hide_rejected = !panel.filter.hide_rejected,
             Cancel => {
                 panel.plan = None;
-                panel.status = "已取消，未复制照片。".into();
+                panel.retry = None;
+                panel.status = "已取消复制。此前完成的副本会保留。".into();
             }
             Page(next) => {
                 if next {
@@ -460,7 +469,7 @@ impl Desktop {
                     .review(&self.keymap, COMPARE, Content::Image, owner)
                     .ok();
             }
-            Reload | Rate(_) | Replay(_) | Pick | Commit => {
+            Reload | Rate(_) | Replay(_) | Pick | Retry | Commit => {
                 self.culling_work(action, window, cx);
                 return;
             }
@@ -494,12 +503,15 @@ impl Desktop {
         match key.key.as_str() {
             "tab" | "f6" => controls.focus(mods.shift, window, cx),
             "escape" if !event.is_held => {
-                let action = if panel.plan.is_some() {
+                let action = if panel.plan.is_some() || panel.retry.is_some() {
                     Action::Cancel
                 } else {
                     Action::Close
                 };
                 self.culling_action(&controls, action, window, cx);
+            }
+            "r" if panel.retry.is_some() && !mods.shift && !event.is_held => {
+                self.culling_action(&controls, Action::Retry, window, cx);
             }
             "home" if !mods.shift && !event.is_held => {
                 self.culling_action(&controls, Action::Fit, window, cx);

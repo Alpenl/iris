@@ -96,6 +96,7 @@ impl Jobs {
         if record.local_checkpoint()? != checkpoint {
             return Err(Error::Changed);
         }
+        self.reap_stopped();
         if self.work.iter().any(|w| w.record.id() == id) {
             return Err(Error::Pending);
         }

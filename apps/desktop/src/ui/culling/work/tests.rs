@@ -277,11 +277,25 @@ where
             .publish(client.clone(), photos.clone(), full, job.clone())
             .await
             .unwrap();
-        assert!(interruption.contains("b (2).jpg"));
+        assert!(interruption.status.contains("b (2).jpg"));
         assert_eq!(fs::read(bulk.join("a.jpg")).unwrap(), IMAGE);
         assert_eq!(fs::read(bulk.join("b.jpg")).unwrap(), b"existing");
         assert_eq!(fs::read(bulk.join("b (2).jpg")).unwrap(), b"late");
         assert_eq!(bulk.read_dir().unwrap().count(), 3);
+        let retried = interruption
+            .retry
+            .unwrap()
+            .review(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            retried.names().collect::<Vec<_>>(),
+            ["b.jpg → b (3).jpg", "c.jpg"]
+        );
+        assert_eq!(bulk.read_dir().unwrap().count(), 3);
+        // Cancel the limited retry. A new explicit selection still creates
+        // one copy of every match, including a new copy of the first item.
+        drop(retried);
         let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
             .await
             .unwrap();
@@ -298,6 +312,39 @@ where
             assert_eq!(fs::read(bulk.join(leaf)).unwrap(), IMAGE);
         }
         assert_eq!(bulk.read_dir().unwrap().count(), 6);
+        let retry_folder = root.join("retry");
+        fs::create_dir(&retry_folder).unwrap();
+        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        let plan = review.prepare(retry_folder.clone(), job.clone()).unwrap();
+        fs::write(retry_folder.join("b.jpg"), b"late").unwrap();
+        let result = plan
+            .publish(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        let retry = result
+            .retry
+            .unwrap()
+            .review(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            retry.names().collect::<Vec<_>>(),
+            ["b.jpg → b (2).jpg", "c.jpg"]
+        );
+        assert_eq!(retry_folder.read_dir().unwrap().count(), 2);
+        let result = retry
+            .publish(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        assert!(result.retry.is_none());
+        assert_eq!(retry_folder.read_dir().unwrap().count(), 4);
+        assert_eq!(fs::read(retry_folder.join("b.jpg")).unwrap(), b"late");
+        for leaf in ["a.jpg", "b (2).jpg", "c.jpg"] {
+            assert_eq!(fs::read(retry_folder.join(leaf)).unwrap(), IMAGE);
+        }
+        assert!(!retry_folder.join("a (2).jpg").exists());
         let mut filter = PhotoFilter {
             rating: PhotoRatingFilter::AtLeast(4),
             color: PhotoColorFilter::Label(ColorLabel::Green),
@@ -412,11 +459,30 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
             .unwrap();
         let plan = review.prepare(target.clone(), job.clone()).unwrap();
         assert!(
-            plan.publish(client.clone(), photos, full, other.clone())
+            plan.publish(client.clone(), photos.clone(), full, other.clone())
                 .await
                 .is_err()
         );
         assert_eq!(target.read_dir().unwrap().count(), 0);
+        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        let plan = review.prepare(target.clone(), job.clone()).unwrap();
+        fs::write(target.join("a.jpg"), b"late").unwrap();
+        let conflict = plan
+            .publish(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        assert!(
+            conflict
+                .retry
+                .unwrap()
+                .review(client.clone(), photos, full, other.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(target.read_dir().unwrap().count(), 1);
+        assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"late");
         let ready = reference::load(client.clone(), row.clone(), job.clone())
             .await
             .unwrap();

@@ -372,7 +372,12 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
         assert_eq!(counts, "player open 1\n");
     });
     assert_eq!(recording, Some(true));
-    privacy::change_recording(Mode::Normal, &mut diagnostics, false);
+    privacy::change_recording(
+        Mode::Normal,
+        &mut diagnostics,
+        false,
+        crate::ui::kit::Appearance::default(),
+    );
     diagnostics.record_error(Fault::Decoder);
     assert!(diagnostics.current_local(&ticket.unwrap()));
     let mut approved = FeedbackPreview::new("  原文与空格 🎬  ").unwrap();
@@ -395,7 +400,12 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
         "  原文与空格 🎬  \n\n本机错误摘要\nplayer open 1\n"
     );
     let revoked = tempfile::tempdir().unwrap();
-    privacy::change_recording(Mode::Normal, &mut diagnostics, true);
+    privacy::change_recording(
+        Mode::Normal,
+        &mut diagnostics,
+        true,
+        crate::ui::kit::Appearance::default(),
+    );
     assert!(review.report.current(&diagnostics));
     diagnostics.record_error(Fault::Worker);
     assert_eq!(

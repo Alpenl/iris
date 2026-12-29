@@ -1,5 +1,5 @@
 use super::super::NoteTarget;
-use super::{Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, lines};
+use super::{Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, lines, source};
 use crate::ui::controls::command_button;
 use gpui::{AnyElement, Role, div, prelude::*, px, relative, rgb, rgba};
 
@@ -21,6 +21,13 @@ impl Action {
             New => ("notes-new", "新建通用笔记", "New general note"),
             Media => ("notes-media", "为当前媒体新建", "New media note"),
             Append => ("notes-append", "追加一段", "Append paragraph"),
+            Links => ("notes-links", "查看时间链接", "View time links"),
+            PreviousLink => ("notes-link-previous", "上一个链接", "Previous link"),
+            NextLink => ("notes-link-next", "下一个链接", "Next link"),
+            Jump => ("notes-link-jump", "关闭笔记并跳转", "Close notes and seek"),
+            Quote => ("notes-link-quote", "引用此时间写批注", "Annotate this time"),
+            Undo => ("notes-undo", "撤销刚才的追加…", "Undo last append…"),
+            ConfirmUndo => ("notes-undo-confirm", "确认撤销追加", "Confirm undo"),
             Lines => ("notes-lines", "选择要编辑的行", "Select a line to edit"),
             PreviousLine => ("notes-previous-line", "上一行", "Previous line"),
             NextLine => ("notes-next-line", "下一行", "Next line"),
@@ -48,6 +55,12 @@ impl Notes {
             Page::Picking(_) | Page::Confirm(_) => a.label("导出所选笔记", "Export selected note"),
             Page::Issues => a.label("未能导出的附件", "Attachments omitted from the ZIP"),
             Page::Lines(_) => a.label("选择要编辑的行", "Select a line to edit"),
+            Page::Links(_) => a.label("回看笔记中的时间链接", "Review time links"),
+            Page::Undo => a.label("仅撤销下面这段追加？", "Undo only the addition below?"),
+            Page::Edit(Edit::Quote(_)) => a.label(
+                "在笔记末尾追加时间与批注",
+                "Append a time link and annotation",
+            ),
             Page::Edit(Edit::New(None)) if self.excerpt.is_some() => {
                 a.label("为所选段落添加批注", "Annotate selected passage")
             }
@@ -146,6 +159,28 @@ impl Notes {
                 doc.selection.revision
             );
             let raw = match self.page {
+                Page::Undo => self
+                    .history
+                    .undo
+                    .as_ref()
+                    .and_then(|u| u.added(doc))
+                    .unwrap_or_default(),
+                Page::Links(i) | Page::Edit(Edit::Quote(super::Citation { index: i, .. })) => {
+                    if let Some((row, link)) = doc.links.get(i) {
+                        label.push_str(&format!(
+                            " · {} {} / {} · {} · {} {}",
+                            a.label("时间链接", "Time link"),
+                            i + 1,
+                            doc.links.len(),
+                            source::stamp(link.position_ms),
+                            a.label("行", "Line"),
+                            row + 1,
+                        ));
+                        lines::get(doc.body(), *row).unwrap_or_default()
+                    } else {
+                        doc.body()
+                    }
+                }
                 Page::Lines(i) | Page::Edit(Edit::Line(_, i)) => {
                     label.push_str(&format!(
                         " · {} {} / {}",
@@ -167,6 +202,24 @@ impl Notes {
                 label,
                 body.to_owned(),
             ));
+            if let Page::Links(index) = self.page {
+                card = card.child(if !self.link_available(index) {
+                    a.label(
+                        "当前影音与链接未关联，无法跳转。请先核对原件。",
+                        "No matching local media. Check the original before seeking.",
+                    )
+                } else if matches!(doc.selection.key, Key::Draft(_)) {
+                    a.label(
+                        "草稿可回看。请先保存为作品，再追加时间批注。",
+                        "You can revisit a draft. Save it before adding an annotation.",
+                    )
+                } else {
+                    a.label(
+                        "跳转前会核对媒体和时长。再次打开笔记可回到此链接。",
+                        "Media and duration are checked before seeking. Reopen notes to return here.",
+                    )
+                });
+            }
         }
         if self.history.unavailable != 0 && self.page == Page::Browse {
             let n = self.history.unavailable;

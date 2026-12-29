@@ -1,18 +1,19 @@
 //! Per-window captions. A picker, background read or stale accessibility
 //! callback cannot target a later file even if its path is identical.
 mod commands;
+mod drop_area;
 mod layout;
 mod panel;
 
 use super::{Desktop, controls::command_button};
 use crate::startup::Selection;
 use gpui::{
-    Context, Div, ExternalPaths, FocusHandle, PathPromptOptions, Role, Task, Window, div,
+    Context, Div, ExternalPaths, FocusHandle, PathPromptOptions, Role, Task, Window, canvas, div,
     prelude::*, px, relative, rgb, rgba,
 };
-use iris_app::{Action, LoadId, OpenIntent, Phase, SubtitleAction, SubtitleSlot, file_intent};
+use iris_app::{Action, LoadId, Phase, SubtitleAction, SubtitleSlot};
 use iris_media::{SubtitleSnapshot, SubtitleTrack};
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use SubtitleSlot::{Primary, Secondary};
 
@@ -25,6 +26,7 @@ pub(super) struct Subtitles {
     panel: Option<Rc<panel::Panel>>,
     reading: [Option<Task<()>>; 2],
     revision: [u64; 2],
+    area: Rc<Cell<Option<drop_area::Area>>>,
 }
 
 impl Subtitles {
@@ -38,10 +40,13 @@ impl Subtitles {
             panel: None,
             reading: [None, None],
             revision: [0, 0],
+            area: Rc::default(),
         }
     }
 
     pub(super) fn clear(&mut self) {
+        // A late paint of the retired video must not arm the next load.
+        self.area = Rc::default();
         self.reading = [None, None];
         self.automatic = None;
         self.panel = None;
@@ -128,30 +133,53 @@ impl Desktop {
         cx.notify();
     }
 
+    // Measure the same content plane on video and on the audio card, even
+    // with subtitles hidden. Header, input bar and controls are siblings.
+    pub(super) fn subtitle_surface(&self) -> impl IntoElement + use<> {
+        let area = self.subtitles.area.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let size = window.viewport_size();
+                area.set(Some(drop_area::Area {
+                    viewport: [size.width.into(), size.height.into()],
+                    origin: [bounds.origin.x.into(), bounds.origin.y.into()],
+                    size: [bounds.size.width.into(), bounds.size.height.into()],
+                }));
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
     pub(super) fn subtitle_drop(
         &mut self,
         files: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let paths = files.paths();
-        if paths.len() != 1 {
+        if self.modal_open() || self.choosing {
             return false;
         }
-        let path = &paths[0];
-        if !matches!(file_intent(path), OpenIntent::Subtitle { .. })
-            || self.modal_open()
-            || self.choosing
-        {
-            return false;
-        }
-        let Some(id) = self.subtitle_owner() else {
+        let Some(path) = drop_area::first(files.paths()) else {
             return false;
         };
-        let y = f32::from(window.mouse_position().y);
-        let height = f32::from(window.viewport_size().height);
-        let slot = if y < height / 2. { Secondary } else { Primary };
-        self.read_subtitle(id, slot, path.to_owned(), window, cx);
+        let Some(id) = self.subtitle_owner() else {
+            return self.player.phase() == Phase::Opening;
+        };
+        let size = window.viewport_size();
+        let point = window.mouse_position();
+        if let Some(area) = self.subtitles.area.get()
+            && let Some(slot) = area.slot(
+                [size.width.into(), size.height.into()],
+                [point.x.into(), point.y.into()],
+            )
+        {
+            self.read_subtitle(id, slot, path.to_owned(), window, cx);
+        }
+        // Outside the content plane, consume the gesture without replacing
+        // the input list or reading any files.
         true
     }
 
@@ -235,8 +263,9 @@ impl Desktop {
     }
 
     pub(super) fn subtitle_lines(&self) -> Div {
+        let layer = div().absolute().inset_0().child(self.subtitle_surface());
         if !self.subtitles.visible {
-            return div();
+            return layer;
         }
         let layout = self.subtitles.layout;
         let snapshot = &self.subtitles.snapshot;
@@ -260,9 +289,7 @@ impl Desktop {
                 .bg(rgba(0x000000bf))
                 .child(text.to_owned())
         };
-        div()
-            .absolute()
-            .inset_0()
+        layer
             .overflow_hidden()
             .flex()
             .flex_col()

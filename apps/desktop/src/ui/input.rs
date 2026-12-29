@@ -22,7 +22,9 @@ pub(super) enum Purpose {
         english: bool,
     },
     Source,
-    Feedback,
+    Feedback {
+        english: bool,
+    },
     Study,
     PlaylistName {
         english: bool,
@@ -281,10 +283,14 @@ impl Render for SingleLine {
                 "source-address-hint",
                 "source-address-text",
             ),
-            Purpose::Feedback => (
+            Purpose::Feedback { english } => (
                 "feedback-field",
-                "反馈内容",
-                "单行，最多 4,000 字。请勿填写路径、账号或凭据。",
+                if english { "Feedback" } else { "反馈内容" },
+                if english {
+                    "One line, up to 4,000 characters. Omit paths, accounts and credentials."
+                } else {
+                    "单行，最多 4,000 字。请勿填写路径、账号或凭据。"
+                },
                 "feedback-hint",
                 "feedback-text",
             ),
@@ -435,6 +441,15 @@ impl Render for SingleLine {
                     .id(hint_id)
                     .role(Role::Status)
                     .aria_label(message)
+                    .when(
+                        matches!(self.draft.purpose, Purpose::Feedback { .. })
+                            && self.draft.error.is_some(),
+                        |v| {
+                            v.accessibility_id(hint_id).a11y_synthetic_children(|tree| {
+                                tree.parent_node().set_live(accesskit::Live::Polite)
+                            })
+                        },
+                    )
                     .text_size(px(12.))
                     .text_color(rgb(if self.draft.error.is_some() {
                         ACCENT

@@ -229,10 +229,21 @@ impl Subtitles {
             .flatten()
             .find(|track| track.plain.is_none());
         let starts = reference.map_or(&[][..], |track| track.starts.as_slice());
+        // A negative delay can put many starts before the medium. Only the
+        // cue actually visible at zero can be reached by seeking to zero.
+        // Its identity may precede a short, overlapping cue that already ended.
+        let origin = u64::from(self.delay_ms.min(0).unsigned_abs());
+        let starts = &starts[starts.partition_point(|&t| t < origin)..];
+        let clipped = reference
+            .filter(|_| origin != 0)
+            .and_then(|track| track.seek_point(origin, origin).map(|point| point.0))
+            .filter(|&t| t < origin);
+        let point = reference.and_then(|track| track.seek_point(clock?, origin));
+        let current = point.map(|point| point.0);
         let display_time =
             |start: &u64| Duration::from_millis(start.saturating_add_signed(self.delay_ms.into()));
         let mut before = starts.partition_point(|start| display_time(start) < position);
-        if let Some(active) = reference.and_then(|track| track.active_start(clock?))
+        if let Some(active) = current
             && starts[..before].last() == Some(&active)
         {
             // Skip the currently spoken cue, including equal-time entries.
@@ -245,11 +256,18 @@ impl Subtitles {
             tracks: self.tracks.iter().map(|&(id, _)| id).collect(),
             selected: self.selected,
             delay_ms: self.delay_ms,
-            previous: before.checked_sub(1).map(|i| display_time(&starts[i])),
+            previous: before
+                .checked_sub(1)
+                .map(|i| display_time(&starts[i]))
+                .or_else(|| {
+                    clipped
+                        .filter(|&t| !position.is_zero() && Some(t) != current)
+                        .map(|_| Duration::ZERO)
+                }),
             next: starts.get(after).map(display_time),
             primary: primary.and_then(|track| track.at(clock?)),
             secondary: secondary.and_then(|track| track.at(clock?)),
-            song: self.song([primary, secondary], reference, clock),
+            song: self.song([primary, secondary], starts, clipped, clock, point),
         }
     }
 }

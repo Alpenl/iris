@@ -169,3 +169,151 @@ fn unknown_tags_do_not_supply_content_and_late_lyrics_respect_explicit_selection
     assert_eq!(snapshot.primary.as_deref(), Some("picked"));
     assert_eq!(snapshot.song.unwrap().embedded, Some(2));
 }
+
+#[test]
+fn advanced_lyrics_keep_one_reachable_zero_target_and_the_actual_translation() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let main = "[00:00.0]over\n[00:00.4]first\n[00:01.5]second\n[00:02.0]third";
+    let other = "[00:00.0]old translation\n[00:00.8]match\n[00:01.6]next";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("lrc", main).unwrap()
+    ));
+    assert!(add(
+        &session,
+        &mut deck,
+        Secondary,
+        SubtitleTrack::parse("lrc", other).unwrap()
+    ));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
+    let at = |ms| deck.snapshot(Duration::from_millis(ms));
+    let initial = at(0);
+    assert_eq!(initial.primary.as_deref(), Some("first"));
+    assert_eq!(initial.secondary.as_deref(), Some("match"));
+    let rows = at(750).song.unwrap().rows;
+    let times: Vec<_> = rows.iter().map(|row| row.time.as_millis()).collect();
+    assert_eq!(times, [0, 500, 1000]);
+    assert_eq!(rows[0].primary.as_deref(), Some("first"));
+    assert_eq!(rows[0].secondary.as_deref(), Some("match"));
+    for row in rows {
+        let landed = deck.snapshot(row.time);
+        assert_eq!(row.primary, landed.primary);
+    }
+    assert_eq!(at(499).previous, None);
+    assert_eq!(at(500).previous, Some(Duration::ZERO));
+    assert_eq!(at(501).previous, Some(Duration::ZERO));
+    assert_eq!(at(0).next, Some(Duration::from_millis(500)));
+}
+
+#[test]
+fn an_ended_cue_before_zero_cannot_be_reached_from_a_gap_or_a_later_verse() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let words = "00:00:00,000 --> 00:00:00,500\nearly\n\n00:00:01,000 --> 00:00:01,500\nlater";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("srt", words).unwrap()
+    ));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-500))));
+    let at = |ms| deck.snapshot(Duration::from_millis(ms));
+    assert_eq!(at(0).primary, None);
+    assert_eq!(at(0).next, Some(Duration::from_millis(500)));
+    assert_eq!(at(1).previous, None);
+    assert_eq!(at(501).previous, None);
+    assert_eq!(at(1000).previous, Some(Duration::from_millis(500)));
+    let rows = at(100).song.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].time, Duration::from_millis(500));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
+    assert_eq!(deck.snapshot(Duration::from_millis(3000)).previous, None);
+    assert!(deck.snapshot(Duration::ZERO).song.unwrap().rows.is_empty());
+    assert!(deck.apply(action(&session, SubtitleAction::ResetDelay)));
+    let restored = deck.snapshot(Duration::ZERO);
+    assert_eq!(restored.primary.as_deref(), Some("early"));
+    assert_eq!(restored.song.unwrap().rows.len(), 2);
+}
+
+#[test]
+fn a_clipped_overlap_must_use_the_line_visible_at_zero_after_the_other_ends() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let lines = "WEBVTT\n\n00:00.000 --> 00:02.000\nlong\n\n00:00.200 --> 00:00.800\nshort\n\n00:02.100 --> 00:03.000\nlast";
+    assert!(add(
+        &session,
+        &mut deck,
+        Secondary,
+        SubtitleTrack::parse("vtt", lines).unwrap()
+    ));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
+    let now = deck.snapshot(Duration::from_millis(100));
+    assert_eq!(now.secondary.as_deref(), Some("long"));
+    assert_eq!(now.previous, None);
+    let rows = now.song.unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].active);
+    assert_eq!(rows[0].secondary.as_deref(), Some("long"));
+    assert_eq!(rows[0].time, Duration::ZERO);
+    assert_eq!(rows[1].time, Duration::from_millis(1100));
+    assert!(deck.apply(action(&session, SubtitleAction::Swap)));
+    assert_eq!(
+        deck.snapshot(Duration::from_millis(1100))
+            .primary
+            .as_deref(),
+        Some("last")
+    );
+}
+
+#[test]
+fn a_verse_hidden_at_zero_can_only_seek_to_its_actual_reappearance() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let lines = "00:00:00,000 --> 00:00:04,000\nlong\n\n00:00:00,200 --> 00:00:02,000\nshort\n\n00:00:04,500 --> 00:00:05,000\nlast";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("srt", lines).unwrap()
+    ));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
+    let at = |ms| deck.snapshot(Duration::from_millis(ms));
+    assert_eq!(at(0).primary.as_deref(), Some("short"));
+    let later = at(1250);
+    assert_eq!(later.primary.as_deref(), Some("long"));
+    assert_eq!(later.previous, Some(Duration::ZERO));
+    assert_eq!(later.next, Some(Duration::from_millis(3500)));
+    let rows = later.song.unwrap().rows;
+    let restored = rows.iter().find(|r| r.active).unwrap();
+    assert_eq!(restored.time, Duration::from_millis(1000));
+    assert_eq!(restored.primary.as_deref(), Some("long"));
+    for row in rows {
+        assert_eq!(row.primary, deck.snapshot(row.time).primary);
+    }
+}
+
+#[test]
+fn simultaneous_cues_keep_distinct_seek_targets_when_the_longer_one_returns() {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    let lines = "00:00:00,000 --> 00:00:04,000\nlong\n\n00:00:00,000 --> 00:00:02,000\nshort";
+    assert!(add(
+        &session,
+        &mut deck,
+        Primary,
+        SubtitleTrack::parse("srt", lines).unwrap()
+    ));
+    assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(200))));
+    let later = deck.snapshot(Duration::from_millis(2400));
+    assert_eq!(later.previous, Some(Duration::from_millis(200)));
+    let rows = later.song.unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].time, Duration::from_millis(200));
+    assert_eq!(rows[0].primary.as_deref(), Some("short"));
+    assert_eq!(rows[1].time, Duration::from_millis(2200));
+    assert_eq!(rows[1].primary.as_deref(), Some("long"));
+    assert!(rows[1].active);
+}

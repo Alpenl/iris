@@ -49,6 +49,11 @@ impl Panel {
             ),
             Button::Copy => ("marker-copy", a.label("复制", "Copy")),
             Button::Save => ("marker-save", a.label("另存为…", "Save as…")),
+            Button::Retry => ("marker-retry", a.label("追加原标记", "Add pending marker")),
+            Button::Discard => (
+                "marker-discard",
+                a.label("放弃本次标记", "Discard pending marker"),
+            ),
             Button::Close => ("marker-close", a.label("关闭", "Close")),
         }
     }
@@ -204,8 +209,33 @@ impl Desktop {
                     .child(label),
             );
         }
+        let draft;
         let status = if !panel.status.is_empty() {
             panel.status
+        } else if let Some(held) = &self.timeline.notes.draft {
+            let time = held.position();
+            let stamp = format!("{}.{:03}", time_label(time), time.subsec_millis());
+            let full = self
+                .timeline
+                .notes
+                .items
+                .as_ref()
+                .is_some_and(|items| items.items().len() >= iris_app::resume::Markers::LIMIT);
+            draft = if full {
+                format!(
+                    "{stamp} · {}",
+                    a.label(
+                        "标记数量已满，暂时无法追加。关闭保留本次操作。",
+                        "Marker limit reached. Close to keep this pending edit."
+                    )
+                )
+            } else {
+                format!("{stamp} · {}", a.label(
+                    "上方是最新标记。追加会保留同刻的每一枚。关闭面板后仍可重试，换片后清除。",
+                    "Latest markers above. Adding keeps every mark at this time. Close keeps this edit until you change media.",
+                ))
+            };
+            &draft
         } else if panel.selected.is_some() {
             a.label(
                 "↑ ↓ 逐枚选择，回车跳转。导出包含媒体摘要。",
@@ -244,11 +274,11 @@ impl Desktop {
                 div()
                     .id("marker-status")
                     .role(Role::Status)
-                    .aria_label(status)
+                    .aria_label(status.to_owned())
                     .py(px(6.))
                     .text_size(px(a.metrics().small))
                     .text_color(rgb(p.muted))
-                    .child(status),
+                    .child(status.to_owned()),
             )
             .child(actions);
         Some(

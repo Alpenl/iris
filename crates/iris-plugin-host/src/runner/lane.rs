@@ -7,7 +7,7 @@ use crate::wasm::{Executor, Ticker};
 use async_channel::{Receiver, Sender};
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread, spawn_thread_named};
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, atomic::Ordering},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -50,43 +50,31 @@ impl Lane {
         })
     }
 
-    pub(super) fn owns(&self, session: &Session) -> bool {
-        self.identity.belongs_to(session)
-            && !self.clock.worker.is_cancelled()
-            && !self.clock.sender.is_closed()
-    }
-
-    pub(super) fn check(&self, selected: &SelectedRelease) -> Result<(), ErrorCode> {
+    // A previous receipt can disappear while the owner validates its next
+    // action. Reserve under the timer's lock, without holding it across any
+    // session operations (revocation callbacks may close the lane).
+    pub(super) fn reserve(
+        &self,
+        session: &Session,
+        selected: &SelectedRelease,
+    ) -> Result<Option<Reservation>, ErrorCode> {
+        if !self.identity.belongs_to(session) {
+            return Ok(None);
+        }
+        let mut state = self.clock.lock();
+        if self.clock.worker.is_cancelled() || self.clock.sender.is_closed() {
+            return Ok(None);
+        }
         if !self.selected.same_selection(selected) {
             return Err(ErrorCode::StaleHandle);
         }
-        let mut state = self.clock.lock();
-        state.tickets.retain(|t| t.strong_count() != 0);
-        state.last = Instant::now();
-        if state.tickets.len() >= CAPACITY {
+        state.tickets.retain(outstanding);
+        if state.reserved || state.tickets.len() >= CAPACITY {
             return Err(ErrorCode::Backpressure);
         }
-        Ok(())
-    }
-
-    pub(super) fn push(&self, job: Job) -> Result<(), ErrorCode> {
-        let mut state = self.clock.lock();
-        if !job.ticket.worker.same_token(&self.clock.worker) {
-            return Err(ErrorCode::StaleHandle);
-        }
-        let ticket = Arc::downgrade(&job.ticket);
-        if let Err(error) = self.clock.sender.try_send(job) {
-            drop(state);
-            return Err(if error.is_full() {
-                ErrorCode::Backpressure
-            } else {
-                ErrorCode::Cancelled
-            });
-        }
-        state.tickets.push(ticket);
+        state.reserved = true;
         state.last = Instant::now();
-        self.clock.wake.notify_one();
-        Ok(())
+        Ok(Some(Reservation(self.clock.clone())))
     }
 
     pub(super) fn finished(&self) -> bool {
@@ -105,6 +93,41 @@ impl Lane {
     }
 }
 
+pub(super) struct Reservation(Arc<Clock>);
+
+impl Reservation {
+    pub(super) fn push(self, job: Job) -> Result<(), ErrorCode> {
+        let mut state = self.0.lock();
+        if !job.ticket.worker.same_token(&self.0.worker) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let ticket = Arc::downgrade(&job.ticket);
+        let one_shot = matches!(
+            job.action,
+            Action::Viewer(..) | Action::Command(Mode::ComparePhotos { .. })
+        );
+        if let Err(error) = self.0.sender.try_send(job) {
+            drop(state);
+            return Err(if error.is_full() {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::Cancelled
+            });
+        }
+        state.tickets.push(ticket);
+        state.one_shot = one_shot;
+        state.last = Instant::now();
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.lock().reserved = false;
+        self.0.wake.notify_one();
+    }
+}
+
 struct Clock {
     sender: Sender<Job>,
     worker: CancelToken,
@@ -115,7 +138,17 @@ struct Clock {
 struct State {
     tickets: Vec<Weak<Ticket>>,
     active: Option<(Arc<Ticket>, Ticker)>,
+    reserved: bool,
+    one_shot: bool,
     last: Instant,
+}
+
+// A live unconsumed receipt still counts. Expiry alone cannot remove the
+// ticket: the timer must also reach the operation and its linked readers.
+fn outstanding(weak: &Weak<Ticket>) -> bool {
+    weak.upgrade().is_some_and(|ticket| {
+        !ticket.returned.load(Ordering::Acquire) || !ticket.cancel.is_cancelled()
+    })
 }
 
 impl Clock {
@@ -127,6 +160,8 @@ impl Clock {
             state: Mutex::new(State {
                 tickets: Vec::new(),
                 active: None,
+                reserved: false,
+                one_shot: false,
                 last: Instant::now(),
             }),
             wake: Condvar::new(),
@@ -153,19 +188,13 @@ impl Clock {
         }));
         loop {
             let mut state = self.lock();
-            state.tickets.retain(|t| {
-                t.upgrade().is_some_and(|ticket| {
-                    !ticket.deadline.is_expired()
-                        || ticket
-                            .send
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .is_some()
-                })
-            });
-            let idle = state.tickets.is_empty() && state.active.is_none();
+            state.tickets.retain(outstanding);
+            let idle = !state.reserved && state.tickets.is_empty() && state.active.is_none();
             let left = IDLE.saturating_sub(state.last.elapsed());
-            if self.worker.is_cancelled() || (idle && left.is_zero()) {
+            // A displayed viewer page and a mounted comparison retain the
+            // user's session, but neither retains a guest. Return the two
+            // threads once the last receipt has been consumed or discarded.
+            if self.worker.is_cancelled() || (idle && (state.one_shot || left.is_zero())) {
                 self.sender.close();
             }
             if self.sender.is_closed() {
@@ -222,7 +251,10 @@ impl Clock {
                 state.last = Instant::now();
             }
             match result {
-                Ok(reply) => ticket.respond(reply),
+                Ok(reply) => {
+                    ticket.respond(reply);
+                    ticket.returned.store(true, Ordering::Release);
+                }
                 Err(_) => {
                     ticket.fault(ErrorCode::Internal);
                     self.close();
@@ -311,6 +343,7 @@ mod tests {
             deadline: Deadline::after(Duration::from_millis(20)),
             worker: worker.clone(),
             cancel: CancelToken::new(),
+            returned: false.into(),
             send: Mutex::new(Some(send)),
         });
         clock.lock().tickets.push(Arc::downgrade(&ticket));
@@ -328,6 +361,35 @@ mod tests {
         handle.join().unwrap();
         assert!(notified.is_ok());
         assert!(matches!(result.try_recv(), Ok(Err(ErrorCode::Timeout))));
+        assert!(!worker.is_cancelled());
+    }
+
+    #[test]
+    fn expiry_reaches_a_buffered_receipts_reader_even_if_the_consumer_never_polls() {
+        let worker = CancelToken::new();
+        let (clock, _receiver) = Clock::new(worker.clone());
+        let ticket = Arc::new(Ticket {
+            deadline: Deadline::at(Instant::now()),
+            worker: worker.clone(),
+            cancel: worker.child().unwrap(),
+            returned: true.into(),
+            send: Mutex::new(None),
+        });
+        let io = ticket.cancel.child().unwrap();
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        let _registration = io
+            .register_callback(Arc::new(move || {
+                let _ = done.try_send(());
+            }))
+            .unwrap();
+        clock.lock().tickets.push(Arc::downgrade(&ticket));
+        let timer = clock.clone();
+        let handle = spawn_thread(ThreadRole::WasmEpochTimer, move || timer.watch()).unwrap();
+        let expired = wait.recv_timeout(Duration::from_secs(3));
+        clock.close();
+        handle.join().unwrap();
+        assert!(expired.is_ok());
+        assert!(io.is_cancelled());
         assert!(!worker.is_cancelled());
     }
 

@@ -38,7 +38,7 @@ impl Picker {
             .is_some_and(|active| active.page.is_some())
     }
 
-    pub(super) fn mount(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Desktop>) {
+    fn actions(&self) -> Vec<Action> {
         let mut actions = vec![Action::Back];
         if let Some(active) = &self.active {
             if let Some(page) = active.page.as_ref()
@@ -67,8 +67,31 @@ impl Picker {
                 actions.push(Action::Open);
             }
         }
+        actions
+    }
+
+    // Completing an optional bookmark lookup is not page navigation.
+    // Preserve the document, scroll offset and existing button focus.
+    pub(super) fn refresh_reading(&mut self, cx: &mut Context<Desktop>) {
+        let controls = self
+            .actions()
+            .into_iter()
+            .map(|action| {
+                let focus = self
+                    .controls
+                    .iter()
+                    .find(|(prior, _)| *prior == action)
+                    .map_or_else(|| cx.focus_handle(), |(_, focus)| focus.clone());
+                (action, focus)
+            })
+            .collect();
+        self.controls = Rc::new(controls);
+        cx.notify();
+    }
+
+    pub(super) fn mount(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Desktop>) {
         self.controls = Rc::new(
-            actions
+            self.actions()
                 .into_iter()
                 .map(|action| (action, cx.focus_handle()))
                 .collect(),

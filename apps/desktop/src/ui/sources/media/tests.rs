@@ -173,6 +173,58 @@ fn no_oversize_request_or_persistent_input_on_withdrawal_redirect_or_malformed_m
 }
 
 #[test]
+fn failed_playback_retries_only_the_current_selection_and_retires_a_changed_version() {
+    let (scope, root) = scratch();
+    let count = || fs::read_dir(scope.temporary_root()).unwrap().count();
+    let initial = count();
+    let bytes = pcm();
+    let (server, mut session, _, first) = selected(bytes.len() as u64);
+    let selection = session.selection_key(0);
+    let mut row = Some(0);
+    let (range, wire) = response(&bytes);
+    let play = |grant, data: &[u8]| {
+        exchange_bytes(
+            &server,
+            &range,
+            data,
+            || {},
+            || prepare(root.clone(), grant),
+        )
+    };
+    let retry = |session: &mut Session| {
+        let file = session.open(0).unwrap();
+        file.source
+            .grant(ReadPurpose::Open, 0..file.size, file.expires)
+            .unwrap()
+    };
+    let failed = play(
+        first,
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(failed.err(), Some(Failure::Read(ReadError::Transport)));
+    assert_eq!(count(), initial);
+    assert!(selection.current(Some(&session), row));
+    let input = play(retry(&mut session), &wire).unwrap();
+    assert_eq!(fs::read(&input.path).unwrap(), bytes);
+    drop(input);
+    assert_eq!(count(), initial);
+    let changed = play(
+        retry(&mut session),
+        b"HTTP/1.1 412 Changed\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(changed.err(), Some(Failure::Read(ReadError::Changed)));
+    assert_eq!(count(), initial);
+    assert!(selection.invalidate(&mut session, &mut row));
+    assert_eq!(row, None);
+    assert!(!offered(&session, 0));
+    local(&server, || {
+        assert!(session.open(0).is_err());
+        assert!(session.select(0).is_err());
+    });
+    scope.finish().unwrap();
+}
+
+#[test]
 fn a_download_preview_partial_grant_or_cacheable_reader_is_never_a_playback_input() {
     let (scope, root) = scratch();
     let bytes = pcm();

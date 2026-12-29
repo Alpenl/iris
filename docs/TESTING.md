@@ -208,6 +208,7 @@ python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordina
 python3 -B scripts/probe_profile_maintenance.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_forward_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_workspace_uia.py --ordinary-bin "$ordinary"
+python3 -B tests/probes/media_pressure/run.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_photo_marks_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_windows_uia.py --bin "$dev" --local-accessibility
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-x11
@@ -224,7 +225,9 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 
 - 每个宿主仅运行对应会话。macOS 核对硬件与软件路径、故障注入、照片及双窗。Windows 核对媒体键盘导航、命令与插件面板、隐私隔离、自动续播、图集失效控件和跨窗反馈。Linux 在两次独立的 Xvfb 与 D-Bus 会话中分别直连 X11 和启动 Weston。在真实 Wayland 会话中去掉 `--weston`。分别记录退出、后端、输入及焦点，自动化不能替代真人读屏。
 - Windows 普通构建在可见交互桌面运行 `probe_forward_uia.py`。用临时资料与三段合成片检查第二进程转发一次、原窗与新窗的播放进度、隐私窗独立及退出后的资料锁释放。检查无文件和验证命令不能转发。仅核对界面与时钟，不证明实际合成输出、物理媒体键或系统文件关联。
-- Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设，另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、旧控件失效和播放进度。来源和参考窗只检查入口，跳过系统文件选择器。
+- [视频与大图组合试跑](../tests/probes/media_pressure/run.py)只在空闲、无遮挡的 Windows 交互桌面运行。普通程序在独立临时资料中播放 90 秒红蓝交替无声片，三次转发打开 4096×3072 图片。每轮连续缩放 16 次，核对原窗时钟、比例读数和 100%、200% 时同一取样点的实际颜色。关闭图片窗后，系统仍可能短暂合成已关闭图片的红色或蓝色中心条带。先在原窗横向 35%、50%、65% 三点确认同为红色或同为蓝色，才开始连续复查颜色切换、进度和进程资源。其间出现混色立即失败。`sample_ms[17] - sample_ms[16]` 保留最后一次缩放读回至原窗三点确认及状态采样的完整耗时。最后验证资料锁释放。只读取已核实前台目标窗口内未被遮挡的合成色点，期间不要切换窗口。
+- JSON 中 `zoom_ack_ms` 记录发出动作到 UIA 报告比例的时间。`observed_peak` 是各轮缩放采样最大值，`idle` 是至少 1.6 秒恢复观察后的线程、句柄、工作集和私有内存。`rising_after_idle` 指连续三轮递增的项目，需按[性能判定](PERFORMANCE.md)复测。此命令无法证明声音、丢帧、内部积压、任务取消、调度优先级和纹理释放。离线反例用 `python3 -B tests/probes/media_pressure/test_run.py`。
+- Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设。用 Tab 聚焦主题，分别用回车和辅助功能从跟随本窗切到石墨、OLED。另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、名称、旧控件失效和播放进度。配色及恢复后的画面另做目视复核。来源和参考窗只检查入口，跳过系统文件选择器。
 - Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。只用自启进程的目录选择器将两张合成静图加入临时普通资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。未覆盖旧笔记导入和附件导出。
 - Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
 - Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。

@@ -121,6 +121,55 @@ fn terminal_projects_localized_controls_and_script_declarations_without_executin
 }
 
 #[test]
+fn a_portable_workbench_keeps_its_labels_and_focus_without_a_seek_preset_or_source() {
+    let p = Project::new();
+    let source = p.report(&["dev", "board"], 0);
+    assert!(
+        source["preview"]
+            .get("sample_seek_target_seconds")
+            .is_none()
+    );
+    let packed = p.report(&["pack", "--out", "out", "board"], 0);
+    let archive = "desk.irisplugin";
+    let digest = packed["sha256"].as_str().unwrap();
+    fs::rename(
+        p.0.join("out").join(packed["archive"].as_str().unwrap()),
+        p.0.join(archive),
+    )
+    .unwrap();
+    for dir in ["board", "out"] {
+        fs::remove_dir_all(p.0.join(dir)).unwrap();
+    }
+    let original = fs::read(p.0.join(archive)).unwrap();
+    let selected = p.report(&["check", "--sha256", digest, archive], 0);
+    let result = p.report(&["preview", "--sha256", digest, archive], 0);
+    assert_eq!(result["preview"], source["preview"]);
+    assert_eq!(result["preview"]["focus"], "play");
+    assert_eq!(result["archive"], selected);
+    assert_eq!(result["archive"]["digest_matched"], true);
+    assert_eq!(result["archive"]["verification"], "UNVERIFIED");
+    assert_eq!(result["archive"]["publishable"], false);
+    assert_eq!(result["archive"]["signed"], false);
+    assert_eq!(result["runtime_executed"], false);
+    assert_eq!(result["grants"], json!([]));
+    let plain = p.run(&["dev", "--plain", "--sha256", digest, archive], 0);
+    assert!(plain.contains(digest) && plain.contains("UNVERIFIED"));
+    assert!(plain.contains("> [button] Play") && plain.contains("[text] 180 s"));
+    p.run(&["preview", archive], 2);
+    p.run(&["dev", "--watch", "1", "--sha256", digest, archive], 2);
+    let wrong = "0".repeat(64);
+    let denied = p.report(&["preview", "--sha256", &wrong, archive], 1);
+    assert_eq!(denied["diagnostics"][0]["field"], "sha256");
+    assert!(denied["archive"].is_null() && denied["preview"].is_null());
+    assert!(
+        !p.run(&["preview", "--plain", "--sha256", &wrong, archive], 1)
+            .contains("Play")
+    );
+    assert_eq!(fs::read(p.0.join(archive)).unwrap(), original);
+    assert_eq!(fs::read_dir(&p.0).unwrap().count(), 1);
+}
+
+#[test]
 fn sdk_replay_uses_the_real_landing_and_refuses_a_requested_instead_of_settled_position() {
     let p = Project::new();
     p.reference();

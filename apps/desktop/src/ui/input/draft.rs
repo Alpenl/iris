@@ -131,9 +131,12 @@ impl Draft {
                 },
             ),
             Purpose::Source => (240, "请使用单行目录地址，最多 240 字节"),
-            Purpose::Feedback | Purpose::Study | Purpose::NoteEdit { .. } => (
+            Purpose::Feedback { .. } | Purpose::Study | Purpose::NoteEdit { .. } => (
                 4 * FeedbackPreview::MAX_CHARS,
-                if matches!(self.purpose, Purpose::NoteEdit { english: true }) {
+                if matches!(
+                    self.purpose,
+                    Purpose::Feedback { english: true } | Purpose::NoteEdit { english: true }
+                ) {
                     "Enter a single line of up to 4,000 characters."
                 } else {
                     "请使用单行文字，最多 4,000 字"
@@ -155,7 +158,7 @@ impl Draft {
         }
         if matches!(
             self.purpose,
-            Purpose::Feedback
+            Purpose::Feedback { .. }
                 | Purpose::Study
                 | Purpose::NoteEdit { .. }
                 | Purpose::FeedDraft { .. }
@@ -172,7 +175,9 @@ impl Draft {
                 self.error = Some(
                     if matches!(
                         self.purpose,
-                        Purpose::NoteEdit { english: true } | Purpose::FeedDraft { english: true }
+                        Purpose::Feedback { english: true }
+                            | Purpose::NoteEdit { english: true }
+                            | Purpose::FeedDraft { english: true }
                     ) {
                         "A combined character is too long. Simplify it and try again."
                     } else {
@@ -319,9 +324,40 @@ mod tests {
     }
 
     #[test]
+    fn english_feedback_keeps_the_mark_and_selection_when_validation_fails() {
+        let mut draft = Draft {
+            purpose: Purpose::Feedback { english: true },
+            ..Draft::default()
+        };
+        draft.edit(None, "预览 ⭐", true, Some(1..2));
+        let mark = draft.mark.clone();
+        let selection = draft.selection();
+        for (invalid, expected) in [
+            (
+                "x".repeat(4001),
+                "Enter a single line of up to 4,000 characters.",
+            ),
+            (
+                "new\nline".into(),
+                "Enter a single line of up to 4,000 characters.",
+            ),
+            (
+                format!("e{}", "\u{301}".repeat(128)),
+                "A combined character is too long. Simplify it and try again.",
+            ),
+        ] {
+            draft.edit(None, &invalid, false, None);
+            assert_eq!(draft.error, Some(expected));
+            assert_eq!(draft.mark, mark);
+            assert_eq!(draft.selection(), selection);
+            assert_eq!(draft.text, "预览 ⭐");
+        }
+    }
+
+    #[test]
     fn feedback_limits_whole_characters_and_keeps_the_previous_selection_on_failure() {
         let mut draft = Draft {
-            purpose: Purpose::Feedback,
+            purpose: Purpose::Feedback { english: false },
             ..Draft::default()
         };
         let full = "星".repeat(4_000);

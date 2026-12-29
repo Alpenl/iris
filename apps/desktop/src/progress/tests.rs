@@ -239,6 +239,48 @@ fn new_window_rewatch_revokes_an_old_snapshot_even_if_old_close_runs_last() {
 }
 
 #[test]
+fn delayed_seek_receipt_from_an_old_window_cannot_undo_a_confirmed_rewatch() {
+    let root = TempDir::new().unwrap();
+    block_on(async {
+        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
+            .await
+            .unwrap();
+        let mut history = History::new(worker.client());
+        let (mut a, ta, mut old) = open(&mut history).await;
+        let (mut b, tb, mut live) = open(&mut history).await;
+        a.observe(ta.load, clock(500));
+        b.observe(tb.load, clock(300));
+        let first = a.command(Action::Seek(Duration::from_secs(770))).unwrap();
+        old.submitted(&a, ta, first, Some(Control::Seek));
+        let second = b.command(Action::Seek(Duration::from_secs(12))).unwrap();
+        live.submitted(&b, tb, second, Some(Control::Seek));
+        b.observe(tb.load, clock(12));
+        live.receipt(&b, tb, second, true);
+        assert!(
+            finish(live.observe(&mut b, tb, Activity::Playback, Instant::now(), |_| panic!()))
+                .await
+        );
+        a.observe(ta.load, clock(770));
+        old.receipt(&a, ta, first, true);
+        assert!(
+            old.observe(&mut a, ta, Activity::Playback, Instant::now(), |_| panic!())
+                .is_none()
+        );
+        assert!(old.finish(&a, ta).is_none());
+        assert!(live.finish(&b, tb).is_none());
+        drop(history);
+        let mut fresh = History::new(worker.client());
+        let (p, t, reopened) = open(&mut fresh).await;
+        assert_eq!(
+            reopened.progress(&p, t).unwrap().position,
+            Duration::from_secs(12)
+        );
+        drop(fresh);
+        worker.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn disabled_stale_or_replaced_sessions_cannot_publish_a_prepared_save() {
     let root = TempDir::new().unwrap();
     block_on(async {
@@ -520,5 +562,95 @@ fn actual_sqlite_reopen_resumes_the_confirmed_pause_and_excludes_gaps() {
         drop(track);
         drop(reopened);
         next.shutdown().unwrap();
+    });
+}
+
+/// Independent snapshots simulate a writer whose order cannot be reconstructed.
+/// Normal peers share one History, as tested by the late-close scenario above.
+#[test]
+fn unordered_positions_survive_reopen_and_only_an_acknowledged_choice_resolves_them() {
+    let root = TempDir::new().unwrap();
+    block_on(async {
+        let worker = ProfileWorker::start(root.path().into(), ProfileMode::Normal)
+            .await
+            .unwrap();
+        let client = worker.client();
+        let mut history = History::new(client.clone());
+        let mut independent = History::new(client.clone());
+        let (mut a, ta, mut left) = open(&mut history).await;
+        let (mut b, tb, mut right) = open(&mut independent).await;
+        for (p, t, track, at) in [(&mut a, ta, &mut left, 700), (&mut b, tb, &mut right, 12)] {
+            p.observe(t.load, clock(at));
+            let command = p.command(Action::Seek(Duration::from_secs(at))).unwrap();
+            track.submitted(p, t, command, Some(Control::Seek));
+            track.receipt(p, t, command, true);
+            assert!(
+                finish(track.observe(p, t, Activity::Playback, Instant::now(), |_| panic!())).await
+            );
+        }
+        assert!(right.progress(&b, tb).is_none());
+        let mut reopened = History::new(client.clone());
+        let (mut p, t, mut track) = open(&mut reopened).await;
+        p.observe(t.load, clock(1));
+        assert!(
+            track
+                .observe(&mut p, t, Activity::Playback, Instant::now(), |_| panic!(
+                    "ambiguous progress cannot auto-seek"
+                ))
+                .is_none()
+        );
+        let offers = track.resume_choices(&p, t);
+        assert_eq!(offers.len(), 2);
+        let selected = offers
+            .into_iter()
+            .find(|offer| offer.position() == Duration::from_secs(12))
+            .unwrap();
+        let stale = track.review_choice(&p, t, selected).unwrap();
+        assert!(track.review_choice(&p, ta, selected).is_none());
+        p.observe(
+            t.load,
+            State {
+                duration: Some(Duration::from_secs(900)),
+                ..clock(1)
+            },
+        );
+        assert!(track.resume_choices(&p, t).is_empty());
+        assert!(track.review_choice(&p, t, selected).is_none());
+        p.observe(t.load, clock(1));
+
+        for applied in [false, true] {
+            let review = track.review_choice(&p, t, selected).unwrap();
+            let command = p.command(Action::Seek(selected.position())).unwrap();
+            track.submitted(&p, t, command, Some(Control::Seek));
+            assert!(track.bind_resolution(&p, t, review));
+            assert!(track.resume_choices(&p, t).is_empty());
+            assert!(track.progress(&p, t).is_none());
+            track.receipt(&p, t, command, applied);
+            if applied {
+                p.observe(t.load, clock(13));
+            }
+            assert_eq!(
+                finish(track.observe(&mut p, t, Activity::Playback, Instant::now(), |_| panic!()))
+                    .await,
+                applied
+            );
+            if !applied {
+                assert_eq!(track.resume_choices(&p, t).len(), 2);
+            }
+        }
+        assert_eq!(
+            track.progress(&p, t).unwrap().position,
+            Duration::from_secs(13)
+        );
+        assert!(track.resume_choices(&p, t).is_empty());
+        assert!(!track.accepts_resolution(&p, t, &stale));
+
+        let mut fresh = History::new(client);
+        let (p, t, read) = open(&mut fresh).await;
+        assert_eq!(
+            read.progress(&p, t).unwrap().position,
+            Duration::from_secs(13)
+        );
+        worker.shutdown().unwrap();
     });
 }

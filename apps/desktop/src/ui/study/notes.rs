@@ -15,8 +15,9 @@ use super::{
 use crate::ui::kit::Appearance;
 use export::{Destination, destination};
 use gpui::{AppContext, ScrollHandle};
+pub(super) use source::Citation;
 use source::{Edit, History, Key, Reply, Request, Selection};
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -34,6 +35,13 @@ enum Action {
     New,
     Media,
     Append,
+    Links,
+    PreviousLink,
+    NextLink,
+    Jump,
+    Quote,
+    Undo,
+    ConfirmUndo,
     Lines,
     PreviousLine,
     NextLine,
@@ -51,6 +59,8 @@ enum Page {
     Interrupted,
     Search,
     Lines(usize),
+    Links(usize),
+    Undo,
     Edit(Edit),
     Picking(Selection),
     Confirm(Selection),
@@ -106,6 +116,20 @@ impl Notes {
         Some(self.history.document.as_ref()?.selection)
     }
 
+    fn link_available(&self, index: usize) -> bool {
+        let Some(doc) = self.history.document.as_ref() else {
+            return false;
+        };
+        let Some((_, link)) = doc.links.get(index) else {
+            return false;
+        };
+        self.media.is_some_and(|t| match &doc.target {
+            super::NoteTarget::Media(key) => *key == t.media,
+            super::NoteTarget::General => link.media.is_some(),
+            super::NoteTarget::Unmatched(_) => false,
+        })
+    }
+
     fn actions(&self) -> Vec<Action> {
         use Action::*;
         if self.pending.is_some() {
@@ -120,6 +144,28 @@ impl Notes {
             Page::Edit(_) if self.conflict => vec![Back, SaveCopy, Copy, Save],
             Page::Edit(_) => vec![Back, Save, Copy],
             Page::Lines(_) => vec![Back, PreviousLine, NextLine, Change],
+            Page::Links(index) => {
+                let mut actions = vec![Back];
+                if self
+                    .history
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| d.links.len() > 1)
+                {
+                    actions.extend([PreviousLink, NextLink]);
+                }
+                if self.link_available(index) {
+                    actions.push(Jump);
+                    if self
+                        .selection()
+                        .is_some_and(|s| matches!(s.key, Key::Saved(_)))
+                    {
+                        actions.push(Quote);
+                    }
+                }
+                actions
+            }
+            Page::Undo => vec![Back, ConfirmUndo],
             Page::Confirm(_) => vec![Back, Confirm],
             Page::Picking(_) | Page::Issues => vec![Back],
             Page::Browse => {
@@ -132,6 +178,18 @@ impl Notes {
                 }
                 if let Some(doc) = &self.history.document {
                     actions.push(Append);
+                    if !doc.links.is_empty() {
+                        actions.push(Links);
+                    }
+                    if self
+                        .history
+                        .undo
+                        .as_ref()
+                        .and_then(|u| u.added(doc))
+                        .is_some()
+                    {
+                        actions.push(Undo);
+                    }
                     if !doc.body().is_empty() {
                         actions.push(Lines);
                     }
@@ -157,7 +215,7 @@ impl Notes {
         } else if self.preview()
             && matches!(
                 self.page,
-                Page::Browse | Page::Interrupted | Page::Issues | Page::Lines(_)
+                Page::Browse | Page::Interrupted | Page::Issues | Page::Lines(_) | Page::Links(_)
             )
         {
             self.document.clone()
@@ -177,7 +235,7 @@ impl Notes {
         if let Some(token) = self.pending.take() {
             token.cancel();
         }
-        if matches!(self.page, Page::Picking(_) | Page::Confirm(_)) {
+        if matches!(self.page, Page::Picking(_) | Page::Confirm(_) | Page::Undo) {
             self.page = Page::Browse;
         }
         self.destination = None;
@@ -189,7 +247,7 @@ impl Notes {
         if matches!(self.page, Page::Picking(_)) {
             return;
         }
-        if self.pending.is_some() || self.destination.is_some() {
+        if self.pending.is_some() || self.destination.is_some() || self.page == Page::Undo {
             self.stop();
             self.status = self
                 .appearance
@@ -212,7 +270,17 @@ impl Notes {
             return;
         }
         self.media = current;
-        if matches!(self.page, Page::Edit(Edit::New(Some(_)))) {
+        if matches!(self.page, Page::Links(_)) {
+            self.stop();
+            self.page = Page::Browse;
+            self.status = self
+                .appearance
+                .label(
+                    "媒体已更换，请重新选择时间链接。",
+                    "Media changed. Select a time link again.",
+                )
+                .into();
+        } else if matches!(self.page, Page::Edit(Edit::New(Some(_)) | Edit::Quote(_))) {
             self.stop();
             self.status = self
                 .appearance
@@ -278,6 +346,7 @@ impl Notes {
             (Err(DbError::Conflict), Page::Edit(Edit::Line(to, _) | Edit::Append(to)))
                 if matches!(to.key, Key::Saved(_)) && Some(to) == self.selection()
         );
+        let mut next_page = Page::Browse;
         let status = match reply {
             Ok(Reply::Loaded(history)) => {
                 self.history = history;
@@ -293,27 +362,70 @@ impl Notes {
                 }
             }
             Ok(Reply::Selected(at, doc)) => {
+                self.history.undo = None;
                 self.history.at = at;
                 self.history.document = Some(doc);
                 ""
             }
+            Ok(Reply::Returned(history, index)) => {
+                self.history = history;
+                if let Some(index) = index {
+                    next_page = Page::Links(index);
+                    a.label(
+                        "已回到上次查看的时间链接。",
+                        "Returned to the last time link.",
+                    )
+                } else {
+                    a.label(
+                        "原笔记已更改，已重新打开历史。",
+                        "The note changed. History was refreshed.",
+                    )
+                }
+            }
+            Ok(Reply::Seek(..)) => a.label(
+                "播放目标已更换，未跳转。",
+                "The playback target changed. No seek was sent.",
+            ),
             Ok(Reply::Saved(doc)) => {
-                let copy = doc.copy;
+                let new_copy = doc.copy
+                    && self
+                        .selection()
+                        .is_none_or(|old| old.key != doc.selection.key);
                 let annotated = self.excerpt.take().is_some();
-                self.history = History {
-                    rows: vec![doc.selection.key],
-                    document: Some(doc),
-                    ..History::default()
+                let edit = if let Page::Edit(edit) = self.page {
+                    next_page = match edit {
+                        Edit::Line(_, i) => lines::count(doc.body())
+                            .checked_sub(1)
+                            .map_or(Page::Browse, |last| Page::Lines(i.min(last))),
+                        Edit::Quote(link) if link.index < doc.links.len() => {
+                            Page::Links(link.index)
+                        }
+                        _ => Page::Browse,
+                    };
+                    Some(edit)
+                } else {
+                    None
                 };
-                if annotated {
+                self.history.remember(doc, edit);
+                if self.page == Page::Undo {
+                    a.label(
+                        "已撤销这次追加，保留此前内容。",
+                        "Append undone. Earlier text was kept.",
+                    )
+                } else if annotated {
                     a.label(
                         "批注已保存。选择导出 ZIP 可取得原文摘录和批注。",
                         "Annotation saved. Choose Export ZIP for the excerpt and your annotation.",
                     )
-                } else if copy {
+                } else if new_copy {
                     a.label(
                         "已保存为冲突副本，保留原作。",
                         "Saved a conflict copy. The original is safe.",
+                    )
+                } else if matches!(edit, Some(Edit::Quote(_))) {
+                    a.label(
+                        "已在笔记末尾追加带时间链接的批注。",
+                        "Appended your annotation with a time link.",
                     )
                 } else {
                     a.label(
@@ -339,9 +451,16 @@ impl Notes {
                 let exporting = matches!(self.page, Page::Confirm(_));
                 if exporting {
                     self.page = Page::Browse;
+                } else if self.page == Page::Undo {
+                    self.history.undo = None;
+                    self.page = Page::Browse;
                 }
                 let error = match e {
                     DbError::Stale | DbError::Conflict | DbError::Invalid if exporting => export::failure(a, e),
+                    DbError::Stale if matches!(self.page, Page::Links(_) | Page::Edit(Edit::Quote(_))) => a.label(
+                        "时间超出范围，或媒体与链接不匹配。请核对原件。",
+                        "Time out of range or media mismatch. Check the original file.",
+                    ),
                     DbError::Conflict if self.conflict => a.label(
                         "作品已有更新或草稿。可将打开时的修订和本次编辑另存为副本，原作和已有草稿都会保留。",
                         "The note changed or has a draft. Save the version you opened with your edits as a copy to keep the original and existing drafts.",
@@ -355,7 +474,7 @@ impl Notes {
                 return;
             }
         };
-        self.page = Page::Browse;
+        self.page = next_page;
         self.document = cx.focus_handle();
         self.scroll = ScrollHandle::new();
         self.show(status, window, cx);
@@ -363,6 +482,21 @@ impl Notes {
 }
 
 impl Desktop {
+    fn note_cut(&self) -> Option<(super::Target, Duration)> {
+        let target = self.current_progress()?;
+        let duration = self.player.state().duration?;
+        (!self.choosing
+            && !self.reference_mode().preview()
+            && self.source_playback.is_none()
+            && matches!(
+                self.shortcut_content(),
+                iris_app::shortcuts::Content::Video | iris_app::shortcuts::Content::Audio
+            )
+            && self.command_owner() == Some(target.load)
+            && !duration.is_zero())
+        .then_some((target, duration))
+    }
+
     fn notes_owner(&self) -> Option<(u64, u64)> {
         if self.mode != crate::startup::Mode::Normal
             || self.player.phase() == iris_app::Phase::Closed
@@ -381,7 +515,11 @@ impl Desktop {
             return;
         };
         self.mount_notes(owner, window, cx);
-        self.submit_notes(Request::List(String::new()), window, cx);
+        let request = match self.study.note_return.take() {
+            Some(link) if self.note_cut() == Some(link.cut) => Request::Return(link),
+            _ => Request::List(String::new()),
+        };
+        self.submit_notes(request, window, cx);
     }
 
     /// The viewer has explicitly handed the selected passage to this
@@ -492,15 +630,21 @@ impl Desktop {
             return;
         };
         let media = self.current_progress();
+        let cut = self.note_cut();
         let Some(d) = self.study.notes.as_mut() else {
             return;
         };
         if owner != d.owner || d.pending.is_some() || !foreground(window) {
             return;
         }
-        if let Request::Write(Edit::New(Some(target)), _) = &request
-            && media != Some(*target)
-        {
+        let changed = match &request {
+            Request::Write(Edit::New(Some(target)), _) => media != Some(*target),
+            Request::Write(Edit::Quote(link), _) | Request::Seek(link) => {
+                cut != Some(link.cut) || d.selection() != Some(link.selection)
+            }
+            _ => false,
+        };
+        if changed {
             d.show(
                 self.appearance.label(
                     "当前媒体已改变，请重新选择。",
@@ -516,6 +660,7 @@ impl Desktop {
         };
         let token = CancelToken::new();
         let worker = token.clone();
+        let returning = matches!(request, Request::Return(_));
         let Ok(job) = profile.submit(move |db| source::run(db, owner, &worker, request)) else {
             if matches!(d.page, Page::Confirm(_)) {
                 d.page = Page::Browse;
@@ -536,13 +681,32 @@ impl Desktop {
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {
-            let reply = job.recv().await.unwrap_or(Err(DbError::Storage));
+            let mut reply = job.recv().await.unwrap_or(Err(DbError::Storage));
             let _ = weak.update_in(cx, |view, window, cx| {
+                let now = view.note_cut();
                 let Some(dialog) = view.notes_pending(&token) else {
                     return;
                 };
                 if !foreground(window) {
                     dialog.pause(window, cx);
+                    return;
+                }
+                if returning && cut != now {
+                    reply = Err(DbError::Stale);
+                }
+                if let Ok(Reply::Seek(link, position)) = &reply
+                    && let Page::Links(index) = dialog.page
+                    && dialog
+                        .selection()
+                        .is_some_and(|s| link.current(now, s, index))
+                    && *position <= link.cut.1
+                {
+                    let prior = dialog.prior.upgrade();
+                    view.study.notes = None;
+                    window.focus(&prior.unwrap_or_else(|| view.focus.clone()), cx);
+                    view.study.note_return = Some(*link);
+                    view.perform(iris_app::Action::Seek(*position), cx);
+                    cx.notify();
                     return;
                 }
                 dialog.finish(reply, window, cx);

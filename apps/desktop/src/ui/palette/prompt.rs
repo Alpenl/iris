@@ -25,7 +25,9 @@ pub(super) enum Intent {
     },
     Review(Preview),
     FolderSkip(crate::ui::skip::Review),
+    Resume(crate::progress::Resolution),
     Transfer(Transfer),
+    Maintenance,
 }
 
 pub(super) struct Prompt {
@@ -89,8 +91,11 @@ impl Desktop {
             focus,
             cancel: cx.focus_handle(),
             source,
-            apply: matches!(intent, Intent::Review(_) | Intent::FolderSkip(_))
-                .then(|| cx.focus_handle()),
+            apply: matches!(
+                intent,
+                Intent::Review(_) | Intent::FolderSkip(_) | Intent::Resume(_)
+            )
+            .then(|| cx.focus_handle()),
             intent,
             scroll: ScrollHandle::new(),
         });
@@ -120,6 +125,9 @@ impl Desktop {
         };
         let change = match (item, panel.page) {
             (Item::Scheme(scheme), Page::Schemes) => Ok(self.keymap.switch(scheme)),
+            (Item::AssignGesture(action), Page::Gesture(scope, gesture)) => {
+                self.keymap.edit_gesture(scope, gesture, action)
+            }
             (Item::Record { add }, Page::Editor(scope, command)) => {
                 return self.present_prompt(
                     self.appearance.label("录制快捷键", "Record shortcut"),
@@ -171,6 +179,12 @@ impl Desktop {
             return;
         };
         let commit = prompt.apply.as_ref() == Some(origin);
+        if commit
+            && matches!(prompt.intent, Intent::FolderSkip(_) | Intent::Resume(_))
+            && !window.is_window_active()
+        {
+            return;
+        }
         if !commit && prompt.cancel != *origin {
             return;
         }
@@ -190,6 +204,11 @@ impl Desktop {
         let Some(prompt) = self.palette.as_mut().and_then(|panel| panel.prompt.take()) else {
             return;
         };
+        if commit && let Intent::Resume(review) = prompt.intent {
+            self.dismiss_palette(window, cx);
+            self.apply_resume(review, cx);
+            return;
+        }
         if commit && let Intent::FolderSkip(review) = prompt.intent {
             self.dismiss_palette(window, cx);
             self.apply_folder(review, cx);
@@ -327,7 +346,12 @@ impl Desktop {
             .gap(px(12.))
             .child(prompt.title)
             .when(prompt.apply.is_some(), |v| {
-                let hint = if matches!(prompt.intent, Intent::FolderSkip(_)) {
+                let hint = if matches!(prompt.intent, Intent::Resume(_)) {
+                    a.label(
+                        "Tab 移至确认按钮。同一资料中本片的续播位置会更新。",
+                        "Tab to Apply. This updates the resume position for this media in the current profile.",
+                    )
+                } else if matches!(prompt.intent, Intent::FolderSkip(_)) {
                     a.label(
                         "上下键滚动，Tab 移至确认按钮。同一资料的普通窗口共用此规则。",
                         "Use ↑ or ↓ to review. Tab to Apply. Regular windows share this rule.",
@@ -366,7 +390,11 @@ impl Desktop {
                     .gap(px(8.))
                     .child(button(
                         "palette-cancel",
-                        a.label("取消", "Cancel"),
+                        if matches!(prompt.intent, Intent::Maintenance) {
+                            a.label("返回", "Back")
+                        } else {
+                            a.label("取消", "Cancel")
+                        },
                         &prompt.cancel,
                     ))
                     .when_some(prompt.apply.as_ref(), |v, focus| {

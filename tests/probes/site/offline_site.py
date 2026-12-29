@@ -16,6 +16,7 @@ from scripts import iris_tasks, official_source
 from scripts.legacy_snapshot import require
 from scripts.release import next_install as install
 from scripts.run_evidence import parse_evidence_json
+import site_delivery
 
 
 STYLE = install._small(Path(__file__).resolve().with_name("offline.css")).decode().replace("\r\n", "\n")
@@ -60,48 +61,6 @@ def assemblies(inputs):
     return identity, verified
 
 
-def package_files(inputs, legacy_revision):
-    """Compare seven local files against the desktop subset of a separately pinned inventory.
-
-    This pre-release check neither consumes a release receipt nor follows a URL.
-    The full delivery verifier remains responsible for publisher verification.
-    """
-    from scripts.release import redelivery
-    folder, inventory, pin = inputs
-    folder = install._directory(Path(folder))
-    inventory = Path(inventory).absolute()
-    require(not inventory.is_relative_to(folder), "keep the independent inventory outside the packages")
-    source = redelivery._json(redelivery._pinned(inventory, pin)).get("redelivery")
-    require(isinstance(source, dict) and type(source.get("schema")) is int and source["schema"] == 1
-            and source.get("channel") == "stable" and source.get("legacy_notice") is False, "wrong inventory channel")
-    version, build, revision = (source.get(k) for k in ("version", "build", "revision"))
-    require(isinstance(version, str) and re.fullmatch(r"0\.0\.(0|[1-9][0-9]{0,4})", version)
-            and int(version[4:]) <= 65535 and type(build) is int and 1 <= build <= 65535
-            and isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
-            and revision not in {"0" * 40, legacy_revision}, "wrong inventory identity")
-    names = redelivery._packages(version, build)
-    files = source.get("files")
-    require(isinstance(files, dict) and len(files) <= install.MAX_FILES, "missing desktop inventory")
-    records = {}
-    for name, row in files.items():
-        require(isinstance(row, dict) and isinstance(row.get("role"), str), "invalid inventory record")
-        role = row["role"]
-        if role in names:
-            require(names[role] == name and role not in records, "wrong desktop file or role")
-            size, checksum = row.get("size"), row.get("sha256")
-            require(type(size) is int and 0 < size <= install.MAX_PACKAGE
-                    and isinstance(checksum, str) and install.DIGEST.fullmatch(checksum), "invalid desktop fingerprint")
-            records[role] = dict(name=name, size=size, sha256=checksum)
-    require(records.keys() == names.keys() and len({r["sha256"] for r in records.values()}) == len(names),
-            "missing or repeated desktop file")
-    before = redelivery._snapshot(folder, set(names.values()), files)
-    for row in records.values():
-        install._transfer(folder / row["name"], row)
-    require(redelivery._snapshot(folder, before.keys(), files) == before, "desktop files changed")
-    redelivery._pinned(inventory, pin)
-    return (version, build, revision, "stable"), records
-
-
 def bundled():
     spec = official_source._inventory(official_source.ROOT)
     contents = official_source._artifacts(official_source.ROOT / official_source.PLUGINS, spec, embedded=True)
@@ -114,18 +73,28 @@ def bundled():
     return rows
 
 
-def facts(report, inputs, withdrawn, packages):
+def facts(report, inputs, withdrawn, packages, *, check_manifest=False, captures=None):
     roles = [r for _, _, formats in PLATFORMS.values() for r in formats]
     require(len(roles) == len(iris_tasks.RELEASE_FILES) and set(roles) == iris_tasks.RELEASE_FILES
             and set(PLATFORMS) == set(install.FORMS), "unreviewed platform or download type")
     require(len(set(withdrawn)) == len(withdrawn)
             and (list(withdrawn) == ["all"] or set(withdrawn) <= PLATFORMS.keys()), "invalid withdrawal scope")
-    require(not (inputs and packages), "review unsigned assemblies and desktop packages separately")
+    require(sum(map(bool, (inputs, packages, captures))) <= 1,
+            "review assemblies, desktop packages and signed captures separately")
+    require(not check_manifest or packages, "manifest field review requires desktop packages")
     identity, verified = assemblies(inputs)
     checked = {}
+    manifest = readback = inventory_pin = None
     if packages:
-        identity, checked = package_files(packages, report["source"])
+        identity, checked, manifest = site_delivery.package_files(packages, report["source"], check_manifest)
+        inventory_pin = packages[2]
+    elif captures:
+        identity, checked, manifest, readback = site_delivery.captures(captures, report["source"])
+        inventory_pin = readback["inventory_sha256"]
     return dict(candidate=identity, assemblies=verified, packages=checked, downloads_enabled=False, publication_authorized=False,
+                inventory_sha256=inventory_pin, manifest_sha256=manifest, asset_fields_checked=bool(manifest),
+                manifest_signature_checked=bool(readback),
+                comparison=readback, feed_decoded=False, public_fetch_verified=False, platform_signatures_checked=False,
                 signatures_checked=False, installation_verified=False, manual_review_required=True, release_eligible=False,
                 withdrawn=sorted(PLATFORMS if "all" in withdrawn else withdrawn),
                 legacy_version=report["player"], licenses=report["licenses"], bundled=bundled(),
@@ -137,7 +106,7 @@ def _section(title, *text, anchor=""):
     return f'<section{attr}><h2>{escape(title)}</h2>' + "".join(f"<p>{escape(t)}</p>" for t in text) + "</section>"
 
 
-def _platforms(tr, data):
+def _stamp(tr, data):
     identity = data["candidate"]
     if identity:
         version, build, _, channel = identity
@@ -145,7 +114,11 @@ def _platforms(tr, data):
         stamp = f'{kind} · {channel} · {version} · {tr("构建", "build")} {build}'
     else:
         stamp = tr("尚未提供候选文件", "No candidate files supplied")
-    body = f'<p class="stamp">{escape(stamp)}</p><div class="grid">'
+    return f'<p class="stamp">{escape(stamp)}</p>'
+
+
+def _platforms(tr, data, prefix=""):
+    body = '<div class="grid">'
     formats = {"installer": tr("安装程序", "Setup"), "dmg": "DMG",
                "appimage": "AppImage", "zip": "ZIP"}
     for target, (name, arch, roles) in PLATFORMS.items():
@@ -154,8 +127,8 @@ def _platforms(tr, data):
         body += (f'<article id="{target}"><span class="state">{state}</span>'
                  f'<h2>{name}</h2><p class="arch">{arch}</p>')
         if paused:
-            body += "<p>" + tr("已从本地预览移除该平台的所有安装入口。请查看恢复说明。",
-                                "All install options for this platform are paused. See the recovery guide.") + "</p>"
+            body += "<p>" + tr("此平台的安装说明已暂停。", "Installation guidance is paused for this platform.") + "</p>"
+            body += f'<p><a href="{prefix}recovery.html#withdrawal">{tr("查看恢复说明", "Recovery guidance")}</a></p>'
         else:
             labels = [formats[r.rsplit("-", 1)[1]] for r in roles]
             heading = tr("清单中的文件", "Inventory formats") if data["packages"] else tr("计划提供", "Planned formats")
@@ -173,21 +146,45 @@ def _platforms(tr, data):
                 body += ", ".join(sorted(forms)) + "</p>"
             else:
                 body += "<p>" + tr("尚未核验本地实物。", "No local package verified.") + "</p>"
+            label = tr("核对安装说明", "Check installation instructions")
+            body += f'<p><a href="{prefix}guide.html#install-{target}">{label} · {name} {arch}</a></p>'
         body += "</article>"
-    return body + "</div>" + _section(
+    body += "</div>"
+    if data["manifest_sha256"]:
+        proof = (tr("两种语言的本地副本均通过清单签名核对。", "The manifest signature matched in both local captures.")
+                 if data["manifest_signature_checked"] else
+                 tr("未核对清单签名。", "The manifest signature was not checked."))
+        body += _section(tr("更新清单中的文件", "Files in the update manifest"),
+                         tr("版本、安装文件名、地址、大小及摘要与所给清单对应。",
+                            "Version, package names, addresses, sizes and digests match the supplied inventory."),
+                         tr("清单 SHA-256 ", "Manifest SHA-256 ") + data["manifest_sha256"],
+                         proof + " " + tr("尚未验证客户端能否识别此清单或执行更新。",
+                                         "The client's ability to read this feed and update remains unverified."))
+    return body + _section(
         tr("如何选架构", "Choosing an architecture"),
-        tr("在系统信息里确认处理器。Mac 的 Apple 芯片选 arm64，Intel 选 x86_64。Windows 与 Linux 这里只列 x64。",
-           "Check the processor in system information. Choose arm64 for Apple silicon and x86_64 for Intel Macs. Only x64 is listed here for Windows and Linux."),
-        tr("这里仅供离线核对。安装、签名、发行方身份、平台兼容性与发布资格仍待验证。",
-           "For local comparison only. Installation, signatures, publisher identity, platform support and release approval remain unverified."))
+        tr("请在系统信息里确认处理器。只核对匹配且未撤回的项目。没有对应项目时请暂停。",
+           "Check your processor in system information. Review only matching options that have not been withdrawn. Stop if none match."),
+        tr("这里仅供离线核对。安装、平台签名、发行方身份、平台兼容性与发布资格仍待验证。",
+           "For local comparison only. Installation, platform signatures, publisher identity, platform support and release approval remain unverified."))
 
 
 def _guide(tr, data):
     body = _section(tr("01　核对安装形式", "01　Check the package"),
-                    tr("核对系统、架构和渠道。Windows 的安装程序与免安装 ZIP 分开核对。Mac 的磁盘映像与更新 ZIP 须匹配同一架构。",
-                       "Match the system, architecture and channel. Check Windows Setup separately from the standalone ZIP. A Mac disk image and its update ZIP must target the same architecture."),
-                    tr("Linux 需分别验证 Wayland 和 X11。若 AppImage 不能挂载，解包运行需单独核对，更新由用户手动处理。",
-                       "Check Linux on Wayland and X11 separately. If the AppImage cannot mount, test the extracted application separately and update it manually."))
+                    tr("以下为待实测的核对步骤。先比对系统、架构、渠道、版本与构建号。撤回项目请只读恢复说明。",
+                       "These checks await device testing. Match the system, architecture, channel, version and build first. For withdrawn items, use the recovery guide only."))
+    instructions = {
+        "windows": tr("Windows 的安装程序优先供当前用户安装。免安装 ZIP 使用独立的更新路径。文件关联和缩略图由用户选择，缩略图仅在安装版注册。",
+                      "Windows Setup is the recommended per-user installation. The standalone ZIP has a separate update path. File associations are optional. Only Setup can offer thumbnail registration."),
+        "macos": tr("首次安装首选本架构 DMG。更新 ZIP 必须包含同一架构、同一签名的应用。分别核对 Finder 集成、离线打开和替换后启动。",
+                    "Use the matching DMG for initial installation. The update ZIP must contain the same signed app for this architecture. Check Finder integration, offline launch and restart after replacement."),
+        "linux": tr("首选 AppImage。核对 FUSE、Wayland 和 X11。若无法挂载，单独验证解包运行。解包版仅支持手动更新。",
+                    "Check the preferred AppImage with FUSE, Wayland and X11. If mounting fails, check extracted operation separately. The extracted application requires manual updates."),
+    }
+    for target, (system, arch, _) in PLATFORMS.items():
+        if target not in data["withdrawn"]:
+            body += _section(f"{system} · {arch}", instructions[target.split("-")[0]], anchor="install-" + target)
+    if len(data["withdrawn"]) == len(PLATFORMS):
+        return body + f'<p><a href="recovery.html#withdrawal">{tr("查看恢复说明", "Recovery guidance")}</a></p>'
     body += _section(tr("02　第一次打开", "02　Open a local file"),
                      tr("在隔离资料中断网测试。将本地视频拖入空窗或选择打开文件，确认可以播放、暂停和切换字幕，无需登录。",
                         "Use an isolated profile with the network disconnected. Drop a local video into the empty window or choose Open File. Check playback, pause and subtitles without signing in."),
@@ -278,6 +275,9 @@ def _legacy_links(tr, lang, routes):
 
 def render(data, selected, aliases):
     result = {}
+    # Include even the identity of non-displayed inputs (e.g. commit, digest
+    # and withdrawal scope) in each page. Never expose local paths or notes.
+    binding = sha256(install.encode(data)).hexdigest()
 
     def page(path, lang, current, title, body):
         zh = lang == "zh-Hans"
@@ -300,6 +300,7 @@ def render(data, selected, aliases):
         policy = f"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{STYLE_HASH}'"
         result[path] = (
             f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
+            f'<meta name="iris-review" content="{binding}">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">'
             f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
@@ -307,7 +308,7 @@ def render(data, selected, aliases):
             f'<body><header><div class="brand"><a href="{href(lang, "index")}"><span aria-hidden="true">▶</span> Iris Next</a>{switch}</div>'
             f'<nav aria-label="{"导览" if zh else "Main navigation"}">{"".join(nav)}</nav></header>'
             f'<main><div class="notice"><strong>{status}</strong>{pause}</div>'
-            f'<h1>{escape(title)}</h1>{body}</main><footer>{note}</footer></body></html>' + "\n")
+            f'<h1>{escape(title)}</h1>{_stamp(tr, data)}{body}</main><footer>{note}</footer></body></html>' + "\n")
 
     for lang, source in (("zh-Hans", "README.zh-CN.md"), ("en", "README.md")):
         zh = lang == "zh-Hans"
@@ -323,7 +324,7 @@ def render(data, selected, aliases):
             title = tr(*NAV[key]) if key != "index" else tr("选择系统与架构", "Find your platform")
             page(f"{lang}/{key}.html", lang, key, title, body)
             if zh and key == "index":
-                page("index.html", lang, key, title, body)
+                page("index.html", lang, key, title, _platforms(tr, data, lang + "/"))
         for old, anchor in routes:
             key = "recovery" if data["withdrawn"] else "history"
             target = posixpath.relpath(f"{lang}/{key}.html", posixpath.dirname(old))

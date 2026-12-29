@@ -1,5 +1,6 @@
 //! A single no-clobber publication. The picker grants a directory only.
 //! The bytes come exclusively from the immutable review.
+use super::Appearance;
 use iris_app::{FeedbackPreview, diagnostics::Diagnostics};
 use iris_base::rt::CancelToken;
 use std::{
@@ -20,6 +21,32 @@ pub(super) enum SaveError {
     Exists,
     Unavailable,
     Cancelled,
+    Dismissed,
+    Picker,
+}
+
+impl SaveError {
+    pub(super) fn message(self, a: Appearance) -> &'static str {
+        match self {
+            Self::Exists => a.label(
+                "目标已存在或已更换，请选择其他文件夹。",
+                "The destination exists or changed. Choose another folder.",
+            ),
+            Self::Unavailable => a.label(
+                "无法安全导出，请选择可写的本机文件夹。",
+                "Cannot export safely. Choose a writable local folder.",
+            ),
+            Self::Cancelled => a.label(
+                "授权或预览已失效，未导出。请重新预览。",
+                "Permission or preview expired. Nothing was exported. Preview again.",
+            ),
+            Self::Dismissed => a.label("已取消导出。", "Export cancelled."),
+            Self::Picker => a.label(
+                "无法选择导出文件夹，请重新选择。",
+                "Could not select a folder. Choose a folder again.",
+            ),
+        }
+    }
 }
 
 impl From<io::Error> for SaveError {
@@ -36,11 +63,11 @@ impl Review {
         Self { report, png }
     }
 
-    pub(super) fn prompt(&self) -> &'static str {
+    pub(super) fn prompt(&self, a: Appearance) -> &'static str {
         if self.png.is_some() {
-            "新建 iris-feedback.zip"
+            a.label("新建 iris-feedback.zip", "Create iris-feedback.zip")
         } else {
-            "新建 iris-feedback.txt"
+            a.label("新建 iris-feedback.txt", "Create iris-feedback.txt")
         }
     }
 
@@ -79,6 +106,30 @@ mod tests {
     }
 
     #[test]
+    fn export_errors_have_localized_recovery_steps_without_the_selected_path() {
+        let zh = Appearance::default();
+        let mut en = zh;
+        en.apply(crate::ui::kit::Change::Language);
+        for (error, cn, english) in [
+            (SaveError::Exists, "其他文件夹", "another folder"),
+            (
+                SaveError::Unavailable,
+                "可写的本机文件夹",
+                "writable local folder",
+            ),
+            (SaveError::Cancelled, "重新预览", "Preview again"),
+            (SaveError::Dismissed, "已取消导出", "Export cancelled"),
+            (SaveError::Picker, "重新选择", "Choose a folder again"),
+        ] {
+            assert!(error.message(zh).contains(cn));
+            assert!(error.message(en).contains(english));
+            for a in [zh, en] {
+                assert!(!error.message(a).contains(['/', '\\']));
+            }
+        }
+    }
+
+    #[test]
     fn a_pending_picker_has_no_ownership_of_the_document_or_image() {
         use iris_app::diagnostics::{Fault, Scope};
         let bytes: Arc<[u8]> = Arc::from(&b"synthetic image"[..]);
@@ -94,14 +145,24 @@ mod tests {
                 .for_picker(&Diagnostics::new(Scope::Normal))
                 .is_none()
         );
-        assert_eq!(review.prompt(), "新建 iris-feedback.zip");
+        assert_eq!(
+            review.prompt(Appearance::default()),
+            "新建 iris-feedback.zip"
+        );
+        let mut english = Appearance::default();
+        english.apply(crate::ui::kit::Change::Language);
+        assert_eq!(review.prompt(english), "Create iris-feedback.zip");
         owner.clear_local();
         assert!(review.for_picker(&owner).is_none());
         drop(review);
         assert!(pending.upgrade().is_none());
         assert!(retained.upgrade().is_none());
         let plain = text("另一份文字");
-        assert_eq!(plain.prompt(), "新建 iris-feedback.txt");
+        assert_eq!(plain.prompt(english), "Create iris-feedback.txt");
+        assert_eq!(
+            plain.prompt(Appearance::default()),
+            "新建 iris-feedback.txt"
+        );
         assert!(pending.upgrade().is_none());
     }
 

@@ -23,7 +23,7 @@ pub use iris_api::v2::{
 use iris_base::rt::{CancelToken, Deadline};
 use lane::Lane;
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -144,7 +144,7 @@ impl Runner {
         session: &Session,
         installation: &Installation,
         owner: &Registration,
-    ) -> Result<Option<usize>, ErrorCode> {
+    ) -> Result<Option<lane::Reservation>, ErrorCode> {
         let (store, selected, trust) = installation;
         let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
         if !store.owns_selection(selected)
@@ -155,35 +155,35 @@ impl Runner {
         }
         trusted(selected, trust)?;
         self.lanes.retain(|lane| !lane.finished());
-        let existing = self.lanes.iter().position(|lane| lane.owns(session));
-        match existing {
-            Some(i) => self.lanes[i].check(selected)?,
-            None if self.lanes.len() >= LANES => return Err(ErrorCode::Backpressure),
-            _ => {}
+        for lane in &self.lanes {
+            if let Some(slot) = lane.reserve(session, selected)? {
+                return Ok(Some(slot));
+            }
         }
-        Ok(existing)
+        if self.lanes.len() >= LANES {
+            return Err(ErrorCode::Backpressure);
+        }
+        Ok(None)
     }
 
     fn enqueue(
         &mut self,
         session: &Session,
         installation: Installation,
-        existing: Option<usize>,
+        existing: Option<lane::Reservation>,
         mut invocation: Invocation,
         action: Action,
     ) -> Result<Pending, ErrorCode> {
         let identity = session.identity();
         let worker = invocation.call().worker().clone();
         let cancel = invocation.call().cancel_token().clone();
-        let lane = match existing {
-            Some(i) => &self.lanes[i],
+        let slot = match existing {
+            Some(slot) => slot,
             None => {
-                self.lanes.push(Lane::start(
-                    identity.clone(),
-                    installation.1.clone(),
-                    worker.clone(),
-                )?);
-                self.lanes.last().ok_or(ErrorCode::Internal)?
+                let lane = Lane::start(identity.clone(), installation.1.clone(), worker.clone())?;
+                let slot = lane.reserve(session, &installation.1)?;
+                self.lanes.push(lane);
+                slot.ok_or(ErrorCode::Cancelled)?
             }
         };
         invocation.assigned();
@@ -192,9 +192,10 @@ impl Runner {
             deadline: invocation.call().deadline(),
             worker,
             cancel: cancel.clone(),
+            returned: AtomicBool::new(false),
             send: Mutex::new(Some(send)),
         });
-        lane.push(Job {
+        slot.push(Job {
             identity,
             installation,
             invocation,
@@ -239,6 +240,9 @@ struct Ticket {
     deadline: Deadline,
     worker: CancelToken,
     cancel: CancelToken,
+    // The timer can wake a cancelled waiter before the host reader exits.
+    // Only the serial worker knows when that request has actually returned.
+    returned: AtomicBool,
     send: Mutex<Option<async_channel::Sender<Receipt>>>,
 }
 
@@ -304,9 +308,12 @@ impl Pending {
     }
 
     pub async fn recv(mut self) -> Receipt {
-        let result = self.recv.recv().await.map_err(|_| ErrorCode::Internal)?;
+        let ready = self.recv.recv().await.map_err(|_| ErrorCode::Internal)??;
+        // A queued reply may outlive its input, worker, or approval. In
+        // particular, the viewer performs a local file check before finish.
+        ready.check()?;
         self.received = true;
-        result
+        Ok(ready)
     }
 }
 
@@ -331,6 +338,12 @@ pub struct Ready {
 }
 
 impl Ready {
+    fn check(&self) -> Result<(), ErrorCode> {
+        self.ticket.check()?;
+        trusted(&self.selected, &self.trust)?;
+        self.ticket.check()
+    }
+
     pub fn finish<T>(
         self,
         index: &ManifestIndex,
@@ -358,8 +371,7 @@ impl Ready {
         if !self.identity.belongs_to(session) || !self.selected.same_selection(current) {
             return Err(ErrorCode::StaleHandle);
         }
-        trusted(current, &self.trust)?;
-        self.ticket.check()?;
+        self.check()?;
         self.completion.finish(index, session, scope, access, apply)
     }
 }

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct WindowKeys {
     held: BTreeMap<String, (Option<LoadId>, &'static str)>,
+    pub(super) pointer: super::pointer::Pointer,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub(super) enum Decision {
 impl WindowKeys {
     pub fn clear(&mut self) {
         self.held.clear();
+        self.pointer = Default::default();
     }
 
     pub(super) fn decide(

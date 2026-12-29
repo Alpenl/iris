@@ -2,6 +2,7 @@
 //! startup-owned private directory is eligible, even with a persistent DB.
 use super::{Mode, format};
 use crate::startup::Scope;
+use async_channel::{Receiver, Sender};
 use gpui::Global;
 use iris_app::resources::{
     MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose,
@@ -15,6 +16,28 @@ use iris_base::fs_util::{
 use std::{io, path::PathBuf};
 
 pub(in crate::ui::sources) const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui::sources) struct Progress {
+    read: u64,
+    total: u64,
+}
+
+impl Progress {
+    pub(in crate::ui::sources) fn description(self) -> String {
+        if self.read == self.total {
+            format!(
+                "已读取 {} 字节，正在核对临时文件。取消会清理本次读取。",
+                self.total
+            )
+        } else {
+            format!(
+                "已读取 {} / {} 字节。取消会清理本次临时文件。",
+                self.read, self.total
+            )
+        }
+    }
+}
 
 pub(in crate::ui) struct SourceRoot(Option<Scratch>);
 impl Global for SourceRoot {}
@@ -36,14 +59,33 @@ impl SourceRoot {
 pub(super) struct Scratch {
     root: PathBuf,
     lock: FileStamp,
+    updates: Option<Sender<Progress>>,
 }
 
 impl Scratch {
     pub(super) fn capture(root: PathBuf) -> Option<Self> {
         let lock = FileStamp::read(&root.join("session.lock")).ok()??;
-        let scratch = Self { root, lock };
+        let scratch = Self {
+            root,
+            lock,
+            updates: None,
+        };
         scratch.check().ok()?;
         Some(scratch)
+    }
+
+    /// The UI can fall behind without delaying an HTTP read, growing a queue
+    /// or letting another window receive the previous selection's progress.
+    pub(super) fn monitored(mut self) -> (Self, Receiver<Progress>) {
+        let (send, recv) = async_channel::bounded(1);
+        self.updates = Some(send);
+        (self, recv)
+    }
+
+    fn report(&self, read: u64, total: u64) {
+        if let Some(send) = &self.updates {
+            let _ = send.force_send(Progress { read, total });
+        }
     }
 
     fn check(&self) -> io::Result<()> {
@@ -136,11 +178,13 @@ pub(super) struct Input {
     pub(super) stage: PendingFile,
     pub(super) path: PathBuf,
     stamp: FileStamp,
+    session: Scratch,
 }
 
 impl Input {
     pub(super) fn check(&self) -> Result<(), Failure> {
         self.grant.check()?;
+        self.session.check()?;
         self.stage.check()?;
         FileStamp::verify(&self.path, Some(&self.stamp))?;
         self.grant.check()?;
@@ -163,15 +207,18 @@ pub(super) fn prepare(root: Scratch, grant: ReadHandle) -> Result<Input, Failure
     }
     let mut stage = create(&root, size)?;
     while stage.confirmed() < size {
+        root.check()?;
         stage.check()?;
         let offset = stage.confirmed();
         let length = (size - offset).min(MAX_READ_BYTES as u64) as usize;
         let bytes = grant.read_at(offset, length)?;
+        root.check()?;
         if offset == 0 && !format::header(&bytes) {
             return Err(Failure::Format);
         }
         grant.check()?;
         stage.append(&bytes)?;
+        root.report(stage.confirmed(), size);
     }
     finish(root, stage, Grant::Single(grant), size)
 }
@@ -185,12 +232,19 @@ pub(super) fn prepare_vod(root: Scratch, vod: Box<Vod>) -> Result<Input, Failure
     let mut stage = create(&root, size)?;
     // Vod::read verifies the content hash, exact TS structure and program
     // of every segment. Neither a manifest nor unchecked bytes reach disk.
-    let bytes = vod.read().map_err(Failure::hls)?;
+    let result = vod.read_checked(
+        || root.check().is_ok() && stage.check().is_ok(),
+        |verified| root.report(verified, size),
+    );
+    root.check()?;
+    stage.check()?;
+    let bytes = result.map_err(Failure::hls)?;
     if bytes.len() as u64 != size {
         return Err(Failure::Hls);
     }
     for chunk in bytes.chunks(MAX_READ_BYTES) {
         vod.check()?;
+        root.check()?;
         stage.check()?;
         stage.append(chunk)?;
     }
@@ -208,11 +262,15 @@ fn create(root: &Scratch, size: u64) -> Result<PendingFile, Failure> {
 }
 
 fn finish(
-    root: Scratch,
+    mut root: Scratch,
     mut stage: PendingFile,
     grant: Grant,
     size: u64,
 ) -> Result<Input, Failure> {
+    // The worker must close its progress channel even on success. The
+    // retained input owns only the session identity during playback.
+    root.updates = None;
+    root.check()?;
     let (path, stamp) = stage.verified_input(|| grant.check().is_ok())?;
     let path = path.to_owned();
     grant.check()?;
@@ -232,6 +290,7 @@ fn finish(
         stage,
         path,
         stamp,
+        session: root,
     };
     input.check()?;
     Ok(input)
@@ -240,6 +299,114 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporary_session() -> (tempfile::TempDir, Scratch) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(path.join("session.lock"), b"original").unwrap();
+        (temp, Scratch::capture(path).unwrap())
+    }
+
+    fn audio(size: usize) -> ReadHandle {
+        use iris_app::resources::{ReadSource, ResourceId};
+        use std::time::{Duration, Instant};
+        let data = u32::try_from(size - 44).unwrap();
+        let mut pcm = b"RIFF".to_vec();
+        pcm.extend((data + 36).to_le_bytes());
+        pcm.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data");
+        pcm.extend(data.to_le_bytes());
+        pcm.resize(size, 0);
+        let source = ReadSource::from_bytes(
+            ResourceId {
+                profile: 17,
+                account: 0,
+                source: 5,
+                object: 4,
+                revision: 1,
+                representation: 0,
+            },
+            pcm.into(),
+        )
+        .no_store();
+        source
+            .grant(
+                ReadPurpose::Open,
+                0..size as u64,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_busy_frontend_retains_only_the_latest_range_and_closes_before_playback() {
+        let (_temp, root) = temporary_session();
+        let (root, updates) = root.monitored();
+        let size = 2 * MAX_READ_BYTES + 44;
+        let input = prepare(root, audio(size)).unwrap();
+        assert_eq!(updates.len(), 1);
+        let last = updates.try_recv().unwrap();
+        assert_eq!(
+            last,
+            Progress {
+                read: size as u64,
+                total: size as u64
+            }
+        );
+        assert!(last.description().contains("核对临时文件"));
+        assert!(updates.is_closed());
+        assert!(input.check().is_ok());
+    }
+
+    #[test]
+    fn a_retired_session_cannot_lend_an_already_staged_file_to_a_delayed_attach() {
+        let (temp, root) = temporary_session();
+        let input = prepare(root, audio(128)).unwrap();
+        input.check().unwrap();
+        std::fs::write(temp.path().join("session.lock"), b"replacement").unwrap();
+        assert!(matches!(input.check(), Err(Failure::Storage(_))));
+        let path = input.path.clone();
+        drop(input);
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(temp.path().join("session.lock")).unwrap(),
+            b"replacement"
+        );
+    }
+
+    #[test]
+    fn a_retired_session_stops_before_the_next_range_and_drops_the_private_stage() {
+        use crate::ui::sources::session::tests::{exchange_bytes, listener, save::select_at};
+        let (temp, root) = temporary_session();
+        let (root, updates) = root.monitored();
+        let (server, review) = listener();
+        let size = MAX_READ_BYTES as u64 + 44;
+        let (mut session, _) = select_at(&server, review, 7, size, "v1");
+        let file = session.open(0).unwrap();
+        let grant = file
+            .source
+            .grant(ReadPurpose::Open, 0..size, file.expires)
+            .unwrap();
+        let first = format!("0-{}", MAX_READ_BYTES - 1);
+        let mut reply = format!("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {first}/{size}\r\nContent-Length: {MAX_READ_BYTES}\r\nCache-Control: no-store\r\n\r\n").into_bytes();
+        reply.extend(audio(size as usize).read_at(0, MAX_READ_BYTES).unwrap());
+        let result = exchange_bytes(
+            &server,
+            &first,
+            &reply,
+            || {
+                std::fs::write(temp.path().join("session.lock"), b"replacement").unwrap();
+            },
+            || prepare(root, grant),
+        );
+        assert!(matches!(result, Err(Failure::Storage(_))));
+        assert!(updates.is_closed() && updates.is_empty());
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn a_normal_process_never_lends_its_session_to_another_window_mode() {

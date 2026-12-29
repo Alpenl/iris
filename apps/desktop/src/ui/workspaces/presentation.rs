@@ -3,6 +3,7 @@
 use super::{Desktop, Origin, Surface};
 use crate::ui::kit::command_button;
 use gpui::{Context, Role, Window, div, prelude::*, px, rgb};
+use iris_app::shortcuts::Command;
 use std::{rc::Rc, time::Duration};
 
 // Restore and status are always visible. The editor replaces the media
@@ -22,6 +23,18 @@ fn control_row(surface: &Surface, editing: bool, index: usize) -> Option<usize> 
 }
 
 impl Desktop {
+    pub(super) fn workspace_shortcut(&self, command: Command) -> Option<String> {
+        let keys = self.keymap.keys(command, self.shortcut_content());
+        let a = self.appearance;
+        (!keys.is_empty()).then(|| {
+            format!(
+                "{} {}",
+                a.label("内容区快捷键", "Content shortcut"),
+                keys.join(a.label("、", ", "))
+            )
+        })
+    }
+
     pub(in crate::ui) fn workspace_bar(
         &self,
         window: &Window,
@@ -213,6 +226,7 @@ impl Desktop {
                     body = body.child(
                         div()
                             .id(("workspace-disabled", i))
+                            .accessibility_id(format!("workspace-{}", command.id()))
                             .role(Role::Button)
                             .aria_label(name)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
@@ -246,6 +260,9 @@ impl Desktop {
                             }
                         },
                     )
+                    .when_some(self.workspace_shortcut(command), |v, keys| {
+                        v.aria_description(keys)
+                    })
                     .flex_none()
                     .cursor_pointer()
                     .px(px(6.))
@@ -269,7 +286,6 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_app::shortcuts::Command;
 
     #[test]
     fn tab_reveals_the_live_button_even_when_labels_take_the_first_rows() {

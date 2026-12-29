@@ -46,6 +46,7 @@ struct Windows {
     cleanup_failed: bool,
     startup: Option<startup::safe::Attempt>,
     profile: Option<ProfileClient>,
+    selected_portable: Option<bool>,
     #[cfg(feature = "devtools")]
     fixture_session: Option<(u64, u64)>,
     history: Option<Rc<RefCell<History>>>,
@@ -56,6 +57,23 @@ struct Windows {
 }
 
 impl Global for Windows {}
+
+impl Desktop {
+    /// A persistent worker alone is insufficient. It may belong to a fixture
+    /// or another window. Never expose a path in the command catalog.
+    pub(in crate::ui) fn selected_profile_portable(&self, cx: &App) -> Option<bool> {
+        let windows = cx.try_global::<Windows>()?.normal(self.mode)?;
+        let client = self.profile.as_ref()?;
+        let owner = windows.profile.as_ref()?;
+        if !client.persistent()
+            || client.profile_id() != owner.profile_id()
+            || client.session_id() != owner.session_id()
+        {
+            return None;
+        }
+        windows.selected_portable
+    }
+}
 
 #[cfg(feature = "devtools")]
 impl Desktop {
@@ -124,6 +142,12 @@ pub fn launch(
             let associations = session.associations();
             accepting.set(associations);
             let profile = session.client();
+            let selected_portable = session
+                .scope()
+                .persistent
+                .as_ref()
+                .filter(|selection| selection.action == startup::ProfileAction::Window)
+                .map(|selection| selection.portable);
             #[cfg(feature = "devtools")]
             let fixture_session = session
                 .scope()
@@ -148,6 +172,11 @@ pub fn launch(
                 startup::Mode::Normal if layout.is_none() => {
                     Some("偏好或窗口布局无法读取，本次保留原文件")
                 }
+                startup::Mode::Normal
+                    if layout.as_ref().is_some_and(|state| state.invalid_layout) =>
+                {
+                    Some("窗口位置恢复失败，已使用默认位置。本次不保存窗口布局，原文件已保留")
+                }
                 _ => None,
             };
             let startup = session.startup.take();
@@ -169,6 +198,7 @@ pub fn launch(
                 playback,
                 edits,
                 profile,
+                selected_portable,
                 #[cfg(feature = "devtools")]
                 fixture_session,
                 history,

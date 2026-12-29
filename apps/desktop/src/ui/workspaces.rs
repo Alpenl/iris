@@ -17,7 +17,6 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 struct Installed {
     binding: Configuration,
-    colors: Option<Colors>,
     skipped: bool,
     until: Option<Instant>,
     _changes: Subscription,
@@ -32,6 +31,7 @@ enum Origin {
 struct Active {
     origin: Origin,
     surface: Option<Surface>,
+    colors: Option<Colors>,
     mount: Rc<()>,
     handles: Vec<FocusHandle>,
     scroll: ScrollHandle,
@@ -39,10 +39,17 @@ struct Active {
 }
 
 impl Active {
-    fn new(origin: Origin, surface: Option<Surface>, mount: Rc<()>, cx: &Context<Desktop>) -> Self {
+    fn new(
+        origin: Origin,
+        surface: Option<Surface>,
+        colors: Option<Colors>,
+        mount: Rc<()>,
+        cx: &Context<Desktop>,
+    ) -> Self {
         let mut active = Self {
             origin,
             surface,
+            colors,
             mount,
             handles: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -100,6 +107,17 @@ impl Workspace {
     pub(super) fn active(&self) -> bool {
         self.active.is_some()
     }
+
+    /// Enter at Restore. When already inside, the focused child represents
+    /// this region so reverse traversal leaves it in a single step.
+    pub(super) fn region(&self, window: &Window) -> Option<&FocusHandle> {
+        let active = self.active.as_ref()?;
+        active
+            .handles
+            .iter()
+            .find(|h| h.is_focused(window))
+            .or_else(|| active.handles.first())
+    }
 }
 
 impl Desktop {
@@ -107,13 +125,18 @@ impl Desktop {
         self.workspace
             .active
             .as_ref()
-            .and_then(|active| match &active.origin {
-                Origin::Installed(plugin) if active.current(self, cx) => plugin.colors,
-                _ => None,
-            })
+            .and_then(|active| active.colors.filter(|_| active.current(self, cx)))
             .map_or(self.appearance, |colors| {
                 self.appearance.with_palette(colors)
             })
+    }
+
+    fn show_workspace(&mut self, active: Active, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.modal_open() && !self.choosing {
+            window.focus(&active.handles[0], cx);
+        }
+        self.workspace.active = Some(active);
+        cx.notify();
     }
 
     pub(super) fn mount_workspace(
@@ -187,19 +210,19 @@ impl Desktop {
         });
         let plugin = Installed {
             binding,
-            colors: plan.colors,
             skipped: plan.skipped,
             until,
             _changes: changes,
             _expiry: timer,
         };
-        self.workspace.active = Some(Active::new(
+        let active = Active::new(
             Origin::Installed(plugin),
             plan.surface,
+            plan.colors,
             mount,
             cx,
-        ));
-        cx.notify();
+        );
+        self.show_workspace(active, window, cx);
     }
 
     pub(super) fn check_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {

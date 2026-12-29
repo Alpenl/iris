@@ -9,9 +9,9 @@ mod tests;
 use super::{Desktop, Mode, Panel, Session, message};
 use futures::{FutureExt, channel::oneshot};
 use gpui::{Context, Task, Window};
-pub(in crate::ui::sources) use input::MAX_BYTES;
 pub(in crate::ui) use input::SourceRoot;
 use input::{Failure, Input, Scratch, prepare, prepare_vod};
+pub(in crate::ui::sources) use input::{MAX_BYTES, Progress};
 use iris_app::{
     LoadId, Phase,
     resources::{
@@ -79,6 +79,7 @@ impl Job {
 
 impl Panel {
     pub(super) fn cancel_reading(&mut self) {
+        self.media_progress = None;
         self.playlist = None;
         if let Some(source) = self.reading.take() {
             source.revoke_all();
@@ -154,11 +155,13 @@ impl Desktop {
             };
             (source, job)
         };
+        let selection = session.selection_key(index);
         let revision = self.inputs.request();
         // Cancelling a foreground task cannot interrupt a blocking read in
         // its last poll. Join the stage owner before removing the session
         // directory even if its window and result receiver have gone away.
         let (owner, drained) = oneshot::channel::<()>();
+        let (root, updates) = root.monitored();
         let work = cx
             .background_executor()
             .spawn(async move { (job.run(root), owner) });
@@ -173,11 +176,37 @@ impl Desktop {
             })
             .shared(),
         );
+        panel.media_progress = None;
         panel.reading = Some(source.clone());
         panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(progress) = updates.recv().await {
+                let current = weak.update_in(cx, |host, _, cx| {
+                    if host.source_profile() != profile || !host.inputs.current(revision) {
+                        return false;
+                    }
+                    let Some(panel) = &mut host.sources else {
+                        return false;
+                    };
+                    if panel.profile != profile
+                        || !panel
+                            .reading
+                            .as_ref()
+                            .is_some_and(|r| Rc::ptr_eq(r, &source))
+                    {
+                        return false;
+                    }
+                    panel.media_progress = Some(progress);
+                    cx.notify();
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    source.revoke_all();
+                    break;
+                }
+            }
             let (result, owner) = work.await;
             let _ = weak.update_in(cx, |host, window, cx| {
-                host.finish_source_media(source, revision, result, window, cx);
+                host.finish_source_media(source, revision, selection, result, window, cx);
             });
             drop(owner);
         }));
@@ -188,6 +217,7 @@ impl Desktop {
         &mut self,
         source: Rc<ReadSource>,
         revision: u64,
+        selection: super::session::SelectionKey,
         result: Result<Prepared, Failure>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -204,6 +234,7 @@ impl Desktop {
             return;
         }
         panel.reading = None;
+        panel.media_progress = None;
         panel.loading = None;
         let Some(profile) = profile.filter(|p| {
             self.mode == Mode::Normal
@@ -216,6 +247,12 @@ impl Desktop {
             panel.mount(window, cx);
             return;
         };
+        if !selection.current(panel.session.as_ref(), panel.selected) {
+            source.revoke_all();
+            let _ = panel.rebuild(cx);
+            cx.notify();
+            return;
+        }
         let Some(session) = panel.session.as_ref() else {
             return;
         };
@@ -240,6 +277,10 @@ impl Desktop {
                     Err(error) => panel.notice = Some(error.message()),
                 }
                 panel.mount(window, cx);
+                return;
+            }
+            Err(Failure::Read(ReadError::Changed)) => {
+                panel.selection_changed(selection, window, cx);
                 return;
             }
             Err(error) => {

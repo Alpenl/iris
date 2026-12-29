@@ -35,6 +35,7 @@ pub(super) struct Panel {
     selected: Option<usize>,
     save: Option<save::Save>,
     reading: Option<Rc<ReadSource>>,
+    media_progress: Option<media::Progress>,
     playlist: Option<media::Playlist>,
     playing: Option<LoadId>,
     archive: Option<archive::Browser>,
@@ -176,6 +177,29 @@ impl Panel {
         cx.notify();
     }
 
+    fn selection_changed(
+        &mut self,
+        selection: session::SelectionKey,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        if let Some(session) = &mut self.session
+            && selection.invalidate(session, &mut self.selected)
+        {
+            self.notice = Some("无法确认所选版本，已停止读取。请刷新目录后重新选择。");
+            let fallback = self.rebuild(cx);
+            let target = self
+                .controls
+                .iter()
+                .find(|(action, _)| *action == Action::Refresh)
+                .map_or(&fallback, |(_, handle)| handle);
+            window.focus(target, cx);
+        } else {
+            let _ = self.rebuild(cx);
+        }
+        cx.notify();
+    }
+
     fn return_to_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Desktop>) {
         self.selected = None;
         let fallback = self.rebuild(cx);
@@ -223,6 +247,7 @@ impl Desktop {
             save: None,
             archive: None,
             reading: None,
+            media_progress: None,
             playlist: None,
             playing: self.source_playback.as_ref().map(|active| active.id),
             notice: None,

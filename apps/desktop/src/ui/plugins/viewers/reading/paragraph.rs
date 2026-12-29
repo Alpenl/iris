@@ -1,6 +1,7 @@
 //! Plain text and original UTF-8 offsets of the one displayed chapter. A
 //! paragraph is independent of wrapping, window geometry and font size.
-use iris_base::fs_util::FileStamp;
+use iris_base::fs_util::{FileStamp, new_file::checkpoint_digest};
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 const MAX_CHARS: usize = 512;
@@ -61,14 +62,71 @@ impl Sections {
     pub fn size(&self) -> f32 {
         16. + f32::from(self.scale) * 2.
     }
+
+    pub fn restore_size(&mut self, passage: &Passage) {
+        self.scale = passage.scale;
+    }
 }
 
-/// No paths, readers, installation handles, source grants or adjacent text.
-/// Only the user-selected passage and its scope live in this window.
+/// No plaintext, paths, readers, source grants or private page keys.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Passage {
+    page: [u8; 32],
+    quote: [u8; 32],
+    at: u16,
+    scale: i8,
+}
+
+impl Passage {
+    pub(super) fn capture(revision: FileStamp, sections: &Sections, text: &str) -> Option<Self> {
+        Some(Self {
+            page: checkpoint_digest(&[&revision.revision_key(), text.as_bytes()]),
+            quote: checkpoint_digest(&[sections.selected(text)?.as_bytes()]),
+            at: sections.index()?.try_into().ok()?,
+            scale: sections.scale,
+        })
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.at < 32 * 1024 && (-2..=4).contains(&self.scale)
+    }
+
+    pub(super) fn locate(
+        &self,
+        revision: FileStamp,
+        sections: &Sections,
+        text: &str,
+    ) -> Result<(usize, bool), Mismatch> {
+        let matches = |span: &Range<usize>| {
+            text.get(span.clone())
+                .is_some_and(|quote| checkpoint_digest(&[quote.as_bytes()]) == self.quote)
+        };
+        // An unchanged file need not produce the same rendered chapter.
+        // A saved ordinal is meaningful only when both revisions match.
+        let at = usize::from(self.at);
+        if self.page == checkpoint_digest(&[&revision.revision_key(), text.as_bytes()])
+            && sections.spans.get(at).is_some_and(matches)
+        {
+            return Ok((at, false));
+        }
+        let mut hits = sections
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| matches(span));
+        let (i, _) = hits.next().ok_or(Mismatch::Missing)?;
+        if hits.next().is_some() {
+            return Err(Mismatch::Ambiguous);
+        }
+        Ok((i, true))
+    }
+}
+
+/// Temporary profiles retain only a window-scoped bookmark.
 pub(in crate::ui) struct Bookmark {
     chapter: Chapter,
-    at: usize,
-    quote: String,
+    pub(super) passage: Passage,
 }
 
 pub(super) struct Chapter {
@@ -94,14 +152,19 @@ impl Bookmark {
             return None;
         }
         Some(Self {
+            passage: Passage::capture(chapter.revision, sections, text)?,
             chapter,
-            at: sections.index()?,
-            quote: sections.selected(text)?.to_owned(),
         })
     }
 
     pub(super) fn owned(&self, profile: (u64, u64)) -> bool {
         self.chapter.profile == profile
+    }
+
+    pub(super) fn belongs_to(&self, chapter: &Chapter) -> bool {
+        self.owned(chapter.profile)
+            && self.chapter.revision.object_id() == chapter.revision.object_id()
+            && self.chapter.package == chapter.package
     }
 
     /// Never supply the saved private key to a plugin. Match only a page
@@ -123,21 +186,6 @@ impl Bookmark {
         if self.chapter.locator != current.locator {
             return Err(Mismatch::Page);
         }
-        let matches = |span: &Range<usize>| text.get(span.clone()) == Some(self.quote.as_str());
-        if self.chapter.revision == current.revision
-            && sections.spans.get(self.at).is_some_and(matches)
-        {
-            return Ok((self.at, false));
-        }
-        let mut hits = sections
-            .spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| matches(span));
-        let (i, _) = hits.next().ok_or(Mismatch::Missing)?;
-        if hits.next().is_some() {
-            return Err(Mismatch::Ambiguous);
-        }
-        Ok((i, true))
+        self.passage.locate(current.revision, sections, text)
     }
 }

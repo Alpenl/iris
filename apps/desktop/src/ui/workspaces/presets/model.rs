@@ -1,7 +1,11 @@
 //! Personal layouts select existing host controls. A layout holds no URL,
 //! path, command argument, provider identity, grant or plugin reference.
-use crate::ui::workspaces::Surface;
+use crate::ui::{
+    kit::Appearance,
+    workspaces::{Surface, plan::builtin_appearance},
+};
 use iris_app::shortcuts::Command;
+use iris_plugin_host::BUILTIN_THEME_IDS;
 use serde::{Deserialize, Serialize};
 
 pub(super) const LIMIT: usize = 4096;
@@ -54,6 +58,13 @@ pub(in crate::ui) enum Reference {
 pub(super) struct Layout {
     pub left: bool,
     pub clock: bool,
+    // Absent in older files. Only built-in palettes travel with a layout.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_theme"
+    )]
+    pub theme: Option<String>,
     pub source: Source,
     pub reference: Reference,
     #[serde(with = "buttons")]
@@ -64,9 +75,18 @@ pub(super) struct Layout {
 pub(super) enum Edit {
     Side,
     Clock,
+    Theme,
     Source,
     Reference,
     Buttons,
+}
+
+fn read_theme<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<String>, D::Error> {
+    let name = String::deserialize(data)?;
+    if !BUILTIN_THEME_IDS.contains(&name.as_str()) {
+        return Err(serde::de::Error::custom("invalid built-in preset theme"));
+    }
+    Ok(Some(name))
 }
 
 mod buttons {
@@ -128,6 +148,10 @@ impl Layout {
         iris_base::bounded_json::decode_exact(bytes, LIMIT).map_err(|_| ())
     }
 
+    pub(super) fn theme(&self) -> Option<Appearance> {
+        self.theme.as_deref().and_then(builtin_appearance)
+    }
+
     pub(super) fn surface(&self) -> Surface {
         Surface {
             commands: self.buttons.clone(),
@@ -144,6 +168,13 @@ impl Layout {
         match edit {
             Edit::Side => self.left = !self.left,
             Edit::Clock => self.clock = !self.clock,
+            Edit::Theme => {
+                let next = BUILTIN_THEME_IDS
+                    .iter()
+                    .position(|id| Some(*id) == self.theme.as_deref())
+                    .map_or(0, |index| index + 1);
+                self.theme = BUILTIN_THEME_IDS.get(next).map(|id| (*id).to_owned());
+            }
             Edit::Source => {
                 self.source = match self.source {
                     Source::File => Source::Folder,

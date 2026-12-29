@@ -50,6 +50,19 @@ python3 -B tests/probes/legacy_profile/run.py restore out/l out/r
 
 旧端实测时按 M0-1a 分别在两端正常与便携模式用固定本地素材写入收藏、队列、进度、笔记与多键绑定，另存配置备份和外部作品。退出并确认锁已释放后，脱敏保管各类原件、内容摘要与关联关系。在独立副本重做每个异常，逐项核对预期和还原结果。合成样本无法证明正式旧版的写出、便携继承或恢复行为。
 
+[副本核验](../tests/probes/legacy_profile/inspect_copy.py)只读维护者已准备好的独立副本。冻结版没有资料导出命令。先按 M0-1a 核对发行原件和实际安装，在隔离系统内通过旧版界面完成下面这组本地视频操作。
+
+1. 普通与便携各用同一批本地视频。保留同一条视频的收藏、最近打开、未播完的进度和队列项。标题用不超过 256 字节的单行文字。两边都写一篇通用笔记，为内置操作设置主键和附加键，分别把快进步长设成两个不同的值。
+2. 普通模式仅勾选键位导出配置备份，在与素材分开的目录导出播放列表，使列表使用绝对路径。退出后确认锁已释放，保留完整原件。另取两份资料副本，分别放到私有短路径下的 `normal/` 和 `portable_data/`，把两个导出副本放在同级，命名为 `backup.json` 和 `list.m3u8`。不要混入合成样本或指向用户目录。每个平台单独准备一组。
+3. 在仓库根运行以下命令，平台名按素材来源选 `windows` 或 `macos`。还原到另一目录后，加 `--against` 逐字节对比原先留存的副本。
+
+```sh
+python3 -B tests/probes/legacy_profile/inspect_copy.py windows out/saved
+python3 -B tests/probes/legacy_profile/inspect_copy.py windows out/restored --against out/saved
+```
+
+每个资料目录只核对 `settings.conf`、`keymap.json`、`records.tsv`、`recent.tsv`、`queue.json`、`notes/notes.md` 及未完成事务标记。另核对两个导出文件与普通资料的内容关系。只输出固定标签、数量、关联结果和所选文件摘要，不打开媒体，不遍历其他文件。报告保留 `reference_capture=unverified`。来源、发行签名、便携继承、笔记附件和其余原件的完整还原仍需单独核实。
+
 ## 当前检出的快速开始
 
 在仓库根目录运行。基线 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 需要 Python 3.11 及以上版本和 [Rust 固定工具链](../rust-toolchain.toml)。Windows 可把 `python3` 换为 `python`。先确认环境和本次变更影响的范围，这组命令不编译播放器。

@@ -3,6 +3,7 @@
 //! time. A close never leaves a detached permission or an exported copy.
 mod display;
 mod limits;
+mod page;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -11,6 +12,7 @@ use super::{Desktop, Mode, PAGE, Panel, Phase, Target, message, session};
 use gpui::{Context, PathPromptOptions, Task, Window};
 use iris_app::resources::{ReadError, ReadPurpose};
 use iris_base::rt::CancelToken;
+use page::Page;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,7 @@ pub(super) enum Action {
 
 pub(super) struct Browser {
     owner: CancelToken,
+    selection: Option<session::SelectionKey>,
     expires: Instant,
     stage: Stage,
     work: Option<Task<()>>,
@@ -37,20 +40,65 @@ pub(super) struct Browser {
 enum Stage {
     Picking,
     Review(session::Selection),
-    Listing,
     Book(Book),
+}
+
+impl Stage {
+    fn retry_notice(&self) -> Option<&'static str> {
+        match self {
+            Self::Review(_) => Some("目录读取中断。可重新允许只读目录，或退出压缩包。"),
+            Self::Book(book)
+                if book.directory.archive.is_active()
+                    && book.row().is_some()
+                    && book.preview.is_none() =>
+            {
+                Some("连接中断，未显示部分内容。可重新允许预览此项，或返回目录。")
+            }
+            _ => None,
+        }
+    }
 }
 
 struct Book {
     directory: worker::Directory,
-    offset: usize,
+    page: Page,
     selected: Option<usize>,
     preview: Option<display::Preview>,
 }
 
 impl Book {
-    fn visible(&self) -> std::ops::Range<usize> {
-        self.offset..(self.offset + PAGE).min(self.directory.rows.len())
+    fn new(directory: worker::Directory) -> Self {
+        Self {
+            page: Page::new(&directory.rows, ""),
+            directory,
+            selected: None,
+            preview: None,
+        }
+    }
+
+    fn choose(&mut self, index: usize) -> Result<(), ReadError> {
+        if self.selected.is_some() || !self.page.visible().contains(&index) {
+            return Err(ReadError::Denied);
+        }
+        let rows = &self.directory.rows;
+        if let Some(folder) = self.page.folder(&rows[index].name) {
+            self.page = Page::new(rows, folder);
+        } else {
+            self.selected = Some(index);
+        }
+        Ok(())
+    }
+
+    fn back(&mut self) -> Result<(), ReadError> {
+        if self.selected.take().is_some() {
+            self.preview = None;
+        } else {
+            self.page = self
+                .page
+                .parent(&self.directory.rows)
+                .ok_or(ReadError::Denied)?;
+        }
+        Ok(())
     }
 
     fn row(&self) -> Option<&worker::Row> {
@@ -68,7 +116,7 @@ enum Reply {
 fn error(reason: ReadError) -> &'static str {
     match reason {
         ReadError::Expired | ReadError::Revoked => "压缩包读取授权已失效，请重新选择。",
-        ReadError::Changed => "压缩包版本已改变。请刷新目录并重新选择。",
+        ReadError::Changed => "压缩包版本已改变，请重新选择文件。",
         ReadError::Transport => "读取失败。请检查连接，未尝试整包下载。",
         ReadError::LimitExceeded => "压缩包目录、条目或解压大小超过限制，已停止读取。",
         ReadError::Denied => "无权读取，或文件包含不支持的条目、链接或加密内容。",
@@ -111,10 +159,18 @@ impl Browser {
         });
         Self {
             owner,
+            selection: None,
             expires,
             stage: Stage::Picking,
             work: None,
             _deadline: deadline,
+        }
+    }
+
+    fn matches(&self, session: Option<&session::Session>, selected: Option<usize>) -> bool {
+        match self.selection {
+            Some(selection) => selection.current(session, selected),
+            None => session.is_none() && selected.is_none(),
         }
     }
 
@@ -141,7 +197,7 @@ impl Browser {
 
     pub(super) fn escape(&self) -> Action {
         if self.work.is_none()
-            && matches!(&self.stage, Stage::Book(book) if book.selected.is_some())
+            && matches!(&self.stage, Stage::Book(book) if book.selected.is_some() || !book.page.prefix.is_empty())
         {
             Action::Back
         } else {
@@ -164,18 +220,21 @@ impl Browser {
                             add(Action::Preview);
                         }
                     } else {
-                        for i in book.visible() {
+                        for &i in book.page.visible() {
                             add(Action::Row(i));
                         }
-                        if book.offset > 0 {
+                        if book.page.offset > 0 {
                             add(Action::Previous);
                         }
-                        if book.visible().end < book.directory.rows.len() {
+                        if book.page.offset + PAGE < book.page.len() {
                             add(Action::Next);
+                        }
+                        if !book.page.prefix.is_empty() {
+                            add(Action::Back);
                         }
                     }
                 }
-                Stage::Picking | Stage::Listing => {}
+                Stage::Picking => {}
             }
         }
         add(Action::Exit);
@@ -228,7 +287,9 @@ impl Browser {
                 let grant = file
                     .source
                     .grant(ReadPurpose::Open, 0..file.size, self.expires)?;
-                self.stage = Stage::Listing;
+                // Keep the original review while the one authorized request
+                // runs. A temporary failure can return to this decision
+                // without reopening the source or automatically retrying.
                 cx.background_executor()
                     .spawn(async move { worker::list(grant).map(Reply::Listed) })
             }
@@ -242,25 +303,18 @@ impl Browser {
                     worker::preview(&archive, index).map(|view| Reply::Preview(index, view))
                 })
             }
-            (Action::Back, Stage::Book(book)) => {
-                book.preview = None;
-                book.selected = None;
-                return Ok(());
-            }
-            (Action::Row(index), Stage::Book(book))
-                if book.selected.is_none() && book.visible().contains(&index) =>
+            (Action::Back, Stage::Book(book)) => return book.back(),
+            (Action::Row(index), Stage::Book(book)) => return book.choose(index),
+            (Action::Previous, Stage::Book(book))
+                if book.selected.is_none() && book.page.offset > 0 =>
             {
-                book.selected = Some(index);
-                return Ok(());
-            }
-            (Action::Previous, Stage::Book(book)) if book.selected.is_none() && book.offset > 0 => {
-                book.offset -= PAGE;
+                book.page.offset -= PAGE;
                 return Ok(());
             }
             (Action::Next, Stage::Book(book))
-                if book.selected.is_none() && book.visible().end < book.directory.rows.len() =>
+                if book.selected.is_none() && book.page.offset + PAGE < book.page.len() =>
             {
-                book.offset += PAGE;
+                book.page.offset += PAGE;
                 return Ok(());
             }
             _ => return Err(ReadError::Denied),
@@ -295,7 +349,10 @@ impl Panel {
         cx: &mut Context<Desktop>,
     ) {
         let restore = match (action, self.archive.as_ref().map(|b| &b.stage)) {
-            (Action::Back, Some(Stage::Book(book))) => book.selected.map(Action::Row),
+            (Action::Back, Some(Stage::Book(book))) => book
+                .selected
+                .or_else(|| book.page.anchor())
+                .map(Action::Row),
             (Action::Exit, _) if self.session.is_some() => Some(Action::Browse),
             (Action::Exit, _) => Some(Action::Pick),
             _ => None,
@@ -320,6 +377,7 @@ impl Panel {
                     Ok(mut file) => {
                         file.title = title;
                         let mut browser = Browser::new(file.expires, window, cx);
+                        browser.selection = Some(session.selection_key(index));
                         browser.review(file).map(|()| self.archive = Some(browser))
                     }
                     Err(e) => {
@@ -337,7 +395,11 @@ impl Panel {
                 let Some(browser) = &mut self.archive else {
                     return;
                 };
-                browser.command(action, window, cx)
+                if browser.matches(self.session.as_ref(), self.selected) {
+                    browser.command(action, window, cx)
+                } else {
+                    Err(ReadError::Revoked)
+                }
             }
         };
         if let Err(e) = result {
@@ -358,10 +420,12 @@ impl Desktop {
             && self.player.phase() != Phase::Closed
             && self.sources.as_ref().is_some_and(|panel| {
                 panel.profile == self.source_profile()
-                    && panel
-                        .archive
-                        .as_ref()
-                        .is_some_and(|browser| browser.owner.same_token(owner) && browser.live())
+                    && panel.archive.as_ref().is_some_and(|browser| {
+                        browser.owner.same_token(owner)
+                            && !browser.owner.is_cancelled()
+                            && Instant::now() < browser.expires
+                            && browser.matches(panel.session.as_ref(), panel.selected)
+                    })
             })
     }
 
@@ -382,8 +446,24 @@ impl Desktop {
         if !browser.owner.same_token(owner) || browser.work.take().is_none() {
             return;
         }
+        // The owner and selected listing must still match even for errors.
+        // A changed ETag revokes the reader first, so its liveness alone
+        // cannot distinguish that case from a late reply on another page.
+        if !current {
+            panel.archive = None;
+            let _ = panel.rebuild(cx);
+            cx.notify();
+            return;
+        }
+        if matches!(result, Err(ReadError::Changed))
+            && let Some(selection) = browser.selection
+        {
+            panel.archive = None;
+            panel.selection_changed(selection, window, cx);
+            return;
+        }
         let result = result.and_then(|reply| {
-            if !current {
+            if !browser.live() {
                 return Err(ReadError::Revoked);
             }
             match reply {
@@ -392,14 +472,10 @@ impl Desktop {
                     browser.review(file)?
                 }
                 Reply::Listed(directory)
-                    if matches!(browser.stage, Stage::Listing) && directory.archive.is_active() =>
+                    if matches!(browser.stage, Stage::Review(_))
+                        && directory.archive.is_active() =>
                 {
-                    browser.stage = Stage::Book(Book {
-                        directory,
-                        offset: 0,
-                        selected: None,
-                        preview: None,
-                    });
+                    browser.stage = Stage::Book(Book::new(directory));
                 }
                 Reply::Preview(index, preview) => {
                     let Stage::Book(book) = &mut browser.stage else {
@@ -425,8 +501,15 @@ impl Desktop {
                 return;
             }
             Err(e) => {
-                panel.archive = None;
-                panel.notice = Some(error(e));
+                if e == ReadError::Transport
+                    && browser.selection.is_some()
+                    && let Some(notice) = browser.stage.retry_notice()
+                {
+                    panel.notice = Some(notice);
+                } else {
+                    panel.archive = None;
+                    panel.notice = Some(error(e));
+                }
             }
         }
         panel.mount(window, cx);
