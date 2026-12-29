@@ -11,7 +11,7 @@ use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::{CatalogItem, MediaFilter, QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::{self, Entry, Kind};
 use iris_core::media_uri::MediaUri;
-use iris_core::player::RemoteMediaRequest;
+use iris_core::player::{RemoteMediaRequest, resolve_media_path};
 use iris_core::settings::Settings;
 
 use super::{
@@ -156,7 +156,7 @@ pub fn resolve_queue_folder(path: &Path) -> Vec<QueueItem> {
 }
 
 fn append_queue_path(items: &mut Vec<QueueItem>, path: &Path, folder_only: bool) {
-    let path = library::safe_resolve_path(path);
+    let path = resolve_media_path(path);
     if library::is_archive(&path) && path.is_file() {
         if let Ok(dir) = iris_core::archive::index_archive(&path) {
             items.extend(dir.entries.into_iter().map(|entry| {

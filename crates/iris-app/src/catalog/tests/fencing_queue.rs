@@ -401,6 +401,55 @@ fn queue_drop_skips_media_named_folders_while_multi_open_expands_them() {
     assert_eq!(favorite, CatalogItem::from_local_entry(&entries[1]));
 }
 
+#[cfg(unix)]
+#[test]
+fn photo_link_keeps_its_prefetch_key_and_queue_position_after_open() {
+    use crate::catalog::{NativeOpen, SourceOrigin};
+
+    let mut rig = CatalogRig::new("queue-photo-link");
+    let album = rig.dir.0.join("album");
+    let real = rig.dir.0.join("real.png");
+    std::fs::create_dir(&album).unwrap();
+    let [a, b, c] = ["A.png", "B.png", "C.png"].map(|name| album.join(name));
+    for path in [&a, &real, &c] {
+        std::fs::write(path, b"P1\n1 1\n0\n").unwrap();
+    }
+    std::os::unix::fs::symlink(&real, &b).unwrap();
+    let entries = library::scan_local_or_share(&album).entries;
+    rig.show_directory(album, entries, None, None);
+    let catalog = &mut rig.catalog;
+    assert_eq!(catalog.extend_queue_from_catalog(&rig.plugins), 3);
+    assert_eq!(
+        resolve_queue_paths(vec![b.clone()]),
+        [catalog.queue().items()[1].clone()]
+    );
+
+    let [a, b, c] = [a, b, c].map(MediaUri::from);
+    let plan = catalog.photo_prefetch_plan(Some(&a), Some(&a), 1, 0, &[]);
+    assert_eq!(plan.targets[1].uri, b);
+    catalog.prepare_native_queue_item(Some(&b));
+    let prepared = iris_core::player::prepare(b.as_local_path().unwrap(), None).unwrap();
+    let opened = prepared.target_uri().unwrap();
+    assert_eq!(opened, plan.targets[1].uri);
+    assert!(matches!(
+        catalog.reserve_native_item(&opened, None),
+        NativeOpen::Queue(None)
+    ));
+    assert_eq!(catalog.queue_playback(Some(&opened)), (true, Some(1)));
+    for (delta, expected) in [(1, c), (-1, a)] {
+        assert!(matches!(
+            catalog.photo_step_target(&opened, delta),
+            Some(StepAction::OpenMediaUri { uri, .. }) if uri == expected
+        ));
+    }
+
+    catalog.prepare_native_source(b);
+    assert!(matches!(
+        catalog.reserve_native_item(&opened, None),
+        NativeOpen::Source(SourceOrigin::Catalog)
+    ));
+}
+
 #[test]
 fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
     let server = LoopbackMediaServer::start(b"FAKEVIDEO".to_vec());

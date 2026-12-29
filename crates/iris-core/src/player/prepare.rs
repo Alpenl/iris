@@ -351,10 +351,46 @@ impl Prepared {
     }
 }
 
+/// Ordinary photos are sniffed from their bytes. For mandatory previews and
+/// mpv's extension-specific demuxer options, keep the target's suffix.
+fn same_media_decoder(input: &Path, target: &Path) -> bool {
+    let Some(kind) = library::kind_of(input) else {
+        return false;
+    };
+    if kind == Kind::Photo && !photo::is_preview_format(input) {
+        return library::kind_of(target) == Some(Kind::Photo) && !photo::is_preview_format(target);
+    }
+    input
+        .extension()
+        .zip(target.extension())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Use the directory entry as the media identity, just like a folder scan.
+/// Keep resolving the parent (e.g. macOS /var), directories and archives.
+pub fn resolve_media_path(input: &Path) -> PathBuf {
+    let resolved = library::safe_resolve_path(input);
+    if input != resolved
+        && same_media_decoder(input, &resolved)
+        && !library::is_slow_network_path(input)
+        && !library::is_slow_network_path(&resolved)
+        && input.is_symlink()
+        && resolved.is_file()
+        && let Some(name) = input.file_name()
+    {
+        let parent = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        return library::safe_resolve_path(parent).join(name);
+    }
+    resolved
+}
+
 /// Resolves `path` to its folder listing (or read-only archive index) and photo header
 /// metadata without blocking on slow network share `canonicalize` or full per-file `stat` scans.
 pub fn prepare(path: &Path, cached: Option<Arc<LocalDirectory>>) -> Result<Prepared> {
-    let path = library::safe_resolve_path(path);
+    let path = resolve_media_path(path);
     let meta = match std::fs::metadata(&path) {
         Ok(meta) => meta,
         Err(error) if library::kind_of(&path) == Some(Kind::Photo) => {
@@ -528,20 +564,17 @@ fn prepare_target(
 
 /// Expands selected folders in place and preserves the first occurrence of each media file.
 pub fn prepare_queue(paths: Vec<PathBuf>) -> Result<Prepared> {
-    if paths.len() == 1 {
-        let resolved = library::safe_resolve_path(&paths[0]);
-        if resolved.metadata().is_ok_and(|m| m.is_file()) && archive::is_archive(&resolved) {
-            return prepare_archive(&resolved, None, None);
-        }
-    }
+    let single = paths.len() == 1;
     let mut entries = Vec::new();
     for path in paths {
-        let path = library::safe_resolve_path(&path);
+        let path = resolve_media_path(&path);
         let Ok(metadata) = path.metadata() else {
             continue;
         };
         if metadata.is_dir() {
             entries.extend(library::scan_local_or_share(&path).entries);
+        } else if single && metadata.is_file() && archive::is_archive(&path) {
+            return prepare_archive(&path, None, None);
         } else if metadata.is_file()
             && let Some(entry) = library::entry_with_metadata(path, |_| Some(metadata))
         {
@@ -791,6 +824,73 @@ mod tests {
         assert_eq!(other.entries().len(), 2);
 
         assert!(prepare(&dir.join("missing.mp4"), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn media_links_keep_the_scanned_name_under_the_resolved_parent() {
+        use std::os::unix::fs::symlink;
+
+        let root = TestDir::new("linked-album");
+        let album = root.join("album.jpg");
+        let shortcut = root.join("shortcut.jpg");
+        let real = root.join("real.jpeg");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(&real, tiny_jpeg()).unwrap();
+        symlink(&album, &shortcut).unwrap();
+        symlink("../real.jpeg", album.join("cover.JPG")).unwrap();
+
+        let folder = library::safe_resolve_path(&album);
+        let link = folder.join("cover.JPG");
+        let input = shortcut.join("cover.JPG");
+        let scan = prepare(&shortcut, None).unwrap();
+        assert_eq!(scan.folder(), Some(folder.as_path()));
+        assert_eq!(scan.target(), Some(link.as_path()));
+        let cached = scan.directory().as_local().unwrap();
+        let mut item = prepare(&input, Some(Arc::clone(cached))).unwrap();
+        assert!(Arc::ptr_eq(cached, item.directory().as_local().unwrap()));
+        assert_eq!(item.target(), Some(link.as_path()));
+        assert_eq!(
+            item.photo_version(),
+            crate::photo::FileVersion::read(&real).as_ref()
+        );
+        assert!(item.select_native_photo((2, 1)));
+        let mut session = Session::new_headless(true).unwrap();
+        session.open(item, 0.).unwrap();
+        assert_eq!(session.current(), Some(link.as_path()));
+        assert_eq!(
+            session.current_media_uri(),
+            Some(MediaUri::from(link.clone()))
+        );
+
+        let batch = prepare_queue(vec![input.clone(), shortcut, real.clone()]).unwrap();
+        assert_eq!(batch.entries().len(), 2);
+        assert_eq!(batch.entries()[0].path, link);
+        assert_eq!(batch.entries()[1].path, library::safe_resolve_path(&real));
+        std::fs::write(real, []).unwrap();
+        let err = prepare(&input, None)
+            .err()
+            .unwrap()
+            .downcast::<UnreadablePhoto>()
+            .unwrap();
+        assert_eq!(err.path(), Some(link.as_path()));
+        assert_eq!(err.directory.folder(), Some(folder.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_photo_link_cannot_bypass_the_targets_preview_requirement() {
+        let root = TestDir::new("linked-preview");
+        let raw = root.join("camera.dng");
+        let alias = root.join("alias.jpg");
+        std::fs::write(&raw, tiny_jpeg()).unwrap();
+        std::os::unix::fs::symlink(&raw, &alias).unwrap();
+        let mut item = prepare(&alias, None).unwrap();
+        assert_eq!(
+            item.target(),
+            Some(library::safe_resolve_path(&raw).as_path())
+        );
+        assert!(!item.select_native_photo((2, 1)));
     }
 
     #[test]
