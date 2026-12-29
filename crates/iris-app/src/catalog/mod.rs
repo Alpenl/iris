@@ -124,6 +124,17 @@ pub struct CatalogPage {
     pub next_page: String,
 }
 
+/// Favorites are parsed from distinct saved keys. Path equality ignores some
+/// separators and dot components, so keep the original spelling for row actions
+/// and scan validation. Playback still navigates by MediaUri alone.
+pub fn favorite_record_key(uri: &MediaUri) -> impl Eq + std::hash::Hash + '_ {
+    let spelling = match uri {
+        MediaUri::Local(path) | MediaUri::Archive { archive: path, .. } => Some(path.as_os_str()),
+        _ => None,
+    };
+    (uri, spelling)
+}
+
 /// Stable identity shared by keyboard selection and delayed pointer callbacks.
 /// Different occurrences may play the same media, and a provider may reuse
 /// an occurrence for a different target after a refresh.
@@ -144,7 +155,7 @@ impl CatalogItemKey {
 
     pub fn resolve<'a>(&self, catalog: &'a CatalogController) -> Option<(usize, &'a CatalogItem)> {
         let row = self.source_row.as_deref().unwrap_or(&self.uri);
-        let index = catalog.items().position(row)?;
+        let index = catalog.action_row_position(row)?;
         let item = catalog.items().get(index)?;
         let offset = usize::from(catalog.cache.up_row.is_some());
         (item.uri == self.uri && item.kind == self.kind).then_some((index + offset, item))
@@ -738,9 +749,20 @@ impl CatalogController {
             .get(index.checked_sub(usize::from(self.cache.up_row.is_some()))?)
     }
 
+    fn action_row_position(&self, row: &MediaUri) -> Option<usize> {
+        let items = self.items();
+        items
+            .occurrences(row)
+            .filter(|&i| {
+                self.filter != MediaFilter::FavoritesOnly
+                    || favorite_record_key(&items.all[i].uri) == favorite_record_key(row)
+            })
+            .find_map(|i| items.rank(i))
+    }
+
     /// An action belongs to a directory occurrence, not a shared playback URI.
     pub fn item_by_row_uri(&self, row: &MediaUri) -> Option<&CatalogItem> {
-        self.items().get(self.items().position(row)?)
+        self.items().get(self.action_row_position(row)?)
     }
 
     pub fn items(&self) -> &CatalogItems {

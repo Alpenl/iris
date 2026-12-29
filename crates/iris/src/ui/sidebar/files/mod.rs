@@ -1058,6 +1058,10 @@ mod tests {
         let second = MediaUri::Local("/tmp/second.mp4".into());
         assert_eq!(favorite(first.clone()), favorite(first.clone()));
         assert_ne!(favorite(first), favorite(second));
+        assert_ne!(
+            favorite(MediaUri::parse("album/clip.mp4")),
+            favorite(MediaUri::parse("album/./clip.mp4"))
+        );
         let plugin = |id: &str| MediaUri::Plugin {
             plugin_id: "vendor.source".into(),
             source_id: "video".into(),

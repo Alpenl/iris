@@ -17,7 +17,7 @@ use iris_plugin_host::catalog_item_from_source_entry;
 
 use super::{
     CatalogController, CatalogItems, CatalogPage, CatalogRows, DirParent, FilterGap, PhotoFilter,
-    PlaySourceOrigin, StepAction,
+    PlaySourceOrigin, StepAction, favorite_record_key,
 };
 use crate::playback::SessionPort;
 use crate::plugins::{ActiveSource, PluginController};
@@ -197,6 +197,17 @@ fn same_occurrence(a: &CatalogItem, b: &CatalogItem) -> bool {
     a.uri == b.uri && a.source_row == b.source_row
 }
 
+fn same_favorite_records<'a>(
+    saved: &'a [MediaUri],
+    incoming: impl ExactSizeIterator<Item = &'a MediaUri>,
+) -> bool {
+    saved.len() == incoming.len()
+        && saved
+            .iter()
+            .map(favorite_record_key)
+            .eq(incoming.map(favorite_record_key))
+}
+
 impl CatalogRows {
     fn new(items: CatalogItems, filter: MediaFilter) -> Self {
         let mut rows = Self {
@@ -283,7 +294,7 @@ impl CatalogController {
         if Arc::ptr_eq(&self.favorite_uris, favorites) {
             return false;
         }
-        let changed = self.favorite_uris != *favorites;
+        let changed = !same_favorite_records(&self.favorite_uris, favorites.iter());
         self.favorite_uris = Arc::clone(favorites);
         if changed {
             self.invalidate_favorite_items();
@@ -1063,11 +1074,10 @@ impl CatalogController {
             .jobs
             .favorite_scan
             .finish_if(completed.generation, |_| {
-                completed
-                    .items
-                    .iter()
-                    .map(|item| &item.uri)
-                    .eq(self.favorite_uris.iter())
+                same_favorite_records(
+                    &self.favorite_uris,
+                    completed.items.iter().map(|item| &item.uri),
+                )
             })
             .is_none()
         {

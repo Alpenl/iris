@@ -10,7 +10,7 @@ use gpui::{
     prelude::FluentBuilder, px, svg,
 };
 use iris_api::v2::{Id, source::SourceEntry};
-use iris_app::catalog::CatalogItemKey;
+use iris_app::catalog::{CatalogItemKey, favorite_record_key};
 use iris_app::{DirRow, UiLocale};
 use iris_core::catalog::{CatalogItem, CatalogItemKind};
 use iris_core::library::Kind;
@@ -82,7 +82,12 @@ impl RowTarget {
         // GPUI retains pending presses by ID. Aliases can share a playback URI,
         // and a refresh can reuse a row for a different target.
         Rc::new(Self {
-            id: stable_ui_hash((generation, &item.uri, &item.source_row, item.media_kind())),
+            id: stable_ui_hash((
+                generation,
+                favorite_record_key(&item.uri),
+                &item.source_row,
+                item.media_kind(),
+            )),
             generation,
             item: CatalogItemKey::new(item),
         })

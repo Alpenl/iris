@@ -20,9 +20,9 @@ use iris_core::store::{QueueStoreError, Store};
 
 use super::{CatalogRig, NEXT, SHUFFLE_NEXT, WRAP_NEXT, WRAP_SHUFFLE_NEXT};
 use crate::catalog::{
-    DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction, StepOptions,
-    can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path, parse_direct_stream_input,
-    plan_open_paths, resolve_queue_paths,
+    CatalogItemKey, DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction,
+    StepOptions, can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path,
+    parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
 use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
 use crate::test_support::{
@@ -2595,6 +2595,74 @@ fn trash_skips_every_favorite_spelling_in_the_album_and_captured_source() {
             assert!(catalog.store().is_favorite(&alias));
             std::fs::rename(&trash, path).unwrap();
         }
+    }
+}
+
+#[test]
+fn favorite_alias_actions_select_only_the_saved_record() {
+    let mut rig = CatalogRig::new("favorite-alias-actions");
+    let catalog = &mut rig.catalog;
+    for path in ["album/clip.mp4", "album/./clip.mp4"] {
+        assert!(catalog.toggle_favorite(&MediaUri::parse(path), &rig.plugins, None, None));
+    }
+    catalog.set_filter(MediaFilter::FavoritesOnly, None);
+    let scan = catalog.begin_favorite_scan().unwrap().run();
+    assert!(catalog.finish_favorite_scan(scan, None));
+    let first = catalog.items()[0].uri.clone();
+    let second = catalog.items()[1].uri.clone();
+    assert_eq!(first, second);
+    assert_ne!(first.to_uri_string(), second.to_uri_string());
+    let key = CatalogItemKey::new(&catalog.items()[1]);
+    let (_, selected) = key.resolve(catalog).unwrap();
+    assert_eq!(selected.uri.to_uri_string(), second.to_uri_string());
+    assert_eq!(
+        catalog
+            .item_by_row_uri(&second)
+            .unwrap()
+            .uri
+            .to_uri_string(),
+        second.to_uri_string()
+    );
+
+    assert!(!catalog.toggle_favorite(&second, &rig.plugins, None, None));
+    let scan = catalog.begin_favorite_scan().unwrap().run();
+    assert!(catalog.finish_favorite_scan(scan, None));
+    assert!(catalog.item_by_row_uri(&first).is_some());
+    assert!(catalog.item_by_row_uri(&second).is_none());
+    assert!(key.resolve(catalog).is_none());
+}
+
+#[test]
+fn favorite_alias_replacement_retires_cached_and_pending_rows() {
+    let original = MediaUri::parse("album/clip.mp4");
+    let alias = MediaUri::parse("album/./clip.mp4");
+    for pending in [false, true] {
+        let mut rig = CatalogRig::new("favorite-alias-refresh");
+        let data_dir = rig.data_dir();
+        let catalog = &mut rig.catalog;
+        assert!(catalog.toggle_favorite(&original, &rig.plugins, None, None));
+        catalog.set_filter(MediaFilter::FavoritesOnly, None);
+        let old = catalog.begin_favorite_scan().unwrap().run();
+        if !pending {
+            assert!(catalog.finish_favorite_scan(old.clone(), None));
+        }
+        let mut peer = Store::load_from_dir(&data_dir);
+        assert!(peer.remove_favorite(&original));
+        assert!(peer.toggle_favorite(&alias));
+        assert!(catalog.refresh_shared_stores());
+        assert!(catalog.items().is_empty());
+        let fresh = catalog.begin_favorite_scan().unwrap().run();
+        assert!(!catalog.finish_favorite_scan(old.clone(), None));
+        // A scan from another window can also have a matching generation.
+        let mut foreign = old;
+        foreign.generation = fresh.generation;
+        assert!(!catalog.finish_favorite_scan(foreign, None));
+        assert!(catalog.finish_favorite_scan(fresh, None));
+        assert!(catalog.store().is_favorite(&catalog.items()[0].uri));
+        assert_eq!(
+            catalog.items()[0].uri.to_uri_string(),
+            alias.to_uri_string()
+        );
     }
 }
 
