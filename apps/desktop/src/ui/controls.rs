@@ -140,9 +140,13 @@ impl Desktop {
                 "position",
                 "播放进度",
                 &self.time_focus,
-                state.position.as_secs_f64(),
+                state.timeline_position().as_secs_f64(),
                 duration.as_secs_f64(),
-                time_label(state.position),
+                if state.ended {
+                    format!("已结束，最后位置 {}", time_label(state.position))
+                } else {
+                    time_label(state.position)
+                },
             ),
             Slider::Volume => (
                 "volume",
@@ -280,6 +284,28 @@ impl Desktop {
                     cx,
                 ),
                 "up" | "down" => self.adjust(Slider::Volume, stroke.key == "up", cx),
+                "a" if !modifiers.shift && !key.is_held => {
+                    if self
+                        .player
+                        .state()
+                        .audio
+                        .is_some_and(|track| track.count > 1)
+                    {
+                        self.perform(Action::CycleAudio, cx);
+                    } else if self.media.is_some() {
+                        self.message = Some("当前媒体没有其他音轨");
+                        cx.notify();
+                    }
+                }
+                "[" | "]" | "backspace" if !modifiers.shift && !key.is_held => {
+                    let speed = self.player.state().speed_percent;
+                    let target = match stroke.key.as_str() {
+                        "[" => speed.saturating_sub(10),
+                        "]" => speed.saturating_add(10),
+                        _ => 100,
+                    };
+                    self.perform(Action::SpeedPercent(target), cx);
+                }
                 _ => return,
             }
         }
@@ -394,8 +420,13 @@ impl Render for Desktop {
             .border_color(rgb(LINE))
             .child(clock)
             .when_some(state.duration, |v, total| {
-                v.child(self.slider(Slider::Time, cx))
-                    .child(div().text_color(rgb(SECONDARY)).child(time_label(total)))
+                v.child(self.slider(Slider::Time, cx)).child(
+                    div().text_color(rgb(SECONDARY)).child(if state.ended {
+                        "已结束".to_owned()
+                    } else {
+                        time_label(total)
+                    }),
+                )
             });
         let footer = div()
             .h(px(36.))
@@ -405,6 +436,28 @@ impl Render for Desktop {
             .px(px(8.))
             .gap(px(8.))
             .child(self.button(Button::Toggle, window, cx))
+            .when_some(state.audio.filter(|track| track.count > 1), |v, track| {
+                let label = format!("音轨 {}/{}", track.ordinal, track.count);
+                v.child(
+                    div()
+                        .id("audio-track")
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .text_color(rgb(SECONDARY))
+                        .child(label),
+                )
+            })
+            .when(state.speed_percent != 100, |v| {
+                let speed = format!("{:.2}×", f64::from(state.speed_percent) / 100.);
+                v.child(
+                    div()
+                        .id("playback-rate")
+                        .role(Role::Status)
+                        .aria_label(format!("播放速度 {speed}"))
+                        .text_color(rgb(SECONDARY))
+                        .child(speed),
+                )
+            })
             .child(div().flex_1())
             .child(
                 svg()

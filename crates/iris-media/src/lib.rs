@@ -14,6 +14,8 @@ use std::{
     thread::JoinHandle,
 };
 
+#[cfg(test)]
+mod timeline;
 mod worker;
 
 #[derive(Debug)]

@@ -34,6 +34,13 @@ pub enum Phase {
     Closed,
 }
 
+/// Display numbers within one load, never persistent track identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioTrack {
+    pub ordinal: usize,
+    pub count: usize,
+}
+
 /// Only the media clock can confirm progress, pause and end-of-file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
@@ -42,9 +49,21 @@ pub struct State {
     pub paused: bool,
     pub ended: bool,
     pub volume: u8,
+    pub audio: Option<AudioTrack>,
+    pub speed_percent: u16,
 }
 
 impl State {
+    /// A confirmed end fills the seek bar even if the last PTS falls short
+    /// of the declared duration. Relative seeks always use `position`.
+    pub fn timeline_position(&self) -> Duration {
+        if self.ended {
+            self.duration.unwrap_or(self.position)
+        } else {
+            self.position
+        }
+    }
+
     /// Parse against the observed clock at submission, never a speculative seek.
     pub fn jump(&self, input: &str) -> Option<Action> {
         let total = self.duration?;
@@ -67,6 +86,8 @@ impl Default for State {
             paused: false,
             ended: false,
             volume: 100,
+            audio: None,
+            speed_percent: 100,
         }
     }
 }
@@ -77,6 +98,8 @@ pub enum Action {
     Replay,
     Seek(Duration),
     Volume(u8),
+    CycleAudio,
+    SpeedPercent(u16),
 }
 
 /// Constructed only for the current live session.
@@ -160,6 +183,8 @@ impl Session {
             Action::Toggle if self.state.ended => Action::Replay,
             Action::Seek(position) => Action::Seek(position.min(self.state.duration?)),
             Action::Volume(volume) => Action::Volume(volume.min(100)),
+            Action::CycleAudio if self.state.audio.is_none_or(|t| t.count < 2) => return None,
+            Action::SpeedPercent(percent) => Action::SpeedPercent(percent.clamp(25, 400)),
             other => other,
         };
         Some(Command { id, action })
@@ -183,6 +208,65 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_numbers_are_local_to_a_load_and_rate_requests_are_bounded() {
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        session.observe(id, State::default());
+        assert!(session.command(Action::CycleAudio).is_none());
+        let mut state = State {
+            audio: Some(AudioTrack {
+                ordinal: 1,
+                count: 1,
+            }),
+            ..State::default()
+        };
+        session.observe(id, state);
+        assert!(session.command(Action::CycleAudio).is_none());
+        state.audio = Some(AudioTrack {
+            ordinal: 2,
+            count: 2,
+        });
+        session.observe(id, state);
+        assert_eq!(session.command(Action::CycleAudio).unwrap().id(), id);
+        for (request, expected) in [(0, 25), (150, 150), (65535, 400)] {
+            assert_eq!(
+                session
+                    .command(Action::SpeedPercent(request))
+                    .unwrap()
+                    .action(),
+                Action::SpeedPercent(expected),
+            );
+        }
+        assert_eq!(session.state().speed_percent, 100);
+        session.begin().unwrap();
+        assert!(!session.observe(id, state));
+        assert_eq!(session.state().audio, None);
+    }
+
+    #[test]
+    fn eof_completes_progress_without_rewriting_the_source_clock() {
+        let mut state = State {
+            duration: Some(Duration::from_millis(7500)),
+            position: Duration::from_millis(5950),
+            ..State::default()
+        };
+        assert_eq!(state.timeline_position(), state.position);
+        state.ended = true;
+        assert_eq!(state.timeline_position(), Duration::from_millis(7500));
+        assert_eq!(state.position, Duration::from_millis(5950));
+        assert_eq!(
+            state.jump("-1"),
+            Some(Action::Seek(Duration::from_millis(4950)))
+        );
+        state.ended = false;
+        state.position = Duration::from_millis(400);
+        assert_eq!(state.timeline_position(), state.position);
+        state.duration = None;
+        state.ended = true;
+        assert_eq!(state.timeline_position(), state.position);
+    }
 
     #[test]
     fn jump_requires_a_real_duration_and_does_not_optimistically_seek() {

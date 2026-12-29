@@ -12,6 +12,7 @@ pub enum Value {
     Int(i64),
     Double(f64),
     Str(String),
+    AudioTracks(Vec<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum Format {
     Int,
     Double,
     Str,
+    /// Only the audio IDs are copied out of the track-list node.
+    AudioTracks,
 }
 
 impl Format {
@@ -29,6 +32,7 @@ impl Format {
             Format::Int => sys::MPV_FORMAT_INT64,
             Format::Double => sys::MPV_FORMAT_DOUBLE,
             Format::Str => sys::MPV_FORMAT_STRING,
+            Format::AudioTracks => sys::MPV_FORMAT_NODE,
         }
     }
 }
@@ -348,6 +352,16 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
 /// # Safety
 /// `result` must be a valid mpv node returned by a successful command or property read.
 pub(crate) unsafe fn node_int(result: &sys::mpv_node, field: &[u8]) -> Option<i64> {
+    // SAFETY: the map and all its values live for the duration of this call.
+    let value = unsafe { field_node(result, field)? };
+    if value.format != sys::MPV_FORMAT_INT64 {
+        return None;
+    }
+    // SAFETY: the format selects the active union member.
+    Some(unsafe { value.u.int64 })
+}
+
+unsafe fn field_node<'a>(result: &'a sys::mpv_node, field: &[u8]) -> Option<&'a sys::mpv_node> {
     const MAX_MAP_ENTRIES: usize = 1024;
     if result.format != sys::MPV_FORMAT_NODE_MAP {
         return None;
@@ -375,12 +389,49 @@ pub(crate) unsafe fn node_int(result: &sys::mpv_node, field: &[u8]) -> Option<i6
         let key = unsafe { CStr::from_ptr(key_ptr) };
         // SAFETY: `values` is a non-null array of at least `len` elements and `i < len`.
         let value = unsafe { &*list.values.add(i) };
-        if key.to_bytes() == field && value.format == sys::MPV_FORMAT_INT64 {
-            // SAFETY: `value.format == MPV_FORMAT_INT64` selects the `int64` union field.
-            return Some(unsafe { value.u.int64 });
+        if key.to_bytes() == field {
+            return Some(value);
         }
     }
     None
+}
+
+/// Extract just the audio IDs. Never keep event memory, titles or paths.
+unsafe fn audio_tracks(node: &sys::mpv_node) -> Option<Vec<u32>> {
+    if node.format != sys::MPV_FORMAT_NODE_ARRAY {
+        return None;
+    }
+    // SAFETY: a live array node selects the list member.
+    let list = unsafe { node.u.list.as_ref()? };
+    let len = usize::try_from(list.num).ok()?;
+    if len > 1024 || (len != 0 && list.values.is_null()) {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for i in 0..len {
+        // SAFETY: libmpv supplies len values, borrowed until the next event.
+        let track = unsafe { &*list.values.add(i) };
+        // SAFETY: the track map belongs to the same libmpv event.
+        let kind = unsafe { field_node(track, b"type")? };
+        if kind.format != sys::MPV_FORMAT_STRING {
+            return None;
+        }
+        // SAFETY: a non-null libmpv string is NUL terminated.
+        let ptr = unsafe { kind.u.string };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: checked the tag and pointer above, no borrow escapes.
+        if unsafe { CStr::from_ptr(ptr) }.to_bytes() == b"audio" {
+            // SAFETY: same live map as above.
+            let id = u32::try_from(unsafe { node_int(track, b"id")? }).ok()?;
+            if id == 0 || ids.contains(&id) {
+                return None;
+            }
+            ids.push(id);
+        }
+    }
+    Some(ids)
 }
 
 /// # Safety
@@ -394,6 +445,8 @@ pub(crate) unsafe fn display_size(node: &sys::mpv_node) -> Option<(i64, i64)> {
 /// # Safety
 /// `p` must point to a valid `mpv_event_property` whose `data` matches `p.format`.
 unsafe fn decode_property(p: &sys::mpv_event_property) -> (String, Value) {
+    // SAFETY: `p.name` is either null or a valid NUL-terminated C string from mpv.
+    let name = unsafe { lossy(p.name) };
     let value = if p.data.is_null() {
         Value::None
     } else {
@@ -404,12 +457,13 @@ unsafe fn decode_property(p: &sys::mpv_event_property) -> (String, Value) {
                 sys::MPV_FORMAT_INT64 => Value::Int(*p.data.cast::<i64>()),
                 sys::MPV_FORMAT_DOUBLE => Value::Double(*p.data.cast::<f64>()),
                 sys::MPV_FORMAT_STRING => Value::Str(lossy(*p.data.cast::<*const c_char>())),
+                sys::MPV_FORMAT_NODE if name == "track-list" => {
+                    audio_tracks(&*p.data.cast()).map_or(Value::None, Value::AudioTracks)
+                }
                 _ => Value::None,
             }
         }
     };
-    // SAFETY: `p.name` is either null or a valid NUL-terminated C string from mpv.
-    let name = unsafe { lossy(p.name) };
     (name, value)
 }
 
@@ -434,6 +488,67 @@ mod tests {
     use crate::sys;
 
     use super::{EndReason, Event, Value, decode_event, decode_raw_frame, node_int};
+
+    #[test]
+    fn track_lists_ignore_non_audio_and_reject_invalid_ids_and_lengths() {
+        let mut keys = [c"type".as_ptr().cast_mut(), c"id".as_ptr().cast_mut()];
+        let mut fields = [
+            sys::mpv_node {
+                u: sys::mpv_node_u {
+                    string: c"audio".as_ptr().cast_mut(),
+                },
+                format: sys::MPV_FORMAT_STRING,
+            },
+            sys::mpv_node {
+                u: sys::mpv_node_u { int64: 17 },
+                format: sys::MPV_FORMAT_INT64,
+            },
+        ];
+        let mut parse = |fields: &mut [sys::mpv_node; 2], count: i32, null_items: bool| {
+            assert!(count <= 2 || null_items);
+            let mut map = sys::mpv_node_list {
+                num: 2,
+                keys: keys.as_mut_ptr(),
+                values: fields.as_mut_ptr(),
+            };
+            let entry = sys::mpv_node {
+                format: sys::MPV_FORMAT_NODE_MAP,
+                u: sys::mpv_node_u { list: &raw mut map },
+            };
+            let mut items = [entry, entry];
+            let mut list = sys::mpv_node_list {
+                num: count,
+                keys: ptr::null_mut(),
+                values: if null_items {
+                    ptr::null_mut()
+                } else {
+                    items.as_mut_ptr()
+                },
+            };
+            let node = sys::mpv_node {
+                format: sys::MPV_FORMAT_NODE_ARRAY,
+                u: sys::mpv_node_u {
+                    list: &raw mut list,
+                },
+            };
+            // SAFETY: both maps and all strings live through decoding.
+            // Invalid counts only appear alongside a null item pointer.
+            unsafe { super::audio_tracks(&node) }
+        };
+        assert_eq!(parse(&mut fields, 1, false), Some(vec![17]));
+        assert_eq!(parse(&mut fields, 2, false), None);
+        fields[1].u.int64 = -1;
+        assert_eq!(parse(&mut fields, 1, false), None);
+        fields[1].format = sys::MPV_FORMAT_NONE;
+        assert_eq!(parse(&mut fields, 1, false), None);
+        fields[0].u.string = c"video".as_ptr().cast_mut();
+        assert_eq!(parse(&mut fields, 1, false), Some(vec![]));
+        fields[0].u.string = ptr::null_mut();
+        assert_eq!(parse(&mut fields, 1, false), None);
+        for count in [-1, 1, i32::MAX] {
+            assert_eq!(parse(&mut fields, count, true), None);
+        }
+    }
 
     #[test]
     fn decode_event_guards_null_data_pointers() {

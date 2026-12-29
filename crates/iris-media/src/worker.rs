@@ -1,5 +1,5 @@
 use super::{Error, Frame, Shared, Update};
-use iris_core::{Action, Command, LoadId, State};
+use iris_core::{AudioTrack, Command, LoadId, State};
 use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value, render::SoftwareRenderer};
 use std::{
     path::Path,
@@ -7,6 +7,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+mod transport;
+use transport::Receipts;
 
 fn open(volume: u8) -> iris_mpv::Result<Mpv> {
     let mut client = Mpv::create()?;
@@ -56,6 +59,11 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
         ("dheight", Format::Int),
         ("vid", Format::Str),
         ("aid", Format::Str),
+        ("track-list", Format::AudioTracks),
+        ("speed", Format::Double),
+        ("seeking", Format::Flag),
+        ("current-ao", Format::Str),
+        ("audio-params/samplerate", Format::Int),
     ]
     .into_iter()
     .enumerate()
@@ -63,72 +71,6 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
         client.observe_property(i as u64 + 1, name, format)?;
     }
     Ok(client)
-}
-
-// One outstanding transport command per session. The client can deliver
-// its receipt after newer observations. Never use a receipt as a clock.
-#[derive(Default)]
-struct Receipts {
-    last: u64,
-    pending: Option<Action>,
-}
-
-#[derive(Debug, PartialEq)]
-enum Reply {
-    Stale,
-    Done,
-    Rejected(Action),
-    Resume,
-}
-
-impl Receipts {
-    fn ready(&self) -> bool {
-        self.pending.is_none()
-    }
-
-    fn begin(&mut self, action: Action) -> u64 {
-        debug_assert!(self.ready());
-        // 0 ignores replies and 1 is reserved for loadfile.
-        self.last = self.last.wrapping_add(1).max(2);
-        self.pending = Some(action);
-        self.last
-    }
-
-    fn reply(&mut self, id: u64, error: i32) -> Reply {
-        if id != self.last {
-            return Reply::Stale;
-        }
-        let Some(action) = self.pending.take() else {
-            return Reply::Stale;
-        };
-        if error < 0 {
-            return Reply::Rejected(action);
-        }
-        if action == Action::Replay {
-            Reply::Resume
-        } else {
-            Reply::Done
-        }
-    }
-
-    fn submit(&mut self, client: &Mpv, action: Action, resume: bool) -> Option<Action> {
-        let id = self.begin(action);
-        let queued = match action {
-            Action::Toggle if resume => client.command_with_reply(id, &["set", "pause", "no"]),
-            Action::Toggle => client.command_with_reply(id, &["cycle", "pause"]),
-            Action::Replay => client.command_with_reply(id, &["seek", "0", "absolute+exact"]),
-            Action::Seek(at) => client.command_with_reply(
-                id,
-                &["seek", &at.as_secs_f64().to_string(), "absolute+exact"],
-            ),
-            Action::Volume(level) => client.set_property_f64_with_reply(id, "volume", level.into()),
-        };
-        if queued.is_err() {
-            self.pending.take()
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Default)]
@@ -139,12 +81,35 @@ struct Observed {
     loaded: bool,
     has_frame: bool,
     no_video: bool,
-    has_audio: bool,
+    aid: Option<u32>,
+    tracks: Vec<u32>,
+    audio_output: bool,
+    audio_samples: bool,
+    seeking: bool,
 }
 
 impl Observed {
     fn ready(&self) -> bool {
-        self.loaded && (self.has_frame || (self.no_video && self.has_audio))
+        self.loaded && (self.has_frame || (self.no_video && self.aid.is_some()))
+    }
+
+    fn next_audio(&self) -> Option<u32> {
+        let track = self.state.audio?;
+        if track.count < 2 {
+            return None;
+        }
+        self.tracks.get(track.ordinal % track.count).copied()
+    }
+
+    fn refresh_audio(&mut self) {
+        self.state.audio = self
+            .tracks
+            .iter()
+            .position(|&id| Some(id) == self.aid)
+            .map(|index| AudioTrack {
+                ordinal: index + 1,
+                count: self.tracks.len(),
+            });
     }
 
     fn property(&mut self, name: &str, value: Value) {
@@ -166,7 +131,30 @@ impl Observed {
             ("dwidth", Value::Int(v)) => self.width = v,
             ("dheight", Value::Int(v)) => self.height = v,
             ("vid", Value::Str(v)) => self.no_video = v == "no",
-            ("aid", Value::Str(v)) => self.has_audio = v.parse::<u32>().is_ok_and(|n| n > 0),
+            ("current-ao", value) => {
+                self.audio_output = matches!(value, Value::Str(v) if !v.is_empty())
+            }
+            ("audio-params/samplerate", value) => {
+                self.audio_samples = matches!(value, Value::Int(v) if v>0)
+            }
+            ("seeking", value) => self.seeking = !matches!(value, Value::Flag(false)),
+            ("aid", value) => {
+                self.aid = match value {
+                    Value::Str(v) => v.parse::<u32>().ok().filter(|&n| n > 0),
+                    _ => None,
+                };
+                self.refresh_audio();
+            }
+            ("track-list", value) => {
+                self.tracks = match value {
+                    Value::AudioTracks(ids) => ids,
+                    _ => Vec::new(),
+                };
+                self.refresh_audio();
+            }
+            ("speed", Value::Double(v)) if v.is_finite() && v > 0. => {
+                self.state.speed_percent = (v * 100.).round() as u16;
+            }
             _ => {}
         }
     }
@@ -241,23 +229,11 @@ pub(super) fn run(
             if shared.stop.is_cancelled() {
                 return Ok(());
             }
-            if let Event::CommandReply { id, error } = event
-                && id > 1
-            {
-                match receipts.reply(id, error) {
-                    Reply::Rejected(action) => rejected = Some(action),
-                    Reply::Resume => rejected = receipts.submit(&client, Action::Toggle, true),
-                    Reply::Done | Reply::Stale => {}
-                }
-            } else {
-                current.event(event)?;
-            }
+            rejected = receipts.observe(&client, &current, &event).or(rejected);
+            current.event(event)?;
         }
-        if receipts.ready()
-            && let Ok(command) = commands.try_recv()
-        {
-            let failed = receipts.submit(&client, command.action(), false);
-            rejected = failed.or(rejected);
+        if rejected.is_none() {
+            rejected = receipts.dispatch(&client, &current, &commands);
         }
         let visible = shared.visible.load(Ordering::Relaxed);
         if current.loaded && !visible {
@@ -305,7 +281,7 @@ pub(super) fn run(
         // Both callbacks and the command sender unpark this one worker.
         // Retain an opening deadline even when no event arrives.
         if rejected.is_none() {
-            thread::park_timeout(Duration::from_millis(250));
+            thread::park_timeout(receipts.idle_wait());
         }
     }
     Ok(())
@@ -319,19 +295,6 @@ mod tests {
     fn isolated_player_options_are_accepted_by_the_linked_sdk() {
         let mut client = open(100).expect("isolated libmpv initialization");
         assert!(client.bind_event_thread().is_err());
-    }
-
-    #[test]
-    fn delayed_or_failed_controls_cannot_end_the_player() {
-        let mut receipts = Receipts::default();
-        let first = receipts.begin(Action::Toggle);
-        assert_eq!(receipts.reply(first + 1, -1), Reply::Stale);
-        assert!(!receipts.ready());
-        assert_eq!(receipts.reply(first, -1), Reply::Rejected(Action::Toggle));
-        let replay = receipts.begin(Action::Replay);
-        assert_eq!(receipts.reply(first, -1), Reply::Stale);
-        assert_eq!(receipts.reply(replay, 0), Reply::Resume);
-        assert!(receipts.ready());
     }
 
     #[test]

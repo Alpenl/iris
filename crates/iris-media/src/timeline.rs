@@ -1,0 +1,113 @@
+//! Real libmpv transport. The known marker schedule is independent of the
+//! decoder. See tests/probes/media for the reversible synthetic input.
+use super::{Playback, Update};
+use iris_core::{Action, Session, State};
+use std::{
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+
+const CLIP: &[u8] = include_bytes!("../../../tests/probes/media/timeline.mkv");
+
+fn wait(player: &Playback, wake: &Receiver<()>, accept: impl Fn(&Update) -> bool) -> State {
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut last = None;
+    loop {
+        if wake
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            panic!("did not reach the expected frame, last observation {last:?}");
+        }
+        if let Some(next) = player.take() {
+            let update = next.expect("read local tracks");
+            assert!(update.rejected.is_none(), "rejected {:?}", update.rejected);
+            last = Some(update.state);
+            if accept(&update) {
+                return update.state;
+            }
+        }
+        assert!(Instant::now() < until, "frame deadline {last:?}");
+    }
+}
+
+fn frame_at(u: &Update, millis: u64, luma: u8) -> bool {
+    if u.state.position.abs_diff(Duration::from_millis(millis)) > Duration::from_millis(10) {
+        return false;
+    }
+    // Sample away from the subtitle. Limited-range YUV is converted to BGRA.
+    u.frame.as_ref().is_some_and(|f| {
+        f.bgra
+            .get(..3)
+            .is_some_and(|rgb| rgb.iter().all(|&v| v.abs_diff(luma) < 10))
+    })
+}
+
+#[test]
+fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("same-title.mkv");
+    std::fs::write(&file, CLIP).unwrap();
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let player = Playback::start(id, file, 0, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    let loaded = wait(&player, &rx, |u| {
+        u.state.audio.is_some_and(|track| track.count == 2) && u.state.duration.is_some()
+    });
+    assert!(session.observe(id, loaded));
+    let send = |action| player.send(session.command(action).unwrap()).unwrap();
+    let seek = |ms| send(Action::Seek(Duration::from_millis(ms)));
+    send(Action::Toggle);
+    wait(&player, &rx, |u| u.state.paused);
+    // [2s, 3s) has no samples. Never publish the requested time as an
+    // observed position just because the command was accepted.
+    seek(2350);
+    wait(&player, &rx, |u| frame_at(u, 3000, 133));
+    let mut expected = loaded.audio.unwrap().ordinal;
+    for round in 0..16 {
+        seek(5400);
+        wait(&player, &rx, |u| frame_at(u, 5400, 232));
+        expected = 3 - expected;
+        send(Action::CycleAudio);
+        let speed = if round >= 8 && round % 2 == 0 {
+            150
+        } else {
+            100
+        };
+        if round >= 8 {
+            send(Action::SpeedPercent(speed));
+        }
+        seek(1400);
+        wait(&player, &rx, |u| {
+            u.state.paused
+                && u.state.audio.is_some_and(|a| a.ordinal == expected)
+                && u.state.speed_percent == speed
+                && frame_at(u, 1400, 75)
+        });
+    }
+    seek(5400);
+    wait(&player, &rx, |u| frame_at(u, 5400, 232));
+    send(Action::Toggle);
+    let end = wait(&player, &rx, |u| u.state.ended);
+    assert!(
+        end.position.abs_diff(Duration::from_millis(5950)) < Duration::from_millis(100),
+        "{end:?}"
+    );
+    assert_eq!(end.timeline_position(), end.duration.unwrap());
+    assert!(session.observe(id, end));
+    player
+        .send(session.command(Action::Toggle).unwrap())
+        .unwrap();
+    wait(&player, &rx, |u| {
+        !u.state.ended
+            && !u.state.paused
+            && u.state.position < Duration::from_secs(1)
+            && u.frame.is_some()
+    });
+    player.shutdown().unwrap();
+    dir.close().unwrap();
+}
