@@ -1,0 +1,72 @@
+name: Inspect Pipi device bootstrap and registration flow
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-device-bootstrap.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+          jadx/bin/jadx --version
+      - name: Decompile bootstrap and request classes
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          test -s pipigx.apk
+          mkdir -p review decompiled
+          targets=(
+            "cn.xiaochuankeji.zuiyouLite.delegate.s"
+            "cn.xiaochuankeji.zuiyouLite.delegate.v"
+            "cn.xiaochuankeji.zuiyouLite.app.AppController"
+            "cn.xiaochuankeji.base.BaseApplication"
+            "p8.a"
+            "p8.b"
+            "z6.d"
+            "x8.c"
+            "x8.a"
+            "cn.xiaochuankeji.zuiyouLite.api.post.PostListService"
+            "com.izuiyou.network.NetCrypto"
+            "cn.xiaochuankeji.zuiyouLite.ui.recommend.RecommendListModel"
+          )
+          for target in "${targets[@]}"; do
+            safe=$(printf '%s' "$target" | tr '.' '_')
+            echo "Decompiling $target"
+            jadx/bin/jadx -r -j 8 --single-class "$target" --single-class-output "review/$safe.java" pipigx.apk || true
+          done
+          grep -RInE 'registerDID|updateDeviceID|updateCurrentDid|deviceID\(|device_id|h_did|did/register|register.*did|register.*device|device.*register|token|/index/|init.*device|device.*init' review > review/bootstrap-hits.txt || true
+          echo '=== bootstrap hit index ==='
+          sed -n '1,1200p' review/bootstrap-hits.txt
+          for f in review/*.java; do
+            echo "===== $f ====="
+            sed -n '1,1000p' "$f"
+          done
+          tar -czf pipigx-device-bootstrap.tar.gz review
+      - name: Upload bootstrap source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-device-bootstrap
+          path: pipigx-device-bootstrap.tar.gz
+          retention-days: 3
