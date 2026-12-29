@@ -59,6 +59,11 @@ jobs:
             jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
           done
           grep -RInE 'guestRegister|register_guest|loadRecommend|feedSession|session_id|next_cb|h_did|h_av|h_pipi|h_ts|X-Xc|NetCrypto|sign' review > review/source-hits.txt || true
+      - name: Install JDK for Ghidra
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: Decompile native crypto JNI functions
         shell: bash
         run: |
