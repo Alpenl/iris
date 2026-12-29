@@ -17,6 +17,7 @@ iris-plugin-sdk = "0.8"
 url = "2"
 aes = "0.8"
 base64 = "0.22"
+md-5 = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rand_chacha = { version = "0.3", default-features = false }
