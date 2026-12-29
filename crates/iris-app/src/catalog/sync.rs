@@ -1112,13 +1112,9 @@ impl CatalogController {
     /// was the last item (never wrapping), and returns `None` when no remaining photos exist.
     fn next_photo_after_trash(&self, uri: &MediaUri) -> Option<MediaUri> {
         if self.is_queue_active(Some(uri)) {
-            // The displayed photo may already be hidden by a new rating.
-            // Locate its original slot and filter only the possible successors.
+            // A hidden current photo still anchors the step in the original queue.
             return [1, -1].into_iter().find_map(|dir| {
-                self.queue
-                    .step_photo_matching(uri, dir, false, |candidate| {
-                        self.photo_filter.matches(candidate, &self.store)
-                    })
+                self.queue_photo_step(uri, dir, false)
                     .map(|item| item.uri.clone())
             });
         }
@@ -1276,9 +1272,7 @@ impl CatalogController {
             return None;
         }
         if self.navigates_queue(current) {
-            let next = self.queue.step_photo_matching(current, dir, true, |uri| {
-                self.photo_filter.matches(uri, &self.store)
-            })?;
+            let next = self.queue_photo_step(current, dir, true)?;
             return Some(StepAction::OpenMediaUri {
                 replay: None,
                 uri: next.uri.clone(),

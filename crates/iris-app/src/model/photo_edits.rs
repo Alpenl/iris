@@ -191,7 +191,7 @@ impl<S: SessionPort> AppModel<S> {
         if !self.can_cull_photos() {
             0
         } else if self.photo_queue_active() {
-            self.catalog.local_queue_photos().count()
+            self.catalog.local_queue_photo_count()
         } else {
             self.catalog.local_photo_count()
         }

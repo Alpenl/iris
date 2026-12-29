@@ -1010,7 +1010,14 @@ fn photo_gallery_and_export_share_local_order_and_freeze_the_selected_paths() {
     assert_eq!(app.filtered_local_photos(), [c.clone(), a, b.clone()]);
     assert_eq!(app.matching_photo_count(), 3);
     filter(&mut app, Rating::Unrated, Color::Any);
-    assert_eq!(app.filtered_local_photos(), [c, b.clone()]);
+    assert_eq!(app.filtered_local_photos(), [c.clone(), b.clone()]);
+    let album = app.filtered_photos();
+    assert!(app.move_queue_item(4, 0));
+    assert_eq!(app.matching_photo_count(), 2);
+    assert_eq!(app.filtered_local_photos(), [b.clone(), c.clone()]);
+    assert_eq!(album[0], MediaUri::Local(c));
+    assert_eq!(app.filtered_photos()[0], MediaUri::Local(b.clone()));
+    assert!(app.move_queue_item(0, 4));
     filter(&mut app, Rating::AtLeast(5), Color::Any);
     assert!(app.filtered_local_photos().is_empty());
     assert_eq!(before, app.catalog().queue_items_snapshot());

@@ -1024,7 +1024,10 @@ impl<S: SessionPort> AppModel<S> {
             return false;
         };
         if self.catalog.navigates_queue(&current) {
-            return delta != 0 && self.catalog.has_other_queue_photo(&current);
+            return self
+                .catalog
+                .queue_photo_step(&current, delta, true)
+                .is_some();
         }
         if (current.as_local_path().is_some() || current.is_archive())
             && self.playback.pending_uri().is_none()

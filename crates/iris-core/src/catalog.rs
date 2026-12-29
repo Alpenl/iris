@@ -1288,13 +1288,13 @@ impl PlayQueue {
         self.step_photo_matching(current, delta, true, |_| true)
     }
 
-    /// Retain queue order and removed-item anchors when culling a subset.
+    /// Retain order and removal anchors. Test the base row index even in shuffle order.
     pub fn step_photo_matching(
         &self,
         current: &MediaUri,
         delta: isize,
         wrap: bool,
-        matches: impl Fn(&MediaUri) -> bool,
+        matches: impl Fn(usize) -> bool,
     ) -> Option<&QueueItem> {
         let dir = delta.signum();
         if dir == 0 {
@@ -1321,7 +1321,7 @@ impl PlayQueue {
         for _ in 0..count {
             let index = plan.map_or(slot, |order| order[slot]);
             let item = &self.items[index];
-            if item.kind == Kind::Photo && &item.uri != current && matches(&item.uri) {
+            if item.kind == Kind::Photo && &item.uri != current && matches(index) {
                 return Some(item);
             }
             slot = (slot as isize + dir).rem_euclid(len as isize) as usize;

@@ -1,10 +1,11 @@
 //! Per-window photo filters operate on the accepted in-memory mark snapshot.
 //! The original queue, media, and text search remain untouched.
 
+use std::cell::RefMut;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use iris_core::catalog::{MediaFilter, step_index};
+use iris_core::catalog::{MediaFilter, QueueItem, step_index};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{ColorLabel, Store};
@@ -75,9 +76,9 @@ impl PhotoFilter {
 // paths from a previous queue (including private photos) alive.
 #[derive(Default)]
 pub(super) struct QueuePhotos {
-    revision: u64,
-    filter: PhotoFilter,
-    marks: Option<u64>,
+    key: Option<(u64, PhotoFilter, Option<u64>)>,
+    selected: Arc<[bool]>,
+    local_count: usize,
     uris: Weak<Vec<MediaUri>>,
 }
 
@@ -109,50 +110,81 @@ impl CatalogController {
         }
     }
 
-    pub(crate) fn has_other_queue_photo(&self, current: &MediaUri) -> bool {
-        self.queue.items().iter().any(|item| {
-            item.kind == Kind::Photo
-                && &item.uri != current
-                && self.photo_filter.matches(&item.uri, &self.store)
+    // Match annotations once per base row. A reorder changes the queue revision,
+    // while moving the cursor alone does not change membership.
+    fn queue_photos(&self) -> RefMut<'_, QueuePhotos> {
+        let mut photos = self.cache.queue_photos.borrow_mut();
+        let filter = self.photo_filter;
+        let marks = filter.active().then(|| self.store.annotation_revision());
+        let key = (self.queue.revision(), filter, marks);
+        if photos.key != Some(key) {
+            let mut local_count = 0;
+            let selected = self
+                .queue
+                .items()
+                .iter()
+                .map(|item| {
+                    let local = item.uri.is_local();
+                    let show = item.kind == Kind::Photo
+                        && (local || item.uri.is_archive())
+                        && filter.matches(&item.uri, &self.store);
+                    local_count += usize::from(show && local);
+                    show
+                })
+                .collect();
+            *photos = QueuePhotos {
+                key: Some(key),
+                selected,
+                local_count,
+                uris: Weak::new(),
+            };
+        }
+        photos
+    }
+
+    pub(crate) fn queue_photo_step(
+        &self,
+        uri: &MediaUri,
+        dir: isize,
+        wrap: bool,
+    ) -> Option<&QueueItem> {
+        // Unfiltered navigation also accepts remote photos outside the local gallery.
+        let filter = self.photo_filter.active().then(|| self.queue_photos());
+        self.queue.step_photo_matching(uri, dir, wrap, |i| {
+            filter.as_ref().is_none_or(|photos| photos.selected[i])
         })
     }
 
-    fn queue_photos(&self) -> impl Iterator<Item = &MediaUri> {
-        self.queue
-            .items()
-            .iter()
-            .filter(|item| {
-                item.kind == Kind::Photo
-                    && (item.uri.as_local_path().is_some() || item.uri.is_archive())
-                    && self.photo_filter.matches(&item.uri, &self.store)
-            })
-            .map(|item| &item.uri)
-    }
-
     pub(crate) fn queue_photo_snapshot(&self) -> Arc<Vec<MediaUri>> {
-        let mut snapshot = self.cache.queue_photos.borrow_mut();
-        let revision = self.queue.revision();
-        let filter = self.photo_filter;
-        let marks = filter.active().then(|| self.store.annotation_revision());
-        if snapshot.revision == revision
-            && snapshot.filter == filter
-            && snapshot.marks == marks
-            && let Some(uris) = snapshot.uris.upgrade()
-        {
+        let mut photos = self.queue_photos();
+        if let Some(uris) = photos.uris.upgrade() {
             return uris;
         }
-        let uris = Arc::new(self.queue_photos().cloned().collect());
-        *snapshot = QueuePhotos {
-            revision,
-            filter,
-            marks,
-            uris: Arc::downgrade(&uris),
-        };
+        let uris = Arc::new(
+            self.queue
+                .items()
+                .iter()
+                .zip(photos.selected.iter())
+                .filter(|(_, show)| **show)
+                .map(|(item, _)| item.uri.clone())
+                .collect(),
+        );
+        photos.uris = Arc::downgrade(&uris);
         uris
     }
 
+    pub(crate) fn local_queue_photo_count(&self) -> usize {
+        self.queue_photos().local_count
+    }
+
     pub(crate) fn local_queue_photos(&self) -> impl Iterator<Item = &Path> {
-        self.queue_photos().filter_map(MediaUri::as_local_path)
+        let selected = Arc::clone(&self.queue_photos().selected);
+        self.queue
+            .items()
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| selected[*i])
+            .filter_map(|(_, item)| item.uri.as_local_path())
     }
 
     /// An edited or newly excluded current photo still anchors both directions
