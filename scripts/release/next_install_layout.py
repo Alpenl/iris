@@ -13,18 +13,37 @@ FORMS = {
     "linux-x86_64": ("linux-appimage", "linux-extracted"),
 }
 RESOURCES = Path(__file__).resolve().parents[2] / "Resources"
+# Suggestions only. Do not claim a whole media class, a plugin package, or
+# a URL scheme. Each type has to work with the normal desktop open handler.
+OPEN_WITH = {
+    "mp4": ("video/mp4", "public.mpeg-4"),
+    "m4v": ("video/x-m4v", "com.apple.m4v-video"),
+    "mov": ("video/quicktime", "com.apple.quicktime-movie"),
+    "mkv": ("video/x-matroska", "org.matroska.mkv"),
+    "webm": ("video/webm", "org.webmproject.webm"),
+    "mp3": ("audio/mpeg", "public.mp3"),
+    "wav": ("audio/x-wav", "com.microsoft.waveform-audio"),
+    "jpg": ("image/jpeg", "public.jpeg"),
+    "jpeg": ("image/jpeg", "public.jpeg"),
+    "png": ("image/png", "public.png"),
+    "gif": ("image/gif", "com.compuserve.gif"),
+}
 
 
 def encode(data):
     return (json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
-def identity(target, install_type, channel):
+def identity(target, install_type, channel, *, open_with=()):
     """Candidate identifiers only. No host, public key or install authority is implied."""
     if not all(isinstance(v, str) for v in (target, install_type, channel)):
         raise ValueError("expected string identity names")
     if channel not in CHANNELS or install_type not in FORMS.get(target, ()):
         raise ValueError("unsupported channel or target and installation type")
+    if (not isinstance(open_with, (list, tuple))
+            or not all(isinstance(ext, str) and ext in OPEN_WITH for ext in open_with)
+            or len(open_with) != len(set(open_with)) or (open_with and install_type == "windows-zip")):
+        raise ValueError("unsupported or repeated Open With type for this installation")
     name = CHANNELS[channel]
     platform, arch = target.split("-")
     app_id = f"io.github.alpenl.iris-next.{channel}"
@@ -60,6 +79,7 @@ def identity(target, install_type, channel):
         "credential_prefix": app_id + ".vault:", "instance_lock": f".iris-next-{channel}.lock",
         "ipc": app_id + ".player", "plugin_activation": f"PROFILE/{app_id}/activations",
         "registration": registration, "update_namespace": app_id + ".updates",
+        **({"open_with": sorted(open_with)} if open_with else {}),
         "system_integration": {"associations": False, "thumbnails": False, "login": False},
         "update_owner": "manual" if install_type == "linux-extracted" else "unbound",
         "auto_update": False, "manifest_url": None, "trusted_origin": None, "signing_identity": None,
@@ -90,6 +110,74 @@ def artifact_stem(build):
             f"{item['platform']}-{item['arch']}")
 
 
+def desktop_entry(item, read_resource, folder=None, *, expected=None):
+    """The AppDir entry is packaging metadata. A desktop copy needs an absolute command."""
+    command, icon = "AppRun", item["app_id"]
+    types = sorted({OPEN_WITH[ext][0] for ext in item.get("open_with", [])})
+    mime = "MimeType=" + ";".join(types) + ";\n" if types else ""
+    template = Template(read_resource(RESOURCES / "NextInstall/desktop.in").decode().replace("\r\n", "\n"))
+    packaged = template.substitute(name=item["name"], command=command, icon=icon, mime=mime).encode()
+    if folder is None:
+        return packaged
+    if expected is not None and record(packaged) != expected:
+        raise ValueError("desktop template changed after assembly")
+    path = folder.as_posix()
+    if not path.startswith("/") or "=" in path or any(ord(c) < 32 or ord(c) == 127 for c in path):
+        raise ValueError("expected an absolute local Linux application directory")
+    # Desktop Entry unescapes strings before interpreting Exec quotes and
+    # field codes. Only the final %F denotes files, never part of a path.
+    quoted = "".join("\\" + c if c in '\\"$`' else c for c in path)
+    command = '"' + quoted.replace("\\", "\\\\").replace("%", "%%") + '/AppRun"'
+    icon = path.replace("\\", "\\\\") + "/" + icon + ".svg"
+    return template.substitute(name=item["name"], command=command, icon=icon, mime=mime).encode()
+
+
+def _installer(build, digest, files, read_resource):
+    item = build["identity"]
+    name, prog_id = item["name"], item["registration"]
+    raw = read_resource(RESOURCES / "NextInstall/windows.iss.in").decode().replace("\r\n", "\n")
+    setup, _, optional = raw.partition("; Optional Open With\n")
+    if not optional:
+        raise ValueError("missing installer registration and cleanup template")
+    lines, hashes = [], []
+    # Keep file enumeration and uninstall checks on the same pinned inventory.
+    for path, entry in sorted(files.items()):
+        parent = PurePosixPath(path).parent
+        subdir = "" if str(parent) == "." else "\\" + str(parent).replace("/", "\\")
+        relative = path.replace("/", "\\")
+        lines.append(f'Source: "payload\\{name}\\{relative}"; DestDir: "{{app}}{subdir}"')
+        hashes.append(f"  if not InstalledFileMatches('{relative}', '{entry['sha256']}') then Exit;")
+    changes = registration = code = conflicts = ""
+    if types := item.get("open_with"):
+        changes = "ChangesAssociations=yes"
+        tasks = [f'Name: "openwith{ext}"; Description: "Offer {name} in Open With for .{ext}"; Flags: unchecked'
+                 for ext in types]
+        entries = []
+
+        def value(key, label, data, task):
+            escaped = data.replace('"', '""')
+            entries.append(f'Root: HKCU; Subkey: "Software\\Classes\\{key}"; ValueType: string; '
+                           f'ValueName: "{label}"; ValueData: "{escaped}"; Flags: createvalueifdoesntexist; Tasks: {task}')
+
+        selected = " or ".join("openwith" + ext for ext in types)
+        value(prog_id, "", name + " media", selected)
+        value(prog_id, "Owner", digest, selected)
+        value(prog_id + r"\shell\open\command", "", r'"{app}\iris.exe" -- "%1"', selected)
+        for ext in types:
+            value(prog_id, "." + ext, digest, "openwith" + ext)
+            value(f".{ext}\\OpenWithProgids", prog_id, "", "openwith" + ext)
+        registration = "\n".join(["[Tasks]", *tasks, "", "[Registry]", *entries])
+        code = Template(optional).substitute(name=name, prog_id=prog_id, digest=digest,
+                                             remove_types="\n".join(f"  RemoveOffer('.{ext}');" for ext in types))
+        checks = " or ".join(f"OfferConflict('{ext}')" for ext in types)
+        conflicts = f"  if {checks} then Result := 'Open With registration already exists.';"
+    text = Template(setup).substitute(
+        name=name, app_id=item["app_id"], stem=artifact_stem(build), version=build["version"],
+        files="\n".join(lines), hashes="\n".join(hashes), changes=changes, registration=registration,
+        open_with_code=code, conflicts=conflicts)
+    return text.replace("\n", "\r\n").encode("utf-8-sig")
+
+
 def generated(build, digest, read_resource):
     """Produce both the embedded policy and platform inputs, prior to native signing."""
     item = build["identity"]
@@ -99,10 +187,6 @@ def generated(build, digest, read_resource):
     files = {item["compliance"] + "/next-install.json": (encode(binding), False)}
     extras = {}
 
-    def template(name):
-        data = read_resource(RESOURCES / "NextInstall" / name)
-        return Template(data.decode().replace("\r\n", "\n"))
-
     if platform == "macos":
         files["Contents/Resources/AppIcon.icns"] = (read_resource(RESOURCES / "AppIcon.icns"), False)
         info = {
@@ -111,26 +195,26 @@ def generated(build, digest, read_resource):
             "CFBundleIconFile": "AppIcon", "NSHighResolutionCapable": True,
             "CFBundleShortVersionString": build["version"], "CFBundleVersion": str(build["build"]),
         }
+        if types := item.get("open_with"):
+            info["CFBundleDocumentTypes"] = [{
+                "CFBundleTypeName": name + " media", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": sorted({OPEN_WITH[ext][1] for ext in types}),
+            }]
+            imports = [{"UTTypeIdentifier": OPEN_WITH[ext][1], "UTTypeConformsTo": ["public.movie"],
+                        "UTTypeTagSpecification": {"public.filename-extension": [ext]}}
+                       for ext in types if ext in ("mkv", "webm")]
+            if imports:
+                info["UTImportedTypeDeclarations"] = imports
         files["Contents/Info.plist"] = (plistlib.dumps(info), False)
     elif platform == "linux":
         icon = read_resource(RESOURCES / "AppIcon.svg")
         files[app_id + ".svg"] = (icon, False)
         files[".DirIcon"] = (icon, False)
         files["AppRun"] = (read_resource(RESOURCES / "NextInstall/AppRun.in").replace(b"\r\n", b"\n"), True)
-        desktop = template("desktop.in").substitute(name=name, app_id=app_id)
-        files[item["registration"]] = (desktop.encode(), False)
+        files[item["registration"]] = (desktop_entry(item, read_resource), False)
     elif item["install_type"] == "windows-setup":
-        # No wildcard can silently package an unverified file added later.
-        lines = []
-        for path in sorted(build["files"].keys() | files.keys()):
-            parent = PurePosixPath(path).parent
-            subdir = "" if str(parent) == "." else "\\" + str(parent).replace("/", "\\")
-            source = ("payload/" + name + "/" + path).replace("/", "\\")
-            lines.append(f'Source: "{source}"; DestDir: "{{app}}{subdir}"')
-        iss = template("windows.iss.in").substitute(
-            name=name, app_id=app_id, stem=artifact_stem(build), version=build["version"],
-            files="\n".join(lines))
-        extras["windows.iss"] = b"\xef\xbb\xbf" + iss.replace("\n", "\r\n").encode()
+        records = build["files"] | {path: record(*part) for path, part in files.items()}
+        extras["windows.iss"] = _installer(build, digest, records, read_resource)
     return files, extras
 
 

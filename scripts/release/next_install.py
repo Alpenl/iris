@@ -3,6 +3,8 @@
 
 "identity" prints the exact candidate identity to bind at build time. Supply
 the independently pinned build JSON to "stage" and its digest again to "verify".
+Repeat "identity --open-with EXT" to offer specific local media types in
+Open With. Omit it for no file associations. Never changes a system default.
 Its fields are schema (1), identity, version (0.0.x), build (integer), commit
 (full Git revision), and files. Each file maps its package-relative name to
 {size, sha256, executable}. Only listed files are read from the payload tree.
@@ -31,9 +33,13 @@ import unicodedata
 import zipfile
 
 if __package__:
-    from .next_install_layout import CHANNELS, FORMS, artifact_stem, encode, generated, identity, locations, record
+    from .next_install_layout import (
+        CHANNELS, FORMS, OPEN_WITH, artifact_stem, desktop_entry, encode, generated, identity, locations, record,
+    )
 else:
-    from next_install_layout import CHANNELS, FORMS, artifact_stem, encode, generated, identity, locations, record
+    from next_install_layout import (
+        CHANNELS, FORMS, OPEN_WITH, artifact_stem, desktop_entry, encode, generated, identity, locations, record,
+    )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run_evidence import parse_evidence_json
@@ -230,7 +236,7 @@ def _bound_build(path, digest):
     item = build["identity"]
     require(isinstance(item, dict), "missing identity")
     target = f"{item.get('platform')}-{item.get('arch')}"
-    expected = identity(target, item.get("install_type"), item.get("channel"))
+    expected = identity(target, item.get("install_type"), item.get("channel"), open_with=item.get("open_with", ()))
     require(encode(expected) == encode(item), "wrong or unbound candidate identity")
     version = build["version"]
     require(isinstance(version, str) and re.fullmatch(r"0\.0\.(0|[1-9]\d{0,4})", version, re.ASCII)
@@ -308,13 +314,22 @@ def _zip(payload, records, sink):
     return dict(sha256=output.digest.hexdigest(), size=output.size, executable=False)
 
 
-def _inventory(folder, records):
+def _directory_id(path):
+    info = path.lstat()
+    require(_plain(info) and stat.S_ISDIR(info.st_mode) and info.st_ino, "missing directory identity")
+    return info.st_dev, info.st_ino
+
+
+def _inventory(folder, records, *, directories=None):
     """Reject extra files, directories, links or changed bytes inside the staged output."""
     dirs = {p.as_posix() for name in records for p in Path(name).parents}
     pending = [folder]
     seen = {}
     while pending:
-        for child in pending.pop().iterdir():
+        current = pending.pop()
+        if directories is not None:
+            directories[current] = _directory_id(current)
+        for child in current.iterdir():
             name = child.relative_to(folder).as_posix()
             info = child.lstat()
             if stat.S_ISDIR(info.st_mode):
@@ -460,6 +475,21 @@ def _materialize(output, index, destination, files):
 
 
 @dataclass(frozen=True)
+class _DesktopEntry:
+    """Only this file is ours. Other applications share its parent."""
+    path: Path
+    parent_id: tuple
+    stamp: _FileStamp
+    expected: dict
+
+    def probe(self):
+        parent = _directory(self.path.parent)
+        require(_directory_id(parent) == self.parent_id and _stamp(self.path.lstat()) == self.stamp,
+                "replaced desktop entry")
+        _transfer(self.path, self.expected)
+
+
+@dataclass(frozen=True)
 class _Copy:
     """Ownership stays in memory. Never accept cleanup instructions from a file."""
     channel: str
@@ -468,21 +498,32 @@ class _Copy:
     folder: Path
     records: dict
     stamps: dict
+    directories: dict
+    entry: _DesktopEntry | None
+
+    def _check_directory(self, path):
+        require(_directory_id(path) == self.directories[path], "replaced rehearsal directory")
 
     def probe(self):
         root = _directory(self.base)
+        for path in self.directories:
+            self._check_directory(path)
         require(_inventory(root, self.records) == self.stamps, "replaced rehearsal file")
+        if self.entry:
+            self.entry.probe()
 
     def remove(self):
         root = self.base
-        directories = {root}
+        if self.entry:
+            self.entry.probe()
+            self.entry.path.unlink()
         for name, stamp in self.stamps.items():
             path = root / name
-            _directory(path.parent)
+            self._check_directory(_directory(path.parent))
             require(_stamp(path.lstat()) == stamp, "replaced rehearsal file")
             path.unlink()
-            directories.update(root / p for p in Path(name).parents)
-        for path in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        for path in sorted(self.directories, key=lambda p: len(p.parts), reverse=True):
+            self._check_directory(_directory(path))
             path.rmdir()
 
 
@@ -516,6 +557,7 @@ class _Rehearsal:
             require(not self.sources or target == self.target, "different targets or installation types")
             self.target = target
             channel = item["channel"]
+            require(channel not in identities or identities[channel] == item, "different installation choices")
             identities[channel] = item
             history = self.channels.setdefault(channel, [])
             release = {k: index[k] for k in ("version", "build", "program_tree_sha256")}
@@ -549,7 +591,8 @@ class _Rehearsal:
         require(os.path.samestat(_directory(self.scratch).stat(), self.original), "replaced rehearsal root")
 
     def populate(self):
-        for _, index, base, subdir, _ in self.sources:
+        entries = {}
+        for _, index, base, subdir, files in self.sources:
             self._check_scratch()
             item = index["identity"]
             paths = locations(item, self.portable)
@@ -558,6 +601,14 @@ class _Rehearsal:
             if not subdir:
                 require(not os.path.lexists(self.scratch / install), "existing installation")
             require(not os.path.lexists(base), "existing program generation")
+            if (item["platform"] == "linux" and item.get("open_with")
+                    and _order(index) == _order(self.channels[item["channel"]][-1])):
+                shared = Path("XDG_DATA_HOME/applications")
+                _create_locations(self.scratch, [shared])
+                entry = self.scratch / shared / item["registration"]
+                require(not os.path.lexists(entry), "existing desktop registration")
+                data = desktop_entry(item, _small, base / subdir, expected=files[item["registration"]])
+                entries[base] = entry, data
 
         for source, index, base, subdir, files in self.sources:
             self._check_scratch()
@@ -569,8 +620,17 @@ class _Rehearsal:
                 _windows_tree(work, records)
                 _materialize(source, index, work / subdir, files)
                 _inventory(work, records)
-            stamps = _inventory(base, records)
-            self.copies.append(_Copy(item["channel"], index["build"], base, base / subdir, records, stamps))
+            directories = {}
+            stamps = _inventory(base, records, directories=directories)
+            launcher = None
+            if base in entries:
+                entry, data = entries[base]
+                parent_id = _directory_id(_directory(entry.parent))
+                _write(entry, data)
+                launcher = _DesktopEntry(entry, parent_id, _stamp(entry.lstat()), record(data))
+                launcher.probe()
+            self.copies.append(_Copy(item["channel"], index["build"], base, base / subdir, records, stamps,
+                                     directories, launcher))
 
     def probe(self):
         self._check_scratch()
@@ -602,7 +662,7 @@ def rehearse(candidates, scratch, *, portable=False):
     """Offline copy/probe/retire cycle. No existing destination can be selected."""
     trial = _Rehearsal(candidates, scratch, portable=portable)
     trial.populate()
-    files = sum(len(copy.stamps) for copy in trial.copies)
+    files = sum(len(copy.stamps) + (copy.entry is not None) for copy in trial.copies)
     trial.retire_previous()
     remaining = len(trial.copies)
     trial.clear()
@@ -621,6 +681,8 @@ def main(argv=None):
     show.add_argument("--target", required=True, choices=FORMS)
     show.add_argument("--install-type", required=True)
     show.add_argument("--channel", required=True, choices=CHANNELS)
+    show.add_argument("--open-with", action="append", choices=sorted(OPEN_WITH), default=[],
+                      help="offer this media type without taking over defaults, repeat for additional types")
     create = actions.add_parser("stage", help="assemble a fresh offline output")
     create.add_argument("--payload", required=True, type=Path)
     create.add_argument("--build-json", required=True, type=Path)
@@ -639,7 +701,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.action == "identity":
-            result = identity(args.target, args.install_type, args.channel)
+            result = identity(args.target, args.install_type, args.channel, open_with=args.open_with)
         elif args.action == "layout":
             result = layout(args.output, args.sha256, args.scratch, portable=args.portable)
         elif args.action == "rehearse":

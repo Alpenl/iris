@@ -1,4 +1,4 @@
-; Offline Next assembly. No running instance is closed and no file types are claimed.
+; Offline Next assembly. Never close a running instance or select a default app.
 [Setup]
 AppId=$app_id
 AppName=$name
@@ -11,6 +11,8 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 UsePreviousAppDir=no
 UsePreviousGroup=no
+UsePreviousTasks=no
+$changes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\iris.exe
@@ -25,9 +27,11 @@ SolidCompression=yes
 $files
 
 [Icons]
-Name: "{group}\$name"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"
+Name: "{group}\$name"; Filename: "{app}\iris.exe"; WorkingDir: "{app}"; AppUserModelID: "$app_id"
 
+$registration
 [Code]
+$open_with_code
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Destination: String;
@@ -35,6 +39,80 @@ begin
   Result := '';
   Destination := ExpandConstant('{localappdata}\Programs\$name');
   if (CompareText(ExpandConstant('{app}'), Destination) <> 0) or
+     (CompareText(ExpandConstant('{group}'), ExpandConstant('{userprograms}\$name')) <> 0) or
+     FileExists(ExpandConstant('{group}\$name.lnk')) or
      DirExists(Destination) or FileExists(Destination) then
     Result := 'A fresh, separate Iris Next directory is required.';
+$conflicts
+end;
+
+function InstalledFileMatches(RelativePath, Expected: String): Boolean;
+var
+  FileName: String;
+begin
+  FileName := ExpandConstant('{app}\') + RelativePath;
+  Result := FileExists(FileName) and (CompareText(GetSHA256OfFile(FileName), Expected) = 0);
+end;
+
+function InstalledFilesMatch(): Boolean;
+begin
+  Result := False;
+  if CompareText(ExpandConstant('{app}'), ExpandConstant('{localappdata}\Programs\$name')) <> 0 then Exit;
+$hashes
+  Result := True;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := InstalledFilesMatch();
+  if not Result then
+    SuppressibleMsgBox('Installation files changed or are missing. Restore this installation before retrying.', mbError, MB_OK, IDOK);
+end;
+
+; Optional Open With
+const
+  MediaId = '$prog_id';
+  MediaKey = 'Software\Classes\$prog_id';
+  Owner = '$digest';
+
+function OfferConflict(Ext: String): Boolean;
+begin
+  Result := WizardIsTaskSelected('openwith' + Ext) and
+    (RegKeyExists(HKCR, MediaId) or RegValueExists(HKCR, '.' + Ext + '\OpenWithProgids', MediaId));
+end;
+
+function Matches(Key, Name, Expected: String): Boolean;
+var
+  Value: String;
+begin
+  Result := RegQueryStringValue(HKCU, Key, Name, Value) and (Value = Expected);
+end;
+
+procedure RemoveOffer(Ext: String);
+var
+  Key: String;
+begin
+  if not Matches(MediaKey, Ext, Owner) then Exit;
+  Key := 'Software\Classes\' + Ext + '\OpenWithProgids';
+  if Matches(Key, MediaId, '') then
+    if not RegDeleteValue(HKCU, Key, MediaId) then RaiseException('Cannot remove Open With entry.');
+  RegDeleteValue(HKCU, MediaKey, Ext);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  CommandKey: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  CommandKey := MediaKey + '\shell\open\command';
+  if not Matches(MediaKey, 'Owner', Owner) or
+     not Matches(CommandKey, '', ExpandConstant('"{app}\iris.exe" -- "%1"')) then Exit;
+$remove_types
+  RegDeleteValue(HKCU, CommandKey, '');
+  RegDeleteKeyIfEmpty(HKCU, CommandKey);
+  RegDeleteKeyIfEmpty(HKCU, MediaKey + '\shell\open');
+  RegDeleteKeyIfEmpty(HKCU, MediaKey + '\shell');
+  if Matches(MediaKey, '', '$name media') then RegDeleteValue(HKCU, MediaKey, '');
+  RegDeleteValue(HKCU, MediaKey, 'Owner');
+  RegDeleteKeyIfEmpty(HKCU, MediaKey);
 end;

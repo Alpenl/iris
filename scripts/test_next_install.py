@@ -4,10 +4,11 @@ from hashlib import sha256
 import io
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import plistlib
 import stat
 import struct
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -44,8 +45,8 @@ class _Fixture(unittest.TestCase):
         self.build = self.root / "build.json"
         self.out = self.root / "stage"
 
-    def source(self, target="windows-x86_64", form="windows-setup", channel="dev"):
-        identity = install.identity(target, form, channel)
+    def source(self, target="windows-x86_64", form="windows-setup", channel="dev", *, open_with=()):
+        identity = install.identity(target, form, channel, open_with=open_with)
         manifest = dict(schema=1, version="0.0.68", commit="a1" * 20, build=7,
                         identity=identity, files={})
         for name, data in [(identity["executable"], header(target)),
@@ -252,12 +253,70 @@ class NextInstallTests(_Fixture):
         self.assertIn("DefaultDirName={localappdata}\\Programs\\Iris Next Dev\n", setup)
         self.assertIn('Source: "payload\\Iris Next Dev\\iris.exe"', setup)
         self.assertIn("DirExists(Destination)", setup)
+        self.assertIn("FileExists(ExpandConstant('{group}\\Iris Next Dev.lnk'))", setup)
+        self.assertIn("function InitializeUninstall(): Boolean;", setup)
+        self.assertIn("GetSHA256OfFile", setup)
         for forbidden in ["[Registry]", "[Run]", "[InstallDelete]", "[UninstallDelete]",
                           "D8B2D853", "Iris.Media", "iris-updater", "\\*"]:
             self.assertNotIn(forbidden, setup)
         self.assertFalse(result["release_eligible"])
         self.assertEqual((self.out / "payload/Iris Next Dev/iris.exe").read_bytes(), header("windows-x86_64"))
         self.assertEqual((self.payload / "iris.exe").read_bytes(), header("windows-x86_64"))
+
+    def test_explicit_open_with_is_pinned_and_never_enables_other_options(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            install.main(["identity", "--target", "windows-x86_64", "--install-type", "windows-setup",
+                          "--channel", "preview", "--open-with", "png", "--open-with", "mp4"])
+        item = json.loads(output.getvalue())
+        self.assertEqual(item["open_with"], ["mp4", "png"])
+        self.assertFalse(any(item["system_integration"].values()))
+        for bad in (["mp4", "mp4"], ["*"], ["pdf"], ["irisplugin"], ["mp4\n[Run]"], [True], "mp4"):
+            manifest = self.source()
+            manifest["identity"]["open_with"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+        with self.assertRaises(ValueError):
+            install.identity("windows-x86_64", "windows-zip", "dev", open_with=["mp4"])
+
+    def test_windows_open_with_tasks_are_optional_and_only_remove_owned_values(self):
+        manifest = self.source(channel="preview", open_with=("png", "mp4"))
+        _, pin = self.stage(manifest)
+        path = self.out / "windows.iss"
+        setup = path.read_text(encoding="utf-8-sig")
+        self.assertIn("UsePreviousTasks=no", setup)
+        self.assertEqual(setup.count("Flags: unchecked"), 2)
+        self.assertEqual(setup.count("if not InstalledFileMatches("), 3)
+        for row in manifest["files"].values():
+            self.assertIn(row["sha256"], setup)
+        self.assertIn('"""{app}\\iris.exe"" -- ""%1"""', setup)
+        for extension in ("mp4", "png"):
+            self.assertIn(f"Software\\Classes\\.{extension}\\OpenWithProgids", setup)
+            self.assertIn(f"Tasks: openwith{extension}", setup)
+        for entry in ("Iris.Next.preview.Media", "RegValueExists", "RegQueryStringValue", "RegDeleteValue",
+                      "RegDeleteKeyIfEmpty", pin):
+            self.assertIn(entry, setup)
+        for forbidden in ("HKLM", "UserChoice", "Iris.Media", "Iris.Next.stable", "uninsdelete",
+                          "RegDeleteKeyIncludingSubkeys", "Classes\\.mp3", "[Run]"):
+            self.assertNotIn(forbidden, setup)
+        path.write_bytes(path.read_bytes().replace(b" -- ", b"    "))
+        with self.assertRaises(ValueError):
+            install.verify(self.out, pin)
+
+    def test_finder_offers_only_requested_types_as_alternate_viewer(self):
+        result, pin = self.stage(self.source("macos-arm64", "macos-app", open_with=["mp4", "mp3", "png"]))
+        plist = self.out / "payload" / result["identity"]["root"] / "Contents/Info.plist"
+        info = plistlib.loads(plist.read_bytes())
+        self.assertEqual(info["CFBundleDocumentTypes"], [{
+            "CFBundleTypeName": "Iris Next Dev media", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": ["public.mp3", "public.mpeg-4", "public.png"],
+        }])
+        self.assertNotIn("CFBundleURLTypes", info)
+        info["CFBundleDocumentTypes"][0]["LSHandlerRank"] = "Owner"
+        plist.write_bytes(plistlib.dumps(info))
+        with self.assertRaises(ValueError):
+            install.verify(self.out, pin)
 
     def test_existing_preview_bundle_cannot_be_relabelled_as_stable(self):
         preview, _ = self.stage(self.source(channel="preview"))
@@ -322,11 +381,49 @@ class NextInstallTests(_Fixture):
             app_id = result["identity"]["app_id"]
             self.assertTrue((root / (app_id + ".svg")).is_file())
             desktop = (root / (app_id + ".desktop")).read_text()
-            self.assertIn("Exec=AppRun %F\n", desktop)
+            self.assertIn("Exec=AppRun -- %F\n", desktop)
             self.assertNotIn("MimeType=", desktop)
             self.assertEqual((root / ".DirIcon").read_bytes(), (root / (app_id + ".svg")).read_bytes())
             self.assertEqual(result["identity"]["update_owner"], "manual" if form.endswith("extracted") else "unbound")
             self.assertFalse(result["identity"]["auto_update"])
+
+    def test_linux_open_with_keeps_cli_and_desktop_arguments_distinct(self):
+        manifest = self.source("linux-x86_64", "linux-extracted", open_with=["mp4", "png", "mp3", "jpg", "jpeg"])
+        result, _ = self.stage(manifest)
+        item = result["identity"]
+        appdir = self.out / "payload" / item["root"]
+        desktop = (appdir / item["registration"]).read_text()
+        self.assertIn("Exec=AppRun -- %F\n", desktop)
+        self.assertIn("MimeType=audio/mpeg;image/jpeg;image/png;video/mp4;\n", desktop)
+        self.assertNotIn("x-scheme-handler", desktop)
+        rendered = install.desktop_entry(item, install._small, PurePosixPath('/opt/100% "alpha" $dev')).decode()
+        self.assertIn(r'Exec="/opt/100%% \\"alpha\\" \\$dev/AppRun" -- %F', rendered)
+        for path in ["relative", "/tmp/evil\nExec=other"]:
+            with self.assertRaises(ValueError):
+                install.desktop_entry(item, install._small, PurePosixPath(path))
+        with self.assertRaisesRegex(ValueError, "template changed"):
+            install.desktop_entry(item, lambda _: b"Exec=other", PurePosixPath("/app"),
+                                  expected=install.record(desktop.encode()))
+        if os.name != "nt":
+            # Exercise only the reviewed shell template with a local argv
+            # recorder. Never execute a payload binary from an assembly.
+            root = self.root / 'space $ and "quotes"'
+            recorder = root / "usr/bin/iris"
+            recorder.parent.mkdir(parents=True)
+            recorder.write_bytes(b'#!/bin/sh\nprintf "%s\\000" "$@"\n')
+            recorder.chmod(0o700)
+            entry = root / "AppRun"
+            entry.write_bytes((appdir / "AppRun").read_bytes())
+            for args in [["--", "--portable", "--safe-mode", "猫 # %.mp4", "$(echo no)", "a\nb", ""],
+                         ["--check-startup", "--", "clip.mp4"]]:
+                run = subprocess.run(["/bin/sh", str(entry), *args], check=True, capture_output=True, env={"PATH": ""})
+                self.assertEqual(run.stdout, b"".join(os.fsencode(arg) + b"\0" for arg in args))
+            moved = self.root / "other"
+            recorder.rename(moved)
+            recorder.symlink_to(moved)
+            run = subprocess.run(["/bin/sh", str(entry), "--", "file"], capture_output=True, env={"PATH": ""})
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(run.stdout, b"")
 
     def test_bad_revision_duplicate_keys_numbers_and_unknown_signing_fields_fail_closed(self):
         legacy = "a0453e7320117f7a67bff1612b89a83cf6a1cd97"
@@ -496,9 +593,9 @@ class NextInstallTests(_Fixture):
 class NextRehearsalTests(_Fixture):
     """Use only a fresh directory and package copies. Never invoke the programs."""
 
-    def candidate(self, channel, build=7, target="windows-x86_64", form="windows-zip"):
+    def candidate(self, channel, build=7, target="windows-x86_64", form="windows-zip", *, open_with=()):
         self.out = self.root / f"out-{target}-{form}-{channel}-{build}"
-        manifest = self.source(target, form, channel)
+        manifest = self.source(target, form, channel, open_with=open_with)
         manifest["build"] = build
         manifest["commit"] = f"{build:040x}"
         name = manifest["identity"]["executable"]
@@ -661,6 +758,73 @@ class NextRehearsalTests(_Fixture):
         self.assertFalse(scratch.exists())
         for source, pin in inputs:
             install.verify(source, pin)
+
+    def test_upgrade_cannot_silently_expand_associations(self):
+        inputs = [self.candidate("dev", n, form="windows-setup", open_with=types)
+                  for n, types in [(7, ["mp4"]), (8, ["mp4", "png"])]]
+        root = self.root / "trial"
+        with self.assertRaisesRegex(ValueError, "choices"):
+            install.rehearse(inputs, root)
+        self.assertFalse(root.exists())
+
+    def test_desktop_entries_target_the_latest_generation_and_cleanup_is_exclusive(self):
+        inputs = [self.candidate(channel, build, "linux-x86_64", "linux-extracted", open_with=["mp4"])
+                  for channel, build in [("stable", 7), ("preview", 7), ("dev", 7), ("stable", 8)]]
+        root = self.root / "t"
+        trial = install._Rehearsal(inputs, root)
+        shared = root / "XDG_DATA_HOME/applications"
+        shared.mkdir(parents=True)
+        for name in ("mimeapps.list", "io.github.alpenl.iris.desktop"):
+            (shared / name).write_bytes(b"keep")
+        if os.name == "nt":
+            with self.assertRaisesRegex(ValueError, "Linux application directory"):
+                trial.populate()
+            self.assertFalse(trial.copies)
+            return
+        trial.populate()
+        entries = [shared / f"io.github.alpenl.iris-next.{c}.desktop" for c in ("stable", "preview", "dev")]
+        for entry, copy in zip(entries, [trial.copies[3], trial.copies[1], trial.copies[2]], strict=True):
+            self.assertIn(f'Exec="{copy.folder}/AppRun" -- %F\n', entry.read_text())
+        trial.retire_previous()
+        self.assertTrue(all(p.is_file() for p in entries))
+        trial.clear()
+        self.assertEqual({p.name: p.read_bytes() for p in shared.iterdir()},
+                         {"mimeapps.list": b"keep", "io.github.alpenl.iris.desktop": b"keep"})
+
+    def test_existing_or_replaced_desktop_entries_are_not_removed(self):
+        candidate = self.candidate("dev", 7, "linux-x86_64", "linux-appimage", open_with=["mp4"])
+        root = self.root / "trial"
+        trial = install._Rehearsal([candidate], root)
+        entry = root / "XDG_DATA_HOME/applications/io.github.alpenl.iris-next.dev.desktop"
+        entry.parent.mkdir(parents=True)
+        entry.write_bytes(b"existing application")
+        with self.assertRaisesRegex(ValueError, "existing desktop"):
+            trial.populate()
+        self.assertEqual(entry.read_bytes(), b"existing application")
+        self.assertFalse(trial.copies)
+        if os.name != "nt":
+            entry.rename(entry.with_suffix(".saved"))
+            trial.populate()
+            other = self.root / "replacement"
+            other.write_bytes(entry.read_bytes())
+            other.replace(entry)
+            with self.assertRaisesRegex(ValueError, "replaced desktop"):
+                trial.clear()
+            self.assertTrue(entry.is_file())
+            self.assertTrue((trial.copies[0].folder / "AppRun").is_file())
+
+    def test_replaced_directory_with_original_files_is_not_ours_to_delete(self):
+        candidate = self.candidate("dev", target="macos-arm64", form="macos-app")
+        trial = install._Rehearsal([candidate], self.root / "trial")
+        trial.populate()
+        bundle = trial.copies[0].folder
+        original = self.root / "original"
+        bundle.rename(original)
+        bundle.mkdir()
+        (original / "Contents").rename(bundle / "Contents")
+        with self.assertRaisesRegex(ValueError, "replaced rehearsal directory"):
+            trial.clear()
+        self.assertTrue((bundle / "Contents/Info.plist").exists())
 
     def test_zip_changed_after_inspection_does_not_fall_back_to_an_unpacked_copy(self):
         candidate = self.candidate("stable")

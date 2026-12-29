@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=$name
-Exec=AppRun %F
-Icon=$app_id
+Exec=$command -- %F
+Icon=$icon
 Terminal=false
 Categories=AudioVideo;Player;
-StartupNotify=true
+${mime}StartupNotify=true

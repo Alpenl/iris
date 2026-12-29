@@ -7,4 +7,10 @@ case "$0" in
     *) exit 1 ;;
 esac
 test -n "$root" || exit 1
+# The verified package uses only ordinary entries. Refuse a redirected
+# launcher, binary, or intermediate component in an extracted copy.
+for part in "$0" "$root" "$root/usr" "$root/usr/bin" "$root/usr/bin/iris"; do
+    test ! -L "$part" || exit 1
+done
+test -f "$root/usr/bin/iris" && test -x "$root/usr/bin/iris" || exit 1
 exec "$root/usr/bin/iris" "$@"
