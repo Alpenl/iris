@@ -109,7 +109,10 @@ jobs:
                           "0x7cc94","0x7d45c","0x7d93c","0x7e054","0x7e1b8","0x7e330","0x7e5dc","0x7e7f0",
                           // Protocol key rotation, RSA envelope decoding, and AES framing helpers.
                           "0x90830","0x919e4","0x934f8","0x94984","0x951ec","0x96154","0x9a424",
-                          "0x9aae8","0x9b030","0x9baa0","0x9b550","0x94bf0","0xa10a8"};
+                          "0x9aae8","0x9b030","0x9baa0","0x9b550","0x94bf0","0xa10a8",
+                          // Random-prefix generation, string insertion, RSA/header assembly, and request-sign helpers.
+                          "0x91db4","0x9a1e0","0x1792bc","0x9fd9c","0x9f960","0x7906c",
+                          "0x17c4f4","0x17cc94","0x17e968","0x1a004c","0x1a1e84"};
                       for (String value : addresses) {
                           Address address = currentProgram.getImageBase().add(Long.decode(value));
                           Function function = getFunctionAt(address);
