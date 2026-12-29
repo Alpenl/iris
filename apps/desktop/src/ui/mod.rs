@@ -314,6 +314,11 @@ impl Desktop {
         let update = match delivery {
             Ok(update) => update,
             Err(Error::Surface) => return self.surface_lost(window, cx),
+            Err(Error::Audio) => {
+                self.failed(id, window, cx);
+                self.message = Some("无法输出音频，请检查音频设备后重新打开");
+                return;
+            }
             Err(_) => return self.failed(id, window, cx),
         };
         if !self.player.observe(update.id, update.state) {

@@ -88,11 +88,37 @@ struct Observed {
     audio_output: bool,
     audio_samples: bool,
     seeking: bool,
+    #[cfg(test)]
+    peak: Option<f64>,
 }
 
 impl Observed {
     fn ready(&self) -> bool {
-        self.loaded && (self.has_frame || (self.no_video && self.aid.is_some()))
+        self.loaded
+            && (self.has_frame
+                || (self.no_video && self.aid.is_some() && self.audio_samples && self.audio_output))
+    }
+
+    fn check_wait(
+        &self,
+        visible: bool,
+        since: &mut Option<Instant>,
+        now: Instant,
+    ) -> Result<(), Error> {
+        // A transient audio route change after hours of playback must not
+        // inherit the initial open deadline. Hidden video needs no first draw.
+        if self.ready() || (self.loaded && !self.no_video && !visible) {
+            *since = None;
+        } else if now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(15) {
+            return Err(if !self.loaded {
+                Error::Open
+            } else if self.no_video {
+                Error::Audio
+            } else {
+                Error::Render
+            });
+        }
+        Ok(())
     }
 
     fn next_audio(&self) -> Option<u32> {
@@ -116,6 +142,8 @@ impl Observed {
 
     fn property(&mut self, name: &str, value: Value) {
         match (name, value) {
+            #[cfg(test)]
+            (tests::PEAK, Value::Str(peak)) => self.peak = peak.parse().ok(),
             ("pause", Value::Flag(v)) => self.state.paused = v,
             ("eof-reached", Value::Flag(v)) => self.state.ended = v,
             ("volume", Value::Double(v)) if v.is_finite() => {
@@ -204,6 +232,18 @@ pub(super) fn run(
     }
     let path = file.to_str().ok_or(Error::Open)?;
     let client = Arc::new(open(volume).map_err(|_| Error::Decoder)?);
+    pump(id, path, volume, shared, commands, |_| notify(), client)
+}
+
+fn pump(
+    id: LoadId,
+    path: &str,
+    volume: u8,
+    shared: &Shared,
+    commands: Receiver<Command>,
+    mut notify: impl FnMut(&Observed),
+    client: Arc<Mpv>,
+) -> Result<(), Error> {
     if shared.stop.is_cancelled() {
         return Ok(());
     }
@@ -214,7 +254,7 @@ pub(super) fn run(
         return Ok(());
     }
     renderer.load(&client, path)?;
-    let mut deadline = Instant::now() + Duration::from_secs(15);
+    let mut waiting = Some(Instant::now());
     let mut current = Observed::default();
     current.state.volume = volume;
     let mut receipts = Receipts::default();
@@ -234,17 +274,6 @@ pub(super) fn run(
             rejected = receipts.dispatch(&client, &current, &commands);
         }
         let visible = shared.visible.load(Ordering::Relaxed);
-        if current.loaded && !visible {
-            // A hidden surface must not time out while deliberately skipping.
-            deadline = Instant::now() + Duration::from_secs(15);
-        }
-        if !current.ready() && Instant::now() >= deadline {
-            return Err(if current.loaded {
-                Error::Render
-            } else {
-                Error::Open
-            });
-        }
         let size = current.size(limit);
         let frame = renderer.present(
             size.filter(|_| visible),
@@ -252,6 +281,7 @@ pub(super) fn run(
             Instant::now(),
         )?;
         current.has_frame |= frame.is_some();
+        current.check_wait(visible, &mut waiting, Instant::now())?;
         was_visible = visible;
         if current.ready()
             && (frame.is_some() || rejected.is_some() || before != (true, current.state))
@@ -262,7 +292,7 @@ pub(super) fn run(
                 frame,
                 rejected,
             }));
-            notify();
+            notify(&current);
         }
         // Both callbacks and the command sender unpark this one worker.
         // Retain an opening deadline even when no event arrives.
@@ -283,6 +313,91 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) const PEAK: &str = "af-metadata/marker/by-key/lavfi.astats.Overall.Max_level";
+
+    #[test]
+    fn playing_switches_reach_the_expected_decoded_audio() {
+        use crate::VideoOutput;
+        use iris_core::{Action, Session};
+
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let (commands, incoming) = std::sync::mpsc::sync_channel(8);
+        let shared = Shared::new(VideoOutput::Software);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("same-title.mkv");
+        std::fs::write(&file, crate::timeline::CLIP).unwrap();
+        let client = Arc::new(open(100).unwrap());
+        // Observe actual decoded samples ahead of the isolated null sink.
+        // The two FLAC tracks have identical titles and different impulses.
+        client
+            .command(&[
+                "af",
+                "add",
+                "@marker:lavfi=[aformat=sample_fmts=s16,astats=metadata=1:reset=0]",
+            ])
+            .unwrap();
+        client.observe_property(60, PEAK, Format::Str).unwrap();
+        let mut progress = 0;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let inspect = |current: &Observed| {
+            let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
+            let state = update.state;
+            assert_eq!(update.rejected, None);
+            assert!(session.observe(id, state));
+            let peak = current.peak.unwrap_or_default();
+            assert!(
+                Instant::now() < deadline && !state.ended,
+                "step={progress} peak={peak} {state:?}"
+            );
+            let (track, start, end, target) = [
+                (1, 100, 1200, 1400),
+                (2, 1400, 2000, 4300),
+                (1, 4300, 5500, 0),
+            ][progress];
+            if state.paused
+                || state.audio.is_none_or(|t| t.ordinal != track)
+                || !(start..end).contains(&state.position.as_millis())
+            {
+                return;
+            }
+            // Decoder buffering can already include the next interval. It
+            // must still belong to this track, never the previous one.
+            let base = (track * 1000) as f64;
+            let earliest = base + (start / 1000) as f64;
+            if !(earliest..=base + 5.).contains(&peak) {
+                return;
+            }
+            eprintln!(
+                "playing audio track={track} time={}ms decoded peak={peak}",
+                state.position.as_millis()
+            );
+            progress += 1;
+            if target == 0 {
+                shared.stop.cancel();
+            } else {
+                for action in [
+                    Action::CycleAudio,
+                    Action::Seek(Duration::from_millis(target)),
+                ] {
+                    commands.try_send(session.command(action).unwrap()).unwrap();
+                }
+            }
+        };
+        pump(
+            id,
+            file.to_str().unwrap(),
+            100,
+            &shared,
+            incoming,
+            inspect,
+            client,
+        )
+        .unwrap();
+        assert_eq!(progress, 3);
+        tmp.close().unwrap();
+    }
 
     #[test]
     fn isolated_player_options_are_accepted_by_the_linked_sdk() {
@@ -343,13 +458,6 @@ mod tests {
         assert!(!input.ready());
         input.has_frame = true;
         assert!(input.ready());
-        let mut audio = Observed {
-            loaded: true,
-            ..Observed::default()
-        };
-        audio.property("vid", Value::Str("no".into()));
-        audio.property("aid", Value::Str("1".into()));
-        assert!(audio.ready());
     }
 
     #[test]
@@ -367,5 +475,33 @@ mod tests {
         input.property("duration", Value::Double(f64::INFINITY));
         input.property("time-pos", Value::Double(f64::NAN));
         assert_eq!(input.state, State::default());
+    }
+
+    #[test]
+    fn audio_only_requires_decoded_samples_and_an_output() {
+        let mut observed = Observed::default();
+        observed.event(Event::FileLoaded).unwrap();
+        observed.property("vid", Value::Str("no".into()));
+        observed.property("aid", Value::Str("1".into()));
+        assert!(!observed.ready());
+        observed.property("current-ao", Value::Str("null".into()));
+        assert!(!observed.ready());
+        observed.property("audio-params/samplerate", Value::Int(16000));
+        assert!(observed.ready());
+        let now = Instant::now();
+        let mut since = Some(now);
+        let later = now + Duration::from_secs(60);
+        observed.check_wait(true, &mut since, later).unwrap();
+        assert!(since.is_none());
+        observed.property("current-ao", Value::None);
+        assert!(!observed.ready());
+        observed.check_wait(false, &mut since, later).unwrap();
+        assert_eq!(
+            observed.check_wait(false, &mut since, later + Duration::from_secs(15)),
+            Err(Error::Audio)
+        );
+        observed.property("vid", Value::Str("1".into()));
+        observed.has_frame = true;
+        assert!(observed.ready(), "a silent video needs no audio device");
     }
 }

@@ -7,11 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CLIP: &[u8] = include_bytes!("../../../tests/probes/media/timeline.mkv");
+pub(super) const CLIP: &[u8] = include_bytes!("../../../tests/probes/media/timeline.mkv");
 
 fn wait(player: &Playback, wake: &Receiver<()>, accept: impl Fn(&Update) -> bool) -> State {
     let until = Instant::now() + Duration::from_secs(5);
     let mut last = None;
+    // A frame and its matching clock can arrive in separate updates. Retain
+    // only the newest frame observed after this action, never across seeks.
+    let mut latest_frame = None;
     loop {
         if wake
             .recv_timeout(until.saturating_duration_since(Instant::now()))
@@ -20,12 +23,14 @@ fn wait(player: &Playback, wake: &Receiver<()>, accept: impl Fn(&Update) -> bool
             panic!("did not reach the expected frame, last observation {last:?}");
         }
         if let Some(next) = player.take() {
-            let update = next.expect("read local tracks");
+            let mut update = next.expect("read local tracks");
+            update.frame = update.frame.or(latest_frame.take());
             assert!(update.rejected.is_none(), "rejected {:?}", update.rejected);
             last = Some(update.state);
             if accept(&update) {
                 return update.state;
             }
+            latest_frame = update.frame;
         }
         assert!(Instant::now() < until, "frame deadline {last:?}");
     }
@@ -108,6 +113,14 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
             && u.state.position < Duration::from_secs(1)
             && u.frame.is_some()
     });
+    player
+        .send(session.command(Action::CycleAudio).unwrap())
+        .unwrap();
+    let closing = Instant::now();
     player.shutdown().unwrap();
+    assert!(
+        closing.elapsed() < Duration::from_secs(3),
+        "shutdown waited for an audio timeout"
+    );
     dir.close().unwrap();
 }

@@ -299,6 +299,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          pkg-config --modversion mpv
+          dpkg-query --show libmpv-dev
           cargo build --locked -p iris
           ldd target/debug/iris | tee "$RUNNER_TEMP/iris-ldd.txt"
           grep -Eq 'libmpv\.so[^ ]* => /' "$RUNNER_TEMP/iris-ldd.txt"

@@ -53,6 +53,7 @@ pub struct Update {
 pub enum Error {
     Open,
     Decoder,
+    Audio,
     Render,
     Surface,
     Busy,
@@ -70,6 +71,15 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(output: VideoOutput) -> Self {
+        Self {
+            output,
+            latest: Mutex::new(None),
+            stop: CancelToken::new(),
+            visible: AtomicBool::new(true),
+        }
+    }
+
     fn publish(&self, mut delivery: Delivery) {
         let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         // A clock tick may supersede state but must never erase an undrawn
@@ -119,12 +129,7 @@ impl Playback {
         if !path.is_absolute() || path.to_str().is_none() {
             return Err(Error::Open);
         }
-        let shared = Arc::new(Shared {
-            output,
-            latest: Mutex::new(None),
-            stop: CancelToken::new(),
-            visible: AtomicBool::new(true),
-        });
+        let shared = Arc::new(Shared::new(output));
         let inner = Arc::clone(&shared);
         let (commands, incoming) = sync_channel(8);
         let thread = spawn_thread(ThreadRole::MpvEventPump, move || {

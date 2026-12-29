@@ -39,6 +39,8 @@ TEST_GROUPS = {
           "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed"]),
         ("iris-media", ["--lib"],
          ["timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock",
+          "worker::tests::playing_switches_reach_the_expected_decoded_audio",
+          "worker::tests::audio_only_requires_decoded_samples_and_an_output",
           "worker::transport::tests::reconfiguration_must_match_the_track_clock_and_current_request",
           "worker::transport::tests::missing_paused_pts_requires_new_format_and_timeout_revokes_the_read"]),
         ("iris-media", ["--test", "playback"],

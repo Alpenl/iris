@@ -33,6 +33,7 @@ enum AudioCheck {
     ReadingClock,
     SampleRate,
     ReadingSampleRate,
+    Confirmed { paused_only: bool },
     Discard,
 }
 
@@ -126,7 +127,9 @@ impl Receipts {
                 change.retry_at = now;
                 // A newer decoder configuration invalidates any pending read.
                 change.check = match change.check {
-                    AudioCheck::Clock | AudioCheck::SampleRate => AudioCheck::Clock,
+                    AudioCheck::Clock | AudioCheck::SampleRate | AudioCheck::Confirmed { .. } => {
+                        AudioCheck::Clock
+                    }
                     _ => AudioCheck::Discard,
                 };
             }
@@ -139,7 +142,9 @@ impl Receipts {
                 let confirmed = match change.check {
                     // Paused time stretching can withhold audio-pts indefinitely.
                     // Read the decoder sample rate again on this exact route.
-                    AudioCheck::ReadingClock if *error == iris_mpv::PROPERTY_UNAVAILABLE => {
+                    AudioCheck::ReadingClock
+                        if *error == iris_mpv::PROPERTY_UNAVAILABLE && current.state.paused =>
+                    {
                         change.check = AudioCheck::SampleRate;
                         return;
                     }
@@ -147,14 +152,19 @@ impl Receipts {
                         name == "audio-pts" && matches!(value,Value::Double(v) if v.is_finite())
                     }
                     AudioCheck::ReadingSampleRate => {
-                        name == "audio-params/samplerate"
+                        current.state.paused
+                            && name == "audio-params/samplerate"
                             && matches!(value, Value::Int(rate) if *rate>0)
                     }
                     AudioCheck::Discard => false,
                     _ => return,
                 };
                 if confirmed && *error == 0 && change.matches(current) && now < change.deadline {
-                    self.switching = None;
+                    // Wait for the event queue to drain. A newer decoder
+                    // reconfiguration in the same batch invalidates this reply.
+                    change.check = AudioCheck::Confirmed {
+                        paused_only: change.check == AudioCheck::ReadingSampleRate,
+                    };
                 } else {
                     change.check = AudioCheck::Clock;
                     change.retry_at = now + Duration::from_millis(10);
@@ -175,6 +185,17 @@ impl Receipts {
             self.pending = None;
             self.switching = None;
             return Some(Action::CycleAudio);
+        }
+        match change.check {
+            AudioCheck::Confirmed { paused_only } => {
+                if change.matches(current) && (!paused_only || current.state.paused) {
+                    self.switching = None;
+                    return None;
+                }
+                change.check = AudioCheck::Clock;
+            }
+            AudioCheck::SampleRate if !current.state.paused => change.check = AudioCheck::Clock,
+            _ => {}
         }
         if self.pending.is_none() && now >= change.retry_at && change.matches(current) {
             let (next, property, format) = match change.check {
@@ -329,6 +350,16 @@ mod tests {
         receipts.audio_event(&clock(first), &current, later);
         assert!(!receipts.ready());
         receipts.audio_event(&clock(second), &current, later);
+        // The same batch can still invalidate this answer.
+        assert!(!receipts.ready());
+        receipts.audio_event(&Event::AudioReconfig, &current, later);
+        let third = query(&mut receipts, later);
+        assert_ne!(third, second);
+        receipts.audio_event(&clock(third), &current, later);
+        assert_eq!(
+            receipts.poll_switch(&current, later, |_, _, _| panic!()),
+            None
+        );
         assert!(receipts.ready());
     }
 
@@ -348,6 +379,20 @@ mod tests {
         };
         receipts.audio_event(&absent, &current, now);
         assert!(!receipts.ready());
+        let now = now + Duration::from_millis(20);
+        assert_eq!(
+            receipts.poll_switch(&current, now, |_, name, _| name == "audio-pts"),
+            None,
+            "a playing track needs a real clock"
+        );
+        current.property("pause", Value::Flag(true));
+        let unavailable = |id| Event::GetPropertyReply {
+            id,
+            error: iris_mpv::PROPERTY_UNAVAILABLE,
+            name: String::new(),
+            value: Value::None,
+        };
+        receipts.audio_event(&unavailable(receipts.last), &current, now);
         assert_eq!(
             receipts.poll_switch(&current, now, |_, name, _| name
                 == "audio-params/samplerate"),
@@ -360,6 +405,36 @@ mod tests {
             value: Value::Int(16000),
         };
         receipts.audio_event(&format, &current, now);
+        current.property("pause", Value::Flag(false));
+        assert_eq!(
+            receipts.poll_switch(&current, now, |_, name, _| name == "audio-pts"),
+            None
+        );
+        assert!(
+            !receipts.ready(),
+            "the paused fallback expired before dispatch"
+        );
+        current.property("pause", Value::Flag(true));
+        receipts.audio_event(&unavailable(receipts.last), &current, now);
+        assert_eq!(
+            receipts.poll_switch(&current, now, |_, name, _| name
+                == "audio-params/samplerate"),
+            None
+        );
+        receipts.audio_event(
+            &Event::GetPropertyReply {
+                id: receipts.last,
+                error: 0,
+                name: "audio-params/samplerate".into(),
+                value: Value::Int(16000),
+            },
+            &current,
+            now,
+        );
+        assert_eq!(
+            receipts.poll_switch(&current, now, |_, _, _| panic!()),
+            None
+        );
         assert!(receipts.ready());
 
         let (mut receipts, _) = change_at(now);
