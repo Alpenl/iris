@@ -2332,6 +2332,7 @@ class CheckProjectHelperTests(unittest.TestCase):
                          "dependencies": [{"name": "iris-core"}]},
             "iris-core": {"features": {"devtools": []}},
         }
+        pkgs.update({name: {"features": {}} for name in ("iris-media", "iris-mpv", "iris-base")})
         check_project.check_devtools_gates(pkgs, check_project.ROOT)
         for name in pkgs:
             bad = {**pkgs, name: {"features": {"default": ["devtools"]}}}
@@ -2569,10 +2570,11 @@ class CheckProjectHelperTests(unittest.TestCase):
         with patch.object(sys, "argv", ["check-project.py", "--prepare"]), \
                 patch.object(check_project.subprocess, "run") as run:
             check_project.main()
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 4)
         self.assertEqual(run.call_args_list[0].args[0][3:], check_project.IRIS_APP_TREE_ARGS)
-        self.assertIn("iris-plugin-sdk", run.call_args_list[1].args[0])
-        self.assertIn(check_project.SDK_FIXTURE_MANIFEST, run.call_args_list[2].args[0])
+        self.assertEqual(run.call_args_list[1].args[0][3:], check_project.IRIS_MEDIA_TREE_ARGS)
+        self.assertIn("iris-plugin-sdk", run.call_args_list[2].args[0])
+        self.assertIn(check_project.SDK_FIXTURE_MANIFEST, run.call_args_list[3].args[0])
         for call in run.call_args_list:
             self.assertEqual(call.args[0][:3], ["cargo", "tree", "--locked"])
             self.assertNotIn("--offline", call.args[0])

@@ -4,6 +4,8 @@
 
 ## 当前入口与目标
 
+现行门禁通过 Cargo 的全目标、全特性依赖树同时检查 `iris-app` 和 `iris-media`，包括测试与构建依赖。前者排除媒体引擎和界面，后者可调用 `iris-mpv`，不得传递引入界面和应用编排。桌面实窗探针仅在显式 `devtools` 构建中可用。对照[反例](../scripts/test_next_workspace.py)。
+
 现有检出使用[开发手册](DEVELOPMENT.md#选取检查)中的 Python 与 Cargo。Rust 已有 [rustfmt](../rustfmt.toml)、[Clippy](../Cargo.toml) 与 [Iris 工程检查](../scripts/check-project.py)。文档与任务共用[登记表解析](../scripts/iris_tasks.py)。[工作流检查](AUTOMATION.md)与[作者模板](../scripts/iris-plugin.py)使用各自的验证环境。
 
 现有脚本同时检查 `apps/`、`tools/`、`sdk/`、`contracts/` 与 `plugins/bundled/` 中的 Rust 输入。新增包核对登记和依赖图，同时核对 CI 选测、缓存键及重建路径。在各根目录及其任意层级子目录按 `src/lib.rs` 和 `src/main.rs` 发现模块环检查入口。随附 Rust 插件不能凭 `plugin.json`、同名包或嵌套目录跳过。自定义入口在采用前需补齐扫描和反例。仅旧 WebDAV 原路径保留 `config` 与 `modal` 现有环边上限。消除环时在同次变更中撤销对应例外，迁入 `plugins/bundled/` 时清零。以未登记的包、目录外的生产输入、全跳过的必需套件对照已登记包与实际通过的用例。M0-3a 起核对工作区包名、实际来源与常规、可选、平台、测试和构建依赖。应用层另查所有目标与特性的传递路径。旧视频代码的 Clippy 豁免和 UI 环边清零。保留冻结的扩展名、图标清单及文件摘要，现有引用必须可解析。系统关联与更多控件接入时恢复对应的运行期一致性检查。

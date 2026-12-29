@@ -7,7 +7,15 @@
 1. 从干净检出按[快速开始](DEVELOPMENT.md#当前检出的快速开始)运行，保存提交、平台与依赖版本。`scripts/test_next_workspace.py` 以错误的目标依赖、过期锁、错误来源、遗失图标及发布控制开关做反例。`apps/desktop/tests/startup.rs` 检查文件路径、旧环境、锁与目录回收。`iris-app` 验证 A→B→A 及关闭后晚到的结果。缺少任一必需用例都不能作为成功记录。
 2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
 3. 在有 `sandbox-exec` 的 macOS 上执行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，确认拒绝相邻文件和网络后才发送载荷，复验中断、超时、超限和进程回收。直接调用缺环境返回失败。其他平台运行普通单测只计可用项。这个试验未验证 Office 解析、正式隔离后端或 PPTX 是否进入范围。
+4. `python3 -B scripts/dev.py test playback --workspace` 在有 libmpv 的机器用合成 Y4M 验证红蓝像素、时钟、暂停、定位、音量、隐藏后恢复、片尾重播和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。另用 `cargo test --locked -p iris-media --lib` 验证纯音频时钟与迟到回执。上述命令无需可见桌面。
+5. macOS 14.4 及以上的可见桌面准备 [SDK](DEVELOPMENT.md#当前检出的快速开始) 和带 libx264、AAC 编码器的 FFmpeg。用开发特性单独编译再运行，不要在两步之间切换构建。普通程序不开放探针入口。
 
+```sh
+cargo build --locked -p iris --features devtools
+python3 -B scripts/probe_video.py --bin "${CARGO_TARGET_DIR:-target}/debug/iris"
+```
+
+驱动在临时目录生成 10 秒 H.264 和静音 AAC，验证合成窗口从红到蓝，系统无障碍树内的暂停按钮只触发一次、暂停时钟稳定、音量变为 37、窗口缩放后跳转、Tab 与空格恢复播放和延迟回收。在本进程内通过 ScreenCaptureKit 只选指定可见窗口，仅返回中心 8×8 像素平均值，不保存图像。超时、不可见、事件重复、颜色不符或残留资料目录均失败。实际读屏、中文输入法、扬声器、跨屏、设备丢失、Windows 与 Linux 的两种图形会话仍需单独验证。
 
 分隔线前规定重写版的检查方法。分隔线后的[主线测试与历史记录](#主线测试与历史记录)保留 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 收录的实测、命令和限制。历史结果只对记录中的版本和环境有效。下列检查是工程目标，实际可运行的命令见[开发手册](DEVELOPMENT.md)。
 

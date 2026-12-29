@@ -1,0 +1,247 @@
+//! Explicit synthetic video probe only. Never request a display or a global window list.
+#![cfg(all(target_os = "macos", feature = "devtools"))]
+
+use std::ffi::{c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{OnceLock, mpsc};
+
+use block2::RcBlock;
+use objc::rc::StrongPtr;
+use objc::runtime::{BOOL, Class, NO, Object, YES};
+use objc::{class, msg_send, sel, sel_impl};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+type Id = *mut Object;
+type Sample = Result<[u8; 3], &'static str>;
+
+/// Call on the main thread and poll the receiver with a deadline on subsequent frames.
+pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'static str> {
+    // SAFETY: The borrowed AppKit handle keeps its NSView alive on the main thread.
+    // Only the positive window number and a channel enter the asynchronous block.
+    let number = unsafe {
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if main == NO || !supported() {
+            return Err("current-process window sampling unavailable");
+        }
+        let handle = HasWindowHandle::window_handle(window).map_err(|_| "missing window handle")?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return Err("expected an AppKit window");
+        };
+        let view = appkit.ns_view.as_ptr().cast::<Object>();
+        let win: Id = msg_send![view, window];
+        if win.is_null() {
+            return Err("detached GPUI view");
+        }
+        let visible: usize = msg_send![win, occlusionState];
+        let minimized: BOOL = msg_send![win, isMiniaturized];
+        if minimized == YES || visible & (1 << 1) == 0 {
+            return Err("probe window not visible");
+        }
+        let number: isize = msg_send![win, windowNumber];
+        let Ok(number @ 1..) = u32::try_from(number) else {
+            return Err("missing window number");
+        };
+        number
+    };
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ready = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
+        let result = guarded(|| {
+            if content.is_null() || !error.is_null() {
+                return Err("own-window lookup failed");
+            }
+            // SAFETY: SCK lends this process's content for this callback only.
+            unsafe { request(content.cast(), number, tx.clone()) }
+        });
+        if let Err(error) = result {
+            let _ = tx.try_send(Err(error));
+        }
+    });
+    // SAFETY: The selector was checked below. SCK retains the copied completion block.
+    unsafe {
+        let _: () = msg_send![class!(SCShareableContent),
+            getCurrentProcessShareableContentWithCompletionHandler: std::ptr::from_ref(&*ready).cast::<c_void>()];
+    }
+    Ok(rx)
+}
+
+fn supported() -> bool {
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+    }
+    const RTLD_LAZY: i32 = 1;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    // SAFETY: Keep the framework loaded for both callbacks. Only macOS 14.4+
+    // provides the current-process query. No fallback may widen its scope.
+    *AVAILABLE.get_or_init(|| unsafe {
+        let path = c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit";
+        if dlopen(path.as_ptr(), RTLD_LAZY).is_null() {
+            return false;
+        }
+        let Some(content) = Class::get("SCShareableContent") else { return false };
+        let enabled: BOOL = msg_send![content, respondsToSelector: sel!(getCurrentProcessShareableContentWithCompletionHandler:)];
+        enabled == YES && Class::get("SCScreenshotManager").is_some()
+    })
+}
+
+fn guarded<T>(f: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        std::mem::forget(panic); // A panic payload must not unwind into Cocoa on drop.
+        Err("window sample callback failed")
+    })
+}
+
+unsafe fn request(
+    content: Id,
+    number: u32,
+    tx: mpsc::SyncSender<Sample>,
+) -> Result<(), &'static str> {
+    // SAFETY: Only borrow SCWindow objects from this live current-process list.
+    // Verify both identifiers before creating any filter.
+    let item = unsafe {
+        let windows: Id = msg_send![content, windows];
+        if windows.is_null() {
+            return Err("no probe windows");
+        }
+        let count: usize = msg_send![windows, count];
+        (0..count)
+            .find_map(|i| {
+                let item: Id = msg_send![windows, objectAtIndex: i];
+                if item.is_null() {
+                    return None;
+                }
+                let id: u32 = msg_send![item, windowID];
+                if id != number {
+                    return None;
+                }
+                let owner: Id = msg_send![item, owningApplication];
+                if owner.is_null() {
+                    return None;
+                }
+                let pid: i32 = msg_send![owner, processID];
+                (pid > 0 && pid as u32 == std::process::id()).then_some(item)
+            })
+            .ok_or("probe window unavailable")?
+    };
+
+    let finished = RcBlock::new(move |image: *mut c_void, error: *mut c_void| {
+        let result = guarded(|| {
+            if image.is_null() || !error.is_null() {
+                return Err("window sample unavailable");
+            }
+            // SAFETY: The CGImage is borrowed only during this completion.
+            unsafe { center(image) }
+        });
+        let _ = tx.try_send(result);
+    });
+    // SAFETY: The framework retains the filter, configuration and copied block.
+    // This single-window filter excludes the desktop and every other application.
+    unsafe {
+        let filter: Id = msg_send![class!(SCContentFilter), alloc];
+        if filter.is_null() {
+            return Err("missing window filter");
+        }
+        let filter: Id = msg_send![filter, initWithDesktopIndependentWindow: item];
+        if filter.is_null() {
+            return Err("window filter unavailable");
+        }
+        let filter = StrongPtr::new(filter);
+        let config: Id = msg_send![class!(SCStreamConfiguration), new];
+        if config.is_null() {
+            return Err("missing window configuration");
+        }
+        let config = StrongPtr::new(config);
+        let bounds: Rect = msg_send![*filter, contentRect];
+        let scale = (320.0 / bounds.w.max(bounds.h)).min(1.0);
+        let w = (bounds.w * scale).round() as usize;
+        let h = (bounds.h * scale).round() as usize;
+        if w.min(h) < SIDE || w.max(h) > 320 {
+            return Err("invalid window dimensions");
+        }
+        let _: () = msg_send![*config, setWidth: w];
+        let _: () = msg_send![*config, setHeight: h];
+        let _: () = msg_send![*config, setIgnoreShadowsSingleWindow: YES];
+        let _: () = msg_send![*config, setIncludeChildWindows: NO];
+        let _: () = msg_send![*config, setShowsCursor: NO];
+        let _: () = msg_send![class!(SCScreenshotManager),
+            captureImageWithFilter: *filter configuration: *config completionHandler: std::ptr::from_ref(&*finished).cast::<c_void>()];
+    }
+    Ok(())
+}
+
+const SIDE: usize = 8;
+
+unsafe fn center(image: *mut c_void) -> Sample {
+    const RGBA: u32 = (4 << 12) | 1; // 32-bit big-endian, premultiplied alpha last
+    let mut pixels = [[0u8; 4]; SIDE * SIDE];
+    // SAFETY: The bitmap has exactly SIDE rows of SIDE premultiplied RGBA pixels.
+    // The context clips the translated image to the central tile and is released
+    // before Rust reads or drops the stack buffer.
+    unsafe {
+        let w = CGImageGetWidth(image);
+        let h = CGImageGetHeight(image);
+        if w.min(h) < SIDE {
+            return Err("window sample too small");
+        }
+        let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if space.is_null() {
+            return Err("sRGB unavailable");
+        }
+        let ctx = CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            SIDE,
+            SIDE,
+            8,
+            SIDE * 4,
+            space,
+            RGBA,
+        );
+        CGColorSpaceRelease(space);
+        if ctx.is_null() {
+            return Err("window sample context unavailable");
+        }
+        let rect = Rect {
+            x: -(((w - SIDE) / 2) as f64),
+            y: -(((h - SIDE) / 2) as f64),
+            w: w as f64,
+            h: h as f64,
+        };
+        CGContextDrawImage(ctx, rect, image);
+        CGContextRelease(ctx);
+    }
+    if pixels.iter().any(|p| p[3] != 255) {
+        return Err("window center not opaque");
+    }
+    Ok(std::array::from_fn(|c| {
+        (pixels.iter().map(|p| p[c] as usize).sum::<usize>() / pixels.len()) as u8
+    }))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGImageGetWidth(image: *mut c_void) -> usize;
+    fn CGImageGetHeight(image: *mut c_void) -> usize;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits: usize,
+        stride: usize,
+        space: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: Rect, image: *mut c_void);
+    fn CGContextRelease(ctx: *mut c_void);
+}

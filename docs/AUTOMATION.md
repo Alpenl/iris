@@ -19,6 +19,8 @@
 | [release-cache-warm.yml](../.github/workflows/release-cache-warm.yml) | `main` 推送或手动，仅在主线检查缺失的目标缓存并按需预热。 | 不签名、不发布。与正式构建共享分组输入，缓存失效不得影响正确性。 |
 | [cleanup-pr-caches.yml](../.github/workflows/cleanup-pr-caches.yml) | PR 关闭后尝试清理该 PR 合并引用的缓存，需要 Actions 写权限。 | 不检出 PR 代码。只按经校验的 PR 号、引用与缓存 ID 操作。无权限或已删除可能跳过，不能把绿色当作已清空。 |
 
+Next 的 macOS 和 Windows 作业用 `test playback --workspace` 核对实际 libmpv 解码与控制。Linux 无头作业只验领域和应用。[macOS 实窗脚本](../scripts/probe_video.py)要求前台会话，常规 CI 不计该项。
+
 [原桌面探针](../.github/actions/photo-desktop/action.yml)只供冻结版回放。Next Checks 未提供 `photo_desktop` 输入。可用的图形会话、读屏和真实外设仍需独立证明。新增、改名或删除工作流时，同步本表、调用方、触发条件、必需检查和验证脚本。
 
 ## 本地与 CI 怎样选测

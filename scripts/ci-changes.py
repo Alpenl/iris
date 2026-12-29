@@ -47,6 +47,7 @@ SCRIPT_INPUTS = {
     "scripts/check-project.py",
     "scripts/docs_baseline.py",
     "scripts/legacy_snapshot.py",
+    "scripts/probe_video.py",
     "scripts/fixtures/iris-legacy-release.json",
     "scripts/fixtures/iris-next-resources.json",
     "tests/probes/component/worker.rs",

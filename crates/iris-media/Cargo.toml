@@ -1,0 +1,18 @@
+[package]
+name = "iris-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iris-core = { path = "../iris-core" }
+iris-base = { path = "../iris-base" }
+iris-mpv = { path = "../iris-mpv" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

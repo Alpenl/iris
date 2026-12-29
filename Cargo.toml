@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/iris-mpv",
+    "crates/iris-media",
     "crates/iris-api",
     "crates/iris-base",
     "crates/iris-plugin-sdk",
@@ -37,8 +38,10 @@ anyhow = "1"
 base64 = "0.22"
 futures = "0.3"
 gpui = { version = "=0.3.0", default-features = false }
+gpui_platform_linux = { version = "=0.3.0", default-features = false }
 gpui_platform_macos = { version = "=0.3.0", default-features = false }
 gpui_platform_windows = { version = "=0.3.0", default-features = false }
+image = { version = "0.25", default-features = false }
 httparse = "1.10"
 libc = "0.2"
 log = "0.4"

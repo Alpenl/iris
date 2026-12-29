@@ -143,6 +143,10 @@ pub const MPV_RENDER_PARAM_FLIP_Y: mpv_render_param_type = 4;
 pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: mpv_render_param_type = 10;
 pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: mpv_render_param_type = 12;
 pub const MPV_RENDER_PARAM_SKIP_RENDERING: mpv_render_param_type = 13;
+pub const MPV_RENDER_PARAM_SW_SIZE: mpv_render_param_type = 17;
+pub const MPV_RENDER_PARAM_SW_FORMAT: mpv_render_param_type = 18;
+pub const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
+pub const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
 pub const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: mpv_render_param_type = 21;
 pub const MPV_RENDER_PARAM_D3D11_FBO: mpv_render_param_type = 22;
 
@@ -244,6 +248,11 @@ unsafe extern "C" {
     pub fn mpv_request_log_messages(ctx: *mut mpv_handle, min_level: *const c_char) -> c_int;
     pub fn mpv_wait_event(ctx: *mut mpv_handle, timeout: f64) -> *mut mpv_event;
     pub fn mpv_wakeup(ctx: *mut mpv_handle);
+    pub fn mpv_set_wakeup_callback(
+        ctx: *mut mpv_handle,
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
+        data: *mut c_void,
+    );
     pub fn mpv_hook_add(
         ctx: *mut mpv_handle,
         userdata: u64,

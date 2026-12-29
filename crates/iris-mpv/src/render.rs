@@ -1,4 +1,4 @@
-//! libmpv render API (OpenGL and Direct3D 11).
+//! libmpv render API (OpenGL, Direct3D 11 and software).
 //!
 //! Rules from render.h that this wrapper relies on:
 //! - The update callback may run on any mpv thread and must only signal.
@@ -12,6 +12,9 @@ use std::ptr;
 use std::sync::Arc;
 
 use crate::{Error, Mpv, Result, check, sys};
+
+mod software;
+pub use software::SoftwareRenderer;
 
 pub type GetProcAddress =
     unsafe extern "C" fn(ctx: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -86,33 +89,8 @@ impl RenderContext {
                 data: ptr::null_mut(),
             },
         ];
-        let mut ctx = ptr::null_mut();
-        // SAFETY: `mpv.0` holds a live `mpv_handle`, `params` is `MPV_RENDER_PARAM_INVALID`-terminated,
-        // and the caller guarantees a current GL context matching `get_proc_address`.
-        let code =
-            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) };
-        if code < 0 {
-            if !ctx.is_null() {
-                // SAFETY: Defensive cleanup for a non-null context returned alongside an error;
-                // `mpv.0` is still alive and `ctx` is not retained after this early return.
-                unsafe { sys::mpv_render_context_free(ctx) };
-            }
-            return Err(Error {
-                code,
-                context: "mpv_render_context_create(opengl)".into(),
-            });
-        }
-        if ctx.is_null() {
-            return Err(Error {
-                code: -1,
-                context: "render context is null".into(),
-            });
-        }
-        Ok(Self {
-            ctx,
-            update: None,
-            _mpv: mpv.0,
-        })
+        // SAFETY: the caller supplies a GL context and resolver, and init lives through create.
+        unsafe { Self::create(mpv, &mut params, "opengl") }
     }
 
     /// Creates a D3D11 render context on the caller's independent device.
@@ -141,20 +119,29 @@ impl RenderContext {
                 data: ptr::null_mut(),
             },
         ];
+        // SAFETY: the caller supplies a compatible D3D11 device and init lives through create.
+        unsafe { Self::create(mpv, &mut params, "d3d11") }
+    }
+
+    /// # Safety
+    /// Parameters must terminate with INVALID and point to valid data for the selected API.
+    unsafe fn create(
+        mpv: RenderHandle,
+        params: &mut [sys::mpv_render_param],
+        api: &str,
+    ) -> Result<Self> {
         let mut ctx = ptr::null_mut();
-        // SAFETY: `mpv.0` holds a live `mpv_handle`, `params` is `MPV_RENDER_PARAM_INVALID`-terminated,
-        // and the caller guarantees `device` is a valid multi-thread-safe ID3D11Device.
+        // SAFETY: the client handle is live and the caller guarantees the parameter list.
         let code =
             unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) };
         if code < 0 {
             if !ctx.is_null() {
-                // SAFETY: Defensive cleanup for a non-null context returned alongside an error;
-                // `mpv.0` is still alive and `ctx` is not retained after this early return.
+                // SAFETY: Defensive cleanup in case an error also returned a context.
                 unsafe { sys::mpv_render_context_free(ctx) };
             }
             return Err(Error {
                 code,
-                context: "mpv_render_context_create(d3d11)".into(),
+                context: format!("mpv_render_context_create({api})"),
             });
         }
         if ctx.is_null() {

@@ -28,10 +28,18 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable, "-B"]
 TEST_GROUPS = {
     "playback": [
-        ("iris-core", ["--lib"], ["tests::generation_never_wraps_or_revives_a_closed_session"]),
+        ("iris-core", ["--lib"], ["tests::generation_never_wraps_or_revives_a_closed_session",
+                                  "tests::input_is_bounded_and_cannot_advance_the_clock"]),
         ("iris-app", ["--test", "playback_headless"],
          ["a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
-          "closing_revokes_in_flight_work_before_backend_release"]),
+          "closing_revokes_in_flight_work_before_backend_release",
+          "two_windows_reject_each_others_frames_and_closed_results",
+          "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed"]),
+        ("iris-media", ["--test", "playback"],
+         ["pixels_and_transport_are_observed_on_the_real_backend",
+          "bad_input_and_immediate_close_release_the_worker",
+          "restoring_a_hidden_surface_repaints_a_paused_seek",
+          "local_playlists_cannot_open_other_inputs_implicitly"]),
         ("iris", ["--test", "startup"],
          ["startup_and_shutdown_use_a_private_namespace_even_with_a_legacy_lock",
           "inherited_profile_overrides_are_rejected", "old_control_and_credential_endpoints_are_never_used",

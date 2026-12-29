@@ -36,6 +36,8 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_next_workspace.py",
     "scripts/test_legacy_snapshot.py",
     "scripts/test_component_probe.py",
+    "scripts/test_video_probe.py",
+    "scripts/test_fetch_media_sdk.py",
 }
 
 
@@ -824,10 +826,14 @@ def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
 
 
 # Cargo's {p} prints the original package name even when a manifest renames the dependency.
-IRIS_APP_TREE_ARGS = [
-    "-p", "iris-app", "-e", "normal,build,dev", "--target", "all", "--all-features",
+TREE_OPTIONS = [
+    "-e", "normal,build,dev", "--target", "all", "--all-features",
     "--color", "never", "--charset", "ascii", "--format", "{p}",
 ]
+
+
+IRIS_APP_TREE_ARGS = ["-p", "iris-app", *TREE_OPTIONS]
+IRIS_MEDIA_TREE_ARGS = ["-p", "iris-media", *TREE_OPTIONS]
 
 
 # Official GPUI workspace crates: `gpui`, `gpui-macros`, and `gpui_*` split crates.
@@ -845,10 +851,14 @@ FORBIDDEN_APP_DEPS = {
 }
 
 
+FORBIDDEN_MEDIA_DEPS = (FORBIDDEN_APP_DEPS - {"iris-mpv", "iris-media"}) | {"iris-app", "iris"}
+
+
 def check_workspace_edges(pkgs: dict):
     """Cargo resolves alias names. Include optional, target, build and test edges."""
     allowed = {
-        "iris": {"iris-app"}, "iris-app": {"iris-core"}, "iris-core": set(),
+        "iris": {"iris-app", "iris-media"}, "iris-app": {"iris-core"}, "iris-core": set(),
+        "iris-media": {"iris-base", "iris-core", "iris-mpv"},
         "iris-mpv": set(), "iris-base": set(), "iris-updater": {"iris-base"},
         "iris-api": set(), "iris-plugin-sdk": {"iris-api"},
     }
@@ -862,8 +872,9 @@ def check_workspace_edges(pkgs: dict):
         _require(permitted <= required, f"{name} missing required production edges: {sorted(permitted - required)}")
         if name == "iris-core":
             _require(not deps, "iris-core must remain dependency-free")
-        if name in {"iris-app", "iris-base", "iris-updater"}:
-            bad = {d["name"] for d in deps if d["name"] in FORBIDDEN_APP_DEPS or is_forbidden_gpui_crate(d["name"])}
+        if name in {"iris-app", "iris-base", "iris-updater", "iris-media", "iris-mpv"}:
+            forbidden = FORBIDDEN_MEDIA_DEPS if name == "iris-media" else FORBIDDEN_APP_DEPS
+            bad = {d["name"] for d in deps if d["name"] in forbidden or is_forbidden_gpui_crate(d["name"])}
             _require(not bad, f"{name} forbidden backend or UI: {sorted(bad)}")
         for dep in deps:
             if dep["name"] in pkgs:
@@ -872,8 +883,9 @@ def check_workspace_edges(pkgs: dict):
                          f"{name} must resolve {dep['name']} from the workspace")
 
 
-def check_no_transitive_gpui(tree_output: str):
+def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
     """Reject GPUI and its split crates, showing the offending branch including build/dev edges."""
+    forbidden = {"iris-media": FORBIDDEN_MEDIA_DEPS, "iris-app": FORBIDDEN_APP_DEPS}[owner]
     path: list[str] = []
     for line in tree_output.splitlines():
         # Both Cargo charsets use four columns per level. Headers belong to
@@ -891,15 +903,15 @@ def check_no_transitive_gpui(tree_output: str):
 
         # Keep the actual ban independent of the indentation used for diagnostics.
         match = FORBIDDEN_GPUI_TREE_RE.search(line)
-        if match or package in FORBIDDEN_APP_DEPS:
+        if match or package in forbidden:
             matched_pkg = match.group(1) if match else package
             detail = " -> ".join(path) if package == matched_pkg else line.strip()
             raise AssertionError(
-                f"iris-app transitive dependency graph must never contain `{matched_pkg}`: {detail}"
+                f"{owner} transitive dependency graph must never contain `{matched_pkg}`: {detail}"
             )
 
 
-CONTROL_CRATES = ("iris", "iris-core", "iris-app")
+CONTROL_CRATES = ("iris", "iris-core", "iris-app", "iris-media", "iris-mpv", "iris-base")
 
 
 def check_default_devtools(pkgs: dict):
@@ -932,7 +944,7 @@ def check_default_devtools(pkgs: dict):
 # Protect the channel wherever a module moves, including future service adapters.
 CONTROL_SYMBOLS = re.compile(
     r"\b(?:IRIS_CONTROL|IRIS_TEST_VAULT|control_channel|ControlPipe|handle_debug_control_line|"
-    r"debug_cmd|debug_(?:mpv_)?(?:property|command))\b"
+    r"debug_cmd|debug_(?:mpv_)?(?:property|command))\b|--probe-video\b"
 )
 
 # Only strip predicates known to be false in a normal release. An extra
@@ -945,7 +957,7 @@ _DISABLED_CFG = re.compile(
 
 
 def check_control_gate(rel: str, src: str):
-    code = _strip_rust(src, blank_literals=True, keep=frozenset(("devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT")))
+    code = _strip_rust(src, blank_literals=True, keep=frozenset(("devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT", "--probe-video")))
     # A file-level inner cfg applies to the entire module.
     if code.lstrip().startswith("#!") and _DISABLED_CFG.match(code.lstrip().replace("#!", "#", 1)):
         return
@@ -1396,7 +1408,7 @@ def main():
     mode.add_argument("--prepare", action="store_true", help="Fetch locked dependencies for offline checks only")
     args = parser.parse_args()
     if args.prepare:
-        for target in (IRIS_APP_TREE_ARGS, ["-p", "iris-plugin-sdk"], ["--manifest-path", SDK_FIXTURE_MANIFEST]):
+        for target in (IRIS_APP_TREE_ARGS, IRIS_MEDIA_TREE_ARGS, ["-p", "iris-plugin-sdk"], ["--manifest-path", SDK_FIXTURE_MANIFEST]):
             subprocess.run(["cargo", "tree", "--locked", *target], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         return
     os.environ["CARGO_NET_OFFLINE"] = "true"
@@ -1459,6 +1471,7 @@ def main():
     with ThreadPoolExecutor(max_workers=6) as pool:
         metadata_fut = pool.submit(_run_cargo_metadata, ROOT)
         tree_fut = pool.submit(run_cargo_tree, IRIS_APP_TREE_ARGS)
+        media_fut = pool.submit(run_cargo_tree, IRIS_MEDIA_TREE_ARGS)
         official_fut = pool.submit(_check_official_plugins_bundle, ROOT)
         suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
 
@@ -1589,6 +1602,7 @@ def main():
             "iris-base",
             "iris-updater",
             "iris-mpv",
+            "iris-media",
         )
         plugin_crates = (
             "iris-api",
@@ -1705,6 +1719,7 @@ def main():
 
         # 8. Collect background verification gates
         check_no_transitive_gpui(tree_fut.result())
+        check_no_transitive_gpui(media_fut.result(), "iris-media")
         official_fut.result()
         failed = []
         for suite, fut in zip(unit_suites, suite_futs):

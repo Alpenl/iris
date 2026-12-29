@@ -64,7 +64,7 @@
 
 ## 验证命令
 
-M0 在隔离目录执行 `cargo run --locked -p iris -- --check-startup` 及 `python3 -B scripts/dev.py test playback --workspace`。前者只验证启动和回收，后者核对实际执行的用例。对照[当前检出的快速开始](docs/DEVELOPMENT.md#当前检出的快速开始)。不要用新二进制回放旧版开发控制、宿主、账号或照片脚本。Next 作业不满足原版发行门禁。
+M0 在隔离目录准备 libmpv 后执行 `cargo run --locked -p iris -- --check-startup` 及 `python3 -B scripts/dev.py test playback --workspace`。前者只验证启动和回收，后者核对无头会话、实际解码和控制用例。实播用 `cargo run --locked -p iris -- /path/to/clip.mp4`。有可见 macOS 桌面时另做[开发构建实窗验证](docs/TESTING.md#m0-本地复验)，须核对合成后的窗口像素、系统按钮、键盘和关闭。对照[当前检出的快速开始](docs/DEVELOPMENT.md#当前检出的快速开始)。不要用新二进制回放旧版开发控制、宿主、账号或照片脚本。Next 作业不满足原版发行门禁。
 
 先按[开发手册](docs/DEVELOPMENT.md)确认当前可用工具。主仓继续用 Python `scripts/dev.py`，不整体迁往 xtask。独立 Rust 作者 CLI 按 M3 交付。缺 Cargo 缓存时显式准备 `python3 -B scripts/check-project.py --prepare`，离线检查禁止隐式联网回退。用 `python3 -B scripts/dev.py check --dry-run` 复核选择，再用 `python3 -B scripts/dev.py check` 执行。纯文档变更可按实际选择运行，另查链接、编号、证据和 `git diff --check`。代码验证覆盖受影响包与反向依赖。公共契约、发行或范围不明时跑完整矩阵。以下为现行全量验证入口。
 

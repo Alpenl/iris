@@ -672,6 +672,7 @@ class IrisPluginCliTests(unittest.TestCase):
             "iris-app": {"features": {"devtools": ["iris-core/devtools"]}},
             "iris-plugin-host": {"features": {"test-support": []}},
         }
+        valid_pkgs.update({name: {"features": {}} for name in ("iris-media", "iris-mpv", "iris-base")})
         check_project.check_devtools_gates(valid_pkgs, check_project.ROOT)
 
         bad_host = {

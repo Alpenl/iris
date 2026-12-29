@@ -7,11 +7,28 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-devtools = []
+devtools = ["dep:objc", "dep:raw-window-handle", "dep:block2"]
 
 [dependencies]
 iris-app = { path = "../../crates/iris-app" }
+iris-media = { path = "../../crates/iris-media" }
 tempfile = "3.27"
+async-channel = "2"
+gpui.workspace = true
+futures.workspace = true
+image.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+raw-window-handle = { version = "0.6", optional = true }
+objc = { version = "0.2", optional = true }
+block2 = { version = "0.6.2", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows = { workspace = true, features = ["d3d11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform_linux = { workspace = true, features = ["wayland", "x11"] }
 
 [lints]
 workspace = true

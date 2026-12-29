@@ -14,7 +14,7 @@ python3 -B scripts/dev.py task M3-2c
 
 ## 旧端封存
 
-`python3 -B scripts/legacy_snapshot.py --artifacts out/legacy-0.0.67` 只读[冻结清单](../scripts/fixtures/iris-legacy-release.json)、本地 Git 对象与指定副本。先取得对应的公开更新清单和签名、六个插件各自的原包与校验清单。副本保存在忽略目录，另留授权的离线备份。命令不访问网络、不安装或执行包。缺少原件、标签与平台时按输出区分无法核对的项目。发行页的文件摘要不能替代已安装程序。两端实装和原件上的真实操作仍按 M0-1a/c 跟进。
+`python3 -B scripts/legacy_snapshot.py --artifacts out/legacy-0.0.67` 只读[冻结清单](../scripts/fixtures/iris-legacy-release.json)、本地 Git 对象与指定副本。先取得对应的公开更新清单和签名、发行原件与六个插件各自的原包和校验清单。应用安装、完整更新和增量归档均按原文件名置于 `player/` 子目录，按输出核对缺项。动作和设置归属见[旧端行为对照](FEATURES.md)。副本保存在忽略目录，另留授权的离线备份。命令不访问网络、不安装或执行包。缺少原件、标签与平台时按输出区分无法核对的项目。发行页的文件摘要不能替代已安装程序。两端实装和原件上的真实操作仍按 M0-1a/c 跟进。
 
 [M0-1a](ACCEPTANCE.md#m0-1a) 从固定源码开始。在仓库根只读核对，缺少引用时如实登记，不用相近版本替代。
 
@@ -50,14 +50,30 @@ python3 -B scripts/iris-plugin.py --help
 
 首次联网准备时，可用 `python3 -B scripts/check-project.py --prepare` 准备锁定的依赖检查与 SDK 校验器所需 Cargo 缓存。普通检查缺缓存应报告缺项，不隐式重试联网。此步骤不代表已备齐完整构建所需工具链、媒体 SDK 或平台开发库。
 
-M0-3a 使用开发身份 `iris-next-dev`。每个进程单独持有临时资料目录和锁，结束释放。遇到旧版 `IRIS_SETTINGS` 或 `IRIS_DATA_DIR` 会在创建目录前拒绝启动。它不接入旧通信、凭据、日志、安装注册或更新渠道。用专用测试会话清除这些覆盖后运行。
+M0-3a 起使用开发身份 `iris-next-dev`。每个进程单独持有临时资料目录和锁，结束释放。遇到旧版 `IRIS_SETTINGS` 或 `IRIS_DATA_DIR` 会在创建目录前拒绝启动。它不接入旧通信、凭据、日志、安装注册或更新渠道。用专用测试会话清除这些覆盖后运行。
+
+桌面程序需要平台图形开发库与 libmpv。macOS arm64 示例使用全新目录核对仓库锁定的 SDK，Intel 对应 `macos-x86_64`。首次获取需要联网。锁不再匹配配方时停止，不要复用其他批次的旧文件。测试库会记录绝对加载路径，使用期间保留该目录。
+
+```sh
+mkdir -p out
+sdk_dir="$(mktemp -d "$PWD/out/next-sdk.XXXXXXXX")"
+python3 -B scripts/release/fetch-media-sdk.py fetch --target macos-arm64 --output "$sdk_dir/sdk.tar.gz" &&
+  tar -C "$sdk_dir" -xzf "$sdk_dir/sdk.tar.gz" media-sdk/prefix/lib media-sdk/compliance/build-manifest.json &&
+  python3 -B scripts/release/verify-media.py --sdk "$sdk_dir/media-sdk" --ao null --stage-test-dir "$sdk_dir/lib" &&
+  export MPV_LIB_DIR="$sdk_dir/lib"
+```
+
+环境就绪后构建和验证。实播命令最后一项替换为测试视频的本地文件路径。
 
 ```sh
 cargo build --locked -p iris
 cargo run --locked -p iris -- --check-startup
 cargo test --locked -p iris-core -p iris-app
 python3 -B scripts/dev.py test playback --workspace
+cargo run --locked -p iris -- /path/to/clip.mp4
 ```
+
+无参数打开空窗。使用打开按钮或 ⌘/Ctrl+O 选择一个本地文件，空格播放或暂停，左右键跳转，上下键调节音量，Tab 切换焦点。可点击进度条和音量条，聚焦音量条后左右键改音量。暂未接入旧资料、插件、网络来源和自动更新。实窗自动复验见[测试方法](TESTING.md#m0-本地复验)。
 
 `--check-startup` 可附一个可读本地文件，验证输入、会话建立和退出，不计首帧。单独的领域与应用测试无需图形和媒体库。全工作区需要本机 libmpv，Windows MSVC 还需导入库与 DLL。用 `MPV_LIB_DIR` 指向验证过的运行库。开发库只用于开发验证，正式分发见[受信构建](RELEASE.md)。提交前运行 `python3 -B scripts/dev.py check`。
 
@@ -132,7 +148,7 @@ python3 -B scripts/dev.py test playback
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
 - **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；若需手动直接执行 `cargo test`，先在当前 PowerShell 会话执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
-- `test playback` 覆盖代次、重复打开、迟到结果、关闭以及独立进程启动。使用 `--workspace` 可复用这次 Cargo 构建给出的实际测试程序。零命中、部分命中、测试程序不匹配或执行失败均返回非零。
+- `test playback` 覆盖代次、重复打开、迟到结果、关闭、独立进程启动和实际 libmpv 视频解码、暂停、定位、显隐恢复、音量、重播与错误回收。使用 `--workspace` 可复用这次 Cargo 构建给出的实际测试程序。零命中、部分命中、测试程序不匹配或执行失败均返回非零。
 - 旧版 `test photo`、照片实窗、旧控件预览、账号、V2 宿主和旧性能采集需要[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)与对应构建。不要把旧端记录作为本分支验收。
 
 当前 Checks 在平台上验证 `test playback --workspace` 与启动。Linux 无头验证单独执行领域和应用测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。

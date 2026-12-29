@@ -1,0 +1,80 @@
+"""M0-3c/d macOS window probe. Generate the only input, never accept personal media."""
+import argparse
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def make_clip(path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg with the libx264 and AAC encoders is required")
+    command = [
+        ffmpeg, "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=red:size=640x360:duration=5:rate=24",
+        "-f", "lavfi", "-i", "color=c=blue:size=640x360:duration=5:rate=24",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=10",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "2:a",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24", "-c:a", "aac",
+        "-movflags", "+faststart", str(path),
+    ]
+    subprocess.run(command, check=True, timeout=30, stdout=subprocess.DEVNULL)
+
+
+def validate(returncode: int, output: str, diagnostics: str, profile: Path) -> None:
+    if returncode or "iris-probe failed:" in diagnostics or "iris-next-dev:" in diagnostics:
+        raise RuntimeError(f"video probe failed (exit {returncode})")
+    if any(profile.glob("iris-next-dev-*")):
+        raise RuntimeError("unreleased temporary profile")
+    rows = [row.removeprefix("iris-probe: ") for row in output.splitlines()
+            if row.startswith("iris-probe: ") and not row.startswith("iris-probe: tick ")]
+    expected = ["created", "red", "AXButton pressed", "paused once", "volume 37",
+                "blue", "keyboard resumed once", "delayed release", "shutdown finished"]
+    if len(rows) != len(expected):
+        raise RuntimeError("missing or duplicated window evidence")
+    for name, row in zip(expected, rows, strict=True):
+        if name in ("red", "blue"):
+            match = re.fullmatch(name + r" (\d{1,3}) (\d{1,3}) (\d{1,3})", row)
+            if not match:
+                raise RuntimeError(f"invalid {name} sample")
+            r, g, b = map(int, match.groups())
+            main, other = (r, b) if name == "red" else (b, r)
+            if not 175 <= main <= 255 or max(other, g) > 80:
+                raise RuntimeError(f"incorrect {name} sample")
+        elif row != name:
+            raise RuntimeError(f"expected {name}")
+
+
+def run(binary: Path) -> None:
+    if sys.platform != "darwin":
+        raise RuntimeError("the native window probe currently requires macOS 14.4+ and a visible desktop")
+    binary = binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="iris-window-") as temp:
+        home = Path(temp).resolve()
+        clip = home / "Iris 红 蓝 #1.mp4"
+        make_clip(clip)
+        env = {key: os.environ[key] for key in ("LANG", "PATH", "LC_ALL", "SHELL", "USER") if key in os.environ}
+        env.update(TMPDIR=str(home) + "/", HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+        started = time.monotonic()
+        result = subprocess.run([binary, "--probe-video", clip], cwd=home, env=env, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=35)
+        elapsed = time.monotonic() - started
+        for line in (result.stdout + "\n" + result.stderr).splitlines():
+            if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):
+                print(line)
+        validate(result.returncode, result.stdout, result.stderr, home)
+        print(f"Verified macOS synthetic H.264 window and cleanup in {elapsed:.2f}s")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, required=True, help="Iris built with --features devtools")
+    try:
+        run(parser.parse_args().bin)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

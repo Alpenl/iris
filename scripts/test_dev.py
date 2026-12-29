@@ -129,16 +129,23 @@ class Commands(unittest.TestCase):
                 self.assertEqual(getattr(options, "apply", False), "--apply" in args)
 
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
-        core = libtest("tests::generation_never_wraps_or_revives_a_closed_session")
+        core = libtest("tests::generation_never_wraps_or_revives_a_closed_session",
+                       "tests::input_is_bounded_and_cannot_advance_the_clock")
         app = libtest("a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
-                      "closing_revokes_in_flight_work_before_backend_release")
+                      "closing_revokes_in_flight_work_before_backend_release",
+                      "two_windows_reject_each_others_frames_and_closed_results",
+                      "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed")
+        media = libtest("pixels_and_transport_are_observed_on_the_real_backend",
+                        "bad_input_and_immediate_close_release_the_worker",
+                        "restoring_a_hidden_surface_repaints_a_paused_seek",
+                        "local_playlists_cannot_open_other_inputs_implicitly")
         startup = libtest("startup_and_shutdown_use_a_private_namespace_even_with_a_legacy_lock",
                           "inherited_profile_overrides_are_rejected", "old_control_and_credential_endpoints_are_never_used",
                           "a_directory_missing_file_or_address_is_not_a_local_file")
         for outputs, expected in [
-            ([core, app, startup], 0), ([libtest()], 1),
+            ([core, app, media, startup], 0), ([libtest()], 1),
             ([core, libtest("closing_revokes_in_flight_work_before_backend_release")], 1),
-            ([core, app, libtest("unrelated")], 1), ([libtest("irrelevant", code=101)], 101),
+            ([core, app, libtest("unrelated")], 1), ([core, app, media, libtest("unrelated")], 1), ([libtest("irrelevant", code=101)], 101),
         ]:
             with self.subTest(expected=expected), patch.object(subprocess, "run", side_effect=outputs) as run:
                 self.assertEqual(dev.main(["test", "playback"]), expected)
@@ -147,7 +154,7 @@ class Commands(unittest.TestCase):
                     self.assertIn("--locked", args)
                     self.assertNotIn("--ignored", args)
                 if not expected:
-                    self.assertEqual(run.call_count, 3)
+                    self.assertEqual(run.call_count, 4)
         with patch.object(subprocess, "run") as run:
             self.assertEqual(dev.main(["test", "playback", "--dry-run"]), 0)
             run.assert_not_called()

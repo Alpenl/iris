@@ -74,6 +74,8 @@ class WorkspaceTests(unittest.TestCase):
         checks.check_workspace_edges(self.packages)
         for owner, target in (("iris", "iris-mpv"), ("iris-app", "iris-mpv"),
                               ("iris-updater", "iris-core"), ("iris-core", "serde"),
+                              ("iris-media", "gpui_platform_linux"), ("iris-media", "iris-app"),
+                              ("iris-mpv", "gpui"), ("iris-media", "rusqlite"),
                               ("iris-plugin-sdk", "iris-app"), ("iris-base", "iris-api")):
             for kind in (None, "build", "dev"):
                 with self.subTest(owner=owner, target=target, kind=kind), self.assertRaisesRegex(AssertionError, owner):
@@ -89,9 +91,17 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, name):
                 checks.check_no_transitive_gpui(f"iris-app v0.0.67\n|-- helper v1\n|   `-- {name} v1\n")
 
+    def test_media_tree_allows_the_decoder_but_never_loads_the_desktop(self):
+        tree = checks.run_cargo_tree(checks.IRIS_MEDIA_TREE_ARGS)
+        self.assertIn("iris-mpv v", tree)
+        checks.check_no_transitive_gpui(tree, "iris-media")
+        for name in ("iris-app", "gpui_platform_macos", "gpui", "image", "iris-updater", "rusqlite"):
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, f"iris-media.*{name}"):
+                checks.check_no_transitive_gpui(f"iris-media v1\n|-- helper v1\n|   `-- {name} v1", "iris-media")
+
     def test_release_switches_cannot_move_to_another_module(self):
         for source in ('let key = "IRIS_CONTROL";', 'std::env::var_os(r#"IRIS_TEST_VAULT"#);',
-                       "fn debug_command() {}", "mod debug_cmd;"):
+                       'const OPTION: &str = "--probe-video";', "fn debug_command() {}", "mod debug_cmd;"):
             with self.subTest(source=source):
                 checks.check_control_gate("tools/dev/src/lib.rs", '#[cfg(feature = "devtools")]\n' + source)
                 with self.assertRaisesRegex(AssertionError, "devtools cfg gate"):

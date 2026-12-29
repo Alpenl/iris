@@ -23,6 +23,13 @@ pub struct Error {
     pub context: String,
 }
 
+impl Error {
+    /// MPV_ERROR_OPTION_NOT_FOUND in client.h. A rejected value is distinct.
+    pub fn is_unknown_option(&self) -> bool {
+        self.code == -5
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Clamp `i32::MIN` before FFI: `mpv_error_string` negates `error` in C (`client.c`).
@@ -133,6 +140,7 @@ pub(crate) fn with_cstr_array<R>(
 pub struct Mpv {
     handle: *mut sys::mpv_handle,
     wait_lock: Mutex<()>,
+    event_thread: Option<Box<std::thread::Thread>>,
 }
 
 // SAFETY: libmpv documents `mpv_handle` as thread-safe across threads.
@@ -154,7 +162,31 @@ impl Mpv {
         Ok(Self {
             handle,
             wait_lock: Mutex::new(()),
+            event_thread: None,
         })
+    }
+
+    /// Register the sole event consumer once. Drain wait_event(0.0) after
+    /// every wake. The callback must not acquire locks or call mpv.
+    pub fn bind_event_thread(&mut self) -> Result<()> {
+        if self.event_thread.is_some() {
+            return Err(Error {
+                code: -4,
+                context: "event thread already bound".into(),
+            });
+        }
+        unsafe extern "C" fn signal(data: *mut c_void) {
+            // SAFETY: the pinned allocation is retained until mpv_terminate_destroy
+            // has returned. Callbacks share only the thread-safe wakeup handle.
+            unsafe { &*data.cast::<std::thread::Thread>() }.unpark();
+        }
+        let thread = Box::new(std::thread::current());
+        let data = ptr::from_ref(&*thread).cast_mut().cast();
+        self.event_thread = Some(thread);
+        // SAFETY: this is the only registration. The box is stable even if
+        // this Mpv moves. The callback just posts a wakeup token.
+        unsafe { sys::mpv_set_wakeup_callback(self.handle, Some(signal), data) };
+        Ok(())
     }
 
     pub(crate) fn raw(&self) -> *mut sys::mpv_handle {
@@ -588,6 +620,10 @@ impl Mpv {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
+        if self.event_thread.is_some() {
+            // SAFETY: unregister on the live handle before the allocation drops.
+            unsafe { sys::mpv_set_wakeup_callback(self.handle, None, ptr::null_mut()) };
+        }
         // SAFETY: `self.handle` was created by `mpv_create` and is destroyed once on drop.
         unsafe { sys::mpv_terminate_destroy(self.handle) }
     }
