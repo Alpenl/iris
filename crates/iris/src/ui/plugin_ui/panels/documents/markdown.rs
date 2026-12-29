@@ -347,6 +347,8 @@ pub(super) fn render(
             s.text_color(t.text_dim)
                 .child(loc.pick("还没写内容", "Nothing written yet"))
         });
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let first_link = std::cell::OnceCell::new();
     let rich_text = |b: &Block, i: usize, col: usize| {
         let styled =
             StyledText::new(b.text.clone()).with_highlights(b.styles.iter().map(|(r, s)| {
@@ -368,6 +370,10 @@ pub(super) fn render(
         if b.links.is_empty() {
             styled.into_any_element()
         } else {
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            if d.info.local.is_some() && i == 0 && col == 0 {
+                let _ = first_link.set((styled.layout().clone(), b.links[0].0.clone()));
+            }
             let weak = model.downgrade();
             let links = b.links.clone();
             let ranges = links.iter().map(|l| l.0.clone()).collect();
@@ -457,8 +463,26 @@ pub(super) fn render(
             3.. => t.text_lg,
             _ => t.text_md,
         };
+        let paragraph = vstack(4.);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let paragraph = if i == 0
+            && let Some((layout, span)) = first_link.get().cloned()
+        {
+            let controls = d.controls.clone();
+            paragraph.on_children_prepainted(move |_, window, _| {
+                if let Some(start) = layout.position_for_index(span.start)
+                    && let Some(end) = layout.position_for_index(span.end)
+                    && start.y == end.y
+                {
+                    let size = gpui::size(end.x - start.x, layout.line_height());
+                    controls.record("preview-link", gpui::Bounds::new(start, size), window);
+                }
+            })
+        } else {
+            paragraph
+        };
         body = body.child(
-            vstack(4.)
+            paragraph
                 .w_full()
                 .min_w_0()
                 .flex_none()

@@ -121,7 +121,13 @@ pub(super) fn bar(model: &Entity<WindowShell>, doc: &Document, w: &Window, cx: &
     let t = ThemeTokens::of(cx);
     let loc = model.read(cx).ui_locale();
     let [find, replace] = doc.search_keys();
-    let input = |key, label| {
+    let input = |key: String, label| {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let name = if key == doc.search_keys()[0] {
+            "query"
+        } else {
+            "replacement"
+        };
         let spec = TextFieldSpec::form(
             key,
             None,
@@ -129,7 +135,7 @@ pub(super) fn bar(model: &Entity<WindowShell>, doc: &Document, w: &Window, cx: &
             false,
             Some(Rc::new(move |s, _, cx| s.search_note(id, false, false, cx))),
         );
-        div()
+        note_control!(doc, name, div())
             .flex_1()
             .min_w_0()
             .child(render_text_field(model, spec, Some(w), cx))
@@ -168,11 +174,15 @@ pub(super) fn bar(model: &Entity<WindowShell>, doc: &Document, w: &Window, cx: &
                 .w_full()
                 .child(input(replace, loc.pick("替换为", "Replace with")))
                 .child(
-                    tool(
-                        format!("all-{}", id.0),
-                        loc.pick("全部替换", "Replace all"),
-                        false,
-                        t,
+                    note_control!(
+                        doc,
+                        "replace-all",
+                        tool(
+                            format!("all-{}", id.0),
+                            loc.pick("全部替换", "Replace all"),
+                            false,
+                            t,
+                        )
                     )
                     .on_click(model_listener(model, move |s, _, _, cx| {
                         s.search_note(id, false, true, cx)

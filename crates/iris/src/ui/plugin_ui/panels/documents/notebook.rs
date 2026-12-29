@@ -820,12 +820,16 @@ fn consent_card(
                 .w_full()
                 .justify_end()
                 .child(
-                    Button::text(
-                        ("note-deny", id.0),
-                        loc.pick("取消", "Cancel"),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        t,
+                    note_control!(
+                        d,
+                        "deny",
+                        Button::text(
+                            ("note-deny", id.0),
+                            loc.pick("取消", "Cancel"),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            t,
+                        )
                     )
                     .on_click(model_listener(model, move |s, _, _, cx| {
                         if s.panels
@@ -839,12 +843,16 @@ fn consent_card(
                     })),
                 )
                 .child(
-                    Button::text(
-                        ("note-confirm", id.0),
-                        label,
-                        ButtonVariant::Primary,
-                        ButtonSize::Sm,
-                        t,
+                    note_control!(
+                        d,
+                        "confirm",
+                        Button::text(
+                            ("note-confirm", id.0),
+                            label,
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            t,
+                        )
                     )
                     .on_click(model_listener(model, move |s, _, _, cx| {
                         s.begin_transcription(id, &confirm, cx)
@@ -880,7 +888,7 @@ pub(super) fn tools(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Opti
         .text_color(t.text_muted);
     let mut row = hstack(3.).w_full().flex_wrap();
     let action = |key: &str, icon: Icon, label: String, hint: &'static str| {
-        Button::ghost(format!("note-{}-{key}", id.0), t)
+        note_control!(d, key, Button::ghost(format!("note-{}-{key}", id.0), t))
             .min_w_0()
             .h(t.control_h_sm)
             .px(px(5.))
@@ -902,12 +910,16 @@ pub(super) fn tools(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Opti
             .child(div().size(px(6.)).bg(t.accent))
             .child(div().flex_1().child(status))
             .child(
-                Button::text(
-                    ("note-stop", id.0),
-                    loc.pick("停止", "Stop"),
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    t,
+                note_control!(
+                    d,
+                    "stop",
+                    Button::text(
+                        ("note-stop", id.0),
+                        loc.pick("停止", "Stop"),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        t,
+                    )
                 )
                 .on_click(model_listener(model, move |s, _, _, cx| {
                     s.stop_note_job(id, cx)
@@ -999,11 +1011,15 @@ pub(super) fn tools(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Opti
         if body {
             let selected = d.menu == Some(Menu::Formats);
             row = row.child(div().flex_1()).child(
-                tool(
-                    ("note-format", id.0),
-                    loc.pick("/  格式", "/  Format"),
-                    selected,
-                    t,
+                note_control!(
+                    d,
+                    "format",
+                    tool(
+                        ("note-format", id.0),
+                        loc.pick("/  格式", "/  Format"),
+                        selected,
+                        t,
+                    )
                 )
                 .stop_mouse_down(MouseButton::Left)
                 .on_click(model_listener(model, move |s, _, _, cx| {

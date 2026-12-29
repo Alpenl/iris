@@ -118,6 +118,7 @@ pub(super) fn image_menu(
             .text_color(color)
             .child(icon_px(icon, px(15.), color))
             .child(label);
+        let button = note_control!(d, format!("image-{key}"), button);
         menu = menu.child(bind(model, button, id, target.clone(), action));
     }
     Some(menu.into_any_element())
@@ -251,27 +252,22 @@ pub(super) fn toolbar(
             })
             .when_some(glyph, |v, g| v.child(icon_px(g, px(15.), t.text_muted)))
             .when(glyph.is_none(), |v| v.child(label));
-        row = row.child(bind(model, button, session, target.clone(), action));
-    }
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    {
-        let probe = d.toolbar.clone();
-        row = row.child(
-            gpui::canvas(
-                move |b, _, _| {
-                    probe.set([
-                        b.origin.x.into(),
-                        b.origin.y.into(),
-                        b.size.width.into(),
-                        b.size.height.into(),
-                    ]);
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let button = d.measure(
+            match action {
+                Action::Resize(50) => "half".into(),
+                Action::Resize(_) => "full".into(),
+                Action::More => "image-more".into(),
+                Action::Caption => "caption".into(),
+                Action::Crop => "crop".into(),
+                Action::Cancel => "crop-cancel".into(),
+                Action::Full => "crop-full".into(),
+                Action::Apply => "crop-apply".into(),
+                _ => format!("text-{i}"),
+            },
+            button,
         );
+        row = row.child(bind(model, button, session, target.clone(), action));
     }
     Some(row.into_any_element())
 }

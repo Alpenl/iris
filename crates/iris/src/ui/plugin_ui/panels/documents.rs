@@ -1,3 +1,16 @@
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod probes;
+
+// Leave the production element tree untouched, including the control's hit handlers.
+macro_rules! note_control {
+    ($doc:expr, $key:expr, $element:expr $(,)?) => {{
+        let element = $element;
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let element = $doc.measure($key, element);
+        element
+    }};
+}
+
 mod find;
 mod menu;
 use crate::ui::kit::{ButtonSize, ButtonVariant};
@@ -189,7 +202,7 @@ pub(in crate::ui::plugin_ui) struct Document {
     caption_target: Option<(selection::SelectionTarget, f32)>,
     pub(super) menu: Option<Menu>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    toolbar: std::rc::Rc<std::cell::Cell<[f32; 4]>>,
+    controls: probes::Controls,
     focus_mode: bool,
     preview: markdown::Preview,
     editor_mounted: std::cell::Cell<bool>,
@@ -206,7 +219,7 @@ impl Document {
             caption_target: None,
             menu: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
-            toolbar: Default::default(),
+            controls: Default::default(),
             focus_mode: false,
             preview: Default::default(),
             editor_mounted: Default::default(),
@@ -378,7 +391,7 @@ impl WindowShell {
         let docs=self.panels.docs.values().map(|d|{
  let f=&self.text_inputs.form_fields[&d.key];let a=f.area.as_ref().unwrap();
  let rect=a.scroll.image_rect.get().map(|r|[f32::from(r.origin.x),r.origin.y.into(),r.size.width.into(),r.size.height.into()]).unwrap_or_default();
- format!(r#"{{{},"preview":{},"source":{},"toolbar":{:?},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.toolbar.get(),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key()==Some(&d.key),a.scroll.bounds.get())
+ format!(r#"{{{},"preview":{},"source":{},{},"image":{:?},"cropping":{},"scale":{},"painted":{},"layouts":{},"paints":{},"scroll":{},"session":{},"mount":{},"bytes":{},"revision":{},"accepted":{},"pending":{},"failed":{},"orphan":{},"focused":{},"bounds":{:?}}}"#,d.diagnostics(),d.preview.show,a.source_mode,d.probe_state(self, f),rect,a.crop.is_some(),f.selected_frame().map_or(0,|f|f.picture.percent),a.scroll.painted_revision.get(),a.scroll.layouts.get(),a.scroll.paints.get(),a.scroll.y.get(),d.info.id.0,d.mount().unwrap_or_default().0,f.text().len(),a.revision,d.delivery.accepted,d.delivery.flight.is_some(),d.delivery.error.is_some(),d.orphan,self.text_inputs.active_form_key()==Some(&d.key),a.scroll.bounds.get())
  }).collect::<Vec<_>>().join(",");
         eprintln!(
             r#"[iris/control] panel-state {{"native":[{native}],"panels":[{panels}],"docs":[{docs}],"page":{},"confirm":{}}}"#,
@@ -1406,11 +1419,14 @@ fn error_bar(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Option<AnyE
         .child(div().flex_1().min_w_0().child(error.label(loc)));
     if d.info.local.is_some() && !conflict {
         row = row.child(
-            tool(("retry-note", id.0), loc.pick("重试", "Retry"), false, t).on_click(
-                model_listener(model, move |s, _, _, cx| {
-                    s.save_note(id, revision, false, cx)
-                }),
-            ),
+            note_control!(
+                d,
+                "retry",
+                tool(("retry-note", id.0), loc.pick("重试", "Retry"), false, t)
+            )
+            .on_click(model_listener(model, move |s, _, _, cx| {
+                s.save_note(id, revision, false, cx)
+            })),
         );
     }
     let copy = if conflict {
@@ -1419,18 +1435,21 @@ fn error_bar(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Option<AnyE
         loc.pick("复制全文", "Copy all")
     };
     row = row.child(
-        tool(("copy-note", id.0), copy, false, t)
-            .on_click(model_listener(model, move |s, _, _, cx| {
-                s.copy_document(id, cx)
-            })),
+        note_control!(d, "copy", tool(("copy-note", id.0), copy, false, t)).on_click(
+            model_listener(model, move |s, _, _, cx| s.copy_document(id, cx)),
+        ),
     );
     if conflict {
         row = row.child(
-            tool(
-                ("reopen-note", id.0),
-                loc.pick("重新打开", "Reopen"),
-                false,
-                t,
+            note_control!(
+                d,
+                "reopen",
+                tool(
+                    ("reopen-note", id.0),
+                    loc.pick("重新打开", "Reopen"),
+                    false,
+                    t
+                )
             )
             .tooltip(tip(
                 loc.pick(
@@ -1581,8 +1600,6 @@ pub(in crate::ui) fn text_area(
     };
     let size = spec.height;
     if let Some(d) = doc {
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        d.toolbar.set([0.; 4]);
         d.editor_mounted.set(d.show_editor());
     }
     let body = if let Some(d) = doc.filter(|d| d.preview.show && markdown) {

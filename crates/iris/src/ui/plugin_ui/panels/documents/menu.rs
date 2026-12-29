@@ -93,13 +93,22 @@ pub(super) fn header(
     let t = ThemeTokens::of(cx);
     let id = d.info.id;
     if d.info.local.is_some() {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            let detached = s
+                .panels
+                .deck
+                .get(Mounted(id))
+                .is_some_and(|p| p.mode == Placement::Detached);
+            row = d.controls.header(row, detached);
+        }
         if !s.page_lists_notes(id) {
             let expanded = d.menu == Some(Menu::Notes);
             let next = (!expanded).then_some(Menu::Notes);
             let label = loc.pick("切换笔记", "Switch notes");
             let page = s.panels.page.shows(Mounted(id)) == Some(true);
             row = row.child(
-                Button::ghost(("note-switch", id.0), t)
+                note_control!(d, "switch", Button::ghost(("note-switch", id.0), t))
                     .h(t.control_h_sm)
                     .min_w_0()
                     .px(px(5.))
@@ -131,11 +140,15 @@ pub(super) fn header(
                 (reading::Tab::Transcript, loc.pick("转写", "Transcript")),
             ] {
                 row = row.child(
-                    tool(format!("note-{}-{tab:?}", id.0), label, tab == d.tab(), t)
-                        .px(px(5.))
-                        .on_click(model_listener(model, move |s, _, _, cx| {
-                            s.select_note_tab(id, tab, cx)
-                        })),
+                    note_control!(
+                        d,
+                        format!("{tab:?}"),
+                        tool(format!("note-{}-{tab:?}", id.0), label, tab == d.tab(), t)
+                    )
+                    .px(px(5.))
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        s.select_note_tab(id, tab, cx)
+                    })),
                 );
             }
         }
@@ -155,16 +168,20 @@ pub(super) fn header(
                     .child(loc.pick("预览", "Preview")),
             )
             .child(
-                Button::text(
-                    ("edit", id.0),
-                    if matches!(d.info.content, Content::ReadOnly { .. }) {
-                        loc.pick("返回原文", "Back to source")
-                    } else {
-                        loc.pick("返回编辑", "Edit")
-                    },
-                    ButtonVariant::Secondary,
-                    ButtonSize::Xs,
-                    t,
+                note_control!(
+                    d,
+                    "edit",
+                    Button::text(
+                        ("edit", id.0),
+                        if matches!(d.info.content, Content::ReadOnly { .. }) {
+                            loc.pick("返回原文", "Back to source")
+                        } else {
+                            loc.pick("返回编辑", "Edit")
+                        },
+                        ButtonVariant::Secondary,
+                        ButtonSize::Xs,
+                        t,
+                    )
                 )
                 .on_click(model_listener(model, move |s, _, w, cx| {
                     s.toggle_preview(id, w, cx)
@@ -174,12 +191,16 @@ pub(super) fn header(
     let expanded = d.menu.is_some_and(Menu::more);
     let next = (!expanded).then_some(Menu::More);
     row.child(
-        Button::compact_icon(("note-more", id.0), Icon::More, t)
-            .selected(expanded)
-            .tooltip(tip(loc.pick("更多", "More"), None))
-            .on_click(model_listener(model, move |s, _, _, cx| {
-                s.set_note_menu(id, next, cx)
-            })),
+        note_control!(
+            d,
+            "more",
+            Button::compact_icon(("note-more", id.0), Icon::More, t)
+        )
+        .selected(expanded)
+        .tooltip(tip(loc.pick("更多", "More"), None))
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            s.set_note_menu(id, next, cx)
+        })),
     )
 }
 
@@ -264,43 +285,47 @@ fn formats(
                 v.child(div().w_full().h(px(1.)).my(px(3.)).bg(t.line))
             })
             .child(
-                Button::ghost(format!("md-{}-{i}", id.0), t)
-                    .h(px(29.))
-                    .w_full()
-                    .justify_start()
-                    .selected(slash == Some(i))
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .text_center()
-                            .text_color(t.text_dim)
-                            .child(syntax),
-                    )
-                    .child(loc.pick(zh, en))
-                    .on_click(model_listener(model, move |s, _, w, cx| {
-                        let Some(d) = s.panels.docs.get_mut(&id) else {
-                            return;
-                        };
-                        let key = d.key.clone();
-                        let Some(input) = s.text_inputs.form_fields.get_mut(&key) else {
-                            return;
-                        };
-                        if d.orphan
-                            || d.preview.show
-                            || d.tab() != reading::Tab::Body
-                            || input.marked_range.is_some()
-                            || input.selected_range != range
-                            || input.area.as_ref().is_none_or(|a| a.version() != version)
-                        {
-                            return;
-                        }
-                        d.menu = None;
-                        input.format_markdown(action);
-                        s.focus_form_field(key, None, false, w, cx);
-                        w.notify_text_input_changed(&s.text_inputs.form_focus);
-                        s.document_edited(cx);
-                        s.notify_ui(cx);
-                    })),
+                note_control!(
+                    d,
+                    format!("format-{i}"),
+                    Button::ghost(format!("md-{}-{i}", id.0), t)
+                )
+                .h(px(29.))
+                .w_full()
+                .justify_start()
+                .selected(slash == Some(i))
+                .child(
+                    div()
+                        .w(px(48.))
+                        .text_center()
+                        .text_color(t.text_dim)
+                        .child(syntax),
+                )
+                .child(loc.pick(zh, en))
+                .on_click(model_listener(model, move |s, _, w, cx| {
+                    let Some(d) = s.panels.docs.get_mut(&id) else {
+                        return;
+                    };
+                    let key = d.key.clone();
+                    let Some(input) = s.text_inputs.form_fields.get_mut(&key) else {
+                        return;
+                    };
+                    if d.orphan
+                        || d.preview.show
+                        || d.tab() != reading::Tab::Body
+                        || input.marked_range.is_some()
+                        || input.selected_range != range
+                        || input.area.as_ref().is_none_or(|a| a.version() != version)
+                    {
+                        return;
+                    }
+                    d.menu = None;
+                    input.format_markdown(action);
+                    s.focus_form_field(key, None, false, w, cx);
+                    w.notify_text_input_changed(&s.text_inputs.form_focus);
+                    s.document_edited(cx);
+                    s.notify_ui(cx);
+                })),
             );
     }
     list.into_any_element()
@@ -312,11 +337,15 @@ fn more(model: &Entity<WindowShell>, d: &Document, menu: Menu, cx: &App) -> AnyE
     let t = ThemeTokens::of(cx);
     let id = d.info.id;
     let item = |key: &str, label: &'static str| {
-        tool(format!("note-{}-{key}", id.0), label, false, t)
-            .w_full()
-            .justify_start()
-            .px(px(14.))
-            .h(px(30.))
+        note_control!(
+            d,
+            key,
+            tool(format!("note-{}-{key}", id.0), label, false, t)
+        )
+        .w_full()
+        .justify_start()
+        .px(px(14.))
+        .h(px(30.))
     };
     let section = |target: Menu, label: &'static str| {
         let open = menu == target;
@@ -506,21 +535,25 @@ fn appearance(model: &Entity<WindowShell>, d: &Document, cx: &App) -> AnyElement
     let id = d.info.id;
     let a = shell.text_inputs.form_fields[&d.key].area.as_ref().unwrap();
     let zoom = |by: i8, label| {
-        tool(format!("zoom-{}-{by}", id.0), label, false, t)
-            .disabled(!(-2..=6).contains(&(a.zoom + by)))
-            .on_click(model_listener(model, move |s, _, _, cx| {
-                if let Some(d) = s.panels.docs.get(&id)
-                    && let Some(a) = s
-                        .text_inputs
-                        .form_fields
-                        .get_mut(&d.key)
-                        .and_then(|f| f.area.as_mut())
-                {
-                    a.zoom = (a.zoom + by).clamp(-2, 6);
-                    a.scroll.reveal.set(true);
-                    s.notify_ui(cx);
-                }
-            }))
+        note_control!(
+            d,
+            if by > 0 { "zoom-in" } else { "zoom-out" },
+            tool(format!("zoom-{}-{by}", id.0), label, false, t)
+        )
+        .disabled(!(-2..=6).contains(&(a.zoom + by)))
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            if let Some(d) = s.panels.docs.get(&id)
+                && let Some(a) = s
+                    .text_inputs
+                    .form_fields
+                    .get_mut(&d.key)
+                    .and_then(|f| f.area.as_mut())
+            {
+                a.zoom = (a.zoom + by).clamp(-2, 6);
+                a.scroll.reveal.set(true);
+                s.notify_ui(cx);
+            }
+        }))
     };
     let size = (f32::from(t.text_md) + f32::from(a.zoom) * 2.).max(10.);
     let mut rows = vstack(6.).p(px(10.)).w_full().child(
@@ -553,34 +586,38 @@ fn appearance(model: &Entity<WindowShell>, d: &Document, cx: &App) -> AnyElement
             hstack(4.)
                 .w_full()
                 .child(div().flex_1().child(label))
-                .child(toggle(
-                    format!("view-{}-{mode:?}", id.0),
-                    on,
-                    t,
-                    None,
-                    model_listener(model, move |s, &next, _, cx| {
-                        let Some(doc) = s.panels.docs.get_mut(&id) else {
-                            return;
-                        };
-                        let Some(input) = s.text_inputs.form_fields.get_mut(&doc.key) else {
-                            return;
-                        };
-                        if input.marked_range.is_some() {
-                            return;
-                        }
-                        let Some(a) = input.area.as_mut() else { return };
-                        match mode {
-                            Mode::Source => {
-                                a.clear_frame_selection();
-                                a.source_mode = next;
+                .child(note_control!(
+                    d,
+                    format!("{mode:?}"),
+                    toggle(
+                        format!("view-{}-{mode:?}", id.0),
+                        on,
+                        t,
+                        None,
+                        model_listener(model, move |s, &next, _, cx| {
+                            let Some(doc) = s.panels.docs.get_mut(&id) else {
+                                return;
+                            };
+                            let Some(input) = s.text_inputs.form_fields.get_mut(&doc.key) else {
+                                return;
+                            };
+                            if input.marked_range.is_some() {
+                                return;
                             }
-                            Mode::Focus => doc.focus_mode = next,
-                            Mode::Dim => a.paragraph_focus = next,
-                            Mode::Center => a.typewriter = next,
-                        }
-                        a.scroll.reveal.set(true);
-                        s.notify_ui(cx);
-                    }),
+                            let Some(a) = input.area.as_mut() else { return };
+                            match mode {
+                                Mode::Source => {
+                                    a.clear_frame_selection();
+                                    a.source_mode = next;
+                                }
+                                Mode::Focus => doc.focus_mode = next,
+                                Mode::Dim => a.paragraph_focus = next,
+                                Mode::Center => a.typewriter = next,
+                            }
+                            a.scroll.reveal.set(true);
+                            s.notify_ui(cx);
+                        }),
+                    )
                 )),
         );
     }
