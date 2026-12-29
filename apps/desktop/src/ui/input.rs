@@ -19,6 +19,7 @@ pub(super) enum Purpose {
     #[default]
     Time,
     Search,
+    Source,
     Feedback,
 }
 
@@ -249,6 +250,13 @@ impl Render for SingleLine {
                 "中英文搜索 · ↑↓ 选择 · Enter 执行 · F6 切换区域 · Esc 返回",
                 "palette-hint",
                 "palette-query",
+            ),
+            Purpose::Source => (
+                "source-address",
+                "WebDAV 目录地址",
+                "仅匿名浏览。请勿填写账号、密码、查询参数或分享链接。",
+                "source-address-hint",
+                "source-address-text",
             ),
             Purpose::Feedback => (
                 "feedback-field",

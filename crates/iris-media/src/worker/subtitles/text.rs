@@ -14,14 +14,25 @@ const MAX_DISPLAY: usize = 4096;
 pub struct SubtitleTrack {
     pub(super) bytes: usize,
     pub(super) starts: Vec<u64>,
+    pub(super) plain: Option<Arc<str>>,
     changes: Vec<(u64, Option<usize>)>,
     cues: Vec<Cue>,
 }
 
 impl SubtitleTrack {
+    /// Apply the same limit before opening a sidecar and before parsing it.
+    pub fn source_limit(extension: &str) -> Option<usize> {
+        match extension.to_ascii_lowercase().as_str() {
+            "txt" => Some(super::music::MAX_TEXT),
+            "lrc" => Some(lrc::MAX_LYRICS_BYTES),
+            "srt" | "vtt" | "ass" | "ssa" => Some(MAX_SUBTITLE_BYTES),
+            _ => None,
+        }
+    }
+
     /// Dispatch by the checked file extension, never a guessed demuxer.
     pub fn parse(extension: &str, source: &str) -> Option<Self> {
-        if source.len() > MAX_SUBTITLE_BYTES {
+        if source.len() > Self::source_limit(extension)? {
             return None;
         }
         let text = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -29,6 +40,36 @@ impl SubtitleTrack {
             return None;
         }
         let cues = match extension.to_ascii_lowercase().as_str() {
+            "txt" => {
+                let words = text.trim();
+                if words.is_empty()
+                    || words.lines().count() > 1024
+                    || [
+                        "#EXTM3U",
+                        "# mpv EDL",
+                        "[playlist]",
+                        "[Script Info]",
+                        "file://",
+                        "http://",
+                        "https://",
+                    ]
+                    .iter()
+                    .any(|prefix| {
+                        words
+                            .get(..prefix.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                    })
+                {
+                    return None;
+                }
+                return Some(Self {
+                    bytes: source.len(),
+                    plain: Some(words.replace("\r\n", "\n").into()),
+                    starts: Vec::new(),
+                    cues: Vec::new(),
+                    changes: Vec::new(),
+                });
+            }
             "srt" => timed_blocks(text, false)?,
             "vtt" => timed_blocks(text, true)?,
             "ass" | "ssa" => dialogues(text)?,
@@ -60,15 +101,21 @@ impl SubtitleTrack {
             let visible = active.last().map(|&(_, i)| i);
             changes.push((at, visible));
         }
+        starts.dedup();
         Some(Self {
             // A repeated LRC line can occupy more bytes than its source.
             bytes: source
                 .len()
                 .max(cues.iter().map(|cue| cue.text.len()).sum()),
             starts,
+            plain: None,
             changes,
             cues,
         })
+    }
+
+    pub(super) fn cue_count(&self) -> usize {
+        self.cues.len()
     }
 
     fn active(&self, millis: u64) -> Option<&Cue> {

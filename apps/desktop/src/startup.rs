@@ -4,6 +4,8 @@ mod profile;
 pub(crate) use launch::{Launch, Mode};
 pub(crate) use local::resolve as resolve_local;
 pub use local::{Selection, check_inputs, recheck_media};
+#[cfg(feature = "devtools")]
+pub(crate) use profile::{Operation, parse as parse_with_profile};
 
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse};
 use std::{env, fs::File};
@@ -16,6 +18,8 @@ pub struct Scope {
     owner: File,
     stamp: FileStamp,
     directory: TempDir,
+    #[cfg(feature = "devtools")]
+    pub(crate) fixture: Option<profile::Fixture>,
 }
 
 impl Scope {
@@ -25,7 +29,13 @@ impl Scope {
                 return Err("conflicting legacy environment");
             }
         }
-        let directory = tempfile::Builder::new()
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder
             .prefix("iris-next-dev-")
             .tempdir()
             .map_err(|_| "cannot reserve temporary profile")?;
@@ -41,6 +51,8 @@ impl Scope {
             stamp,
             owner,
             directory,
+            #[cfg(feature = "devtools")]
+            fixture: None,
         };
         #[cfg(feature = "devtools")]
         scope.verify_lock()?;
@@ -107,6 +119,11 @@ mod tests {
         let second = Scope::acquire(Mode::Normal).unwrap();
         let path = first.directory.path().to_path_buf();
         assert_ne!(path, second.directory.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
         first.verify_lock().unwrap();
         first.owner.unlock().unwrap();
         assert!(first.verify_lock().is_err());

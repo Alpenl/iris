@@ -24,6 +24,25 @@ fn selected() -> ReadSource {
 }
 
 #[test]
+fn disconnect_revokes_every_view_without_transferring_ownership() {
+    let session = CancelToken::new();
+    let document = CancelToken::new();
+    let first = selected();
+    first.revoke_with(&session).unwrap();
+    first.revoke_with(&document).unwrap();
+    let second = selected();
+    second.revoke_with(&session).unwrap();
+    let a = first.grant(ReadPurpose::Open, 0..5, expires()).unwrap();
+    let b = second.grant(ReadPurpose::Open, 0..5, expires()).unwrap();
+    document.cancel();
+    assert_eq!(a.read_at(0, 5), Err(ReadError::Revoked));
+    assert_eq!(b.read_at(0, 5).unwrap(), b"%PDF-");
+    session.cancel();
+    assert_eq!(b.read_at(0, 5), Err(ReadError::Revoked));
+    assert_eq!(selected().revoke_with(&session), Err(ReadError::Revoked));
+}
+
+#[test]
 fn no_suffix_or_media_type_is_required_and_relogin_invalidates_old_readers() {
     let source = selected();
     let first = source.grant(ReadPurpose::Preview, 1..4, expires()).unwrap();

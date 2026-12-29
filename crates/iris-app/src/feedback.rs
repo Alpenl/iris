@@ -1,5 +1,12 @@
-//! One explicit, local feedback preview. No player, path, identity or diagnostic input.
-pub struct FeedbackPreview(String);
+//! The authored text can be saved separately from one reviewed, revocable
+//! diagnostic summary. No player, path, screenshot or account is read here.
+use crate::diagnostics::{Diagnostics, LocalPreview};
+
+pub struct FeedbackPreview {
+    text: String,
+    author_bytes: usize,
+    local: Option<LocalPreview>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedbackError {
@@ -22,7 +29,7 @@ impl FeedbackPreview {
         // to detect every secret. The user still reviews the entire export.
         let lower = draft.to_ascii_lowercase();
         if draft.contains(['/', '\\', '@', '\u{2028}', '\u{2029}'])
-            || draft.chars().any(char::is_control)
+            || iris_base::text::has_control_or_bidi(draft)
             || lower.contains("bearer ")
             || [
                 "authorization",
@@ -42,11 +49,41 @@ impl FeedbackPreview {
         {
             return Err(FeedbackError::PrivateDetails);
         }
-        Ok(Self(draft.to_owned()))
+        Ok(Self {
+            text: draft.to_owned(),
+            author_bytes: draft.len(),
+            local: None,
+        })
     }
 
     pub fn text(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// The only portion eligible for a local draft.
+    pub fn author(&self) -> &str {
+        &self.text[..self.author_bytes]
+    }
+
+    pub fn include_errors(&mut self, diagnostics: &Diagnostics) -> bool {
+        if self.local.is_some() {
+            return false;
+        }
+        self.local = diagnostics.preview_local(|counts| {
+            self.text.push_str("\n\n本机错误摘要\n");
+            self.text.push_str(counts);
+        });
+        self.local.is_some()
+    }
+
+    pub fn current(&self, diagnostics: &Diagnostics) -> bool {
+        self.local
+            .as_ref()
+            .is_none_or(|ticket| diagnostics.current_local(ticket))
+    }
+
+    pub fn live(&self) -> bool {
+        self.local.as_ref().is_none_or(LocalPreview::live)
     }
 }
 
@@ -97,5 +134,42 @@ mod tests {
                 Some(FeedbackError::PrivateDetails)
             );
         }
+    }
+
+    #[test]
+    fn attaching_errors_is_explicit_and_clearing_or_replacing_the_owner_revokes_export() {
+        use crate::diagnostics::{Diagnostics, Fault, Scope};
+        let mut local = Diagnostics::new(Scope::Normal);
+        let mut other = Diagnostics::new(Scope::Normal);
+        local.record_error(Fault::Open);
+        other.record_error(Fault::Open);
+        let mut report = FeedbackPreview::new("暂停异常").unwrap();
+        assert_eq!(report.text(), "暂停异常");
+        assert!(report.include_errors(&local));
+        assert!(report.text().contains("player open 1"));
+        assert_eq!(report.author(), "暂停异常");
+        assert!(report.current(&local));
+        assert!(!report.current(&other));
+        assert!(report.live());
+        local.clear_local();
+        assert!(!report.current(&local));
+        assert!(!report.live());
+    }
+
+    #[test]
+    fn private_or_changed_diagnostics_never_join_a_draft() {
+        use crate::diagnostics::{Diagnostics, Fault, Scope};
+        let mut report = FeedbackPreview::new("仅文字").unwrap();
+        let mut local = Diagnostics::new(Scope::Private);
+        local.record_error(Fault::Open);
+        assert!(!report.include_errors(&local));
+        assert_eq!(report.text(), "仅文字");
+        let mut normal = Diagnostics::new(Scope::Normal);
+        normal.record_error(Fault::Audio);
+        assert!(report.include_errors(&normal));
+        assert!(!report.include_errors(&normal));
+        normal.record_error(Fault::Worker);
+        assert!(!report.live());
+        assert!(!report.text().contains("worker"));
     }
 }

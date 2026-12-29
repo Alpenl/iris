@@ -1,0 +1,584 @@
+#[path = "jobs/fixture.rs"]
+mod fixture;
+
+use fixture::*;
+use iris_api::v2::{Capability, DeliveryOutcome};
+use iris_core::ProfileMode;
+use iris_plugin_host::{
+    grants::Requester,
+    jobs::{Counts, Dispatch, Error, Jobs, Persistence, Pressure, Priority, Visibility},
+    session::Session,
+};
+
+#[test]
+fn public_payload_shared_private_pcm_separate_old_weights_release_after_last_consumer() {
+    let mut fx = Fixture::new();
+    let first = fx.register("sample.first");
+    let second = fx.register("sample.second");
+    let mut queue = jobs();
+    let model = Sample::new(LOUD);
+    model.install(&fx, &mut queue, &first);
+    let size = queue.bytes_in_use();
+    model.install(&fx, &mut queue, &second);
+    assert_eq!(size, LOUD.len() + 12);
+    assert_eq!(queue.bytes_in_use(), size);
+    assert_eq!(queue.reclaimable(&first), 0);
+
+    let soft = Sample::audio(10, 3);
+    let mut loud = Sample::audio(-200, 3);
+    loud.visibility = Visibility::Private;
+    let mut a = fx.authorize(&soft.request(&first, 10));
+    let mut b = fx.authorize(&loud.request(&second, 20));
+    queue
+        .start(
+            &fx.host(),
+            &mut a,
+            soft.request(&first, 10),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    queue
+        .start(
+            &fx.host(),
+            &mut b,
+            loud.request(&second, 20),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    let step = |q: &mut Jobs| q.advance(&fx.host(), Pressure::Idle).unwrap().unwrap();
+    assert_eq!(step(&mut queue).id, 10);
+    assert_eq!(step(&mut queue).id, 20);
+    assert_eq!(queue.reclaimable(&first), soft.data.len());
+    assert_eq!(queue.uninstall(&first), soft.data.len());
+    assert_eq!(
+        queue.finish(&fx.host(), 10, &mut a, SCOPE, None),
+        Err(Error::Changed)
+    );
+
+    let mut next = Sample::new(QUIET);
+    next.id.revision = 2;
+    next.install(&fx, &mut queue, &second);
+    assert_eq!(
+        queue.bytes_in_use(),
+        size + QUIET.len() + 12 + loud.data.len()
+    );
+    assert_eq!(
+        queue.install(&fx.host(), &second, model.approval(), "CC0", model.bytes()),
+        Err(Error::Changed)
+    );
+    assert_eq!(step(&mut queue).frames, 2);
+    assert_eq!(step(&mut queue).frames, 3);
+    assert_eq!(
+        queue.finish(&fx.host(), 20, &mut a, SCOPE, None),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        queue.finish(&fx.host(), 20, &mut b, SCOPE, None),
+        Ok(Counts {
+            frames: 3,
+            positive: 3
+        })
+    );
+    assert_eq!(queue.bytes_in_use(), QUIET.len() + 12);
+    let mut updated = fx.authorize(&loud.request(&second, 21));
+    queue
+        .start(
+            &fx.host(),
+            &mut updated,
+            loud.request(&second, 21),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    for _ in 0..3 {
+        step(&mut queue);
+    }
+    assert_eq!(
+        queue
+            .finish(&fx.host(), 21, &mut updated, SCOPE, None)
+            .unwrap()
+            .positive,
+        0
+    );
+    assert_eq!(queue.uninstall(&second), QUIET.len() + 12);
+    assert_eq!(queue.bytes_in_use(), 0);
+}
+
+#[test]
+fn unreviewed_incompatible_and_over_budget_updates_cannot_replace_verified_data() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.decode");
+    let model = Sample::new(LOUD);
+    let mut q = Jobs::new(1, ProfileMode::Normal, LOUD.len() * 2 + 12).unwrap();
+    assert!(Jobs::new(1, ProfileMode::Safe, 1024).is_err());
+    assert!(Jobs::new(1, ProfileMode::Private, 1024).is_err());
+    let install = |q: &mut Jobs, file: &Sample, approval, license: &str| {
+        q.install(&fx.host(), &owner, approval, license, file.bytes())
+    };
+    let mut bad = model.approval();
+    bad.sha256[0] ^= 1;
+    assert_eq!(install(&mut q, &model, bad, "CC0"), Err(Error::Digest));
+    assert_eq!(
+        install(&mut q, &model, model.approval(), "other"),
+        Err(Error::License)
+    );
+    let mut invalid = model.approval();
+    invalid.variant = "dynamic".into();
+    assert_eq!(
+        install(&mut q, &model, invalid, "CC0"),
+        Err(Error::Incompatible)
+    );
+    let script = Sample::new(b"[1,2,3,4]");
+    assert_eq!(
+        install(&mut q, &script, script.approval(), "CC0"),
+        Err(Error::Incompatible)
+    );
+    assert_eq!(q.bytes_in_use(), 0);
+    model.install(&fx, &mut q, &owner);
+    let mut next = Sample::new(QUIET);
+    next.id.revision = 2;
+    assert_eq!(
+        install(&mut q, &next, next.approval(), "CC0"),
+        Err(Error::Budget)
+    );
+    assert_eq!(q.bytes_in_use(), LOUD.len() + 12);
+}
+
+#[test]
+fn private_model_is_account_bound_and_never_shared_or_checkpointed() {
+    let mut fx = Fixture::new();
+    let a = fx.register("sample.private");
+    let b = fx.register("sample.other");
+    let mut queue = jobs();
+    let mut model = Sample::new(LOUD);
+    model.visibility = Visibility::Private;
+    model.install(&fx, &mut queue, &a);
+    model.install(&fx, &mut queue, &b);
+    assert_eq!(queue.bytes_in_use(), (LOUD.len() + 12) * 2);
+    let mut audio = Sample::audio(1000, 1);
+    let mut local = fx.authorize(&audio.request(&a, 1));
+    let mut journal = Records::default();
+    assert_eq!(
+        queue.start(
+            &fx.host(),
+            &mut local,
+            audio.request(&a, 1),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: Some(1)
+            }
+        ),
+        Err(Error::Denied)
+    );
+    queue
+        .start(
+            &fx.host(),
+            &mut local,
+            audio.request(&a, 1),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    queue.advance(&fx.host(), Pressure::Idle).unwrap();
+    assert_eq!(
+        queue.checkpoint(&fx.host(), 1, &mut journal),
+        Err(Error::Denied)
+    );
+    assert!(queue.review(&fx.host(), 1, &local, SCOPE).is_err());
+    assert!(journal.rows.is_empty());
+    assert!(queue.cancel(1));
+    audio.id.account += 1;
+    let mut other = fx.authorize(&audio.request(&a, 2));
+    assert_eq!(
+        queue.start(
+            &fx.host(),
+            &mut other,
+            audio.request(&a, 2),
+            Persistence::Temporary
+        ),
+        Err(Error::Denied)
+    );
+    queue.uninstall(&a);
+    Sample::new(LOUD).install(&fx, &mut queue, &a);
+    audio.visibility = Visibility::Private;
+    assert_eq!(
+        queue.start(
+            &fx.host(),
+            &mut other,
+            audio.request(&a, 2),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: None
+            }
+        ),
+        Err(Error::Denied)
+    );
+    assert!(journal.rows.is_empty());
+}
+
+#[test]
+fn playback_yields_interaction_prioritizes_foreground_and_revocation_releases_payloads() {
+    let mut fx = Fixture::new();
+    let a = fx.register("sample.batch");
+    let b = fx.register("sample.front");
+    let mut queue = jobs();
+    let model = Sample::new(LOUD);
+    model.install(&fx, &mut queue, &a);
+    model.install(&fx, &mut queue, &b);
+    let audio = Sample::audio(1000, 2);
+    let mut background = fx.authorize(&audio.request(&a, 1));
+    let mut front = audio.request(&b, 2);
+    front.priority = Priority::Foreground;
+    let mut foreground = fx.authorize(&front);
+    queue
+        .start(
+            &fx.host(),
+            &mut background,
+            audio.request(&a, 1),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    assert_eq!(queue.advance(&fx.host(), Pressure::Interactive), Ok(None));
+    queue
+        .start(&fx.host(), &mut foreground, front, Persistence::Temporary)
+        .unwrap();
+    assert_eq!(queue.advance(&fx.host(), Pressure::Playback), Ok(None));
+    assert_eq!(
+        queue
+            .advance(&fx.host(), Pressure::Idle)
+            .unwrap()
+            .unwrap()
+            .id,
+        2
+    );
+    foreground.revoke(Capability::ReadMediaAudio);
+    assert_eq!(queue.advance(&fx.host(), Pressure::Playback), Ok(None));
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12 + audio.data.len());
+    fx.trust.revoke_version(a.id(), "0.0.1");
+    assert_eq!(
+        queue.advance(&fx.host(), Pressure::Idle),
+        Err(Error::Denied)
+    );
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+}
+
+#[test]
+fn restart_requires_fresh_grant_unmodified_bytes_exact_model_and_valid_progress() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.resume");
+    let model = Sample::new(LOUD);
+    let mut audio = Sample::audio(1000, 3);
+    let mut journal = Records::default();
+    let mut local = fx.authorize(&audio.request(&owner, 7));
+    {
+        let mut q = jobs();
+        model.install(&fx, &mut q, &owner);
+        q.start(
+            &fx.host(),
+            &mut local,
+            audio.request(&owner, 7),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: None,
+            },
+        )
+        .unwrap();
+        q.advance(&fx.host(), Pressure::Idle).unwrap();
+        q.checkpoint(&fx.host(), 7, &mut journal).unwrap();
+        q.advance(&fx.host(), Pressure::Idle).unwrap();
+        local.revoke(Capability::ReadMediaAudio);
+        assert_eq!(
+            q.checkpoint(&fx.host(), 7, &mut journal),
+            Err(Error::Denied)
+        );
+    }
+    let mut q = jobs();
+    model.install(&fx, &mut q, &owner);
+    let resume = |q: &mut Jobs, session: &mut Session, audio: &Sample, journal: &mut Records| {
+        q.start(
+            &fx.host(),
+            session,
+            audio.request(&owner, 7),
+            Persistence::Resume {
+                journal,
+                recipient: None,
+            },
+        )
+    };
+    assert_eq!(
+        resume(&mut q, &mut local, &audio, &mut journal),
+        Err(Error::Denied)
+    );
+    let mut fresh = fx.authorize(&audio.request(&owner, 7));
+    audio.data[0] ^= 1;
+    assert_eq!(
+        resume(&mut q, &mut fresh, &audio, &mut journal),
+        Err(Error::Changed)
+    );
+    audio.data[0] ^= 1;
+    let mut changed = Sample::new(QUIET);
+    changed.id.revision = 2;
+    changed.install(&fx, &mut q, &owner);
+    assert_eq!(
+        resume(&mut q, &mut fresh, &audio, &mut journal),
+        Err(Error::Changed)
+    );
+    let mut q = jobs();
+    model.install(&fx, &mut q, &owner);
+    let stored = journal.rows[&(1, 7)].1.clone();
+    let mut corrupt: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    corrupt["counts"]["frames"] = 100.into();
+    journal.rows.get_mut(&(1, 7)).unwrap().1 = serde_json::to_vec(&corrupt).unwrap();
+    assert_eq!(
+        resume(&mut q, &mut fresh, &audio, &mut journal),
+        Err(Error::Journal)
+    );
+    journal.rows.get_mut(&(1, 7)).unwrap().1 = stored;
+    resume(&mut q, &mut fresh, &audio, &mut journal).unwrap();
+    assert_eq!(
+        q.advance(&fx.host(), Pressure::Idle)
+            .unwrap()
+            .unwrap()
+            .frames,
+        2
+    );
+    q.advance(&fx.host(), Pressure::Idle).unwrap();
+    assert_eq!(
+        q.finish(&fx.host(), 7, &mut fresh, SCOPE, Some(&mut journal)),
+        Ok(Counts {
+            frames: 3,
+            positive: 3
+        })
+    );
+    assert_eq!(
+        resume(&mut q, &mut fresh, &audio, &mut journal),
+        Err(Error::Closed)
+    );
+    let mut terminal: serde_json::Value = serde_json::from_slice(&journal.rows[&(1, 7)].1).unwrap();
+    terminal.as_object_mut().unwrap().remove("status");
+    journal.rows.get_mut(&(1, 7)).unwrap().1 = serde_json::to_vec(&terminal).unwrap();
+    assert_eq!(
+        resume(&mut q, &mut fresh, &audio, &mut journal),
+        Err(Error::Journal)
+    );
+}
+
+#[test]
+fn resumed_instance_fences_old_review_and_can_deliver_once_after_fresh_consent() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.fence");
+    let model = Sample::new(LOUD);
+    let audio = Sample::audio(900, 1);
+    let mut journal = Records::default();
+    let mut original = jobs();
+    let mut source = fx.authorize(&audio.request(&owner, 3));
+    model.install(&fx, &mut original, &owner);
+    original
+        .start(
+            &fx.host(),
+            &mut source,
+            audio.request(&owner, 3),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: Some(9),
+            },
+        )
+        .unwrap();
+    original.advance(&fx.host(), Pressure::Idle).unwrap();
+    original.checkpoint(&fx.host(), 3, &mut journal).unwrap();
+    let old = original.review(&fx.host(), 3, &source, SCOPE).unwrap();
+    let mut outbound = Session::enabled(owner.clone(), SCOPE);
+    for grant in old.grants() {
+        outbound
+            .grant(&fx.index, Requester::User, grant, expires())
+            .unwrap();
+    }
+    let mut restarted = jobs();
+    let mut fresh = fx.authorize(&audio.request(&owner, 3));
+    model.install(&fx, &mut restarted, &owner);
+    let resume = |q: &mut Jobs, source: &mut Session, journal: &mut Records, recipient| {
+        q.start(
+            &fx.host(),
+            source,
+            audio.request(&owner, 3),
+            Persistence::Resume {
+                journal,
+                recipient: Some(recipient),
+            },
+        )
+    };
+    assert_eq!(
+        resume(&mut restarted, &mut fresh, &mut journal, 10),
+        Err(Error::Changed)
+    );
+    resume(&mut restarted, &mut fresh, &mut journal, 9).unwrap();
+    let mut calls = 0;
+    let mut send = |q: &mut Jobs,
+                    source: &mut Session,
+                    outbound: &mut Session,
+                    journal: &mut Records,
+                    review| {
+        q.send(
+            &fx.host(),
+            Dispatch {
+                scope: SCOPE,
+                source,
+                outbound,
+                journal,
+            },
+            review,
+            |_, _| {
+                calls += 1;
+                DeliveryOutcome::Completed
+            },
+        )
+    };
+    assert_eq!(
+        send(&mut original, &mut source, &mut outbound, &mut journal, old),
+        Err(Error::Changed)
+    );
+    let current = restarted.review(&fx.host(), 3, &fresh, SCOPE).unwrap();
+    assert_eq!(
+        send(
+            &mut restarted,
+            &mut fresh,
+            &mut outbound,
+            &mut journal,
+            current
+        ),
+        Err(Error::Denied)
+    );
+    let current = restarted.review(&fx.host(), 3, &fresh, SCOPE).unwrap();
+    for grant in current.grants() {
+        outbound
+            .grant(&fx.index, Requester::User, grant, expires())
+            .unwrap();
+    }
+    assert_eq!(
+        send(
+            &mut restarted,
+            &mut fresh,
+            &mut outbound,
+            &mut journal,
+            current
+        ),
+        Ok(DeliveryOutcome::Completed)
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(
+        resume(&mut restarted, &mut fresh, &mut journal, 9),
+        Err(Error::Closed)
+    );
+}
+
+#[test]
+fn write_ahead_fence_blocks_duplicate_upload_after_cancellation_or_lost_receipt() {
+    for fail_revision in [None, Some(2), Some(3)] {
+        let mut fx = Fixture::new();
+        let owner = fx.register("sample.export");
+        let audio = Sample::audio(-5000, 1);
+        let mut source = fx.authorize(&audio.request(&owner, 12));
+        let mut outbound = Session::enabled(owner.clone(), SCOPE);
+        let mut journal = Records {
+            fail_revision,
+            ..Records::default()
+        };
+        let mut q = jobs();
+        Sample::new(LOUD).install(&fx, &mut q, &owner);
+        q.start(
+            &fx.host(),
+            &mut source,
+            audio.request(&owner, 12),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: Some(9),
+            },
+        )
+        .unwrap();
+        q.advance(&fx.host(), Pressure::Idle).unwrap();
+        let review = q.review(&fx.host(), 12, &source, SCOPE).unwrap();
+        assert_eq!(review.recipient(), 9);
+        assert_eq!(review.bytes(), br#"{"frames":1,"positive":1}"#);
+        for grant in review.grants() {
+            assert!(
+                source
+                    .grant(&fx.index, Requester::User, grant, expires())
+                    .is_err()
+            );
+            outbound
+                .grant(&fx.index, Requester::User, grant, expires())
+                .unwrap();
+        }
+        let mut calls = 0;
+        let cancel = q.cancellation(12).unwrap();
+        let result = q.send(
+            &fx.host(),
+            Dispatch {
+                scope: SCOPE,
+                source: &mut source,
+                outbound: &mut outbound,
+                journal: &mut journal,
+            },
+            review,
+            |recipient, _| {
+                assert_eq!(recipient, 9);
+                calls += 1;
+                // Cancellation after the handoff does not prove non-delivery.
+                if fail_revision.is_none() {
+                    assert!(cancel.cancel());
+                    DeliveryOutcome::Unknown
+                } else {
+                    DeliveryOutcome::Completed
+                }
+            },
+        );
+        if fail_revision == Some(2) {
+            assert_eq!(calls, 0);
+            assert_eq!(result, Err(Error::Journal));
+            continue;
+        }
+        assert_eq!(result, Ok(DeliveryOutcome::Unknown));
+        assert_eq!(calls, 1);
+        journal.fail_revision = None;
+        let mut restarted = jobs();
+        Sample::new(LOUD).install(&fx, &mut restarted, &owner);
+        let resume = |journal: &mut Records, queue: &mut Jobs, source: &mut Session| {
+            queue.start(
+                &fx.host(),
+                source,
+                audio.request(&owner, 12),
+                Persistence::Resume {
+                    journal,
+                    recipient: Some(9),
+                },
+            )
+        };
+        assert_eq!(
+            resume(&mut journal, &mut restarted, &mut source),
+            Err(Error::Unknown)
+        );
+        assert_eq!(
+            restarted.start(
+                &fx.host(),
+                &mut source,
+                audio.request(&owner, 12),
+                Persistence::Create {
+                    journal: &mut journal,
+                    recipient: Some(9)
+                }
+            ),
+            Err(Error::Changed)
+        );
+        assert!(
+            restarted
+                .reconcile(&mut journal, 12, 8, DeliveryOutcome::Completed)
+                .is_err()
+        );
+        restarted
+            .reconcile(&mut journal, 12, 9, DeliveryOutcome::Completed)
+            .unwrap();
+        assert_eq!(
+            resume(&mut journal, &mut restarted, &mut source),
+            Err(Error::Closed)
+        );
+        assert_eq!(calls, 1);
+    }
+}

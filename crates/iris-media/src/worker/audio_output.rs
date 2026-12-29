@@ -25,9 +25,9 @@ pub(super) fn configure(client: &mut Mpv) -> iris_mpv::Result<()> {
     Ok(())
 }
 
-/// The pump already observes current-ao. Device changes can arrive even
-/// while the media clock is paused. No synchronous queries in the UI.
+/// The pump observes current-ao. Null-sink tests never enumerate hardware.
 pub(super) fn register(client: &Mpv) -> iris_mpv::Result<()> {
+    #[cfg(not(test))]
     client.observe_property(0x100, "audio-device-list", Format::Str)?;
     for (index, field) in [Field::Device, Field::Layout, Field::Rate, Field::Format]
         .into_iter()
@@ -493,5 +493,7 @@ impl AudioOutput {
 
 #[cfg(test)]
 mod captured;
+#[cfg(test)]
+mod null_playback;
 #[cfg(test)]
 mod tests;

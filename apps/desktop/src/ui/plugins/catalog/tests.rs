@@ -75,6 +75,11 @@ fn empty_is_distinct_from_filtered_and_restricted_views() {
         let mut restricted = PluginCenter::for_profile(mode);
         assert!(
             restricted
+                .inspect(|_, _| panic!("restricted query"))
+                .is_none()
+        );
+        assert!(
+            restricted
                 .edit(|_, _| panic!("restricted mutation"))
                 .is_none()
         );
@@ -88,7 +93,13 @@ fn a_revoke_reaches_all_views_and_delayed_controls_cannot_touch_a_new_grant() {
     let mut center = installed();
     let first = show(&center, Tag::Viewer, Status::Granted);
     let other = show(&center, Tag::Viewer, Status::Granted);
-    let owner = first.current().unwrap().owner.clone();
+    let owner = first
+        .current()
+        .unwrap()
+        .owner
+        .registration()
+        .unwrap()
+        .clone();
     assert!(center.apply(
         ProfileMode::Normal,
         &first,
@@ -131,7 +142,13 @@ fn a_revoke_reaches_all_views_and_delayed_controls_cannot_touch_a_new_grant() {
 fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
     let mut center = installed();
     let stale = show(&center, Tag::All, Status::Enabled);
-    let original = stale.current().unwrap().owner.clone();
+    let original = stale
+        .current()
+        .unwrap()
+        .owner
+        .registration()
+        .unwrap()
+        .clone();
     center
         .edit(|index, sessions| {
             for session in sessions.iter_mut() {
@@ -144,7 +161,10 @@ fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
         .unwrap();
     assert!(!center.apply(ProfileMode::Normal, &stale, Change::Disable));
     let fresh = show(&center, Tag::All, Status::Enabled);
-    assert_ne!(fresh.current().unwrap().owner, original);
+    assert_ne!(
+        fresh.current().unwrap().owner.registration().unwrap(),
+        &original
+    );
     assert_eq!(fresh.current().unwrap().owner.id(), original.id());
 }
 
@@ -152,7 +172,7 @@ fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
 fn an_identical_regrant_cannot_reuse_a_rendered_action() {
     let mut center = installed();
     let before = show(&center, Tag::Viewer, Status::Granted);
-    let owner = &before.current().unwrap().owner;
+    let owner = before.current().unwrap().owner.registration().unwrap();
     center
         .edit(|index, sessions| {
             sessions[0].revoke(Capability::UiSidebar);
@@ -171,7 +191,7 @@ fn an_identical_regrant_cannot_reuse_a_rendered_action() {
         before.current().unwrap().permissions,
         now.current().unwrap().permissions
     );
-    assert_eq!(owner, &now.current().unwrap().owner);
+    assert_eq!(owner, now.current().unwrap().owner.registration().unwrap());
     assert!(!center.apply(
         ProfileMode::Normal,
         &before,
@@ -252,7 +272,10 @@ fn the_last_page_keeps_an_owner_across_filter_changes_and_falls_back_when_hidden
         Some(&last),
     );
     assert_eq!(enabled.page(), 0..1);
-    assert_eq!(enabled.current().unwrap().owner, last);
+    assert_eq!(
+        enabled.current().unwrap().owner.registration().unwrap(),
+        &last
+    );
     let hidden = center.snapshot(
         ProfileMode::Normal,
         Filters {
@@ -262,5 +285,8 @@ fn the_last_page_keeps_an_owner_across_filter_changes_and_falls_back_when_hidden
         Some(&last),
     );
     assert_eq!(hidden.page(), 0..PAGE_SIZE);
-    assert_ne!(hidden.current().unwrap().owner, last);
+    assert_ne!(
+        hidden.current().unwrap().owner.registration().unwrap(),
+        &last
+    );
 }

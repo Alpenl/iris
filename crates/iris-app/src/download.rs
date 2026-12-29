@@ -113,6 +113,13 @@ impl Download {
         self.cancel.clone()
     }
 
+    /// This can turn false after any response, including the first range.
+    pub fn can_pause(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|t| t.reader.cacheable() && t.reader.check().is_ok())
+    }
+
     pub fn cancel(&mut self) {
         self.cancel.cancel();
         self.active = None;
@@ -235,6 +242,10 @@ impl Transfer {
 }
 
 impl PausedDownload {
+    pub fn confirmed(&self) -> u64 {
+        self.0.file.confirmed()
+    }
+
     /// A fresh grant from the very same login, object, revision and byte
     /// representation is mandatory, even for an equal-size replacement.
     pub fn resume(

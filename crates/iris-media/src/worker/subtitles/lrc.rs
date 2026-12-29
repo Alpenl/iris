@@ -2,7 +2,7 @@
 use super::{Cue, MAX_CUES, push};
 use std::collections::BTreeMap;
 
-const MAX_LYRICS_BYTES: usize = 1 << 20;
+pub(super) const MAX_LYRICS_BYTES: usize = 1 << 20;
 const MIN_INTERLUDE_MS: u64 = 5_000;
 
 /// Plain mm:ss, mm:ss.xx and mm:ss:xx. Retain millisecond precision.

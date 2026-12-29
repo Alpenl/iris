@@ -1,5 +1,6 @@
 //! External captions follow the confirmed playback clock. The media worker
-//! owns both selected tracks; GPUI receives only the current plain text.
+//! owns both selected tracks and supplies a bounded, inert audio card.
+mod music;
 mod text;
 pub use text::{MAX_SUBTITLE_BYTES, SubtitleTrack};
 
@@ -26,6 +27,7 @@ pub struct SubtitleSnapshot {
     pub next: Option<Duration>,
     pub primary: Option<Arc<str>>,
     pub secondary: Option<Arc<str>>,
+    pub song: Option<music::Song>,
 }
 
 // Update derives Debug. Caption text is private even when it is visible.
@@ -90,6 +92,14 @@ impl Playback {
     }
 }
 
+/// Optional file tags, never a source for a subsequent load operation.
+pub(super) fn register(client: &iris_mpv::Mpv) {
+    for (i, name) in music::PROPERTIES.into_iter().enumerate() {
+        // An unavailable metadata property must not prevent playback.
+        let _ = client.observe_property(0x120 + i as u64, name, iris_mpv::Format::Str);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Subtitles {
     owner: Option<LoadId>,
@@ -98,6 +108,7 @@ pub(super) struct Subtitles {
     last_id: u32,
     selected: [Option<u32>; 2],
     delay_ms: i32,
+    tags: music::Tags,
 }
 
 impl Subtitles {
@@ -121,23 +132,9 @@ impl Subtitles {
                 let Some(track) = self.input.take(command) else {
                     return false;
                 };
-                let Some(id) = self.last_id.checked_add(1) else {
+                let Some(id) = self.insert(track) else {
                     return false;
                 };
-                let bytes = self.tracks.iter().map(|(_, t)| t.bytes).sum::<usize>();
-                let cues = self
-                    .tracks
-                    .iter()
-                    .map(|(_, t)| t.starts.len())
-                    .sum::<usize>();
-                if self.tracks.len() >= MAX_TRACKS
-                    || bytes + track.bytes > MAX_SUBTITLE_BYTES
-                    || cues + track.starts.len() > text::MAX_CUES
-                {
-                    return false;
-                }
-                self.last_id = id;
-                self.tracks.push((id, track));
                 self.select(slot, Some(id));
             }
             SubtitleAction::Select(slot, id) => {
@@ -147,20 +144,7 @@ impl Subtitles {
                 self.select(slot, id);
             }
             SubtitleAction::Swap => self.selected.swap(0, 1),
-            SubtitleAction::Remove(id) => {
-                let Some(index) = self.tracks.iter().position(|(key, _)| *key == id) else {
-                    return false;
-                };
-                self.tracks.remove(index);
-                for slot in &mut self.selected {
-                    if *slot == Some(id) {
-                        *slot = None;
-                    }
-                }
-                if self.tracks.is_empty() {
-                    self.delay_ms = 0;
-                }
-            }
+            SubtitleAction::Remove(id) => return self.remove(id),
             SubtitleAction::DelayByMs(ms) => {
                 if self.tracks.is_empty() {
                     return false;
@@ -171,6 +155,45 @@ impl Subtitles {
                     .clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
             }
             SubtitleAction::ResetDelay => self.delay_ms = 0,
+        }
+        true
+    }
+
+    fn insert(&mut self, track: SubtitleTrack) -> Option<u32> {
+        let id = self.last_id.checked_add(1)?;
+        let bytes = self.tracks.iter().map(|(_, t)| t.bytes).sum::<usize>();
+        let cues = self
+            .tracks
+            .iter()
+            .map(|(_, t)| t.cue_count())
+            .sum::<usize>();
+        if self.tracks.len() >= MAX_TRACKS
+            || bytes + track.bytes > MAX_SUBTITLE_BYTES
+            || cues + track.cue_count() > text::MAX_CUES
+            || (track.plain.is_some() && !self.tags.audio)
+        {
+            return None;
+        }
+        self.last_id = id;
+        self.tracks.push((id, track));
+        Some(id)
+    }
+
+    fn remove(&mut self, id: u32) -> bool {
+        let Some(index) = self.tracks.iter().position(|(key, _)| *key == id) else {
+            return false;
+        };
+        self.tracks.remove(index);
+        if self.tags.embedded == Some(id) {
+            self.tags.embedded = None;
+        }
+        for slot in &mut self.selected {
+            if *slot == Some(id) {
+                *slot = None;
+            }
+        }
+        if self.tracks.is_empty() {
+            self.delay_ms = 0;
         }
         true
     }
@@ -201,7 +224,10 @@ impl Subtitles {
                 .map(|(_, track)| track)
         };
         let [primary, secondary] = self.selected.map(get);
-        let reference = primary.or(secondary);
+        let reference = [primary, secondary]
+            .into_iter()
+            .flatten()
+            .find(|track| track.plain.is_none());
         let starts = reference.map_or(&[][..], |track| track.starts.as_slice());
         let display_time =
             |start: &u64| Duration::from_millis(start.saturating_add_signed(self.delay_ms.into()));
@@ -223,11 +249,14 @@ impl Subtitles {
             next: starts.get(after).map(display_time),
             primary: primary.and_then(|track| track.at(clock?)),
             secondary: secondary.and_then(|track| track.at(clock?)),
+            song: self.song([primary, secondary], reference, clock),
         }
     }
 }
 
 #[cfg(test)]
 mod playback_test;
+#[cfg(test)]
+mod song_tests;
 #[cfg(test)]
 mod tests;

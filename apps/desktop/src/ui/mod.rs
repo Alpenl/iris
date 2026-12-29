@@ -10,25 +10,33 @@ use std::{cell::RefCell, rc::Rc};
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
 
+mod account;
 mod controls;
 use controls::inputs;
+mod culling;
 mod details;
 mod document;
+mod feed;
 mod feedback;
 mod gallery;
 mod input;
 mod jump;
+mod kit;
+mod lyrics;
+mod output;
 mod palette;
 mod photo;
 mod plugins;
 #[path = "../progress/view.rs"]
 mod progress_view;
 mod shortcuts;
+mod sources;
 mod speed;
 mod subtitles;
 mod video;
 mod window_placement;
 mod windows;
+mod workspaces;
 pub(crate) use window_placement::{Layout, LayoutState};
 
 pub use windows::launch;
@@ -48,6 +56,8 @@ type Shutdown = Shared<Task<Result<(), Error>>>;
 
 pub(crate) struct Desktop {
     mode: startup::Mode,
+    appearance: kit::Appearance,
+    workspace: workspaces::Workspace,
     profile: Option<crate::profile::ProfileClient>,
     history: Option<Rc<RefCell<crate::progress::History>>>,
     tracking: Option<crate::progress::Tracking>,
@@ -67,11 +77,15 @@ pub(crate) struct Desktop {
     message: Option<&'static str>,
     choosing: bool,
     inputs: inputs::Inputs,
+    culling: culling::Culling,
     details: details::Details,
     document: Option<document::Document>,
+    sources: Option<sources::Panel>,
     pdf_engine: platform::pdf::PdfEngine,
     gallery: gallery::Gallery,
     plugin_center: Entity<plugins::PluginCenter>,
+    #[cfg(feature = "devtools")]
+    plugin_examples: Option<Entity<plugins::PluginCenter>>,
     plugins: Option<plugins::Panel>,
     palette: Option<palette::Palette>,
     palette_focus: FocusHandle,
@@ -86,10 +100,14 @@ pub(crate) struct Desktop {
     speed: speed::Speed,
     speed_focus: FocusHandle,
     audio_controls: controls::AudioControls,
+    audio_output: output::OutputPanel,
     subtitles: subtitles::Subtitles,
+    lyrics: lyrics::Lyrics,
     screen_focus: FocusHandle,
     help_focus: FocusHandle,
     feedback: Option<feedback::Feedback>,
+    feed: Option<feed::Panel>,
+    diagnostics: iris_app::diagnostics::Diagnostics,
     new_window_focus: FocusHandle,
 }
 
@@ -102,6 +120,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let appearance = kit::install_fonts(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let handle = cx.weak_entity();
@@ -120,7 +139,9 @@ impl Desktop {
             }
         })
         .detach();
-        cx.observe_window_visibility(window, |view, visibility, _, cx| {
+        cx.observe_window_visibility(window, |view, visibility, window, cx| {
+            view.gallery
+                .preview_visibility(visibility.is_visible(), window, cx);
             if !visibility.is_visible() {
                 view.shortcut_keys.clear();
                 view.gallery.cancel_drag(cx);
@@ -141,6 +162,8 @@ impl Desktop {
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
             mode,
+            appearance,
+            workspace: workspaces::Workspace::new(cx),
             profile,
             history,
             tracking: None,
@@ -160,11 +183,15 @@ impl Desktop {
             message: None,
             choosing: false,
             inputs: inputs::Inputs::new(cx),
+            culling: Default::default(),
             details: details::Details::default(),
             document: None,
+            sources: None,
             pdf_engine: Default::default(),
             gallery: gallery::Gallery::new(cx),
             plugin_center,
+            #[cfg(feature = "devtools")]
+            plugin_examples: None,
             plugins: None,
             palette: None,
             palette_focus: tab(24),
@@ -179,29 +206,38 @@ impl Desktop {
             speed: speed::Speed::default(),
             speed_focus: tab(5),
             audio_controls: controls::AudioControls::new(cx),
+            audio_output: output::OutputPanel::new(cx),
             subtitles: subtitles::Subtitles::new(cx),
+            lyrics: lyrics::Lyrics::new(cx),
             screen_focus: tab(7),
             help_focus: tab(11),
             feedback: None,
+            feed: None,
+            diagnostics: feedback::diagnostics(mode),
             new_window_focus: tab(12),
         }
     }
 
     fn modal_open(&self) -> bool {
         self.jump.is_some()
+            || self.culling.is_open()
             || self.details.is_open()
             || self.document.is_some()
+            || self.sources.is_some()
             || self.feedback.is_some()
+            || self.feed.is_some()
             || self.palette.is_some()
             || self.plugins.is_some()
             || self.subtitles.is_open()
             || self.speed.menu.is_some()
             || self.audio_controls.is_open()
+            || self.audio_output.is_open()
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
         self.details.clear();
         self.reset_progress();
+        self.audio_output = output::OutputPanel::new(cx);
         self.subtitles.clear();
         self.shortcut_keys.clear();
         self.gallery.cancel_drag(cx);
@@ -237,9 +273,18 @@ impl Desktop {
             return false;
         }
         self.inputs.stop();
+        self.close_feed(cx);
+        self.transport_detach(cx);
+        self.gallery.cancel_previews();
         self.document = None;
+        self.sources = None;
         self.palette = None;
+        self.release_workspace(cx);
         self.plugins = None;
+        #[cfg(feature = "devtools")]
+        {
+            self.plugin_examples = None;
+        }
         self.feedback = None;
         self.jump = None;
         self.retire(cx);
@@ -247,7 +292,9 @@ impl Desktop {
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revoke_culling(window, cx);
         self.close_document(window, cx);
+        self.gallery.preview_visibility(false, window, cx);
         self.close_placement(window, cx);
         if !self.stop(cx) {
             return;
@@ -321,9 +368,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_palette(window, cx);
+        self.revoke_culling(window, cx);
         self.photo.prepare(same_album);
         self.retire(cx);
+        self.details.authorize_photo(request, self.mode);
         self.subtitles = subtitles::Subtitles::new(cx);
+        self.lyrics = lyrics::Lyrics::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
         self.jump = None;
         // A retained accessibility action from the old file must not open
@@ -418,7 +468,11 @@ impl Desktop {
         }
         self.finish_progress(cx);
         if self.player.failed(id) {
+            self.transport_retired(id, cx);
+            self.diagnostics
+                .record_error(iris_app::diagnostics::Fault::Open);
             self.dismiss_palette(window, cx);
+            self.revoke_culling(window, cx);
             self.retire(cx);
             self.audio_controls.dismiss(window, cx);
             self.jump = None;
@@ -457,11 +511,25 @@ impl Desktop {
             Err(_) => return self.failed(id, window, cx),
         };
         let previous_duration = self.player.state().duration;
+        let previous_phase = self.player.phase();
         if !self.player.observe(update.id, update.state) {
             return;
         }
+        if previous_phase == Phase::Opening {
+            self.diagnostics
+                .record_usage(iris_app::diagnostics::Metric::Open);
+        }
+        if previous_phase != Phase::Playing
+            && self.player.phase() == Phase::Playing
+            && !update.state.still_image
+        {
+            self.started_playing(id, window, cx);
+        }
         self.observe_progress(&update.receipts, cx);
+        self.transport_observed(id, &update.receipts, cx);
         self.details.observe(&update);
+        self.observe_lyrics(&update);
+        self.observe_output(id, &update.output, &update.receipts, window, cx);
         self.observe_subtitles(id, update.subtitles, window, cx);
         if self.player.state().duration != previous_duration {
             if previous_duration.is_none() {
@@ -471,6 +539,7 @@ impl Desktop {
                 self.timeline.clear();
             }
         }
+        self.observe_timeline(update.timeline, cx);
         self.check_audio_panel(window, cx);
         if (update.state.paused || update.state.ended) && self.speed.is_holding() {
             self.cancel_speed(cx);
@@ -490,6 +559,9 @@ impl Desktop {
             self.message = Some(match action {
                 Action::CycleAudio | Action::SelectAudio(_) => "未能确认音轨切换，请重新选择",
                 Action::Subtitle(_) => "未能更改字幕，请重试",
+                Action::AudioOutput(_) | Action::AudioEffects { .. } => {
+                    "未能确认音频输出，请检查设备或设置"
+                }
                 Action::Volume(_)
                 | Action::VolumeBoost(_)
                 | Action::Mute(_)
@@ -529,6 +601,7 @@ impl Desktop {
     }
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
+        let action = windows::configured_action(self.mode, action, self.player.state(), cx);
         if self.player.phase() == Phase::Closed || self.player.state().still_image {
             return;
         }
@@ -539,6 +612,8 @@ impl Desktop {
                 Action::Replay if self.player.phase() == Phase::Ended => {}
                 Action::PitchCorrection(_) if self.speed.menu.is_some() => {}
                 Action::Subtitle(_) if self.subtitles.is_open() => {}
+                Action::AudioOutput(_) | Action::AudioEffects { .. }
+                    if self.audio_output.is_open() => {}
                 Action::VolumeBoost(_) | Action::AudioDelayMs(_)
                     if self.audio_controls.is_open() => {}
                 _ => return,
@@ -579,7 +654,11 @@ impl Desktop {
                 true
             });
             if accepted && let Some(command) = sent {
+                self.audio_output.submitted(command);
                 self.submitted_progress(command, action);
+                if action != Action::Replay {
+                    self.transport_submitted(command, cx);
+                }
             }
             #[cfg(feature = "devtools")]
             {

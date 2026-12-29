@@ -345,7 +345,7 @@ impl Desktop {
                     .child(doc.title.clone())
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
             )
-            .when(doc.local.is_some(), |v| {
+            .when(doc.input.is_some(), |v| {
                 let split = if doc.panes.len() == 2 {
                     "单视图"
                 } else {

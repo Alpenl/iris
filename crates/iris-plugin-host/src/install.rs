@@ -4,7 +4,7 @@
 mod archive;
 mod store;
 
-use crate::manifest::ManifestError;
+use crate::manifest::{ManifestError, ManifestIndex, Registration};
 use iris_api::v2::Manifest;
 use iris_base::fs_util::FileStamp;
 use ring::digest::{SHA256, digest};
@@ -51,7 +51,7 @@ impl std::error::Error for InstallError {}
 
 /// A static inspection is suitable for a preview, never for registration.
 pub fn inspect_archive(bytes: &[u8]) -> Result<Manifest, InstallError> {
-    archive::inspect(bytes).map(|(manifest, _)| manifest)
+    archive::inspect(bytes).map(|checked| checked.manifest)
 }
 
 /// Opaque publisher and repository identities supplied by the release authority,
@@ -91,6 +91,12 @@ pub struct VerifiedRelease {
 /// authority must fail. The installer deliberately has no permissive fallback.
 pub trait ReleaseVerifier {
     fn verify(&self, id: &str, version: &str) -> Result<VerifiedRelease, InstallError>;
+
+    /// Existing verifiers check data compatibility as part of verify. A
+    /// narrower authority may additionally require recovery-specific consent.
+    fn check_rollback(&self, id: &str, version: &str) -> Result<(), InstallError> {
+        self.verify(id, version).map(drop)
+    }
 }
 
 pub(crate) fn verified_release(
@@ -118,22 +124,35 @@ struct Package {
     bytes: Vec<u8>,
     manifest: Manifest,
     raw_manifest: Vec<u8>,
+    workspace: Option<Box<crate::WorkbenchViewDoc>>,
     sha256: [u8; 32],
     source: VerifiedSource,
 }
 
 impl Package {
-    fn check(bytes: Vec<u8>, trust: &impl ReleaseVerifier) -> Result<Self, InstallError> {
-        let (manifest, raw_manifest) = archive::inspect(&bytes)?;
+    fn check(
+        bytes: Vec<u8>,
+        trust: &impl ReleaseVerifier,
+        expected: Option<[u8; 32]>,
+    ) -> Result<Self, InstallError> {
         let sha256 = digest(&SHA256, &bytes)
             .as_ref()
             .try_into()
             .expect("SHA-256 digest");
+        if expected.is_some_and(|approved| approved != sha256) {
+            return Err(InstallError::Untrusted);
+        }
+        let archive::Inspected {
+            manifest,
+            raw_manifest,
+            workspace,
+        } = archive::inspect(&bytes)?;
         let source = verified_release(trust, &manifest.id, &manifest.version, sha256)?.source;
         Ok(Self {
             bytes,
             manifest,
             raw_manifest,
+            workspace,
             sha256,
             source,
         })
@@ -162,6 +181,7 @@ pub struct InstallReview {
     input_stamp: FileStamp,
     record_stamp: Option<FileStamp>,
     prior_version: Option<String>,
+    rollback: bool,
 }
 
 impl InstallReview {
@@ -180,6 +200,13 @@ impl InstallReview {
     pub fn prior_version(&self) -> Option<&str> {
         self.prior_version.as_deref()
     }
+    fn recheck(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
+        self.package.recheck(trust)?;
+        if self.rollback {
+            trust.check_rollback(&self.manifest().id, &self.manifest().version)?;
+        }
+        Ok(())
+    }
     pub(crate) fn matches_prior(&self, expected: Option<&SelectedRelease>) -> bool {
         expected.is_none_or(|prior| Arc::ptr_eq(&self.owner, &prior.owner))
             && self.record_stamp == expected.map(|prior| prior.record_stamp)
@@ -193,6 +220,7 @@ impl InstallReview {
 
 /// A selection record for display and pin changes only. It remains readable
 /// if the archive was revoked or damaged and conveys no right to use it.
+#[derive(Clone)]
 pub struct SelectedRelease {
     id: String,
     version: String,
@@ -204,6 +232,15 @@ pub struct SelectedRelease {
 }
 
 impl SelectedRelease {
+    pub fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+            && self.record_stamp == other.record_stamp
+            && self.id == other.id
+            && self.version == other.version
+            && self.source == other.source
+            && self.sha256 == other.sha256
+            && self.pinned == other.pinned
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -231,6 +268,38 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    /// Recheck the source before applying any asynchronous result.
+    pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
+        self.package.recheck(trust)
+    }
+
+    pub fn matches_selection(&self, selection: &SelectedRelease) -> bool {
+        Arc::ptr_eq(&self.owner, &selection.owner)
+            && self.record_stamp == selection.record_stamp
+            && self.manifest().id == selection.id
+            && self.manifest().version == selection.version
+            && self.source() == &selection.source
+            && self.sha256() == selection.sha256
+            && self.pinned == selection.pinned
+    }
+
+    /// Retain only verified declarations during a directory scan. Actual
+    /// execution must reload and verify the selected archive separately.
+    pub fn into_declaration(self) -> InstalledDeclaration {
+        InstalledDeclaration {
+            selected: SelectedRelease {
+                id: self.package.manifest.id.clone(),
+                version: self.package.manifest.version.clone(),
+                source: self.package.source,
+                sha256: self.package.sha256,
+                pinned: self.pinned,
+                owner: self.owner,
+                record_stamp: self.record_stamp,
+            },
+            manifest: self.package.manifest,
+            workspace: self.package.workspace,
+        }
+    }
     pub fn manifest(&self) -> &Manifest {
         &self.package.manifest
     }
@@ -248,5 +317,49 @@ impl InstalledPackage {
     }
     pub fn pinned(&self) -> bool {
         self.pinned
+    }
+}
+
+/// Inert metadata for an exact installed release. No archive payload or grants.
+pub struct InstalledDeclaration {
+    manifest: Manifest,
+    workspace: Option<Box<crate::WorkbenchViewDoc>>,
+    selected: SelectedRelease,
+}
+
+impl InstalledDeclaration {
+    /// The exact primary tree validated with the package's locale and asset
+    /// inventories. Auxiliary views and executable modules are not exposed.
+    pub fn workspace_view(&self) -> Option<&crate::WorkbenchViewDoc> {
+        self.workspace.as_deref()
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    pub fn matches_selection(&self, selection: &SelectedRelease) -> bool {
+        self.selected.same_selection(selection)
+    }
+    pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
+        let release = verified_release(
+            trust,
+            &self.manifest.id,
+            &self.manifest.version,
+            self.selected.sha256,
+        )?;
+        if release.source != self.selected.source {
+            return Err(InstallError::SourceChanged);
+        }
+        Ok(())
+    }
+    pub fn register(
+        &self,
+        index: &mut ManifestIndex,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<Registration, InstallError> {
+        self.verify(trust)?;
+        index
+            .insert(self.manifest.clone())
+            .map_err(InstallError::Manifest)
     }
 }

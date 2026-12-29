@@ -13,7 +13,10 @@ use iris_api::{
     validate_package_path, validate_safe_svg, validate_sfnt_font,
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 fn contract(field: &str, reason: &'static str) -> Diagnostic {
     Diagnostic::new(
@@ -75,10 +78,20 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
     })
 }
 
+/// The terminal preview only consumes documents that passed the regular
+/// validators. Do not independently resolve or parse the displayed assets.
+#[derive(Default)]
+pub(super) struct Display {
+    pub main: Option<Value>,
+    pub messages: BTreeMap<String, String>,
+    pub checked: Vec<(String, Vec<u8>)>,
+}
+
 struct Project<'a> {
     root: &'a Path,
     remaining: usize,
     reads: usize,
+    display: Option<&'a mut Display>,
 }
 
 impl Project<'_> {
@@ -113,6 +126,10 @@ impl Project<'_> {
                 })?;
                 if locale == &locales.default_locale {
                     keys = catalog.key_set();
+                    if let Some(display) = self.display.as_deref_mut() {
+                        display.messages = catalog.messages;
+                        display.checked.push((path.clone(), data));
+                    }
                 }
             }
         }
@@ -204,7 +221,17 @@ impl Project<'_> {
                 "inconsistent component signature",
                 "Use one field type and command signature across contributions.",
             )
-        })
+        })?;
+        if let Some(display) = self.display.as_deref_mut()
+            && manifest
+                .workbench
+                .as_ref()
+                .is_some_and(|workbench| workbench.view == file)
+        {
+            display.main = Some(wire);
+            display.checked.push((file.into(), data));
+        }
+        Ok(())
     }
 
     fn assets(&mut self, manifest: &Manifest) -> Result<(), Diagnostic> {
@@ -257,6 +284,15 @@ impl Project<'_> {
 }
 
 pub(super) fn inspect(root: &Path, data: &[u8], mode: Mode) -> Result<&'static str, Diagnostic> {
+    inspect_with_display(root, data, mode, None)
+}
+
+pub(super) fn inspect_with_display(
+    root: &Path,
+    data: &[u8],
+    mode: Mode,
+    display: Option<&mut Display>,
+) -> Result<&'static str, Diagnostic> {
     let mut wire = json::parse(MANIFEST, data)?;
     if wire.get("layout").is_some() || wire.get("button").is_some() {
         return samples::workspace(data, &wire);
@@ -272,10 +308,17 @@ pub(super) fn inspect(root: &Path, data: &[u8], mode: Mode) -> Result<&'static s
     }
     let manifest: Manifest = json::typed(MANIFEST, "$", data, &wire)?;
     validate(&manifest)?;
+    if display.is_some() && manifest.entry.is_some() {
+        return Err(contract(
+            "entry",
+            "preview accepts declarative packages only",
+        ));
+    }
     let mut project = Project {
         root,
         remaining: EXPANDED_LIMIT.saturating_sub(data.len()),
         reads: 1,
+        display,
     };
     project.assets(&manifest)?;
     if mode == Mode::Check {

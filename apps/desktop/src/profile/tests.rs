@@ -226,9 +226,9 @@ fn shutdown_callback_retains_the_open_profile_on_its_writer() {
     let (worker, finished) = block_on(ProfileWorker::start_with(
         dir.path().to_owned(),
         ProfileMode::Normal,
-        |profile| {
+        |profile, _| {
             let (send, done) = mpsc::channel();
-            let finish: Finish<'_> = Box::new(move || {
+            let finish: Finish<'_> = Box::new(move |_| {
                 profile.root()?;
                 send.send((profile.session_id(), thread::current().id()))
                     .unwrap();
@@ -251,4 +251,122 @@ fn shutdown_callback_retains_the_open_profile_on_its_writer() {
         finished.try_recv().unwrap(),
         block_on(request.recv()).unwrap()
     );
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn reopening_checks_identity_and_never_falls_back_to_a_new_database() {
+    let dir = TempDir::new().unwrap();
+    let worker = open(&dir);
+    let id = worker.client().profile_id();
+    let reopen = |id, inspect| {
+        block_on(ProfileWorker::start_with(
+            Location::Reopen {
+                parent: dir.path().to_owned(),
+                id,
+                inspect,
+            },
+            ProfileMode::Normal,
+            |_, _| ((), None),
+        ))
+    };
+    assert!(matches!(reopen(id, true), Err(SubmitError::Busy)));
+    worker.shutdown().unwrap();
+    assert!(matches!(
+        reopen(id + 1, false),
+        Err(SubmitError::Storage(DbError::Stale))
+    ));
+    let (reader, ()) = reopen(id, true).unwrap();
+    let pending = reader
+        .client()
+        .submit(|db| {
+            db.commit(
+                db.session_id(),
+                &[Change {
+                    collection: Collection::Queue,
+                    key: "active",
+                    expected: None,
+                    value: b"item",
+                }],
+            )
+        })
+        .unwrap();
+    assert_eq!(block_on(pending.recv()).unwrap(), Err(DbError::ReadOnly));
+    reader.shutdown().unwrap();
+    let (writer, ()) = reopen(id, false).unwrap();
+    let path = writer
+        .client()
+        .submit(|db| db.profile().root().unwrap().join("library.sqlite3"))
+        .unwrap();
+    let path = block_on(path.recv()).unwrap();
+    writer.shutdown().unwrap();
+    std::fs::rename(&path, dir.path().join("saved.sqlite3")).unwrap();
+    assert!(reopen(id, false).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn independent_window_edits_and_final_layout_share_one_revision_history() {
+    let dir = TempDir::new().unwrap();
+    let (worker, base) = block_on(ProfileWorker::start_with(
+        dir.path().to_owned(),
+        ProfileMode::Normal,
+        |_, config| {
+            let base = config.unwrap().revision();
+            let finish: Finish<'_> = Box::new(move |config| {
+                config
+                    .unwrap()
+                    .commit(base, &[Preference::AlwaysOnTopMode("always".into())])?;
+                Ok(())
+            });
+            (base, Some(finish))
+        },
+    ))
+    .unwrap();
+    let first = worker.client();
+    let second = worker.client();
+    let a = first
+        .edit_preferences(base, vec![Preference::SeekStep(7.5)])
+        .unwrap();
+    let b = second
+        .edit_preferences(base, vec![Preference::SimultaneousPlayback(false)])
+        .unwrap();
+    let stale = second
+        .edit_preferences(base, vec![Preference::SeekStep(12.)])
+        .unwrap();
+    // Even replies not yet polled run before the final layout callback.
+    worker.shutdown().unwrap();
+    let (_, only_a) = block_on(a.recv()).unwrap().unwrap();
+    let (_, both) = block_on(b.recv()).unwrap().unwrap();
+    assert_eq!(only_a.seek_step, 7.5);
+    assert!(only_a.simultaneous_playback);
+    assert_eq!(both.seek_step, 7.5);
+    assert!(!both.simultaneous_playback);
+    assert_eq!(
+        block_on(stale.recv()).unwrap().unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert!(matches!(
+        first.edit_preferences(base, vec![Preference::SeekStep(1.)]),
+        Err(SubmitError::Closed)
+    ));
+
+    let (worker, current) = block_on(ProfileWorker::start_with(
+        dir.path().to_owned(),
+        ProfileMode::Normal,
+        |_, config| (config.unwrap().preferences().clone(), None),
+    ))
+    .unwrap();
+    assert_eq!(current.seek_step, 7.5);
+    assert!(!current.simultaneous_playback);
+    assert_eq!(current.always_on_top_mode, "always");
+    let late = worker
+        .client()
+        .edit_preferences(base, vec![Preference::ResumePlayback(false)])
+        .unwrap();
+    assert_eq!(
+        block_on(late.recv()).unwrap().unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    worker.shutdown().unwrap();
 }

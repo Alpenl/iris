@@ -1,3 +1,5 @@
+mod interruption;
+
 use super::*;
 use iris_core::audio_output::{Channels, Downmix, MixLevel, OutputPolicy};
 use std::time::Duration;

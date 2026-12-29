@@ -14,7 +14,7 @@ use gpui::{
 use iris_app::{
     Phase,
     document::{DocumentError, DocumentView, LocalPdf, PageTarget, PageText},
-    resources::ReadError,
+    resources::{ReadError, ReadPurpose, ReadSource},
 };
 use iris_base::rt::CancelToken;
 use std::{
@@ -31,7 +31,7 @@ pub(super) struct Document {
     split: FocusHandle,
     screen: FocusHandle,
     message: Option<SharedString>,
-    local: Option<LocalPdf>,
+    input: Option<Input>,
     expires: Instant,
     panes: Vec<Pane>,
     opening: Option<Task<()>>,
@@ -39,6 +39,24 @@ pub(super) struct Document {
     _activation: Subscription,
     _visibility: Subscription,
     _deadline: Option<Task<()>>,
+}
+
+#[derive(Clone)]
+enum Input {
+    Local(LocalPdf),
+    Authorized(Arc<ReadSource>, u64),
+}
+
+impl Input {
+    fn open_view(&self, expires: Instant) -> Result<DocumentView, DocumentError> {
+        match self {
+            Self::Local(local) => local.open_view(expires),
+            Self::Authorized(source, size) => {
+                let reader = source.grant(ReadPurpose::Open, 0..*size, expires)?;
+                DocumentView::open(reader)
+            }
+        }
+    }
 }
 
 struct Pane {
@@ -69,6 +87,10 @@ enum Action {
 fn message(error: DocumentError) -> &'static str {
     match error {
         DocumentError::Read(ReadError::Changed) => "文件已更改，请重新打开。",
+        DocumentError::Read(ReadError::InvalidResponse) => {
+            "来源未返回所选版本的准确字节范围，已停止读取。"
+        }
+        DocumentError::Read(ReadError::Transport) => "读取来源失败，请检查网络后重试。",
         DocumentError::Read(ReadError::Revoked | ReadError::Expired | ReadError::Denied) => {
             "读取授权已失效，请重新打开。"
         }
@@ -90,9 +112,11 @@ impl Drop for Document {
 
 impl Document {
     fn clear(&mut self, window: &mut Window, error: DocumentError) {
+        self.owner.cancel();
+        self._deadline = None;
         self.opening = None;
         self.recheck = None;
-        self.local = None;
+        self.input = None;
         for mut pane in self.panes.drain(..) {
             pane.release_image(window);
         }
@@ -119,7 +143,7 @@ impl Document {
                 handles.push(&pane.retry);
             }
         }
-        if self.local.is_some() {
+        if self.input.is_some() {
             handles.extend([&self.split, &self.screen]);
         }
         handles.push(&self.close);
@@ -189,6 +213,75 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
+        let expires = Instant::now() + Duration::from_secs(24 * 60 * 60);
+        let reason = policy::unavailable(
+            &path,
+            self.mode == startup::Mode::Safe,
+            self.pdf_engine.available(),
+        );
+        let profile = self
+            .profile
+            .as_ref()
+            .map_or(0, |profile| profile.profile_id());
+        self.present_document(
+            startup::file_title(&path),
+            expires,
+            reason,
+            move |owner| {
+                worker::open(&path, profile, expires, owner)
+                    .map(|(local, view)| (Input::Local(local), view))
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The caller has approved exactly this complete representation for an
+    /// offline decoder. Its title, suffix and listing never authorize a read.
+    pub(super) fn open_authorized_pdf(
+        &mut self,
+        title: String,
+        source: ReadSource,
+        size: u64,
+        expires: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.document.is_some()
+            || self.mode != startup::Mode::Normal
+            || self.choosing
+            || self.player.phase() == Phase::Closed
+        {
+            return;
+        }
+        let reason = (!self.pdf_engine.available()).then_some(policy::MISSING_ENGINE);
+        self.present_document(
+            title,
+            expires,
+            reason,
+            move |owner| {
+                if !(1..=MAX_INPUT_BYTES).contains(&size) {
+                    return Err(DocumentError::Size);
+                }
+                source.revoke_with(owner)?;
+                let input = Input::Authorized(Arc::new(source), size);
+                let view = input.open_view(expires)?;
+                Ok((input, view))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn present_document(
+        &mut self,
+        title: String,
+        expires: Instant,
+        reason: Option<&'static str>,
+        load: impl FnOnce(&CancelToken) -> Result<(Input, DocumentView), DocumentError> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_preview(cx);
         self.cancel_speed(cx);
         self.gallery.cancel_drag(cx);
@@ -199,12 +292,6 @@ impl Desktop {
         let close = cx.focus_handle();
         window.focus(&close, cx);
         let owner = CancelToken::new();
-        let expires = Instant::now() + Duration::from_secs(24 * 60 * 60);
-        let reason = policy::unavailable(
-            &path,
-            self.mode == startup::Mode::Safe,
-            self.pdf_engine.available(),
-        );
         let _deadline = reason.is_none().then(|| {
             let token = owner.clone();
             let timeout = cx
@@ -239,7 +326,7 @@ impl Desktop {
         let _activation = cx.observe_window_activation(window, |host, window, cx| {
             if window.is_window_active()
                 && let Some(doc) = &mut host.document
-                && let Some(local) = doc.local.clone()
+                && let Some(Input::Local(local)) = doc.input.clone()
             {
                 let token = doc.owner.clone();
                 let check = cx
@@ -260,16 +347,11 @@ impl Desktop {
                 }));
             }
         });
-        let title = startup::file_title(&path);
         let opening = reason.is_none().then(|| {
-            let profile = self
-                .profile
-                .as_ref()
-                .map_or(0, |profile| profile.profile_id());
             let worker_owner = owner.clone();
             let work = cx
                 .background_executor()
-                .spawn(async move { worker::open(&path, profile, expires, &worker_owner) });
+                .spawn(async move { load(&worker_owner) });
             let expected = owner.clone();
             cx.spawn_in(window, async move |weak, cx| {
                 let response = work.await;
@@ -286,7 +368,7 @@ impl Desktop {
             split: cx.focus_handle(),
             screen: cx.focus_handle(),
             message: reason.map(Into::into),
-            local: None,
+            input: None,
             expires,
             panes: vec![],
             opening,
@@ -301,7 +383,7 @@ impl Desktop {
     fn document_loaded(
         &mut self,
         owner: &CancelToken,
-        loaded: Result<(LocalPdf, DocumentView), DocumentError>,
+        loaded: Result<(Input, DocumentView), DocumentError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -314,14 +396,22 @@ impl Desktop {
         };
         doc.opening = None;
         match loaded {
-            Ok((local, view)) => {
+            Ok((input, view)) => {
                 doc.message = None;
-                doc.local = Some(local);
+                doc.input = Some(input);
                 let target = doc.attach(view, window, cx);
                 self.document_action(&target, Action::Go(PageTarget::First), window, cx);
             }
             Err(error) => {
-                if error == DocumentError::Read(ReadError::Changed) {
+                if matches!(
+                    error,
+                    DocumentError::Read(
+                        ReadError::Changed
+                            | ReadError::Denied
+                            | ReadError::Revoked
+                            | ReadError::Expired
+                    )
+                ) {
                     doc.clear(window, error);
                     window.focus(&doc.close, cx);
                 } else if error == DocumentError::Size {
@@ -349,12 +439,12 @@ impl Desktop {
                 right.release_image(window);
             }
             window.focus(&doc.panes[0].body, cx);
-        } else if let Some(local) = doc.local.clone() {
+        } else if let Some(input) = doc.input.clone() {
             let owner = doc.owner.clone();
             let expires = doc.expires;
             let work = cx.background_executor().spawn(async move {
-                let view = local.open_view(expires)?;
-                Ok((local, view))
+                let view = input.open_view(expires)?;
+                Ok((input, view))
             });
             doc.opening = Some(cx.spawn_in(window, async move |weak, cx| {
                 let response = work.await;

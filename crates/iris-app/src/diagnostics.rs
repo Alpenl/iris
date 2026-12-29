@@ -1,5 +1,5 @@
-//! Session-only diagnostics. The device coordinator owns the normal instance;
-//! private windows and recovery sessions never share it. Record accepted events
+//! Session-only diagnostics. Each window owns its counts. Private windows and
+//! recovery sessions never share another window's events. Record accepted events
 //! synchronously at their source, never by replaying logs or imported settings.
 use std::{
     collections::BTreeMap,
@@ -118,6 +118,14 @@ fn increment<K: Ord + Copy>(counts: &mut Arc<BTreeMap<K, u16>>, key: K) {
 }
 
 pub struct LocalPreview(Weak<ErrorCounts>);
+
+impl LocalPreview {
+    /// Only Diagnostics owns the strong reference. A new error, a clear or
+    /// dropping the window invalidates the ticket even on a background job.
+    pub fn live(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
 pub struct Preview(Pending);
 
 enum Pending {
@@ -225,6 +233,10 @@ impl Diagnostics {
         text
     }
 
+    pub fn current_local(&self, preview: &LocalPreview) -> bool {
+        preview.0.ptr_eq(&Arc::downgrade(&self.local))
+    }
+
     pub fn preview_local(&self, show: impl FnOnce(&str)) -> Option<LocalPreview> {
         if self.local.is_empty() {
             return None;
@@ -240,9 +252,7 @@ impl Diagnostics {
         preview: LocalPreview,
         save: impl FnOnce(&str) -> R,
     ) -> Option<R> {
-        preview
-            .0
-            .ptr_eq(&Arc::downgrade(&self.local))
+        self.current_local(&preview)
             .then(|| save(&self.local_text()))
     }
 

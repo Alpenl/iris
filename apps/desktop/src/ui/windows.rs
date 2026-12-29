@@ -21,13 +21,20 @@ use std::{
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
 
+mod playback;
 #[cfg(feature = "devtools")]
 mod probe;
+#[cfg(feature = "devtools")]
+mod restart;
 mod session;
+use playback::Playback;
+pub(super) use playback::configured_action;
 
 #[derive(Default)]
 struct Windows {
     opening: usize,
+    playback: Playback,
+    latest_playing: Option<iris_app::LoadId>,
     quitting: bool,
     cleanup_failed: bool,
     profile: Option<ProfileClient>,
@@ -48,9 +55,24 @@ pub fn launch(
     let outcome = Rc::new(Cell::new(Err("could not create a window")));
     let launched = Rc::clone(&outcome);
     let mode = scope.mode;
+    let associations = mode.accepts_associations();
+    #[cfg(feature = "devtools")]
+    let associations = associations && scope.fixture.is_none();
     // Storage runs on the writer before the platform event loop starts.
-    let mut session = futures::executor::block_on(session::Session::activate(scope));
+    let mut session = futures::executor::block_on(session::Session::activate(scope))?;
+    #[cfg(feature = "devtools")]
+    if session
+        .scope()
+        .fixture
+        .as_ref()
+        .is_some_and(|f| f.action != startup::Operation::Window)
+    {
+        let result = futures::executor::block_on(restart::run(&session));
+        session.finish()?;
+        return result;
+    }
     let profile = session.client();
+    let playback = session.playback();
     let history = profile
         .clone()
         .filter(|_| session.resume_playback())
@@ -87,7 +109,7 @@ pub fn launch(
     let pending = waiting.clone();
     let (notify, incoming) = async_channel::bounded(1);
     application.on_open_urls(move |urls| {
-        if mode.accepts_associations() && !urls.is_empty() {
+        if associations && !urls.is_empty() {
             pending.borrow_mut().extend(urls);
             let _ = notify.try_send(());
         }
@@ -96,9 +118,11 @@ pub fn launch(
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             cx.set_global(layout.unwrap_or_default());
+            cx.set_global(super::feed::MediaTargets::default());
             let plugin_center =
                 (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
             cx.set_global(Windows {
+                playback,
                 profile,
                 history,
                 plugin_center,
@@ -107,9 +131,18 @@ pub fn launch(
             cx.on_window_closed(Windows::closed).detach();
             let cleanup = Rc::clone(&launched);
             cx.on_app_quit(move |cx| {
-                // System shutdown can bypass ordinary window close requests.
-                // Cancel every live session before waiting for any one of them.
+                // Native quit can arrive during the debounced resize, without
+                // passing through request_close. Preserve the active window
+                // while its handle is still available. An explicit quit has
+                // already frozen its initiating window.
+                if !cx.global::<Windows>().quitting
+                    && let Some(handle) = cx.active_window().and_then(|h| h.downcast::<Desktop>())
+                {
+                    let _ =
+                        handle.update(cx, |view, window, cx| view.capture_placement(window, cx));
+                }
                 cx.global_mut::<LayoutState>().freeze();
+                cx.global_mut::<super::feed::MediaTargets>().quit();
                 let windows = cx.global_mut::<Windows>();
                 windows.quitting = true;
                 let failed = windows.cleanup_failed;
@@ -169,7 +202,7 @@ pub fn launch(
                         cx.notify();
                     });
                 }
-                if mode.accepts_associations() {
+                if associations {
                     cx.spawn(async move |cx| {
                         while incoming.recv().await.is_ok() {
                             let urls = waiting.take();
@@ -334,6 +367,7 @@ impl Desktop {
         windows.quitting = true;
         self.capture_placement(window, cx);
         cx.global_mut::<LayoutState>().freeze();
+        cx.global_mut::<super::feed::MediaTargets>().quit();
         self.request_close(window, cx);
         for handle in cx.windows() {
             if handle != window.window_handle()

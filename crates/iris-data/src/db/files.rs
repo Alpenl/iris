@@ -223,6 +223,35 @@ fn install(
     Ok(FileStamp::published(&path, file)?)
 }
 
+pub(super) fn existing(profile: &Profile, inspect: bool) -> Result<Database<'_>, DbError> {
+    let _guard = profile.publish_guard()?;
+    let lock = FileStamp::read(&profile.checked_file(LOCK)?)?.ok_or(DbError::Stale)?;
+    let lease = Lease::acquire(profile)?;
+    if lease.lock_stamp != lock {
+        return Err(DbError::Stale);
+    }
+    let path = lease.path()?;
+    let (reader, stamp) = read_only(&path)?;
+    let (version, _) = schema::inspect(&reader, profile.id())?;
+    if version != schema::VERSION {
+        return Err(DbError::Unsupported);
+    }
+    lease.check(&stamp)?;
+    let conn = if inspect {
+        reader
+    } else {
+        drop(reader);
+        let writer = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        lease.check(&stamp)?;
+        writer
+    };
+    Ok(Database {
+        conn,
+        lease,
+        stamp: Some(stamp),
+    })
+}
+
 pub(super) fn open<'p>(
     profile: &'p Profile,
     restore: Option<&Path>,

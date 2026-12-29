@@ -94,6 +94,7 @@ impl Draft {
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
             Purpose::Search => (240, "请输入单行搜索词，最多 240 字节"),
+            Purpose::Source => (240, "请使用单行目录地址，最多 240 字节"),
             Purpose::Feedback => (
                 4 * FeedbackPreview::MAX_CHARS,
                 "请使用单行文字，最多 4,000 字",
@@ -104,6 +105,12 @@ impl Draft {
             || text.contains(['\u{2028}', '\u{2029}'])
         {
             self.error = Some(error);
+            return;
+        }
+        // Reject a credential-bearing paste before it reaches the visible
+        // value, clipboard selection, IME context or accessibility tree.
+        if matches!(self.purpose, Purpose::Source) && text.contains(['@', '?', '#']) {
+            self.error = Some("目录地址不能包含账号、查询参数或片段");
             return;
         }
         if matches!(self.purpose, Purpose::Feedback) {
@@ -171,6 +178,27 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_address_never_commits_embedded_credentials_or_queries() {
+        let mut draft = Draft {
+            purpose: Purpose::Source,
+            ..Default::default()
+        };
+        let endpoint = "https://fixture.invalid/dav/";
+        draft.edit(None, endpoint, false, None);
+        draft.set_selection(0..endpoint.len());
+        for bad in [
+            "https://name:fixture@fixture.invalid/dav/",
+            "https://fixture.invalid/?token=fixture",
+            "https://fixture.invalid/#fixture",
+        ] {
+            draft.edit(None, bad, false, None);
+            assert!(draft.error.is_some());
+            assert_eq!(draft.text, endpoint);
+            assert_eq!(draft.selection(), 0..endpoint.len());
+        }
+    }
 
     #[test]
     fn search_rejects_pasted_controls_and_keeps_the_original_query() {

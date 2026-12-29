@@ -1,0 +1,181 @@
+//! Ordinary windows share a snapshot from the one authorized profile. Private
+//! sessions and startup recovery keep the player's built-in defaults.
+use super::{Desktop, Windows};
+use crate::startup::Mode;
+use gpui::{App, Context, Window};
+use iris_app::{Action, LoadId, Phase, State};
+use iris_data::config::Preferences;
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub(super) struct Playback {
+    step: Duration,
+    simultaneous: bool,
+}
+
+impl From<&Preferences> for Playback {
+    fn from(prefs: &Preferences) -> Self {
+        Self {
+            step: Duration::from_secs_f64(prefs.seek_step),
+            simultaneous: prefs.simultaneous_playback,
+        }
+    }
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Self::from(&Preferences::default())
+    }
+}
+
+impl Playback {
+    fn action(self, mode: Mode, action: Action, state: State) -> Action {
+        if mode != Mode::Normal {
+            return action;
+        }
+        let Action::SeekBy(by @ (5 | -5)) = action else {
+            return action;
+        };
+        // Preserve relative commands for consecutive keystrokes. The media
+        // protocol expresses fractional seconds only in absolute targets.
+        if self.step.subsec_nanos() == 0
+            && let Ok(step) = i32::try_from(self.step.as_secs())
+        {
+            return Action::SeekBy(step * by.signum());
+        }
+        if by < 0 {
+            Action::Seek(state.position.saturating_sub(self.step))
+        } else {
+            Action::Seek(state.position.saturating_add(self.step))
+        }
+    }
+}
+
+pub(in crate::ui) fn configured_action(
+    mode: Mode,
+    action: Action,
+    state: State,
+    cx: &App,
+) -> Action {
+    cx.try_global::<Windows>()
+        .map_or(action, |w| w.playback.action(mode, action, state))
+}
+
+impl Desktop {
+    pub(in crate::ui) fn started_playing(
+        &self,
+        id: LoadId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != Mode::Normal || self.player.state().still_image {
+            return;
+        }
+        let Some(session) = self.profile.as_ref().map(|client| client.session_id()) else {
+            return;
+        };
+        let current = window.window_handle().window_id();
+        let windows = cx.global_mut::<Windows>();
+        if windows.playback.simultaneous || windows.quitting {
+            return;
+        }
+        windows.latest_playing = Some(id);
+        // Do not reenter the current view. If another start won the same
+        // event-loop turn, only the latest confirmed player can pause peers.
+        cx.defer(move |cx| {
+            let windows = cx.global::<Windows>();
+            if windows.quitting || windows.latest_playing != Some(id) {
+                return;
+            }
+            let Some(owner) = windows.owners.get(&current) else {
+                return;
+            };
+            let owner = owner.read(cx);
+            if !owner.player.is_current(id) || owner.player.phase() != Phase::Playing {
+                return;
+            }
+            let peers: Vec<_> = windows
+                .owners
+                .iter()
+                .filter(|(other, _)| **other != current)
+                .map(|(_, peer)| peer.clone())
+                .collect();
+            for peer in peers {
+                peer.update(cx, |view, cx| {
+                    if view.mode == Mode::Normal
+                        && view
+                            .profile
+                            .as_ref()
+                            .is_some_and(|p| p.session_id() == session)
+                    {
+                        view.interrupt_feed(cx);
+                    }
+                });
+            }
+        });
+    }
+}
+
+impl Desktop {
+    pub(in crate::ui) fn seek_step(&self, cx: &App) -> f64 {
+        cx.try_global::<Windows>()
+            .filter(|_| self.mode == Mode::Normal)
+            .map_or(5.0, |w| w.playback.step.as_secs_f64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_windows_use_the_profiles_short_seek_only() {
+        let mut rules = Playback::from(&Preferences {
+            seek_step: 12.,
+            simultaneous_playback: false,
+            ..Preferences::default()
+        });
+        let state = State {
+            position: Duration::from_secs(6),
+            ..State::default()
+        };
+        assert!(!rules.simultaneous);
+        assert_eq!(
+            rules.action(Mode::Normal, Action::SeekBy(-5), state),
+            Action::SeekBy(-12)
+        );
+        assert_eq!(
+            rules.action(Mode::Normal, Action::SeekBy(5), state),
+            Action::SeekBy(12)
+        );
+        for action in [
+            Action::SeekBy(-30),
+            Action::SeekBy(30),
+            Action::Toggle,
+            Action::Seek(Duration::ZERO),
+        ] {
+            assert_eq!(rules.action(Mode::Normal, action, state), action);
+        }
+        rules.step = Duration::from_millis(7500);
+        assert_eq!(
+            rules.action(Mode::Normal, Action::SeekBy(5), state),
+            Action::Seek(Duration::from_millis(13500))
+        );
+        assert_eq!(
+            rules.action(Mode::Normal, Action::SeekBy(-5), state),
+            Action::Seek(Duration::ZERO)
+        );
+        for restricted in [
+            Mode::Safe,
+            #[cfg(feature = "devtools")]
+            Mode::Private,
+            #[cfg(feature = "devtools")]
+            Mode::Probe,
+        ] {
+            assert_eq!(
+                rules.action(restricted, Action::SeekBy(5), state),
+                Action::SeekBy(5)
+            );
+        }
+    }
+}

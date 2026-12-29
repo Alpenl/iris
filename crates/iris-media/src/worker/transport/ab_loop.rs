@@ -1,7 +1,7 @@
 //! One native property write at a time. Leave keep-open and loop-file
 //! untouched, including on clear. Never publish a half-adjusted range.
 use super::{Action, Duration, Error, Event, Format, Instant, Mpv, Observed, Receipts, Value};
-use iris_core::AbLoop;
+use iris_core::{AbLoop, AudioTrack};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Request {
@@ -26,9 +26,17 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    ReadClock,
-    First { then: Request, undo: Request },
-    Last { undo: Option<Request> },
+    ReadClock {
+        audio: Option<AudioTrack>,
+        duration: Duration,
+    },
+    First {
+        then: Request,
+        undo: Request,
+    },
+    Last {
+        undo: Option<Request>,
+    },
     Restore,
 }
 
@@ -93,26 +101,27 @@ impl Receipts {
         current: &Observed,
         issue: impl FnOnce(u64, Request) -> bool,
     ) -> Option<Action> {
-        let mut change = Change {
+        let (write, step) = if action == Action::ClearAbLoop {
+            plan(current.state.ab_loop, AbLoop::Off)?
+        } else {
+            // A seek's restart can precede the corresponding time-pos notification.
+            // Read the clock only after the motion fence, never use the old picture.
+            let Some(duration) = current.state.duration else {
+                return Some(action);
+            };
+            let audio = current.state.audio;
+            if current.seeking || (!current.can_step_frames() && audio.is_none()) {
+                return Some(action);
+            }
+            (Request::ReadClock, Step::ReadClock { audio, duration })
+        };
+        let change = Change {
             action,
             target: AbLoop::Off,
-            step: Step::ReadClock,
+            step,
             deadline: Instant::now() + Duration::from_secs(3),
         };
-        if action == Action::ClearAbLoop {
-            let (write, step) = plan(current.state.ab_loop, AbLoop::Off)?;
-            change.step = step;
-            return (!self.send_loop(change, write, issue)).then_some(action);
-        }
-        // A seek's restart can precede the corresponding time-pos notification.
-        // Read the clock only after the motion fence, never use the old picture.
-        if current.seeking
-            || current.state.duration.is_none()
-            || (!current.can_step_frames() && current.state.audio.is_none())
-        {
-            return Some(action);
-        }
-        (!self.send_loop(change, Request::ReadClock, issue)).then_some(action)
+        (!self.send_loop(change, write, issue)).then_some(action)
     }
 
     pub(super) fn poll_loop(&mut self, now: Instant) -> Result<Option<Action>, Error> {
@@ -123,7 +132,7 @@ impl Receipts {
             return Ok(None);
         }
         self.loop_change = None;
-        if change.step == Step::ReadClock {
+        if matches!(change.step, Step::ReadClock { .. }) {
             Ok(Some(change.action))
         } else {
             // A missing write reply leaves the native policy unknown.
@@ -145,8 +154,28 @@ impl Receipts {
             return self.poll_loop(now);
         }
         let rejected = Ok(Some(change.action));
-        if change.step == Step::ReadClock {
-            if current.seeking || matches!(event, Event::Seek) {
+        if let Step::ReadClock { audio, duration } = change.step {
+            // A matching request ID cannot authorize a sample from a
+            // previous route. Once writes start, still finish or undo them.
+            let interrupted = match event {
+                Event::Seek | Event::StartFile(_) | Event::FileLoaded | Event::EndFile { .. } => {
+                    true
+                }
+                // A timed video frame keeps its own clock through an
+                // output reconfiguration if its track is unchanged.
+                Event::AudioReconfig => audio.is_some() && !current.can_step_frames(),
+                Event::PropertyChange {
+                    name,
+                    value: Value::Flag(true),
+                    ..
+                } => name == "eof-reached" && !current.state.ended,
+                _ => false,
+            };
+            if current.seeking
+                || interrupted
+                || current.state.audio != audio
+                || current.state.duration != Some(duration)
+            {
                 self.loop_change = None;
                 return rejected;
             }
@@ -163,14 +192,12 @@ impl Receipts {
                 return Ok(None);
             }
             self.loop_change = None;
-            let (0, "time-pos", Value::Double(seconds), Some(duration)) =
-                (*error, name.as_str(), value, current.state.duration)
-            else {
+            let (0, "time-pos", Value::Double(seconds)) = (*error, name.as_str(), value) else {
                 return rejected;
             };
             let before = current.state.ab_loop;
-            let Some(target) = Duration::try_from_secs_f64(*seconds)
-                .ok()
+            let Some(target) = self
+                .mark_position(current, *seconds)
                 .and_then(|position| before.mark(position, duration))
             else {
                 return rejected;
@@ -238,6 +265,136 @@ mod tests {
 
     fn reply(id: u64, error: i32) -> Event {
         Event::CommandReply { id, error }
+    }
+
+    fn paused_audio() -> Observed {
+        let mut current = timed();
+        current.has_frame = false;
+        current.no_video = true;
+        current.state.paused = true;
+        current.property("track-list", Value::AudioTracks(vec![3, 17]));
+        current.property("aid", Value::Str("3".into()));
+        current
+    }
+
+    #[test]
+    fn marks_follow_the_latest_track_and_ignore_superseded_reads() {
+        let mut r = Receipts::default();
+        let mut current = paused_audio();
+        let mark = Action::CycleAbLoop;
+        let read = |_, request| request == ReadClock;
+        for (name, updated) in [
+            ("aid", Value::Str("17".into())),
+            ("aid", Value::Str("3".into())),
+            ("track-list", Value::AudioTracks(vec![3, 42])),
+            ("duration", Value::Double(15.)),
+        ] {
+            assert_eq!(r.start_loop(mark, &current, read), None);
+            current.property(name, updated);
+            let stale = clock(r.last, 5.);
+            assert_eq!(
+                r.observe_loop(&mut current, &stale, |_, _| panic!("stale clock")),
+                Ok(Some(mark))
+            );
+            assert!(r.ready());
+            assert_eq!(current.state.ab_loop, AbLoop::Off);
+        }
+        let late = clock(r.last, 5.);
+        assert_eq!(r.start_loop(mark, &current, read), None);
+        current.property("track-list", Value::AudioTracks(vec![3, 42]));
+        assert_eq!(
+            r.observe_loop(&mut current, &late, |_, _| panic!()),
+            Ok(None)
+        );
+        let position = Duration::from_millis(1375);
+        let fresh = clock(r.last, 1.375);
+        assert_eq!(
+            r.observe_loop(&mut current, &fresh, |_, op| op == A(Some(position))),
+            Ok(None)
+        );
+        assert_eq!(
+            r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
+            Ok(None)
+        );
+        assert_eq!(current.state.ab_loop, AbLoop::Start(position));
+    }
+
+    #[test]
+    fn losing_the_audio_route_or_reaching_eof_invalidates_only_the_in_flight_read() {
+        let mut current = paused_audio();
+        let mark = Action::CycleAbLoop;
+        let mut r = Receipts::default();
+        for event in [
+            Event::AudioReconfig,
+            Event::StartFile(42),
+            Event::FileLoaded,
+            Event::EndFile {
+                reason: iris_mpv::EndReason::Eof,
+                error: 0,
+                playlist_entry_id: 1,
+            },
+            Event::PropertyChange {
+                id: 11,
+                name: "eof-reached".into(),
+                value: Value::Flag(true),
+            },
+        ] {
+            assert_eq!(r.start_loop(mark, &current, |_, op| op == ReadClock), None);
+            let stale = clock(r.last, 5.);
+            assert_eq!(
+                r.observe_loop(&mut current, &event, |_, _| panic!()),
+                Ok(Some(mark))
+            );
+            assert_eq!(
+                r.observe_loop(&mut current, &stale, |_, _| panic!()),
+                Ok(None)
+            );
+            assert!(r.ready());
+            assert_eq!(current.state.ab_loop, AbLoop::Off);
+        }
+        current.state.ended = true;
+        assert_eq!(r.start_loop(mark, &current, |_, op| op == ReadClock), None);
+        let end = current.state.duration.unwrap();
+        assert_eq!(
+            r.observe_loop(&mut current, &clock(r.last, 12.), |_, op| op
+                == A(Some(end))),
+            Ok(None)
+        );
+        assert_eq!(
+            r.observe_loop(&mut current, &Event::AudioReconfig, |_, _| panic!()),
+            Ok(None)
+        );
+        assert_eq!(
+            r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
+            Ok(None)
+        );
+        assert_eq!(current.state.ab_loop, AbLoop::Start(end));
+    }
+
+    #[test]
+    fn reconfiguring_audio_does_not_discard_an_unchanged_video_clock() {
+        let mut current = timed();
+        current.property("track-list", Value::AudioTracks(vec![3]));
+        current.property("aid", Value::Str("3".into()));
+        let mut r = Receipts::default();
+        assert_eq!(
+            r.start_loop(Action::CycleAbLoop, &current, |_, op| op == ReadClock),
+            None
+        );
+        assert_eq!(
+            r.observe_loop(&mut current, &Event::AudioReconfig, |_, _| panic!()),
+            Ok(None)
+        );
+        let at = Duration::from_secs(4);
+        assert_eq!(
+            r.observe_loop(&mut current, &clock(r.last, 4.), |_, op| op == A(Some(at))),
+            Ok(None)
+        );
+        assert_eq!(
+            r.observe_loop(&mut current, &reply(r.last, 0), |_, _| panic!()),
+            Ok(None)
+        );
+        assert_eq!(current.state.ab_loop, AbLoop::Start(at));
     }
 
     #[test]

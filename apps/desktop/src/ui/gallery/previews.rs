@@ -1,0 +1,337 @@
+//! The layout produces a bounded demand set. File checks and raw image
+//! operations run on the background executor, never in a row renderer.
+use super::*;
+use crate::startup;
+use gpui::{App, ObjectFit, RenderImage, WeakEntity, img, svg};
+use iris_base::fs_util::FileStamp;
+use iris_media::{
+    Error,
+    thumbnail::{self, Thumbnail},
+};
+use queue::{Job, PARALLEL, Queue};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
+
+mod cache;
+mod queue;
+mod retry;
+
+use cache::Cache;
+use retry::Retry;
+
+const PHOTO: &[u8] = include_bytes!("../../../../../Resources/Icons/photo.svg");
+const MEDIA: &[u8] = include_bytes!("../../../../../Resources/Icons/video.svg");
+
+// No dedicated pool. At most three concurrent source buffers across windows.
+// A waiting future yields its executor thread and checks cancellation again
+// before inspecting the grant.
+static SLOTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    LazyLock::new(|| async_channel::bounded(PARALLEL));
+
+struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _ = SLOTS.1.try_recv();
+    }
+}
+
+type Loaded = Result<Option<Thumbnail>, Error>;
+
+async fn read(job: Job, path: PathBuf, known: Option<FileStamp>) -> Loaded {
+    if job.stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    SLOTS.0.send(()).await.map_err(|_| Error::Closed)?;
+    let _slot = Slot;
+    let valid = || {
+        !job.stop.is_cancelled() && startup::resolve_local(&path).as_deref() == Some(path.as_path())
+    };
+    if !valid() {
+        return Err(Error::Open);
+    }
+    let result = thumbnail::load(&path, known, &job.stop)?;
+    if valid() {
+        Ok(result)
+    } else {
+        Err(Error::Open)
+    }
+}
+
+struct Tile {
+    revision: FileStamp,
+    image: Arc<RenderImage>,
+}
+
+impl Tile {
+    fn upload(tile: Thumbnail) -> Result<Self, Error> {
+        // The worker has already converted to GPUI's BGRA byte order.
+        let pixels =
+            image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra).ok_or(Error::Render)?;
+        Ok(Self {
+            revision: tile.revision,
+            image: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+        })
+    }
+
+    fn release(self, window: &mut Window) {
+        let _ = window.drop_image(self.image);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Previews {
+    hidden: bool,
+    owner: Mount,
+    range: Range<usize>,
+    queue: Queue<Retry>,
+    tiles: Cache<Tile>,
+}
+
+impl Previews {
+    fn trim(&mut self, window: &mut Window) {
+        self.tiles.trim(
+            self.queue.capacity(),
+            |id| self.queue.visible(id),
+            |tile| tile.release(window),
+        );
+    }
+
+    pub(super) fn suspend(&mut self, window: &mut Window) {
+        self.range = 0..0;
+        self.queue.cancel();
+        self.trim(window);
+    }
+
+    pub(super) fn recheck(&mut self, slot: usize) {
+        self.queue.invalidate(slot);
+    }
+
+    pub(super) fn clear(&mut self, window: &mut Window) {
+        self.range = 0..0;
+        self.queue.cancel();
+        self.tiles.trim(0, |_| false, |tile| tile.release(window));
+    }
+
+    fn receive(
+        &mut self,
+        job: &Job,
+        result: Loaded,
+        window: &mut Window,
+        cx: &Context<Desktop>,
+    ) -> bool {
+        let id = job.row.id;
+        let accepted = self.queue.finish(job, || {
+            let refreshed = match result {
+                Ok(None) if self.tiles.promote(id) => return Ok(()),
+                Ok(None) => Err(Error::Open),
+                Ok(Some(tile)) => Tile::upload(tile),
+                Err(error) => Err(error),
+            };
+            let error = refreshed.as_ref().err().copied();
+            if let Some(old) = self.tiles.replace(id, refreshed.ok()) {
+                old.release(window);
+            }
+            if let Some(error) = error {
+                Err(Retry::new(error, cx))
+            } else {
+                Ok(())
+            }
+        });
+        if accepted {
+            self.trim(window);
+        }
+        accepted
+    }
+}
+
+impl Gallery {
+    pub(in crate::ui) fn preview_visibility(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.previews.hidden = !visible;
+        if visible {
+            cx.notify();
+        } else {
+            if self.retry_focused(window) {
+                self.focus_list(window, cx);
+            }
+            self.previews.clear(window);
+        }
+    }
+
+    pub(in crate::ui) fn cancel_previews(&mut self) {
+        self.previews.hidden = true;
+        self.previews.range = 0..0;
+        self.previews.queue.cancel();
+        // Normal close retires the atlas via preview_visibility(false).
+        // Application shutdown has no Window and destroys the atlas itself.
+        // Release the remaining CPU images immediately in that path.
+        self.previews.tiles = Cache::default();
+    }
+}
+
+/// Called from a list decoration or the filmstrip's laid-out canvas. The
+/// GPUI measurement pass (which probes row zero) never reaches this hook.
+pub(super) fn visible(
+    view: WeakEntity<Desktop>,
+    owner: Mount,
+    range: Range<usize>,
+    window: &Window,
+    cx: &mut App,
+) {
+    if !owner.stage(range) {
+        return;
+    }
+    window.defer(cx, move |window, cx| {
+        let range = owner.layout();
+        let _ = view.update(cx, |view, cx| {
+            if !view.gallery.mount.same(&owner) {
+                return;
+            }
+            if view.gallery_stale() {
+                view.gallery.previews.clear(window);
+                return;
+            }
+            if !view.previews_enabled(window) {
+                view.gallery.previews.suspend(window);
+                return;
+            }
+            let gallery = &mut view.gallery;
+            let old_retry = gallery.selected_failure().map(|retry| retry.focus.clone());
+            let previews = &mut gallery.previews;
+            if !previews.owner.same(&owner) {
+                previews.suspend(window);
+                previews.owner = owner;
+            }
+            if previews.range != range {
+                previews.range = range.clone();
+                previews
+                    .queue
+                    .show(range.filter_map(|index| gallery.rows.at(index).map(|row| (index, row))));
+                previews.trim(window);
+            }
+            if let Some(previous) = old_retry
+                && gallery.selected_failure().is_none()
+            {
+                if previous.is_focused(window) {
+                    gallery.focus_list(window, cx);
+                }
+                cx.notify();
+            }
+            view.start_previews(window, cx);
+        });
+    });
+}
+
+impl Desktop {
+    fn previews_enabled(&self, window: &Window) -> bool {
+        let gallery = &self.gallery;
+        window.is_visible()
+            && !gallery.previews.hidden
+            && !self.gallery_stale()
+            && self.gallery_enabled()
+            && (gallery.panel.is_some() || gallery.strip.is_some())
+    }
+
+    fn start_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.previews_enabled(window)
+            || self.gallery.mount.pending()
+            || !self.gallery.previews.owner.same(&self.gallery.mount)
+        {
+            return;
+        }
+        while let Some(job) = self.gallery.previews.queue.claim() {
+            let Some(path) = self
+                .inputs
+                .gallery_batch()
+                .items()
+                .get(job.row.slot)
+                .filter(|item| item.intent().can_play())
+                .and_then(|item| item.path())
+                .map(PathBuf::from)
+            else {
+                if self
+                    .gallery
+                    .previews
+                    .receive(&job, Err(Error::Open), window, cx)
+                {
+                    cx.notify();
+                }
+                continue;
+            };
+            let mount = self.gallery.mount.clone();
+            let known = self
+                .gallery
+                .previews
+                .tiles
+                .get(job.row.id)
+                .map(|tile| tile.revision);
+            let worker = cx
+                .background_executor()
+                .spawn(read(job.clone(), path, known));
+            cx.spawn_in(window, async move |weak, cx| {
+                let result = worker.await;
+                let _ = weak.update_in(cx, |view, window, cx| {
+                    if !view.previews_enabled(window)
+                        || !view.gallery.mount.same(&mount)
+                        || !mount.contains(job.index)
+                    {
+                        job.stop.cancel();
+                    }
+                    if view.gallery.previews.receive(&job, result, window, cx) {
+                        cx.notify();
+                    }
+                    // A cancelled job also releases one slot to the latest viewport.
+                    view.start_previews(window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn gallery_art(&self, row: Row, current: bool, width: f32, height: f32) -> Div {
+        let previews = &self.gallery.previews;
+        let frame = div()
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        if row.photo
+            && previews.owner.same(&self.gallery.mount)
+            && previews.queue.verified(row.id)
+            && let Some(tile) = previews.tiles.get(row.id)
+        {
+            return frame.child(
+                img(tile.image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        if row.photo
+            && previews.owner.same(&self.gallery.mount)
+            && previews.queue.failure(row.id).is_some()
+        {
+            return frame
+                .rounded(px(3.))
+                .bg(rgb(0x412629))
+                .text_color(rgb(0xffb5a7))
+                .child("!");
+        }
+        frame.child(
+            svg()
+                .data(if row.photo { PHOTO } else { MEDIA })
+                .size(px(height.min(22.)))
+                .text_color(rgb(if current { ACCENT } else { SECONDARY })),
+        )
+    }
+}

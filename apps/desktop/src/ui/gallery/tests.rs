@@ -17,6 +17,103 @@ fn directory() -> Rows {
 }
 
 #[test]
+fn offscreen_nodes_cannot_select_or_open_but_an_immediate_end_enter_is_valid() {
+    let mount = Mount::default();
+    let mut rows = directory();
+    let first = rows.at(0).unwrap();
+    let last = rows.at(397).unwrap();
+    let first_node = mount.option_node(0);
+    let hidden = mount.option_node(397);
+    mount.stage(0..12);
+    assert!(Pick::Select(first_node).accepts(&mount, &rows, 0, first));
+    assert!(!Pick::Select(first_node).opens());
+    assert!(Pick::Click(first_node).opens());
+    assert!(!Pick::Click(hidden).accepts(&mount, &rows, 397, last));
+    assert!(!Pick::Enter.accepts(&mount, &rows, 397, last));
+    assert_eq!(rows.navigate("end", 400.), Some(397));
+    assert!(Pick::Enter.accepts(&mount, &rows, 397, last));
+    assert!(Pick::Enter.opens());
+    let last_node = mount.option_node(397);
+    mount.stage(386..398);
+    assert_ne!(last_node, hidden);
+    assert!(!Pick::Click(hidden).accepts(&mount, &rows, 397, last));
+    assert!(!Pick::Click(first_node).accepts(&mount, &rows, 0, first));
+    assert!(!Pick::Select(first_node).accepts(&mount, &rows, 0, first));
+    assert!(!Pick::Enter.accepts(&mount, &rows, 0, first));
+    assert!(!Pick::Click(last_node).accepts(&mount, &rows, 397, first));
+    assert!(Pick::Select(last_node).accepts(&mount, &rows, 397, last));
+    assert_eq!(rows.target(), Some(0));
+}
+
+#[test]
+fn returning_to_the_same_occurrence_never_revives_a_retired_action() {
+    let rows = directory();
+    let mount = Mount::default();
+    let row = rows.at(2).unwrap();
+    let node = mount.option_node(2);
+    mount.stage(0..8);
+    let old = Pick::Select(node);
+    assert!(old.accepts(&mount, &rows, 2, row));
+    for first in [1, 2, 0] {
+        mount.stage(first..first + 8);
+        assert_eq!(mount.option_node(2), node);
+        assert!(old.accepts(&mount, &rows, 2, row));
+    }
+    mount.stage(390..398);
+    assert!(!old.accepts(&mount, &rows, 2, row));
+    let fresh = mount.option_node(2);
+    mount.stage(0..8);
+    assert!(!old.accepts(&mount, &rows, 2, row));
+    assert!(!Pick::Click(node).accepts(&mount, &rows, 2, row));
+    assert!(Pick::Select(fresh).accepts(&mount, &rows, 2, row));
+    let filtered = Mount::default();
+    assert_ne!(filtered.option_node(2), fresh);
+    filtered.stage(0..8);
+    assert!(!Pick::Click(fresh).accepts(&filtered, &rows, 2, row));
+}
+
+#[test]
+fn a_frame_only_delivers_its_final_layout_and_retired_rows_are_not_actionable() {
+    let list = Mount::default();
+    assert!(!list.contains(0));
+    assert!(list.stage(0..12));
+    let queued = list.clone();
+    assert!(queued.pending());
+    for first in 1..=386 {
+        assert!(!list.stage(first..first + 12));
+    }
+    assert!(!queued.contains(0));
+    assert!(queued.contains(397));
+    assert!(!queued.contains(398));
+    assert_eq!(queued.layout(), 386..398);
+    assert!(!queued.pending());
+    assert!(list.contains(397));
+    assert!(list.stage(0..0));
+    assert!(!list.contains(397));
+    let strip = Mount::default();
+    assert!(!queued.same(&strip));
+    assert!(strip.stage(173..184));
+    assert_eq!(queued.layout(), 0..0);
+    assert_eq!(strip.layout(), 173..184);
+}
+
+#[test]
+fn strip_wheel_tracks_small_steps_on_the_dominant_axis_and_resets_on_reversal() {
+    let mut wheel = Wheel::default();
+    assert_eq!(wheel.step(1., -16.), 0);
+    assert_eq!(wheel.step(-2., -20.), 1);
+    assert_eq!(wheel.step(-35., 7.), 0);
+    assert_eq!(wheel.step(36., 2.), -1);
+    assert_eq!(wheel.step(-10., 0.), 0);
+    assert_eq!(wheel.step(f32::NAN, -100.), 0);
+    assert_eq!(wheel.step(-26., 0.), 0);
+    assert_eq!(wheel.step(0., -10.), 0);
+    assert_eq!(wheel.step(0., -26.), 1);
+    assert_eq!(wheel.step(-f32::MAX, 0.), 11);
+    assert_eq!(wheel.step(0., -36.), 1);
+}
+
+#[test]
 fn compacting_at_131_keeps_the_same_item_and_inset_instead_of_jumping_to_262() {
     let mut list = directory();
     let y = 131. * 56. + 13.;
@@ -184,6 +281,25 @@ fn automatic_follow_can_cross_a_filtered_out_item_but_not_a_manual_selection() {
     assert!(!rows.follow(Some(3)));
     assert!(!rows.follow(Some(4)));
     assert_eq!(rows.selected().unwrap().slot, 22);
+}
+
+#[test]
+fn filmstrip_is_centered_on_a_stable_occurrence_and_never_materializes_the_directory() {
+    let mut rows = directory();
+    assert!(rows.has_photos);
+    assert_eq!(rows.strip_range(1920.), 0..11);
+    rows.select(199);
+    assert_eq!(rows.strip_range(1920.), 194..205);
+    assert_eq!(rows.strip_range(430.), 196..202);
+    assert!(rows.strip_range(90.).is_empty());
+    assert!(rows.strip_range(f32::INFINITY).is_empty());
+    rows.navigate("end", 100.);
+    assert_eq!(rows.strip_range(800.), 387..398);
+    rows.filter_to(Filter::Media, 0.);
+    assert!(!rows.has_photos);
+    rows.filter_to(Filter::Photos, 0.);
+    assert_eq!(rows.strip_range(800.), 188..199);
+    assert_eq!(rows.selected().unwrap().slot, 396);
 }
 
 #[test]

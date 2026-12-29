@@ -409,3 +409,49 @@ fn exhausted_revision_never_wraps_or_changes_the_record() {
         [1]
     );
 }
+
+#[test]
+fn diagnostics_cannot_create_migrate_or_write_records() {
+    let dir = TempDir::new().unwrap();
+    let profile = profile(&dir);
+    let root = profile.root().unwrap();
+    let path = root.join(FILE);
+    for open in [Database::open_current, Database::open_read_only] {
+        assert!(open(&profile).is_err());
+        assert!(!path.exists() && !root.join("library.writer").exists());
+    }
+    fs::File::create_new(root.join("library.writer")).unwrap();
+    let mut old = Connection::open(&path).unwrap();
+    schema::create(&mut old, profile.id()).unwrap();
+    drop(old);
+    let original = fs::read(&path).unwrap();
+    assert!(matches!(
+        Database::open_read_only(&profile),
+        Err(DbError::Unsupported)
+    ));
+    assert!(matches!(
+        Database::open_current(&profile),
+        Err(DbError::Unsupported)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    drop(Database::open(&profile).unwrap());
+    let before = fs::read(&path).unwrap();
+    let mut reader = Database::open_read_only(&profile).unwrap();
+    let row = change(Collection::Library, "active", None, b"one");
+    assert_eq!(
+        reader.commit(profile.session_id(), &[row]),
+        Err(DbError::ReadOnly)
+    );
+    assert_eq!(reader.revision(), Ok(0));
+    assert!(matches!(
+        Database::open_current(&profile),
+        Err(DbError::Busy)
+    ));
+    drop(reader);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let mut writer = Database::open_current(&profile).unwrap();
+    assert_eq!(writer.commit(profile.session_id(), &[row]), Ok(1));
+    drop(writer);
+    let reader = Database::open_read_only(&profile).unwrap();
+    assert_eq!(reader.revision(), Ok(1));
+}

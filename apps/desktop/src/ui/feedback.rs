@@ -1,192 +1,374 @@
-//! A window-local draft. Only the reviewed text crosses the save boundary.
+//! One local feedback window. Only an explicit reviewed command can write
+//! a text draft or export a snapshot. Connectivity is never observed here.
 mod export;
+mod flow;
+mod jobs;
+mod picture;
+mod pixels;
+mod render;
 
 use super::{
-    ACCENT, Desktop, HOVER, LINE, SECONDARY,
-    controls::command_button,
+    Desktop,
     input::{Purpose, SingleLine},
 };
-use export::SaveError;
+use crate::startup::Mode;
+use flow::{Command, Page, Storage};
 use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Role,
-    ScrollHandle, Window, div, prelude::*, px, rgb, rgba,
+    ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, Window, prelude::*, px,
 };
-use iris_app::{FeedbackError, FeedbackPreview, Phase};
+use iris_app::{
+    FeedbackError, FeedbackPreview, Phase,
+    diagnostics::{Diagnostics, LocalPreview},
+};
+use iris_base::rt::CancelToken;
+use iris_data::feedback::Draft;
+use picture::Picture;
 use std::sync::Arc;
 
-const PROMPT: &str = "仅导出以上文字到 iris-feedback.txt，不上传。";
-
-pub(super) struct Feedback {
-    field: Entity<SingleLine>,
-    prior: gpui::WeakFocusHandle,
-    owner: Option<iris_app::LoadId>,
-    back: FocusHandle,
-    next: FocusHandle,
-    review: Option<Review>,
+pub(super) fn diagnostics(mode: Mode) -> Diagnostics {
+    use iris_app::diagnostics::Scope;
+    Diagnostics::new(match mode {
+        Mode::Normal => Scope::Normal,
+        Mode::Safe => Scope::Safe,
+        #[cfg(feature = "devtools")]
+        Mode::Private | Mode::Probe => Scope::Private,
+    })
 }
 
-struct Review {
-    preview: Arc<FeedbackPreview>,
-    focus: FocusHandle,
-    scroll: ScrollHandle,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    mode: Mode,
+    profile: Option<(u64, u64)>,
+}
+
+struct Job {
+    token: CancelToken,
+    writing: bool,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
+pub(super) struct Feedback {
+    owner: Owner,
+    prior: gpui::WeakFocusHandle,
+    prior_load: Option<iris_app::LoadId>,
+    field: Entity<SingleLine>,
+    saved: Option<Draft>,
+    review: Option<Arc<FeedbackPreview>>,
+    picture: Option<Picture>,
+    pending_picture: bool,
+    enlarged: bool,
+    errors: Option<LocalPreview>,
+    inspected: Option<LocalPreview>,
+    counts: String,
+    page: Page,
     status: &'static str,
-    busy: bool,
+    work: Option<Job>,
+    scroll: ScrollHandle,
+    document: FocusHandle,
+    buttons: Vec<(Command, FocusHandle)>,
+}
+
+impl Feedback {
+    fn storage(&self) -> Storage {
+        if self.owner.profile.is_none() {
+            return Storage::Off;
+        }
+        match &self.saved {
+            Some(saved) if saved.text().is_some() => Storage::Written,
+            Some(_) => Storage::Empty,
+            None => Storage::Retry,
+        }
+    }
+
+    fn mount(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.document = cx.focus_handle();
+        self.scroll = ScrollHandle::new();
+        self.buttons = flow::choices(
+            self.page,
+            self.storage(),
+            self.picture.is_some(),
+            self.errors.is_some(),
+            self.inspected.is_some(),
+            self.work.is_some(),
+        )
+        .into_iter()
+        .map(|cmd| (cmd, cx.focus_handle()))
+        .collect();
+        let focus = self.primary(cx).clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn primary<'a>(&'a self, cx: &'a gpui::App) -> &'a FocusHandle {
+        if self.page == Page::Edit {
+            &self.field.read(cx).focus
+        } else {
+            &self.document
+        }
+    }
+
+    fn remove_picture(&mut self, window: &mut Window) {
+        if let Some(picture) = self.picture.take() {
+            let _ = window.drop_image(picture.image);
+        }
+        self.pending_picture = false;
+        self.enlarged = false;
+    }
+
+    fn edit(&mut self, window: &mut Window) {
+        self.review = None;
+        self.inspected = None;
+        self.counts.clear();
+        if self.pending_picture {
+            self.remove_picture(window);
+        }
+        self.page = Page::Edit;
+    }
+
+    fn prepare_review(&mut self, diagnostics: &Diagnostics, cx: &mut Context<Desktop>) {
+        let field = self.field.read(cx);
+        if field.draft.mark.is_some() || field.draft.error.is_some() {
+            return;
+        }
+        let mut report = match FeedbackPreview::new(&field.draft.text) {
+            Ok(report) => report,
+            Err(error) => {
+                self.status = match error {
+                    FeedbackError::Empty => "请先填写反馈内容。",
+                    FeedbackError::TooLong => "反馈最多 4,000 字。",
+                    FeedbackError::PrivateDetails => "请移除路径、网址、联系方式或凭据后再预览。",
+                };
+                return;
+            }
+        };
+        if let Some(ticket) = &self.errors
+            && (!diagnostics.current_local(ticket) || !report.include_errors(diagnostics))
+        {
+            self.errors = None;
+            self.status = "错误摘要已变化，请重新查看并选择。";
+            return;
+        }
+        self.review = Some(Arc::new(report));
+        self.page = Page::Review;
+    }
+
+    fn restore(&mut self, cx: &mut Context<Desktop>, window: &mut Window) {
+        let Some(body) = self.saved.as_ref().and_then(Draft::text) else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            let mut input = SingleLine::new(Purpose::Feedback, cx);
+            input.draft.edit(None, body, false, None);
+            input
+        });
+        if field.read(cx).draft.error.is_some() || FeedbackPreview::new(body).is_err() {
+            self.status = "无法恢复此草稿，当前文字未改变。";
+            return;
+        }
+        self.field = field;
+        self.remove_picture(window);
+        self.errors = None;
+        self.edit(window);
+        self.status = "已恢复文字。此前选择的截图与错误摘要均已移除。";
+    }
 }
 
 impl Desktop {
+    fn feedback_owner(&self) -> Owner {
+        let profile = self
+            .profile
+            .as_ref()
+            .filter(|_| self.mode == Mode::Normal)
+            .map(|profile| (profile.profile_id(), profile.session_id()));
+        Owner {
+            mode: self.mode,
+            profile,
+        }
+    }
+
     pub(super) fn begin_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let prior = window
-            .focused(cx)
-            .unwrap_or_else(|| self.help_focus.clone())
-            .downgrade();
-        let field = cx.new(|cx| SingleLine::new(Purpose::Feedback, cx));
-        window.focus(&field.read(cx).focus.clone(), cx);
-        self.feedback = Some(Feedback {
-            field,
-            prior,
-            owner: self.command_owner(),
-            back: cx.focus_handle(),
-            next: cx.focus_handle(),
+        self.photo.release(cx);
+        let mut dialog = Feedback {
+            owner: self.feedback_owner(),
+            prior: window
+                .focused(cx)
+                .unwrap_or_else(|| self.help_focus.clone())
+                .downgrade(),
+            prior_load: self.command_owner(),
+            field: cx.new(|cx| SingleLine::new(Purpose::Feedback, cx)),
+            saved: None,
             review: None,
-        });
-        cx.notify();
-    }
-
-    fn feedback_action(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.feedback.as_mut() else {
-            return;
+            picture: None,
+            pending_picture: false,
+            enlarged: false,
+            errors: None,
+            inspected: None,
+            counts: String::new(),
+            page: Page::Edit,
+            status: "",
+            work: None,
+            scroll: ScrollHandle::new(),
+            document: cx.focus_handle(),
+            buttons: Vec::new(),
         };
-        if self.player.phase() == Phase::Closed || dialog.review.as_ref().is_some_and(|r| r.busy) {
-            return;
+        if dialog.owner.profile.is_some() {
+            self.draft_job(&mut dialog, Command::Retry, window, cx);
         }
-        if let Some(review) = &mut dialog.review {
-            if forward {
-                review.busy = true;
-                review.status = "正在选择导出文件夹…";
-                let preview = review.preview.clone();
-                self.export_feedback(preview, window, cx);
-                cx.notify();
-                return;
-            }
-            dialog.review = None;
-            window.focus(&dialog.field.read(cx).focus.clone(), cx);
-        } else if forward {
-            let field = dialog.field.read(cx);
-            if field.draft.mark.is_some() {
-                return;
-            }
-            if field.draft.error.is_some() {
-                window.focus(&field.focus.clone(), cx);
-                return;
-            }
-            let preview = match FeedbackPreview::new(&field.draft.text) {
-                Ok(preview) => preview,
-                Err(error) => {
-                    window.focus(&field.focus.clone(), cx);
-                    dialog.field.update(cx, |field, cx| {
-                        field.draft.error = Some(match error {
-                            FeedbackError::Empty => "请先填写反馈内容",
-                            FeedbackError::TooLong => "反馈最多 4,000 字",
-                            FeedbackError::PrivateDetails => {
-                                "请移除路径、网址、联系方式或凭据后再预览"
-                            }
-                        });
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            dialog.review = Some(Review {
-                preview: Arc::new(preview),
-                focus,
-                scroll: ScrollHandle::new(),
-                status: PROMPT,
-                busy: false,
-            });
-        } else {
-            let prior = dialog.prior.upgrade();
-            let owner = dialog.owner;
-            self.feedback = None;
-            let prior = prior.filter(|_| owner == self.command_owner());
-            window.focus(prior.as_ref().unwrap_or(&self.help_focus), cx);
-            cx.notify();
-            return;
-        }
-        // A retained preview action must never become a save action.
-        dialog.back = cx.focus_handle();
-        dialog.next = cx.focus_handle();
-        cx.notify();
+        dialog.mount(window, cx);
+        self.feedback = Some(dialog);
     }
 
-    fn pending_review(&mut self, preview: &Arc<FeedbackPreview>) -> Option<&mut Review> {
-        if self.player.phase() == Phase::Closed {
-            return None;
-        }
-        self.feedback
-            .as_mut()?
-            .review
-            .as_mut()
-            .filter(|r| r.busy && Arc::ptr_eq(&r.preview, preview))
-    }
-
-    fn export_feedback(
-        &self,
-        preview: Arc<FeedbackPreview>,
+    fn close_feedback(
+        &mut self,
+        mut dialog: Feedback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("导出到此文件夹".into()),
+        dialog.work = None;
+        dialog.remove_picture(window);
+        let prior = dialog.prior.upgrade().filter(|_| {
+            dialog.prior_load == self.command_owner() && dialog.owner == self.feedback_owner()
         });
-        cx.spawn_in(window, async move |view, cx| {
-            let status = match picked.await {
-                Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    if !view
-                        .update(cx, |view, cx| {
-                            let Some(review) = view.pending_review(&preview) else {
-                                return false;
-                            };
-                            review.status = "正在导出…";
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(false)
-                    {
-                        return;
-                    }
-                    let body = preview.clone();
-                    match cx
-                        .background_executor()
-                        .spawn(async move { export::save(&paths[0], &body) })
-                        .await
-                    {
-                        Ok(()) => "已在所选文件夹中新建 iris-feedback.txt，未上传。",
-                        Err(SaveError::Exists) => "iris-feedback.txt 已存在，请选择其他文件夹。",
-                        Err(SaveError::Unavailable) => "无法保存，请选择可写的本地文件夹。",
-                    }
+        window.focus(prior.as_ref().unwrap_or(&self.help_focus), cx);
+        cx.notify();
+    }
+
+    fn feedback_action(
+        &mut self,
+        origin: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Command::*;
+        let Some(dialog) = self.feedback.as_ref() else {
+            return;
+        };
+        let Some(&(command, _)) = dialog.buttons.iter().find(|(_, focus)| focus == origin) else {
+            return;
+        };
+        if self.player.phase() == Phase::Closed
+            || (dialog.owner == self.feedback_owner()
+                && dialog.page == Page::Edit
+                && dialog.field.read(cx).draft.mark.is_some())
+        {
+            return;
+        }
+        let Some(mut dialog) = self.feedback.take() else {
+            return;
+        };
+        if dialog.owner != self.feedback_owner() || (command == Back && dialog.page == Page::Edit) {
+            self.close_feedback(dialog, window, cx);
+            return;
+        }
+        dialog.status = "";
+        match command {
+            Back => dialog.edit(window),
+            Help => dialog.page = Page::Help,
+            Source | Release | Security | Plugins => {
+                if let Some(url) = command.url() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+                    dialog.status = "已复制网址，未访问网站。";
                 }
-                Ok(Ok(None)) => PROMPT,
-                _ => "无法选择导出文件夹，请重试。",
-            };
-            let _ = view.update(cx, |view, cx| {
-                if let Some(review) = view.pending_review(&preview) {
-                    review.busy = false;
-                    review.status = status;
-                    cx.notify();
+            }
+            Cancel => {
+                let writing = dialog.work.take().is_some_and(|job| job.writing);
+                dialog.status = if writing {
+                    "已请求停止写入，请重新读取草稿以核对结果。"
+                } else if dialog.page == Page::Review {
+                    "已请求取消导出，请核对所选文件夹。"
+                } else {
+                    "已取消。"
+                };
+                if writing {
+                    dialog.saved = None;
+                    dialog.edit(window);
                 }
-            });
-        })
-        .detach();
+            }
+            Retry | Save | Replace | Delete => self.draft_job(&mut dialog, command, window, cx),
+            ShowDraft => dialog.page = Page::Draft,
+            Restore => dialog.restore(cx, window),
+            Pick => self.pick_picture(&mut dialog, window, cx),
+            Inspect => {
+                dialog.enlarged = false;
+                dialog.page = Page::Picture;
+            }
+            Remove => {
+                dialog.remove_picture(window);
+                dialog.status = "截图已移除。";
+            }
+            Zoom => dialog.enlarged = !dialog.enlarged,
+            Keep => {
+                dialog.pending_picture = false;
+                dialog.edit(window);
+            }
+            InspectErrors => {
+                let mut body = String::new();
+                dialog.inspected = self
+                    .diagnostics
+                    .preview_local(|counts| body.push_str(counts));
+                dialog.counts = body;
+                dialog.page = Page::Errors;
+            }
+            IncludeErrors => {
+                dialog.errors = dialog
+                    .inspected
+                    .take()
+                    .filter(|p| self.diagnostics.current_local(p));
+                if dialog.errors.is_none() {
+                    dialog.status = "错误摘要已变化，请重新查看。";
+                }
+                dialog.edit(window);
+            }
+            DetachErrors => {
+                dialog.errors = None;
+                dialog.status = "已移除错误摘要。";
+            }
+            ClearErrors => {
+                dialog.status = if dialog
+                    .inspected
+                    .as_ref()
+                    .is_some_and(|p| self.diagnostics.current_local(p))
+                {
+                    self.diagnostics.clear_local();
+                    "已清空本窗口的本机错误计数。"
+                } else {
+                    "错误摘要已变化，未清空。请重新查看。"
+                };
+                dialog.errors = None;
+                dialog.edit(window);
+            }
+            Review => dialog.prepare_review(&self.diagnostics, cx),
+            Copy | Export => {
+                if dialog
+                    .review
+                    .as_ref()
+                    .is_none_or(|r| !r.current(&self.diagnostics))
+                {
+                    dialog.edit(window);
+                    dialog.errors = None;
+                    dialog.status = "错误摘要已失效，请重新预览。";
+                } else if command == Copy {
+                    if let Some(report) = &dialog.review {
+                        cx.write_to_clipboard(ClipboardItem::new_string(report.text().to_owned()));
+                        dialog.status = "已复制预览中的文字。";
+                    }
+                } else {
+                    self.export_feedback(&mut dialog, window, cx);
+                }
+            }
+        }
+        dialog.mount(window, cx);
+        self.feedback = Some(dialog);
     }
 
     pub(super) fn feedback_key(
@@ -195,157 +377,85 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(dialog) = &self.feedback else { return };
-        let field = dialog.field.read(cx);
-        let review = dialog.review.as_ref();
-        if review.is_none() && field.draft.mark.is_some() {
+        let Some(dialog) = &self.feedback else {
+            return;
+        };
+        if dialog.owner != self.feedback_owner() {
+            if let Some(dialog) = self.feedback.take() {
+                self.close_feedback(dialog, window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
-        let primary = review.map_or(&field.focus, |r| &r.focus);
+        if dialog.page == Page::Edit && dialog.field.read(cx).draft.mark.is_some() {
+            return;
+        }
         let key = &event.keystroke;
-        match key.key.as_str() {
-            "tab" => {
-                let handles = [primary, &dialog.back, &dialog.next];
-                let index = handles
+        let modifiers = key.modifiers;
+        let primary = dialog.primary(cx);
+        let current = primary.is_focused(window);
+        let plain = !modifiers.alt && !modifiers.platform && !modifiers.control;
+        let action = match key.key.as_str() {
+            "tab" | "f6" if plain => {
+                let at = dialog
+                    .buttons
                     .iter()
-                    .position(|h| h.is_focused(window))
-                    .unwrap_or(0);
-                let next = (index + if key.modifiers.shift { 2 } else { 1 }) % handles.len();
-                window.focus(&handles[next].clone(), cx);
+                    .position(|(_, focus)| focus.is_focused(window))
+                    .map_or(0, |index| index + 1);
+                let next = flow::next(
+                    at,
+                    dialog.buttons.len() + 1,
+                    modifiers.shift,
+                    key.key == "f6",
+                );
+                let target = if next == 0 {
+                    primary
+                } else {
+                    &dialog.buttons[next - 1].1
+                };
+                window.focus(&target.clone(), cx);
+                None
             }
-            "escape" if !event.is_held => self.feedback_action(false, window, cx),
-            "enter" if review.is_none() && field.focus.is_focused(window) && !event.is_held => {
-                self.feedback_action(true, window, cx)
+            "escape" if plain && !event.is_held => Some(if dialog.work.is_some() {
+                Command::Cancel
+            } else {
+                Command::Back
+            }),
+            "enter" if current && plain && !event.is_held && dialog.page == Page::Edit => {
+                Some(Command::Review)
             }
-            _ => {
-                let Some(review) = review else { return };
-                let mut offset = review.scroll.offset();
-                match key.key.as_str() {
-                    "up" => offset.y += px(20.),
-                    "down" => offset.y -= px(20.),
-                    "pageup" => offset.y += px(80.),
-                    "pagedown" => offset.y -= px(80.),
-                    "home" => offset.y = px(0.),
-                    "end" => offset.y = -review.scroll.max_offset().y,
-                    "c" if key.modifiers.platform || key.modifiers.control => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            review.preview.text().to_owned(),
-                        ));
-                    }
+            "c" if current
+                && (modifiers.platform || modifiers.control)
+                && dialog.page == Page::Review =>
+            {
+                Some(Command::Copy)
+            }
+            name if current && plain && dialog.page != Page::Edit => {
+                let mut offset = dialog.scroll.offset();
+                match name {
+                    "up" => offset.y += px(32.),
+                    "down" => offset.y -= px(32.),
+                    "left" => offset.x += px(32.),
+                    "right" => offset.x -= px(32.),
+                    "pageup" => offset.y += px(112.),
+                    "pagedown" => offset.y -= px(112.),
+                    "home" => offset = Default::default(),
+                    "end" => offset.y = -dialog.scroll.max_offset().y,
                     _ => return,
                 }
-                review.scroll.set_offset(offset);
+                dialog.scroll.set_offset(offset);
                 cx.notify();
+                None
             }
+            _ => return,
+        };
+        if let Some(cmd) = action
+            && let Some((_, origin)) = dialog.buttons.iter().find(|(item, _)| *item == cmd)
+        {
+            self.feedback_action(&origin.clone(), window, cx);
         }
         window.prevent_default();
         cx.stop_propagation();
-    }
-
-    pub(super) fn feedback_overlay(
-        &self,
-        dialog: &Feedback,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let review = dialog.review.as_ref();
-        let busy = review.is_some_and(|r| r.busy);
-        let button = |forward: bool| {
-            let (id, label, focus) = match (review.is_some(), forward) {
-                (false, false) => ("feedback-cancel", "取消", &dialog.back),
-                (false, true) => ("feedback-preview", "预览", &dialog.next),
-                (true, false) => ("feedback-edit", "返回修改", &dialog.back),
-                (true, true) => ("feedback-export", "选择文件夹并导出", &dialog.next),
-            };
-            let step = dialog.next.clone();
-            command_button(id, label, focus, cx, move |view, window, cx| {
-                if view.feedback.as_ref().is_some_and(|d| d.next == step) {
-                    view.feedback_action(forward, window, cx);
-                }
-            })
-            .border_1()
-            .border_color(rgb(LINE))
-            .px(px(12.))
-            .py(px(5.))
-            .when(forward, |v| v.bg(rgb(ACCENT)).text_color(rgb(0x121212)))
-            .when(busy, |v| {
-                v.opacity(0.55)
-                    .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-            })
-            .when(!busy, |v| {
-                v.cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(0xffffff)))
-            })
-            .focus_visible(|v| v.border_color(rgb(0xffffff)))
-            .child(label)
-        };
-        let (title, content) = if let Some(review) = review {
-            let text = review.preview.text().to_owned();
-            let body = div()
-                .id("feedback-body")
-                .track_focus(&review.focus)
-                .role(Role::Document)
-                .accessibility_id("feedback-body")
-                .aria_label("导出内容")
-                .aria_value(text.clone())
-                .track_scroll(&review.scroll)
-                .overflow_y_scroll()
-                .h(px(100.))
-                .p(px(6.))
-                .bg(rgb(0x101113))
-                .border_1()
-                .border_color(rgb(LINE))
-                .focus_visible(|s| s.border_color(rgb(ACCENT)))
-                .child(text);
-            let status = div()
-                .id("feedback-status")
-                .role(Role::Status)
-                .aria_label(review.status)
-                .text_color(rgb(SECONDARY))
-                .child(review.status);
-            ("反馈预览", div().child(body).child(status))
-        } else {
-            let help = div()
-                .text_size(px(12.))
-                .text_color(rgb(SECONDARY))
-                .child("发行说明见 GitHub 的 Alpenl/iris → Releases。")
-                .child("安全问题请通过 Security → Report a vulnerability 私密报告。");
-            let editor = div()
-                .child("无需登录。仅在本窗编辑，关闭即丢弃，不会自动发送。")
-                .child(dialog.field.clone())
-                .child(help);
-            ("帮助与反馈", editor)
-        };
-        let actions = div()
-            .flex()
-            .justify_end()
-            .gap(px(8.))
-            .child(button(false))
-            .child(button(true));
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .occlude()
-            .bg(rgba(0x00000066))
-            .child(
-                div()
-                    .id(("feedback", dialog.field.entity_id()))
-                    .role(Role::Dialog)
-                    .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-                    .aria_label(title)
-                    .w(px(406.))
-                    .flex()
-                    .flex_col()
-                    .p(px(16.))
-                    .gap(px(10.))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x191a1d))
-                    .child(title)
-                    .child(content.flex().flex_col().gap(px(8.)))
-                    .child(actions),
-            )
     }
 }

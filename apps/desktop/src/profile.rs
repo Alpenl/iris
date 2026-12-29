@@ -4,8 +4,11 @@
 use async_channel::{Receiver, Sender, TrySendError};
 use futures::channel::oneshot;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
+#[cfg(any(test, feature = "devtools"))]
+use iris_data::config::{Change as Preference, Preferences, Revision};
 use iris_data::{
     Profile, ProfileMode,
+    config::Config,
     db::{Database, DbError},
 };
 use std::{io, path::PathBuf, thread::JoinHandle};
@@ -14,7 +17,9 @@ use std::{io, path::PathBuf, thread::JoinHandle};
 mod tests;
 
 const CAPACITY: usize = 16;
-type Job = Box<dyn FnOnce(&mut Database<'_>) + Send>;
+type Job = Box<dyn FnOnce(&mut Database<'_>, Option<&mut Config<'_>>) + Send>;
+#[cfg(any(test, feature = "devtools"))]
+type PreferenceEdit = io::Result<(Revision, Preferences)>;
 type Reply<T> = Result<T, SubmitError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +79,25 @@ impl ProfileClient {
         &self,
         task: impl FnOnce(&mut Database<'_>) -> T + Send + 'static,
     ) -> Reply<Pending<T>> {
-        let (job, pending) = Self::job(task);
+        self.admit(Self::job(move |db, _| task(db)))
+    }
+
+    /// Windows hold only a revision and an owned snapshot. Edits and the
+    /// last window's layout share the same Config and field history.
+    #[cfg(any(test, feature = "devtools"))]
+    pub(crate) fn edit_preferences(
+        &self,
+        base: Revision,
+        changes: Vec<Preference>,
+    ) -> Reply<Pending<PreferenceEdit>> {
+        self.admit(Self::job(move |_, config| {
+            let config = config.ok_or(io::ErrorKind::PermissionDenied)?;
+            let revision = config.commit(base, &changes)?;
+            Ok((revision, config.preferences().clone()))
+        }))
+    }
+
+    fn admit<T>(&self, (job, pending): (Job, Pending<T>)) -> Reply<Pending<T>> {
         self.sender.try_send(job).map_err(|error| match error {
             TrySendError::Full(_) => SubmitError::Busy,
             TrySendError::Closed(_) => SubmitError::Closed,
@@ -88,7 +111,7 @@ impl ProfileClient {
         &self,
         task: impl FnOnce(&mut Database<'_>) -> T + Send + 'static,
     ) -> Reply<Pending<T>> {
-        let (job, pending) = Self::job(task);
+        let (job, pending) = Self::job(move |db, _| task(db));
         self.sender
             .send(job)
             .await
@@ -97,12 +120,12 @@ impl ProfileClient {
     }
 
     fn job<T: Send + 'static>(
-        task: impl FnOnce(&mut Database<'_>) -> T + Send + 'static,
+        task: impl FnOnce(&mut Database<'_>, Option<&mut Config<'_>>) -> T + Send + 'static,
     ) -> (Job, Pending<T>) {
         let (reply, pending) = oneshot::channel();
-        let job: Job = Box::new(move |database| {
+        let job: Job = Box::new(move |database, config| {
             if !reply.is_canceled() {
-                let result = task(database);
+                let result = task(database, config);
                 let _ = reply.send(result);
             }
         });
@@ -135,9 +158,53 @@ impl Drop for Service {
 
 /// The launcher supplies work that must retain a borrow of this exact
 /// profile until the writer exits. Only its owned snapshot crosses threads.
-pub(crate) type Finish<'p> = Box<dyn FnOnce() -> io::Result<()> + 'p>;
-type Prepare<T> = for<'p> fn(&'p Profile) -> (T, Option<Finish<'p>>);
+pub(crate) type Finish<'p> = Box<dyn FnOnce(Option<&mut Config<'p>>) -> io::Result<()> + 'p>;
+type Prepare<T> = for<'p> fn(&'p Profile, Option<&Config<'p>>) -> (T, Option<Finish<'p>>);
 type Ready<T> = (u64, u64, T);
+
+pub(crate) enum Location {
+    Temporary(PathBuf),
+    #[cfg(feature = "devtools")]
+    Reopen {
+        parent: PathBuf,
+        id: u64,
+        inspect: bool,
+    },
+}
+
+impl From<PathBuf> for Location {
+    fn from(parent: PathBuf) -> Self {
+        Self::Temporary(parent)
+    }
+}
+
+impl Location {
+    fn profile(&self) -> io::Result<Profile> {
+        let parent = match self {
+            Self::Temporary(parent) => parent,
+            #[cfg(feature = "devtools")]
+            Self::Reopen { parent, .. } => parent,
+        };
+        Profile::open(parent, ProfileMode::Normal)
+    }
+
+    fn database<'p>(&self, profile: &'p Profile) -> Result<Database<'p>, DbError> {
+        match self {
+            Self::Temporary(_) => Database::open(profile),
+            #[cfg(feature = "devtools")]
+            Self::Reopen { id, inspect, .. } => {
+                if *id != profile.id() {
+                    return Err(DbError::Stale);
+                }
+                if *inspect {
+                    Database::open_read_only(profile)
+                } else {
+                    Database::open_current(profile)
+                }
+            }
+        }
+    }
+}
 
 pub(crate) struct ProfileWorker {
     service: Service,
@@ -148,20 +215,21 @@ pub(crate) struct ProfileWorker {
 impl ProfileWorker {
     #[cfg(test)]
     pub(crate) async fn start(parent: PathBuf, mode: ProfileMode) -> Reply<Self> {
-        let (worker, ()) = Self::start_with(parent, mode, |_| ((), None)).await?;
+        let (worker, ()) = Self::start_with(parent, mode, |_, _| ((), None)).await?;
         Ok(worker)
     }
 
     /// The parent is chosen by the launcher. No home directory or legacy
     /// settings are discovered here. Denied modes touch neither files nor rt.
     pub(crate) async fn start_with<T: Send + 'static>(
-        parent: PathBuf,
+        parent: impl Into<Location>,
         mode: ProfileMode,
         prepare: Prepare<T>,
     ) -> Reply<(Self, T)> {
         if mode != ProfileMode::Normal {
             return Err(SubmitError::Disabled);
         }
+        let parent = parent.into();
         let (sender, receiver) = async_channel::bounded(CAPACITY);
         let (notify, ready) = oneshot::channel();
         let abort = CancelToken::new();
@@ -226,7 +294,7 @@ impl Drop for Inbox {
 }
 
 fn serve<T>(
-    parent: PathBuf,
+    parent: Location,
     inbox: Inbox,
     abort: CancelToken,
     prepare: Prepare<T>,
@@ -235,15 +303,25 @@ fn serve<T>(
     if abort.is_cancelled() {
         return Err(SubmitError::Closed);
     }
-    let profile = Profile::open(&parent, ProfileMode::Normal)?;
+    let profile = parent.profile()?;
     if abort.is_cancelled() {
         return Err(SubmitError::Closed);
     }
-    let mut db = Database::open(&profile)?;
+    let mut db = parent.database(&profile)?;
     if abort.is_cancelled() {
         return Err(SubmitError::Closed);
     }
-    let (state, finish) = prepare(&profile);
+    let mut config = Config::open(&profile).ok();
+    let (state, finish) = prepare(&profile, config.as_ref());
+    // An inspector receives the snapshot only. Its clients have no edit
+    // handle, and even the shutdown callback cannot publish device state.
+    #[cfg(feature = "devtools")]
+    let finish = if matches!(parent, Location::Reopen { inspect: true, .. }) {
+        config = None;
+        None
+    } else {
+        finish
+    };
     let ready = (db.profile_id(), db.session_id(), state);
     startup
         .take()
@@ -254,12 +332,12 @@ fn serve<T>(
         if abort.is_cancelled() {
             return Ok(());
         }
-        job(&mut db);
+        job(&mut db, config.as_mut());
     }
     if !abort.is_cancelled()
         && let Some(finish) = finish
     {
-        finish()?;
+        finish(config.as_mut())?;
     }
     Ok(())
 }

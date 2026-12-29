@@ -1,0 +1,347 @@
+"""Read-only release checks for the public seek and event examples, offline."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = Path("tests/fixtures/sdk")
+API = Path("crates/iris-api")
+SDK = Path("crates/iris-plugin-sdk")
+EXAMPLE = Path("examples/plugins/notebook")
+CURRENT = "0.0.9"
+LEGACY = "0.0.3"
+FROZEN = "b0319076f31378304868380620feeb41e5c6814fe3b088624675e0c4797f66fa"
+# Only these released methods are included in this reference. New public
+# methods and experiments are not promoted by discovery or a glob.
+COMMANDS = ("seek_absolute", "seek_relative", "seek_percent")
+SOURCES = (
+    "Cargo.lock", API / "Cargo.toml", SDK / "Cargo.toml", SDK / "tests/fixtures/rust/Cargo.lock",
+    SDK / "README.md", API / "src/lib.rs", API / "src/v2/wire.rs", API / "src/v2/mod.rs",
+    SDK / "src/client.rs", SDK / "src/ui.rs", SDK / "src/window.rs", SDK / "src/ops.rs",
+    SDK / "src/lib.rs", EXAMPLE / "plugin.json", EXAMPLE / "Cargo.toml", EXAMPLE / "src/lib.rs",
+    "examples/plugins/shared/playback.rs", "docs/PLUGINS.md", "docs/PLUGIN_PLAYBACK.md",
+    "docs/PLUGIN_API_0_0_1_MIGRATION.md",
+)
+
+
+class Drift(ValueError):
+    def __init__(self, path, field, message, line=None):
+        super().__init__(message)
+        self.issue = {"file": str(path), "field": field, "reason": message, "code": "IRIS-PLUGIN-003"}
+        if line is not None:
+            self.issue["line"] = line
+
+
+def require(test, path, field, reason):
+    if not test:
+        raise Drift(path, field, reason)
+
+
+def read(root: Path, path, *, size_limit=None) -> bytes:
+    current = root
+    for part in Path(path).parts:
+        current = current / part
+        require(not current.is_symlink(), path, "path", "linked reference input")
+    require(current.is_file(), path, "path", "missing reference input")
+    if size_limit is None:
+        return current.read_bytes()
+    with current.open("rb") as file:
+        data = file.read(size_limit + 1)
+    require(len(data) <= size_limit, path, "generated", "unexpectedly large reference input")
+    return data
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def between(source, path, start, end):
+    text = source[Path(path)]
+    index = text.find(start)
+    stop = text.find(end, index + len(start))
+    require(index >= 0 and stop > index, path, start, "missing public source or review boundary")
+    return text[index:stop]
+
+
+def check_versions(source):
+    for path in ("Cargo.lock", SDK / "tests/fixtures/rust/Cargo.lock"):
+        packages = tomllib.loads(source[Path(path)])["package"]
+        for name in ("iris-api", "iris-plugin-sdk"):
+            locked = [pkg for pkg in packages if pkg["name"] == name]
+            require(len(locked) == 1 and locked[0]["version"] == CURRENT and "source" not in locked[0],
+                    path, name, "expected one matching local package in the release lock")
+    for crate in (API, SDK):
+        path = crate / "Cargo.toml"
+        pkg = tomllib.loads(source[path])["package"]
+        require((pkg["name"], pkg["version"]) == (crate.name, CURRENT),
+                path, "package.version", "wrong release package for this snapshot")
+    sdk = tomllib.loads(source[SDK / "Cargo.toml"])["dependencies"]
+    require(sdk["iris-api"] == {"path": "../iris-api", "version": CURRENT},
+            SDK / "Cargo.toml", "iris-api", "SDK lost its reviewed API dependency")
+    for name, dep in sdk.items():
+        if isinstance(dep, dict) and name != "iris-api":
+            require("path" not in dep and not dep.get("package", name).startswith("iris-"),
+                    SDK / "Cargo.toml", "dependencies", "unexpected internal SDK dependency")
+    manifest = tomllib.loads(source[EXAMPLE / "Cargo.toml"])
+    require(manifest["dependencies"] == {"iris-plugin-sdk": {"path": "../../../crates/iris-plugin-sdk"}},
+            EXAMPLE / "Cargo.toml", "dependencies", "example must use the public SDK only")
+    for path, token in (
+        (API / "src/lib.rs", f'pub const PLUGIN_API_VERSION: &str = "{CURRENT}";'),
+        (API / "src/lib.rs", "pub const PROTOCOL_VERSION: u32 = 2;"),
+        (API / "src/v2/mod.rs", "pub const ABI_VERSION: u32 = 2;"),
+        (SDK / "src/lib.rs", "pub use iris_api as api;"),
+        (SDK / "README.md", 'init.supports("0.1.0", Capability::ReadState)'),
+        (SDK / "README.md", 'iris-plugin-sdk = "=0.0.3"'),
+        (Path("docs/PLUGINS.md"), 'iris-plugin-sdk = "=0.0.9"'),
+        (Path("docs/PLUGINS.md"), "步长按秒计算"),
+        (Path("docs/PLUGIN_PLAYBACK.md"), "宿主等播放器确认落点后再发送该事件"),
+        (Path("docs/PLUGIN_API_0_0_1_MIGRATION.md"), 'iris-plugin-sdk = "=0.0.3"'),
+    ):
+        require(token in source[path], path, token, "release documentation or API declaration drift")
+
+
+def methods(source):
+    """Project the three simple release wrappers. Fail shut on any different form."""
+    path = SDK / "src/ui.rs"
+    ui = source[path].partition("pub mod playback {")[2]
+    wire_path = API / "src/v2/wire.rs"
+    wire = source[wire_path].partition('pub enum HostCommand {')[2]
+    require('#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]'
+            in source[wire_path], wire_path, "HostCommand", "command serialization changed")
+    result = []
+    for name in COMMANDS:
+        declaration = list(re.finditer(
+            rf"pub fn {name}\((\w+): f64\) -> HostCommand\s*\{{\s*HostCommand::(\w+)\s*"
+            r"\{\s*(\w+)\s*\}\s*\}", ui))
+        require(len(declaration) == 1, path, name, "missing wrapper or change to argument transformation")
+        previous = ui[:declaration[0].start()].rstrip().splitlines()
+        require(not previous or not previous[-1].strip().startswith("#["), path, name,
+                "new method attribute requires review of gating, deprecation and migration")
+        field, variant, argument = declaration[0].groups()
+        require(field == argument and variant == "".join(s.title() for s in name.split("_")),
+                path, name, "binding changed the command or payload")
+        require(re.search(rf"\b{variant}\s*\{{\s*{field}: f64,\s*\}}", wire),
+                wire_path, name, "wire field no longer matches the SDK")
+        result.append((name, field))
+    return result
+
+
+def review_inputs(source, replay):
+    """Fingerprint scoped implementation witnesses, not unrelated UI source.
+    A changed witness requests review even if the Rust signature still compiles.
+    """
+    wire = API / "src/v2/wire.rs"
+    ops = SDK / "src/ops.rs"
+    fragments = [
+        ("settled", wire, '/// Opt-in (`subscribe_events: ["seeked"]', "/// Opt-in ("),
+        ("optional_method", SDK / "src/client.rs", "pub fn supports(", "/// Convenience wrappers"),
+        ("unknown_event", SDK / "src/lib.rs", "pub fn is_unknown_event", "/// Static wire"),
+        ("target", SDK / "src/window.rs", "pub fn route<R>(", "/// Temporarily detach"),
+        ("cancel", ops, "pub fn cancel(", "/// Cancel every in-flight"),
+        ("revocation", ops, "/// Clear all entries WITHOUT", "pub fn state_read("),
+        ("example_position", "examples/plugins/shared/playback.rs", "pub fn position(", "pub fn timestamp("),
+        ("example_seek", EXAMPLE / "src/lib.rs", "fn seeked_event_updates_saved_note_timestamp_while_paused()", "\n    }\n"),
+    ]
+    evidence = {}
+    for label, path, start, end in fragments:
+        fragment = between(source, path, start, end)
+        evidence[label] = digest(" ".join(fragment.split()).encode())
+    # Restrict the witness to each selected match arm. Adding an unrelated
+    # command in the same impl must not invalidate old release examples.
+    authorized = between(source, wire, "pub fn authorized(", "Self::ShowToast")
+    for method, field in methods(source):
+        variant = "".join(word.title() for word in method.split("_"))
+        arm = authorized.partition(f"Self::{variant} {{ .. }}")[2].partition("=>")[2].partition(",")[0]
+        require(arm.strip(), wire, method, "missing grant check")
+        evidence[method] = digest(f"{field}:f64 {' '.join(arm.split())}".encode())
+    evidence["behavior"] = digest(replay)
+    evidence["notebook_manifest"] = digest(source[EXAMPLE / "plugin.json"].encode())
+    return "".join(f"{value}  {name}\n" for name, value in sorted(evidence.items())).encode()
+
+
+def pretty(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def page(version, english, plugin, functions):
+    old = version == LEGACY
+    other = CURRENT if old else LEGACY
+    lang = "en" if english else "zh-Hans"
+    title = "Playback reference" if english else "播放定位参考"
+    links = [
+        "[English](en.md)", "[简体中文](zh-Hans.md)",
+        f"[{other}](../{other}/{lang}.md)", "[plugin.json](plugin.json)",
+    ]
+    lines = [f"# Iris {title} · {version}", "", " · ".join(links), "",
+             f"{plugin['id']} · {plugin['version']} · API {plugin['api_version']} · ABI {plugin['abi']}", ""]
+    if old:
+        lines += [
+            "This is the original watch-stats manifest from Iris v0.0.43. Keep its declared minimum."
+            if english else "这是 Iris v0.0.43 的 watch-stats 原始清单。兼容检查保留它声明的最低版本。",
+            "",
+            "The Rust SDK for this historical release was 0.0.3. The manifest alone cannot verify the original binary."
+            if english else "原版 Rust SDK 为 0.0.3。此处保留清单，原始二进制的运行行为仍需另验。",
+        ]
+    else:
+        lines += [
+            "Use the locked iris-plugin-sdk 0.0.9. The examples cover the following public methods only."
+            if english else "使用锁定的 iris-plugin-sdk 0.0.9。本页只覆盖下列公开方法。",
+            "", "[Rust](bindings.rs) · [TypeScript](bindings.d.ts) · [JSON](commands.json) · [Replay](../replay.rs)", "",
+        ]
+        for name, field in functions:
+            lines.append(f"- iris_plugin_sdk::ui::playback::{name}({field}: f64)")
+        lines += [
+            "",
+            "Absolute and relative positions use seconds. The percentage command uses percent. All three require control_playback."
+            if english else "绝对定位和相对定位以秒计，百分比定位使用百分数。三者都需要 control_playback。",
+            "",
+            "A request for 120 seconds does not confirm arrival. Subscribe to seeked. The [settled event](settled.json) reports 119.75 seconds for window 2. Preserve its generation and leave window 1 unchanged."
+            if english else "请求定位到 120 秒后，订阅 seeked 并等待确认。[落点事件](settled.json)给出窗口 2 的实际位置 119.75 秒。保留事件代次，不改变窗口 1。",
+            "",
+            "Probe optional operations with Init::supports. Ignore an [unknown event](optional.json). An unknown required permission prevents loading."
+            if english else "先用 Init::supports 探测可选操作。遇到[未知事件](optional.json)可以忽略。声明未知必需权限时拒绝加载。",
+            "",
+            "For SDK tasks, PendingOps::cancel closes a live handle once. After revocation use clear_revoked without another close."
+            if english else "对于 SDK 异步任务，PendingOps::cancel 关闭活跃句柄一次。已撤销的句柄使用 clear_revoked 清理，不再关闭。",
+        ]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def inputs(root):
+    source = {Path(p): read(root, p).decode("utf-8") for p in SOURCES}
+    check_versions(source)
+    functions = methods(source)
+    fixtures = root / FIXTURES
+    frozen = read(fixtures, f"{LEGACY}/plugin.json")
+    require(digest(frozen) == FROZEN, f"{LEGACY}/plugin.json", "sha256", "v0.0.43 original changed")
+    replay = read(fixtures, "replay.rs")
+    current = source[EXAMPLE / "plugin.json"].encode()
+    for raw, version in [(frozen, LEGACY), (current, CURRENT)]:
+        manifest = json.loads(raw)
+        require(manifest["api_version"] == version, f"{version}/plugin.json", "api_version",
+                "unexpected change to the minimum interface")
+        for field, value in [("subscribe_events", "seeked"), ("permissions", "control_playback")]:
+            require(value in manifest[field], f"{version}/plugin.json", field, "example cannot use the seek sample")
+    return source, functions, replay, frozen, current
+
+
+def generate(root: Path) -> dict[str, bytes]:
+    source, functions, replay, frozen, current = inputs(root)
+    evidence = review_inputs(source, replay)
+    expected = read(root / FIXTURES, "reviewed.sha256")
+    if evidence != expected:
+        old = expected.decode().splitlines()
+        new = evidence.decode().splitlines()
+        changed = next((line.split()[-1] for line in new if line not in old), "reviewed.sha256")
+        raise Drift("reviewed.sha256", changed, "release witness changed, review compatibility before regeneration")
+    artifacts = {"replay.rs": replay, "reviewed.sha256": evidence,
+                 f"{LEGACY}/plugin.json": frozen, f"{CURRENT}/plugin.json": current}
+    artifacts["README.md"] = (
+        "# Iris SDK\n\n"
+        f"- {CURRENT} · [English]({CURRENT}/en.md) · [简体中文]({CURRENT}/zh-Hans.md)\n"
+        f"- {LEGACY} · [English]({LEGACY}/en.md) · [简体中文]({LEGACY}/zh-Hans.md)\n\n"
+        "The [offline SDK tests](replay.rs) exercise selected playback bindings, grants, "
+        "event routing and cancellation. The historical manifest comes from Iris v0.0.43, "
+        "commit 4f9fd0b0ba880c9af1a309bced22805010ffbb82, examples/plugins/watch-stats.\n\n"
+        "[离线 SDK 测试](replay.rs)覆盖选定的播放绑定、授权、事件路由和取消。"
+        "旧清单取自 Iris v0.0.43 的 watch-stats 示例。原包、播放器和站点部署需另验。\n"
+    ).encode()
+    for version, raw in ((LEGACY, frozen), (CURRENT, current)):
+        for lang in ("en", "zh-Hans"):
+            artifacts[f"{version}/{lang}.md"] = page(version, lang == "en", json.loads(raw), functions)
+    samples = [{"command": name, field: value}
+               for (name, field), value in zip(functions, (120.0, -5.0, 50.0), strict=True)]
+    artifacts[f"{CURRENT}/commands.json"] = pretty(samples)
+    generation = {"media": "3", "seek": "9", "context": "4"}
+    envelope = {"event": "window", "window": "2", "generation": generation}
+    artifacts[f"{CURRENT}/settled.json"] = pretty({
+        **envelope, "body": {"event": "seeked", "generation": generation, "position": 119.75}})
+    artifacts[f"{CURRENT}/optional.json"] = pretty({
+        **envelope, "body": {"event": "future_event_not_in_this_release"}})
+    exports = ", ".join(sorted(name for name, _ in functions))
+    artifacts[f"{CURRENT}/bindings.rs"] = (
+        "// Generated by tools/cli/sdk_reference.py from public playback wrappers.\n"
+        f"pub use iris_plugin_sdk::ui::playback::{{{exports}}};\n").encode()
+    declarations = [
+        "// Generated wire examples only. These types add no runtime capabilities.",
+        "export type SeekCommand =",
+        *[f'  | {{ command: "{name}"; {field}: number }}' for name, field in functions],
+    ]
+    artifacts[f"{CURRENT}/bindings.d.ts"] = ("\n".join(declarations) + ";\n").encode()
+    return artifacts
+
+
+def verify(root: Path, snapshot: Path) -> dict[str, bytes]:
+    expected = generate(root)
+    require(not snapshot.is_symlink(), "snapshot", "path", "linked snapshot")
+    for relative, data in expected.items():
+        actual = read(snapshot, relative, size_limit=len(data) + 4096)
+        if data != actual:
+            lines = list(zip(data.splitlines(), actual.splitlines()))
+            line = next((i for i, (a, b) in enumerate(lines, 1) if a != b), len(lines) + 1)
+            raise Drift(relative, "generated", "stale or modified release reference", line)
+    for relative, data in expected.items():
+        if relative.endswith(".md"):
+            for href in re.findall(r"\]\(([^)]+)\)", data.decode()):
+                target = (snapshot / relative).parent / href
+                require(target.is_file() and target.resolve().is_relative_to(snapshot.resolve()),
+                        relative, href, "broken or non-local reference link")
+    for path in snapshot.rglob("*"):
+        key = path.relative_to(snapshot).as_posix()
+        require(not path.is_symlink() and (path.is_dir() or key in expected),
+                key, "public", "unexpected file outside the stable release set")
+    return expected
+
+
+def export(target: Path, artifacts: dict[str, bytes], *, consumer=False):
+    """Always create a new destination. Never update the baseline in place."""
+    target.mkdir()
+    destination = target
+    if consumer:
+        # Reuse the official scaffold's offline SDK sources and exact registry
+        # pins. Never import code from a caller-supplied snapshot or run Cargo.
+        tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
+        tools["_scaffold_sdk"](target, ROOT / SDK)
+        manifest = tools["_render_cargo_toml"]("iris-reference-test", "0.0.1", "Public SDK replay")
+        (target / "Cargo.toml").write_bytes(manifest.encode())
+        tools["_write_scaffold_lock"](target, ROOT / SDK)
+        destination = target / "src"
+        destination.mkdir()
+        (destination / "lib.rs").write_bytes(b"#[cfg(test)]\nmod replay;\n")
+    for name, data in artifacts.items():
+        path = destination / name
+        path.parent.mkdir(exist_ok=True)
+        with path.open("xb") as file:
+            file.write(data)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--snapshot", type=Path, help="compare another copy to the reviewed source")
+    group.add_argument("--emit", type=Path, help="generate into a new directory for review")
+    group.add_argument("--export-example", type=Path, help="create a new locked offline SDK test project")
+    args = parser.parse_args()
+    try:
+        artifacts = generate(ROOT) if args.emit else verify(ROOT, args.snapshot or ROOT / FIXTURES)
+        if args.emit or args.export_example:
+            export(args.emit or args.export_example, artifacts, consumer=args.export_example is not None)
+    except Drift as error:
+        print(json.dumps({"ok": False, "diagnostics": [error.issue]}))
+        return 1
+    except (KeyError, TypeError, OSError, ValueError) as error:
+        print(json.dumps({"ok": False, "diagnostics": [{"code": "IRIS-PLUGIN-003",
+                          "field": "reference", "reason": type(error).__name__}]}))
+        return 1
+    print(json.dumps({"ok": True, "files": len(artifacts), "api_versions": [LEGACY, CURRENT],
+                      "scope": "generated" if args.emit else "reference_drift",
+                      "consumer_created": bool(args.export_example), "runtime_tested": False}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

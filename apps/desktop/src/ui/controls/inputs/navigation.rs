@@ -243,7 +243,10 @@ mod tests {
         assert!(rows.select_source(&mut player, 1, first, 21).is_none());
         assert!(rows.select_source(&mut player, 2, first, 20).is_none());
         assert_eq!(player.phase(), Phase::Empty);
+        let original = rows.select_source(&mut player, 1, first, 20).unwrap();
         let old = rows.select_source(&mut player, 1, first, 20).unwrap();
+        assert_eq!(original.media(), old.media());
+        assert!(rows.granted_path(&player, &original, 20).is_none());
         assert_eq!(player.phase(), Phase::Empty);
         assert_eq!(
             rows.granted_path(&player, &old, 20)
@@ -284,7 +287,44 @@ mod tests {
         assert!(!rows.accept_library(imported(), Vec::new(), ProfileId(11), 1));
         assert!(!rows.accept_library(imported(), keys(), ProfileId(12), 2));
         assert!(!rows.accept_library(photos(), keys(), ProfileId(11), 1));
+        let root = imported().items()[0].path().unwrap().to_owned();
+        for (truncated, file) in [(true, "one.png"), (false, "nested/one.png")] {
+            let invalid = LocalBatch::route([
+                LocalInput::Directory {
+                    path: root.clone(),
+                    truncated,
+                },
+                LocalInput::Listed(root.join(file)),
+                LocalInput::Listed(root.join("two.jpg")),
+            ]);
+            assert!(!rows.accept_library(invalid, keys(), ProfileId(11), 1));
+        }
         assert_eq!(rows.source().unwrap().scope(), source);
+    }
+
+    #[test]
+    fn an_empty_scan_clears_visible_rows_without_revoking_the_selected_queue() {
+        let mut rows = Navigation::default();
+        let mut player = Player::default();
+        assert!(rows.accept_library(imported(), keys(), ProfileId(11), 20));
+        let selected = rows.source().unwrap().row(1).unwrap();
+        let request = rows.select_source(&mut player, 2, selected, 20).unwrap();
+        let folder = rows.batch.items()[0].path().unwrap().join("empty");
+        let empty = LocalBatch::route([LocalInput::Directory {
+            path: folder,
+            truncated: false,
+        }]);
+        assert!(rows.accept_library(empty, vec![None], ProfileId(11), 20));
+        assert!(rows.source().unwrap().is_empty());
+        assert_eq!(rows.row, 0);
+        assert!(rows.select_source(&mut player, 2, selected, 20).is_none());
+        assert!(!rows.can_select(&player));
+        assert_eq!(rows.visible_target(&player), None);
+        assert!(
+            rows.granted_path(&player, &request, 20)
+                .unwrap()
+                .ends_with("two.jpg")
+        );
     }
 
     fn photos() -> LocalBatch {

@@ -3,7 +3,7 @@
 use super::command_button;
 use crate::{
     startup::{self, Selection},
-    ui::{ACCENT, Desktop, HOVER, LINE},
+    ui::{Desktop, kit::Appearance},
 };
 use gpui::{
     Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, div, prelude::*, px, rgb, rgba,
@@ -152,7 +152,7 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
-        self.gallery.replace_local(&batch);
+        self.gallery.replace_local(&batch, window);
         let focused = self.inputs.focused(window);
         self.inputs.remount(cx);
         if batch.start_row().is_some() {
@@ -186,19 +186,16 @@ impl Desktop {
         let Some(profile) = self.profile.as_ref().filter(|_| self.library_available()) else {
             return;
         };
+        let session = profile.session_id();
         let rows = &mut self.inputs.navigation;
-        if !rows.accept_library(
-            batch,
-            keys,
-            ProfileId(profile.profile_id()),
-            profile.session_id(),
-        ) {
+        if !rows.accept_library(batch, keys, ProfileId(profile.profile_id()), session) {
             self.message = Some("资料库内容已更改，请重新选择目录");
             cx.notify();
             return;
         }
         if let Some(browser) = rows.source() {
-            self.gallery.replace_source(&rows.batch, browser);
+            self.gallery
+                .replace_source(&rows.batch, browser, session, window);
         }
         if self.inputs.focused(window) {
             window.focus(&self.open_focus, cx);
@@ -434,6 +431,7 @@ impl Desktop {
         // The player has already moved to a new generation. Never leave the
         // previous worker audible or its frame visible while a file check waits.
         self.prepare_request(&request, same_album, window, cx);
+        self.transport_selected(id, explicit_user, cx);
         if verified.is_some() {
             self.begin_progress(request, verified, explicit_user, window, cx);
             return;
@@ -475,6 +473,8 @@ impl Desktop {
     }
 
     pub(super) fn input_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        let a = self.workspace_appearance(cx);
+        let colors = a.colors();
         let rows = &self.inputs.navigation;
         let row = rows.row;
         let revision = self.inputs.revision;
@@ -488,11 +488,11 @@ impl Desktop {
         }
         let title = item.path().map(startup::file_title).unwrap_or_default();
         let status = if retry {
-            "打开失败".to_owned()
+            a.label("打开失败", "Open failed").to_owned()
         } else if item.intent() == OpenIntent::Play && self.player.phase() == Phase::Opening {
-            "正在打开".to_owned()
+            a.label("正在打开", "Opening").to_owned()
         } else {
-            destination(item.intent())
+            destination(item.intent(), a)
         };
         let label = format!("{}/{}  {}  {}", row + 1, items.len(), status, title);
         let bar = div()
@@ -503,7 +503,7 @@ impl Desktop {
             .px(px(8.))
             .gap(px(6.))
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(colors.line))
             .child(
                 div()
                     .id("input-status")
@@ -517,16 +517,20 @@ impl Desktop {
             );
         let button = |action| {
             let (id, text, focus) = match action {
-                InputAction::Previous => ("input-previous", "上一项", &self.inputs.previous),
-                InputAction::Next => ("input-next", "下一项", &self.inputs.next),
+                InputAction::Previous => (
+                    "input-previous",
+                    a.label("上一项", "Previous"),
+                    &self.inputs.previous,
+                ),
+                InputAction::Next => ("input-next", a.label("下一项", "Next"), &self.inputs.next),
                 InputAction::Play => (
                     "input-play",
                     if document {
-                        "查看文档"
+                        a.label("查看文档", "View document")
                     } else if retry {
-                        "重试"
+                        a.label("重试", "Retry")
                     } else {
-                        "播放"
+                        a.label("播放", "Play")
                     },
                     &self.inputs.play,
                 ),
@@ -546,8 +550,8 @@ impl Desktop {
             .border_1()
             .border_color(rgba(0))
             .px(px(5.))
-            .hover(|s| s.bg(rgb(HOVER)))
-            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .hover(|s| s.bg(rgb(colors.hover)))
+            .focus_visible(|s| s.border_color(rgb(colors.accent)))
             .child(text)
         };
         Some(
@@ -560,21 +564,35 @@ impl Desktop {
     }
 }
 
-fn destination(intent: OpenIntent) -> String {
+fn destination(intent: OpenIntent, a: Appearance) -> String {
     match intent {
-        OpenIntent::Play => "已选媒体",
-        OpenIntent::Media => "待选媒体",
-        OpenIntent::Image => "待选图片",
-        OpenIntent::Subtitle { media: None } => "字幕 · 未匹配唯一媒体",
-        OpenIntent::Subtitle { media: Some(row) } => {
-            return format!("字幕 · 匹配第 {} 项", row + 1);
+        OpenIntent::Play => a.label("已选媒体", "Selected media"),
+        OpenIntent::Media => a.label("待选媒体", "Media"),
+        OpenIntent::Image => a.label("待选图片", "Image"),
+        OpenIntent::Subtitle { media: None } => {
+            a.label("字幕 · 未匹配唯一媒体", "Subtitle · No unique match")
         }
-        OpenIntent::Document => "文档",
-        OpenIntent::Package => "插件包 · 未安装",
-        OpenIntent::Directory { truncated: true } => "文件夹 · 仅列出部分文件",
-        OpenIntent::Directory { truncated: false } => "文件夹 · 仅当前层",
-        OpenIntent::Unknown => "暂无可用查看器",
-        OpenIntent::Unreadable => "无法读取，请选择本地文件",
+        OpenIntent::Subtitle { media: Some(row) } => {
+            return format!(
+                "{} {}{}",
+                a.label("字幕 · 匹配第", "Subtitle · Matches item"),
+                row + 1,
+                a.label(" 项", "")
+            );
+        }
+        OpenIntent::Document => a.label("文档", "Document"),
+        OpenIntent::Package => a.label("插件包 · 未安装", "Plugin package · Not installed"),
+        OpenIntent::Directory { truncated: true } => {
+            a.label("文件夹 · 仅列出部分文件", "Folder · Partial listing")
+        }
+        OpenIntent::Directory { truncated: false } => {
+            a.label("文件夹 · 仅当前层", "Folder · Current level only")
+        }
+        OpenIntent::Unknown => a.label("暂无可用查看器", "No viewer available"),
+        OpenIntent::Unreadable => a.label(
+            "无法读取，请选择本地文件",
+            "Unreadable · Choose a local file",
+        ),
     }
     .to_owned()
 }
@@ -588,6 +606,18 @@ mod tests {
     use iris_data::ProfileMode;
 
     #[test]
+    fn subtitle_status_names_the_same_one_based_item_in_both_languages() {
+        let mut appearance = Appearance::default();
+        let matched = OpenIntent::Subtitle { media: Some(2) };
+        assert_eq!(destination(matched, appearance), "字幕 · 匹配第 3 项");
+        appearance.apply(crate::ui::kit::Change::Language);
+        assert_eq!(
+            destination(matched, appearance),
+            "Subtitle · Matches item 3"
+        );
+    }
+
+    #[test]
     fn import_checks_the_clicked_file_and_rejects_a_replaced_successor() {
         let profile = tempfile::tempdir().unwrap();
         let files = tempfile::tempdir().unwrap();
@@ -596,9 +626,10 @@ mod tests {
         std::fs::write(folder.join("b.mp4"), b"second").unwrap();
         std::fs::write(folder.join("c.mp4"), b"third").unwrap();
         futures::executor::block_on(async {
-            let worker = ProfileWorker::start(profile.path().into(), ProfileMode::Normal)
-                .await
-                .unwrap();
+            let worker =
+                ProfileWorker::start(profile.path().canonicalize().unwrap(), ProfileMode::Normal)
+                    .await
+                    .unwrap();
             let client = worker.client();
             let session = client.session_id();
             let (batch, keys) = library::prepare(&client, folder.clone(), CancelToken::new())

@@ -29,12 +29,12 @@ impl Revocations {
             .insert(version.to_owned());
     }
 
-    fn version_blocked(&self, id: &str, version: &str) -> bool {
+    pub(super) fn version_blocked(&self, id: &str, version: &str) -> bool {
         self.versions
             .get(&id.to_ascii_lowercase())
             .is_some_and(|versions| versions.contains(version))
     }
-    fn source_blocked(&self, source: &VerifiedSource) -> bool {
+    pub(super) fn source_blocked(&self, source: &VerifiedSource) -> bool {
         self.publishers.contains(&source.publisher)
             || self
                 .repositories
@@ -60,12 +60,21 @@ impl Revocations {
         index: &mut ManifestIndex,
         sessions: &mut [Session],
     ) -> bool {
+        self.blocks(package) && Self::retire(package, owner, index, sessions)
+    }
+
+    pub(super) fn blocks(&self, package: &InstalledPackage) -> bool {
+        self.version_blocked(&package.manifest().id, &package.manifest().version)
+            || self.source_blocked(package.source())
+    }
+
+    pub(super) fn retire(
+        package: &InstalledPackage,
+        owner: &Registration,
+        index: &mut ManifestIndex,
+        sessions: &mut [Session],
+    ) -> bool {
         let manifest = package.manifest();
-        if !self.version_blocked(&manifest.id, &manifest.version)
-            && !self.source_blocked(package.source())
-        {
-            return false;
-        }
         if index.get(owner).is_none_or(|registered| {
             registered.id != manifest.id || registered.version != manifest.version
         }) {
@@ -93,5 +102,10 @@ impl<V: ReleaseVerifier> ReleaseVerifier for Checked<'_, V> {
             return Err(InstallError::Revoked);
         }
         Ok(release)
+    }
+
+    fn check_rollback(&self, id: &str, version: &str) -> Result<(), InstallError> {
+        self.verify(id, version)?;
+        self.trust.check_rollback(id, version)
     }
 }

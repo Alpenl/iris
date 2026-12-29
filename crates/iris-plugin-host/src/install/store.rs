@@ -3,12 +3,13 @@
 
 use super::{
     InstallError, InstallReview, InstalledPackage, Package, ReleaseVerifier, SelectedRelease,
-    VerifiedSource,
+    VerifiedSource, verified_release,
 };
 use iris_api::{PACKAGE_LIMIT, is_valid_id, v2::MESSAGE_LIMIT};
 use iris_base::{
     bounded_json,
     fs_util::{self, FileStamp},
+    semver::parse_semver,
     text::hex_encode,
 };
 use iris_core::ProfileMode;
@@ -32,7 +33,7 @@ struct Selection {
 }
 
 impl Selection {
-    fn check_update(&self, package: &Package) -> Result<(), InstallError> {
+    fn check_update(&self, package: &Package, rollback: bool) -> Result<(), InstallError> {
         if self.pinned {
             return Err(InstallError::Pinned);
         }
@@ -48,12 +49,27 @@ impl Selection {
         {
             return Err(InstallError::Conflict);
         }
+        if rollback {
+            if self.previous.as_ref() != Some(version) {
+                return Err(InstallError::NoRollback);
+            }
+        } else if parse_semver(version)
+            .zip(parse_semver(&self.current))
+            .is_none_or(|(new, old)| new <= old)
+        {
+            // A local file cannot bypass the explicit rollback path.
+            return Err(InstallError::Conflict);
+        }
         Ok(())
     }
 
-    fn select(existing: Option<Self>, package: &Package) -> Result<Self, InstallError> {
+    fn select(
+        existing: Option<Self>,
+        package: &Package,
+        rollback: bool,
+    ) -> Result<Self, InstallError> {
         let mut state = if let Some(mut state) = existing {
-            state.check_update(package)?;
+            state.check_update(package, rollback)?;
             state.previous = Some(std::mem::replace(
                 &mut state.current,
                 package.manifest.version.clone(),
@@ -76,12 +92,19 @@ impl Selection {
 
 /// Use a dedicated, already-created private directory supplied by the normal
 /// profile. Drop the store on profile change. Reviews cannot move between stores.
+#[derive(Clone)]
 pub struct InstallStore {
     root: PathBuf,
     owner: Arc<()>,
 }
 
 impl InstallStore {
+    /// The profile writer may reuse this handle only within its own active
+    /// session and for the same canonical absolute path.
+    pub fn belongs_to(&self, root: &Path) -> bool {
+        self.root.as_os_str() == root.as_os_str()
+    }
+
     pub fn open(root: &Path, mode: ProfileMode) -> Result<Self, InstallError> {
         if mode != ProfileMode::Normal {
             return Err(InstallError::ReadOnly);
@@ -105,13 +128,22 @@ impl InstallStore {
     }
 
     fn read_selection(&self, id: &str) -> Result<Option<(Selection, FileStamp)>, InstallError> {
+        let selected = self.read_record(&id.to_ascii_lowercase())?;
+        if selected.as_ref().is_some_and(|(state, _)| state.id != id) {
+            return Err(InstallError::CorruptRecord);
+        }
+        Ok(selected)
+    }
+
+    fn read_record(&self, id: &str) -> Result<Option<(Selection, FileStamp)>, InstallError> {
         let path = self.selection_path(id)?;
         let Some((bytes, stamp)) = fs_util::read_stamped_file_bounded(&path, MESSAGE_LIMIT)? else {
             return Ok(None);
         };
         let state: Selection = bounded_json::decode_exact(&bytes, MESSAGE_LIMIT)
             .map_err(|_| InstallError::CorruptRecord)?;
-        if state.id != id
+        if !is_valid_id(&state.id)
+            || !state.id.eq_ignore_ascii_case(id)
             || !state.source.valid()
             || !state.versions.contains_key(&state.current)
             || state
@@ -125,6 +157,7 @@ impl InstallStore {
         {
             return Err(InstallError::CorruptRecord);
         }
+        check_stamp(&path, &stamp)?;
         Ok(Some((state, stamp)))
     }
 
@@ -144,8 +177,13 @@ impl InstallStore {
             .versions
             .get(version)
             .ok_or(InstallError::CorruptRecord)?;
+        // An absent or revoked approval must not even open a guest archive
+        // during a background refresh. Recheck against the actual bytes below.
+        if verified_release(trust, &state.id, version, *sha256)?.source != state.source {
+            return Err(InstallError::SourceChanged);
+        }
         let path = self.object(sha256);
-        let (package, stamp) = read_package(&path, trust)?;
+        let (package, stamp) = read_package(&path, trust, Some(*sha256))?;
         if package.manifest.id != state.id
             || package.manifest.version != version
             || &package.sha256 != sha256
@@ -159,10 +197,13 @@ impl InstallStore {
     /// Read only the selection. A user can still remove a pin after revocation,
     /// without verifying, opening or enabling the disallowed package.
     pub fn selected(&self, id: &str) -> Result<Option<SelectedRelease>, InstallError> {
-        let Some((state, record_stamp)) = self.read_selection(id)? else {
-            return Ok(None);
-        };
-        Ok(Some(SelectedRelease {
+        Ok(self
+            .read_selection(id)?
+            .map(|(state, stamp)| self.snapshot(state, stamp)))
+    }
+
+    fn snapshot(&self, state: Selection, record_stamp: FileStamp) -> SelectedRelease {
+        SelectedRelease {
             sha256: state.versions[&state.current],
             id: state.id,
             version: state.current,
@@ -170,7 +211,35 @@ impl InstallStore {
             pinned: state.pinned,
             owner: self.owner.clone(),
             record_stamp,
-        }))
+        }
+    }
+
+    /// Read selection records only, never archives, locks or object directories.
+    /// A malformed entry fails the scan so the UI can discard a partial result.
+    pub fn selections(&self) -> Result<Vec<SelectedRelease>, InstallError> {
+        const MAX_RECORDS: usize = 1024;
+        check_directory(&self.root)?;
+        let mut selected = BTreeMap::new();
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            if selected.len() >= MAX_RECORDS {
+                return Err(InstallError::Limit);
+            }
+            if !is_valid_id(key) || key.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(InstallError::CorruptRecord);
+            }
+            let (state, stamp) = self.read_record(key)?.ok_or(InstallError::Stale)?;
+            if selected
+                .insert(key.to_owned(), self.snapshot(state, stamp))
+                .is_some()
+            {
+                return Err(InstallError::Stale);
+            }
+        }
+        Ok(selected.into_values().collect())
     }
 
     /// Reload from disk and verify revocations before handing any bytes to the index.
@@ -199,10 +268,19 @@ impl InstallStore {
         path: &Path,
         trust: &impl ReleaseVerifier,
     ) -> Result<InstallReview, InstallError> {
-        let (package, input_stamp) = read_package(path, trust)?;
+        self.review_file(path, trust, None)
+    }
+
+    pub(crate) fn review_file(
+        &self,
+        path: &Path,
+        trust: &impl ReleaseVerifier,
+        expected: Option<[u8; 32]>,
+    ) -> Result<InstallReview, InstallError> {
+        let (package, input_stamp) = read_package(path, trust, expected)?;
         let state = self.read_selection(&package.manifest.id)?;
         if let Some((prior, _)) = &state {
-            prior.check_update(&package)?;
+            prior.check_update(&package, false)?;
         }
         Ok(InstallReview {
             package,
@@ -211,6 +289,7 @@ impl InstallStore {
             owner: self.owner.clone(),
             record_stamp: state.as_ref().map(|(_, stamp)| *stamp),
             prior_version: state.map(|(state, _)| state.current),
+            rollback: false,
         })
     }
 
@@ -226,6 +305,7 @@ impl InstallStore {
             return Err(InstallError::Pinned);
         }
         let version = state.previous.as_deref().ok_or(InstallError::NoRollback)?;
+        trust.check_rollback(id, version)?;
         let (package, input, input_stamp) = self.load(&state, version, trust)?;
         Ok(InstallReview {
             package,
@@ -234,6 +314,7 @@ impl InstallStore {
             owner: self.owner.clone(),
             record_stamp: Some(stamp),
             prior_version: Some(state.current),
+            rollback: true,
         })
     }
 
@@ -248,7 +329,7 @@ impl InstallStore {
             return Err(InstallError::Stale);
         }
         let package = &review.package;
-        package.recheck(trust)?;
+        review.recheck(trust)?;
         check_stamp(&review.input, &review.input_stamp)?;
         let id = &package.manifest.id;
         let path = self.selection_path(id)?;
@@ -257,11 +338,11 @@ impl InstallStore {
         if existing.as_ref().map(|(_, stamp)| *stamp) != review.record_stamp {
             return Err(InstallError::Stale);
         }
-        let next = Selection::select(existing.map(|(state, _)| state), package)?;
+        let next = Selection::select(existing.map(|(state, _)| state), package, review.rollback)?;
         let object = self.object(&package.sha256);
         let stamp = self.retain_archive(&object, &package.bytes)?;
         let record_stamp = publish(&path, &next, review.record_stamp.as_ref(), || {
-            package.recheck(trust)?;
+            review.recheck(trust)?;
             check_stamp(&review.input, &review.input_stamp)?;
             check_stamp(&object, &stamp)
         })?;
@@ -411,9 +492,10 @@ pub(crate) fn read_local(path: &Path, limit: usize) -> Result<(Vec<u8>, FileStam
 fn read_package(
     path: &Path,
     trust: &impl ReleaseVerifier,
+    expected: Option<[u8; 32]>,
 ) -> Result<(Package, FileStamp), InstallError> {
     let (bytes, stamp) = read_local(path, PACKAGE_LIMIT)?;
-    let package = Package::check(bytes, trust)?;
+    let package = Package::check(bytes, trust, expected)?;
     check_stamp(path, &stamp)?;
     Ok((package, stamp))
 }

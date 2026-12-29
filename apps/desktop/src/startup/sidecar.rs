@@ -3,7 +3,7 @@
 use super::{Selection, is_local, resolve};
 use iris_app::{LocalBatch, OpenIntent, file_intent};
 use iris_base::fs_util::{FileStamp, read_stamped_file_bounded};
-use iris_media::{MAX_SUBTITLE_BYTES, SubtitleTrack};
+use iris_media::SubtitleTrack;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Sidecar {
@@ -37,7 +37,7 @@ impl Selection {
         if tracks.next().is_some() || !track.is_absolute() || !is_local(track) {
             return None;
         }
-        format(track)?;
+        SubtitleTrack::source_limit(track.extension()?.to_str()?)?;
         Some(Sidecar {
             media: media.to_owned(),
             track: track.to_owned(),
@@ -72,16 +72,10 @@ impl Sidecar {
     }
 }
 
-fn format(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?;
-    ["srt", "vtt", "ass", "ssa", "lrc"]
-        .into_iter()
-        .find(|key| ext.eq_ignore_ascii_case(key))
-}
-
 fn read_track(path: &Path, media: Option<&FileStamp>) -> Option<SubtitleTrack> {
-    let kind = format(path)?;
-    let (bytes, stamp) = read_stamped_file_bounded(path, MAX_SUBTITLE_BYTES).ok()??;
+    let kind = path.extension()?.to_str()?;
+    let limit = SubtitleTrack::source_limit(kind)?;
+    let (bytes, stamp) = read_stamped_file_bounded(path, limit).ok()??;
     if media == Some(&stamp) || bytes.len() as u64 != stamp.len() {
         return None;
     }
@@ -94,6 +88,7 @@ fn read_track(path: &Path, media: Option<&FileStamp>) -> Option<SubtitleTrack> {
 mod tests {
     use super::*;
     use iris_app::LocalInput;
+    use iris_media::MAX_SUBTITLE_BYTES;
     use std::fs;
 
     const SRT: &str = "1\r\n00:00:00,000 --> 00:00:03,000\r\n你好\r\n";
@@ -185,6 +180,15 @@ mod tests {
     fn explicit_text_may_use_a_different_name_but_no_auxiliary_files() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("译文.SrT");
+        let words = folder.path().join("local.txt");
+        fs::write(&words, "plain").unwrap();
+        assert!(Selection::subtitle_file(&words).is_some());
+        let media = folder.path().join("local.wav");
+        fs::write(&media, b"fixture").unwrap();
+        let batch = Selection::Paths(vec![words.clone(), media]).prepare();
+        assert!(Selection::sidecar(&batch).is_none());
+        fs::write(&words, "HTTPS://invalid/").unwrap();
+        assert!(Selection::subtitle_file(&words).is_none());
         fs::write(&path, SRT).unwrap();
         assert!(Selection::subtitle_file(&path).is_some());
         fs::write(&path, b"\xff\xfe\x00invalid").unwrap();

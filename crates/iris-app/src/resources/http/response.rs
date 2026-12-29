@@ -1,5 +1,5 @@
 //! Only the selected, exact byte representation can satisfy a read.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use iris_base::net::range::{HttpRange, parse_decimal_u64};
 use iris_core::resource::ReadError;
@@ -15,7 +15,7 @@ pub(super) fn strong_tag(tag: &str) -> bool {
 }
 
 pub(super) fn may_store(headers: &BTreeMap<String, String>) -> bool {
-    // This reader has no variant cache. Never make a Vary response resumable.
+    // This reader has no variant key. Never make a Vary response resumable.
     !headers.contains_key("vary")
         && !headers.get("cache-control").is_some_and(|value| {
             value.split(',').any(|directive| {
@@ -25,6 +25,38 @@ pub(super) fn may_store(headers: &BTreeMap<String, String>) -> bool {
                     .is_some_and(|name| name.trim().eq_ignore_ascii_case("no-store"))
             })
         })
+}
+
+/// Only a positive, unambiguous freshness lifetime permits an in-memory
+/// replay. A checkpoint may still use If-Match to *revalidate* a no-cache
+/// response. Unknown directives or ambiguous ages disable replay.
+pub(super) fn fresh_for(headers: &BTreeMap<String, String>) -> Option<Duration> {
+    if !may_store(headers) || headers.contains_key("pragma") {
+        return None;
+    }
+    let age = headers
+        .get("age")
+        .map(|s| parse_decimal_u64(s))
+        .transpose()
+        .ok()?
+        .unwrap_or(0);
+    let mut lifetime = None;
+    for token in headers.get("cache-control")?.split(',') {
+        let token = token.trim();
+        if ["public", "private", "immutable", "must-revalidate"]
+            .iter()
+            .any(|v| token.eq_ignore_ascii_case(v))
+        {
+            continue;
+        }
+        let (key, value) = token.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("max-age") || lifetime.is_some() {
+            return None;
+        }
+        lifetime = Some(parse_decimal_u64(value.trim()).ok()?);
+    }
+    let left = lifetime?.checked_sub(age)?.min(15);
+    (left > 0).then(|| Duration::from_secs(left))
 }
 
 pub(super) fn verify(
@@ -59,6 +91,32 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_reuse_requires_explicit_freshness_without_ambiguous_controls() {
+        let mut headers = BTreeMap::new();
+        assert_eq!(fresh_for(&headers), None);
+        for value in [
+            "private",
+            "max-age=0",
+            "no-store, max-age=9",
+            "max-age=15, No-Cache",
+            "max-age=9, max-age=10",
+            "max-age=+2",
+        ] {
+            headers.insert("cache-control".into(), value.into());
+            assert_eq!(fresh_for(&headers), None);
+        }
+        headers.insert("cache-control".into(), "private, MAX-AGE=45".into());
+        assert_eq!(fresh_for(&headers), Some(Duration::from_secs(15)));
+        headers.insert("age".into(), "42".into());
+        assert_eq!(fresh_for(&headers), Some(Duration::from_secs(3)));
+        headers.insert("age".into(), "45".into());
+        assert_eq!(fresh_for(&headers), None);
+        headers.remove("age");
+        headers.insert("vary".into(), "Accept-Language".into());
+        assert_eq!(fresh_for(&headers), None);
+    }
 
     #[test]
     fn same_length_full_bodies_and_wrong_offsets_never_resume() {

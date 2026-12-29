@@ -10,9 +10,12 @@ license.workspace = true
 iris-api = { path = "../iris-api" }
 iris-base = { path = "../iris-base" }
 iris-core = { path = "../iris-core" }
+percent-encoding = "2.3"
 ring.workspace = true
+roxmltree = "0.20"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+url.workspace = true
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 
 [lints]

@@ -13,14 +13,22 @@ pub(super) struct Scrollbar {
 impl UniformListDecoration for Scrollbar {
     fn compute(
         &self,
-        _: Range<usize>,
+        range: Range<usize>,
         bounds: Bounds<Pixels>,
         offset: Point<Pixels>,
         height: Pixels,
         count: usize,
-        _: &mut Window,
-        _: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
+        // This decoration receives the final range, including short lists
+        // which fit entirely and do not need a scrollbar.
+        let demand = if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+            range
+        } else {
+            0..0
+        };
+        previews::visible(self.view.clone(), self.mount.clone(), demand, window, cx);
         let top = -f32::from(offset.y);
         let Some(thumb) = Thumb::new(
             bounds.size.height.into(),

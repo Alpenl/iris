@@ -1,14 +1,23 @@
 //! Headless host. Static discovery never opens a module or creates a session.
 //! The desktop supplies the current profile's decisions and available facilities.
 pub mod catalog;
+pub mod culling;
 pub mod grants;
+pub mod highlights;
 pub mod install;
+pub mod jobs;
 pub mod manifest;
+pub mod runtime;
 pub mod session;
+pub mod webdav;
 
 pub use iris_api::v2::Capability;
+pub use iris_api::{
+    BUILTIN_THEME_IDS, FlowDirection, PresetThemeSpec, UiThemeSpec, ViewAction, ViewNode,
+    WorkbenchValidationContext, WorkbenchViewDoc,
+};
 use iris_api::{
-    CommandSpec, PresetSpec, PresetThemeSpec, UiThemeSpec, WorkbenchSpec,
+    CommandSpec, PresetSpec, WorkbenchSpec,
     v2::{Manifest, source::SourceDescriptor},
 };
 pub use iris_core::ProfileMode;

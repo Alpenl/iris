@@ -48,8 +48,11 @@ impl Desktop {
             .track_focus(&panel.grip)
             .accessibility_id("gallery-width")
             .role(Role::Slider)
-            .aria_label("图库宽度")
-            .aria_description("用方向键调整，按 Home 或双击恢复自动宽度。")
+            .aria_label(self.appearance.label("图库宽度", "Gallery width"))
+            .aria_description(self.appearance.label(
+                "用方向键调整，按 Home 或双击恢复自动宽度。",
+                "Use arrow keys to resize. Press Home or double-click to reset.",
+            ))
             .aria_orientation(Orientation::Horizontal)
             .aria_numeric_value(f64::from(layout.width))
             .aria_min_numeric_value(216.)

@@ -53,6 +53,11 @@ impl Video {
         self.layout
     }
 
+    /// Lease the very same displayed BGRA buffer for background photo export.
+    pub(crate) fn bitmap(&self) -> Option<Arc<RenderImage>> {
+        self.image.clone()
+    }
+
     pub(crate) fn present(
         &mut self,
         frame: Frame,

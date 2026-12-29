@@ -6,7 +6,11 @@ mod deno;
 mod input;
 mod json;
 mod package;
+mod preview;
+mod reference;
 mod samples;
+mod screen;
+mod session;
 mod starter;
 mod verify;
 
@@ -18,16 +22,16 @@ use std::{ffi::OsString, io::Write, process::ExitCode};
 
 const MANIFEST: &str = "plugin.json";
 const SCRIPT: &str = "script.js";
-const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT";
-const HELP: &str = "create makes a new project (default ts) or a new .js file. check and lint are read-only. The JS declaration and plugin.json need no external tools. The TS, JSX and TSX starters and all formatting require explicit --deno with a pinned local executable. fmt checks by default. Only fmt --write replaces a validated source. No project code is run. No archives, signatures or installation. Exit 0 for success, 1 for a rejection or formatting differences, 2 for usage.";
+const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli test --expect-position SECONDS [--sdk-reference DIRECTORY] [--] INPUT\niris-cli dev [--plain] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--] INPUT";
+const HELP: &str = "create makes a new project (default ts) or a new .js file. check and lint are read-only. The JS declaration and plugin.json need no external tools. The TS, JSX and TSX starters and all formatting require explicit --deno with a pinned local executable. fmt checks by default. Only fmt --write replaces a validated source. dev (alias preview) renders a local terminal preview. --watch is limited to 1..120 seconds and requires --deno for JS. Failed changes keep the last validated preview. --sdk-reference verifies the public wire examples. test checks a preset seek target in the offline sample. No project code is run. No archives, signatures or installation. Exit 0 for success, 1 for a rejection or formatting differences, 2 for usage.";
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Position {
     line: usize,
     column: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Diagnostic {
     file: String,
     field: String,
@@ -108,7 +112,18 @@ fn execute(args: Vec<OsString>) -> (u8, Value) {
 }
 
 fn main() -> ExitCode {
-    let (status, report) = execute(std::env::args_os().skip(1).collect());
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let preview = match args.first().and_then(|name| name.to_str()) {
+        Some("dev" | "preview") => session::parse(args[1..].to_vec()),
+        Some("test") => session::parse_scenario(&args[1..]),
+        _ => None,
+    };
+    if let Some(options) = preview {
+        return preview::run(&options, &mut std::io::stdout().lock())
+            .map(ExitCode::from)
+            .unwrap_or(ExitCode::FAILURE);
+    }
+    let (status, report) = execute(args);
     if writeln!(std::io::stdout().lock(), "{report}").is_err() {
         return ExitCode::FAILURE;
     }

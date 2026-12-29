@@ -2,6 +2,7 @@
 //! controls discovery only. Dropping an entry never alters a local installation.
 mod release;
 mod revocations;
+mod trust;
 
 use crate::install::{
     InstallError, InstallReview, InstallStore, InstalledPackage, ReleaseVerifier, SelectedRelease,
@@ -18,6 +19,7 @@ use release::{Asset, version};
 pub use revocations::Revocations;
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeSet, fmt, path::Path, time::SystemTime};
+pub use trust::{LocalApproval, LocalTrust};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogError {
@@ -303,7 +305,7 @@ impl Preview<'_> {
             Status::Current | Status::Older => return Err(CatalogError::NotNewer),
             Status::Blocked(error) => return Err(error),
         }
-        let review = self.store.review(path, trust)?;
+        let review = self.store.review_file(path, trust, Some(self.sha256))?;
         let manifest = review.manifest();
         if manifest.id != self.entry.id
             || manifest.version != self.version

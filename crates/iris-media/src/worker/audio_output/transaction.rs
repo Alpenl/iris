@@ -105,7 +105,12 @@ impl Attempt {
     }
 
     pub(super) fn observe(&mut self, event: &Event, now: Instant) {
-        if matches!(event, Event::AudioReconfig | Event::Seek) {
+        // Device and format notifications can precede AudioReconfig, or
+        // arrive alone after the final clock read. A receipt for the old
+        // AO must not overwrite a later disconnect with a stale success.
+        let output_changed = matches!(event, Event::PropertyChange { name, .. }
+            if name == Field::Device.name() || ACTUAL.iter().any(|field| name == field.name()));
+        if output_changed || matches!(event, Event::AudioReconfig | Event::Seek) {
             if matches!(self.pending, Some((_, Operation::Read(_)))) {
                 // Its eventual reply cannot validate the replacement route.
                 self.pending = None;

@@ -3,6 +3,7 @@
 pub mod annotations;
 pub mod config;
 pub mod db;
+pub mod feedback;
 pub mod import;
 pub mod library;
 pub mod playlist;

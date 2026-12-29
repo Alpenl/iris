@@ -1,13 +1,20 @@
 //! A window-local snapshot of a confirmed load. No path, arbitrary metadata
 //! or native frame handle survives in this dialog.
 mod access;
+mod actions;
 mod export;
+mod photo;
 mod report;
 mod scan;
+mod stats;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, controls::command_button};
-use crate::startup::Mode;
+use crate::{
+    platform::photo_actions::{HAS_SYSTEM_ACTIONS, Photo},
+    startup::Mode,
+};
 use access::Access;
+use actions::Action;
 use gpui::{
     ClipboardItem, Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, WeakFocusHandle, Window,
     div, prelude::*, px, relative, rgb, rgba,
@@ -19,7 +26,7 @@ use iris_app::{
 use iris_base::rt::CancelToken;
 use iris_media::{Frame, Update};
 use report::Captions;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 const PROMPT: &str = "仅复制或导出上方快照，不含文件名和路径。";
 const READ_ONLY: &str = "当前模式仅可查看，复制和导出已停用。";
@@ -28,13 +35,28 @@ const READ_ONLY: &str = "当前模式仅可查看，复制和导出已停用。"
 pub(super) struct Details {
     owner: Option<LoadId>,
     pixels: Option<(u32, u32)>,
+    pending: Option<PathBuf>,
+    photo: Option<Photo>,
+    stats: stats::Received,
+    show_stats: bool,
     captions: Captions,
     dialog: Option<Dialog>,
 }
 
 impl Details {
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            show_stats: self.show_stats,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn authorize_photo(&mut self, request: &iris_app::OpenRequest, mode: Mode) {
+        self.clear();
+        self.owner = Some(request.id());
+        if mode == Mode::Normal && request.path().is_absolute() {
+            self.pending = Some(request.path().to_owned());
+        }
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -50,14 +72,26 @@ impl Details {
         self.captions =
             Captions::observed(&subtitles.tracks, subtitles.selected, subtitles.delay_ms);
         let frame = update.frame.as_ref();
+        if !update.state.still_image {
+            self.pending = None;
+            self.photo = None;
+        }
         // A clock-only update keeps the last frame. A new opaque frame has
         // no exposed dimensions and must not inherit an earlier bitmap's.
         if frame.is_some() {
+            self.stats.frame();
             self.pixels = if let Some(Frame::Bgra { width, height, .. }) = frame {
                 Some((*width, *height))
             } else {
                 None
             };
+            // A gallery cursor, filename or opaque video surface is never a
+            // grant. The decoder must supply the stamp of these exact pixels.
+            self.photo = self
+                .pending
+                .take()
+                .filter(|_| update.state.still_image && self.pixels.is_some())
+                .and_then(|path| Photo::decoded(&path, update.still_revision?));
         }
     }
 }
@@ -68,18 +102,11 @@ struct Dialog {
     previous: Option<WeakFocusHandle>,
     document: FocusHandle,
     close: FocusHandle,
-    copy: FocusHandle,
-    export: FocusHandle,
+    buttons: Vec<(Action, FocusHandle)>,
+    confirming: bool,
     scroll: ScrollHandle,
     status: &'static str,
     busy: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Close,
-    Copy,
-    Export,
 }
 
 impl Desktop {
@@ -101,7 +128,7 @@ impl Desktop {
         };
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let body = report::report(
+        let mut body = report::report(
             self.player.state(),
             self.details.pixels,
             self.video.layout(),
@@ -109,16 +136,41 @@ impl Desktop {
         );
         let access = Access::new(owner, self.mode);
         let normal = access.normal;
+        let photo = self.current_photo();
+        if let Some(source) = photo {
+            body.push_str(&format!(
+                "原件后缀\t.{}\n原件大小\t{} 字节\n",
+                source.extension(),
+                source.size_bytes()
+            ));
+        }
+        let buttons = Action::choices(
+            normal,
+            photo.is_some(),
+            HAS_SYSTEM_ACTIONS,
+            photo.is_some_and(Photo::can_set_wallpaper),
+        )
+        .into_iter()
+        .map(|action| (action, cx.focus_handle()))
+        .collect();
         let dialog = Dialog {
             access,
             body: body.into(),
             previous: window.focused(cx).map(|handle| handle.downgrade()),
             document: cx.focus_handle(),
             close: cx.focus_handle(),
-            copy: cx.focus_handle(),
-            export: cx.focus_handle(),
+            buttons,
+            confirming: false,
             scroll: ScrollHandle::new(),
-            status: if normal { PROMPT } else { READ_ONLY },
+            status: if !normal {
+                READ_ONLY
+            } else if photo.is_some() && !HAS_SYSTEM_ACTIONS {
+                "此平台仅支持复制预览像素和另存，不支持文件剪贴板、壁纸和回收站。"
+            } else if photo.is_some() {
+                "PNG 导出预览像素，另存原件会保留原始元数据。"
+            } else {
+                PROMPT
+            },
             busy: false,
         };
         window.focus(&dialog.document, cx);
@@ -160,17 +212,25 @@ impl Desktop {
             }
             return;
         }
-        let Some(dialog) = self.share_details(token).filter(|dialog| !dialog.busy) else {
+        if !window.is_window_active() {
+            return;
+        }
+        let Some(dialog) = self
+            .share_details(token)
+            .filter(|dialog| !dialog.busy && dialog.buttons.iter().any(|(a, _)| *a == action))
+        else {
             return;
         };
         if action == Action::Copy {
             cx.write_to_clipboard(ClipboardItem::new_string(dialog.body.to_string()));
             dialog.status = "已复制媒体详情";
-        } else {
+        } else if action == Action::Export {
             dialog.busy = true;
             dialog.status = "请选择新建 Iris.txt 的文件夹";
             let body = dialog.body.clone();
             self.export_details(token.clone(), body, window, cx);
+        } else {
+            self.photo_action(action, token.clone(), window, cx);
         }
         cx.notify();
     }
@@ -199,23 +259,17 @@ impl Desktop {
             });
         match key.key.as_str() {
             "tab" => {
-                let all = [
-                    &dialog.document,
-                    &dialog.close,
-                    &dialog.copy,
-                    &dialog.export,
-                ];
-                let count = if dialog.access.normal && !dialog.busy && self.mode == Mode::Normal {
-                    4
-                } else {
-                    2
-                };
-                let current = all[..count]
+                let mut all = vec![&dialog.document, &dialog.close];
+                if dialog.access.normal && !dialog.busy && self.mode == Mode::Normal {
+                    all.extend(dialog.buttons.iter().map(|(_, handle)| handle));
+                }
+                let count = all.len();
+                let current = all
                     .iter()
                     .position(|focus| focus.is_focused(window))
                     .unwrap_or(0);
                 let next = (current + if m.shift { count - 1 } else { 1 }) % count;
-                window.focus(&all[next].clone(), cx);
+                window.focus(all[next], cx);
             }
             "c" if (m.platform || m.control) && m.number_of_modifiers() == 1 => {
                 if !event.is_held {
@@ -249,11 +303,15 @@ impl Desktop {
     pub(super) fn details_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let dialog = self.details.dialog.as_ref()?;
         let normal = self.mode == Mode::Normal && dialog.access.normal;
-        let button = |action: Action| {
-            let (name, label, focus) = match action {
-                Action::Close => ("details-close", "关闭", &dialog.close),
-                Action::Copy => ("details-copy", "复制详情", &dialog.copy),
-                Action::Export => ("details-export", "导出文本", &dialog.export),
+        let button = |action: Action, focus: &FocusHandle| {
+            let (name, label) = if dialog.confirming
+                && !dialog.busy
+                && !dialog.buttons.is_empty()
+                && action == Action::Close
+            {
+                ("details-cancel", "取消")
+            } else {
+                action.label()
             };
             let busy = dialog.busy && action != Action::Close;
             let token = dialog.access.token.clone();
@@ -279,16 +337,22 @@ impl Desktop {
             .child(label)
         };
         let text = dialog.body.to_string();
+        let title = if dialog.confirming {
+            "确认照片操作"
+        } else {
+            "媒体详情"
+        };
         let content = div()
             .id(&dialog.document)
             .track_focus(&dialog.document)
             .role(Role::Document)
             .accessibility_id("details-body")
-            .aria_label("媒体详情快照")
+            .aria_label(title)
             .aria_value(text.clone())
             .track_scroll(&dialog.scroll)
             .overflow_y_scroll()
-            .h(px(156.))
+            .h(px(if dialog.buttons.len() > 2 { 92. } else { 156. }))
+            .min_h(px(40.))
             .p(px(8.))
             .bg(rgb(0x101113))
             .border_1()
@@ -296,32 +360,41 @@ impl Desktop {
             .focus_visible(|v| v.border_color(rgb(ACCENT)))
             .child(text);
         let status = if normal { dialog.status } else { READ_ONLY };
-        let actions = div()
-            .flex()
-            .justify_end()
-            .gap(px(8.))
-            .child(button(Action::Close))
-            .when(normal, |row| {
-                row.child(button(Action::Copy))
-                    .child(button(Action::Export))
-            });
+        let row = || div().flex().flex_wrap().justify_end().gap(px(6.));
+        let mut actions = Vec::new();
+        let mut first = row().child(button(Action::Close, &dialog.close));
+        if normal {
+            for (action, handle) in dialog.buttons.iter().take(2) {
+                first = first.child(button(*action, handle));
+            }
+        }
+        actions.push(first);
+        if normal && let Some(more) = dialog.buttons.get(2..) {
+            for buttons in more.chunks(3) {
+                let mut next = row();
+                for (action, handle) in buttons {
+                    next = next.child(button(*action, handle));
+                }
+                actions.push(next);
+            }
+        }
         let card = div()
             .id(&dialog.close)
             .role(Role::Dialog)
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
             .accessibility_id("details-dialog")
-            .aria_label("媒体详情")
-            .w(px(374.))
+            .aria_label(title)
+            .w(px(408.))
             .max_w(relative(0.96))
             .max_h(relative(0.96))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(12.))
+            .gap(px(6.))
+            .p(px(10.))
             .bg(rgb(0x191a1d))
             .border_1()
             .border_color(rgb(LINE))
-            .child("媒体详情")
+            .child(title)
             .child(content)
             .child(
                 div()
@@ -332,7 +405,7 @@ impl Desktop {
                     .text_size(px(12.))
                     .child(status),
             )
-            .child(actions);
+            .children(actions);
         Some(
             div()
                 .absolute()
@@ -344,5 +417,37 @@ impl Desktop {
                 .bg(rgba(0x00000066))
                 .child(card),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_app::Player;
+
+    #[test]
+    fn an_open_request_grants_no_photo_action_before_matching_still_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("example.png");
+        let mut model = Player::default();
+        let request = model.open(path.clone()).unwrap();
+        let mut details = Details::default();
+        details.authorize_photo(&request, Mode::Normal);
+        assert_eq!(details.owner, Some(request.id()));
+        assert_eq!(details.pending.as_deref(), Some(path.as_path()));
+        assert!(details.photo.is_none());
+        let next = model.open(path).unwrap();
+        details.authorize_photo(&next, Mode::Safe);
+        assert_eq!(details.owner, Some(next.id()));
+        assert!(details.pending.is_none());
+        assert!(details.photo.is_none());
+        #[cfg(feature = "devtools")]
+        for mode in [Mode::Private, Mode::Probe] {
+            details.authorize_photo(&next, mode);
+            assert!(details.pending.is_none());
+            assert!(details.photo.is_none());
+        }
+        details.clear();
+        assert!(details.owner.is_none());
     }
 }

@@ -13,7 +13,7 @@ use super::{
     Desktop,
     input::{Purpose, SingleLine},
 };
-use catalog::{Candidate, Item, Page, results};
+use catalog::{Candidate, Item, Menu, Page, results};
 use gpui::{
     Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, WeakFocusHandle,
     Window, prelude::*,
@@ -176,6 +176,14 @@ impl Desktop {
         cx.notify();
     }
 
+    fn palette_menu(&self) -> Menu {
+        Menu {
+            appearance: self.appearance,
+            normal: self.mode == crate::startup::Mode::Normal,
+            profile: self.profile.is_some(),
+        }
+    }
+
     fn palette_rows(
         &self,
         page: Page,
@@ -183,13 +191,35 @@ impl Desktop {
         query: &str,
         cx: &Context<Self>,
     ) -> Vec<Row> {
-        results(page, target.content, &self.keymap, query, |cmd| {
-            self.command_available(cmd, target.owner)
-        })
+        results(
+            self.palette_menu(),
+            page,
+            target.content,
+            &self.keymap,
+            query,
+            |cmd| match cmd {
+                Command::PhotoCompare => {
+                    target.content == iris_app::shortcuts::Content::Image
+                        && self.culling_allowed(iris_plugin_host::culling::Use::Compare, cx)
+                }
+                _ => self.command_available(cmd, target.owner),
+            },
+        )
         .into_iter()
-        .map(|result| Row {
-            result,
-            focus: cx.focus_handle(),
+        .map(|mut result| {
+            if let Item::Run(Command::PhotoCompare) = result.item {
+                result.hint = catalog::extension_hint(
+                    self.appearance,
+                    &self.keymap,
+                    Command::PhotoCompare,
+                    target.content,
+                    self.culling_status(cx),
+                );
+            }
+            Row {
+                result,
+                focus: cx.focus_handle(),
+            }
         })
         .collect()
     }
@@ -304,11 +334,20 @@ impl Desktop {
         }
         let owner = panel.nav.target.owner;
         let item = row.result.item;
-        if !self.verify_palette(window, cx) {
+        if !self.verify_palette(window, cx) || !self.palette_menu().permits(item) {
             return;
         }
         match item {
             Item::Page(page) => self.palette_page(page, window, cx),
+            Item::Adjust(change) => self.apply_appearance(change, window, cx),
+            Item::Sources => {
+                self.dismiss_palette(window, cx);
+                self.begin_sources(window, cx);
+            }
+            Item::Feed => {
+                self.dismiss_palette(window, cx);
+                self.begin_feed(window, cx);
+            }
             Item::Run(Command::OpenSettings) => self.palette_page(Page::Settings, window, cx),
             Item::Import(scope) => self.pick_keymap(scope, false, window, cx),
             Item::Export(scope) => self.pick_keymap(scope, true, window, cx),
@@ -339,6 +378,64 @@ impl Desktop {
                 self.begin_plugins(window, cx);
             }
         }
+    }
+
+    /// A live size or language change must not remount the input, lose a
+    /// draft, or let a retained accessibility action refer to a different row.
+    pub(super) fn apply_appearance(
+        &mut self,
+        change: super::kit::Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.appearance.apply(change) {
+            return;
+        }
+        if change == super::kit::Change::Reset {
+            self.cancel_preview(cx);
+            self.restore_workspace(window, cx);
+        }
+        let menu = self.palette_menu();
+        let Some(panel) = self
+            .palette
+            .as_mut()
+            .filter(|p| p.page == Page::Appearance && p.prompt.is_none())
+        else {
+            cx.notify();
+            return;
+        };
+        let refreshed = results(
+            menu,
+            panel.page,
+            panel.nav.target.content,
+            &self.keymap,
+            &panel.query,
+            |_| false,
+        );
+        let mut previous = std::mem::take(&mut panel.rows);
+        let focused = previous
+            .iter()
+            .find(|row| row.focus.is_focused(window))
+            .map(|row| row.result.item);
+        panel.rows = refreshed
+            .into_iter()
+            .map(|result| {
+                let focus = previous
+                    .iter()
+                    .position(|row| row.result.item == result.item)
+                    .map(|index| previous.swap_remove(index).focus)
+                    .unwrap_or_else(|| cx.focus_handle());
+                Row { result, focus }
+            })
+            .collect();
+        if let Some(item) = focused {
+            if let Some(index) = panel.rows.iter().position(|row| row.result.item == item) {
+                panel.scroll.scroll_to_item(index);
+            } else {
+                window.focus(&panel.field.read(cx).focus.clone(), cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn palette_key(

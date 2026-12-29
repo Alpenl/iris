@@ -15,6 +15,8 @@ use std::{
 };
 
 mod orientation;
+#[path = "../thumbnail.rs"]
+pub mod thumbnail;
 
 // Independent bounds on the file snapshot, decoded pixels and each GPU tile.
 // Image codecs can also own scratch space. These are not a process RSS limit.
@@ -47,6 +49,8 @@ impl Still {
             return Err(Error::Open);
         }
         shared.publish(Ok(Update {
+            still_revision: Some(self.revision),
+            timeline: None,
             output: Default::default(),
             subtitles: Default::default(),
             id,
@@ -90,11 +94,8 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     let count = revision.len().min(header.len() as u64) as usize;
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
-    let decode = match &header {
-        [137, 80, 78, 71, 13, 10, 26, 10, ..] => png,
-        [255, 216, 255, ..] => jpeg,
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => webp,
-        _ => return Ok(None),
+    let Some(decode) = thumbnail::decoder(&header) else {
+        return Ok(None);
     };
     file.rewind().map_err(|_| Error::Open)?;
     let bytes = read_file_bounded(&file, MAX_INPUT).map_err(|e| match e.kind() {

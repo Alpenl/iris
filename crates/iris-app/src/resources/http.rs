@@ -1,4 +1,5 @@
 //! Exact-object HTTP reads. No speculative request or implicit fallback to a full GET.
+mod cache;
 mod response;
 
 use std::{
@@ -6,10 +7,7 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -23,7 +21,7 @@ use iris_base::net::{
 use iris_core::ProfileMode;
 use url::{Host, Url};
 
-use super::ReadError;
+use super::{ReadError, ReadHandle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpDestination {
@@ -43,6 +41,12 @@ pub struct HttpSelection<'a> {
     pub authorization: Option<&'a str>,
 }
 
+/// Display clients may use this to avoid asking for an unusable approval.
+/// Creating a source always repeats the check on the selected representation.
+pub fn strong_http_revision(etag: &str) -> bool {
+    response::strong_tag(etag)
+}
+
 struct DestinationPolicy {
     target: Url,
     destination: HttpDestination,
@@ -52,6 +56,7 @@ struct DestinationPolicy {
 pub(super) struct Remote {
     scope: NetworkScope,
     headers: BTreeMap<String, String>,
+    cache: cache::Cache,
 }
 
 // Never expose the network client's context (which can include the request URL).
@@ -150,7 +155,7 @@ pub fn http_scope(
 impl Remote {
     pub(super) fn new(selection: HttpSelection<'_>, cancel: HttpCancel) -> Result<Self, ReadError> {
         let scope = http_scope(selection.mode, selection.url, selection.destination, cancel)?;
-        if !response::strong_tag(selection.etag)
+        if !strong_http_revision(selection.etag)
             || (selection.authorization.is_some() && scope.source().scheme() != "https")
         {
             return Err(ReadError::Denied);
@@ -164,18 +169,32 @@ impl Remote {
         let headers = pairs
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
-        Ok(Self { scope, headers })
+        Ok(Self {
+            scope,
+            headers,
+            cache: cache::Cache::default(),
+        })
+    }
+
+    pub(super) fn clear_cache(&self) {
+        self.cache.clear();
     }
 
     pub(super) fn read(
         &self,
         bytes: Range<u64>,
-        size: u64,
-        cancel: &HttpCancel,
-        expires: Instant,
-        cacheable: &AtomicBool,
+        reader: &ReadHandle,
     ) -> Result<Vec<u8>, ReadError> {
         // ReadScope checked both bounds and the per-call budget before any I/O.
+        let (ticket, hit) = self.cache.lookup(reader, &bytes);
+        if let Some(hit) = hit
+            && reader.cacheable()
+        {
+            return Ok(hit);
+        }
+        let cancel = &reader.cancel;
+        let expires = reader.scope.expires();
+        let size = reader.size();
         let len = bytes.end - bytes.start;
         let requested = HttpRange {
             offset: bytes.start,
@@ -184,7 +203,8 @@ impl Remote {
             total: Some(size),
         };
         let range = format!("bytes={}-{}", bytes.start, bytes.end - 1);
-        let deadline = expires.min(Instant::now() + Duration::from_secs(30));
+        let started = Instant::now();
+        let deadline = expires.min(started + Duration::from_secs(30));
         let mut stream = open_stream_once(
             Request {
                 method: "GET",
@@ -199,7 +219,8 @@ impl Remote {
         )
         .map_err(request_error)?;
         if !response::may_store(&stream.headers) {
-            cacheable.store(false, Ordering::Release);
+            reader.source.cacheable.store(false, Ordering::Release);
+            self.cache.clear();
         }
         response::verify(
             stream.status,
@@ -211,6 +232,12 @@ impl Remote {
             .map_err(request_error)?;
         if body.len() as u64 != len {
             return Err(ReadError::InvalidResponse);
+        }
+        if let Some(ttl) = response::fresh_for(&stream.headers) {
+            self.cache
+                .remember(reader, &ticket, bytes.start, &body, started + ttl);
+        } else {
+            self.cache.clear();
         }
         Ok(body)
     }

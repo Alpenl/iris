@@ -6,12 +6,14 @@ mod audio;
 pub mod diagnostics;
 pub mod document;
 pub mod download;
+pub mod feed;
 mod feedback;
 mod open;
 mod queue;
 pub mod resources;
 pub mod resume;
 pub mod shortcuts;
+pub mod transport_target;
 
 pub use feedback::{FeedbackError, FeedbackPreview};
 pub use open::{LocalBatch, LocalInput, LocalItem, OpenIntent, file_intent};

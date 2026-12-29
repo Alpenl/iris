@@ -1,0 +1,182 @@
+//! Isolated synthetic exchange through the shipping HTTP, WebDAV and byte
+//! reader. No system DNS, credentials, user files, plugins or renderer.
+mod save;
+use super::*;
+use iris_app::{
+    document::{DocumentError, DocumentView, PageTarget},
+    resources::{ReadError, ReadPurpose},
+};
+use std::{
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::{Ipv4Addr, TcpListener},
+};
+
+fn listener() -> (TcpListener, Review) {
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let addr = server.local_addr().unwrap();
+    let review = Review::new(&format!("http://{addr}/dav")).unwrap();
+    assert_eq!(review.destination, HttpDestination::ConfirmedLocal(addr));
+    (server, review)
+}
+
+fn exchange<T: Send>(
+    server: &TcpListener,
+    path: &str,
+    response: &str,
+    run: impl FnOnce() -> T + Send,
+) -> T {
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let result = std::thread::scope(|scope| {
+        let client = scope.spawn(run);
+        let expires = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match server.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(!client.is_finished() && Instant::now() < expires);
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                Err(e) => panic!("loopback failed: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        let timeout = Some(Duration::from_secs(2));
+        socket.set_read_timeout(timeout).unwrap();
+        socket.set_write_timeout(timeout).unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(headers.len() < 4096 && reader.read_line(&mut headers).unwrap() > 0);
+        }
+        assert!(!headers.to_lowercase().contains("authorization:"));
+        assert!(!headers.to_lowercase().contains("cookie:"));
+        if path.is_empty() {
+            assert!(headers.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
+            assert!(headers.contains("\r\nDepth: 1\r\n"));
+            let size: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(size < 1024);
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            assert!(std::str::from_utf8(&body).unwrap().contains("getetag"));
+        } else {
+            assert!(headers.starts_with("GET /dav/opaque HTTP/1.1\r\n"));
+            assert!(headers.contains(&format!("\r\nRange: bytes={path}\r\n")));
+            assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
+        }
+        drop(reader);
+        socket.write_all(response.as_bytes()).unwrap();
+        drop(socket);
+        client.join().unwrap()
+    });
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    result
+}
+
+#[test]
+fn anonymous_directory_approval_is_distinct_from_reading_the_selected_file() {
+    let (server, review) = listener();
+    let mut session = review.approve(7).unwrap();
+    let xml = r#"<multistatus xmlns="DAV:">
+        <response><href>/dav/opaque</href><propstat><prop>
+        <getcontentlength>8</getcontentlength><getetag>"v1"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        <response><href>/dav/neighbor.PDF</href><propstat><prop>
+        <getcontentlength>8</getcontentlength><getetag>W/"v1"</getetag>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        </multistatus>"#;
+    let reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+    let request = session.request(session.folder.clone()).unwrap();
+    let listing = exchange(&server, "", &reply, || request.run()).unwrap();
+    session.receive(listing).unwrap();
+    assert_eq!(session.rows().len(), 2);
+    assert!(session.open(1).is_err());
+    assert!(session.open(2).is_err());
+
+    let file = session.open(0).unwrap();
+    assert_eq!(file.title, "opaque");
+    let reader = file
+        .source
+        .grant(ReadPurpose::Open, 0..file.size, file.expires)
+        .unwrap();
+    assert_eq!(reader.identity().profile, 7);
+    assert!(!reader.cacheable());
+    assert_eq!(reader.read_at(0, 9), Err(ReadError::InvalidRange));
+    let response = "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nETag: \"v1\"\r\nContent-Range: bytes 0-7/8\r\n\r\n%PDF-1.4";
+    let mut view = exchange(&server, "0-7", response, || DocumentView::open(reader)).unwrap();
+    let request = view.request(PageTarget::First).unwrap();
+    let changed = "HTTP/1.1 412 Changed\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(
+        exchange(&server, "0-1", changed, || request.read_at(0, 2)),
+        Err(DocumentError::Read(ReadError::Changed))
+    );
+    assert_eq!(
+        request.check(),
+        Err(DocumentError::Read(ReadError::Revoked))
+    );
+    let other = session.open(0).unwrap();
+    let fresh = other
+        .source
+        .grant(ReadPurpose::Open, 0..8, other.expires)
+        .unwrap();
+    drop(session);
+    assert_eq!(fresh.read_at(0, 1), Err(ReadError::Revoked));
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn denial_redirect_and_oversize_never_return_a_listing_or_start_a_second_request() {
+    let (server, review) = listener();
+    let session = review.approve(1).unwrap();
+    for reply in [
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 307 Moved\r\nLocation: /dav/other/\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: 33554433\r\n\r\n",
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: 8\r\n\r\nshort",
+    ] {
+        let request = session.request(session.folder.clone()).unwrap();
+        assert!(exchange(&server, "", reply, || request.run()).is_err());
+    }
+}
+
+#[test]
+fn a_new_session_never_accepts_an_old_listing_even_for_the_same_endpoint() {
+    assert!(Review::new("http://fixture.invalid/dav").is_err());
+    assert!(Review::new("http://127.0.0.1:80/dav").is_err());
+    assert!(matches!(
+        Review::new("https://fixture.invalid/dav")
+            .unwrap()
+            .destination,
+        HttpDestination::Public
+    ));
+    let (server, review) = listener();
+    let root = review.folder.clone();
+    let mut other = Review::new(root.url().as_str())
+        .unwrap()
+        .approve(7)
+        .unwrap();
+    let session = review.approve(7).unwrap();
+    assert_ne!(other.id(), session.id());
+    assert!(matches!(other.request(root.clone()), Err(Error::Denied)));
+    assert_eq!(
+        other.receive(Listing(root.clone(), Vec::new())),
+        Err(Error::Denied)
+    );
+    let in_flight = session.request(root).unwrap();
+    drop(session);
+    assert!(matches!(in_flight.run(), Err(Error::Cancelled)));
+    other.expires = Instant::now();
+    assert!(matches!(
+        other.request(other.folder.clone()),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}

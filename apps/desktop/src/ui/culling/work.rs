@@ -1,0 +1,213 @@
+use super::{
+    Action, Context, Desktop, Job, MarkSnapshot, Plan, STOPPED, Use, Window, copy, reference,
+};
+use gpui::{PathPromptOptions, RenderImage};
+use iris_plugin_host::culling::Candidate;
+use std::sync::Arc;
+
+enum Reply {
+    Loaded(reference::Ready),
+    Saved(MarkSnapshot),
+    Selected(copy::Review),
+    Preview(Plan),
+    Copied(String),
+}
+
+impl Desktop {
+    pub(super) fn load_candidate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.culling_work(Action::Reload, window, cx);
+    }
+
+    pub(super) fn culling_work(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let Some(panel) = self.culling.panel.as_ref() else {
+            return;
+        };
+        if panel.pending.is_some() || !self.culling_live(cx) {
+            return;
+        }
+        let marks = if panel.can_mark {
+            let Some(permit) = self.culling_permit(Use::Marks, cx) else {
+                self.revoke_culling(window, cx);
+                return;
+            };
+            Some(permit)
+        } else if action == Action::Reload {
+            None
+        } else {
+            return;
+        };
+        let Some(job) = Job::new(panel.display.clone(), marks) else {
+            self.revoke_culling(window, cx);
+            return;
+        };
+        let panel = self.culling.panel.as_mut().expect("active panel");
+        let row = panel.album.right();
+        let seen = panel.stamp.zip(panel.marks);
+        let filter = panel.filter;
+        let photos = panel.album.photos();
+        let mut plan = None;
+        panel.status = match action {
+            Action::Reload => {
+                panel.marks = None;
+                panel.stamp = None;
+                if let Some(old) = panel.image.take() {
+                    let _ = window.drop_image(old);
+                }
+                "正在读取右图…"
+            }
+            Action::Rate(0..=5) if seen.is_some() => "正在保存评分…",
+            Action::Pick => "正在筛选目录中的照片…",
+            Action::Commit if panel.plan.is_some() => {
+                plan = panel.plan.take();
+                "正在复制。关闭将停止剩余操作，已完成的副本会保留。"
+            }
+            _ => return,
+        }
+        .to_owned();
+        panel.pending = Some(job.stop.clone());
+        let history = self.culling.history.clone();
+        self.mount_culling(window, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let worker = job.clone();
+            let candidate = row.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    worker.check()?;
+                    match action {
+                        Action::Reload => reference::load(profile, candidate, worker)
+                            .await
+                            .map(Reply::Loaded),
+                        Action::Rate(value) => {
+                            let (stamp, snapshot) = seen.ok_or(STOPPED)?;
+                            reference::rate(
+                                profile, history, candidate, stamp, snapshot, value, worker,
+                            )
+                            .await
+                            .map(Reply::Saved)
+                        }
+                        Action::Pick => copy::Review::selected(profile, photos, filter, worker)
+                            .await
+                            .map(Reply::Selected),
+                        Action::Commit => plan
+                            .ok_or(STOPPED)?
+                            .publish(profile, photos, filter, worker)
+                            .await
+                            .map(Reply::Copied),
+                        _ => Err(STOPPED),
+                    }
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.finish_culling(job, row, result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_culling(
+        &mut self,
+        job: Job,
+        row: Candidate,
+        result: Result<Reply, &'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.culling.panel.as_ref().is_some_and(|p| {
+            p.album.current(&row)
+                && p.pending
+                    .as_ref()
+                    .is_some_and(|stop| stop.same_token(&job.stop))
+        }) {
+            return;
+        }
+        if !self.culling_live(cx) || job.check().is_err() {
+            self.revoke_culling(window, cx);
+            return;
+        }
+        let panel = self.culling.panel.as_mut().expect("current reference");
+        match result {
+            Ok(Reply::Selected(review)) => {
+                panel.status = "请选择复制目标，下一步确认文件列表。".into();
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("选择复制目标，下一步确认文件列表".into()),
+                });
+                cx.notify();
+                cx.spawn_in(window, async move |view, cx| {
+                    let result = match picker.await {
+                        Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                            let worker = job.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    review
+                                        .prepare(paths.into_iter().next().ok_or(STOPPED)?, worker)
+                                        .map(Reply::Preview)
+                                })
+                                .await
+                        }
+                        Ok(Ok(None)) => Err("未选择目标，未复制照片。"),
+                        _ => Err("无法选择目标，请重试。"),
+                    };
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        view.finish_culling(job, row, result, window, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+            Ok(Reply::Loaded(ready)) => {
+                let image = ready.image;
+                if let Some(pixels) =
+                    image::RgbaImage::from_raw(image.width, image.height, image.bgra)
+                {
+                    panel.stamp = Some(image.revision);
+                    panel.image = Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])));
+                    panel.marks = ready.marks;
+                    panel.status = if panel.marks.is_some() {
+                        "左右键换右图，数字 0 至 5 评分并前进。"
+                    } else {
+                        "只读比较。授权管理标注后可评分与筛选。"
+                    }
+                    .to_owned();
+                } else {
+                    panel.status = "右图无法显示，请换一张。".to_owned();
+                }
+            }
+            Ok(Reply::Saved(snapshot)) => match panel.album.saved(&row, snapshot.media()) {
+                Some(true) => {
+                    panel.pending = None;
+                    self.load_candidate(window, cx);
+                    return;
+                }
+                Some(false) => {
+                    panel.marks = Some(snapshot);
+                    panel.status = "评分已保存，已到最后一张。".to_owned();
+                }
+                None => panel.status = STOPPED.to_owned(),
+            },
+            Ok(Reply::Preview(plan)) => {
+                panel.status = plan.review();
+                panel.plan = Some(plan);
+                panel.page = 0;
+            }
+            Ok(Reply::Copied(status)) => panel.status = status,
+            Err(error) => panel.status = error.to_owned(),
+        }
+        panel.pending = None;
+        self.mount_culling(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests;

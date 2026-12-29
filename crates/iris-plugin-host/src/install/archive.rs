@@ -17,7 +17,13 @@ use zip::{CompressionMethod, ZipArchive};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
-pub(super) fn inspect(bytes: &[u8]) -> Result<(Manifest, Vec<u8>), InstallError> {
+pub(super) struct Inspected {
+    pub(super) manifest: Manifest,
+    pub(super) raw_manifest: Vec<u8>,
+    pub(super) workspace: Option<Box<WorkbenchViewDoc>>,
+}
+
+pub(super) fn inspect(bytes: &[u8]) -> Result<Inspected, InstallError> {
     use InstallError::{Archive, Limit, UnsafePath};
     if bytes.len() > PACKAGE_LIMIT {
         return Err(Limit);
@@ -93,8 +99,12 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<(Manifest, Vec<u8>), InstallError>
     if manifest.entry.is_some() != files.contains_key("plugin.wasm") {
         return Err(Archive);
     }
-    validate_assets(&manifest, &files)?;
-    Ok((manifest, raw))
+    let workspace = validate_assets(&manifest, &files)?;
+    Ok(Inspected {
+        manifest,
+        raw_manifest: raw,
+        workspace,
+    })
 }
 
 fn check_asset(name: &str, bytes: &[u8]) -> Result<(), InstallError> {
@@ -123,7 +133,10 @@ fn check_asset(name: &str, bytes: &[u8]) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn validate_assets(manifest: &Manifest, files: &Files) -> Result<(), InstallError> {
+fn validate_assets(
+    manifest: &Manifest,
+    files: &Files,
+) -> Result<Option<Box<WorkbenchViewDoc>>, InstallError> {
     use InstallError::Asset;
     let read = |path: &str| files.get(path).ok_or(Asset);
     let mut default_keys = BTreeSet::new();
@@ -151,7 +164,10 @@ fn validate_assets(manifest: &Manifest, files: &Files) -> Result<(), InstallErro
         default_locale_keys: Some(default_keys),
     };
     let mut combined = DerivedWorkbenchScope::default();
-    let mut view = |path: &str, context: &WorkbenchValidationContext| -> Result<(), InstallError> {
+    let mut workspace = None;
+    let mut view = |path: &str,
+                    context: &WorkbenchValidationContext|
+     -> Result<WorkbenchViewDoc, InstallError> {
         let doc: WorkbenchViewDoc =
             bounded_json::decode_exact(read(path)?, MESSAGE_LIMIT).map_err(|_| Asset)?;
         let scope = doc
@@ -167,11 +183,11 @@ fn validate_assets(manifest: &Manifest, files: &Files) -> Result<(), InstallErro
             .merge(&scope.component, path)
             .map_err(|_| Asset)?;
         combined.region_ids.extend(scope.region_ids);
-        Ok(())
+        Ok(doc)
     };
     if let Some(workbench) = &manifest.workbench {
         ctx.auxiliary_ids = workbench.auxiliary_id_set();
-        view(&workbench.view, &ctx)?;
+        workspace = Some(Box::new(view(&workbench.view, &ctx)?));
         ctx.role = WorkbenchRole::Auxiliary;
         for auxiliary in &workbench.auxiliary {
             view(&auxiliary.view, &ctx)?;
@@ -193,5 +209,5 @@ fn validate_assets(manifest: &Manifest, files: &Files) -> Result<(), InstallErro
     {
         iris_api::validate_sfnt_font(read(path)?).map_err(|_| Asset)?;
     }
-    Ok(())
+    Ok(workspace)
 }

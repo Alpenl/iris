@@ -29,14 +29,14 @@ fn pin_error(name: &str) -> Diagnostic {
     )
 }
 
-struct Source {
-    root: PathBuf,
-    path: PathBuf,
-    kind: Template,
+pub(super) struct Source {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub kind: Template,
 }
 
 impl Source {
-    fn resolve(path: &Path) -> Result<Self, Diagnostic> {
+    pub(super) fn resolve(path: &Path) -> Result<Self, Diagnostic> {
         let metadata = input::metadata(path).map_err(|err| Diagnostic::input("input", "$", err))?;
         let root = if metadata.is_dir() {
             path
@@ -82,7 +82,7 @@ impl Source {
         })
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         self.path
             .file_name()
             .and_then(|v| v.to_str())
@@ -90,7 +90,7 @@ impl Source {
             .unwrap_or(self.kind.source().0)
     }
 
-    fn validate(
+    pub(super) fn validate(
         &self,
         data: &[u8],
         mode: Mode,
@@ -198,6 +198,10 @@ impl Source {
 }
 
 pub fn execute(request: &Request) -> Result<&'static str, Diagnostic> {
+    if request.mode == Mode::Reference {
+        crate::reference::check(&request.path)?;
+        return Ok("sdk_wire_samples");
+    }
     if let Mode::Create(kind) = request.mode {
         starter::create(kind, &request.path).map_err(|err| {
             let reason = if err.kind() == std::io::ErrorKind::AlreadyExists {

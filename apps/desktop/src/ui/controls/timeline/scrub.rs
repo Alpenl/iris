@@ -5,7 +5,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui::controls) struct Range {
     load: LoadId,
-    duration: Duration,
+    pub(super) duration: Duration,
 }
 
 impl Range {
@@ -13,10 +13,8 @@ impl Range {
         if !player.is_current(load) {
             return None;
         }
-        Some(Self {
-            load,
-            duration: player.state().duration?,
-        })
+        let duration = player.state().duration.filter(|t| !t.is_zero())?;
+        Some(Self { load, duration })
     }
 
     pub(in crate::ui::controls) fn at(self, ratio: f32) -> Duration {
@@ -36,11 +34,83 @@ pub(super) struct Preview {
     pub ratio: f32,
     pub width: f32,
     pub pressed: bool,
+    pub dragged: bool,
+    pub fine: Option<Scale>,
+    pointer: f32,
+}
+
+/// A short slider can still borrow space above the clocks on either side.
+/// Clamp the card to the viewport, independently of the seek hit area.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Placement {
+    pub left: f32,
+    pub width: f32,
+    pub picture: bool,
+}
+
+impl Placement {
+    pub(super) fn above(p: Preview, origin: f32, top: f32, viewport: f32) -> Self {
+        if ![origin, top, viewport].iter().all(|n| n.is_finite()) || viewport < 84. || top < 52. {
+            return Self::default();
+        }
+        let preferred = if p.fine.is_some() { 272. } else { 208. };
+        let width = p.width.clamp(144., preferred).min(viewport - 16.);
+        let local = if width <= p.width {
+            p.label_left(width)
+        } else {
+            p.pointer * p.width - width / 2.
+        };
+        let left = (origin + local).clamp(8., (viewport - 8. - width).max(8.)) - origin;
+        let picture = width >= 144. && top >= if p.fine.is_some() { 306. } else { 242. };
+        Self {
+            left,
+            width,
+            picture,
+        }
+    }
+}
+
+/// Keep the point under the initial click fixed at either end of the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Scale {
+    pub start: Duration,
+    pub end: Duration,
+}
+
+impl Scale {
+    fn new(range: Range, anchor: f32) -> Self {
+        let width = (range.duration / 8).min(Duration::from_secs(30));
+        let start = range
+            .at(anchor)
+            .saturating_sub(width.mul_f64(f64::from(anchor)))
+            .min(range.duration - width);
+        Self {
+            start,
+            end: start + width,
+        }
+    }
+
+    fn at(self, pointer: f32) -> Duration {
+        self.start + (self.end - self.start).mul_f64(f64::from(pointer))
+    }
 }
 
 impl Preview {
+    pub(super) fn at(self) -> Duration {
+        self.target(self.pointer)
+    }
+
+    fn target(self, pointer: f32) -> Duration {
+        self.fine
+            .map_or_else(|| self.range.at(pointer), |scale| scale.at(pointer))
+    }
+
+    pub(super) fn pointer(self) -> f32 {
+        self.pointer
+    }
+
     pub(super) fn label_left(self, label_width: f32) -> f32 {
-        (self.ratio * self.width - label_width / 2.).clamp(0., (self.width - label_width).max(0.))
+        (self.pointer * self.width - label_width / 2.).clamp(0., (self.width - label_width).max(0.))
     }
 }
 
@@ -48,6 +118,7 @@ impl Preview {
 pub(super) enum Pointer {
     Hover,
     Press,
+    Fine,
     Drag,
 }
 
@@ -70,12 +141,34 @@ impl Scrub {
         {
             return false;
         }
-        let next = ratio.map(|ratio| Preview {
-            range,
-            ratio,
-            width,
-            pressed: !matches!(event, Pointer::Hover),
-        });
+        let next = ratio
+            .filter(|r| r.is_finite() && width.is_finite() && width > 0.)
+            .map(|ratio| {
+                let pointer = ratio.clamp(0., 1.);
+                let fine = match event {
+                    Pointer::Fine if range.duration >= Duration::from_millis(8) => {
+                        Some(Scale::new(range, pointer))
+                    }
+                    Pointer::Drag => self.preview.and_then(|p| p.fine),
+                    _ => None,
+                };
+                let ratio = fine.map_or(pointer, |s| {
+                    s.at(pointer).div_duration_f64(range.duration) as f32
+                });
+                let dragged = matches!(event, Pointer::Drag)
+                    && self
+                        .preview
+                        .is_some_and(|p| p.dragged || p.pointer != pointer);
+                Preview {
+                    range,
+                    ratio,
+                    pointer,
+                    width,
+                    fine,
+                    dragged,
+                    pressed: !matches!(event, Pointer::Hover),
+                }
+            });
         let changed = self.preview != next;
         self.preview = next;
         changed
@@ -93,7 +186,7 @@ impl Scrub {
         let preview = self.preview.take()?;
         let ratio = ratio.filter(|v| v.is_finite())?.clamp(0., 1.);
         (preview.pressed && current == Some(preview.range))
-            .then(|| Action::Seek(preview.range.at(ratio)))
+            .then(|| Action::Seek(preview.target(ratio)))
     }
 }
 
@@ -206,13 +299,73 @@ mod tests {
     }
 
     #[test]
+    fn fine_drag_preserves_anchor_shows_local_range_and_commits_once() {
+        let mut player = Player::default();
+        let range = open(&mut player);
+        let mut scrub = Scrub::default();
+        assert!(scrub.point(Pointer::Fine, range, Some(0.25), 800.));
+        let start = scrub.preview.unwrap();
+        assert_eq!(start.at(), Duration::from_secs(5));
+        assert_eq!(start.fine.unwrap().start, Duration::from_millis(4375));
+        assert_eq!(start.fine.unwrap().end, Duration::from_millis(6875));
+        assert!(scrub.point(Pointer::Drag, range, Some(0.75), 800.));
+        let next = scrub.preview.unwrap();
+        assert_eq!(next.pointer(), 0.75);
+        assert_eq!(next.fine, start.fine);
+        assert_eq!(next.at(), Duration::from_millis(6250));
+        assert_eq!(player.state().position, Duration::from_secs(3));
+        assert_eq!(
+            scrub.release(Some(range), Some(0.5)),
+            Some(Action::Seek(Duration::from_millis(5625)))
+        );
+        assert!(scrub.release(Some(range), Some(1.)).is_none());
+    }
+
+    #[test]
+    fn fine_scale_never_exceeds_a_long_file_or_accepts_a_stale_pointer() {
+        let range = Range {
+            duration: Duration::MAX,
+            ..open(&mut Player::default())
+        };
+        for anchor in [0., 0.25, 0.5, 0.75, 1.] {
+            let mut scrub = Scrub::default();
+            assert!(scrub.point(Pointer::Fine, range, Some(anchor), 17.));
+            let preview = scrub.preview.unwrap();
+            assert_eq!(preview.at(), range.at(anchor));
+            let scale = preview.fine.unwrap();
+            assert_eq!(scale.end - scale.start, Duration::from_secs(30));
+            assert!(scale.end <= range.duration);
+            assert!(scrub.release(None, Some(anchor)).is_none());
+        }
+        let mut scrub = Scrub::default();
+        assert!(!scrub.point(Pointer::Fine, range, Some(0.1), f32::NAN));
+        assert!(!scrub.point(Pointer::Fine, range, Some(f32::NAN), 120.));
+        assert!(scrub.preview.is_none());
+    }
+
+    #[test]
+    fn short_slider_positions_the_tip_between_both_viewport_edges() {
+        let range = open(&mut Player::default());
+        let mut p = press(range).preview.unwrap();
+        p.width = 32.;
+        for left in [0., 28., 280.] {
+            let tip = Placement::above(p, left, 200., 320.);
+            assert!(tip.left + left >= 8.);
+            assert!(tip.left + left + tip.width <= 312.);
+            assert!(!tip.picture);
+        }
+        assert!(Placement::above(p, 0., 360., 320.).picture);
+        assert_eq!(Placement::above(p, 0., 50., 320.).width, 0.);
+    }
+
+    #[test]
     fn narrow_preview_and_endpoints_stay_in_bounds() {
         let range = open(&mut Player::default());
         let mut preview = press(range).preview.unwrap();
         assert_eq!(preview.label_left(60.), 20.);
-        preview.ratio = 0.;
+        preview.pointer = 0.;
         assert_eq!(preview.label_left(60.), 0.);
-        preview.ratio = 1.;
+        preview.pointer = 1.;
         assert_eq!(preview.label_left(60.), 140.);
         preview.width = 32.;
         assert_eq!(preview.label_left(60.), 0.);

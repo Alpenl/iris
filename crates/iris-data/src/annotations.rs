@@ -1043,6 +1043,7 @@ impl Card {
             session,
             note: self.id.0,
             draft: draft.map(|id| id.0),
+            caret: None,
             revision,
             media,
         })
@@ -1063,13 +1064,18 @@ impl Card {
         let fragment = item
             .fragment(target, attachment.as_deref())
             .ok_or(DbError::Invalid)?;
-        if !body.is_empty() {
-            body.push_str("\n\n");
+        let pos = target.caret.unwrap_or(body.len());
+        if !body.is_char_boundary(pos)
+            || (body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
+        {
+            return Err(DbError::Invalid);
         }
-        if body.len() + fragment.len() > NOTE_BYTES {
+        let prefix = if pos == 0 { "" } else { "\n\n" };
+        let suffix = if pos == body.len() { "" } else { "\n\n" };
+        if body.len() + prefix.len() + fragment.len() + suffix.len() > NOTE_BYTES {
             return Err(DbError::Limit);
         }
-        body.push_str(&fragment);
+        body.insert_str(pos, &format!("{prefix}{fragment}{suffix}"));
         if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
             if !References::read(&body).frames().any(|id| id == digest) {
                 return Err(DbError::Invalid);
@@ -1097,14 +1103,51 @@ impl Draft {
             .get(Collection::NoteDrafts, &key)?
             .ok_or(DbError::Conflict)?;
         if row.revision != revision
-            || !matches!(Checkpoint::read(db,&key,&row)?,
-            Checkpoint::Open{card,base,text,..} if card == self.card && base == self.base && text == self.markdown)
+            || !matches!(
+                Checkpoint::read(db, &key, &row)?,
+                Checkpoint::Open { card, base, text, .. }
+                    if card == self.card && base == self.base && text == self.markdown
+            )
         {
             return Err(DbError::Conflict);
         }
         self.card
             .selection(self.session, revision, Some(self.checkpoint))
             .ok_or(DbError::Invalid)
+    }
+
+    /// Capture a collapsed selection after composition has finished. Moving
+    /// it while the player captures a frame invalidates this choice.
+    pub fn insertion_target(&self, db: &Database<'_>, caret: usize) -> Result<AppendTarget> {
+        let target = self.append_target(db)?;
+        if target.media.is_none()
+            || !self.markdown.is_char_boundary(caret)
+            || (self.markdown[..caret].ends_with('\r') && self.markdown[caret..].starts_with('\n'))
+        {
+            return Err(DbError::Invalid);
+        }
+        Ok(AppendTarget {
+            caret: Some(caret),
+            ..target
+        })
+    }
+
+    /// Update this editor only after its exact recovery checkpoint has been
+    /// committed. Saving afterwards preserves the inserted text and images.
+    pub fn insert(
+        &mut self,
+        db: &mut Database<'_>,
+        target: AppendTarget,
+        caret: usize,
+        item: Addition,
+    ) -> Result<u64> {
+        if self.insertion_target(db, caret)? != target {
+            return Err(DbError::Conflict);
+        }
+        let (revision, body) = db.apply_addition(target, item)?;
+        self.markdown = body;
+        self.checkpoint_revision = Some(revision);
+        Ok(revision)
     }
 }
 
@@ -1113,6 +1156,14 @@ impl Database<'_> {
     /// silently choose another document or fork a copy. Returning only a
     /// revision prevents the sending plugin from seeing any existing text.
     pub fn append_note(&mut self, target: AppendTarget, item: Addition) -> Result<u64> {
+        if target.caret.is_some() {
+            return Err(DbError::Invalid);
+        }
+        self.apply_addition(target, item)
+            .map(|(revision, _)| revision)
+    }
+
+    fn apply_addition(&mut self, target: AppendTarget, item: Addition) -> Result<(u64, String)> {
         check_session(self, target.session)?;
         if target.profile.0 != self.profile_id() {
             return Err(DbError::Stale);
@@ -1133,7 +1184,12 @@ impl Database<'_> {
             else {
                 return Err(DbError::Conflict);
             };
-            if card.selection(self.session_id(), row.revision, Some(checkpoint)) != Some(target) {
+            if card.selection(self.session_id(), row.revision, Some(checkpoint))
+                != Some(AppendTarget {
+                    caret: None,
+                    ..target
+                })
+            {
                 return Err(DbError::Conflict);
             }
             let prior = self.get(Collection::Notes, &id.key())?;
@@ -1152,9 +1208,9 @@ impl Database<'_> {
                 id: checkpoint,
                 card,
                 base,
-                text,
+                text: text.clone(),
             })?;
-            return self.commit(
+            let revision = self.commit(
                 target.session,
                 &[Change {
                     collection: Collection::NoteDrafts,
@@ -1162,7 +1218,8 @@ impl Database<'_> {
                     expected: Some(target.revision),
                     value: &encoded,
                 }],
-            );
+            )?;
+            return Ok((revision, text));
         }
 
         let note = self.note(id)?;
@@ -1170,7 +1227,7 @@ impl Database<'_> {
             return Err(DbError::Conflict);
         }
         for (key, row) in self.list(Collection::NoteDrafts, "")? {
-            if matches!(Checkpoint::read(self,&key,&row)?,Checkpoint::Open{card,..} if card.id == id)
+            if matches!(Checkpoint::read(self, &key, &row)?, Checkpoint::Open { card, .. } if card.id == id)
             {
                 return Err(DbError::Conflict);
             }
@@ -1185,7 +1242,7 @@ impl Database<'_> {
         publish_immutable(self, &doc.file_name(), body.as_bytes(), None)?;
         note.verify(self)?;
         doc.contents(self)?;
-        self.commit(
+        let revision = self.commit(
             target.session,
             &[Change {
                 collection: Collection::Notes,
@@ -1193,6 +1250,7 @@ impl Database<'_> {
                 expected: Some(target.revision),
                 value: &value,
             }],
-        )
+        )?;
+        Ok((revision, body))
     }
 }

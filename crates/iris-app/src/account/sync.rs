@@ -1,9 +1,18 @@
 //! First merge and full recheck after a cursor expires. All comparisons
 //! happen locally. A preview is neither a transport payload nor a grant to
 //! enable sync, unlock a device, clear an outbox or delete a user's files.
+mod fields;
+mod pending;
+pub use fields::{Comparison, Field, Side};
+mod recovery;
+pub(super) use pending::Outbox;
+pub use pending::{Batch, Cost, Delivery};
+pub use recovery::{Cursor, Merged, Resolution};
+
 use super::{Account, Authority, Id, Lease, Local, Space};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
     time::Instant,
 };
 
@@ -94,6 +103,9 @@ pub enum PreviewError {
     WrongOwner,
     FullSnapshotRequired,
     EmptySelection,
+    NoPendingChanges,
+    OverQuota,
+    CommitFailed,
     InconsistentRecord,
     Stale,
 }
@@ -111,6 +123,7 @@ pub enum Decision {
 
 pub struct Row {
     key: Key,
+    profile: Id,
     pub local: Option<LocalRow>,
     pub remote: Option<RemoteRow>,
     pub decision: Decision,
@@ -133,19 +146,26 @@ fn compare(local: Option<LocalRow>, remote: Option<RemoteRow>) -> Result<Decisio
                 OfferLocal
             }
         }
+        (Some(a), Some(b)) if a.base.is_some_and(|base| base > b.revision) => {
+            return Err(PreviewError::Stale);
+        }
         (Some(a), Some(b)) if a.record.value != b.record.value => {
             let same_base = a.base == Some(b.revision);
             if same_base && a.change.is_none() {
                 return Err(PreviewError::InconsistentRecord);
             }
-            if matches!(
+            if same_base {
+                // Includes a deliberate local choice rebased on this exact revision.
+                OfferLocal
+            } else if matches!(
                 (a.record.value, b.record.value),
                 (Some(Value::Progress { session: left, .. }), Some(Value::Progress { session: right, .. })) if left != right
             ) {
                 // A deliberate rewatch must never lose to the larger timestamp.
                 Conflict
-            } else if same_base {
-                OfferLocal
+            } else if a.record.value.is_none() {
+                // A stale restored live copy cannot silently undo a tombstone.
+                Conflict
             } else if a.base.is_some() && a.change.is_none() {
                 TakeRemote
             } else {
@@ -175,6 +195,8 @@ fn index<T: Copy + Eq>(
 
 pub struct Preview {
     lease: Lease,
+    scope: Weak<()>,
+    changes: BTreeSet<Id>,
     local: Stamp,
     remote: Stamp,
     summary: Summary,
@@ -220,6 +242,22 @@ pub fn preview(
     if local.coverage != Coverage::Full || remote.coverage != Coverage::Full {
         return Err(PreviewError::FullSnapshotRequired);
     }
+    if account
+        .outbox
+        .latest
+        .get(&remote.stamp.space)
+        .is_some_and(|revision| remote.stamp.revision < *revision)
+        || remote
+            .rows
+            .iter()
+            .any(|row| row.revision > remote.stamp.revision)
+        || local
+            .rows
+            .iter()
+            .any(|row| row.base.is_some_and(|base| base > remote.stamp.revision))
+    {
+        return Err(PreviewError::Stale);
+    }
     let selected = BTreeSet::from_iter(categories.iter().copied());
     if selected.is_empty() {
         return Err(PreviewError::EmptySelection);
@@ -242,10 +280,12 @@ pub fn preview(
             omitted += 1;
             continue;
         }
+        let profile = local.stamp.local.profile;
         let local = left.get(&key).copied();
         let remote = right.get(&key).copied();
         rows.push(Row {
             key,
+            profile,
             local,
             remote,
             decision: compare(local, remote)?,
@@ -253,6 +293,8 @@ pub fn preview(
     }
     Ok(Preview {
         lease,
+        scope: Arc::downgrade(&account.outbox.scope),
+        changes,
         local: local.stamp,
         remote: remote.stamp,
         summary: Summary {
@@ -269,7 +311,8 @@ pub fn preview(
 impl Preview {
     /// Late UI draws must not reveal another profile's counts or positions.
     pub fn review<'a>(&'a self, account: &'a Account, now: Instant) -> Option<&'a Summary> {
-        account.current(&self.lease, now).then_some(&self.summary)
+        (self.scope.strong_count() != 0 && account.current(&self.lease, now))
+            .then_some(&self.summary)
     }
 
     /// After user review, consume this preview once and recheck both
@@ -282,10 +325,21 @@ impl Preview {
         now: Instant,
         apply: impl FnOnce(&[Row]) -> T,
     ) -> Result<T, PreviewError> {
-        if !account.current(&self.lease, now) || local != self.local || remote != self.remote {
+        self.verify(account, local, remote, now)?;
+        Ok(apply(&self.summary.rows))
+    }
+
+    fn verify(
+        &self,
+        account: &Account,
+        local: Stamp,
+        remote: Stamp,
+        now: Instant,
+    ) -> Result<(), PreviewError> {
+        if self.review(account, now).is_none() || local != self.local || remote != self.remote {
             return Err(PreviewError::Stale);
         }
-        Ok(apply(&self.summary.rows))
+        Ok(())
     }
 }
 

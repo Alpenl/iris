@@ -1,10 +1,13 @@
 //! The same typed command and keymap supply labels, search and activation.
+use crate::ui::kit::{Appearance, Change};
 use iris_app::shortcuts::{Command, Content, Keymap, Scheme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Page {
     Commands,
     Settings,
+    Appearance,
+    Account,
     Guide,
     Schemes,
     Keys(Content),
@@ -19,12 +22,33 @@ pub(super) enum Item {
     Speed,
     Feedback,
     Plugins,
+    Sources,
+    Feed,
+    Adjust(Change),
     Scheme(Scheme),
     Record { add: bool },
     Reset,
     Disable,
     Import(Option<Content>),
     Export(Option<Content>),
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Menu {
+    pub appearance: Appearance,
+    pub normal: bool,
+    pub profile: bool,
+}
+
+impl Menu {
+    pub fn permits(self, item: Item) -> bool {
+        match item {
+            Item::Feed => self.normal && self.profile,
+            Item::Sources => self.normal,
+            Item::Adjust(change) => self.appearance.supports(change),
+            _ => true,
+        }
+    }
 }
 
 pub(super) struct Candidate {
@@ -43,6 +67,16 @@ pub(super) fn content_name(content: Content) -> &'static str {
     }
 }
 
+fn content_en(content: Content) -> &'static str {
+    match content {
+        Content::Video => "Video",
+        Content::Audio => "Audio",
+        Content::Image => "Photo",
+        Content::Document => "Document",
+        Content::Idle => "Idle",
+    }
+}
+
 pub(super) fn scheme_name(scheme: Scheme) -> &'static str {
     match scheme {
         Scheme::Iris => "Iris",
@@ -53,10 +87,24 @@ pub(super) fn scheme_name(scheme: Scheme) -> &'static str {
 }
 
 impl Page {
-    pub(super) fn title(self) -> String {
+    pub(super) fn title(self, a: Appearance) -> String {
+        if a.english() {
+            return match self {
+                Self::Commands => "Command palette".into(),
+                Self::Settings => "Settings".into(),
+                Self::Appearance => "Appearance".into(),
+                Self::Account => "Account and sync".into(),
+                Self::Guide => "Getting started".into(),
+                Self::Schemes => "Shortcut schemes".into(),
+                Self::Keys(content) => format!("{} shortcuts", content_en(content)),
+                Self::Editor(content, cmd) => format!("{} · {}", content_en(content), cmd.en()),
+            };
+        }
         match self {
             Self::Commands => "命令面板".into(),
             Self::Settings => "设置".into(),
+            Self::Appearance => "外观".into(),
+            Self::Account => "账号与同步".into(),
             Self::Guide => "帮助与入门".into(),
             Self::Schemes => "快捷键方案".into(),
             Self::Keys(content) => format!("{}快捷键", content_name(content)),
@@ -71,10 +119,14 @@ impl Item {
             Self::Run(cmd) => (cmd.zh().into(), cmd.en()),
             Self::Page(Page::Editor(_, cmd)) => (cmd.zh().into(), cmd.en()),
             Self::Page(page) => (
-                page.title(),
+                page.title(Appearance::default()),
                 match page {
                     Page::Commands => "command palette",
                     Page::Settings => "settings preferences",
+                    Page::Appearance => {
+                        "appearance theme language fonts size 主题 语言 字体 字号 界面大小"
+                    }
+                    Page::Account => "account guest sign in login sync 访客 登录 账户 云同步",
                     Page::Guide => "help getting started tutorial 引导",
                     Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
                     Page::Keys(scope) => match scope {
@@ -97,6 +149,9 @@ impl Item {
                 "feedback guest private 访客 问题 帮助与反馈",
             ),
             Self::Plugins => ("插件中心".into(), "plugins extensions 扩展"),
+            Self::Sources => ("浏览 WebDAV 来源".into(), "browse webdav source"),
+            Self::Feed => ("浏览合成信息流".into(), "browse sample feed"),
+            Self::Adjust(change) => (change.names().0.into(), change.names().1),
             Self::Scheme(s) => (scheme_name(s).into(), s.id()),
             Self::Record { add: false } => ("录制主快捷键".into(), "record replace"),
             Self::Record { add: true } => ("添加备用快捷键".into(), "record add"),
@@ -108,8 +163,42 @@ impl Item {
     }
 }
 
-fn candidate(item: Item, content: Content, map: &Keymap, query: &str) -> Option<Candidate> {
-    let (name, aliases) = item.label();
+impl Item {
+    fn english(self, a: Appearance) -> String {
+        match self {
+            Self::Run(cmd) | Self::Page(Page::Editor(_, cmd)) => cmd.en().into(),
+            Self::Page(page) => page.title(a),
+            Self::Audio => "Audio settings".into(),
+            Self::Speed => "Playback speed".into(),
+            Self::Feedback => "Offline feedback".into(),
+            Self::Plugins => "Plugin center".into(),
+            Self::Sources => "Browse WebDAV sources".into(),
+            Self::Feed => "Browse sample feed".into(),
+            Self::Adjust(change) => a.title(change).into(),
+            Self::Scheme(s) => scheme_name(s).into(),
+            Self::Record { add: false } => "Record primary shortcut".into(),
+            Self::Record { add: true } => "Add alternate shortcut".into(),
+            Self::Reset => "Restore default shortcut".into(),
+            Self::Disable => "Clear all shortcuts for this command".into(),
+            Self::Import(_) => "Import shortcuts…".into(),
+            Self::Export(_) => "Export shortcuts…".into(),
+        }
+    }
+}
+
+fn candidate(
+    a: Appearance,
+    item: Item,
+    content: Content,
+    map: &Keymap,
+    query: &str,
+) -> Option<Candidate> {
+    let (zh, aliases) = item.label();
+    let name = if a.english() {
+        item.english(a)
+    } else {
+        zh.clone()
+    };
     let key = match item {
         Item::Run(cmd) => Some((cmd, content)),
         Item::Page(Page::Editor(scope, cmd)) => Some((cmd, scope)),
@@ -125,20 +214,32 @@ fn candidate(item: Item, content: Content, map: &Keymap, query: &str) -> Option<
             // as an effective shortcut for the command they used to invoke.
             for original in originals {
                 if matches!(original.to_ascii_lowercase().as_str(), "tab" | "f6") {
-                    labels.push(format!("原 {} 用于导航", original.to_ascii_uppercase()));
+                    let key = original.to_ascii_uppercase();
+                    labels.push(if a.english() {
+                        format!("{key} now navigates")
+                    } else {
+                        format!("原 {key} 用于导航")
+                    });
                 }
             }
             labels.join(" · ")
         }
-        (_, Item::Scheme(scheme)) if scheme == map.scheme() => "当前方案".into(),
+        (_, Item::Scheme(scheme)) if scheme == map.scheme() => {
+            a.label("当前方案", "Current").into()
+        }
         (_, Item::Page(Page::Schemes)) => scheme_name(map.scheme()).into(),
         (_, Item::Import(Some(scope)) | Item::Export(Some(scope))) => {
-            format!("仅{}", content_name(scope))
+            if a.english() {
+                format!("{} only", content_en(scope))
+            } else {
+                format!("仅{}", content_name(scope))
+            }
         }
         (_, Item::Page(_)) => "›".into(),
+        (_, Item::Adjust(setting)) => a.value(setting).into(),
         _ => String::new(),
     };
-    let text = format!("{name} {aliases} {hint} {recorded}").to_ascii_lowercase();
+    let text = format!("{name} {zh} {aliases} {hint} {recorded}").to_ascii_lowercase();
     query
         .split_whitespace()
         .all(|term| {
@@ -148,7 +249,39 @@ fn candidate(item: Item, content: Content, map: &Keymap, query: &str) -> Option<
         .then_some(Candidate { item, name, hint })
 }
 
+/// Stored extension bindings are not active shortcuts until this exact
+/// installation, content scope and map have passed confirmation.
+pub(super) fn extension_hint(
+    a: Appearance,
+    map: &Keymap,
+    cmd: Command,
+    content: Content,
+    status: iris_app::shortcuts::extension::Status,
+) -> String {
+    use iris_app::shortcuts::{Chord, Focus, Route, extension::Status};
+    match status {
+        Status::Restored if cmd.awaits_extension() && cmd.applies(content) => {
+            let mut labels = Vec::new();
+            for raw in map.recorded(cmd, content) {
+                if let Ok(key) = Chord::parse(&raw)
+                    && map.resolve(content, Focus::Content, &key) == Route::Blocked
+                {
+                    let text = key.display(map.host());
+                    if !labels.contains(&text) {
+                        labels.push(text);
+                    }
+                }
+            }
+            labels.join(" · ")
+        }
+        Status::AwaitingConfirmation => a.label("快捷键待确认", "Shortcut pending").into(),
+        Status::Conflict => a.label("快捷键冲突", "Shortcut conflict").into(),
+        _ => String::new(),
+    }
+}
+
 pub(super) fn results(
+    menu: Menu,
     page: Page,
     content: Content,
     map: &Keymap,
@@ -161,11 +294,16 @@ pub(super) fn results(
         if available(Command::TogglePause) {
             items.extend([Item::Speed, Item::Audio]);
         }
-        items.push(Item::Page(Page::Schemes));
+        items.extend([Item::Page(Page::Appearance), Item::Page(Page::Schemes)]);
         for scope in Content::ALL {
             items.push(Item::Page(Page::Keys(scope)));
         }
-        items.extend([Item::Plugins, Item::Page(Page::Guide), Item::Feedback]);
+        items.extend([
+            Item::Page(Page::Account),
+            Item::Plugins,
+            Item::Page(Page::Guide),
+            Item::Feedback,
+        ]);
     };
     match page {
         Page::Commands => {
@@ -183,6 +321,7 @@ pub(super) fn results(
                     items.push(Item::Run(cmd));
                 }
             }
+            items.extend([Item::Sources, Item::Feed]);
             settings(&mut items);
             items.extend(
                 Command::ALL
@@ -193,6 +332,15 @@ pub(super) fn results(
             );
         }
         Page::Settings => settings(&mut items),
+        Page::Appearance => items.extend(Change::ALL.map(Item::Adjust)),
+        Page::Account => {
+            for cmd in [OpenFile, OpenFolder] {
+                if available(cmd) {
+                    items.push(Item::Run(cmd));
+                }
+            }
+            items.push(Item::Feedback);
+        }
         Page::Guide => {
             items.push(Item::Feedback);
             for cmd in [OpenFile, OpenFolder, Command::JumpToTime, OpenSettings] {
@@ -224,7 +372,8 @@ pub(super) fn results(
     }
     items
         .into_iter()
-        .filter_map(|item| candidate(item, content, map, query))
+        .filter(|item| menu.permits(*item))
+        .filter_map(|item| candidate(menu.appearance, item, content, map, query))
         .collect()
 }
 
@@ -236,10 +385,17 @@ mod tests {
     fn bilingual_search_matches_every_term_and_preserves_displaced_bindings() {
         let mut map = Keymap::default();
         let find = |map: &Keymap, q: &str| {
-            results(Page::Commands, Content::Video, map, q, |_| true)
-                .into_iter()
-                .map(|row| row.item)
-                .collect::<Vec<_>>()
+            results(
+                Menu::default(),
+                Page::Commands,
+                Content::Video,
+                map,
+                q,
+                |_| true,
+            )
+            .into_iter()
+            .map(|row| row.item)
+            .collect::<Vec<_>>()
         };
         assert!(find(&map, "打开 FILE").contains(&Item::Run(Command::OpenFile)));
         assert_eq!(
@@ -267,7 +423,7 @@ mod tests {
             )
         };
         let entries = |page| {
-            results(page, Content::Idle, &map, "", idle)
+            results(Menu::default(), page, Content::Idle, &map, "", idle)
                 .into_iter()
                 .map(|row| row.item)
                 .collect::<Vec<_>>()
@@ -281,14 +437,49 @@ mod tests {
     }
 
     #[test]
+    fn guest_page_only_links_available_local_commands_and_offline_feedback() {
+        let map = Keymap::default();
+        for (page, query) in [(Page::Commands, "guest sync"), (Page::Settings, "账号")] {
+            let rows = results(Menu::default(), page, Content::Idle, &map, query, |_| false);
+            assert!(rows.iter().any(|r| r.item == Item::Page(Page::Account)));
+        }
+        let rows = results(
+            Menu::default(),
+            Page::Account,
+            Content::Idle,
+            &map,
+            "",
+            |cmd| cmd == Command::OpenFile,
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.item).collect::<Vec<_>>(),
+            [Item::Run(Command::OpenFile), Item::Feedback]
+        );
+    }
+
+    #[test]
     fn settings_expose_real_schemes_and_independent_content_scopes() {
         let map = Keymap::default();
-        let schemes = results(Page::Schemes, Content::Video, &map, "", |_| true);
+        let schemes = results(
+            Menu::default(),
+            Page::Schemes,
+            Content::Video,
+            &map,
+            "",
+            |_| true,
+        );
         for scheme in Scheme::ALL {
             assert!(schemes.iter().any(|row| row.item == Item::Scheme(scheme)));
         }
         for content in [Content::Audio, Content::Video, Content::Image] {
-            let rows = results(Page::Keys(content), Content::Idle, &map, "space", |_| false);
+            let rows = results(
+                Menu::default(),
+                Page::Keys(content),
+                Content::Idle,
+                &map,
+                "space",
+                |_| false,
+            );
             let cmd = if content == Content::Image {
                 Command::PhotoAdvance
             } else {
@@ -304,7 +495,14 @@ mod tests {
     #[test]
     fn every_scope_has_its_own_editor_and_navigation_is_not_advertised_as_active() {
         let map = Keymap::default();
-        let pages = results(Page::Settings, Content::Idle, &map, "", |_| false);
+        let pages = results(
+            Menu::default(),
+            Page::Settings,
+            Content::Idle,
+            &map,
+            "",
+            |_| false,
+        );
         for scope in Content::ALL {
             assert!(
                 pages
@@ -312,9 +510,79 @@ mod tests {
                     .any(|row| row.item == Item::Page(Page::Keys(scope)))
             );
         }
-        let directory = results(Page::Commands, Content::Idle, &map, "tab 目录", |_| true);
+        let directory = results(
+            Menu::default(),
+            Page::Commands,
+            Content::Idle,
+            &map,
+            "tab 目录",
+            |_| true,
+        );
         assert_eq!(directory.len(), 1);
         assert_eq!(directory[0].name, Command::ToggleDirectory.zh());
         assert!(directory[0].hint.contains("用于导航"));
+    }
+    #[test]
+    fn reserving_an_extension_key_never_displays_it_as_an_active_shortcut() {
+        use iris_app::shortcuts::extension::{Availability, ExtensionBindings, Status};
+        let map = Keymap::default();
+        let cmd = Command::PhotoCompare;
+        let owner = 42u8;
+        let mut extensions = ExtensionBindings::default();
+        let label =
+            |status| extension_hint(Appearance::default(), &map, cmd, Content::Image, status);
+        let status = |bindings: &ExtensionBindings<u8>| {
+            bindings.status(&map, cmd, Content::Image, Availability::Ready(&owner))
+        };
+        assert_eq!(label(status(&extensions)), "快捷键待确认");
+        assert!(label(Status::Locked).is_empty());
+        assert_eq!(label(Status::Conflict), "快捷键冲突");
+        let review = extensions
+            .review(&map, cmd, Content::Image, &owner)
+            .unwrap();
+        extensions.confirm(&map, review, &owner).unwrap();
+        assert_eq!(label(status(&extensions)), "C");
+        extensions.revoke(&owner);
+        assert_eq!(label(status(&extensions)), "快捷键待确认");
+    }
+
+    #[test]
+    fn appearance_search_stays_bilingual_after_switching_and_rejects_missing_fonts() {
+        let map = Keymap::default();
+        let mut menu = Menu::default();
+        assert!(!menu.permits(Item::Adjust(Change::Mono)));
+        menu.appearance = Appearance::new(Some("Test Mono"));
+        menu.appearance.apply(Change::Language);
+        let rows = results(
+            menu,
+            Page::Appearance,
+            Content::Idle,
+            &map,
+            "主题 theme",
+            |_| false,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Theme");
+        assert_eq!(rows[0].hint, "Graphite Modular");
+        assert_eq!(Page::Account.title(menu.appearance), "Account and sync");
+        let rows = results(menu, Page::Appearance, Content::Idle, &map, "", |_| false);
+        assert_eq!(rows.len(), Change::ALL.len());
+    }
+
+    #[test]
+    fn an_old_source_row_is_unavailable_after_losing_the_profile_or_normal_mode() {
+        let map = Keymap::default();
+        for (normal, profile) in [(false, false), (true, false), (false, true), (true, true)] {
+            let menu = Menu {
+                normal,
+                profile,
+                ..Default::default()
+            };
+            let rows = results(menu, Page::Commands, Content::Idle, &map, "", |_| false);
+            for (item, expected) in [(Item::Feed, normal && profile), (Item::Sources, normal)] {
+                assert_eq!(menu.permits(item), expected);
+                assert_eq!(rows.iter().any(|r| r.item == item), expected);
+            }
+        }
     }
 }

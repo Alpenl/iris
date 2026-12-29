@@ -134,9 +134,10 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
     };
     let mut details = div().flex().flex_col().gap(px(4.)).flex_1().min_w_0();
     let tags = item
-        .tags
-        .iter()
-        .map(|tag| tag.label())
+        .detail
+        .as_deref()
+        .into_iter()
+        .chain(item.tags.iter().map(|tag| tag.label()))
         .collect::<Vec<_>>()
         .join(" · ");
     let head = div()
@@ -151,7 +152,19 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
                 .child(item.owner.id().to_owned()),
         )
         .child(div().text_color(rgb(SECONDARY)).child(item.status.label()))
-        .when(item.status != Status::Disabled, |head| {
+        .when(item.configurable, |head| {
+            head.child(
+                button(
+                    page,
+                    Action::Preview,
+                    "plugins-preview",
+                    format!("预览并启用本窗工作区 {}", item.owner.id()),
+                    cx,
+                )
+                .child("启用…"),
+            )
+        })
+        .when(item.can_disable(), |head| {
             head.child(
                 button(
                     page,
@@ -168,7 +181,14 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
         details = details.child(div().truncate().text_color(rgb(SECONDARY)).child(tags));
     }
     if item.permissions.is_empty() {
-        return details.child(status("plugins-no-permission", "未声明额外权限"));
+        let label = if item.status == Status::Unverified {
+            "未核验发布者或安装包，无法启用。"
+        } else if item.owner.registration().is_none() {
+            "目录没有权限提示。"
+        } else {
+            "未声明额外权限"
+        };
+        return details.child(status("plugins-no-permission", label));
     }
     let mut rows = div()
         .id("plugins-permissions")
@@ -190,6 +210,7 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
             Grant::None => "未授权",
             Grant::User => "已授权",
             Grant::Delegated => "已委托",
+            Grant::Hint => "目录提示",
         };
         let label = format!("{permission}，{state}");
         let row = div()
@@ -201,7 +222,7 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
             .gap(px(6.))
             .child(div().min_w_0().flex_1().truncate().child(permission))
             .child(div().text_color(rgb(SECONDARY)).child(state));
-        rows = rows.child(if grant == Grant::None {
+        rows = rows.child(if !grant.granted() {
             row.role(Role::Group).aria_label(label)
         } else {
             row.child(
@@ -219,6 +240,86 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
     details.child(rows)
 }
 
+fn review_panel(
+    page: &Rc<Page>,
+    review: &super::activation::Review,
+    height: f32,
+    cx: &Context<Desktop>,
+) -> Div {
+    let plan = &review.plan;
+    let mut effects = vec![format!("只在此窗口启用 {}", plan.owner.id())];
+    if review.replacing {
+        effects.push("会替换当前工作区。".to_owned());
+    }
+    if let Some(surface) = &plan.surface {
+        let edge = if surface.left { "左" } else { "右" };
+        let commands = surface
+            .commands
+            .iter()
+            .map(|cmd| cmd.zh())
+            .collect::<Vec<_>>()
+            .join("、");
+        effects.push(if commands.is_empty() {
+            format!("在{edge}侧放置内容面板。")
+        } else {
+            format!("在{edge}侧显示{commands}。")
+        });
+        if surface.content {
+            effects.push("内容面板不会自动启动查看器。".to_owned());
+        }
+    }
+    if let Some(open) = plan.directory {
+        effects.push(
+            if open {
+                "展开目录。"
+            } else {
+                "收起目录。"
+            }
+            .to_owned(),
+        );
+    }
+    if plan.needs_theme {
+        effects.push("允许更改本窗配色，授权一小时，关闭窗口时终止。".to_owned());
+    } else if plan.colors.is_some() {
+        effects.push("使用预设指定的内置主题。".to_owned());
+    }
+    if plan.skipped {
+        effects.push("其余窗口、播放和来源设置保持原样。".to_owned());
+    }
+    effects.push("不运行插件代码。可用“恢复”退出。".to_owned());
+    let label = effects.join("\n");
+    let confirm = if plan.needs_theme {
+        "同意主题权限并启用"
+    } else {
+        "确认启用"
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .id("plugins-effects")
+                .role(Role::Group)
+                .aria_label(label.clone())
+                .max_h(px(height + 20.))
+                .overflow_y_scroll()
+                .track_scroll(&page.list)
+                .child(label),
+        )
+        .child(
+            button(
+                page,
+                Action::Confirm(plan.needs_theme),
+                "plugins-approve",
+                format!("{confirm} {}", plan.owner.id()),
+                cx,
+            )
+            .text_color(rgb(ACCENT))
+            .child(confirm),
+        )
+}
+
 impl Desktop {
     pub(in crate::ui) fn plugins_overlay(
         &self,
@@ -229,26 +330,83 @@ impl Desktop {
         let page = &panel.page;
         let data = &page.snapshot;
         let live = self
-            .plugin_center
+            .plugin_owner()
             .read(cx)
             .current(profile(self.mode), data);
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 20.).clamp(280., 680.);
         let height = (f32::from(size.height) - 174.).clamp(86., 248.);
+        let browse = if data.directory.is_some() {
+            "重新选择"
+        } else {
+            "本地目录"
+        };
+        let title = if live && page.review.is_some() {
+            "确认工作区影响"
+        } else if data.examples {
+            "隔离示例"
+        } else if live && data.directory.is_some() {
+            "本地目录"
+        } else {
+            "插件中心"
+        };
+        let (refresh, refresh_name) = if live && page.review.is_some() {
+            ("取消", "取消启用，返回列表")
+        } else if live && data.directory.is_some() {
+            ("返回", "返回安装列表")
+        } else {
+            ("刷新", "刷新插件状态")
+        };
         let header = div()
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(div().flex_1().text_size(px(16.)).child("插件中心"))
-            .child(
-                button(page, Action::Refresh, "plugins-refresh", "刷新插件状态", cx).child("刷新"),
-            )
+            .child(div().flex_1().text_size(px(16.)).child(title))
+            .when(
+                live && data.allows_local()
+                    && !data.examples
+                    && page.review.is_none()
+                    && panel.loading.is_none(),
+                |header| {
+                    header.child(
+                        button(
+                            page,
+                            Action::Browse,
+                            "plugins-browse",
+                            "选择本地插件目录 JSON 文件",
+                            cx,
+                        )
+                        .child(browse),
+                    )
+                },
+            );
+        #[cfg(feature = "devtools")]
+        let header = header.when(
+            live && data.allows_local() && page.review.is_none() && panel.loading.is_none(),
+            |header| {
+                let label = if data.examples {
+                    "退出示例"
+                } else {
+                    "隔离示例"
+                };
+                header.child(
+                    button(page, Action::Examples, "plugins-examples", label, cx).child(label),
+                )
+            },
+        );
+        let header = header
+            .when(panel.loading.is_none(), |header| {
+                header.child(
+                    button(page, Action::Refresh, "plugins-refresh", refresh_name, cx)
+                        .child(refresh),
+                )
+            })
             .child(button(page, Action::Close, "plugins-close", "关闭插件中心", cx).child("关闭"));
         let mut dialog = div()
             .id(&page.handles[0].1)
             .role(Role::Dialog)
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-            .aria_label("插件中心")
+            .aria_label(title)
             .w(px(width))
             .flex()
             .flex_col()
@@ -259,11 +417,15 @@ impl Desktop {
             .bg(rgb(0x191a1d))
             .text_color(rgb(TEXT))
             .child(header);
-        if !live {
+        if let Some(loading) = &panel.loading {
+            dialog = dialog.child(status("plugins-loading", loading.label));
+        } else if !live {
             dialog = dialog.child(status(
                 "plugins-stale",
                 "插件或权限已变化。请刷新后再操作。",
             ));
+        } else if let Some(review) = &page.review {
+            dialog = dialog.child(review_panel(page, review, height, cx));
         } else {
             if data.can_filter() {
                 let tag = format!("标签 · {}", data.filters.tag.label());
@@ -317,6 +479,24 @@ impl Desktop {
             }
             if let Some(message) = page.message {
                 dialog = dialog.child(status("plugins-message", message));
+            } else if data.examples {
+                dialog = dialog.child(status(
+                    "plugins-example-note",
+                    "仅本窗口的内嵌示例，不读取安装记录。",
+                ));
+            } else if data.directory.is_some() {
+                dialog = dialog.child(status(
+                    "plugins-discovery",
+                    "目录仅供查找，权限提示不代表安装包声明或已授权。",
+                ));
+            } else if data
+                .current()
+                .is_some_and(|item| item.status == Status::Unverified)
+            {
+                dialog = dialog.child(status(
+                    "plugins-unverified",
+                    "仅显示本机安装记录，没有运行插件。",
+                ));
             } else if data.current().is_some() {
                 dialog = dialog.child(status(
                     "plugins-scope",

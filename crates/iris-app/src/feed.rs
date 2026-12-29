@@ -1,0 +1,318 @@
+//! A finite, offline source for the native multi-view sample. Occurrences
+//! belong to the list. A post or attachment may appear in several rows.
+pub use iris_core::library::{Location, Mark};
+use iris_core::resource::ResourceId;
+
+const SOURCE: u64 = u64::from_be_bytes(*b"IRISFEED");
+const PAGE: usize = 32;
+pub const LIMIT: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    profile: u64,
+    session: u64,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub occurrence: u64,
+    pub post: ResourceId,
+    pub attachments: [ResourceId; 2],
+}
+
+impl Row {
+    pub fn caption(self) -> String {
+        format!(
+            "{} · {}",
+            self.post.object,
+            match self.post.object % 4 {
+                1 => "录音棚里的左右声道",
+                2 => "对比两段测试脉冲",
+                3 => "留意声音之间的停顿",
+                _ => "试听不同频率的提示音",
+            }
+        )
+    }
+}
+
+/// A durable locator is data, never a file, reader, login or grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Locator {
+    pub version: u8,
+    pub revision: u64,
+    pub occurrence: u64,
+    pub post: ResourceId,
+    pub attachment: ResourceId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Prepend,
+    Reverse,
+    Remove(u64),
+    SwapAttachments,
+    More,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Stale,
+    Limit,
+    Missing,
+    DifferentContent,
+}
+
+pub struct Feed {
+    version: Version,
+    next: u64,
+    rows: Vec<Row>,
+}
+
+impl Feed {
+    pub fn new(profile: u64, session: u64) -> Self {
+        let mut feed = Self {
+            version: Version {
+                profile,
+                session,
+                revision: 1,
+            },
+            next: 1,
+            rows: Vec::with_capacity(PAGE),
+        };
+        for _ in 0..PAGE {
+            let row = feed.new_row();
+            feed.rows.push(row);
+        }
+        feed
+    }
+
+    fn new_row(&mut self) -> Row {
+        let occurrence = self.next;
+        self.next += 1;
+        // The eighth item deliberately reposts the first of each group.
+        let number = if occurrence.is_multiple_of(8) {
+            occurrence - 7
+        } else {
+            occurrence
+        };
+        let item = |object| ResourceId {
+            profile: self.version.profile,
+            account: 0,
+            source: SOURCE,
+            object,
+            revision: 1,
+            representation: 1,
+        };
+        let post = item(number);
+        let base = (1 << 48) + 2 * number;
+        Row {
+            occurrence,
+            post,
+            attachments: [item(base), item(base + 1)],
+        }
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
+    }
+    pub fn owns(&self, profile: u64, session: u64) -> bool {
+        self.version.profile == profile && self.version.session == session
+    }
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+    pub fn index(&self, occurrence: u64) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| row.occurrence == occurrence)
+    }
+    pub fn resolve(&self, locator: Locator) -> Result<usize, Error> {
+        if locator.version != 1 || locator.revision > self.version.revision {
+            return Err(Error::Stale);
+        }
+        let index = self.index(locator.occurrence).ok_or(Error::Missing)?;
+        let row = self.rows[index];
+        if row.post != locator.post || !row.attachments.contains(&locator.attachment) {
+            return Err(Error::DifferentContent);
+        }
+        Ok(index)
+    }
+
+    /// Revalidate authorizations separately from a saved locator. A callback
+    /// made before a filter, refresh or re-login must never act on a new row.
+    pub fn current(&self, version: Version, item: Locator) -> bool {
+        self.version == version && self.resolve(item).is_ok()
+    }
+
+    /// Only this sample's prefix and account are eligible for its favorites.
+    pub fn object(location: &Location) -> Option<u64> {
+        match location {
+            Location::Remote {
+                source: SOURCE,
+                account: 0,
+                object,
+            } => Some(*object),
+            _ => None,
+        }
+    }
+
+    /// The host captures the top row of each live view before this call.
+    /// A missing row moves to a survivor in the old order, without modifying
+    /// the user's saved locator. All other rows keep their exact occurrence.
+    pub fn edit(&mut self, base: Version, edit: Edit, views: &mut [View]) -> Result<(), Error> {
+        if base != self.version {
+            return Err(Error::Stale);
+        }
+        let revision = base.revision.checked_add(1).ok_or(Error::Limit)?;
+        match edit {
+            Edit::Prepend | Edit::More => {
+                let count = if edit == Edit::More {
+                    PAGE.min(LIMIT - self.rows.len())
+                } else {
+                    1
+                };
+                if count == 0
+                    || self.rows.len() + count > LIMIT
+                    || self.next + count as u64 >= 1 << 46
+                {
+                    return Err(Error::Limit);
+                }
+                for _ in 0..count {
+                    let row = self.new_row();
+                    if edit == Edit::Prepend {
+                        self.rows.insert(0, row);
+                    } else {
+                        self.rows.push(row);
+                    }
+                }
+            }
+            Edit::Reverse => self.rows.reverse(),
+            Edit::SwapAttachments => {
+                for row in &mut self.rows {
+                    row.attachments.swap(0, 1);
+                }
+            }
+            Edit::Remove(id) => {
+                let index = self.index(id).ok_or(Error::Missing)?;
+                if self.rows.len() == 1 {
+                    return Err(Error::Limit);
+                }
+                self.rows.remove(index);
+                let next = self.rows[index.min(self.rows.len() - 1)];
+                for view in views {
+                    if view.selected == id {
+                        view.select(next);
+                        view.displaced = true;
+                    }
+                    if view.top == id {
+                        view.top = next.occurrence;
+                        view.inset = 0.;
+                        view.displaced = true;
+                    }
+                    if view.expanded == Some(id) {
+                        view.expanded = None;
+                    }
+                }
+            }
+        }
+        self.version.revision = revision;
+        Ok(())
+    }
+}
+
+/// Short-lived reading state is private to a pane. In particular, returning
+/// from an attachment does not change the neighboring view or its bookmark.
+#[derive(Clone)]
+pub struct View {
+    selected: u64,
+    attachment: ResourceId,
+    top: u64,
+    inset: f32,
+    bookmark: Option<Locator>,
+    pub expanded: Option<u64>,
+    pub displaced: bool,
+}
+
+impl View {
+    pub fn new(feed: &Feed) -> Self {
+        let row = feed.rows[0];
+        Self {
+            selected: row.occurrence,
+            attachment: row.attachments[0],
+            top: row.occurrence,
+            inset: 0.,
+            bookmark: None,
+            expanded: None,
+            displaced: false,
+        }
+    }
+    pub fn selected(&self) -> u64 {
+        self.selected
+    }
+    pub fn select(&mut self, row: Row) {
+        if self.selected != row.occurrence {
+            self.attachment = row.attachments[0];
+        }
+        self.selected = row.occurrence;
+        self.displaced = false;
+    }
+    pub fn next_attachment(&mut self, feed: &Feed) {
+        if let Some(row) = feed.index(self.selected).map(|i| feed.rows[i]) {
+            self.attachment = row.attachments[usize::from(row.attachments[0] == self.attachment)];
+        }
+    }
+    pub fn locator(&self, feed: &Feed) -> Option<Locator> {
+        let row = feed.rows[feed.index(self.selected)?];
+        row.attachments
+            .contains(&self.attachment)
+            .then_some(Locator {
+                version: 1,
+                revision: feed.version.revision,
+                occurrence: self.selected,
+                post: row.post,
+                attachment: self.attachment,
+            })
+    }
+    pub fn save(&mut self, feed: &Feed) {
+        self.bookmark = self.locator(feed);
+    }
+    pub fn restore(&mut self, feed: &Feed) -> Result<usize, Error> {
+        let saved = self.bookmark.ok_or(Error::Missing)?;
+        self.go_to(feed, saved)
+    }
+    fn go_to(&mut self, feed: &Feed, saved: Locator) -> Result<usize, Error> {
+        let index = feed.resolve(saved)?;
+        self.select(feed.rows[index]);
+        self.attachment = saved.attachment;
+        Ok(index)
+    }
+    /// A user can save a new bookmark or expand another row during playback.
+    /// Restore only the cursor and viewport, never the entire prior view.
+    pub fn back(&mut self, feed: &Feed, saved: Locator, origin: &View) -> Result<usize, Error> {
+        let index = self.go_to(feed, saved)?;
+        if let Some((top, inset)) = origin.top(feed) {
+            self.remember_top(feed, top, inset);
+        } else {
+            self.remember_top(feed, index, 0.);
+        }
+        Ok(index)
+    }
+    pub fn remember_top(&mut self, feed: &Feed, index: usize, inset: f32) {
+        if let Some(row) = feed.rows.get(index) {
+            self.top = row.occurrence;
+            self.inset = if inset.is_finite() { inset.max(0.) } else { 0. };
+        }
+    }
+    pub fn top(&self, feed: &Feed) -> Option<(usize, f32)> {
+        Some((feed.index(self.top)?, self.inset))
+    }
+}
+
+#[cfg(test)]
+#[path = "feed/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/probes/feed/player.rs"]
+mod player;

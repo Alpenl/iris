@@ -12,18 +12,23 @@ use iris_data::ProfileMode;
 use std::time::Instant;
 
 impl Desktop {
-    fn current_progress(&self) -> Option<Target> {
+    /// A verified selection can carry explicit annotations without an
+    /// automatic resume session. Only Tracking ever observes or saves time.
+    pub(super) fn current_progress(&self) -> Option<Target> {
         let target = self.target?;
         let profile = self.profile.as_ref()?;
         if self.mode != Mode::Normal
+            || target.mode != ProfileMode::Normal
             || profile.session_id() != target.session
             || profile.profile_id() != target.media.profile.0
             || !self.player.is_current(target.load)
         {
             return None;
         }
-        self.history
-            .as_ref()?
+        let Some(history) = self.history.as_ref() else {
+            return Some(target);
+        };
+        history
             .borrow()
             .target(ProfileMode::Normal, target.media, target.load)
             .filter(|candidate| *candidate == target)
@@ -49,14 +54,24 @@ impl Desktop {
         if !self.player.is_current(id) {
             return;
         }
-        let Some(client) = self
-            .profile
-            .clone()
-            .filter(|_| self.mode == Mode::Normal && self.history.is_some())
-        else {
+        let Some(client) = self.profile.clone().filter(|_| self.mode == Mode::Normal) else {
             self.start_request(request, window, cx);
             return;
         };
+        if self.history.is_none() {
+            // Do not look up a standalone path or start a progress load.
+            // The library may already have verified this explicit selection.
+            self.target = verified
+                .filter(|key| key.profile.0 == client.profile_id())
+                .map(|media| Target {
+                    session: client.session_id(),
+                    mode: ProfileMode::Normal,
+                    media,
+                    load: id,
+                });
+            self.start_request(request, window, cx);
+            return;
+        }
         let selection = if explicit_user {
             OpenChoice::capture(&request)
         } else {

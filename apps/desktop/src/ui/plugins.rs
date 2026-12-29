@@ -1,9 +1,11 @@
 //! A window owns its panel and focus. A normal profile shares one GPUI entity
 //! for metadata and sessions across its windows. No plugin is run by this UI.
+mod activation;
 mod catalog;
+mod loading;
 mod presentation;
 
-use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
+use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, kit::command_button};
 use crate::startup::Mode;
 pub(super) use catalog::PluginCenter;
 use catalog::{Change, Filters, Grant, PAGE_SIZE, Snapshot, Status};
@@ -26,7 +28,10 @@ fn profile(mode: Mode) -> ProfileMode {
 
 impl PluginCenter {
     pub(super) fn new(mode: Mode) -> Self {
-        Self::for_profile(profile(mode))
+        Self::with_trust(
+            profile(mode),
+            iris_plugin_host::catalog::LocalTrust::default(),
+        )
     }
 }
 
@@ -34,12 +39,18 @@ pub(super) struct Panel {
     prior: WeakFocusHandle,
     page: Rc<Page>,
     _updates: Subscription,
+    loading: Option<loading::Loading>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Close,
     Refresh,
+    Browse,
+    Preview,
+    Confirm(bool),
+    #[cfg(feature = "devtools")]
+    Examples,
     Tag,
     Status,
     Previous,
@@ -51,6 +62,7 @@ enum Action {
 
 struct Page {
     snapshot: Snapshot,
+    review: Option<activation::Review>,
     handles: Vec<(Action, FocusHandle)>,
     list: ScrollHandle,
     permissions: ScrollHandle,
@@ -61,6 +73,13 @@ impl Page {
     fn new(snapshot: Snapshot, message: Option<&'static str>, cx: &Context<Desktop>) -> Rc<Self> {
         let mut handles = Vec::new();
         let mut add = |action| handles.push((action, cx.focus_handle()));
+        if snapshot.allows_local() {
+            if !snapshot.examples {
+                add(Action::Browse);
+            }
+            #[cfg(feature = "devtools")]
+            add(Action::Examples);
+        }
         add(Action::Refresh);
         add(Action::Close);
         if snapshot.can_filter() {
@@ -75,24 +94,51 @@ impl Page {
             add(Action::Next);
         }
         if let Some(item) = snapshot.current() {
-            if item.status != Status::Disabled {
+            if item.configurable {
+                add(Action::Preview);
+            }
+            if item.can_disable() {
                 add(Action::Change(Change::Disable));
             }
             if !item.permissions.is_empty() {
                 add(Action::Permissions);
             }
             for &(cap, grant) in &item.permissions {
-                if grant != Grant::None {
+                if grant.granted() {
                     add(Action::Change(Change::Revoke(cap)));
                 }
             }
         }
         Rc::new(Self {
             snapshot,
+            review: None,
             handles,
             list: ScrollHandle::new(),
             permissions: ScrollHandle::new(),
             message,
+        })
+    }
+
+    fn confirmation(
+        snapshot: Snapshot,
+        review: activation::Review,
+        cx: &Context<Desktop>,
+    ) -> Rc<Self> {
+        let handles = [
+            Action::Refresh,
+            Action::Close,
+            Action::Confirm(review.plan.needs_theme),
+        ]
+        .into_iter()
+        .map(|key| (key, cx.focus_handle()))
+        .collect();
+        Rc::new(Self {
+            snapshot,
+            review: Some(review),
+            handles,
+            list: ScrollHandle::new(),
+            permissions: ScrollHandle::new(),
+            message: None,
         })
     }
 
@@ -121,7 +167,7 @@ impl Page {
             .handles
             .iter()
             .find(|(key, _)| *key == action)
-            .map_or(&self.handles[0].1, |(_, handle)| handle);
+            .map_or_else(|| self.handle(Action::Refresh), |(_, handle)| handle);
         window.focus(target, cx);
     }
 }
@@ -139,7 +185,7 @@ impl Desktop {
             .unwrap_or_else(|| self.focus.clone())
             .downgrade();
         let snapshot =
-            self.plugin_center
+            self.plugin_owner()
                 .read(cx)
                 .snapshot(profile(self.mode), Filters::default(), None);
         let page = Page::new(snapshot, None, cx);
@@ -152,12 +198,13 @@ impl Desktop {
             window,
             cx,
         );
-        let updates = cx.observe_in(&self.plugin_center, window, |view, center, window, cx| {
-            if let Some(panel) = &view.plugins
+        let updates = cx.observe_in(self.plugin_owner(), window, |view, center, window, cx| {
+            if let Some(panel) = &mut view.plugins
                 && !center
                     .read(cx)
                     .current(profile(view.mode), &panel.page.snapshot)
             {
+                panel.loading = None;
                 panel.page.focus(Action::Refresh, window, cx);
                 cx.notify();
             }
@@ -166,7 +213,9 @@ impl Desktop {
             prior,
             page,
             _updates: updates,
+            loading: None,
         });
+        self.read_plugins(false, window, cx);
         cx.notify();
     }
 
@@ -194,22 +243,53 @@ impl Desktop {
             return;
         }
 
+        if self.plugins.as_ref().is_some_and(|p| p.loading.is_some()) {
+            return;
+        }
         let mode = profile(self.mode);
         let old = &page.snapshot;
+        let mut directory = old.directory.clone();
         let mut filters = old.filters;
         let mut preferred = old.current().map(|entry| &entry.owner);
         let mut focus = action;
         let mut message = None;
-        if !self.plugin_center.read(cx).current(mode, old) && action != Action::Refresh {
+        if !self.plugin_owner().read(cx).current(mode, old) && action != Action::Refresh {
             // An event may have queued before another window's edit.
             message = Some("插件或权限已变化，未执行原操作。");
+            directory = None;
+            filters = Filters::default();
             focus = Action::Refresh;
         } else {
             match action {
                 Action::Close | Action::Permissions => return,
-                Action::Refresh => {}
-                Action::Tag => filters.tag = filters.tag.next(),
-                Action::Status => filters.status = filters.status.next(),
+                Action::Refresh => {
+                    if directory.take().is_some() {
+                        filters = Filters::default();
+                        preferred = None;
+                    }
+                }
+                Action::Browse => {
+                    self.read_plugins(true, window, cx);
+                    return;
+                }
+                Action::Preview => match self.preview_configuration(page, window, cx) {
+                    Ok(()) => return,
+                    Err(problem) => message = Some(problem),
+                },
+                Action::Confirm(consent) => {
+                    match self.confirm_configuration(page, consent, window, cx) {
+                        Ok(()) => return,
+                        Err(problem) => message = Some(problem),
+                    }
+                    focus = Action::Refresh;
+                }
+                #[cfg(feature = "devtools")]
+                Action::Examples => match self.toggle_plugin_examples(page, window, cx) {
+                    Ok(()) => return,
+                    Err(problem) => message = Some(problem),
+                },
+                Action::Tag => filters.tag = filters.tag.next(directory.is_some()),
+                Action::Status => filters.status = filters.status.next(directory.is_some()),
                 Action::Previous | Action::Next | Action::Select(_) => {
                     let position = match action {
                         Action::Select(i) => i,
@@ -223,13 +303,16 @@ impl Desktop {
                     preferred = old.items.get(position).map(|entry| &entry.owner);
                 }
                 Action::Change(change) => {
-                    let changed = self.plugin_center.update(cx, |center, cx| {
+                    let changed = self.plugin_owner().update(cx, |center, cx| {
                         let changed = center.apply(mode, old, change);
                         if changed {
                             cx.notify();
                         }
                         changed
                     });
+                    if changed {
+                        self.check_workspace(window, cx);
+                    }
                     message = Some(match (changed, change) {
                         (true, Change::Disable) => "此资料的所有窗口已停用该插件。",
                         (true, Change::Revoke(_)) => "此资料已撤销该项权限。",
@@ -240,9 +323,9 @@ impl Desktop {
             }
         }
         let snapshot = self
-            .plugin_center
+            .plugin_owner()
             .read(cx)
-            .snapshot(mode, filters, preferred);
+            .project(mode, filters, preferred, directory);
         if matches!(focus, Action::Select(_)) {
             focus = Action::Select(snapshot.selected);
         }
@@ -252,6 +335,9 @@ impl Desktop {
         next.focus(focus, window, cx);
         if let Some(panel) = self.plugins.as_mut() {
             panel.page = next;
+        }
+        if action == Action::Refresh && page.review.is_none() {
+            self.read_plugins(false, window, cx);
         }
         cx.notify();
     }
@@ -265,14 +351,25 @@ impl Desktop {
         let Some(panel) = &self.plugins else { return };
         let page = panel.page.clone();
         let live = self
-            .plugin_center
+            .plugin_owner()
             .read(cx)
             .current(profile(self.mode), &page.snapshot);
         let stroke = &event.keystroke;
         if stroke.modifiers.platform || stroke.modifiers.control || stroke.modifiers.alt {
             return;
         }
+        if panel.loading.is_some() {
+            match stroke.key.as_str() {
+                "escape" if !event.is_held => self.plugin_action(&page, Action::Close, window, cx),
+                "tab" | "f6" => page.focus(Action::Close, window, cx),
+                _ => return,
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let permissions = live
+            && page.review.is_none()
             && page
                 .snapshot
                 .current()
@@ -281,14 +378,35 @@ impl Desktop {
         match stroke.key.as_str() {
             "escape" if !event.is_held => self.plugin_action(&page, Action::Close, window, cx),
             "tab" | "f6" => {
-                let count = if live { page.handles.len() } else { 2 };
-                let current = page.handles[..count]
-                    .iter()
-                    .position(|(_, h)| h.is_focused(window));
+                let handles = if live {
+                    &page.handles[..]
+                } else {
+                    let start = page
+                        .handles
+                        .iter()
+                        .position(|(key, _)| *key == Action::Refresh)
+                        .unwrap_or(0);
+                    &page.handles[start..start + 2]
+                };
+                let count = handles.len();
+                let current = handles.iter().position(|(_, h)| h.is_focused(window));
                 let next = current.map_or(0, |i| {
                     (i + if stroke.modifiers.shift { count - 1 } else { 1 }) % count
                 });
-                page.focus(page.handles[next].0, window, cx);
+                page.focus(handles[next].0, window, cx);
+            }
+            key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down")
+                if live && page.review.is_some() =>
+            {
+                let mut offset = page.list.offset();
+                match key {
+                    "up" | "pageup" => offset.y += px(50.),
+                    "down" | "pagedown" => offset.y -= px(50.),
+                    "home" => offset.y = px(0.),
+                    _ => offset.y = -page.list.max_offset().y,
+                }
+                page.list.set_offset(offset);
+                cx.notify();
             }
             key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down")
                 if permissions && (inspect || !matches!(key, "up" | "down")) =>
@@ -306,7 +424,7 @@ impl Desktop {
                 page.permissions.set_offset(offset);
                 cx.notify();
             }
-            "up" | "down" if live && page.snapshot.current().is_some() => {
+            "up" | "down" if live && page.review.is_none() && page.snapshot.current().is_some() => {
                 let count = page.snapshot.items.len();
                 let step = if stroke.key == "up" { count - 1 } else { 1 };
                 let next = (page.snapshot.selected + step) % count;

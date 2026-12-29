@@ -1,0 +1,18 @@
+{
+  "event": "window",
+  "window": "2",
+  "generation": {
+    "media": "3",
+    "seek": "9",
+    "context": "4"
+  },
+  "body": {
+    "event": "seeked",
+    "generation": {
+      "media": "3",
+      "seek": "9",
+      "context": "4"
+    },
+    "position": 119.75
+  }
+}

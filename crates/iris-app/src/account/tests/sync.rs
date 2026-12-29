@@ -1,9 +1,22 @@
 //! Fixtures represent already paired, local records. No service or media I/O.
 use super::*;
 use crate::account::sync::{
-    Category, Coverage, Decision, Key, LocalRow, PreviewError, Quota, Record, RemoteRow, Snapshot,
-    Stamp, Value, preview,
+    Category, Cost, Coverage, Decision, Key, LocalRow, PreviewError, Quota, Record, RemoteRow,
+    Snapshot, Stamp, Value, preview,
 };
+
+const EMPTY: Quota = Quota {
+    used: 0,
+    limit: 100,
+};
+
+fn new_change(n: u64) -> [Cost; 1] {
+    [Cost {
+        change: id(n),
+        previous: 0,
+        next: 1,
+    }]
+}
 
 fn stamp(account: u64, revision: u64) -> Stamp {
     Stamp {
@@ -312,4 +325,156 @@ fn selections_and_revision_headers_are_rechecked_and_a_missing_remote_never_resu
             .confirm(&a, ours.stamp, stamp(10, 19), now, |_| panic!())
             .is_err()
     );
+}
+
+#[test]
+fn pending_ids_never_follow_a_different_login_or_a_replayed_approval() {
+    let now = Instant::now();
+    let mut account = profile();
+    assert_eq!(account.pending_count(now), None);
+    let lease = login(&mut account, 10, now);
+    let rows = [LocalRow {
+        record: record(Category::Favorite, 1, Some(Value::Favorite)),
+        base: None,
+        change: Some(id(1)),
+    }];
+    let local = snapshot(stamp(10, 3), &rows);
+    let remote = snapshot(stamp(10, 8), &[]);
+    let plan = preview(&account, lease, &[Category::Favorite], local, remote, now).unwrap();
+    assert_eq!(account.pending_count(now), Some(0));
+    let approved = plan
+        .confirm_pending(
+            &mut account,
+            local.stamp,
+            remote.stamp,
+            now,
+            EMPTY,
+            &new_change(1),
+        )
+        .unwrap();
+    assert_eq!(account.pending_count(now), Some(1));
+    assert!(account.logout().is_some());
+    let _second = login(&mut account, 11, now);
+    assert_eq!(account.pending_count(now), Some(0));
+    assert!(
+        approved
+            .dispatch(&account, local.stamp, remote.stamp, now, |_, _| panic!())
+            .is_err()
+    );
+    assert!(account.logout().is_some());
+    let current = login(&mut account, 10, now);
+    assert_eq!(account.pending_count(now), Some(1));
+    let approve = |account: &mut Account, lease| {
+        preview(account, lease, &[Category::Favorite], local, remote, now)
+            .unwrap()
+            .confirm_pending(
+                account,
+                local.stamp,
+                remote.stamp,
+                now,
+                EMPTY,
+                &new_change(1),
+            )
+            .unwrap()
+    };
+    let first = approve(&mut account, current);
+    let (inflight, response) = first
+        .dispatch(&account, local.stamp, remote.stamp, now, |_, ids| {
+            assert_eq!(ids, [id(1)]);
+            ids.to_vec()
+        })
+        .unwrap();
+    let fresh = account.lease(Authority::Iris(space(10)), now).unwrap();
+    let next = approve(&mut account, fresh);
+    assert!(
+        inflight
+            .acknowledge(
+                &mut account,
+                local.stamp,
+                remote.stamp,
+                now,
+                response,
+                |_| panic!()
+            )
+            .is_err()
+    );
+    let (inflight, response) = next
+        .dispatch(&account, local.stamp, remote.stamp, now, |_, ids| {
+            ids.to_vec()
+        })
+        .unwrap();
+    assert!(
+        inflight
+            .acknowledge(
+                &mut account,
+                local.stamp,
+                remote.stamp,
+                now,
+                response,
+                |_| false
+            )
+            .is_err()
+    );
+    assert_eq!(account.pending_count(now), Some(1));
+}
+
+#[test]
+fn queued_identity_and_receipts_must_match_before_a_local_commit() {
+    let now = Instant::now();
+    let mut account = profile();
+    let _lease = login(&mut account, 10, now);
+    let ours = stamp(10, 1);
+    let theirs = stamp(10, 2);
+    let approve = |account: &mut Account, key, base| {
+        let rows = [LocalRow {
+            record: record(Category::Favorite, key, Some(Value::Favorite)),
+            change: Some(id(7)),
+            base,
+        }];
+        let lease = account.lease(Authority::Iris(ours.space), now).unwrap();
+        preview(
+            account,
+            lease,
+            &[Category::Favorite],
+            snapshot(ours, &rows),
+            snapshot(theirs, &[]),
+            now,
+        )
+        .unwrap()
+        .confirm_pending(account, ours, theirs, now, EMPTY, &new_change(7))
+    };
+    assert!(matches!(
+        approve(&mut account, 1, Some(id(1))),
+        Err(PreviewError::NoPendingChanges)
+    ));
+    assert_eq!(account.pending_count(now), Some(0));
+
+    let batch = approve(&mut account, 1, None).unwrap();
+    assert!(
+        batch
+            .dispatch(&account, ours, stamp(10, 3), now, |_, _| panic!())
+            .is_err()
+    );
+    assert!(matches!(
+        approve(&mut account, 2, None),
+        Err(PreviewError::InconsistentRecord)
+    ));
+    for receipt in [&[][..], &[id(8)], &[id(7), id(7)]] {
+        let batch = approve(&mut account, 1, None).unwrap();
+        let (delivery, receipt) = batch
+            .dispatch(&account, ours, theirs, now, |_, _| receipt)
+            .unwrap();
+        assert_eq!(
+            delivery.acknowledge(&mut account, ours, theirs, now, receipt, |_| panic!()),
+            Err(PreviewError::InconsistentRecord)
+        );
+        assert_eq!(account.pending_count(now), Some(1));
+    }
+    let batch = approve(&mut account, 1, None).unwrap();
+    assert!(
+        batch
+            .dispatch(&account, ours, theirs, later(now), |_, _| panic!())
+            .is_err()
+    );
+    assert_eq!(account.pending_count(later(now)), None);
 }

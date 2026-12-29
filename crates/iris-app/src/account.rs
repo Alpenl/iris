@@ -25,7 +25,7 @@ pub struct Local {
     pub device: Id,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Space {
     pub service: Id,
     pub account: Id,
@@ -172,11 +172,28 @@ impl Request {
     }
 }
 
+/// Retain the local request identity across asynchronous transport and
+/// decoding. It is never serialized or supplied by the recipient.
+pub struct Response<T> {
+    origin: Weak<()>,
+    value: T,
+}
+
+impl<T> Response<T> {
+    pub fn map<U>(self, decode: impl FnOnce(T) -> U) -> Response<U> {
+        Response {
+            origin: self.origin,
+            value: decode(self.value),
+        }
+    }
+}
+
 struct Pending {
     lifetime: Arc<()>,
     action: Action,
     deadline: Instant,
     callback_used: bool,
+    in_flight: bool,
 }
 
 pub enum Granted {
@@ -230,6 +247,7 @@ pub struct Account {
     pending: Option<Pending>,
     signed_in: Option<(Identity, Permission)>,
     external: BTreeMap<External, Permission>,
+    outbox: sync::Outbox,
 }
 
 impl Account {
@@ -299,6 +317,7 @@ impl Account {
             action,
             deadline,
             callback_used: false,
+            in_flight: false,
         });
         Ok(request)
     }
@@ -348,9 +367,46 @@ impl Account {
         Ok(())
     }
 
-    /// Commit only the reply to this exact attempt. The host supplies a
-    /// compare-and-store operation for an already staged secure credential.
-    /// Unavailable vaults keep the adapter handle for this session only.
+    /// Bind one asynchronous service operation to the original request. A
+    /// previously accepted browser callback cannot start a second exchange.
+    pub fn exchange<T>(
+        &mut self,
+        req: &Request,
+        now: Instant,
+        send: impl FnOnce(&Request) -> T,
+    ) -> Result<Response<T>, Error> {
+        self.check_request(req, now)?;
+        let pending = self.pending.as_mut().ok_or(Error::Stale)?;
+        if pending.in_flight {
+            return Err(Error::Stale);
+        }
+        if req.action.browser().is_some() && !pending.callback_used {
+            return Err(Error::WrongTarget);
+        }
+        pending.in_flight = true;
+        Ok(Response {
+            origin: req.lifetime.clone(),
+            value: send(req),
+        })
+    }
+
+    /// Complete an asynchronous exchange after decoding on the trusted
+    /// adapter. A misrouted response must not consume the current attempt.
+    pub fn finish_response(
+        &mut self,
+        req: &Request,
+        response: Response<Result<Reply, Error>>,
+        now: Instant,
+        remember: impl FnOnce(Slot) -> Result<(), VaultError>,
+    ) -> Result<Retention, Error> {
+        if !response.origin.ptr_eq(&req.lifetime) {
+            return Err(Error::Stale);
+        }
+        self.complete(req, response.value, true, now, remember)
+    }
+
+    /// Commit a synchronous result. An exchange started above requires
+    /// finish_response and cannot fall back to an uncorrelated result.
     pub fn finish(
         &mut self,
         req: &Request,
@@ -358,7 +414,27 @@ impl Account {
         now: Instant,
         remember: impl FnOnce(Slot) -> Result<(), VaultError>,
     ) -> Result<Retention, Error> {
+        self.complete(req, result, false, now, remember)
+    }
+
+    /// The host compares and stores an already staged secure credential.
+    /// Unavailable vaults keep the adapter handle for this session only.
+    fn complete(
+        &mut self,
+        req: &Request,
+        result: Result<Reply, Error>,
+        dispatched: bool,
+        now: Instant,
+        remember: impl FnOnce(Slot) -> Result<(), VaultError>,
+    ) -> Result<Retention, Error> {
         self.check_request(req, now)?;
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|p| p.in_flight != dispatched)
+        {
+            return Err(Error::Stale);
+        }
         let callback_used = self.pending.take().ok_or(Error::Stale)?.callback_used;
         let reply = result?;
         if req.action.browser().is_some() && !callback_used || reply.device != req.local.device {

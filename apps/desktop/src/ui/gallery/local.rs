@@ -13,18 +13,28 @@ pub(super) struct Snapshot {
 pub(super) struct Source {
     pub scope: u64,
     pub revision: u64,
+    session: u64,
 }
 
 impl Source {
-    pub fn new(browser: &SourceBrowser) -> Self {
+    pub fn new(browser: &SourceBrowser, session: u64) -> Self {
         Self {
             scope: browser.scope(),
             revision: browser.revision(),
+            session,
         }
     }
 
+    pub fn current(self, browser: &SourceBrowser, profile: u64, session: u64) -> bool {
+        self == Self::new(browser, session) && browser.profile().0 == profile
+    }
+
+    pub fn same_source(self, other: Self) -> bool {
+        self.scope == other.scope && self.session == other.session
+    }
+
     pub fn selected(self, browser: &SourceBrowser, row: Row) -> Option<SourceRow> {
-        if self != Self::new(browser) {
+        if self != Self::new(browser, self.session) {
             return None;
         }
         let current = browser.row(row.slot.checked_sub(1)?)?;
@@ -122,7 +132,11 @@ mod tests {
             )
         };
         let before = batch(&["a.jpg", "a.jpg", "b.mp4"]);
-        let old = Source::new(&browser);
+        let old = Source::new(&browser, 33);
+        assert!(old.current(&browser, 1, 33));
+        assert!(!old.current(&browser, 2, 33));
+        assert!(!old.current(&browser, 1, 34));
+        assert!(!old.same_source(Source::new(&browser, 34)));
         let mut rows = Rows::default();
         rows.replace(source(&before, &browser).unwrap().rows, None, false, 0.)
             .unwrap();
@@ -138,6 +152,7 @@ mod tests {
             ticket.id(),
         ];
         browser.reorder(&order).unwrap();
+        assert!(old.same_source(Source::new(&browser, 33)));
         assert!(old.selected(&browser, old_row).is_none());
         let after = batch(&["a.jpg", "b.mp4", "a.jpg"]);
         let next = source(&after, &browser).unwrap();
@@ -147,7 +162,7 @@ mod tests {
         );
         let row = rows.selected().unwrap();
         assert_eq!(row.slot, 3);
-        let refreshed = Source::new(&browser).selected(&browser, row).unwrap();
+        let refreshed = Source::new(&browser, 33).selected(&browser, row).unwrap();
         assert_eq!(ticket.id(), refreshed.id());
         assert_ne!(ticket, refreshed);
         let other = SourceBrowser::new(profile, [a, a, b]).unwrap();
@@ -200,6 +215,60 @@ mod tests {
         rows.filter_to(Filter::Media, 0.);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows.selected().unwrap().slot, 4);
+    }
+
+    #[test]
+    fn mixed_album_navigation_keeps_occurrences_and_playback_distinct_across_views() {
+        let mut batch = LocalBatch::route((1..=398).map(|n| {
+            let name = match n {
+                1 => "clip.y4m".to_string(),
+                2 | 4 => "a.png".to_string(),
+                3 => "b.png".to_string(),
+                _ => format!("p{n:03}.png"),
+            };
+            LocalInput::File(format!("album/{name}").into())
+        }));
+        let input = index(&batch, &mut 0);
+        assert_eq!(input.rows.len(), 398);
+        let mut rows = Rows::default();
+        rows.replace(input.rows, batch.start_row(), false, 0.)
+            .unwrap();
+        assert_eq!(rows.navigate("pagedown", 431.), Some(6));
+        assert_eq!(rows.navigate("pageup", 431.), Some(0));
+        assert_eq!(rows.navigate("down", 431.), Some(1));
+        let first = rows.selected().unwrap();
+        assert_eq!((first.slot, first.id), (1, 2));
+        assert_eq!(rows.toggle_density(0.), 0.);
+        assert_eq!(rows.filter_to(Filter::Media, 0.), 0.);
+        assert_eq!((rows.len(), rows.has_photos), (1, false));
+        assert_eq!(rows.filter_to(Filter::Photos, 0.), 0.);
+        assert_eq!(rows.len(), 397);
+        assert_eq!(rows.selected(), Some(first));
+        assert_eq!(rows.navigate("end", 431.), Some(396));
+        assert_eq!(rows.selected().unwrap().slot, 397);
+        assert_eq!(rows.navigate("up", 431.), Some(395));
+        assert_eq!(rows.selected().unwrap().id, 397);
+        assert_eq!(batch.start_row(), Some(0));
+        batch.select_media(rows.selected().unwrap().slot).unwrap();
+        rows.follow(batch.start_row());
+        assert_eq!(rows.target(), Some(396));
+        assert_eq!(rows.navigate("home", 431.), Some(0));
+        assert_eq!(rows.selected(), Some(first));
+        assert!(rows.select(2));
+        let duplicate = rows.selected().unwrap();
+        assert_ne!(first.id, duplicate.id);
+        assert_eq!(
+            batch.items()[duplicate.slot].path(),
+            batch.items()[first.slot].path()
+        );
+        assert_eq!(rows.target(), Some(396));
+        batch.select_media(duplicate.slot).unwrap();
+        rows.follow(batch.start_row());
+        assert_eq!(rows.target(), Some(3));
+        assert_eq!(rows.navigate("end", 308.), Some(396));
+        assert_eq!(rows.strip_range(880.), 386..397);
+        assert_eq!(rows.target(), Some(3));
+        assert_eq!(batch.start_row(), Some(3));
     }
 
     #[test]

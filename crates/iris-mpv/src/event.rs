@@ -3,6 +3,7 @@
 use std::ffi::{CStr, c_char, c_int};
 
 use crate::sys;
+mod timeline;
 
 /// Value of an observed property.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,8 @@ pub enum Value {
     Double(f64),
     Str(String),
     AudioTracks(Vec<u32>),
+    Chapters(Vec<std::time::Duration>),
+    SeekableRanges(Vec<std::ops::Range<std::time::Duration>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +26,8 @@ pub enum Format {
     Str,
     /// Only the audio IDs are copied out of the track-list node.
     AudioTracks,
+    /// Copy only the timestamps in chapter-list and demuxer-cache-state.
+    Timeline,
 }
 
 impl Format {
@@ -32,7 +37,7 @@ impl Format {
             Format::Int => sys::MPV_FORMAT_INT64,
             Format::Double => sys::MPV_FORMAT_DOUBLE,
             Format::Str => sys::MPV_FORMAT_STRING,
-            Format::AudioTracks => sys::MPV_FORMAT_NODE,
+            Format::AudioTracks | Format::Timeline => sys::MPV_FORMAT_NODE,
         }
     }
 }
@@ -459,6 +464,12 @@ unsafe fn decode_property(p: &sys::mpv_event_property) -> (String, Value) {
                 sys::MPV_FORMAT_STRING => Value::Str(lossy(*p.data.cast::<*const c_char>())),
                 sys::MPV_FORMAT_NODE if name == "track-list" => {
                     audio_tracks(&*p.data.cast()).map_or(Value::None, Value::AudioTracks)
+                }
+                sys::MPV_FORMAT_NODE if name == "chapter-list" => {
+                    timeline::chapters(&*p.data.cast()).map_or(Value::None, Value::Chapters)
+                }
+                sys::MPV_FORMAT_NODE if name == "demuxer-cache-state" => {
+                    timeline::ranges(&*p.data.cast()).map_or(Value::None, Value::SeekableRanges)
                 }
                 _ => Value::None,
             }

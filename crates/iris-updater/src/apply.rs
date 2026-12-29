@@ -31,7 +31,7 @@ use super::{
     probe_dir_writable, validate_relative_symlink_target, validate_relative_zip_path,
 };
 
-const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 // Release assets are served through a redirecting CDN. A connection can be
 // closed by the CDN or by a local proxy after the headers have been received.

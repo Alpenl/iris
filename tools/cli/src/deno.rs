@@ -42,6 +42,7 @@ pub struct Deno {
     binary: PathBuf,
     workspace: PathBuf,
     template: Template,
+    deadline: input::Deadline,
 }
 
 impl Drop for Deno {
@@ -50,7 +51,7 @@ impl Drop for Deno {
     }
 }
 
-fn private_directory() -> io::Result<PathBuf> {
+fn private_directory(project: &Path) -> io::Result<PathBuf> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -58,6 +59,9 @@ fn private_directory() -> io::Result<PathBuf> {
         builder.mode(0o700);
     }
     let temp = std::env::temp_dir().canonicalize()?;
+    if temp.starts_with(project) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     for _ in 0..16 {
         let dir = starter::temporary(&temp);
         match builder.create(&dir) {
@@ -83,21 +87,32 @@ pub fn compatible(stdout: &[u8]) -> bool {
 
 impl Deno {
     pub fn open(executable: &Path, root: &Path, template: Template) -> Result<Self, Failure> {
+        Self::open_bounded(executable, root, template, input::Deadline::default())
+    }
+
+    pub fn open_bounded(
+        executable: &Path,
+        root: &Path,
+        template: Template,
+        deadline: input::Deadline,
+    ) -> Result<Self, Failure> {
         if !executable.is_absolute() {
             return Err(Failure::Untrusted);
         }
         let binary = executable.canonicalize()?;
+        let root = root.canonicalize()?;
         let name = if cfg!(windows) { "deno.exe" } else { "deno" };
         if binary.file_name().is_none_or(|file| file != name)
-            || binary.starts_with(root.canonicalize()?)
+            || binary.starts_with(&root)
             || !binary.is_file()
         {
             return Err(Failure::Untrusted);
         }
         let tool = Self {
             binary,
-            workspace: private_directory()?,
+            workspace: private_directory(&root)?,
             template,
+            deadline,
         };
         let version = tool.invoke(&["--version"], false)?;
         if !version.success || !compatible(&version.stdout) {
@@ -155,12 +170,18 @@ impl Deno {
         if let Some(root) = std::env::var_os("SystemRoot") {
             cmd.env("SystemRoot", root);
         }
+        if self.deadline.stopped().is_some() {
+            return Err(Failure::Timeout);
+        }
         let mut child = cmd.spawn()?;
         let start = Instant::now();
         let success = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
-                Ok(None) if start.elapsed() < Duration::from_secs(15) => {
+                Ok(None)
+                    if start.elapsed() < Duration::from_secs(15)
+                        && self.deadline.stopped().is_none() =>
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 result => {
@@ -253,6 +274,15 @@ impl Deno {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_space_cannot_be_created_inside_the_project() {
+        let project = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(
+            private_directory(&project).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn the_checker_requires_the_pinned_stable_runtime_and_compiler_pair() {

@@ -127,3 +127,42 @@ fn blocked_keys_explicit_unbinding_and_stale_reviews_cannot_be_activated() {
         Status::Conflict
     );
 }
+
+#[test]
+fn restoring_playback_does_not_restore_image_or_another_playback_scope() {
+    let mut map = Keymap::new(Host::Other, Scheme::Iris);
+    let mut original = Bindings::default();
+    original
+        .extra_bindings
+        .insert("next_highlight".into(), vec!["alt-shift-k".into()]);
+    let cmd = Command::NextHighlight;
+    map.confirm(map.import_extension(cmd, &original).unwrap())
+        .unwrap();
+    let mut state = ExtensionBindings::default();
+    state.decline(PHOTO);
+    let owner = 4;
+    let video = Content::Video;
+    let review = state.review(&map, cmd, video, &owner).unwrap();
+    state.confirm(&map, review, &owner).unwrap();
+    for key in ["ctrl-alt-j", "alt-shift-k"] {
+        let key = Chord::parse(key).unwrap();
+        assert_eq!(
+            state.resolve(&map, video, Focus::Content, &key, &owner),
+            Some(cmd)
+        );
+        assert_eq!(
+            state.resolve(&map, Content::Audio, Focus::Content, &key, &owner),
+            None
+        );
+        assert_eq!(
+            state.resolve(&map, IMAGE, Focus::Content, &key, &owner),
+            None
+        );
+    }
+    assert_eq!(state.declined().collect::<Vec<_>>(), [PHOTO]);
+    state.revoke(&owner);
+    assert_eq!(
+        state.status(&map, cmd, video, Availability::Ready(&owner)),
+        Status::AwaitingConfirmation
+    );
+}

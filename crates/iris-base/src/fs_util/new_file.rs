@@ -20,6 +20,41 @@ use tempfile::NamedTempFile;
 pub struct NewFile {
     directory: File,
     path: PathBuf,
+    batch: bool,
+}
+
+fn batch_name(name: &std::ffi::OsStr) -> io::Result<()> {
+    let text = name.to_str().ok_or(ErrorKind::InvalidInput)?;
+    if text.is_empty()
+        || text.contains(['/', '\\', ':'])
+        || text.ends_with([' ', '.'])
+        || crate::text::has_control_or_bidi(text)
+        || Path::new(name).file_name() != Some(name)
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    {
+        let stem = text
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                n.len() == 1 && n.as_bytes()[0].is_ascii_digit() || matches!(n, "¹" | "²" | "³")
+            })
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+    }
+    Ok(())
 }
 
 fn changed() -> io::Error {
@@ -102,6 +137,32 @@ impl NewFile {
         let selected = Self {
             directory,
             path: parent.canonicalize()?.join(name),
+            batch: false,
+        };
+        selected.check()?;
+        Ok(selected)
+    }
+
+    /// Use only for a trusted directory picker and an explicitly reviewed
+    /// batch. A normal single-file selection never includes sibling rights.
+    pub fn selected_for_batch(path: &Path) -> io::Result<Self> {
+        batch_name(path.file_name().ok_or(ErrorKind::InvalidInput)?)?;
+        let mut first = Self::selected(path)?;
+        first.batch = true;
+        Ok(first)
+    }
+
+    /// Create at most one of these at a time, after checking the reviewed
+    /// list. Only the original anchor retains the directory permission.
+    pub fn sibling(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        if !self.batch {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        batch_name(name)?;
+        let selected = Self {
+            directory: self.directory.try_clone()?,
+            path: self.folder().join(name),
+            batch: false,
         };
         selected.check()?;
         Ok(selected)
@@ -418,6 +479,27 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn batch_targets_are_new_single_leaves_and_never_transfer_the_grant() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("first.jpg");
+        let single = NewFile::selected(&path).unwrap();
+        assert!(single.sibling("other.jpg".as_ref()).is_err());
+        let first = NewFile::selected_for_batch(&path).unwrap();
+        for name in [
+            "", ".", "..", "/x", "c:x", "..\\x", "a/./b", "x/", "n.", "x\0", "x\n",
+        ] {
+            assert!(first.sibling(name.as_ref()).is_err());
+        }
+        let other = first.sibling("other.jpg".as_ref()).unwrap();
+        assert!(other.sibling("third.jpg".as_ref()).is_err());
+        other.stage(0, None).unwrap().publish(|| true).unwrap();
+        assert!(first.sibling("other.jpg".as_ref()).is_err());
+        assert!(!path.exists());
+        first.stage(0, None).unwrap().publish(|| true).unwrap();
+        assert_eq!(root.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
     fn out_of_space_does_not_advance_or_publish_a_partial_chunk() {
         let root = tempdir().unwrap();
         let path = root.path().join("save");
@@ -565,9 +647,11 @@ mod tests {
         let folder = root.path().join("selected");
         let path = folder.join("save");
         fs::create_dir(&folder).unwrap();
+        let anchor = NewFile::selected_for_batch(&path).unwrap();
         let mut stage = NewFile::selected(&path).unwrap().stage(0, None).unwrap();
         fs::rename(&folder, root.path().join("old")).unwrap();
         fs::create_dir(&folder).unwrap();
+        assert!(anchor.sibling("other".as_ref()).is_err());
         assert!(stage.publish(|| true).is_err());
         drop(stage);
         assert_eq!(folder.read_dir().unwrap().count(), 0);

@@ -2475,6 +2475,8 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "url",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "windows-sys 0.61.2",
 ]
 
@@ -2659,9 +2661,12 @@ dependencies = [
  "iris-api",
  "iris-base",
  "iris-core",
+ "percent-encoding",
  "ring",
+ "roxmltree 0.20.0",
  "serde",
  "serde_json",
+ "url",
  "zip",
 ]
 
@@ -2702,6 +2707,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "url",
  "windows-sys 0.61.2",
  "zip",

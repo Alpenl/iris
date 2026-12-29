@@ -1,9 +1,6 @@
 use super::*;
-use gpui::{Toggled, relative, svg};
+use gpui::{Toggled, relative};
 use std::ops::Range;
-
-const PHOTO: &[u8] = include_bytes!("../../../../../Resources/Icons/photo.svg");
-const MEDIA: &[u8] = include_bytes!("../../../../../Resources/Icons/video.svg");
 
 fn chrome(button: Stateful<Div>) -> Stateful<Div> {
     button
@@ -24,9 +21,19 @@ impl Desktop {
     pub(in crate::ui) fn gallery_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let gallery = &self.gallery;
         let mount = gallery.mount.clone();
-        chrome(command_button(
+        let disclosure = mount.clone();
+        let weak = cx.weak_entity();
+        let expanded = gallery.panel.is_some();
+        let action = if expanded {
+            AccessibleAction::Collapse
+        } else {
+            AccessibleAction::Expand
+        };
+        let a = self.appearance;
+        let p = a.colors();
+        command_button(
             "gallery",
-            "图库侧栏",
+            a.label("图库侧栏", "Gallery sidebar"),
             &gallery.trigger,
             cx,
             move |view, window, cx| {
@@ -34,27 +41,124 @@ impl Desktop {
                     view.toggle_directory(window, cx);
                 }
             },
-        ))
-        .aria_expanded(gallery.panel.is_some())
-        .when(gallery.panel.is_some(), |v| v.text_color(rgb(ACCENT)))
-        .child("图库")
+        )
+        .flex_none()
+        .px(px(6.))
+        .py(px(3.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgba(0))
+        .hover(|el| el.bg(rgb(p.hover)))
+        .focus_visible(|el| el.border_color(rgb(p.accent)))
+        .aria_expanded(expanded)
+        .on_a11y_action(action, move |_, window, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                if !view.gallery_enabled()
+                    || !view.gallery.mount.same(&disclosure)
+                    || view.gallery.panel.is_some() != expanded
+                {
+                    return;
+                }
+                if expanded {
+                    // Collapsing a hover preview must not pin it open.
+                    view.hide_gallery(Hide::Close, window, cx);
+                } else {
+                    view.toggle_directory(window, cx);
+                }
+            });
+        })
+        .when(expanded, |v| v.text_color(rgb(p.accent)))
+        .child(a.label("图库", "Gallery"))
     }
 
     fn gallery_control(&self, panel: &Panel, index: usize, cx: &Context<Self>) -> Stateful<Div> {
         let gallery = &self.gallery;
         let command = CONTROLS[index];
-        let (id, caption, label) = match command {
-            Command::Density if gallery.rows.compact => ("gallery-density", "舒适", "使用舒适行高"),
-            Command::Density => ("gallery-density", "紧凑", "使用紧凑行高"),
-            Command::Side if gallery.dock.right => ("gallery-side", "靠左", "停靠左侧"),
-            Command::Side => ("gallery-side", "靠右", "停靠右侧"),
-            Command::Close => ("gallery-close", "收起", "收起图库"),
-            Command::Filter(Filter::All) => ("gallery-all", "全部", "显示全部可播放项目"),
-            Command::Filter(Filter::Photos) => ("gallery-photos", "图片", "只显示图片"),
-            Command::Filter(Filter::Media) => ("gallery-media", "影音", "只显示音频与视频"),
-            Command::Hover => ("gallery-hover", "悬停", "窗口边缘悬停展开图库"),
-            Command::Add => ("gallery-add", "添加目录到媒体库", "添加目录到媒体库"),
-            Command::Cancel => ("gallery-cancel", "取消扫描", "取消媒体库目录扫描"),
+        let (id, caption, label, short, spoken) = match command {
+            Command::Density if gallery.rows.compact => (
+                "gallery-density",
+                "舒适",
+                "使用舒适行高",
+                "Roomy",
+                "Use comfortable rows",
+            ),
+            Command::Density => (
+                "gallery-density",
+                "紧凑",
+                "使用紧凑行高",
+                "Tight",
+                "Use compact rows",
+            ),
+            Command::Side if gallery.dock.right => (
+                "gallery-side",
+                "靠左",
+                "停靠左侧",
+                "Left",
+                "Dock on the left",
+            ),
+            Command::Side => (
+                "gallery-side",
+                "靠右",
+                "停靠右侧",
+                "Right",
+                "Dock on the right",
+            ),
+            Command::Close => (
+                "gallery-close",
+                "收起",
+                "收起图库",
+                "Close",
+                "Close gallery",
+            ),
+            Command::Filter(Filter::All) => (
+                "gallery-all",
+                "全部",
+                "显示全部可播放项目",
+                "All",
+                "Show all playable items",
+            ),
+            Command::Filter(Filter::Photos) => (
+                "gallery-photos",
+                "图片",
+                "只显示图片",
+                "Photos",
+                "Show only photos",
+            ),
+            Command::Filter(Filter::Media) => (
+                "gallery-media",
+                "影音",
+                "只显示音频与视频",
+                "A/V",
+                "Show audio and video",
+            ),
+            Command::Hover => (
+                "gallery-hover",
+                "悬停",
+                "窗口边缘悬停展开图库",
+                "Hover",
+                "Show gallery on edge hover",
+            ),
+            Command::Add => (
+                "gallery-add",
+                "添加目录到媒体库",
+                "添加目录到媒体库",
+                "Add folder",
+                "Add folder to library",
+            ),
+            Command::Cancel => (
+                "gallery-cancel",
+                "取消扫描",
+                "取消媒体库目录扫描",
+                "Cancel scan",
+                "Cancel library scan",
+            ),
+            Command::Filmstrip => (
+                "gallery-filmstrip",
+                "胶片条",
+                "切换到胶片条",
+                "Filmstrip",
+                "Switch to filmstrip",
+            ),
         };
         let active = match command {
             Command::Filter(filter) => Some(gallery.rows.filter == filter),
@@ -64,7 +168,7 @@ impl Desktop {
         let mount = gallery.mount.clone();
         chrome(command_button(
             id,
-            label,
+            self.appearance.label(label, spoken),
             &panel.controls[index],
             cx,
             move |view, window, cx| {
@@ -75,26 +179,43 @@ impl Desktop {
             el.aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .when(on, |el| el.bg(rgb(HOVER)).text_color(rgb(ACCENT)))
         })
-        .child(caption)
+        .child(self.appearance.label(caption, short))
     }
 
-    fn gallery_option(
+    pub(super) fn gallery_option(
         &self,
         index: usize,
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let gallery = &self.gallery;
-        let panel = gallery.panel.as_ref()?;
+        let focus = if let Some(strip) = &gallery.strip {
+            &strip.focus
+        } else {
+            &gallery.panel.as_ref()?.list
+        };
         let rows = &gallery.rows;
         let row = rows.at(index)?;
         let input = self.inputs.gallery_batch().items().get(row.slot)?;
         let title = crate::startup::file_title(input.path()?);
         let current = rows.target() == Some(row.slot);
         let selected = rows.cursor == Some(index);
-        let media = if row.photo { "图片" } else { "影音" };
-        let status = if current { "当前目标，" } else { "" };
-        let label = format!("{status}{media}，{title}");
+        let a = self.appearance;
+        let media = if row.photo {
+            a.label("图片", "Photo")
+        } else {
+            a.label("影音", "Media")
+        };
+        let status = if current {
+            a.label("当前目标，", "Current item, ")
+        } else {
+            ""
+        };
+        let label = format!(
+            "{status}{media}{}{title}{}",
+            a.label("，", ", "),
+            self.preview_label(row)
+        );
         let mount = gallery.mount.clone();
         let pointer = mount.clone();
         let weak = cx.weak_entity();
@@ -102,46 +223,64 @@ impl Desktop {
             Some(source) => format!("gallery-source-{}-{}", source.scope, row.id),
             None => format!("gallery-option-{}", row.id),
         };
+        let node = mount.option_node(index);
+        let option = div()
+            .id(("gallery-row", node))
+            .accessibility_id(id)
+            .role(Role::ListBoxOption)
+            .aria_label(label)
+            // AccessKit stores a zero-based index and adds one for UIA.
+            .aria_position_in_set(index)
+            .aria_size_of_set(rows.len())
+            .aria_selected(selected)
+            .when(selected && focus.is_focused(window), |el| {
+                el.aria_active_descendant()
+            })
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .cursor_pointer()
+            .border_color(rgba(0))
+            .when(selected, |el| el.bg(rgb(HOVER)).border_color(rgb(ACCENT)))
+            .hover(|el| el.bg(rgb(HOVER)))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.gallery_pick(&pointer, index, row, Pick::Click(node), window, cx);
+            }))
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.gallery_pick(&mount, index, row, Pick::Select(node), window, cx)
+                });
+            });
+        if gallery.strip.is_some() {
+            let caption: gpui::SharedString =
+                format!("{} / {} · {title}", index + 1, rows.len()).into();
+            return Some(
+                option
+                    .flex_none()
+                    .justify_center()
+                    .w(px(56.))
+                    .h(px(38.))
+                    .border_2()
+                    .tooltip(move |_, cx| {
+                        gpui::AppContext::new(cx, |_| filmstrip::Caption(caption.clone())).into()
+                    })
+                    .when(current && !selected, |el| el.border_color(rgb(SECONDARY)))
+                    .child(self.gallery_art(row, current, 52., 34.)),
+            );
+        }
         Some(
-            div()
-                .id(id.clone())
-                .accessibility_id(id)
-                .role(Role::ListBoxOption)
-                .aria_label(label)
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(rows.len())
-                .aria_selected(selected)
-                .when(selected && panel.list.is_focused(window), |el| {
-                    el.aria_active_descendant()
-                })
+            option
                 .w_full()
                 .h(px(rows.height()))
-                .flex()
-                .items_center()
                 .pl(px(8.))
                 .pr(px(16.))
                 .gap(px(8.))
-                .overflow_hidden()
-                .cursor_pointer()
                 .border_l_2()
-                .border_color(rgba(0))
-                .when(selected, |el| el.bg(rgb(HOVER)).border_color(rgb(ACCENT)))
-                .hover(|el| el.bg(rgb(HOVER)))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.gallery_activate(&pointer, index, row, window, cx);
-                }))
-                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.gallery_activate(&mount, index, row, window, cx)
-                    });
+                .child(if rows.compact {
+                    self.gallery_art(row, current, 26., 20.)
+                } else {
+                    self.gallery_art(row, current, 56., 38.)
                 })
-                .child(
-                    svg()
-                        .data(if row.photo { PHOTO } else { MEDIA })
-                        .size(px(if rows.compact { 14. } else { 22. }))
-                        .flex_none()
-                        .text_color(rgb(if current { ACCENT } else { SECONDARY })),
-                )
                 .child(
                     div()
                         .flex_1()
@@ -165,25 +304,28 @@ impl Desktop {
                             .flex_none()
                             .text_color(rgb(ACCENT))
                             .text_size(px(11.))
-                            .child("当前"),
+                            .child(a.label("当前", "Now")),
                     )
                 }),
         )
     }
 
     fn gallery_list(&self, panel: &Panel, cx: &Context<Self>) -> Stateful<Div> {
+        let a = self.appearance;
         let rows = &self.gallery.rows;
-        let stale = self.gallery.invalid
-            || self.gallery.source != self.inputs.gallery_source().map(local::Source::new);
+        let stale = self.gallery_stale();
         let scroll = self.gallery.scroll.clone();
         let mut list = div()
             .id(&panel.list)
             .track_focus(&panel.list)
             .accessibility_id("gallery-list")
             .role(Role::ListBox)
-            .aria_label("图库项目")
+            .aria_label(a.label("图库项目", "Gallery items"))
             .aria_orientation(Orientation::Vertical)
-            .aria_description("上下键移动，回车打开。F6 切换区域，Esc 收起。")
+            .aria_description(a.label(
+                "上下键移动，回车打开。F6 切换区域，Esc 收起。",
+                "Use arrow keys to browse, Enter to open, F6 to move focus, Escape to close.",
+            ))
             .aria_size_of_set(if stale { 0 } else { rows.len() })
             .w_full()
             .min_h_0()
@@ -197,11 +339,24 @@ impl Desktop {
                 scroll.0.borrow_mut().deferred_scroll_to_item = None;
             });
         if stale || rows.len() == 0 {
-            return list.child(div().p(px(8.)).text_color(rgb(SECONDARY)).child(if stale {
-                "目录已变化，请重新载入"
-            } else {
-                "没有符合条件的项目"
-            }));
+            let view = cx.weak_entity();
+            let owner = self.gallery.mount.clone();
+            return list
+                .relative()
+                .child(
+                    gpui::canvas(
+                        move |_, window, cx| previews::visible(view, owner, 0..0, window, cx),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .child(div().p(px(8.)).text_color(rgb(SECONDARY)).child(if stale {
+                    a.label("目录已变化，请重新载入", "Reload the changed directory")
+                } else {
+                    a.label("没有符合条件的项目", "No matching items")
+                }));
         }
         for (action, key) in [
             (AccessibleAction::ScrollUp, "pageup"),
@@ -239,6 +394,7 @@ impl Desktop {
     }
 
     fn gallery_panel(&self, panel: &Panel, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let a = self.appearance;
         let gallery = &self.gallery;
         let layout = gallery.layout(window);
         let mount = gallery.mount.clone();
@@ -249,14 +405,18 @@ impl Desktop {
                 .w_full()
                 .items_center()
                 .px(px(6.))
+                .text_size(px(a.metrics().small.min(14.)))
                 .h(px(28.))
         };
         div()
             .id("gallery-panel")
             .role(Role::Group)
-            .aria_label("图库侧栏")
+            .aria_label(a.label("图库侧栏", "Gallery sidebar"))
             .when(gallery.partial, |el| {
-                el.aria_description("部分目录未列完，仅显示已载入的项目。")
+                el.aria_description(a.label(
+                    "部分目录未列完，仅显示已载入的项目。",
+                    "Some folders are incomplete. Only loaded items are shown.",
+                ))
             })
             .absolute()
             .occlude()
@@ -278,27 +438,38 @@ impl Desktop {
                     .max_h(relative(1.))
             })
             .bg(rgb(0x151619))
+            .text_color(rgb(TEXT))
             .border_1()
             .border_color(rgb(LINE))
             .on_hover(cx.listener(move |view, hover: &bool, window, cx| {
                 if !*hover
                     && view.gallery_live(&mount)
-                    && view
-                        .gallery
-                        .panel
-                        .as_ref()
-                        .is_some_and(|p| p.preview && !p.focused(window))
+                    && !view.gallery.focused(window)
+                    && view.gallery.panel.as_ref().is_some_and(|p| p.preview)
                 {
-                    view.hide_gallery(window, cx);
+                    view.hide_gallery(Hide::Close, window, cx);
                 }
             }))
             .child(
                 line()
-                    .child(div().min_w_0().flex_1().truncate().child(format!(
-                        "{} {}",
-                        if gallery.partial { "部分" } else { "图库" },
-                        gallery.rows.len()
-                    )))
+                    // Reuse the title slot. Shrinking the viewport on a
+                    // failure could evict the last row and retry it in a loop.
+                    .child(div().min_w_0().flex_1().child(
+                        if let Some(retry) = self.gallery_retry_button(cx) {
+                            retry.into_any_element()
+                        } else {
+                            let title = if gallery.partial {
+                                a.label("部分", "Partial")
+                            } else {
+                                a.label("图库", "Gallery")
+                            };
+                            div()
+                                .w_full()
+                                .truncate()
+                                .child(format!("{title} {}", gallery.rows.len()))
+                                .into_any_element()
+                        },
+                    ))
                     .children((0..3).map(|index| self.gallery_control(panel, index, cx))),
             )
             .child(
@@ -308,9 +479,12 @@ impl Desktop {
             )
             .when(gallery.rows.moved, |el| {
                 let note = if gallery.rows.len() == 0 {
-                    "原项目已移除"
+                    a.label("原项目已移除", "The item was removed")
                 } else {
-                    "原项目已移除，已定位到附近项目"
+                    a.label(
+                        "原项目已移除，已定位到附近项目",
+                        "Item removed. Selected a nearby item.",
+                    )
                 };
                 el.child(
                     div()
@@ -322,10 +496,23 @@ impl Desktop {
                 )
             })
             .child(self.gallery_list(panel, cx))
-            .when(self.library_scanning() || self.library_available(), |el| {
-                let index = if self.library_scanning() { 8 } else { 7 };
-                el.child(line().child(self.gallery_control(panel, index, cx)))
-            })
+            .when(
+                self.library_scanning() || self.library_available() || self.filmstrip_available(),
+                |el| {
+                    let index = if self.library_scanning() { 8 } else { 7 };
+                    el.child(
+                        line()
+                            .justify_between()
+                            .when(
+                                self.library_scanning() || self.library_available(),
+                                |line| line.child(self.gallery_control(panel, index, cx)),
+                            )
+                            .when(self.filmstrip_available(), |line| {
+                                line.child(self.gallery_control(panel, 9, cx))
+                            }),
+                    )
+                },
+            )
             .when(layout.mode != Mode::Bottom, |el| {
                 el.child(self.gallery_grip(panel, layout, cx))
             })
@@ -355,6 +542,9 @@ impl Desktop {
                     .pr(px(right))
                     .child(stage.min_w_0()),
             );
+        if let Some(strip) = &gallery.strip {
+            return body.child(self.filmstrip(strip, window, cx));
+        }
         if let Some(panel) = &gallery.panel {
             return body
                 .child(self.gallery_panel(panel, window, cx))
@@ -378,7 +568,7 @@ impl Desktop {
                                 && view.gallery.mount.same(&mount)
                                 && (view.gallery.hover || window.is_fullscreen())
                             {
-                                view.show_gallery(true, window, cx);
+                                view.show_gallery(Show::Preview, window, cx);
                             }
                         }),
                     ),

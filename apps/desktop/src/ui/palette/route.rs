@@ -20,8 +20,14 @@ pub(super) enum Operation {
     Fullscreen,
     Palette,
     Settings,
+    Scale(i8),
     Directory,
     Details,
+    Trash,
+    Stats,
+    Filmstrip,
+    Subtitle,
+    Marker,
     Jump,
     Quit,
 }
@@ -53,8 +59,16 @@ impl Target {
             ToggleFullscreen => Operation::Fullscreen,
             OpenPalette => Operation::Palette,
             OpenSettings => Operation::Settings,
+            UiSizeUp => Operation::Scale(1),
+            UiSizeDown => Operation::Scale(-1),
+            UiSizeReset => Operation::Scale(0),
             ToggleDirectory | PhotoGallery => Operation::Directory,
             ToggleInfo => Operation::Details,
+            ToggleFilmstrip if self.owner.is_some() && state.still_image => Operation::Filmstrip,
+            PhotoTrash if self.owner.is_some() && state.still_image => Operation::Trash,
+            ToggleStatsHud if self.owner.is_some() && self.content != Content::Idle => {
+                Operation::Stats
+            }
             Quit => Operation::Quit,
             OpenPrev | PhotoPrev if queued => Operation::Select(QueueStep::Previous),
             OpenNext | PhotoNext | PhotoAdvance if queued => Operation::Select(QueueStep::Next),
@@ -67,8 +81,11 @@ impl Target {
             {
                 return None;
             }
+            ToggleSubs | CycleSub | SubSeekPrev | SubSeekNext | SubDelayBack | SubDelayForward
+            | SubDelayReset | LoadSubtitle => Operation::Subtitle,
             TogglePause => Perform(Action::Toggle),
             JumpToTime if timed => Operation::Jump,
+            AddTimeMarker | PrevTimeMarker | NextTimeMarker if timed => Operation::Marker,
             SeekBack if timed => Perform(Action::SeekBy(-5)),
             SeekForward if timed => Perform(Action::SeekBy(5)),
             SeekBackLarge if timed => Perform(Action::SeekBy(-30)),
@@ -144,6 +161,8 @@ mod tests {
             NextHighlight,
             OpenPrev,
             CycleAudio,
+            PhotoTrash,
+            ToggleStatsHud,
         ] {
             assert!(idle.plan(cmd, &player, 5).is_none());
         }
@@ -163,6 +182,11 @@ mod tests {
             ..State::default()
         };
         assert!(player.observe(id, state));
+        assert!(video.plan(PhotoTrash, &player, 5).is_none());
+        assert!(matches!(
+            video.plan(ToggleStatsHud, &player, 5),
+            Some(Operation::Stats)
+        ));
         assert!(matches!(
             video.plan(SpeedDown, &player, 5),
             Some(Operation::Perform(Action::SpeedPercent(95)))
@@ -171,12 +195,30 @@ mod tests {
         assert!(video.plan(NextChapter, &player, 5).is_none());
         assert!(video.plan(NextHighlight, &player, 5).is_none());
         assert!(video.plan(FrameForward, &player, 5).is_some());
+        for command in [
+            ToggleSubs,
+            CycleSub,
+            SubSeekPrev,
+            SubSeekNext,
+            SubDelayBack,
+            SubDelayForward,
+            SubDelayReset,
+            LoadSubtitle,
+        ] {
+            assert!(matches!(
+                video.plan(command, &player, 5),
+                Some(Operation::Subtitle)
+            ));
+            assert!(idle.plan(command, &player, 5).is_none());
+        }
+        assert!(video.plan(ToggleFilmstrip, &player, 5).is_none());
         state.ended = true;
         assert!(player.observe(id, state));
         assert!(video.plan(FrameForward, &player, 5).is_none());
         assert!(video.plan(FrameBack, &player, 5).is_some());
         player.open("sample".into()).unwrap();
         assert!(video.plan(CycleAspect, &player, 5).is_none());
+        assert!(video.plan(AddTimeMarker, &player, 5).is_none());
     }
 
     #[test]
@@ -211,9 +253,76 @@ mod tests {
             photo.plan(PhotoPrev, &player, 1),
             Some(Operation::Select(QueueStep::Previous))
         ));
+        assert!(matches!(
+            photo.plan(ToggleFilmstrip, &player, 1),
+            Some(Operation::Filmstrip)
+        ));
+        assert!(photo.plan(LoadSubtitle, &player, 1).is_none());
+        assert!(photo.plan(AddTimeMarker, &player, 1).is_none());
         assert!(photo.plan(TogglePause, &player, 1).is_none());
         assert!(photo.plan(CycleAspect, &player, 1).is_none());
         assert_eq!(player.queue_target(), Some(0));
         assert!(player.is_current(id));
+        assert!(matches!(
+            photo.plan(PhotoTrash, &player, 1),
+            Some(Operation::Trash)
+        ));
+        player.open("different.png".into()).unwrap();
+        assert!(photo.plan(PhotoTrash, &player, 1).is_none());
+        assert!(photo.plan(ToggleStatsHud, &player, 1).is_none());
+    }
+
+    #[test]
+    fn time_markers_need_the_current_audio_or_video_and_a_confirmed_duration() {
+        for content in [Content::Audio, Content::Video] {
+            let mut player = Player::default();
+            let id = player.open("media".into()).unwrap().id();
+            let target = Target {
+                owner: Some(id),
+                content,
+            };
+            let commands = [
+                Command::AddTimeMarker,
+                Command::PrevTimeMarker,
+                Command::NextTimeMarker,
+            ];
+            let available = |player: &Player, cmd| {
+                matches!(target.plan(cmd, player, 5), Some(Operation::Marker))
+            };
+            assert!(!commands.into_iter().any(|cmd| available(&player, cmd)));
+            for duration in [None, Some(Duration::ZERO), Some(Duration::from_secs(90))] {
+                assert!(player.observe(
+                    id,
+                    State {
+                        duration,
+                        ..State::default()
+                    }
+                ));
+                for cmd in commands {
+                    assert_eq!(
+                        available(&player, cmd),
+                        duration.is_some_and(|d| !d.is_zero())
+                    );
+                }
+            }
+            player.open("other".into()).unwrap();
+            assert!(!commands.into_iter().any(|cmd| available(&player, cmd)));
+        }
+    }
+
+    #[test]
+    fn scaling_is_available_without_media() {
+        let target = Target {
+            owner: None,
+            content: Content::Idle,
+        };
+        let player = Player::default();
+        for (cmd, direction) in [
+            (Command::UiSizeUp, 1),
+            (Command::UiSizeDown, -1),
+            (Command::UiSizeReset, 0),
+        ] {
+            assert!(matches!(target.plan(cmd,&player,5),Some(Operation::Scale(n)) if n==direction));
+        }
     }
 }

@@ -1,0 +1,201 @@
+//! A local discovery file is chosen by the user. Only the normal profile can
+//! open its private installation store. Neither route gives authority to run.
+use super::{
+    Action, Desktop, Filters, Page,
+    catalog::{Item, Scan, discover},
+    profile,
+};
+use gpui::{Context, PathPromptOptions, Window};
+use iris_app::Phase;
+use iris_base::rt::CancelToken;
+use iris_plugin_host::ProfileMode;
+
+pub(super) struct Loading {
+    cancel: CancelToken,
+    scope: Option<(u64, u64)>,
+    pub(super) label: &'static str,
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+enum Loaded {
+    Store(Result<Scan, &'static str>),
+    Directory(Result<Vec<Item>, &'static str>),
+}
+
+const UNAVAILABLE: &str = "无法核验安装记录，相关插件已暂停。";
+const CANCELLED: &str = "已取消选择。";
+
+impl Desktop {
+    pub(super) fn read_plugins(
+        &mut self,
+        directory: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if profile(self.mode) != ProfileMode::Normal || self.player.phase() == Phase::Closed {
+            return;
+        }
+        let Some(panel) = self.plugins.as_mut() else {
+            return;
+        };
+        let center = self.plugin_center.read(cx);
+        if panel.loading.is_some()
+            || panel.page.snapshot.examples
+            || panel.page.review.is_some()
+            || !panel.page.snapshot.allows_local()
+            || !center.current(ProfileMode::Normal, &panel.page.snapshot)
+        {
+            return;
+        }
+        let client = self.profile.clone();
+        let scope = client.as_ref().map(|c| (c.profile_id(), c.session_id()));
+        let request = if directory {
+            None
+        } else {
+            scope.and_then(|s| center.scan_request(s))
+        };
+        if !directory && request.is_none() {
+            return;
+        }
+        let cancel = CancelToken::new();
+        panel.loading = Some(Loading {
+            cancel: cancel.clone(),
+            scope,
+            label: if directory {
+                "正在读取所选目录…"
+            } else {
+                "正在核验本机安装记录…"
+            },
+        });
+        panel.page.focus(Action::Close, window, cx);
+        cx.notify();
+        let picked = directory.then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("查看本地 registry.json".into()),
+            })
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let loaded = if let Some(picker) = picked {
+                let result = match picker.await {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 && !cancel.is_cancelled() => {
+                        let guard = cancel.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                if guard.is_cancelled() {
+                                    return Err(CANCELLED);
+                                }
+                                discover(&paths[0], ProfileMode::Normal)
+                            })
+                            .await
+                    }
+                    Ok(Ok(None)) => Err(CANCELLED),
+                    _ => Err("无法选择目录文件。"),
+                };
+                Loaded::Directory(result)
+            } else if let (Some(client), Some(request)) = (client, request) {
+                let opened = client.submit(move |db| request.open(db.profile().root()?));
+                let scan = match opened {
+                    Ok(pending) => match pending.recv().await {
+                        Ok(Ok(request)) if !cancel.is_cancelled() => {
+                            let guard = cancel.clone();
+                            cx.background_executor()
+                                .spawn(async move { request.read(&guard) })
+                                .await
+                                .map_err(|_| UNAVAILABLE)
+                        }
+                        _ => Err(UNAVAILABLE),
+                    },
+                    Err(_) => Err(UNAVAILABLE),
+                };
+                Loaded::Store(scan)
+            } else {
+                return;
+            };
+            if !cancel.is_cancelled() {
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.finish_plugin_read(&cancel, loaded, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn finish_plugin_read(
+        &mut self,
+        cancel: &CancelToken,
+        loaded: Loaded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.plugins.as_mut() else {
+            return;
+        };
+        if !panel
+            .loading
+            .as_ref()
+            .is_some_and(|work| work.cancel.same_token(cancel))
+            || cancel.is_cancelled()
+        {
+            return;
+        }
+        let scope = panel.loading.take().and_then(|work| work.scope);
+        let mode = profile(self.mode);
+        let old = &panel.page.snapshot;
+        if self.player.phase() == Phase::Closed
+            || mode != ProfileMode::Normal
+            || scope
+                != self
+                    .profile
+                    .as_ref()
+                    .map(|c| (c.profile_id(), c.session_id()))
+            || !self.plugin_center.read(cx).current(mode, old)
+        {
+            panel.page.focus(Action::Refresh, window, cx);
+            cx.notify();
+            return;
+        }
+        let mut directory = old.directory.clone();
+        let mut filters = old.filters;
+        let mut preferred = old.current().map(|item| &item.owner);
+        let mut message = None;
+        match loaded {
+            Loaded::Directory(Ok(list)) => {
+                directory = Some(list.into());
+                filters = Filters::default();
+                preferred = None;
+            }
+            Loaded::Directory(Err(problem)) => message = Some(problem),
+            Loaded::Store(result) => {
+                let scan = result.unwrap_or_else(|problem| {
+                    message = Some(problem);
+                    Scan::default()
+                });
+                self.plugin_center.update(cx, |center, cx| {
+                    if center.reconcile(scan) {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        let snapshot = self
+            .plugin_center
+            .read(cx)
+            .project(mode, filters, preferred, directory);
+        let focus = if snapshot.can_filter() {
+            Action::Tag
+        } else {
+            Action::Browse
+        };
+        panel.page = Page::new(snapshot, message, cx);
+        panel.page.focus(focus, window, cx);
+        cx.notify();
+    }
+}

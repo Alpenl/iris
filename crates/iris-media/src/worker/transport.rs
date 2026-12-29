@@ -5,6 +5,7 @@ use super::{
     levels::{self, Change, Write},
 };
 mod ab_loop;
+mod chapter;
 mod switch;
 use iris_core::{Action, Command, Receipt};
 use iris_mpv::{Event, Format, Mpv, Value};
@@ -29,6 +30,7 @@ pub(super) struct Receipts {
     switching: Option<Switch>,
     resume_clock: Option<ResumeClock>,
     motion: Option<Motion>,
+    paused_chapter: Option<chapter::Paused>,
     loop_change: Option<ab_loop::Change>,
     levels: Option<Change>,
 }
@@ -137,6 +139,9 @@ fn seek_at_dispatch(action: Action, observed: &Observed) -> Action {
 
 impl Receipts {
     pub(super) fn settle(&mut self, failed: Option<Action>) {
+        if failed.is_some() {
+            self.paused_chapter = None;
+        }
         if failed.is_none() && !self.ready() {
             return;
         }
@@ -190,6 +195,7 @@ impl Receipts {
         if let Some(motion) = &mut self.motion {
             motion.observe(event);
         }
+        self.chapter_event(event);
         let now = Instant::now();
         self.output.observe(event, now);
         self.audio_event(event, current, now);
@@ -226,6 +232,11 @@ impl Receipts {
         current: &mut Observed,
         commands: &Receiver<Command>,
     ) -> Result<Option<Action>, Error> {
+        if self.poll_chapter(current, Instant::now(), |id, name, format| {
+            client.get_property_async(id, name, format).is_ok()
+        }) {
+            return Ok(None);
+        }
         if self.output.busy() {
             let serial = self.next_id();
             let moving = !current.state.paused && !current.state.ended;
@@ -309,11 +320,14 @@ impl Receipts {
 
     fn poll_motion(&mut self, current: &Observed, now: Instant) -> Option<Action> {
         let motion = self.motion.as_ref()?;
-        if self.pending.is_none() && motion.settled(current) {
-            self.motion = None;
-        } else if now >= motion.deadline {
+        // Recheck the deadline even if both the reply and the restart
+        // arrived in this poll. A late receipt cannot confirm a new mark.
+        if now >= motion.deadline {
             self.pending = None;
             return self.motion.take().map(|motion| motion.action);
+        }
+        if self.pending.is_none() && motion.settled(current) {
+            self.motion = None;
         }
         None
     }
@@ -482,6 +496,7 @@ impl Receipts {
     ) -> Option<Action> {
         debug_assert!(self.ready());
         let action = command.action();
+        self.chapter_command(action, observed);
         let id = self.next_id();
         let queued = match seek_at_dispatch(action, observed) {
             Action::Toggle => client.command_with_reply(id, &["cycle", "pause"]),
@@ -695,6 +710,28 @@ mod tests {
             r.settle(None);
             r.settle(None);
             assert_eq!(r.finished, [Receipt::Applied(command)]);
+        }
+    }
+
+    #[test]
+    fn late_restart_and_success_reply_cannot_revive_an_expired_seek() {
+        let now = Instant::now();
+        let current = Observed::default();
+        for action in [Action::SeekBy(5), Action::NextChapter, Action::PrevChapter] {
+            for late in [Duration::ZERO, Duration::from_millis(1)] {
+                let mut receipts = Receipts::default();
+                let serial = started(&mut receipts, action);
+                receipts.motion = Motion::begin(action, Duration::ZERO, now);
+                let motion = receipts.motion.as_mut().unwrap();
+                let expires = motion.deadline;
+                motion.observe(&Event::Seek);
+                motion.observe(&Event::PlaybackRestart);
+                assert_eq!(receipts.reply(serial, 0), Reply::Done);
+                assert_eq!(receipts.poll_motion(&current, expires + late), Some(action));
+                assert!(receipts.ready());
+                assert_eq!(receipts.reply(serial, 0), Reply::Stale);
+                assert_eq!(receipts.poll_motion(&current, expires + late), None);
+            }
         }
     }
 

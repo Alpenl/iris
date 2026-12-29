@@ -52,6 +52,25 @@ impl Target {
         Some(self.key("markers"))
     }
 
+    /// Revalidate the exact revision on the profile writer before reading
+    /// annotations or committing a change. A library path is never a grant.
+    pub fn marker_digest(self, library: &iris_core::library::Library) -> Option<String> {
+        use iris_core::library::Location;
+        use std::fmt::Write as _;
+        if self.mode != ProfileMode::Normal || self.session == 0 {
+            return None;
+        }
+        let entry = library.get(self.media).filter(|entry| entry.available)?;
+        let Location::Local(file) = &entry.location else {
+            return None;
+        };
+        let mut digest = String::with_capacity(64);
+        for byte in file.digest {
+            write!(digest, "{byte:02x}").ok()?;
+        }
+        Some(digest)
+    }
+
     /// Use the confirmed frame time even at EOF, where the visible seek bar
     /// may already show the full duration.
     pub fn add_marker(

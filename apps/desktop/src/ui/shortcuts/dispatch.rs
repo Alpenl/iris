@@ -18,6 +18,7 @@ pub(super) enum Decision {
     Control(&'static str),
     Original,
     Region(bool),
+    ResetAppearance,
     Local,
     Blocked,
 }
@@ -57,6 +58,13 @@ impl WindowKeys {
             };
         }
         let cmd = match route {
+            Route::Host(HostKey::ResetAppearance) => {
+                return if repeat {
+                    Decision::Blocked
+                } else {
+                    Decision::ResetAppearance
+                };
+            }
             Route::Host(HostKey::NextRegion | HostKey::PreviousRegion) => {
                 return Decision::Region(route == Route::Host(HostKey::PreviousRegion));
             }
@@ -285,5 +293,29 @@ mod tests {
         .unwrap();
         assert_eq!(press(&mut keys, &map, Content::Video, "d"), Decision::Local);
         assert_eq!(keys.release(None, &Chord::parse("d").unwrap()), None);
+    }
+    #[test]
+    fn appearance_recovery_never_repeats_or_escapes_composition() {
+        for host in [Host::Mac, Host::Other] {
+            let mut keys = WindowKeys::default();
+            let map = Keymap::new(host, Scheme::Mpv);
+            let key = Chord::parse(if host == Host::Mac {
+                "cmd-alt-shift-r"
+            } else {
+                "ctrl-alt-shift-r"
+            })
+            .unwrap();
+            for (focus, held, expected) in [
+                (Focus::Content, false, Decision::ResetAppearance),
+                (Focus::Workspace, true, Decision::Blocked),
+                (Focus::Composing, false, Decision::Local),
+                (Focus::Modal, false, Decision::Local),
+            ] {
+                assert_eq!(
+                    keys.decide(&map, None, Content::Idle, focus, &key, held),
+                    expected
+                );
+            }
+        }
     }
 }

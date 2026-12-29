@@ -1,3 +1,5 @@
+mod fields;
+mod recovery;
 mod sync;
 use super::*;
 use std::time::Duration;
@@ -515,4 +517,46 @@ fn revoking_pending_authorization_and_expiring_a_repository_are_local_to_it() {
     a.finish(&request, Ok(short), now, |_| Ok(())).unwrap();
     assert!(a.lease(Authority::External(repository()), end).is_none());
     assert!(a.current(&iris, end));
+}
+
+#[test]
+fn asynchronous_exchange_cannot_be_started_twice_or_completed_without_its_origin() {
+    let now = Instant::now();
+    let mut a = profile();
+    let cancelled = a.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
+    assert!(matches!(
+        a.exchange(&cancelled, now, |_| panic!()),
+        Err(Error::WrongTarget)
+    ));
+    a.accept_callback(&cancelled, GOOGLE, now).unwrap();
+    let late = a
+        .exchange(&cancelled, now, |_| Err(Error::Unavailable))
+        .unwrap();
+    assert!(a.cancel(&cancelled));
+
+    let current = a.begin(Action::Login(GOOGLE), now, later(now)).unwrap();
+    a.accept_callback(&current, GOOGLE, now).unwrap();
+    let actual = a
+        .exchange(&current, now, |_| Err(Error::Unavailable))
+        .unwrap();
+    assert!(matches!(
+        a.exchange(&current, now, |_| panic!()),
+        Err(Error::Stale)
+    ));
+    assert_eq!(
+        a.finish(&current, Err(Error::Unavailable), now, |_| panic!()),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        a.finish_response(&current, late, now, |_| panic!()),
+        Err(Error::Stale)
+    );
+    assert!(current.live(now));
+    assert_eq!(
+        a.finish_response(&current, actual, now, |_| panic!()),
+        Err(Error::Unavailable)
+    );
+    assert!(!current.live(now));
+    assert!(a.identity(now).is_none());
+    assert_eq!(a.pending_count(now), None);
 }

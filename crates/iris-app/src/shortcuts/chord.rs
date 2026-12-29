@@ -304,7 +304,13 @@ impl Chord {
                                 .and_then(|v| v.parse::<u8>().ok())
                                 .is_some_and(|n| (1..=12).contains(&n)))
             }
-            Focus::Workspace => workspace || cmd.scope() == Scope::OutsideText,
+            // A gallery takes focus as soon as it opens. Match the two
+            // reversible commands, never a literal key that might be rebound.
+            Focus::Workspace => {
+                workspace
+                    || cmd.scope() == Scope::OutsideText
+                    || matches!(cmd, Command::ToggleFilmstrip | Command::PhotoGallery)
+            }
             Focus::InputList => workspace || matches!(cmd, Command::OpenPrev | Command::OpenNext),
             Focus::Composing | Focus::Modal => false,
             _ => true,
@@ -317,4 +323,47 @@ fn shortcut_import_rejects_line_separators_and_invisible_marks() {
     for control in ['\u{2028}', '\u{2029}', '\u{feff}', '\u{202e}'] {
         assert!(Chord::parse(&format!("ctrl-{control}x")).is_err());
     }
+}
+
+#[test]
+fn a_focused_gallery_can_close_itself_without_enabling_photo_edits_or_player_keys() {
+    use super::{Content, Edit, Keymap, Route};
+    let mut map = Keymap::default();
+    let key = |value| Chord::parse(value).unwrap();
+    for (raw, command) in [
+        ("g", Command::ToggleFilmstrip),
+        ("shift-g", Command::PhotoGallery),
+    ] {
+        assert_eq!(
+            map.resolve(Content::Image, Focus::Workspace, &key(raw)),
+            Route::Command(command)
+        );
+        for focus in [Focus::Text, Focus::Modal, Focus::Composing] {
+            assert_eq!(map.resolve(Content::Image, focus, &key(raw)), Route::Local);
+        }
+    }
+    for (content, raw) in [
+        (Content::Image, "delete"),
+        (Content::Image, "1"),
+        (Content::Image, "space"),
+        (Content::Video, "space"),
+        (Content::Video, "right"),
+    ] {
+        assert_eq!(
+            map.resolve(content, Focus::Workspace, &key(raw)),
+            Route::Local
+        );
+    }
+    let edit = map
+        .edit(Command::PhotoTrash, Content::Image, Edit::Replace("g"))
+        .unwrap();
+    map.confirm(edit).unwrap();
+    assert_eq!(
+        map.resolve(Content::Image, Focus::Content, &key("g")),
+        Route::Command(Command::PhotoTrash)
+    );
+    assert_eq!(
+        map.resolve(Content::Image, Focus::Workspace, &key("g")),
+        Route::Local
+    );
 }

@@ -7,6 +7,7 @@
 mod apply;
 mod delta;
 mod manifest;
+pub mod recovery;
 mod signature;
 mod windows_swap;
 

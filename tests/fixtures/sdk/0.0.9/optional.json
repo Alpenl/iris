@@ -1,0 +1,12 @@
+{
+  "event": "window",
+  "window": "2",
+  "generation": {
+    "media": "3",
+    "seek": "9",
+    "context": "4"
+  },
+  "body": {
+    "event": "future_event_not_in_this_release"
+  }
+}

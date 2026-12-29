@@ -8,13 +8,26 @@ use gpui::{
     uniform_list,
 };
 use iris_app::{LocalBatch, Phase, playlist::SourceBrowser};
-use state::{Dock, Filter, Layout, Mode, Mount, Row, Rows};
+use state::{Dock, Filter, Layout, Mode, Mount, Pick, Row, Rows};
 
+mod filmstrip;
 mod local;
 mod panel;
+mod previews;
 mod resize;
 mod scrollbar;
 mod state;
+
+enum Show {
+    Preview,
+    Command,
+    Preset,
+}
+
+enum Hide {
+    Close,
+    Switch,
+}
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -25,9 +38,16 @@ enum Command {
     Hover,
     Add,
     Cancel,
+    Filmstrip,
 }
 
-const CONTROLS: [Command; 9] = [
+// The header ends at 13, lyrics use 14–15 and the palette starts at 24.
+// GPUI traverses equal tab indices in paint order. Group each toolbar row
+// and keep the selected item's retry immediately after either list.
+const LIST_TAB: isize = 18;
+const LIBRARY_TAB: isize = LIST_TAB + 2;
+
+const CONTROLS: [Command; 10] = [
     Command::Density,
     Command::Side,
     Command::Close,
@@ -37,6 +57,7 @@ const CONTROLS: [Command; 9] = [
     Command::Hover,
     Command::Add,
     Command::Cancel,
+    Command::Filmstrip,
 ];
 
 struct Panel {
@@ -58,6 +79,8 @@ impl Panel {
 pub(super) struct Gallery {
     pub(super) trigger: FocusHandle,
     panel: Option<Panel>,
+    strip: Option<filmstrip::Strip>,
+    previews: previews::Previews,
     resume_button: Option<usize>,
     mount: Mount,
     rows: Rows,
@@ -76,6 +99,8 @@ impl Gallery {
         Self {
             trigger: cx.focus_handle().tab_index(13).tab_stop(true),
             panel: None,
+            strip: None,
+            previews: previews::Previews::default(),
             resume_button: None,
             mount: Mount::default(),
             rows: Rows::default(),
@@ -108,16 +133,22 @@ impl Gallery {
     /// Bind once when accepting a new gesture, including browsing-only drops.
     /// Slots in LocalBatch cannot reorder. Allocate a separate identity for
     /// every occurrence, including repeated paths and re-drops of the same file.
-    pub(super) fn replace_local(&mut self, batch: &LocalBatch) {
+    pub(super) fn replace_local(&mut self, batch: &LocalBatch, window: &mut Window) {
         let snapshot = local::index(batch, &mut self.next_id);
-        self.bind(Some(snapshot), None, batch.start_row());
+        self.bind(Some(snapshot), None, batch.start_row(), window);
     }
 
-    pub(super) fn replace_source(&mut self, batch: &LocalBatch, browser: &SourceBrowser) {
-        let visible = local::Source::new(browser);
+    pub(super) fn replace_source(
+        &mut self,
+        batch: &LocalBatch,
+        browser: &SourceBrowser,
+        session: u64,
+        window: &mut Window,
+    ) {
+        let visible = local::Source::new(browser, session);
         if self
             .source
-            .is_some_and(|s| s.scope == visible.scope && s.revision > visible.revision)
+            .is_some_and(|s| s.same_source(visible) && s.revision > visible.revision)
         {
             return;
         }
@@ -125,6 +156,7 @@ impl Gallery {
             local::source(batch, browser),
             Some(visible),
             batch.start_row(),
+            window,
         );
     }
 
@@ -133,7 +165,12 @@ impl Gallery {
         snapshot: Option<local::Snapshot>,
         source: Option<local::Source>,
         target: Option<usize>,
+        window: &mut Window,
     ) {
+        self.previews.clear(window);
+        if let Some(strip) = self.strip.as_mut() {
+            strip.wheel = state::Wheel::default();
+        }
         self.dock.cancel();
         let old = self
             .scroll_drag
@@ -142,7 +179,7 @@ impl Gallery {
         let same = self
             .source
             .zip(source)
-            .is_some_and(|(a, b)| a.scope == b.scope);
+            .is_some_and(|(a, b)| a.same_source(b));
         self.source = source;
         self.partial = snapshot.as_ref().is_some_and(|s| s.partial);
         self.scroll = UniformListScrollHandle::new();
@@ -159,16 +196,59 @@ impl Gallery {
     /// The accepted batch may be unrelated to the still-playing queue.
     /// Pass the batch's own start_row after Navigation::follow.
     pub(super) fn follow(&mut self, target: Option<usize>) {
+        // A retry or a return to the same visible card must check the file
+        // again, even when the earlier thumbnail was an error.
+        if let Some(slot) = target {
+            self.previews.recheck(slot);
+        }
         if self.rows.target() != target
             && self.rows.follow(target)
+            && self.strip.is_none()
             && let Some(index) = self.rows.cursor
         {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
     }
 
+    fn unmount(&mut self, reason: Hide, window: &mut Window) {
+        self.mount = Mount::default();
+        match reason {
+            Hide::Switch => self.previews.suspend(window),
+            Hide::Close => self.previews.clear(window),
+        }
+    }
+
+    fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        if let Some(panel) = &mut self.panel {
+            panel.preview = false;
+            window.focus(&panel.list, cx);
+        } else if let Some(strip) = &self.strip {
+            window.focus(&strip.focus, cx);
+        }
+    }
+
+    fn browsed(&mut self, previous: Option<Row>, window: &mut Window, cx: &mut Context<Desktop>) {
+        // A different card can still be inside the same viewport. Retire
+        // its old result before it is announced as the new selection.
+        if let Some(row) = self.rows.selected()
+            && row.photo
+            && previous != Some(row)
+        {
+            self.previews.recheck(row.slot);
+        }
+        self.focus_list(window, cx);
+        if self.panel.is_some()
+            && let Some(index) = self.rows.cursor
+        {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
     pub(super) fn focused(&self, window: &Window) -> bool {
         self.panel.as_ref().is_some_and(|p| p.focused(window))
+            || self.strip.as_ref().is_some_and(|s| s.focused(window))
+            || self.retry_focused(window)
     }
 
     fn dragging(&self) -> bool {
@@ -212,23 +292,45 @@ impl Desktop {
         self.directory_available() && !self.modal_open()
     }
 
+    fn gallery_stale(&self) -> bool {
+        self.gallery.invalid
+            || match (self.gallery.source, self.inputs.gallery_source()) {
+                (None, None) => false,
+                (Some(grant), Some(browser)) => {
+                    !self.library_available()
+                        || !self
+                            .profile
+                            .as_ref()
+                            .is_some_and(|p| grant.current(browser, p.profile_id(), p.session_id()))
+                }
+                _ => true,
+            }
+    }
+
     fn gallery_live(&self, mount: &Mount) -> bool {
         self.gallery_enabled() && self.gallery.panel.is_some() && self.gallery.mount.same(mount)
     }
 
-    fn show_gallery(&mut self, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.gallery_enabled() || self.gallery.panel.is_some() {
+    fn show_gallery(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.gallery_enabled() || self.gallery.panel.is_some() || self.gallery.strip.is_some() {
             return;
         }
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         let panel = Panel {
-            controls: std::array::from_fn(|n| tab(if n >= 7 { 22 } else { 14 + n as isize })),
-            list: tab(21),
-            grip: tab(23),
+            controls: CONTROLS.map(|command| {
+                tab(match command {
+                    Command::Density | Command::Side | Command::Close => 16,
+                    Command::Filter(_) | Command::Hover => 17,
+                    Command::Add | Command::Cancel => LIBRARY_TAB,
+                    Command::Filmstrip => LIBRARY_TAB + 1,
+                })
+            }),
+            list: tab(LIST_TAB),
+            grip: tab(LIBRARY_TAB + 2),
             previous: window.focused(cx).map(|handle| handle.downgrade()),
-            preview,
+            preview: matches!(show, Show::Preview),
         };
-        if !preview {
+        if matches!(show, Show::Command) {
             let resume = self
                 .gallery
                 .resume_button
@@ -240,30 +342,37 @@ impl Desktop {
         cx.notify();
     }
 
-    fn restore_gallery_focus(&self, panel: &Panel, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = panel
-            .previous
-            .as_ref()
+    fn restore_gallery_focus(
+        &self,
+        previous: Option<&WeakFocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = previous
             .and_then(WeakFocusHandle::upgrade)
             .filter(|handle| handle.is_rendered(window));
         window.focus(previous.as_ref().unwrap_or(&self.focus), cx);
     }
 
-    fn hide_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn hide_gallery(&mut self, reason: Hide, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.gallery.focused(window);
         let Some(panel) = self.gallery.panel.take() else {
             return;
         };
-        self.gallery.mount = Mount::default();
+        self.gallery.unmount(reason, window);
         self.gallery.cancel_drag(cx);
-        if panel.focused(window) {
+        if focused {
             self.gallery.resume_button = panel
                 .controls
                 .iter()
                 .position(|h| h.is_focused(window))
                 .filter(|&i| {
-                    !matches!(CONTROLS[i], Command::Close | Command::Add | Command::Cancel)
+                    !matches!(
+                        CONTROLS[i],
+                        Command::Close | Command::Add | Command::Cancel | Command::Filmstrip
+                    )
                 });
-            self.restore_gallery_focus(&panel, window, cx);
+            self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
         }
         // Keep the bound scroll handle. No seek on reopen: a wheel gesture
         // may have moved the viewport away from the selected row.
@@ -274,17 +383,53 @@ impl Desktop {
         if !self.gallery_enabled() {
             return;
         }
+        self.hide_filmstrip(Hide::Switch, window, cx);
         if let Some(panel) = &mut self.gallery.panel {
             if panel.preview {
                 panel.preview = false;
                 window.focus(&panel.list, cx);
                 cx.notify();
             } else {
-                self.hide_gallery(window, cx);
+                self.hide_gallery(Hide::Close, window, cx);
             }
         } else {
-            self.show_gallery(false, window, cx);
+            self.show_gallery(Show::Command, window, cx);
         }
+    }
+
+    pub(super) fn directory_open(&self) -> bool {
+        self.gallery
+            .panel
+            .as_ref()
+            .is_some_and(|panel| !panel.preview)
+    }
+
+    pub(super) fn directory_can_set(&self) -> bool {
+        self.gallery_enabled()
+            && self.gallery.strip.is_none()
+            && !self.gallery.dragging()
+            && (self.gallery.panel.is_none() || self.directory_open())
+    }
+
+    /// Workspace presets may change only a persistent dock. They should
+    /// leave keyboard focus in place when opening a previously hidden panel.
+    pub(super) fn set_directory_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.directory_can_set() {
+            return false;
+        }
+        if self.directory_open() != open {
+            if open {
+                self.show_gallery(Show::Preset, window, cx);
+            } else {
+                self.hide_gallery(Hide::Close, window, cx);
+            }
+        }
+        self.directory_open() == open
     }
 
     fn gallery_command(
@@ -309,15 +454,16 @@ impl Desktop {
         }
         let top = gallery.top();
         match command {
-            Command::Close => return self.hide_gallery(window, cx),
+            Command::Close => return self.hide_gallery(Hide::Close, window, cx),
+            Command::Filmstrip => return self.toggle_filmstrip(window, cx),
             Command::Add | Command::Cancel => {
                 // A retained Cancel action must never start a new scan or
                 // cancel a later scan which happens to have the same caption.
                 gallery.mount = Mount::default();
                 if let Some(panel) = &mut gallery.panel {
                     window.focus(&panel.list, cx);
-                    for button in &mut panel.controls[7..] {
-                        *button = cx.focus_handle().tab_index(22).tab_stop(true);
+                    for button in &mut panel.controls[7..9] {
+                        *button = cx.focus_handle().tab_index(LIBRARY_TAB).tab_stop(true);
                     }
                 }
                 self.choose_library_directory(window, cx);
@@ -325,10 +471,12 @@ impl Desktop {
             Command::Side => gallery.dock.right = !gallery.dock.right,
             Command::Hover => gallery.hover = !gallery.hover,
             Command::Density => {
+                gallery.previews.suspend(window);
                 let y = gallery.rows.toggle_density(top);
                 gallery.restore(y);
             }
             Command::Filter(filter) => {
+                gallery.previews.suspend(window);
                 let y = gallery.rows.filter_to(filter, top);
                 gallery.restore(y);
             }
@@ -336,15 +484,20 @@ impl Desktop {
         cx.notify();
     }
 
-    fn gallery_activate(
+    fn gallery_pick(
         &mut self,
         mount: &Mount,
         index: usize,
         row: Row,
+        pick: Pick,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.gallery_live(mount) || self.gallery.rows.at(index) != Some(row) {
+        if !self.gallery_enabled()
+            || self.gallery_stale()
+            || !self.gallery.mount.same(mount)
+            || !pick.accepts(mount, &self.gallery.rows, index, row)
+        {
             return;
         }
         let selection = match (self.gallery.source, self.inputs.gallery_source()) {
@@ -357,43 +510,58 @@ impl Desktop {
             }
             _ => return,
         };
-        let Some(panel) = &mut self.gallery.panel else {
+        if self.gallery.panel.is_none()
+            && (self.gallery.strip.is_none()
+                || !self
+                    .gallery
+                    .rows
+                    .strip_range(window.viewport_size().width.into())
+                    .contains(&index))
+        {
             return;
-        };
-        panel.preview = false;
-        window.focus(&panel.list, cx);
+        }
+        let previous = self.gallery.rows.selected();
         self.gallery.rows.select(index);
-        self.gallery
-            .scroll
-            .scroll_to_item(index, ScrollStrategy::Nearest);
+        self.gallery.browsed(previous, window, cx);
+        // AccessKit maps SelectionItem.Select to Click. It selects the row
+        // and focuses its list. Only pointer activation or Enter opens it.
+        if !pick.opens() {
+            return;
+        }
         if let Some(selected) = selection {
             self.open_source_row(row.slot, selected, window, cx);
         } else {
             self.open_gallery_row(row.slot, window, cx);
         }
-        cx.notify();
     }
 
     fn gallery_move(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = &mut self.gallery.panel else {
+        if self.gallery_stale() {
+            return;
+        }
+        let gallery = &mut self.gallery;
+        let viewport = if gallery.strip.is_some() {
+            let page = gallery
+                .rows
+                .strip_range(window.viewport_size().width.into())
+                .len();
+            page as f32 * gallery.rows.height()
+        } else if gallery.panel.is_some() {
+            gallery
+                .scroll
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .height
+                .into()
+        } else {
             return;
         };
-        let height = self
-            .gallery
-            .scroll
-            .0
-            .borrow()
-            .base_handle
-            .bounds()
-            .size
-            .height;
-        if let Some(index) = self.gallery.rows.navigate(key, height.into()) {
-            panel.preview = false;
-            window.focus(&panel.list, cx);
-            self.gallery
-                .scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
-            cx.notify();
+        let previous = gallery.rows.selected();
+        if gallery.rows.navigate(key, viewport).is_some() {
+            gallery.browsed(previous, window, cx);
         }
     }
 
@@ -410,14 +578,26 @@ impl Desktop {
         if !self.gallery_enabled() || mods.control || mods.platform || mods.alt || key == "tab" {
             return false;
         }
+        let strip = self.gallery.strip.as_ref();
         if key == "escape" && self.gallery.dragging() {
             self.gallery.cancel_drag(cx);
+        } else if key == "f6"
+            && let Some(strip) = strip
+        {
+            if !event.is_held {
+                if self.gallery.focused(window) {
+                    self.restore_gallery_focus(strip.previous.as_ref(), window, cx);
+                } else {
+                    window.focus(&strip.focus, cx);
+                    cx.notify();
+                }
+            }
         } else if key == "f6"
             && let Some(panel) = &self.gallery.panel
         {
             if !event.is_held {
-                if panel.focused(window) {
-                    self.restore_gallery_focus(panel, window, cx);
+                if self.gallery.focused(window) {
+                    self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
                 } else if let Some(panel) = &mut self.gallery.panel {
                     panel.preview = false;
                     window.focus(&panel.list, cx);
@@ -428,10 +608,19 @@ impl Desktop {
             return self.gallery.trigger.is_focused(window) && matches!(key, "enter" | "space");
         } else if key == "escape" {
             if !event.is_held {
-                self.hide_gallery(window, cx);
+                if strip.is_some() {
+                    self.hide_filmstrip(Hide::Close, window, cx);
+                } else {
+                    self.hide_gallery(Hide::Close, window, cx);
+                }
             }
-        } else if let Some(panel) = &self.gallery.panel
-            && panel.list.is_focused(window)
+        } else if self
+            .gallery
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.list.is_focused(window))
+            || strip.is_some_and(|strip| strip.focus.is_focused(window))
+            || (key == "r" && self.gallery.retry_focused(window))
         {
             match key {
                 "enter" => {
@@ -439,12 +628,26 @@ impl Desktop {
                         && let Some(index) = self.gallery.rows.cursor
                         && let Some(row) = self.gallery.rows.selected()
                     {
-                        self.gallery_activate(&self.gallery.mount.clone(), index, row, window, cx);
+                        self.gallery_pick(
+                            &self.gallery.mount.clone(),
+                            index,
+                            row,
+                            Pick::Enter,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                "r" => {
+                    if !self.gallery_retry_key(event, window, cx) {
+                        return false;
                     }
                 }
                 "up" | "down" | "home" | "end" | "pageup" | "pagedown" => {
                     self.gallery_move(key, window, cx);
                 }
+                "left" if strip.is_some() => self.gallery_move("up", window, cx),
+                "right" if strip.is_some() => self.gallery_move("down", window, cx),
                 // A list has no transport shortcuts.
                 "space" | "left" | "right" => {}
                 _ => return false,

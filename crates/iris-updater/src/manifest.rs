@@ -27,7 +27,7 @@ pub const DEFAULT_LATEST_JSON_URL: &str =
 pub const DEFAULT_GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/Alpenl/iris/releases/latest";
 
-const MANIFEST_MAX_BYTES: usize = 512 * 1024;
+pub(super) const MANIFEST_MAX_BYTES: usize = 512 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(45);
 const MANIFEST_ATTEMPTS: u32 = 5;
 const MANIFEST_RETRY_BACKOFF: Duration = Duration::from_millis(500);

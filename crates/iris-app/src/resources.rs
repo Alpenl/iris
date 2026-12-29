@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-pub use http::{HttpDestination, HttpSelection, http_scope};
+pub use http::{HttpDestination, HttpSelection, http_scope, strong_http_revision};
 use iris_base::rt::CancelToken;
 use iris_core::resource::ReadScope;
 pub use iris_core::resource::{MAX_READ_BYTES, ReadError, ReadPurpose, ResourceId};
@@ -68,7 +68,16 @@ impl ReadSource {
     #[must_use]
     pub fn no_store(self) -> Self {
         self.0.cacheable.store(false, Ordering::Release);
+        self.clear_cache();
         self
+    }
+
+    /// Drop only transient HTTP data. User-selected files, verified prefixes
+    /// and the underlying read permissions have independent lifetimes.
+    pub fn clear_cache(&self) {
+        if let Data::Http(remote) = &self.0.data {
+            remote.clear_cache();
+        }
     }
 
     /// Commit a single explicit user decision for this consumer and purpose.
@@ -91,6 +100,12 @@ impl ReadSource {
 
     pub fn revoke_all(&self) {
         self.0.cancel.cancel();
+    }
+
+    /// Tie this exact selection to the granting session or the owning window.
+    /// Revoking the selection does not cancel the parent or sibling selections.
+    pub fn revoke_with(&self, owner: &CancelToken) -> Result<(), ReadError> {
+        owner.link(&self.0.cancel).map_err(|_| ReadError::Revoked)
     }
 }
 
@@ -206,13 +221,7 @@ impl ReadHandle {
                 // The scope is bounded by this immutable allocation's usize length.
                 Ok(bytes[requested.start as usize..requested.end as usize].to_vec())
             }
-            Data::Http(remote) => remote.read(
-                requested,
-                self.source.size,
-                &self.cancel,
-                self.scope.expires(),
-                &self.source.cacheable,
-            ),
+            Data::Http(remote) => remote.read(requested, self),
         };
         // Rejected credentials or a changed revision invalidate every old reader,
         // even if the triggering reader was cancelled while the request ran.

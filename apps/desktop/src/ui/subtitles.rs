@@ -1,5 +1,6 @@
 //! Per-window captions. A picker, background read or stale accessibility
 //! callback cannot target a later file even if its path is identical.
+mod commands;
 mod layout;
 mod panel;
 
@@ -18,7 +19,8 @@ use SubtitleSlot::{Primary, Secondary};
 pub(super) struct Subtitles {
     pub(super) settings: FocusHandle,
     pub(super) automatic: Option<SubtitleTrack>,
-    snapshot: SubtitleSnapshot,
+    pub(super) snapshot: SubtitleSnapshot,
+    pub(super) visible: bool,
     layout: layout::Layout,
     panel: Option<Rc<panel::Panel>>,
     reading: [Option<Task<()>>; 2],
@@ -31,6 +33,7 @@ impl Subtitles {
             settings: cx.focus_handle().tab_index(6).tab_stop(true),
             automatic: None,
             snapshot: SubtitleSnapshot::default(),
+            visible: true,
             layout: layout::Layout::default(),
             panel: None,
             reading: [None, None],
@@ -43,16 +46,25 @@ impl Subtitles {
         self.automatic = None;
         self.panel = None;
         self.snapshot = SubtitleSnapshot::default();
+        self.visible = true;
         self.layout = layout::Layout::default();
     }
 
     pub(super) fn is_open(&self) -> bool {
         self.panel.is_some()
     }
+
+    pub(super) fn lyric_scale(&self) -> f32 {
+        self.layout.scale()
+    }
+
+    pub(super) fn lyric_gap(&self) -> f32 {
+        self.layout.spacing()
+    }
 }
 
 impl Desktop {
-    fn subtitle_owner(&self) -> Option<LoadId> {
+    pub(super) fn subtitle_owner(&self) -> Option<LoadId> {
         let id = self.media.as_ref()?.id();
         (self.player.is_current(id)
             && !self.player.state().still_image
@@ -75,6 +87,11 @@ impl Desktop {
         }
         if self.subtitles.snapshot.tracks != snapshot.tracks {
             self.dismiss_subtitles(window, cx);
+        }
+        if self.subtitles.snapshot.selected != snapshot.selected
+            && snapshot.selected.iter().any(Option::is_some)
+        {
+            self.subtitles.visible = true;
         }
         self.subtitles.snapshot = snapshot;
         // The session refuses controls before the first real observation.
@@ -134,7 +151,7 @@ impl Desktop {
         true
     }
 
-    fn choose_subtitle(
+    pub(super) fn choose_subtitle(
         &mut self,
         id: LoadId,
         slot: SubtitleSlot,
@@ -150,9 +167,11 @@ impl Desktop {
             directories: false,
             multiple: false,
             prompt: Some(
-                match slot {
-                    Primary => "加载主字幕",
-                    Secondary => "加载副字幕",
+                match (slot, self.show_lyrics()) {
+                    (Primary, true) => "加载主歌词",
+                    (Secondary, true) => "加载副歌词",
+                    (Primary, false) => "加载主字幕",
+                    (Secondary, false) => "加载副字幕",
                 }
                 .into(),
             ),
@@ -212,6 +231,9 @@ impl Desktop {
     }
 
     pub(super) fn subtitle_lines(&self) -> Div {
+        if !self.subtitles.visible {
+            return div();
+        }
         let layout = self.subtitles.layout;
         let snapshot = &self.subtitles.snapshot;
         let paired = snapshot.primary.is_some() && snapshot.secondary.is_some();

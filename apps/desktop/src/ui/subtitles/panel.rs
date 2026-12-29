@@ -22,6 +22,7 @@ enum Item {
     Layout(Adjustment),
     Previous,
     Next,
+    Toggle,
     Close,
 }
 
@@ -50,6 +51,7 @@ fn focused_row(index: usize, tracks: usize) -> usize {
 impl Desktop {
     pub(in crate::ui) fn subtitle_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let owner = self.subtitle_owner();
+        let colors = self.appearance.colors();
         command_button(
             "subtitle-settings",
             "外挂字幕与同步",
@@ -65,7 +67,7 @@ impl Desktop {
                 view.cancel_speed(cx);
                 view.cancel_preview(cx);
                 let count = view.subtitles.snapshot.tracks.len();
-                let buttons = if count == 0 { 3 } else { 17 + count * 3 };
+                let buttons = if count == 0 { 3 } else { 18 + count * 3 };
                 let panel = Rc::new(Panel {
                     owner,
                     prior: window
@@ -90,13 +92,15 @@ impl Desktop {
         .border_1()
         .border_color(rgba(0))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(HOVER)))
-        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+        .hover(move |s| s.bg(rgb(colors.hover)))
+        .focus_visible(move |s| s.border_color(rgb(colors.accent)))
         .text_color(rgb(
-            if self.subtitles.snapshot.selected.iter().any(Option::is_some) {
-                ACCENT
+            if self.subtitles.visible
+                && self.subtitles.snapshot.selected.iter().any(Option::is_some)
+            {
+                colors.accent
             } else {
-                TEXT
+                colors.text
             },
         ))
         .child("字幕")
@@ -153,6 +157,7 @@ impl Desktop {
     ) {
         match item {
             Item::Close => self.dismiss_subtitles(window, cx),
+            Item::Toggle => self.toggle_subtitles(cx),
             Item::Layout(adjustment) => {
                 self.subtitles.layout.adjust(adjustment);
                 cx.notify();
@@ -185,10 +190,7 @@ impl Desktop {
                 // A selection made while a file is being read wins over
                 // the outstanding drop, even if it lands in the other slot.
                 if matches!(action, SubtitleAction::Select(..) | SubtitleAction::Swap) {
-                    self.subtitles.reading = [None, None];
-                    for revision in &mut self.subtitles.revision {
-                        *revision += 1;
-                    }
+                    self.cancel_subtitle_read();
                 }
                 self.perform(Action::Subtitle(action), cx);
             }
@@ -288,6 +290,7 @@ impl Desktop {
                         .border_1()
                         .border_color(rgb(LINE))
                         .bg(rgb(0x191a1d))
+                        .text_color(rgb(TEXT))
                         .child("外挂字幕与同步")
                         .child(
                             div()
@@ -303,8 +306,17 @@ impl Desktop {
                         .when(!snapshot.tracks.is_empty(), |v| {
                             v.children(snapshot.tracks.iter().enumerate().map(|(i, &id)| {
                                 let n = 2 + 3 * i;
+                                let title = if snapshot
+                                    .song
+                                    .as_ref()
+                                    .is_some_and(|song| song.embedded == Some(id))
+                                {
+                                    format!("内嵌 {id}")
+                                } else {
+                                    format!("字幕 {id}")
+                                };
                                 row()
-                                    .child(format!("字幕 {id}"))
+                                    .child(title)
                                     .child(button(
                                         n,
                                         Item::Apply(SubtitleAction::Select(Primary, Some(id))),
@@ -432,7 +444,22 @@ impl Desktop {
                                     )),
                             )
                         })
-                        .child(button(panel.handles.len() - 1, Item::Close, "关闭", false)),
+                        .child(
+                            row()
+                                .when(!snapshot.tracks.is_empty(), |row| {
+                                    row.child(button(
+                                        after + 14,
+                                        Item::Toggle,
+                                        if self.subtitles.visible {
+                                            "隐藏字幕"
+                                        } else {
+                                            "显示字幕"
+                                        },
+                                        false,
+                                    ))
+                                })
+                                .child(button(panel.handles.len() - 1, Item::Close, "关闭", false)),
+                        ),
                 ),
         )
     }
@@ -455,6 +482,7 @@ mod tests {
             assert_eq!(focused_row(after + 8, tracks), 8 + tracks);
             assert_eq!(focused_row(after + 13, tracks), 9 + tracks);
             assert_eq!(focused_row(after + 14, tracks), 10 + tracks);
+            assert_eq!(focused_row(after + 15, tracks), 10 + tracks);
         }
     }
 }

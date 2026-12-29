@@ -43,7 +43,40 @@ iris-cli fmt --write --deno /opt/bin/deno controls
 
 标准输出为 JSON。退出码 0 表示当前范围通过，1 表示校验失败、格式差异或操作被拒绝，2 表示命令用法有误。`scope` 给出实际检查范围。错误字段、原因、建议及可用的行列位于 `diagnostics`。
 
-本入口覆盖无外部依赖的入门模板，格式化使用指定版本的 Deno。完整工程的 Prettier、ESLint 与独立 `tsc` 流程、运行时权限执行、预览、归档验签和发布仍需单独验证。
+本入口覆盖无外部依赖的入门模板，格式化使用指定版本的 Deno。完整工程的 Prettier、ESLint 与独立 `tsc` 流程、运行时权限执行、归档验签和发布仍需单独验证。
+
+## 在终端预览并跟随保存
+
+在第一节创建的 `review` 工程里改动预设的名字或步长，就能在下一次有效保存后看到新结果。配置预览不依赖外部工具。
+
+```sh
+iris-cli dev --plain review
+iris-cli dev --plain --watch 60 --stop-file stop-preview review
+iris-cli dev mark.js
+iris-cli dev --watch 30 --deno /opt/bin/deno controls
+```
+
+`preview` 与 `dev` 等价。默认只预览一次。配置预览显示预设、命令、主工作台初始页的文本、按钮和滑块，并使用默认语言。示例中的媒体长 180 秒，从窗口 1 的 0 秒开始。单文件 JS 可只预览首行声明。监听 JS 或预览 TS、JSX、TSX 时必须指定已锁版本的本机 Deno。JSX 两种模板显示校验后的按钮、标签和顺序。临时目录须在工程以外。
+
+- `--watch` 接受 1 到 120 的整秒，计时包含编译。每轮检查后至少间隔 250 毫秒。要提前停止，从另一终端在指定位置新建一个文件即可。CLI 只检查停止标记是否存在，保留该文件。再次监听请选一个尚不存在的标记。
+- 默认每个事件输出一行 JSON。首次成功为 `ready`。完整候选通过后才会发出 `reloaded` 并增大 `revision`。控件 ID 和角色相同才沿用焦点。重复错误不会刷屏。
+- 翻译缺失、类型错误、插件身份变化、权限扩大或新增网络范围都会产生 `rejected`。若之前已经成功，`preview` 仍显示上一版。修复到原内容会发出 `restored`。结束时 `stopped` 附带 `timeout` 或 `cancelled`。尚无成功版本或最后仍有错误时退出码为 1。
+
+终端只展示已校验的声明和离线样例，不执行提交的 JS、Wasm 或动作，不授予权限，不接入播放器、日常资料或网络。这里只能检查显示文本、控件角色、顺序和拟定焦点。原生窗口、键盘操作、朗读、草稿和供流实例仍需宿主另验。
+
+## 在作者 CI 中检查预期落点
+
+没有主仓时可使用随工具提供的版本参考目录。下例中的 `example-reference` 是从仓内导出后带到作者工程外的目录，也可用仓内的 `tests/fixtures/sdk`。
+
+```sh
+iris-cli check --sdk-reference example-reference
+iris-cli dev --plain --sdk-reference example-reference review
+iris-cli test --expect-position 124.75 --sdk-reference example-reference review
+```
+
+`check --sdk-reference` 读两个版本的清单和当前版本的三份命令、事件 JSON。它用已安装的 API 检查兼容性、授权、定位单位、未知可选事件、窗口和代次。这个入口不依赖维护者文档，也不核对生成页和源文件摘要。
+
+示例窗口 2 请求 120 秒，实际完成事件位于 119.75 秒。默认步长 5 秒对应下一目标 124.75 秒。把步长改为合法的 10 秒后，`check review` 仍通过，上述 `test` 会定位到 `preset.playback.seek_step` 并退出 1。运行 `iris-cli dev --sdk-reference example-reference review` 可查看 `sample_seek_target_seconds`。不带参考目录时可直接用 `iris-cli test --expect-position 5 review`。这项断言只比较离线预览的目标秒数，未测量真实媒体的跳转结果。
 
 ## 测试
 
@@ -52,4 +85,29 @@ cargo test --locked -p iris-cli
 python3 -B tools/cli/tests/offline.py --cli /opt/bin/iris-cli --deno /opt/bin/deno
 ```
 
-第一条覆盖解析、创建冲突、版本锁、缺授权及不带外部工具的二进制流程。第二条需要显式选择两个现成的本地程序，在隔离目录检查五种模板、写入前后的字节、类型错误、缺失名称、非授权命令、导入和版本锁错误。
+第一条覆盖解析、创建冲突、版本锁、缺授权、参考回放、行为断言及监听过程中的翻译缺失、焦点保留、权限扩张、恢复和停止。第二条需要显式选择两个现成的本地程序，在隔离目录检查五种模板、写入前后的字节、类型错误、缺失名称、非授权命令、导入和版本锁错误。它还会在真实 TSX 保存过程中制造编译错误，确认保留上一版并在修复后更新。
+
+## 版本参考与兼容检查
+
+维护者从主仓运行以下离线检查。分发给作者的[版本索引](../../tests/fixtures/sdk/README.md)可单独阅读，包含中英文页面、绑定和原始 JSON 样本。
+
+```sh
+python3 -B tools/cli/sdk_reference.py
+python3 -B scripts/test_sdk_reference.py
+cargo test --offline --locked -p iris-cli --test sdk_reference
+```
+
+第一条只读核对三个定位方法的公开 Rust 包装函数、命令字段、授权、SDK 锁、示例清单、文档引用和生成字节。发生差异时输出首个文件、字段及可用行号。检查只覆盖列出的公开方法。已锁定片段发生变化时需要人工判断兼容性。改动非相关原生界面或单独增加未收录的辅助方法，不会自动扩充稳定参考。
+
+第二条制造单位变更、错误窗口、过早通知、取消失效、权限探测错误、提前弃用、旧链接损坏和翻译过时等反例。第三条用真实 CLI 和 `iris-api` 检验原样清单、可选依赖、必需授权、未知事件、单位和落点。对 SDK 的独立验证另有以下入口。
+
+```sh
+python3 -B tools/cli/sdk_reference.py --emit example-reference
+python3 -B tools/cli/sdk_reference.py --snapshot example-reference
+python3 -B tools/cli/sdk_reference.py --export-example example-consumer
+cargo test --offline --locked --manifest-path example-consumer/Cargo.toml --lib
+```
+
+两种导出均要求不存在的新目录。第一种生成离线参考，第二种沿用现有插件脚手架和锁定的 SDK，在新目录生成可携带的 Rust 测试工程。可将整个工程移至主仓之外再执行最后一条命令。编译需要已备齐锁中依赖的本地 Cargo 缓存。运行 `tests/offline.py` 时还会把相同命令样本交给 TypeScript 检查，并验证误用毫秒的反例。
+
+原始 0.0.3 清单来自 Iris v0.0.43。0.0.9 示例使用时间笔记插件。异步任务的取消与定位完成分别验证。源码摘要用于标记需要复核的改动，静态检查的 `runtime_tested` 始终为 `false`。旧版二进制重放、真实播放器的事件时机、迁移通知与紧急停用审批仍需独立验证。

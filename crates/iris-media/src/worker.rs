@@ -13,47 +13,16 @@ mod audio_output;
 mod levels;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_test;
-mod still;
+pub(super) mod still;
 pub(crate) mod subtitles;
 mod transport;
 use transport::Receipts;
 
 fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
-    let mut client = Mpv::create()?;
-    for (name, value) in [
-        ("config", "no"),
-        ("terminal", "no"),
-        ("input-default-bindings", "no"),
-        ("resume-playback", "no"),
-        ("save-position-on-quit", "no"),
-        ("autoload-files", "no"),
-        ("cover-art-auto", "no"),
-        ("sub-auto", "no"),
-        ("audio-file-auto", "no"),
-        ("access-references", "no"),
-        ("demuxer-lavf-o", "protocol_whitelist=file"),
-        ("idle", "yes"),
-        ("keep-open", "yes"),
-        ("ab-loop-count", "inf"),
-        ("hwdec", "no"),
-        ("audio-pitch-correction", "yes"),
-        ("vo", "libmpv"),
-        // Both render paths disable BLOCK_FOR_TARGET_TIME. Let the player
-        // schedule the frame at its timestamp instead of waking us early.
-        ("video-timing-offset", "0"),
-        ("mute", if levels.muted { "yes" } else { "no" }),
-    ] {
-        client.set_option(name, value)?;
-    }
-    // The locked SDK omits scripting at compile time. System builds may
-    // provide it, in which case both switches must be disabled explicitly.
-    for name in ["load-scripts", "ytdl"] {
-        if let Err(error) = client.set_option(name, "no")
-            && !error.is_unknown_option()
-        {
-            return Err(error);
-        }
-    }
+    let mut client = super::local::local_client()?;
+    client.set_option("ab-loop-count", "inf")?;
+    client.set_option("audio-pitch-correction", "yes")?;
+    client.set_option("mute", if levels.muted { "yes" } else { "no" })?;
     client.set_option(
         "volume-max",
         &AudioLevels::limit(levels.volume_boost).to_string(),
@@ -103,12 +72,15 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
         client.observe_property(i as u64 + 1, name, format)?;
     }
     audio_output::register(&client)?;
+    super::landmarks::register(&client);
+    subtitles::register(&client);
     Ok(client)
 }
 
 #[derive(Default)]
 struct Observed {
     state: State,
+    timeline: super::landmarks::Observed,
     subtitles: subtitles::Subtitles,
     output: OutputSnapshot,
     output_changed: bool,
@@ -140,10 +112,21 @@ impl Observed {
         self.has_frame && !self.no_video && self.image != Some(true) && self.cover != Some(true)
     }
 
+    fn audio_presentation(&self) -> bool {
+        self.no_video || self.cover == Some(true)
+    }
+
     fn ready(&self) -> bool {
-        self.loaded
-            && (self.has_frame
-                || (self.no_video && self.aid.is_some() && self.audio_samples && self.audio_output))
+        // Album art never proves that audio started. A missing cover frame
+        // must not prevent an otherwise playable song from opening.
+        if !self.loaded {
+            return false;
+        }
+        if self.audio_presentation() {
+            self.aid.is_some() && self.audio_samples && self.audio_output
+        } else {
+            self.has_frame
+        }
     }
 
     fn refresh_output(&mut self, snapshot: OutputSnapshot) {
@@ -165,7 +148,7 @@ impl Observed {
         // through a disconnect. Opening still needs a usable first output.
         self.ready()
             || (self.loaded
-                && self.no_video
+                && self.audio_presentation()
                 && self.had_output
                 && matches!(
                     self.output.status,
@@ -183,11 +166,19 @@ impl Observed {
     ) -> Option<Update> {
         // Keep receipts during a temporary outage. They belong to the next
         // usable observation, even when the clock and picture are unchanged.
-        if !self.can_publish()
-            || (!self.output_changed
-                && frame.is_none()
-                && finished.is_empty()
-                && before == (true, self.state))
+        if !self.can_publish() {
+            return None;
+        }
+        let audio = self.audio_presentation();
+        let song_changed = self
+            .subtitles
+            .refresh_song(audio, !self.no_video && self.has_frame);
+        if !song_changed
+            && !self.timeline.changed()
+            && !self.output_changed
+            && frame.is_none()
+            && finished.is_empty()
+            && before == (true, self.state)
         {
             return None;
         }
@@ -195,6 +186,8 @@ impl Observed {
         Some(Update {
             id,
             state: self.state,
+            still_revision: None,
+            timeline: self.timeline.snapshot(),
             output: self.output.clone(),
             subtitles: self.subtitles.snapshot(self.state.position),
             video,
@@ -211,12 +204,12 @@ impl Observed {
     ) -> Result<(), Error> {
         // A transient audio route change after hours of playback must not
         // inherit the initial open deadline. Hidden video needs no first draw.
-        if self.can_publish() || (self.loaded && !self.no_video && !visible) {
+        if self.can_publish() || (self.loaded && !self.audio_presentation() && !visible) {
             *since = None;
         } else if now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(15) {
             return Err(if !self.loaded {
                 Error::Open
-            } else if self.no_video {
+            } else if self.audio_presentation() {
                 Error::Audio
             } else {
                 Error::Render
@@ -257,6 +250,18 @@ impl Observed {
 
     fn property(&mut self, name: &str, value: Value) {
         match (name, value) {
+            (name @ ("chapter-list" | "demuxer-cache-state"), value) => {
+                self.timeline.property(name, value);
+            }
+            (name, value) if name.starts_with("metadata/by-key/") => {
+                self.subtitles.metadata(
+                    name,
+                    match value {
+                        Value::Str(text) => Some(text),
+                        _ => None,
+                    },
+                );
+            }
             ("pause", Value::Flag(v)) => self.state.paused = v,
             ("eof-reached", Value::Flag(v)) => self.state.ended = v,
             ("volume", Value::Double(v)) => {
@@ -467,6 +472,9 @@ pub(super) fn run(
         return Ok(());
     }
     let path = file.to_str().ok_or(Error::Open)?;
+    if let Some(grant) = super::preview::Grant::capture(file) {
+        let _ = shared.preview_source.set(grant);
+    }
     let client = Arc::new(open(levels).map_err(|_| Error::Decoder)?);
     pump(id, path, levels, shared, commands, |_| notify(), client)
 }
@@ -866,6 +874,8 @@ mod tests {
         let update = |frame, video, time| {
             Ok(Update {
                 id,
+                still_revision: None,
+                timeline: None,
                 state: State {
                     position: Duration::from_secs(time),
                     ..State::default()

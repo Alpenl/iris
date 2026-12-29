@@ -1,5 +1,7 @@
 //! Desktop progress coordination. Keep one shared Resume per media revision,
 //! and submit only owned database work to the ordinary profile's writer.
+pub(crate) mod markers;
+
 use crate::profile::{ProfileClient, SubmitError};
 use futures::{future::LocalBoxFuture, lock::Mutex};
 use iris_app::{
@@ -139,8 +141,8 @@ impl History {
     }
 }
 
-fn valid(db: &Database<'_>, target: Target, active: &AtomicBool) -> bool {
-    active.load(Ordering::Acquire)
+fn valid(db: &Database<'_>, target: Target, active: Option<&AtomicBool>) -> bool {
+    active.is_none_or(|flag| flag.load(Ordering::Acquire))
         && db.session_id() == target.session
         && db.profile_id() == target.media.profile.0
         && target.mode == ProfileMode::Normal
@@ -160,7 +162,7 @@ impl Row {
         let pending = self
             .client
             .submit(move |db| {
-                if !valid(db, target, &active) {
+                if !valid(db, target, Some(&active)) {
                     return Err(DbError::Stale);
                 }
                 db.get(Collection::Progress, &key)
@@ -239,7 +241,7 @@ fn commit(
     active: &AtomicBool,
     save: &Save,
 ) -> Result<Outcome, DbError> {
-    if !valid(db, target, active) {
+    if !valid(db, target, Some(active)) {
         return Err(DbError::Stale);
     }
     let mut conflict = None;
@@ -289,8 +291,11 @@ impl Tracking {
             && self.row.active.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    fn progress(&self, player: &Player, target: Target) -> Option<iris_app::resume::Progress> {
+    pub(crate) fn progress(
+        &self,
+        player: &Player,
+        target: Target,
+    ) -> Option<iris_app::resume::Progress> {
         if !self.current(player, target) {
             return None;
         }

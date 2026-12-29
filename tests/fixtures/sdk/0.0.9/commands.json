@@ -1,0 +1,14 @@
+[
+  {
+    "command": "seek_absolute",
+    "seconds": 120.0
+  },
+  {
+    "command": "seek_relative",
+    "seconds": -5.0
+  },
+  {
+    "command": "seek_percent",
+    "percent": 50.0
+  }
+]

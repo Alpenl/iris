@@ -380,6 +380,57 @@ fn symlinks_cannot_redirect_works_or_an_explicit_export() {
 }
 
 #[test]
+fn frame_insertion_survives_a_profile_restart_and_exports_without_a_guest() {
+    use iris_core::{annotations::Addition, history::TimeLink};
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let mut draft = Draft::new(&db, NoteTarget::Media(media(&db))).unwrap();
+    draft.markdown = "原文".into();
+    draft.checkpoint(&mut db).unwrap();
+    let offset = draft.markdown.len();
+    let target = draft.insertion_target(&db, offset).unwrap();
+    let frame = |jpeg| Addition::Frame {
+        at: TimeLink {
+            position_ms: 325,
+            media: Some("a".repeat(64)),
+        },
+        jpeg,
+    };
+    assert_eq!(
+        draft.insert(&mut db, target, offset, frame(vec![1, 2, 3])),
+        Err(DbError::Corrupt)
+    );
+    assert_eq!(draft.markdown, "原文");
+    let mut image = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 4)
+        .write_to(&mut image, image::ImageFormat::Jpeg)
+        .unwrap();
+    let bytes = image.into_inner();
+    let digest = sha(&bytes);
+    draft
+        .insert(&mut db, target, offset, frame(bytes.clone()))
+        .unwrap();
+    let id = draft.save(&mut db).unwrap().id();
+    drop(db);
+    drop(profile);
+    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let db = Database::open(&profile).unwrap();
+    let note = db.note(id).unwrap();
+    assert_eq!(note.markdown(), draft.markdown);
+    assert_eq!(note.frame(&db, &digest).unwrap().unwrap(), bytes);
+    let output = tmp.path().join("frame-export.zip");
+    assert!(note.export(&db, &output).unwrap().is_empty());
+    let mut zip = zip::ZipArchive::new(Cursor::new(fs::read(output).unwrap())).unwrap();
+    let mut recovered = Vec::new();
+    zip.by_name(&format!("attachments/{digest}.jpg"))
+        .unwrap()
+        .read_to_end(&mut recovered)
+        .unwrap();
+    assert_eq!(recovered, bytes);
+}
+
+#[test]
 fn deliveries_only_commit_the_exact_chosen_revision_and_never_expose_markdown() {
     use iris_core::annotations::Addition;
     let tmp = tempfile::tempdir().unwrap();
@@ -456,4 +507,45 @@ fn media_additions_checkpoint_only_the_selected_draft_and_reject_late_replies() 
     draft.save(&mut db).unwrap();
     assert_eq!(db.append_note(stale, item()), Err(DbError::Conflict));
     assert_eq!(db.note(saved.id()).unwrap().markdown(), "newer");
+}
+
+#[test]
+fn active_editor_rejects_a_moved_caret_and_keeps_both_sides_of_a_utf8_insert() {
+    use iris_core::{annotations::Addition, history::TimeLink};
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let mut draft = Draft::new(&db, NoteTarget::Media(media(&db))).unwrap();
+    draft.markdown = "前后".into();
+    draft.checkpoint(&mut db).unwrap();
+    let target = draft.insertion_target(&db, 3).unwrap();
+    assert!(draft.insertion_target(&db, 1).is_err());
+    let item = || {
+        Addition::Highlight(TimeLink {
+            position_ms: 325,
+            media: Some("b".repeat(64)),
+        })
+    };
+    assert_eq!(
+        draft.insert(&mut db, target, 0, item()),
+        Err(DbError::Conflict)
+    );
+    draft.markdown.push('外');
+    assert_eq!(
+        draft.insert(&mut db, target, 3, item()),
+        Err(DbError::Conflict)
+    );
+    draft.markdown.pop();
+    let revision = draft.insert(&mut db, target, 3, item()).unwrap();
+    assert_eq!(draft.append_target(&db).unwrap().revision, revision);
+    assert!(draft.markdown.starts_with("前\n\n[00:00:00.325]"));
+    assert!(draft.markdown.ends_with("★\n\n后"));
+    assert_eq!(
+        draft.insert(&mut db, target, 3, item()),
+        Err(DbError::Conflict)
+    );
+    assert_eq!(db.drafts().unwrap().open[0].markdown, draft.markdown);
+    let note = draft.save(&mut db).unwrap();
+    assert_eq!(db.note(note.id()).unwrap().markdown(), draft.markdown);
+    assert!(db.drafts().unwrap().open.is_empty());
 }

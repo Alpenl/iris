@@ -206,6 +206,8 @@ pub struct AppendTarget {
     pub session: u64,
     pub note: [u8; 16],
     pub draft: Option<[u8; 16]>,
+    /// UTF-8 byte position for a live media editor. Saved notes append only.
+    pub caret: Option<usize>,
     pub revision: u64,
     pub media: Option<MediaKey>,
 }
@@ -227,6 +229,7 @@ impl Addition {
             Self::Minutes(text) => {
                 if target.media.is_some()
                     || target.draft.is_some()
+                    || target.caret.is_some()
                     || text.trim().is_empty()
                     || text.len() > MINUTES_BYTES
                     || text
@@ -540,6 +543,56 @@ mod tests {
         assert!(
             NoteTarget::Unmatched(digest.clone())
                 .seek(&tagged, key(), &digest, duration)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn generated_fragments_preserve_plain_text_and_cannot_embed_a_second_action() {
+        let mut target = AppendTarget {
+            profile: key().profile,
+            session: 1,
+            note: [5; 16],
+            draft: None,
+            caret: None,
+            revision: 4,
+            media: None,
+        };
+        let digest = "aa".repeat(32);
+        let attack = format!("[click](#t=8)\r![file](attachment:{digest})\r\n~~~");
+        let literal = Addition::Minutes(attack.clone())
+            .fragment(target, None)
+            .unwrap();
+        assert_eq!(References::read(&literal).frames().count(), 0);
+        assert!(References::read(&literal).times.is_empty());
+        target.media = Some(key());
+        let at = TimeLink {
+            position_ms: 70_014,
+            media: Some(digest.clone()),
+        };
+        let quoted = Addition::Excerpt {
+            at: at.clone(),
+            text: attack,
+        }
+        .fragment(target, None)
+        .unwrap();
+        let combined = format!("{literal}\n\n{quoted}");
+        assert_eq!(
+            References::read(&combined).times.as_slice(),
+            std::slice::from_ref(&at)
+        );
+        assert_eq!(References::read(&combined).frames().count(), 0);
+        assert!(quoted.starts_with("[00:01:10.014]"));
+        let frame = Addition::Frame { at, jpeg: vec![] };
+        assert!(frame.fragment(target, Some("../../escape")).is_none());
+        let body = frame.fragment(target, Some(&digest)).unwrap();
+        assert_eq!(
+            References::read(&body).frames().collect::<Vec<_>>(),
+            [digest.as_str()]
+        );
+        assert!(
+            Addition::Minutes("ignored".into())
+                .fragment(target, None)
                 .is_none()
         );
     }

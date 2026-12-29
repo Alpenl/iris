@@ -12,13 +12,20 @@ mod ui;
 use std::process::ExitCode;
 
 fn run() -> Result<(), &'static str> {
+    let args = std::env::args_os().skip(1);
+    #[cfg(feature = "devtools")]
+    let (launch, selection) = startup::parse_with_profile(args)?;
+    #[cfg(not(feature = "devtools"))]
+    let launch = startup::Launch::parse(args)?;
     let startup::Launch {
         mode,
         check,
         paths,
         literal,
-    } = startup::Launch::parse(std::env::args_os().skip(1))?;
+    } = launch;
     let scope = startup::Scope::acquire(mode)?;
+    #[cfg(feature = "devtools")]
+    let scope = scope.select(selection, &paths)?;
     let batch = startup::Selection::Arguments(paths, literal).prepare();
     if check {
         let status = startup::check_inputs(&batch, mode);

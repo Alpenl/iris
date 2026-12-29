@@ -9,7 +9,7 @@ pub(super) use dispatch::WindowKeys;
 use gpui::{Context, KeyDownEvent, KeyUpEvent, Keystroke, Window};
 use iris_app::{
     LoadId, Phase,
-    shortcuts::{Chord, Focus},
+    shortcuts::{Chord, Content, Focus},
 };
 pub use profile::{FileError, export_for_json, export_json, preview_for_json, preview_json};
 
@@ -65,7 +65,15 @@ impl Desktop {
                     return None;
                 }
             }
+            Decision::ResetAppearance => {
+                self.apply_appearance(super::kit::Change::Reset, window, cx);
+            }
             Decision::Region(reverse) => self.move_region(reverse, window, cx),
+            // A reserved extension key never falls through to player
+            // defaults. Resolve it against the currently authorized session.
+            Decision::Blocked if !event.is_held && content == Content::Image => {
+                self.culling_shortcut(focus, &key, window, cx);
+            }
             Decision::Blocked => {}
         }
         window.prevent_default();

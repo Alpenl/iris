@@ -114,6 +114,18 @@ impl<'p> Database<'p> {
         files::open(profile, None)
     }
 
+    /// Reopen a known current profile. Neither recreate a missing database
+    /// nor migrate a different schema while resuming an explicit session.
+    pub fn open_current(profile: &'p Profile) -> Result<Self, DbError> {
+        files::existing(profile, false)
+    }
+
+    /// Hold the same exclusive lease as a writer but deny SQLite writes,
+    /// file creation and schema migration. Useful for offline diagnostics.
+    pub fn open_read_only(profile: &'p Profile) -> Result<Self, DbError> {
+        files::existing(profile, true)
+    }
+
     /// Restore only into an absent database of the same profile. Never
     /// overwrite an edited database, even when its contents are unreadable.
     pub fn restore(profile: &'p Profile, source: &Path) -> Result<Self, DbError> {

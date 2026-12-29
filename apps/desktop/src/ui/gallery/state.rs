@@ -1,14 +1,66 @@
 //! Selection, scrolling and the sidebar's live width belong to one window.
 //! The list holds no paths, playback handles, thumbnails or decoded frames.
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Default)]
+struct Rendered {
+    bounds: Cell<(usize, usize)>,
+    deferred: Cell<bool>,
+    nodes: RefCell<HashMap<usize, u64>>,
+}
 
 /// A mount survives ordinary redraws, never a remount or a projection change.
 #[derive(Clone, Default)]
-pub struct Mount(Rc<()>);
+pub struct Mount(Rc<Rendered>);
 
 impl Mount {
     pub fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// AccessKit resolves even an old action against the *current* tree by
+    /// node id. Keep a node across redraws, never across a gap in visibility.
+    /// The stable occurrence id remains the public automation id.
+    pub fn option_node(&self, index: usize) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .0
+            .nodes
+            .borrow_mut()
+            .entry(index)
+            .or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// A frame can lay out the list more than once. Register at most one
+    /// deferred callback, which will consume the most recent real layout.
+    pub fn stage(&self, range: Range<usize>) -> bool {
+        self.0
+            .nodes
+            .borrow_mut()
+            .retain(|index, _| range.contains(index));
+        self.0.bounds.set((range.start, range.end));
+        !self.0.deferred.replace(true)
+    }
+
+    pub fn layout(&self) -> Range<usize> {
+        self.0.deferred.set(false);
+        let (start, end) = self.0.bounds.get();
+        start..end
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        let (start, end) = self.0.bounds.get();
+        (start..end).contains(&index)
+    }
+
+    pub fn pending(&self) -> bool {
+        self.0.deferred.get()
     }
 }
 
@@ -18,6 +70,61 @@ pub struct Row {
     /// Lookup in this immutable source snapshot. Not an element identity.
     pub slot: usize,
     pub photo: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Pick {
+    Select(u64),
+    Click(u64),
+    Enter,
+}
+
+impl Pick {
+    pub fn accepts(self, mount: &Mount, rows: &Rows, index: usize, row: Row) -> bool {
+        rows.at(index) == Some(row)
+            && match self {
+                Self::Select(node) | Self::Click(node) => {
+                    mount.contains(index) && mount.0.nodes.borrow().get(&index) == Some(&node)
+                }
+                // A key can select the last item and activate it before the
+                // next paint has revealed it. There is no retained UI node.
+                Self::Enter => rows.cursor == Some(index),
+            }
+    }
+
+    pub fn opens(self) -> bool {
+        !matches!(self, Self::Select(_))
+    }
+}
+
+#[derive(Default)]
+pub struct Wheel {
+    horizontal: bool,
+    residual: f32,
+}
+
+impl Wheel {
+    /// Preserve sub-step precision without carrying a reversal or a different
+    /// axis into the next gesture. One event can move at most one full strip.
+    pub fn step(&mut self, x: f32, y: f32) -> isize {
+        if !x.is_finite() || !y.is_finite() {
+            self.residual = 0.;
+            return 0;
+        }
+        let horizontal = x.abs() > y.abs();
+        let delta = if horizontal { -x } else { -y };
+        if delta == 0. {
+            return 0;
+        }
+        if self.horizontal != horizontal || delta.signum() != self.residual.signum() {
+            self.residual = 0.;
+        }
+        self.horizontal = horizontal;
+        self.residual = (self.residual + delta).clamp(-396., 396.);
+        let count = (self.residual / 36.) as isize;
+        self.residual %= 36.;
+        count
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +146,7 @@ pub struct Rows {
     source: Vec<Row>,
     visible: Vec<usize>,
     pub filter: Filter,
+    pub has_photos: bool,
     pub compact: bool,
     /// The explicit selection can be hidden by a temporary filter.
     wanted: Option<u64>,
@@ -63,6 +171,21 @@ impl Rows {
 
     pub fn height(&self) -> f32 {
         if self.compact { 28. } else { 56. }
+    }
+
+    /// Frozen 56px cards, 4px gaps, 10px frame. Reserve another 30px for
+    /// the keyboard-accessible close button. Center on the selected occurrence.
+    pub fn strip_range(&self, width: f32) -> std::ops::Range<usize> {
+        let Some(cursor) = self.cursor.filter(|_| width.is_finite()) else {
+            return 0..0;
+        };
+        let available = width - 30.;
+        let fit = ((available - 6.) / 60.).floor() as usize;
+        let count = (((available - 32.) / 60.).floor().clamp(3., 11.) as usize)
+            .min(fit)
+            .min(self.len());
+        let start = cursor.saturating_sub(count / 2).min(self.len() - count);
+        start..start + count
     }
 
     pub fn target(&self) -> Option<usize> {
@@ -164,6 +287,7 @@ impl Rows {
                     .then_some(i)
             })
             .collect();
+        self.has_photos = self.visible.iter().any(|&i| self.source[i].photo);
         self.cursor = self
             .wanted
             .and_then(|id| self.closest(id))

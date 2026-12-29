@@ -118,6 +118,10 @@ fn consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof() {
     let ms = Duration::from_millis;
     let chapter = |ordinal| Some(Chapter { ordinal, count: 3 });
     let initial = stage(&player, &rx, "initial chapter and audio", |u| {
+        let Some(info) = u.timeline.as_ref().filter(|m| !m.chapters.is_empty()) else {
+            return false;
+        };
+        assert_eq!(info.chapters.as_ref(), &[ms(0), ms(1000), ms(2000)]);
         u.state.chapter == chapter(1) && u.state.duration.is_some() && u.state.audio.is_some()
     });
     assert!(session.observe(id, initial));

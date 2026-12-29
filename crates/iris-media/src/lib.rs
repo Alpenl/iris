@@ -16,12 +16,18 @@ use std::{
 };
 
 mod geometry;
+mod landmarks;
+mod local;
+mod preview;
 mod renderer;
 #[cfg(test)]
 mod timeline;
 mod worker;
 
 pub use geometry::{VideoAspect, VideoLayout};
+pub use landmarks::TimelineInfo;
+pub use preview::Thumbnail;
+pub use worker::still::thumbnail;
 pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
 
 #[cfg(target_os = "macos")]
@@ -50,6 +56,11 @@ pub enum Frame {
 pub struct Update {
     pub id: LoadId,
     pub state: State,
+    /// Stamp from the file handle that supplied a decoded, oriented still.
+    /// Does not grant access to a pathname or any other load.
+    pub still_revision: Option<iris_base::fs_util::FileStamp>,
+    /// Latest snapshot for this load. Never merged across clocks or loads.
+    pub timeline: Option<Arc<TimelineInfo>>,
     pub output: iris_core::audio_output::OutputSnapshot,
     pub subtitles: SubtitleSnapshot,
     pub frame: Option<Frame>,
@@ -85,6 +96,8 @@ struct Shared {
     latest: Mutex<Option<Delivery>>,
     stop: CancelToken,
     visible: AtomicBool,
+    preview_source: std::sync::OnceLock<preview::Grant>,
+    timed_video: AtomicBool,
 }
 
 impl Shared {
@@ -96,6 +109,8 @@ impl Shared {
             latest: Mutex::new(None),
             stop: CancelToken::new(),
             visible: AtomicBool::new(true),
+            preview_source: Default::default(),
+            timed_video: AtomicBool::new(false),
         }
     }
 
@@ -128,6 +143,12 @@ impl Shared {
     }
 
     fn publish(&self, mut delivery: Delivery) {
+        self.timed_video.store(
+            delivery
+                .as_ref()
+                .is_ok_and(|update| update.state.can_step_frames),
+            Ordering::Release,
+        );
         let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         // A clock tick may supersede state but must never erase an undrawn
         // image. Release the displaced buffer outside the critical section.
@@ -135,6 +156,9 @@ impl Shared {
             if latest.frame.is_none() {
                 latest.frame = previous.frame.take();
                 latest.video = previous.video;
+                latest.still_revision = previous
+                    .still_revision
+                    .filter(|_| previous.id == latest.id && latest.state.still_image);
             }
             if !previous.receipts.is_empty() {
                 previous.receipts.append(&mut latest.receipts);
@@ -155,6 +179,7 @@ pub struct Playback {
     shared: Arc<Shared>,
     commands: SyncSender<Command>,
     thread: Option<JoinHandle<()>>,
+    preview_worker: Option<JoinHandle<()>>,
 }
 
 impl Playback {
@@ -199,6 +224,7 @@ impl Playback {
             shared,
             commands,
             thread: Some(thread),
+            preview_worker: None,
         })
     }
 
@@ -242,12 +268,20 @@ impl Playback {
     }
 
     fn join(&mut self) -> Result<(), Error> {
-        if let Some(worker) = self.thread.take() {
-            self.shared.stop.cancel();
+        self.shared.stop.cancel();
+        if let Some(worker) = &self.thread {
             worker.thread().unpark();
-            worker.join().map_err(|_| Error::Worker)?;
         }
-        Ok(())
+        let mut result = Ok(());
+        for worker in [self.thread.take(), self.preview_worker.take()]
+            .into_iter()
+            .flatten()
+        {
+            if worker.join().is_err() {
+                result = Err(Error::Worker);
+            }
+        }
+        result
     }
 }
 
@@ -278,6 +312,8 @@ mod receipt_tests {
             shared.publish(Ok(Update {
                 id,
                 state: State::default(),
+                still_revision: None,
+                timeline: None,
                 output: Default::default(),
                 subtitles: Default::default(),
                 frame: None,

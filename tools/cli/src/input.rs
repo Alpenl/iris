@@ -4,12 +4,14 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Component, Path, PathBuf},
+    time::Instant,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Check,
     Lint,
+    Reference,
     Create(Template),
     Format { write: bool },
 }
@@ -30,7 +32,7 @@ pub(crate) struct Request {
     pub deno: Option<PathBuf>,
 }
 
-fn local(name: &OsStr) -> bool {
+pub(crate) fn local(name: &OsStr) -> bool {
     let text = name.to_string_lossy();
     !text.is_empty()
         && !text.contains("://")
@@ -38,6 +40,18 @@ fn local(name: &OsStr) -> bool {
 }
 
 pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
+    if let [cmd, flag, path] = args.as_slice()
+        && cmd == "check"
+        && flag == "--sdk-reference"
+        && local(path)
+        && !path.to_string_lossy().starts_with('-')
+    {
+        return Some(Request {
+            mode: Mode::Reference,
+            path: path.into(),
+            deno: None,
+        });
+    }
     let mut args = args.into_iter();
     let cmd = args.next()?;
     let cmd = cmd.to_str()?;
@@ -89,6 +103,29 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
         path: path.into(),
         deno,
     })
+}
+
+/// Shared by the polling loop and bounded child processes. A marker is
+/// checked by existence only. Never open, create or remove it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Deadline {
+    pub until: Option<Instant>,
+    pub stop_file: Option<PathBuf>,
+}
+
+impl Deadline {
+    pub fn stopped(&self) -> Option<&'static str> {
+        if self.until.is_some_and(|end| Instant::now() >= end) {
+            return Some("timeout");
+        }
+        if let Some(path) = &self.stop_file {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Some("cancelled"),
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

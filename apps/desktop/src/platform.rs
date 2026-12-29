@@ -9,6 +9,7 @@ pub(crate) mod macos_sample;
 #[cfg(target_os = "macos")]
 mod macos_surface;
 pub(crate) mod pdf;
+pub(crate) mod photo_actions;
 mod video;
 pub(crate) mod window_placement;
 pub(crate) use video::Video;

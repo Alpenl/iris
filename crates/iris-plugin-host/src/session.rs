@@ -8,7 +8,7 @@ use crate::{
 };
 use iris_api::v2::{COMMAND_LIMIT, Capability, ErrorCode, Manifest};
 use iris_base::rt::{CancelToken, Deadline};
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 enum State {
     Dormant,
@@ -46,7 +46,40 @@ impl Call {
     }
 }
 
+/// A static view is bound to one session generation and, when selected,
+/// the exact theme decision. It never conveys authority to run a module.
+#[derive(Clone)]
+pub struct Configuration {
+    registration: Registration,
+    generation: Arc<()>,
+    theme: Option<Binding>,
+}
+
+impl Configuration {
+    pub fn registration(&self) -> &Registration {
+        &self.registration
+    }
+
+    pub fn belongs_to(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.generation, &session.generation)
+    }
+
+    pub fn current(&self, index: &ManifestIndex, session: &Session) -> bool {
+        self.belongs_to(session)
+            && session.is_enabled(&self.registration)
+            && index
+                .get(&self.registration)
+                .is_some_and(|m| m.entry.is_none())
+            && self.theme.as_ref().is_none_or(|theme| {
+                session
+                    .lookup(theme.access())
+                    .is_ok_and(|now| now.same_grant(theme))
+            })
+    }
+}
+
 pub struct Session {
+    generation: Arc<()>,
     registration: Registration,
     scope: Scope,
     state: State,
@@ -57,12 +90,49 @@ pub struct Session {
 impl Session {
     pub fn enabled(registration: Registration, scope: Scope) -> Self {
         Self {
+            generation: Arc::new(()),
             registration,
             scope,
             state: State::Dormant,
             grants: BTreeMap::new(),
             pending: Vec::new(),
         }
+    }
+
+    /// Bind a user-confirmed, declarative-only contribution without activating
+    /// a worker. Optional themes require a user grant for this exact view.
+    pub fn configuration(
+        &self,
+        index: &ManifestIndex,
+        theme: Option<Access>,
+    ) -> Result<Configuration, ErrorCode> {
+        let manifest = index
+            .get(&self.registration)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !self.is_enabled(&self.registration)
+            || manifest.entry.is_some()
+            || (manifest.workbench.is_none()
+                && manifest.preset.is_none()
+                && manifest.theme.is_none())
+        {
+            return Err(ErrorCode::Unsupported);
+        }
+        let theme = match theme {
+            Some(access)
+                if access.capability == Capability::UiTheme
+                    && access.requester == Requester::User
+                    && manifest.theme.is_some() =>
+            {
+                Some(self.bind(index, access)?)
+            }
+            Some(_) => return Err(ErrorCode::Denied),
+            None => None,
+        };
+        Ok(Configuration {
+            registration: self.registration.clone(),
+            generation: self.generation.clone(),
+            theme,
+        })
     }
 
     pub fn is_enabled(&self, registration: &Registration) -> bool {
@@ -306,6 +376,7 @@ impl Session {
     pub fn reload(&mut self, scope: Scope) {
         if matches!(self.state, State::Dormant | State::Running(_)) {
             self.stop(State::Dormant);
+            self.generation = Arc::new(());
             self.scope = scope;
         }
     }

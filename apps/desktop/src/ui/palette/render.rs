@@ -1,16 +1,18 @@
 use super::{Desktop, Item, Page, Palette, Row};
-use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
+use crate::ui::{controls::command_button, kit};
 use gpui::{AnyElement, Context, MouseButton, Role, Window, div, prelude::*, px, rgb, rgba};
 
 impl Desktop {
     pub(in crate::ui) fn palette_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let p = self.appearance.colors();
+        let label = self.appearance.label("命令面板", "Commands");
         let keys = self.keymap.keys(
             iris_app::shortcuts::Command::OpenPalette,
             self.shortcut_content(),
         );
         command_button(
             "open-palette",
-            "命令面板",
+            label,
             &self.palette_focus,
             cx,
             |view, window, cx| view.begin_palette(false, window, cx),
@@ -22,9 +24,9 @@ impl Desktop {
         .border_1()
         .border_color(rgba(0))
         .cursor_pointer()
-        .hover(|v| v.bg(rgb(HOVER)))
-        .focus_visible(|v| v.border_color(rgb(ACCENT)))
-        .child("命令面板")
+        .hover(|v| v.bg(rgb(p.hover)))
+        .focus_visible(|v| v.border_color(rgb(p.accent)))
+        .child(label)
     }
 
     fn palette_row(
@@ -41,71 +43,68 @@ impl Desktop {
             Item::Scheme(scheme) => format!("scheme-{}", scheme.id()),
             Item::Feedback => "palette-feedback".into(),
             Item::Plugins => "palette-plugins".into(),
+            Item::Sources => "palette-sources".into(),
+            Item::Feed => "palette-feed".into(),
+            Item::Page(Page::Appearance) => "palette-appearance".into(),
+            Item::Adjust(change) => format!("appearance-{}", change.id()),
             Item::Page(Page::Guide) => "palette-guide".into(),
+            Item::Page(Page::Account) => "palette-account".into(),
             _ => format!("palette-row-{index}"),
         };
         let origin = row.focus.clone();
-        command_button(
-            id,
-            result.name.clone(),
+        kit::row(
+            self.appearance,
+            kit::Row {
+                id: id.into(),
+                name: result.name.clone().into(),
+                hint: result.hint.clone().into(),
+                state: kit::ControlState::default(),
+            },
             &row.focus,
             cx,
             move |view, window, cx| view.activate_row(&origin, window, cx),
         )
-        .when(!result.hint.is_empty() && result.hint != "›", |v| {
-            v.aria_description(result.hint.clone())
-        })
-        .flex()
-        .flex_none()
-        .min_w_0()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .px(px(10.))
-        .py(px(7.))
-        .border_1()
-        .border_color(rgba(0))
-        .when(selected, |v| v.bg(rgb(HOVER)))
-        .cursor_pointer()
-        .hover(|v| v.bg(rgb(HOVER)))
-        .focus_visible(|v| v.border_color(rgb(ACCENT)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(result.name.clone()),
-        )
-        .when(!result.hint.is_empty(), |v| {
-            v.child(
-                div()
-                    .max_w(px(216.))
-                    .truncate()
-                    .text_color(rgb(SECONDARY))
-                    .child(result.hint.clone()),
-            )
-        })
+        .when(selected, |v| v.bg(rgb(self.appearance.colors().selected)))
         .into_any_element()
     }
 
     fn page_tip(&self, panel: &Palette) -> Option<String> {
+        let a = self.appearance;
         let text = match panel.page {
-            Page::Guide => {
-                "拖入文件或文件夹，或从下方打开。播放时可用时间跳转代替拖动。Tab 遍历控件，F6 切换区域，Esc 返回。反馈可在本机预览和导出。"
-            }
-            Page::Settings => "更改适用于当前窗口。播放时可调整速度和音频。",
-            Page::Schemes => {
-                "完整导入会替换当前窗口的全部键位。只需一种内容时，请到对应快捷键页导入或导出。"
-            }
-            Page::Keys(_) => "导入和导出仅限此类别。命令能否执行取决于当前媒体和已启用的功能。",
+            Page::Guide => a.label(
+                "拖入文件或文件夹。播放时可用时间跳转代替拖动。Tab 遍历控件，F6 切换区域，Esc 返回。反馈可在本机预览和导出。",
+                "Drop a file or folder. Use Jump to seek by time. Tab moves focus, F6 switches regions and Esc goes back. Feedback stays local.",
+            ),
+            Page::Settings => a.label(
+                "更改只影响本窗口。播放时可调整速度和音频。",
+                "Changes apply to this window. Playback adds speed and audio controls.",
+            ),
+            Page::Account => crate::ui::account::notice(self.mode, a.english()),
+            Page::Appearance => a.label(
+                "选择一项即可切换。更改只影响当前窗口。",
+                "Select a row to cycle its value in this window.",
+            ),
+            Page::Schemes => a.label(
+                "完整导入会替换当前窗口的全部键位。只需一种内容时，请到对应快捷键页导入或导出。",
+                "Import replaces all shortcuts in this window. Each content type has its own import and export page.",
+            ),
+            Page::Keys(_) => a.label(
+                "导入和导出仅限此类别。可用命令取决于当前媒体和已启用的功能。",
+                "Import and export apply to this category. Commands depend on the current media and features.",
+            ),
             Page::Editor(scope, command) => {
                 let keys = self.keymap.keys(command, scope);
                 let hint = if keys.is_empty() {
-                    "该项尚未分配可用的快捷键。".to_owned()
+                    a.label("该项尚未分配可用的快捷键。","No shortcut is assigned. ").to_owned()
+                } else if a.english() {
+                    format!("Assigned to {}. ", keys.join(", "))
                 } else {
                     format!("当前快捷键为 {}。", keys.join("、"))
                 };
-                return Some(format!("{hint}Tab 和 F6 保留给焦点导航。"));
+                return Some(hint + a.label(
+                    "Tab 和 F6 保留给焦点导航。",
+                    "Tab and F6 are reserved for navigation.",
+                ));
             }
             Page::Commands => return None,
         };
@@ -113,10 +112,12 @@ impl Desktop {
     }
 
     fn palette_content(&self, panel: &Palette, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let a = self.appearance;
+        let p = a.colors();
         let label = if panel.nav.history.is_empty() {
-            "关闭"
+            a.label("关闭", "Close")
         } else {
-            "返回"
+            a.label("返回", "Back")
         };
         let origin = panel.back.clone();
         let back = command_button(
@@ -129,15 +130,15 @@ impl Desktop {
         .px(px(10.))
         .py(px(3.))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(p.line))
         .cursor_pointer()
-        .hover(|v| v.bg(rgb(HOVER)))
-        .focus_visible(|v| v.border_color(rgb(ACCENT)))
+        .hover(|v| v.bg(rgb(p.hover)))
+        .focus_visible(|v| v.border_color(rgb(p.accent)))
         .child(label);
         let search = panel.field.read(cx).focus.is_focused(window);
-        let status = panel
-            .status
-            .or((!panel.invalid && panel.rows.is_empty()).then_some("没有匹配的命令"));
+        let short = f32::from(window.viewport_size().height) < 360.;
+        let status = panel.status.or((!panel.invalid && panel.rows.is_empty())
+            .then_some(a.label("没有匹配的命令", "No matching commands")));
         div()
             .flex()
             .flex_col()
@@ -150,12 +151,22 @@ impl Desktop {
                     .flex_none()
                     .items_center()
                     .gap(px(12.))
-                    .child(div().flex_1().truncate().child(panel.page.title()))
+                    .child(div().flex_1().truncate().child(panel.page.title(a)))
                     .child(back),
             )
             .child(panel.field.clone())
             .when_some(self.page_tip(panel), |v, tip| {
-                v.child(div().flex_none().text_color(rgb(SECONDARY)).child(tip))
+                v.child(
+                    div()
+                        .id("palette-tip")
+                        .role(Role::Label)
+                        .aria_value(tip.clone())
+                        .text_size(px(a.metrics().small))
+                        .flex_none()
+                        .text_color(rgb(p.muted))
+                        .when(short, |v| v.truncate())
+                        .child(tip),
+                )
             })
             .when_some(status, |v, text| {
                 v.child(
@@ -163,7 +174,7 @@ impl Desktop {
                         .id("palette-status")
                         .role(Role::Status)
                         .aria_label(text)
-                        .text_color(rgb(SECONDARY))
+                        .text_color(rgb(p.muted))
                         .child(text),
                 )
             })
@@ -191,22 +202,29 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - 24.).clamp(1., 560.);
-        let top = (f32::from(viewport.height) * 0.08).clamp(12., 56.);
-        let height = (f32::from(viewport.height) - top - 12.).clamp(1., 440.);
+        let a = self.appearance;
+        // Confirmation screens use the built-in foreground until the editor
+        // itself has moved to the shared palette.
+        let p = if panel.prompt.is_some() {
+            kit::Appearance::default()
+        } else {
+            a
+        }
+        .colors();
+        let bounds = kit::panel_bounds(viewport.width.into(), viewport.height.into());
         let origin = panel.back.clone();
         let (title, content) = match &panel.prompt {
             Some(prompt) => (prompt.title.to_owned(), self.prompt_content(prompt, cx)),
-            None => (panel.page.title(), self.palette_content(panel, window, cx)),
+            None => (panel.page.title(a), self.palette_content(panel, window, cx)),
         };
         div()
             .absolute()
             .inset_0()
             .flex()
             .justify_center()
-            .pt(px(top))
+            .pt(px(bounds.top))
             .occlude()
-            .bg(rgba(0x00000066))
+            .bg(rgba(p.scrim))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, window, cx| view.back_palette(&origin, window, cx)),
@@ -220,16 +238,16 @@ impl Desktop {
                     .aria_label(title)
                     .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .w(px(width))
-                    .h(px(height))
+                    .w(px(bounds.width))
+                    .h(px(bounds.height))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     .p(px(12.))
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x191a1d))
-                    .text_color(rgb(TEXT))
+                    .border_color(rgb(p.line))
+                    .bg(rgb(p.panel))
+                    .text_color(rgb(p.text))
                     .child(content),
             )
     }

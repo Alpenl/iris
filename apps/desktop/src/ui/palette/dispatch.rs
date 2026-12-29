@@ -46,6 +46,11 @@ impl Desktop {
         match operation {
             Operation::Directory if !self.directory_available() => None,
             Operation::Details if !self.details_available() => None,
+            Operation::Filmstrip if !self.filmstrip_available() => None,
+            Operation::Subtitle if !self.subtitle_command_available(command) => None,
+            Operation::Marker if !self.marker_available(command) => None,
+            Operation::Stats if !self.stats_available() => None,
+            Operation::Trash if !self.photo_trash_available() => None,
             _ => Some(operation),
         }
     }
@@ -61,8 +66,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.modal_open() {
+        if self.modal_open() || self.choosing || owner != self.command_owner() {
             return false;
+        }
+        if command == Command::PhotoCompare {
+            return owner.is_some() && self.begin_culling(window, cx);
         }
         let Some(operation) = self.plan_command(command, owner) else {
             return false;
@@ -96,8 +104,18 @@ impl Desktop {
             Operation::Fullscreen => self.toggle_display(window, cx),
             Operation::Palette => self.begin_palette(false, window, cx),
             Operation::Settings => self.begin_palette(true, window, cx),
+            Operation::Scale(direction) => {
+                self.cancel_preview(cx);
+                self.appearance.scale(direction);
+                cx.notify();
+            }
             Operation::Directory => self.toggle_directory(window, cx),
             Operation::Details => self.begin_details(window, cx),
+            Operation::Filmstrip => self.toggle_filmstrip(window, cx),
+            Operation::Subtitle => self.subtitle_command(command, window, cx),
+            Operation::Marker => self.marker_command(command, cx),
+            Operation::Stats => self.toggle_stats(cx),
+            Operation::Trash => self.begin_photo_trash(window, cx),
             Operation::Jump => self.begin_jump(window, cx),
             Operation::Quit => self.request_quit(window, cx),
         }

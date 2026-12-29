@@ -7,9 +7,62 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
+def verify_reload(cli: Path, deno: Path, home: Path, env: dict[str, str]) -> None:
+    source = home / "tsx/panel.tsx"
+    original = source.read_bytes()
+    stop = home / "stop"
+
+    def save(content: bytes) -> None:
+        staged = home / "edit"
+        staged.write_bytes(content)
+        staged.replace(source)
+
+    args = [cli, "dev", "--deno", deno, "--watch", "20", "--stop-file", "stop", "tsx"]
+    with subprocess.Popen(
+        args, cwd=home, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as proc:
+        def event(state: str, revision: int, label: str) -> dict:
+            raw = proc.stdout.readline()
+            assert raw and b"private-source" not in raw and str(home).encode() not in raw
+            report = json.loads(raw)
+            assert (report["state"], report["revision"]) == (state, revision), report
+            assert report["ok"] == (state != "rejected"), report
+            assert not report["runtime_executed"] and not report["grants"]
+            panel = report["preview"]
+            assert panel["focus"] == "mark" and panel["controls"][1]["label"] == label
+            return report
+
+        try:
+            event("ready", 1, "标记片段")
+            updated = original.replace("标记片段".encode(), b"Listen")
+            save(updated)
+            second = event("reloaded", 2, "Listen")
+            save(original + b'\nexport const broken: number = "private-source";\n')
+            failure = event("rejected", 2, "Listen")
+            assert failure["diagnostics"][0]["field"] == "types"
+            assert second["preview"] == failure["preview"]
+            save(original)
+            event("reloaded", 3, "标记片段")
+            stop.touch()
+            assert event("stopped", 3, "标记片段")["stop_reason"] == "cancelled"
+            assert proc.wait(timeout=5) == 0 and not proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                stop.touch()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+    assert source.read_bytes() == original
+    assert not list(home.glob(".iris-author-*"))
+
+
 def verify(cli: Path, deno: Path, home: Path) -> None:
     env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
-    env.update(HOME=str(home), TMPDIR=str(home), TEMP=str(home), TMP=str(home))
+    scratch = str(home.parent)
+    env.update(HOME=str(home), TMPDIR=scratch, TEMP=scratch, TMP=scratch)
 
     def run(*args: str, status=0) -> dict:
         result = subprocess.run(
@@ -32,6 +85,21 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
         run("create", "--template", kind, target, status=1)
         run("lint", *tool, target)
         run("check", *tool, target)
+        preview = run("dev", *tool, target)
+        assert preview["ok"] and preview["preview"]["controls"]
+        assert preview["runtime_executed"] is False and preview["grants"] == []
+        if kind == "config":
+            sdk = str(Path(__file__).resolve().parents[3] / "tests/fixtures/sdk")
+            run("check", "--sdk-reference", sdk)
+            scenario = ("test", "--expect-position", "124.75", "--sdk-reference", sdk, target)
+            assert run(*scenario)["preview"]["sample_seek_target_seconds"] == 124.75
+            wrong_step = json.loads(original)
+            wrong_step["preset"]["playback"]["seek_step"] = 10
+            source.write_text(json.dumps(wrong_step), encoding="utf-8")
+            run("check", target)
+            issue = run(*scenario, status=1)["diagnostics"][0]
+            assert issue["field"] == "preset.playback.seek_step"
+            source.write_bytes(original)
         run("fmt", "--check", *tool, target)
         assert source.read_bytes() == original
 
@@ -70,6 +138,17 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
             source.write_bytes(original)
 
         if kind == "ts":
+            # The same generated type declarations must accept the reference
+            # wire examples and reject the same numbers in a different unit.
+            sdk = Path(__file__).resolve().parents[3] / "tests/fixtures/sdk/0.0.9"
+            definitions = (sdk / "bindings.d.ts").read_bytes()
+            commands = (sdk / "commands.json").read_bytes().strip()
+            consumer = original + definitions + b"\nexport const samples: SeekCommand[] = " + commands + b";\n"
+            source.write_bytes(consumer)
+            run("check", *tool, target)
+            source.write_bytes(consumer.replace(b'"seconds": 120.0', b'"milliseconds": 120000.0'))
+            problem = run("check", *tool, target, status=1)["diagnostics"][0]
+            assert problem["field"] == "types"
             source.write_bytes(original + b'\nexport const broken: number = "private-source";\n')
             problem = run("check", *tool, target, status=1)["diagnostics"][0]
             assert problem["field"] == "types" and problem["line"] > 0
@@ -85,7 +164,9 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
                 path.write_bytes(expected)
         assert source.read_bytes() == original
         assert not list(home.glob(".iris-author-*"))
-    print("Verified five offline starters, opt-in formatting, diagnostics and refusal cases.")
+    verify_reload(cli, deno, home, env)
+    assert not list(home.parent.glob(".iris-author-*"))
+    print("Verified five offline starters, formatting, refusal cases, preview and reload recovery.")
 
 
 def main() -> None:
@@ -96,7 +177,9 @@ def main() -> None:
     if not __debug__:
         parser.error("checks require Python assertions")
     with TemporaryDirectory(prefix="iris-offline-") as home:
-        verify(args.cli.resolve(strict=True), args.deno.resolve(strict=True), Path(home))
+        project = Path(home) / "project"
+        project.mkdir()
+        verify(args.cli.resolve(strict=True), args.deno.resolve(strict=True), project)
 
 
 if __name__ == "__main__":
