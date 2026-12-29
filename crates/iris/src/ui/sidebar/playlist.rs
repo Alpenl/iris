@@ -517,24 +517,15 @@ impl WindowShell {
             return initial_playlist_focus(view, None, expansion.upcoming)
                 .filter(|target| matches!(target, PlaylistFocusTarget::Source(_)));
         }
-        let key = self
-            .catalog_ui
+        self.catalog_ui
             .playlist_selection
-            .focus()
-            .filter(|key| view.matches_row(key))?;
-        match key.row() {
-            PlaylistVirtualRow::Source { source_index }
-                if view
+            .validated_target(view)
+            .filter(|target| match target {
+                PlaylistFocusTarget::Queue(_) => true,
+                PlaylistFocusTarget::Source(index) => view
                     .navigable_source_range(expansion.upcoming)
-                    .contains(&source_index) =>
-            {
-                Some(PlaylistFocusTarget::Source(source_index))
-            }
-            PlaylistVirtualRow::Queue { queue_index } => {
-                Some(PlaylistFocusTarget::Queue(queue_index))
-            }
-            _ => None,
-        }
+                    .contains(index),
+            })
     }
 
     pub(in crate::ui) fn playlist_preview<'a>(
@@ -1311,15 +1302,12 @@ fn render_queue_row(
     .on_mouse_down(
         MouseButton::Right,
         model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
-            if !show_menu || !this.app.playlist_view().matches_row(&menu_key) {
+            if !show_menu
+                || !this.can_open_anchored_menu()
+                || !this.select_playlist_row((*menu_key).clone(), cx)
+            {
                 return;
             }
-            this.app
-                .catalog_mut()
-                .set_sidebar_mode(SidebarMode::Playlist);
-            this.catalog_ui
-                .playlist_selection
-                .reset(Some((*menu_key).clone()));
             this.open_context_menu_at(
                 ev.position,
                 ContextTarget::Playlist((*menu_key).clone()),

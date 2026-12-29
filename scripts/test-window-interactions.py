@@ -318,6 +318,24 @@ def check_playlist_drop(session, movie):
         return [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
 
     wait(saved_titles, lambda titles: titles == expected + extras, "extra queue entries")
+    # The fourth clip has never been selected. Leave the second clip cold for
+    # the separate test of preview advancement after deleting the first row.
+    check(reply(session, f"click {x} 288") != "failed", "select third queue row")
+    before_menu = wait(lambda: interaction(session),
+                       lambda s: s["playlist_selected_slot"] == 2 and s["playlist_preview_ready"],
+                       "third row preview before right-click")
+    check(reply(session, f"right-click {x} 320") != "failed", "right-click fourth queue row")
+    wait(lambda: interaction(session),
+         lambda s: s["context_menu_scene"] and s["playlist_selected_slot"] == 3,
+         "fourth row selected with context menu open")
+    key(session, "escape")
+    after_menu = wait(lambda: interaction(session),
+                      lambda s: not s["context_menu_scene"] and s["playlist_selected_slot"] == 3
+                      and s["playlist_preview_ready"], "right-click playlist preview after Esc")
+    check(after_menu["committed_generation"] == before_menu["committed_generation"]
+          and session.get_prop("pause") == "yes", "right-click changed playback")
+    check(after_menu["privacy"] == before_menu["privacy"], "right-click changed privacy mode")
+    check(saved_titles() == expected + extras, "dismissing the menu changed the queue")
     for action, y in (("click", 288), ("shift-click", 352), ("toggle-click", 288)):
         check(reply(session, f"{action} {x} {y}") != "failed", action)
         time.sleep(0.15)
@@ -371,6 +389,7 @@ def check_playlist_drop(session, movie):
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection retreated to previous row after deleting last row")
     return {"queue": expected, "windows": 1, "manual_eof": completion, "single_click_preview": True,
+            "right_click_preview": True,
             "multiselect": True, "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
 
 
