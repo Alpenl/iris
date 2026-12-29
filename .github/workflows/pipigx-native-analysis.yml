@@ -12,16 +12,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Download APK
+      - name: Download retained APK
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52501021014
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract native library
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 --connect-timeout 30 \
-            --user-agent 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36' \
-            'https://download-apk.ippzone.com/download/zuiyou_lite.latest_b64.yingyongbao.apk' -o pipigx.apk
-          unzip -tq pipigx.apk
           unzip -p pipigx.apk lib/arm64-v8a/libnet_crypto.so > libnet_crypto.so
-          sha256sum pipigx.apk libnet_crypto.so
       - name: Inspect native crypto exports and imports
         shell: bash
         run: |
