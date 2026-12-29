@@ -111,6 +111,32 @@ impl<'a> Slot<'a> {
     }
 }
 
+/// This device preference must not create settings.toml and block the first
+/// legacy import. Like startup metadata it is absent from portable backups.
+/// The updater owns the spelling and interpretation of the single value.
+pub struct UpdatePolicyFile<'a>(Slot<'a>);
+
+impl<'a> UpdatePolicyFile<'a> {
+    const LIMIT: usize = 32;
+
+    pub fn open(profile: &'a Profile) -> io::Result<Self> {
+        Slot::open_bounded(profile, "update-policy", Self::LIMIT).map(Self)
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.0.bytes()
+    }
+
+    /// Consume the reviewed snapshot. Publication rechecks the identity,
+    /// lock, file revision and original bytes, even on the first save.
+    pub fn publish(mut self, value: &str) -> io::Result<()> {
+        if value.len() > Self::LIMIT {
+            return Err(invalid());
+        }
+        self.0.publish(value.as_bytes().to_vec(), || Ok(()))
+    }
+}
+
 /// Local startup metadata is bound to a single live profile lease. Move the
 /// original revision with the opening attempt, never with settings or exports.
 pub struct StartupFile {

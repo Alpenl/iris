@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 enum Reply {
     Loaded(reference::Ready),
-    Saved(MarkSnapshot),
+    Saved(MarkSnapshot, Option<Box<reference::Rating>>),
+    Replayed(Box<reference::Rating>),
     Selected(copy::Review),
     Preview(Plan),
     Copied(String),
@@ -54,6 +55,7 @@ impl Desktop {
         let filter = panel.filter;
         let photos = panel.album.photos();
         let mut plan = None;
+        let mut replay = None;
         panel.status = match action {
             Action::Reload => {
                 panel.marks = None;
@@ -64,6 +66,11 @@ impl Desktop {
                 "正在读取右图…"
             }
             Action::Rate(0..=5) if seen.is_some() => "正在保存评分…",
+            Action::Replay(redo) if panel.last_rating.as_ref().is_some_and(|r| r.redo == redo) => {
+                replay = panel.last_rating.take();
+                self.appearance
+                    .label("正在核对并恢复评分…", "Checking and restoring the rating…")
+            }
             Action::Pick => "正在筛选目录中的照片…",
             Action::Commit if panel.plan.is_some() => {
                 plan = panel.plan.take();
@@ -73,11 +80,10 @@ impl Desktop {
         }
         .to_owned();
         panel.pending = Some(job.stop.clone());
-        let history = self.culling.history.clone();
         self.mount_culling(window, cx);
         // A native directory picker can take focus during selection. Only
         // an actual write is bound to the uninterrupted foreground action.
-        let watching = matches!(action, Action::Rate(_) | Action::Commit)
+        let watching = matches!(action, Action::Rate(_) | Action::Replay(_) | Action::Commit)
             .then(|| Self::watch_culling_job(&job.stop, window, cx));
         cx.spawn_in(window, async move |view, cx| {
             let worker = job.clone();
@@ -92,12 +98,17 @@ impl Desktop {
                             .map(Reply::Loaded),
                         Action::Rate(value) => {
                             let (stamp, snapshot) = seen.ok_or(STOPPED)?;
-                            reference::rate(
-                                profile, history, candidate, stamp, snapshot, value, worker,
+                            reference::Rating::set(
+                                profile, candidate, stamp, snapshot, value, worker,
                             )
                             .await
-                            .map(Reply::Saved)
+                            .map(|(snapshot, record)| Reply::Saved(snapshot, record))
                         }
+                        Action::Replay(_) => replay
+                            .ok_or(STOPPED)?
+                            .replay(profile, worker)
+                            .await
+                            .map(Reply::Replayed),
                         Action::Pick => copy::Review::selected(profile, photos, filter, worker)
                             .await
                             .map(Reply::Selected),
@@ -112,7 +123,7 @@ impl Desktop {
                 .await;
             drop(watching);
             let _ = view.update_in(cx, |view, window, cx| {
-                view.finish_culling(job, row, result, window, cx);
+                view.finish_culling(job, row, action, result, window, cx);
             });
         })
         .detach();
@@ -122,6 +133,7 @@ impl Desktop {
         &mut self,
         job: Job,
         row: Candidate,
+        action: Action,
         result: Result<Reply, &'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -145,6 +157,7 @@ impl Desktop {
             panel.pending = None;
             panel.stamp = None;
             panel.marks = None;
+            panel.last_rating = None;
             panel.status = "操作已停止。请核对已完成的副本并重新读取评分。".into();
             self.mount_culling(window, cx);
             return;
@@ -178,7 +191,7 @@ impl Desktop {
                         _ => Err("无法选择目标，请重试。"),
                     };
                     let _ = view.update_in(cx, |view, window, cx| {
-                        view.finish_culling(job, row, result, window, cx);
+                        view.finish_culling(job, row, action, result, window, cx);
                     });
                 })
                 .detach();
@@ -202,25 +215,54 @@ impl Desktop {
                     panel.status = "右图无法显示，请换一张。".to_owned();
                 }
             }
-            Ok(Reply::Saved(snapshot)) => match panel.album.saved(&row, snapshot.media()) {
-                Some(true) => {
-                    panel.pending = None;
-                    self.load_candidate(window, cx);
-                    return;
+            Ok(Reply::Replayed(record)) => {
+                // A correction on the previous photo never advances or changes
+                // the current candidate's rating, color, or reject flag.
+                if record.matches(&row) && panel.marks.is_some() {
+                    panel.marks = Some(record.snapshot);
                 }
-                Some(false) => {
-                    panel.marks = Some(snapshot);
-                    panel.status = "评分已保存，已到最后一张。".to_owned();
+                let action = if record.redo {
+                    self.appearance.label("已撤销评分", "Rating undone")
+                } else {
+                    self.appearance.label("已重做评分", "Rating redone")
+                };
+                panel.status = format!(
+                    "{action} · {} · {} / 5",
+                    record.title(),
+                    record.snapshot.value().rating()
+                );
+                panel.last_rating = Some(record);
+            }
+            Ok(Reply::Saved(snapshot, record)) => {
+                if record.is_some() {
+                    panel.last_rating = record;
                 }
-                None => panel.status = STOPPED.to_owned(),
-            },
+                match panel.album.saved(&row, snapshot.media()) {
+                    Some(true) => {
+                        panel.pending = None;
+                        self.load_candidate(window, cx);
+                        return;
+                    }
+                    Some(false) => {
+                        panel.marks = Some(snapshot);
+                        panel.status = "评分已保存，已到最后一张。".to_owned();
+                    }
+                    None => panel.status = STOPPED.to_owned(),
+                }
+            }
             Ok(Reply::Preview(plan)) => {
                 panel.status = plan.review();
                 panel.plan = Some(plan);
                 panel.page = 0;
             }
             Ok(Reply::Copied(status)) => panel.status = status,
-            Err(error) => panel.status = error.to_owned(),
+            Err(error) => {
+                if matches!(action, Action::Rate(_) | Action::Replay(_)) {
+                    panel.stamp = None;
+                    panel.marks = None;
+                }
+                panel.status = error.to_owned();
+            }
         }
         panel.pending = None;
         self.mount_culling(window, cx);

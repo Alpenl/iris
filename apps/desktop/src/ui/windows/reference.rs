@@ -49,6 +49,21 @@ impl Desktop {
             .map(|client| (client.profile_id(), client.session_id()))
     }
 
+    pub(in crate::ui) fn open_preset_reference(
+        &mut self,
+        choice: crate::ui::workspaces::PresetReference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::ui::workspaces::PresetReference;
+        let mode = match choice {
+            PresetReference::Play => ReferenceMode::Play,
+            PresetReference::Preview => ReferenceMode::Preview,
+            PresetReference::Hidden => return false,
+        };
+        self.new_reference(mode, window, cx)
+    }
+
     pub(in crate::ui) fn new_reference(
         &mut self,
         mode: ReferenceMode,

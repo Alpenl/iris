@@ -6,6 +6,7 @@ mod inventory;
 mod tests;
 
 use super::{Mode, ProfileAction, Scope, parse_with_profile, profile::checked_parent};
+pub(super) use command::confirmed;
 use command::{Action, Request};
 use inventory::Inventory;
 use iris_base::{fs_util::new_file::checkpoint_digest, text::hex_encode};

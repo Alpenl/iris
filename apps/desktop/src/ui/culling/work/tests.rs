@@ -193,9 +193,10 @@ where
             .is_err()
         );
         assert!(job.check().is_ok());
-        let saved = reference::rate(
+        album.magnify(true);
+        let zoom = album.zoom();
+        let (saved, record) = reference::Rating::set(
             client.clone(),
-            history.clone(),
             row.clone(),
             ready.image.revision,
             seen,
@@ -221,7 +222,82 @@ where
         assert_eq!(album.saved(&row, saved.media()), Some(true));
         assert_eq!(album.left().media(), left);
         assert_eq!(album.right().media(), keys[3].unwrap());
+        assert_eq!(album.zoom(), zoom);
+        let next = album.right();
+        let record = record.unwrap();
+        assert!(!record.redo);
+        assert_eq!(record.other, 0);
+        assert!(!record.matches(&next));
+        // A peer editing a different field must not lose its changes when
+        // correcting the previous right photo after auto-advance.
+        recolor(&client, right, ColorLabel::Blue).await;
+        let undone = record.replay(client.clone(), job.clone()).await.unwrap();
+        assert!(undone.redo);
+        assert_eq!(undone.other, 4);
+        assert_eq!(undone.snapshot.media(), right);
+        assert_eq!(undone.snapshot.value().rating(), 0);
+        assert_eq!(undone.snapshot.value().color(), Some(ColorLabel::Blue));
+        recolor(&client, right, ColorLabel::Green).await;
+        let redone = undone.replay(client.clone(), job.clone()).await.unwrap();
+        assert!(!redone.redo);
+        assert_eq!(redone.snapshot.value().rating(), 4);
+        assert_eq!(redone.snapshot.value().color(), Some(ColorLabel::Green));
+        assert!(album.current(&next));
+        assert_eq!(album.left().media(), left);
+        assert_eq!(album.zoom(), zoom);
+        let (_, unchanged) = reference::Rating::set(
+            client.clone(),
+            row.clone(),
+            ready.image.revision,
+            redone.snapshot,
+            4,
+            job.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(unchanged.is_none());
         let photos = album.photos();
+        let full = PhotoFilter::default();
+        let bulk = root.join("bulk");
+        fs::create_dir(&bulk).unwrap();
+        fs::write(bulk.join("b.jpg"), b"existing").unwrap();
+        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        let plan = review.prepare(bulk.clone(), job.clone()).unwrap();
+        assert_eq!(
+            plan.names().collect::<Vec<_>>(),
+            ["a.jpg", "b.jpg → b (2).jpg", "c.jpg"]
+        );
+        assert_eq!(bulk.read_dir().unwrap().count(), 1);
+        // A name occupied after review must stop the batch. No automatic
+        // choice of a fourth unconfirmed name, no writes to the remaining rows.
+        fs::write(bulk.join("b (2).jpg"), b"late").unwrap();
+        let interruption = plan
+            .publish(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        assert!(interruption.contains("b (2).jpg"));
+        assert_eq!(fs::read(bulk.join("a.jpg")).unwrap(), IMAGE);
+        assert_eq!(fs::read(bulk.join("b.jpg")).unwrap(), b"existing");
+        assert_eq!(fs::read(bulk.join("b (2).jpg")).unwrap(), b"late");
+        assert_eq!(bulk.read_dir().unwrap().count(), 3);
+        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        let plan = review.prepare(bulk.clone(), job.clone()).unwrap();
+        assert_eq!(
+            plan.names().collect::<Vec<_>>(),
+            ["a.jpg → a (2).jpg", "b.jpg → b (3).jpg", "c.jpg"]
+        );
+        assert_eq!(bulk.read_dir().unwrap().count(), 3);
+        plan.publish(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        for leaf in ["a (2).jpg", "b (3).jpg", "c.jpg"] {
+            assert_eq!(fs::read(bulk.join(leaf)).unwrap(), IMAGE);
+        }
+        assert_eq!(bulk.read_dir().unwrap().count(), 6);
         let mut filter = PhotoFilter {
             rating: PhotoRatingFilter::AtLeast(4),
             color: PhotoColorFilter::Label(ColorLabel::Green),
@@ -257,6 +333,7 @@ where
         let plan = review.prepare(output.clone(), job.clone()).unwrap();
         revoke();
         assert!(job.check().is_err());
+        assert!(redone.replay(client.clone(), job.clone()).await.is_err());
         assert!(
             plan.publish(client.clone(), photos.clone(), filter, job)
                 .await
@@ -292,4 +369,106 @@ where
     for leaf in ["a.jpg", "b.jpg", "c.jpg"] {
         assert_eq!(fs::read(source.join(leaf)).unwrap(), IMAGE);
     }
+}
+
+#[test]
+fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("photos");
+    fs::create_dir(&source).unwrap();
+    for leaf in ["a.jpg", "b.jpg"] {
+        fs::write(source.join(leaf), IMAGE).unwrap();
+    }
+    block_on(async {
+        let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
+            .await
+            .unwrap();
+        let client = worker.client();
+        let prepared = library::prepare(&client, source.clone(), CancelToken::new())
+            .await
+            .unwrap();
+        let (mut batch, keys) = prepared.publish(&client).await.unwrap();
+        let left = keys[1].unwrap();
+        let key = keys[2].unwrap();
+        let browser = SourceBrowser::new(left.profile, [left, key]).unwrap();
+        batch.select_media(1).unwrap();
+        let scope = Scope::normal(left.profile.0, 1, 2, 3);
+        let folder = selected_directory(&batch, &browser, scope, left).unwrap();
+        let album = directory_album(&batch, &browser, folder).unwrap();
+        let row = album.right();
+        let (_index, _session, job) = authorized_for(folder, true);
+        let (_other_index, _other_session, other) = authorized_for(folder, true);
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let photos = album.photos();
+        let full = PhotoFilter::default();
+        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        assert!(review.prepare(target.clone(), other.clone()).is_err());
+        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
+            .await
+            .unwrap();
+        let plan = review.prepare(target.clone(), job.clone()).unwrap();
+        assert!(
+            plan.publish(client.clone(), photos, full, other.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(target.read_dir().unwrap().count(), 0);
+        let ready = reference::load(client.clone(), row.clone(), job.clone())
+            .await
+            .unwrap();
+        let stamp = ready.image.revision;
+        let (first, undo) = reference::Rating::set(
+            client.clone(),
+            row.clone(),
+            stamp,
+            ready.marks.unwrap(),
+            1,
+            job.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(undo.unwrap().replay(client.clone(), other).await.is_err());
+        let (_, undo) =
+            reference::Rating::set(client.clone(), row.clone(), stamp, first, 4, job.clone())
+                .await
+                .unwrap();
+        let peer = client
+            .submit(move |db| {
+                let mut history = MarkHistory::default();
+                let current = db.photo_marks(key).unwrap();
+                let changed = history.set(db, current, Mark::Rating(2)).unwrap();
+                history.set(db, changed, Mark::Rating(4)).unwrap()
+            })
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        assert!(
+            undo.unwrap()
+                .replay(client.clone(), job.clone())
+                .await
+                .is_err()
+        );
+        let (_, undo) =
+            reference::Rating::set(client.clone(), row.clone(), stamp, peer, 5, job.clone())
+                .await
+                .unwrap();
+        fs::rename(row.path(), root.join("original.jpg")).unwrap();
+        fs::write(row.path(), IMAGE).unwrap();
+        assert!(undo.unwrap().replay(client.clone(), job).await.is_err());
+        let current = client
+            .submit(move |db| db.photo_marks(key).unwrap())
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        assert_eq!(current.value().rating(), 5);
+        assert_eq!(fs::read(row.path()).unwrap(), IMAGE);
+        assert_eq!(fs::read(root.join("original.jpg")).unwrap(), IMAGE);
+        worker.shutdown().unwrap();
+    });
 }

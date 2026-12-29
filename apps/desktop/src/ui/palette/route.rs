@@ -21,6 +21,7 @@ pub(super) enum Operation {
     Fullscreen,
     Palette,
     Settings,
+    Preset,
     Scale(i8),
     Directory,
     Details,
@@ -64,6 +65,7 @@ impl Target {
             ToggleFullscreen => Operation::Fullscreen,
             OpenPalette => Operation::Palette,
             OpenSettings => Operation::Settings,
+            CyclePreset => Operation::Preset,
             UiSizeUp => Operation::Scale(1),
             UiSizeDown => Operation::Scale(-1),
             UiSizeReset => Operation::Scale(0),
@@ -173,6 +175,22 @@ mod tests {
                 .plan(Command::TogglePrivacyMode, &player, 5)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cycling_presets_is_a_window_action_and_does_not_need_playback() {
+        let mut player = Player::default();
+        let target = Target {
+            owner: None,
+            content: Content::Idle,
+        };
+        assert!(matches!(
+            target.plan(Command::CyclePreset, &player, 5),
+            Some(Operation::Preset)
+        ));
+        assert_eq!(player.phase(), Phase::Empty);
+        assert!(player.close());
+        assert!(target.plan(Command::CyclePreset, &player, 5).is_none());
     }
 
     #[test]

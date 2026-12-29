@@ -1,0 +1,7 @@
+{
+  "left": true,
+  "clock": true,
+  "source": "webdav",
+  "reference": "preview",
+  "buttons": ["frame_back", "toggle_pause", "frame_forward", "toggle_fullscreen"]
+}

@@ -1,8 +1,9 @@
-//! An explicit offline query, before the application opens a profile or window.
-//! No defaults from the legacy updater and no endpoint, installer or writer.
+//! Explicit offline commands before the desktop opens a window. Only a
+//! separately selected, confirmed local preference can publish anything.
 mod command;
+mod preference;
 
-use command::Query;
+use command::{Command, Query};
 use iris_updater::recovery::{
     Action, Failure, Mode, Policy, Request,
     status::{self, Installation, Phase, Selection},
@@ -35,20 +36,21 @@ fn unavailable(reason: Failure) -> &'static str {
     }
 }
 
-fn policy(preference: Policy) -> &'static str {
-    match preference {
-        Policy::Notify => "notify",
-        Policy::PreDownload => "pre-download",
-        Policy::Disabled => "disabled",
-    }
-}
-
 fn action(preference: Policy, request: Request) -> &'static str {
     match preference.action(MODE, request) {
         Action::Stop => "stopped",
         Action::Notify => "notify",
         Action::Stage => "stage",
     }
+}
+
+fn decisions(preference: Policy) -> String {
+    format!(
+        "automatic-check={} check-now={} download={} install=blocked",
+        action(preference, Request::Automatic),
+        action(preference, Request::CheckNow),
+        action(preference, Request::DownloadNow)
+    )
 }
 
 fn installation(info: Installation, evidence: &str) -> String {
@@ -63,7 +65,7 @@ fn installation(info: Installation, evidence: &str) -> String {
         info.install_type,
         info.version,
         info.build,
-        policy(info.policy)
+        info.policy.preference()
     )
 }
 
@@ -86,15 +88,17 @@ fn recovery(record: Selection) -> String {
     )
 }
 
+fn current_player() -> Result<String> {
+    let path = std::env::current_exe().map_err(|_| "cannot identify the current player")?;
+    Ok(match status::installed(&path, MODE).map_err(unavailable)? {
+        Some(info) => installation(info, "local-policy-only"),
+        None => "scope=current-player reason=no-next-installation-record".to_owned(),
+    })
+}
+
 fn report(query: Query<'_>) -> Result<String> {
     let details = match query {
-        Query::Current => {
-            let path = std::env::current_exe().map_err(|_| "cannot identify the current player")?;
-            match status::installed(&path, MODE).map_err(unavailable)? {
-                Some(info) => installation(info, "local-policy-only"),
-                None => "scope=current-player reason=no-next-installation-record".to_owned(),
-            }
-        }
+        Query::Current => current_player()?,
         Query::Assembly { directory, digest } => {
             let info = status::staged_player(directory, digest, MODE).map_err(unavailable)?;
             installation(info, "player-and-policy-match-build-digest")
@@ -112,28 +116,31 @@ fn report(query: Query<'_>) -> Result<String> {
     };
     let default = Policy::default();
     Ok(format!(
-        "iris-next: offline read-only default-policy={} automatic-check={} check-now={} download={} install=blocked {details}",
-        policy(default),
-        action(default, Request::Automatic),
-        action(default, Request::CheckNow),
-        action(default, Request::DownloadNow)
+        "iris-next: offline read-only default-policy={} {} {details}",
+        default.preference(),
+        decisions(default)
     ))
 }
 
 pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
-    let query = command::parse(args)?;
-    Some(query.and_then(|query| {
+    let command = command::parse(args)?;
+    Some(command.and_then(|command| {
         if ["IRIS_SETTINGS", "IRIS_DATA_DIR"]
             .iter()
             .any(|name| std::env::var_os(name).is_some())
         {
             return Err("conflicting legacy environment");
         }
-        let text = report(query)?;
         let mut out = io::stdout().lock();
-        writeln!(out, "{text}")
-            .and_then(|()| out.flush())
-            .map_err(|_| "update status output unavailable")
+        let text = match command {
+            Command::Status(query) => report(query)?,
+            Command::Profile { selector, selected } => {
+                preference::run(selector, selected, &mut out)?
+            }
+        };
+        writeln!(out, "{text}").and_then(|()| out.flush()).map_err(
+            |_| "update output unavailable, repeat the read-only status query for the selected profile or installation",
+        )
     }))
 }
 

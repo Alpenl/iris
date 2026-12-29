@@ -1,12 +1,12 @@
 use super::{
     COMPARE, Content, Context, Desktop, KeyDownEvent, Panel, PhotoRatingFilter, Rc, Status, Window,
-    command_button,
+    command_button, viewport::Direction,
 };
-use crate::{
-    startup::file_title,
-    ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT},
+use crate::{startup::file_title, ui::kit::Appearance};
+use gpui::{
+    Bounds, Div, FocusHandle, Role, ScrollHandle, canvas, div, point, prelude::*, px, relative,
+    rgb, size,
 };
-use gpui::{Div, FocusHandle, ObjectFit, Role, div, img, prelude::*, px, relative, rgb};
 use iris_plugin_host::culling::{ColorLabel, PhotoColorFilter};
 
 const PAGE: usize = 8;
@@ -16,7 +16,10 @@ pub(super) enum Action {
     Close,
     Step(bool),
     Zoom(bool),
+    Pan(Direction),
+    Fit,
     Rate(u8),
+    Replay(bool),
     Reload,
     Filter,
     Color,
@@ -37,7 +40,14 @@ impl Action {
             Self::Step(true) => "next",
             Self::Zoom(false) => "zoom-out",
             Self::Zoom(true) => "zoom-in",
+            Self::Pan(Direction::Left) => "pan-left",
+            Self::Pan(Direction::Right) => "pan-right",
+            Self::Pan(Direction::Up) => "pan-up",
+            Self::Pan(Direction::Down) => "pan-down",
+            Self::Fit => "fit",
             Self::Rate(n) => return format!("photo-compare-rate-{n}"),
+            Self::Replay(false) => "undo-rating",
+            Self::Replay(true) => "redo-rating",
             Self::Reload => "reload",
             Self::Filter => "filter-rating",
             Self::Color => "filter-color",
@@ -54,7 +64,7 @@ impl Action {
     }
 }
 
-pub(super) struct Controls(Vec<(Action, FocusHandle)>);
+pub(super) struct Controls(Vec<(Action, FocusHandle)>, ScrollHandle);
 
 impl Controls {
     pub(super) fn new(
@@ -66,6 +76,7 @@ impl Controls {
                 .into_iter()
                 .map(|a| (a, cx.focus_handle()))
                 .collect(),
+            ScrollHandle::new(),
         ))
     }
 
@@ -77,12 +88,16 @@ impl Controls {
         let count = self.0.len();
         let at = self.0.iter().position(|(_, h)| h.is_focused(window));
         let next = at.map_or(0, |i| (i + if reverse { count - 1 } else { 1 }) % count);
+        self.1.scroll_to_item(next);
         window.focus(&self.0[next].1, cx);
     }
 }
 
-fn color(label: ColorLabel) -> &'static str {
-    match label {
+fn color(a: Appearance, label: ColorLabel) -> String {
+    if a.english() {
+        return format!("{} label", label.as_str());
+    }
+    let name = match label {
         ColorLabel::Red => "红",
         ColorLabel::Orange => "橙",
         ColorLabel::Yellow => "黄",
@@ -90,7 +105,8 @@ fn color(label: ColorLabel) -> &'static str {
         ColorLabel::Blue => "蓝",
         ColorLabel::Purple => "紫",
         ColorLabel::Gray => "灰",
-    }
+    };
+    format!("{name}色标")
 }
 
 fn next_color(filter: PhotoColorFilter) -> PhotoColorFilter {
@@ -110,60 +126,118 @@ fn next_color(filter: PhotoColorFilter) -> PhotoColorFilter {
 }
 
 impl Panel {
-    fn caption(&self, action: Action) -> String {
+    fn caption(&self, action: Action, a: Appearance) -> String {
         match action {
-            Action::Close => "关闭",
-            Action::Step(false) => "上一张",
-            Action::Step(true) => "下一张",
-            Action::Zoom(false) => "缩小",
-            Action::Zoom(true) => "放大",
-            Action::Rate(0) => "清除评分",
+            Action::Close => a.label("关闭", "Close"),
+            Action::Step(false) => a.label("上一张", "Previous"),
+            Action::Step(true) => a.label("下一张", "Next"),
+            Action::Zoom(false) => a.label("缩小", "Zoom out"),
+            Action::Zoom(true) => a.label("放大", "Zoom in"),
+            Action::Pan(Direction::Left) => a.label("向左查看", "Look left"),
+            Action::Pan(Direction::Right) => a.label("向右查看", "Look right"),
+            Action::Pan(Direction::Up) => a.label("向上查看", "Look up"),
+            Action::Pan(Direction::Down) => a.label("向下查看", "Look down"),
+            Action::Fit => a.label("适应窗口", "Fit both"),
+            Action::Replay(redo) => {
+                let verb = if redo {
+                    a.label("重做评分", "Redo rating")
+                } else {
+                    a.label("撤销评分", "Undo rating")
+                };
+                let record = self.last_rating.as_ref().expect("mounted rating");
+                return format!(
+                    "{verb} {} → {} · {}",
+                    record.snapshot.value().rating(),
+                    record.other,
+                    record.title()
+                );
+            }
+            Action::Rate(0) => a.label("清除评分", "Clear rating"),
+            Action::Rate(n) if a.english() => {
+                return if n == 1 {
+                    "1 star".into()
+                } else {
+                    format!("{n} stars")
+                };
+            }
             Action::Rate(n) => return format!("{n} 星"),
-            Action::Reload => "重新读取",
+            Action::Reload => a.label("重新读取", "Reload"),
             Action::Filter => {
                 return match self.filter.rating {
+                    PhotoRatingFilter::AtLeast(n) if a.english() => format!("Rating ≥ {n}"),
                     PhotoRatingFilter::AtLeast(n) => format!("{n} 星及以上"),
-                    PhotoRatingFilter::Unrated => "未评分".into(),
-                    _ => "全部评分".into(),
+                    PhotoRatingFilter::Unrated => a.label("未评分", "Unrated").into(),
+                    _ => a.label("全部评分", "All ratings").into(),
                 };
             }
             Action::Color => {
                 return match self.filter.color {
-                    PhotoColorFilter::Any => "全部色标".into(),
-                    PhotoColorFilter::Unlabelled => "无色标".into(),
-                    PhotoColorFilter::Label(label) => format!("{}色标", color(label)),
+                    PhotoColorFilter::Any => a.label("全部色标", "All labels").into(),
+                    PhotoColorFilter::Unlabelled => a.label("无色标", "No label").into(),
+                    PhotoColorFilter::Label(label) => color(a, label),
                 };
             }
             Action::Rejects => {
                 if self.filter.hide_rejected {
-                    "排除弃片"
+                    a.label("排除弃片", "Skip rejected")
                 } else {
-                    "含弃片"
+                    a.label("含弃片", "Include rejected")
                 }
             }
-            Action::Pick => "复制筛选结果…",
-            Action::Commit => "确认新建副本",
-            Action::Cancel => "取消复制",
-            Action::Page(false) => "上一页",
-            Action::Page(true) => "下一页",
-            Action::Restore => "恢复快捷键",
-            Action::Unbind => "撤销快捷键恢复",
+            Action::Pick => a.label("复制筛选结果…", "Copy matches…"),
+            Action::Commit => a.label("确认新建副本", "Confirm new copies"),
+            Action::Cancel => a.label("取消复制", "Cancel copy"),
+            Action::Page(false) => a.label("上一页", "Previous page"),
+            Action::Page(true) => a.label("下一页", "Next page"),
+            Action::Restore => a.label("恢复快捷键", "Restore shortcut"),
+            Action::Unbind => a.label("撤销快捷键恢复", "Remove shortcut"),
         }
         .into()
     }
 
-    fn images(&self) -> Div {
+    fn images(&self, a: Appearance) -> Div {
         let zoom = self.album.zoom();
-        let offset = relative((1. - zoom) / 2.);
-        let canvas = || {
-            div()
-                .absolute()
-                .left(offset)
-                .top(offset)
-                .w(relative(zoom))
-                .h(relative(zoom))
-        };
-        let pane = |label: String, frame: Div| {
+        let pan = self.pan;
+        let pane = |id: &'static str,
+                    label: String,
+                    image: Option<std::sync::Arc<gpui::RenderImage>>| {
+            let body = div()
+                .id(id)
+                .role(Role::Image)
+                .accessibility_id(id)
+                .aria_label(label.clone())
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(rgb(0x101113))
+                .when_some(image, |el, frame| {
+                    el.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                let source = frame.size(0);
+                                let pane = [bounds.size.width, bounds.size.height].map(f32::from);
+                                let pixels = [source.width.0 as f32, source.height.0 as f32];
+                                let Some(([x, y], [w, h])) = pan.layout(pane, pixels, zoom) else {
+                                    return;
+                                };
+                                let rect = Bounds {
+                                    origin: bounds.origin + point(px(x), px(y)),
+                                    size: size(px(w), px(h)),
+                                };
+                                let _ = window.paint_image(
+                                    bounds,
+                                    rect,
+                                    Default::default(),
+                                    frame,
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    )
+                });
             div()
                 .flex_1()
                 .min_w_0()
@@ -172,42 +246,34 @@ impl Panel {
                 .flex_col()
                 .gap(px(3.))
                 .child(div().truncate().child(label))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .bg(rgb(0x101113))
-                        .child(frame),
-                )
+                .child(body)
         };
-        let left = format!("锁定 · {}", file_title(self.album.left().path()));
-        let mut right = format!("右图 · {}", file_title(self.album.right().path()));
+        let left = format!(
+            "{} · {}",
+            a.label("锁定", "Pinned"),
+            file_title(self.album.left().path())
+        );
+        let mut right = format!(
+            "{} · {}",
+            a.label("右图", "Right"),
+            file_title(self.album.right().path())
+        );
         if let Some(marks) = self.marks.map(|s| s.value()) {
-            right.push_str(&format!(" · {} 星", marks.rating()));
+            right.push_str(&format!(" · {} / 5", marks.rating()));
             if let Some(label) = marks.color() {
-                right.push_str(&format!(" · {}色标", color(label)));
+                right.push_str(&format!(" · {}", color(a, label)));
             }
             if marks.rejected() {
-                right.push_str(" · 弃片");
+                right.push_str(a.label(" · 弃片", " · Rejected"));
             }
         }
-        let pinned = canvas().child(
-            img(self.left.clone())
-                .size_full()
-                .object_fit(ObjectFit::Contain),
-        );
-        let reference = canvas().when_some(self.image.clone(), |el, image| {
-            el.child(img(image).size_full().object_fit(ObjectFit::Contain))
-        });
         div()
             .flex()
             .flex_1()
-            .min_h(px(80.))
+            .min_h(px(100.))
             .gap(px(6.))
-            .child(pane(left, pinned))
-            .child(pane(right, reference))
+            .child(pane("photo-compare-left", left, Some(self.left.clone())))
+            .child(pane("photo-compare-right", right, self.image.clone()))
     }
 }
 
@@ -232,11 +298,27 @@ impl Desktop {
             if panel.album.photos().len() > 2 {
                 actions.extend([Step(false), Step(true)]);
             }
-            actions.extend([Zoom(false), Zoom(true), Reload]);
+            actions.extend([Zoom(false), Zoom(true)]);
+            if panel.album.zoom() > 1. {
+                actions.push(Fit);
+                actions.extend(
+                    [
+                        Direction::Left,
+                        Direction::Right,
+                        Direction::Up,
+                        Direction::Down,
+                    ]
+                    .map(Pan),
+                );
+            }
+            actions.push(Reload);
             if panel.marks.is_some() {
                 actions.extend((0..=5).map(Rate));
             }
             if panel.can_mark {
+                if let Some(record) = &panel.last_rating {
+                    actions.push(Replay(record.redo));
+                }
                 actions.extend([Filter, Color, Rejects, Pick]);
             }
             if panel.review.is_some() {
@@ -251,16 +333,30 @@ impl Desktop {
             .0
             .iter()
             .find(|(_, handle)| handle.is_focused(window))
-            .map(|(key, _)| *key)
-            .filter(|key| matches!(key, Filter | Color | Rejects | Page(_)));
+            .map(|(key, _)| if *key == Fit { Zoom(true) } else { *key })
+            .filter(|key| {
+                matches!(
+                    key,
+                    Filter | Color | Rejects | Page(_) | Zoom(_) | Step(_) | Pan(_) | Reload
+                )
+            });
+        // The temporary close-only controls retire stale clicks while the worker
+        // runs. Restore navigation focus afterwards, never focus a write.
+        let prior = if panel.pending.is_some() {
+            panel.resume_focus = prior;
+            None
+        } else {
+            prior.or(panel.resume_focus.take())
+        };
         panel.controls = Controls::new(actions, cx);
         let selected = panel
             .controls
             .0
             .iter()
-            .find(|(key, _)| Some(*key) == prior)
-            .unwrap_or(&panel.controls.0[0]);
-        window.focus(&selected.1, cx);
+            .position(|(key, _)| Some(*key) == prior)
+            .unwrap_or(0);
+        panel.controls.1.scroll_to_item(selected);
+        window.focus(&panel.controls.0[selected].1, cx);
         cx.notify();
     }
 
@@ -302,9 +398,24 @@ impl Desktop {
                 return;
             }
             Zoom(increase) => {
+                let was_fit = panel.album.zoom() == 1.;
                 panel.album.magnify(increase);
+                panel.pan.constrain(panel.album.zoom());
+                if was_fit == (panel.album.zoom() == 1.) {
+                    cx.notify();
+                    return;
+                }
+            }
+            Pan(direction) => {
+                panel.pan.step(direction, panel.album.zoom());
                 cx.notify();
                 return;
+            }
+            Fit => {
+                while panel.album.zoom() > 1. {
+                    panel.album.magnify(false);
+                }
+                panel.pan = Default::default();
             }
             Filter => {
                 panel.filter.rating = match panel.filter.rating {
@@ -349,7 +460,7 @@ impl Desktop {
                     .review(&self.keymap, COMPARE, Content::Image, owner)
                     .ok();
             }
-            Reload | Rate(_) | Pick | Commit => {
+            Reload | Rate(_) | Replay(_) | Pick | Commit => {
                 self.culling_work(action, window, cx);
                 return;
             }
@@ -369,6 +480,14 @@ impl Desktop {
         let controls = panel.controls.clone();
         let key = &event.keystroke;
         let mods = key.modifiers;
+        let mut command = mods;
+        command.shift = false;
+        if command == gpui::Modifiers::secondary_key(cx) && key.key == "z" && !event.is_held {
+            self.culling_action(&controls, Action::Replay(mods.shift), window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if mods.platform || mods.alt || mods.control {
             return;
         }
@@ -381,6 +500,18 @@ impl Desktop {
                     Action::Close
                 };
                 self.culling_action(&controls, action, window, cx);
+            }
+            "home" if !mods.shift && !event.is_held => {
+                self.culling_action(&controls, Action::Fit, window, cx);
+            }
+            "left" | "right" | "up" | "down" if mods.shift => {
+                let direction = match key.key.as_str() {
+                    "left" => Direction::Left,
+                    "right" => Direction::Right,
+                    "up" => Direction::Up,
+                    _ => Direction::Down,
+                };
+                self.culling_action(&controls, Action::Pan(direction), window, cx);
             }
             "left" | "right" if !event.is_held && !mods.shift => {
                 let next = key.key == "right";
@@ -411,66 +542,111 @@ impl Desktop {
     pub(in crate::ui) fn culling_overlay(&self, cx: &Context<Self>) -> Option<Div> {
         let panel = self.culling.panel.as_ref()?;
         let live = self.culling_live(cx);
+        let a = self.appearance;
+        let colors = a.colors();
         let mut dialog = div()
             .id(&panel.controls.0[0].1)
             .role(Role::Dialog)
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
             .accessibility_id("photo-compare")
-            .aria_label("并排比较照片")
+            .aria_label(a.label("并排比较照片", "Compare photos"))
             .size_full()
             .flex()
             .flex_col()
             .gap(px(7.))
             .p(px(12.))
             .overflow_y_scroll()
-            .bg(rgb(0x191a1d))
-            .text_color(rgb(TEXT))
-            .text_size(px(13.));
+            .bg(rgb(colors.panel))
+            .text_color(rgb(colors.text))
+            .text_size(px(a.metrics().text));
         if !live {
-            dialog = dialog.child("照片或授权已更改。");
+            dialog = dialog.child(a.label("照片或授权已更改。", "Photo or permissions changed."));
         } else if let Some(plan) = &panel.plan {
             let names = plan.names();
             let count = names.len().div_ceil(PAGE);
             dialog = dialog
-                .child(format!("复制前确认 · 第 {} / {count} 页", panel.page + 1))
-                .children(
-                    names
-                        .skip(panel.page * PAGE)
-                        .take(PAGE)
-                        .map(|name| div().child(name)),
-                );
+                .child(format!(
+                    "{} · {} / {count}",
+                    a.label("复制前确认", "Review copies"),
+                    panel.page + 1
+                ))
+                .children(names.skip(panel.page * PAGE).take(PAGE).enumerate().map(
+                    |(index, name)| {
+                        div()
+                            .id(("copy-file", index))
+                            .role(Role::Document)
+                            .accessibility_id(format!(
+                                "photo-compare-output-{}",
+                                panel.page * PAGE + index
+                            ))
+                            .aria_label(name.clone())
+                            .child(name)
+                    },
+                ));
         } else {
             let keys = self.keymap.recorded(COMPARE, Content::Image).join("、");
             let state = match self.culling_status(cx) {
-                Status::Conflict => format!("快捷键冲突 · {keys}，请先修改绑定"),
-                Status::AwaitingConfirmation => format!("待恢复 · {keys}"),
-                Status::Restored => format!("已恢复 · {keys}"),
-                _ => "未绑定快捷键".to_owned(),
+                Status::Conflict => format!(
+                    "{} · {keys}",
+                    a.label("快捷键冲突，请先修改绑定", "Resolve shortcut conflict")
+                ),
+                Status::AwaitingConfirmation => {
+                    format!("{} · {keys}", a.label("待恢复", "Awaiting confirmation"))
+                }
+                Status::Restored => format!("{} · {keys}", a.label("已恢复", "Restored")),
+                _ => a.label("未绑定快捷键", "No shortcut").to_owned(),
             };
+            let zoom = panel.album.zoom();
+            let mut info = format!(
+                "{} {:.0}% · {state}",
+                a.label("并排比较 · 同步缩放", "Compare · Linked zoom"),
+                zoom * 100.
+            );
+            if zoom > 1. {
+                let [x, y] = panel.pan.center().map(|n| n * 100.);
+                let hint = a.label(
+                    "Shift + 方向键平移，Home 复位",
+                    "Shift + arrows to pan, Home to fit",
+                );
+                info.push_str(&format!(" · {x:.0}% × {y:.0}% · {hint}"));
+            }
             dialog = dialog
-                .child(format!(
-                    "并排比较 · 同步缩放 {:.0}% · {state}",
-                    panel.album.zoom() * 100.
-                ))
-                .child(panel.images());
+                .child(
+                    div()
+                        .id("comparison-view")
+                        .role(Role::Status)
+                        .accessibility_id("photo-compare-view")
+                        .aria_label(info.clone())
+                        .child(info),
+                )
+                .child(panel.images(a));
         }
         if live {
             dialog = dialog.child(
                 div()
                     .id("comparison-status")
                     .role(Role::Status)
+                    .accessibility_id("photo-compare-status")
                     .aria_label(panel.status.clone())
-                    .text_color(rgb(SECONDARY))
+                    .text_color(rgb(colors.muted))
                     .child(panel.status.clone()),
             );
         }
-        let mut buttons = div().flex().flex_wrap().gap(px(4.));
+        let mut buttons = div()
+            .id("comparison-toolbar")
+            .track_scroll(&panel.controls.1)
+            .overflow_y_scroll()
+            .max_h(relative(0.4))
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .gap(px(4.));
         for (action, handle) in &panel.controls.0 {
             let action = *action;
             if !live && action != Action::Close {
                 continue;
             }
-            let caption = panel.caption(action);
+            let caption = panel.caption(action, a);
             let mount = panel.controls.clone();
             let button = command_button(
                 action.id(),
@@ -485,12 +661,22 @@ impl Desktop {
             .px(px(7.))
             .py(px(4.))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(colors.line))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(HOVER)))
-            .focus_visible(|style| style.border_color(rgb(ACCENT)))
-            .when(action == Action::Commit, |el| el.text_color(rgb(ACCENT)))
-            .child(caption);
+            .hover(|style| style.bg(rgb(colors.hover)))
+            .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            .when(action == Action::Commit, |el| el.text_color(rgb(colors.accent)))
+            .when(matches!(action, Action::Rate(n) if panel.marks.is_some_and(|m| m.value().rating() == n)), |el| {
+                el.bg(rgb(colors.selected)).aria_description(a.label("当前值", "Current"))
+            })
+            .max_w_full()
+            .child(div().truncate().child(match action {
+                Action::Pan(Direction::Left) => "←".into(),
+                Action::Pan(Direction::Right) => "→".into(),
+                Action::Pan(Direction::Up) => "↑".into(),
+                Action::Pan(Direction::Down) => "↓".into(),
+                _ => caption,
+            }));
             buttons = buttons.child(button);
         }
         Some(

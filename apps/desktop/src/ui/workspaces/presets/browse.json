@@ -1,0 +1,7 @@
+{
+  "left": false,
+  "clock": true,
+  "source": "folder",
+  "reference": "play",
+  "buttons": ["open_prev", "toggle_pause", "open_next", "toggle_mute"]
+}

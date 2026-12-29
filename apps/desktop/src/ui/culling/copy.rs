@@ -86,6 +86,7 @@ struct Output {
 }
 
 pub(super) struct Plan {
+    display: std::sync::Weak<super::Permit>,
     anchor: NewFile,
     folder: PathBuf,
     selection: Selection,
@@ -95,6 +96,7 @@ pub(super) struct Plan {
 }
 
 pub(super) struct Review {
+    display: std::sync::Weak<super::Permit>,
     photos: Arc<[Photo]>,
     selection: Selection,
 }
@@ -137,14 +139,22 @@ impl Review {
         if selection.rows.is_empty() {
             return Err(EMPTY);
         }
-        Ok(Self { photos, selection })
+        Ok(Self {
+            display: Arc::downgrade(&job.display),
+            photos,
+            selection,
+        })
     }
 
     // Nothing awaits the profile worker between the picker response and
     // pinning the directory. The final confirmation rechecks the selection.
     pub(super) fn prepare(self, picked: PathBuf, job: Job) -> Result<Plan, &'static str> {
-        let Self { photos, selection } = self;
-        job.check()?;
+        let Self {
+            display,
+            photos,
+            selection,
+        } = self;
+        job.check_origin(&display)?;
         let folder = startup::resolve_local(&picked)
             .filter(|p| p.is_dir())
             .ok_or(TARGET)?;
@@ -205,6 +215,7 @@ impl Review {
             return Err(ALTERED);
         }
         Ok(Plan {
+            display,
             anchor: anchor.ok_or(EMPTY)?,
             folder,
             selection,
@@ -244,6 +255,7 @@ impl Plan {
         filter: PhotoFilter,
         job: Job,
     ) -> Result<String, &'static str> {
+        job.check_origin(&self.display)?;
         if self.selection != selection(&profile, photos, filter, &job).await?
             || startup::resolve_local(&self.folder).as_ref() != Some(&self.folder)
         {
@@ -253,7 +265,8 @@ impl Plan {
         for (done, output) in self.files.iter().enumerate() {
             if !allowed() || copy_one(&self.anchor, output, allowed).is_err() {
                 return Ok(format!(
-                    "已确认复制 {done} 张，随后停止。请检查目标文件夹再重试。"
+                    "已复制 {done} 张。在「{}」处停止，请核对目标文件夹后重新确认。",
+                    output.name
                 ));
             }
         }

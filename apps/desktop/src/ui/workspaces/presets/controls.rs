@@ -1,0 +1,169 @@
+use super::{Action, Active, Appearance, Desktop, Edit, Layout, Mounted, Reference, Source};
+use crate::ui::kit::command_button;
+use gpui::{Context, Div, Role, Stateful, div, prelude::*, px, rgb};
+
+impl Layout {
+    fn source_label(&self, a: Appearance) -> &'static str {
+        match self.source {
+            Source::File => a.label("选择本地文件…", "Choose local file…"),
+            Source::Folder => a.label("选择本地文件夹…", "Choose local folder…"),
+            Source::Webdav => a.label("浏览 WebDAV 来源…", "Browse WebDAV…"),
+            Source::Hidden => a.label("隐藏", "Hidden"),
+        }
+    }
+
+    fn reference_label(&self, a: Appearance) -> &'static str {
+        match self.reference {
+            Reference::Play => a.label("新建参考窗…", "New reference window…"),
+            Reference::Preview => a.label("新建静音预览窗…", "New silent preview…"),
+            Reference::Hidden => a.label("隐藏", "Hidden"),
+        }
+    }
+
+    fn controls_label(&self, a: Appearance) -> String {
+        self.buttons
+            .iter()
+            .map(|cmd| a.label(cmd.zh(), cmd.en()))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+impl Action {
+    fn label(self, layout: &Layout, a: Appearance) -> (&'static str, String) {
+        let (id, label) = match self {
+            Self::Source => ("source", layout.source_label(a)),
+            Self::Reference => ("reference", layout.reference_label(a)),
+            Self::Edit => ("edit", a.label("调整预设…", "Edit preset…")),
+            Self::Next => ("next", a.label("切换预设", "Cycle presets")),
+            Self::Change(Edit::Side) => (
+                "side",
+                if layout.left {
+                    a.label("控件位置 · 左侧", "Controls · Left")
+                } else {
+                    a.label("控件位置 · 右侧", "Controls · Right")
+                },
+            ),
+            Self::Change(Edit::Clock) => (
+                "clock",
+                if layout.clock {
+                    a.label("时间 · 显示", "Time · Visible")
+                } else {
+                    a.label("时间 · 隐藏", "Time · Hidden")
+                },
+            ),
+            Self::Change(Edit::Buttons) => {
+                return (
+                    "buttons",
+                    format!(
+                        "{} · {}",
+                        a.label("切换按钮组", "Change buttons"),
+                        layout.controls_label(a)
+                    ),
+                );
+            }
+            Self::Change(Edit::Source) => {
+                return (
+                    "source-choice",
+                    format!("{} · {}", a.label("来源", "Source"), layout.source_label(a)),
+                );
+            }
+            Self::Change(Edit::Reference) => {
+                return (
+                    "reference-choice",
+                    format!(
+                        "{} · {}",
+                        a.label("双窗", "Second window"),
+                        layout.reference_label(a)
+                    ),
+                );
+            }
+            Self::Import => ("import", a.label("预览导入…", "Preview import…")),
+            Self::Export => ("export", a.label("导出草稿…", "Export draft…")),
+            Self::Apply => (
+                "apply",
+                a.label("保存并应用到本窗", "Save and apply in this window"),
+            ),
+            Self::Cancel => ("cancel", a.label("取消编辑", "Cancel edit")),
+            Self::Forget => (
+                "forget",
+                a.label(
+                    "从本窗移除个人预设并恢复",
+                    "Remove personal preset and restore",
+                ),
+            ),
+            Self::CancelTransfer => ("cancel-transfer", a.label("取消操作", "Cancel operation")),
+        };
+        (id, label.to_owned())
+    }
+}
+
+impl Mounted {
+    pub(in crate::ui::workspaces) fn editor_status(&self, a: Appearance) -> Option<&'static str> {
+        self.editor.as_ref().map(|editor| match editor.notice {
+            Some(notice) => notice.label(a),
+            None => a.label(
+                "仅保存在本窗。导出后可在下次使用。导入内容需确认后应用。",
+                "Saved in this window only. Export for later use. Review imports before applying.",
+            ),
+        })
+    }
+
+    pub(in crate::ui::workspaces) fn controls(
+        &self,
+        mut body: Stateful<Div>,
+        active: &Active,
+        view: &Desktop,
+        cx: &Context<Desktop>,
+    ) -> Stateful<Div> {
+        let a = view.workspace_appearance(cx);
+        let colors = a.colors();
+        let layout = self
+            .editor
+            .as_ref()
+            .map_or(&self.saved.layout, |editor| &editor.draft);
+        let actions = self.actions();
+        let first = active.handles.len() - actions.len();
+        let owner = view.command_owner();
+        for (index, action) in actions.into_iter().enumerate() {
+            let (id, label) = action.label(layout, a);
+            if action == Action::Reference && !view.can_open_reference() {
+                let reason = a.label(
+                    "请从主窗口新建参考窗",
+                    "Open a reference from the main window",
+                );
+                body = body.child(
+                    div()
+                        .id("workspace-no-reference")
+                        .flex_none()
+                        .role(Role::Button)
+                        .aria_label(format!("{label} · {reason}"))
+                        .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                        .text_color(rgb(colors.muted))
+                        .child(reason),
+                );
+                continue;
+            }
+            let mount = active.mount.clone();
+            body = body.child(
+                command_button(
+                    format!("workspace-{id}"),
+                    label.clone(),
+                    &active.handles[first + index],
+                    cx,
+                    move |view, window, cx| view.preset_action(&mount, owner, action, window, cx),
+                )
+                .flex_none()
+                .cursor_pointer()
+                .px(px(6.))
+                .py(px(3.))
+                .border_1()
+                .border_color(rgb(colors.line))
+                .hover(|s| s.bg(rgb(colors.hover)))
+                .focus_visible(|s| s.border_color(rgb(colors.accent)))
+                .child(label),
+            );
+        }
+        body
+    }
+}

@@ -5,6 +5,7 @@ mod presentation;
 mod reference;
 #[cfg(test)]
 mod tests;
+mod viewport;
 mod work;
 
 use super::{Desktop, controls::command_button};
@@ -21,7 +22,7 @@ use iris_app::{
     },
 };
 use iris_base::{fs_util::FileStamp, rt::CancelToken};
-use iris_data::annotations::{MarkHistory, MarkSnapshot};
+use iris_data::annotations::MarkSnapshot;
 use iris_plugin_host::{
     ProfileMode,
     culling::{Album, Contribution, Folder, Permit, PhotoFilter, PhotoRatingFilter, Use},
@@ -32,7 +33,7 @@ use iris_plugin_host::{
 use presentation::{Action, Controls};
 use std::{
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Weak},
     time::Instant,
 };
 
@@ -61,6 +62,14 @@ impl Job {
         };
         job.check().ok()?;
         Some(job)
+    }
+
+    /// Even an identical album under a fresh view needs fresh user decisions.
+    fn check_origin(&self, display: &Weak<Permit>) -> Result<(), &'static str> {
+        if self.marks.is_none() || !display.ptr_eq(&Arc::downgrade(&self.display)) {
+            return Err(STOPPED);
+        }
+        self.check()
     }
 
     fn check(&self) -> Result<(), &'static str> {
@@ -107,7 +116,6 @@ impl Approval {
 pub(super) struct Culling {
     pub(super) bindings: ExtensionBindings<Registration>,
     selected: Option<Authorized>,
-    history: Arc<Mutex<MarkHistory>>,
     panel: Option<Panel>,
 }
 
@@ -123,7 +131,10 @@ struct Panel {
     _expiry: Task<()>,
     display: Arc<Permit>,
     controls: Rc<Controls>,
+    resume_focus: Option<Action>,
     album: Album,
+    pan: viewport::Pan,
+    last_rating: Option<Box<reference::Rating>>,
     left: Arc<RenderImage>,
     image: Option<Arc<RenderImage>>,
     stamp: Option<FileStamp>,
@@ -411,7 +422,10 @@ impl Desktop {
             _expiry: expires,
             display,
             controls: Controls::new([Action::Close], cx),
+            resume_focus: None,
             album,
+            pan: Default::default(),
+            last_rating: None,
             left,
             image: None,
             stamp: None,

@@ -97,6 +97,7 @@ impl WindowKeys {
                 HoldSpeedBoost
             }
             Route::Unbound => return Decision::Local,
+            Route::Command(CyclePreset) if focus == Focus::Text => return Decision::Local,
             Route::Command(cmd) => cmd,
         };
         if repeat
@@ -247,6 +248,63 @@ mod tests {
             Decision::Control("z")
         );
         assert_eq!(keys.release(None, &Chord::parse("z").unwrap()), Some("z"));
+    }
+
+    #[test]
+    fn a_rebound_preset_key_still_belongs_to_the_text_editor() {
+        let mut map = Keymap::default();
+        let mut keys = WindowKeys::default();
+        map.confirm(
+            map.edit(Command::CyclePreset, Content::Idle, Edit::Replace("f9"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            press(&mut keys, &map, Content::Idle, "f9"),
+            Decision::Command(Command::CyclePreset)
+        );
+        assert_eq!(
+            keys.decide(
+                &map,
+                None,
+                Content::Idle,
+                Focus::Text,
+                &Chord::parse("f9").unwrap(),
+                false
+            ),
+            Decision::Local
+        );
+        assert_eq!(
+            press(&mut keys, &map, Content::Idle, "alt-w"),
+            Decision::Local
+        );
+    }
+
+    #[test]
+    fn preset_binding_respects_text_composition_modal_focus_and_key_repeat() {
+        let key = Chord::parse("alt-w").unwrap();
+        let mut keys = WindowKeys::default();
+        for host in [Host::Mac, Host::Other] {
+            for scheme in Scheme::ALL {
+                let map = Keymap::new(host, scheme);
+                for content in Content::ALL {
+                    for focus in [Focus::Text, Focus::Composing, Focus::Modal] {
+                        assert_eq!(
+                            keys.decide(&map, None, content, focus, &key, false),
+                            Decision::Local
+                        );
+                    }
+                    assert_eq!(
+                        keys.decide(&map, None, content, Focus::Content, &key, false),
+                        Decision::Command(Command::CyclePreset)
+                    );
+                    assert_eq!(
+                        keys.decide(&map, None, content, Focus::Content, &key, true),
+                        Decision::Blocked
+                    );
+                }
+            }
+        }
     }
 
     #[test]

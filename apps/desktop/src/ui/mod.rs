@@ -30,6 +30,8 @@ mod photo;
 mod plugins;
 #[path = "../progress/view.rs"]
 mod progress_view;
+#[cfg(all(feature = "devtools", iris_native_video_probe))]
+mod seek_probe;
 mod shortcuts;
 mod skip;
 mod sources;
@@ -75,6 +77,8 @@ pub(crate) struct Desktop {
     pub(crate) toggles: u32,
     #[cfg(feature = "devtools")]
     pub(crate) command_failed: bool,
+    #[cfg(all(feature = "devtools", iris_native_video_probe))]
+    seek_trial: Option<seek_probe::Trial>,
     pub(crate) retiring: Option<Shutdown>,
     pub(crate) video: platform::Video,
     decoding: video::Decoding,
@@ -190,6 +194,8 @@ impl Desktop {
             toggles: 0,
             #[cfg(feature = "devtools")]
             command_failed: false,
+            #[cfg(all(feature = "devtools", iris_native_video_probe))]
+            seek_trial: None,
             retiring: None,
             video,
             decoding: video::Decoding::default(),
@@ -606,6 +612,10 @@ impl Desktop {
             self.cancel_speed(cx);
         }
         for receipt in update.receipts {
+            #[cfg(all(feature = "devtools", iris_native_video_probe))]
+            if let Some(trial) = &mut self.seek_trial {
+                trial.meter.observe(receipt, trial.meter.elapsed());
+            }
             if self.player.settle(receipt) {
                 self.restore_speed(cx);
             }
@@ -736,6 +746,13 @@ impl Desktop {
         if let Some(media) = &self.media {
             let mut sent = None;
             let accepted = self.player.submit(action, |command| {
+                #[cfg(all(feature = "devtools", iris_native_video_probe))]
+                if let Some(trial) = &mut self.seek_trial
+                    && trial.meter.queue(command)
+                {
+                    sent = Some(command);
+                    return true;
+                }
                 if media.send(command).is_err() {
                     return false;
                 }

@@ -87,6 +87,25 @@ pub enum Action {
 }
 
 impl Policy {
+    /// Exact spelling shared by the local device preference and its editor.
+    /// This value never grants access to a feed or an installer.
+    pub const fn preference(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::PreDownload => "pre-download",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Absence is handled by the caller. An unreadable or newer preference
+    /// must not silently turn automatic checks back on.
+    pub fn from_preference(value: &[u8]) -> Result<Self> {
+        [Self::Notify, Self::PreDownload, Self::Disabled]
+            .into_iter()
+            .find(|choice| choice.preference().as_bytes() == value)
+            .ok_or(Failure::InvalidRecord)
+    }
+
     /// Explicit requests do not change the user's automatic check preference.
     pub fn action(self, mode: Mode, request: Request) -> Action {
         if mode != Mode::Online {

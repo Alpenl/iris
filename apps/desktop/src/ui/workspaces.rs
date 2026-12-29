@@ -1,34 +1,87 @@
-//! Native, window-local adaptation of a confirmed static contribution. All
-//! effects are removable overlays except the reversible directory visibility.
+//! One removable workspace per window. Host presets select native controls.
+//! Installed contributions keep their own exact configuration authorization.
 mod plan;
 mod presentation;
+mod presets;
 pub(super) use plan::{Plan, Surface};
+pub(super) use presets::Reference as PresetReference;
 
-use super::{Desktop, kit::Appearance};
-use gpui::{Context, EntityId, FocusHandle, Subscription, Task, Window};
+use super::{
+    Desktop,
+    kit::{Appearance, Colors},
+};
+use gpui::{Context, EntityId, FocusHandle, ScrollHandle, Subscription, Task, Window};
 use iris_app::Phase;
 use iris_plugin_host::session::Configuration;
-use std::{rc::Rc, time::Instant};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
-struct Active {
-    plan: Plan,
+struct Installed {
     binding: Configuration,
+    colors: Option<Colors>,
+    skipped: bool,
     until: Option<Instant>,
-    mount: Rc<()>,
-    handles: Vec<FocusHandle>,
     _changes: Subscription,
     _expiry: Option<Task<()>>,
 }
 
+enum Origin {
+    Installed(Installed),
+    Host(presets::Mounted),
+}
+
+struct Active {
+    origin: Origin,
+    surface: Option<Surface>,
+    mount: Rc<()>,
+    handles: Vec<FocusHandle>,
+    scroll: ScrollHandle,
+    focused: Cell<Option<usize>>,
+}
+
 impl Active {
-    fn current(&self) -> bool {
-        self.until.is_none_or(|deadline| Instant::now() < deadline)
+    fn new(origin: Origin, surface: Option<Surface>, mount: Rc<()>, cx: &Context<Desktop>) -> Self {
+        let mut active = Self {
+            origin,
+            surface,
+            mount,
+            handles: Vec::new(),
+            scroll: ScrollHandle::new(),
+            focused: Cell::new(None),
+        };
+        active.bind_controls(cx);
+        active
+    }
+
+    fn bind_controls(&mut self, cx: &Context<Desktop>) {
+        self.focused.set(None);
+        let commands = self.surface.as_ref().map_or(0, |s| s.commands.len());
+        let extra = match &self.origin {
+            Origin::Host(host) => host.control_count(),
+            Origin::Installed(_) => 0,
+        };
+        self.handles = (0..=commands + extra)
+            .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
+            .collect();
+    }
+
+    fn current(&self, view: &Desktop, cx: &Context<Desktop>) -> bool {
+        view.workspace.window == cx.entity_id()
+            && match &self.origin {
+                Origin::Host(host) => host.current(view),
+                Origin::Installed(plugin) => {
+                    plugin
+                        .until
+                        .is_none_or(|deadline| Instant::now() < deadline)
+                        && view.configuration_current(&plugin.binding, cx)
+                }
+            }
     }
 }
 
 pub(super) struct Workspace {
     window: EntityId,
     active: Option<Active>,
+    personal: Option<presets::Saved>,
     restore: Option<bool>,
     wait: Option<Subscription>,
 }
@@ -38,6 +91,7 @@ impl Workspace {
         Self {
             window: cx.entity_id(),
             active: None,
+            personal: None,
             restore: None,
             wait: None,
         }
@@ -53,8 +107,10 @@ impl Desktop {
         self.workspace
             .active
             .as_ref()
-            .filter(|a| a.current() && self.configuration_current(&a.binding, cx))
-            .and_then(|a| a.plan.colors)
+            .and_then(|active| match &active.origin {
+                Origin::Installed(plugin) if active.current(self, cx) => plugin.colors,
+                _ => None,
+            })
             .map_or(self.appearance, |colors| {
                 self.appearance.with_palette(colors)
             })
@@ -129,38 +185,46 @@ impl Desktop {
                 });
             })
         });
-        let count = plan
-            .surface
-            .as_ref()
-            .map_or(0, |surface| surface.commands.len());
-        let handles = (0..=count)
-            .map(|i| cx.focus_handle().tab_index(50 + i as isize).tab_stop(true))
-            .collect();
-        self.workspace.active = Some(Active {
-            plan,
+        let plugin = Installed {
             binding,
+            colors: plan.colors,
+            skipped: plan.skipped,
             until,
-            mount,
-            handles,
             _changes: changes,
             _expiry: timer,
-        });
+        };
+        self.workspace.active = Some(Active::new(
+            Origin::Installed(plugin),
+            plan.surface,
+            mount,
+            cx,
+        ));
         cx.notify();
     }
 
     pub(super) fn check_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.active.as_ref().is_some_and(|active| {
-            !active.current() || !self.configuration_current(&active.binding, cx)
-        }) {
+        if self
+            .workspace
+            .active
+            .as_ref()
+            .is_some_and(|a| !a.current(self, cx))
+        {
             self.restore_workspace(window, cx);
-            self.message = Some("工作区或授权已失效，已退出本窗工作区。");
+            self.message = Some(self.appearance.label(
+                "预设、安装或授权已变化。已恢复本窗口的原有设置，重新启用前请核对。",
+                "The preset, installation or permission changed. This window was restored. Review before enabling again.",
+            ));
             cx.notify();
         }
     }
 
     pub(super) fn release_workspace(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = self.workspace.active.take() {
-            self.remove_configuration(&active.binding, cx);
+        if let Some(Active {
+            origin: Origin::Installed(plugin),
+            ..
+        }) = self.workspace.active.take()
+        {
+            self.remove_configuration(&plugin.binding, cx);
         }
         self.workspace.wait = None;
     }

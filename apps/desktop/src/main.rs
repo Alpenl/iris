@@ -2,7 +2,7 @@
 mod library;
 mod platform;
 #[cfg(feature = "devtools")]
-#[cfg_attr(not(target_os = "macos"), path = "native_probe.rs")]
+#[cfg_attr(iris_native_video_probe, path = "native_probe.rs")]
 mod probe;
 mod profile;
 mod progress;

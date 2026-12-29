@@ -45,6 +45,7 @@ impl Desktop {
         let operation = target.plan(command, &self.player, self.speed.step_points())?;
         match operation {
             Operation::PrivateWindow if !self.can_open_private() => None,
+            Operation::Preset if !self.can_cycle_preset() => None,
             Operation::Directory if !self.directory_available() => None,
             Operation::Details if !self.details_available() => None,
             Operation::Filmstrip if !self.filmstrip_available() => None,
@@ -127,6 +128,7 @@ impl Desktop {
             Operation::Fullscreen => self.toggle_display(window, cx),
             Operation::Palette => self.begin_palette(false, window, cx),
             Operation::Settings => self.begin_palette(true, window, cx),
+            Operation::Preset => return self.cycle_preset(window, cx),
             Operation::Scale(direction) => {
                 self.cancel_preview(cx);
                 self.appearance.scale(direction);

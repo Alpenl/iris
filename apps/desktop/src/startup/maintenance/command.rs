@@ -81,7 +81,10 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
 }
 
 /// At most one complete line. A cut-off pipe must never authorize a write.
-pub(super) fn confirmed(input: impl BufRead, challenge: &str) -> Result<bool, &'static str> {
+pub(in crate::startup) fn confirmed(
+    input: impl BufRead,
+    challenge: &str,
+) -> Result<bool, &'static str> {
     let mut bytes = Vec::new();
     let count = input
         .take(75)

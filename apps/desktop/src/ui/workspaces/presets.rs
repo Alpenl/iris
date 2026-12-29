@@ -1,0 +1,362 @@
+//! Window-only presets for host controls. They share the visible workspace
+//! and its restore action with signed configurations, never their grants.
+mod controls;
+mod files;
+mod model;
+#[cfg(test)]
+mod tests;
+
+use super::{Active, Desktop, Origin};
+use crate::{startup::Mode, ui::kit::Appearance};
+use files::{Notice, Transfer};
+use gpui::{Context, Window};
+use iris_app::{LoadId, Phase, shortcuts::Command};
+#[cfg(test)]
+use model::LIMIT;
+pub(in crate::ui) use model::Reference;
+use model::{Edit, Layout, Slot, Source};
+use std::rc::Rc;
+
+type Scope = (u64, u64);
+
+fn active_scope(mode: Mode, phase: Phase, profile: Option<Scope>, examples: bool) -> Option<Scope> {
+    if mode != Mode::Normal || phase == Phase::Closed || examples {
+        return None;
+    }
+    profile.filter(|&(id, session)| id != 0 && session != 0)
+}
+
+#[derive(Clone)]
+pub(super) struct Saved {
+    profile: Scope,
+    layout: Layout,
+}
+
+impl Saved {
+    fn current(&self, profile: Option<Scope>) -> bool {
+        profile == Some(self.profile)
+    }
+
+    fn next(
+        slot: Option<Slot>,
+        profile: Scope,
+        personal: Option<&Self>,
+    ) -> Result<Option<(Slot, Self)>, ()> {
+        let saved = personal
+            .filter(|saved| saved.current(Some(profile)))
+            .map(|saved| &saved.layout);
+        let Some(slot) = Slot::next(slot, saved.is_some()) else {
+            return Ok(None);
+        };
+        let layout = slot.layout(saved)?;
+        Ok(Some((slot, Self { profile, layout })))
+    }
+}
+
+pub(super) struct Mounted {
+    saved: Saved,
+    slot: Slot,
+    editor: Option<Editor>,
+}
+
+struct Editor {
+    draft: Layout,
+    notice: Option<Notice>,
+    transfer: Option<Transfer>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Source,
+    Reference,
+    Edit,
+    Change(Edit),
+    Import,
+    Export,
+    Apply,
+    Forget,
+    Cancel,
+    CancelTransfer,
+    Next,
+}
+
+impl Mounted {
+    pub(super) fn title(&self, a: Appearance) -> &'static str {
+        if self.editing() {
+            return a.label("调整预设", "Edit preset");
+        }
+        match self.slot {
+            Slot::Browse => a.label("浏览", "Browse"),
+            Slot::Compare => a.label("逐帧对照", "Compare frames"),
+            Slot::Personal => a.label("我的预设", "My preset"),
+        }
+    }
+
+    pub(super) fn current(&self, view: &Desktop) -> bool {
+        self.saved.current(view.preset_profile())
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub(super) fn control_count(&self) -> usize {
+        self.actions().len()
+    }
+
+    fn actions(&self) -> Vec<Action> {
+        if let Some(editor) = &self.editor {
+            if editor.transfer.is_some() {
+                return vec![Action::CancelTransfer];
+            }
+            let mut actions = vec![
+                Action::Change(Edit::Side),
+                Action::Change(Edit::Clock),
+                Action::Change(Edit::Buttons),
+                Action::Change(Edit::Source),
+                Action::Change(Edit::Reference),
+                Action::Import,
+                Action::Export,
+                Action::Apply,
+                Action::Cancel,
+            ];
+            if self.slot == Slot::Personal {
+                actions.push(Action::Forget);
+            }
+            return actions;
+        }
+        let mut actions = Vec::new();
+        if self.saved.layout.source != Source::Hidden {
+            actions.push(Action::Source);
+        }
+        if self.saved.layout.reference != Reference::Hidden {
+            actions.push(Action::Reference);
+        }
+        actions.extend([Action::Edit, Action::Next]);
+        actions
+    }
+}
+
+impl Desktop {
+    fn preset_profile(&self) -> Option<Scope> {
+        #[cfg(feature = "devtools")]
+        let examples = self.plugin_examples.is_some();
+        #[cfg(not(feature = "devtools"))]
+        let examples = false;
+        let profile = self
+            .profile
+            .as_ref()
+            .map(|client| (client.profile_id(), client.session_id()));
+        active_scope(self.mode, self.player.phase(), profile, examples)
+    }
+
+    pub(in crate::ui) fn can_cycle_preset(&self) -> bool {
+        self.preset_profile().is_some() && !self.choosing
+    }
+
+    /// The normal shortcut dispatcher already handles key remapping, text
+    /// fields, composition, repeats and modal focus. Never catch a raw key.
+    pub(in crate::ui) fn cycle_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(profile) = self.preset_profile() else {
+            return false;
+        };
+        if self.modal_open() || self.choosing || self.workspace.window != cx.entity_id() {
+            return false;
+        }
+        let current = match &self.workspace.active {
+            Some(Active {
+                origin: Origin::Host(host),
+                ..
+            }) if host.current(self) => {
+                if host.editing() {
+                    self.message = Some(self.appearance.label(
+                        "请先应用或取消正在编辑的预设。",
+                        "Apply or cancel the edit before switching.",
+                    ));
+                    cx.notify();
+                    return true;
+                }
+                Some(host.slot)
+            }
+            Some(_) => {
+                // Leaving an installed configuration never reactivates a
+                // previous installation or carries its identity into a preset.
+                self.restore_workspace(window, cx);
+                return true;
+            }
+            None => None,
+        };
+        match Saved::next(current, profile, self.workspace.personal.as_ref()) {
+            Ok(Some((slot, saved))) => self.mount_preset(slot, saved, window, cx),
+            Ok(None) => self.restore_workspace(window, cx),
+            Err(()) => {
+                self.message = Some(self.appearance.label(
+                    "无法读取预设，已保留原有设置。",
+                    "Preset unavailable. The current workspace was kept.",
+                ));
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    fn mount_preset(
+        &mut self,
+        slot: Slot,
+        saved: Saved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = saved.layout.surface();
+        self.restore_workspace(window, cx);
+        let origin = Origin::Host(Mounted {
+            slot,
+            saved,
+            editor: None,
+        });
+        let active = Active::new(origin, Some(surface), Rc::new(()), cx);
+        window.focus(&active.handles[0], cx);
+        self.workspace.active = Some(active);
+        cx.notify();
+    }
+
+    fn rebind_preset(&mut self, focus: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let take_focus = !self.modal_open() && !self.choosing;
+        let Some(active) = &mut self.workspace.active else {
+            return;
+        };
+        let Origin::Host(host) = &active.origin else {
+            return;
+        };
+        let actions = host.actions();
+        active.mount = Rc::new(());
+        active.bind_controls(cx);
+        let index = active.handles.len() - actions.len()
+            + actions.iter().position(|a| *a == focus).unwrap_or(0);
+        if take_focus {
+            window.focus(&active.handles[index], cx);
+        }
+        cx.notify();
+    }
+
+    fn preset_action(
+        &mut self,
+        mount: &Rc<()>,
+        owner: Option<LoadId>,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() || self.choosing || self.command_owner() != owner {
+            return;
+        }
+        let Some(active) = self
+            .workspace
+            .active
+            .as_ref()
+            .filter(|a| Rc::ptr_eq(&a.mount, mount) && a.current(self, cx))
+        else {
+            return;
+        };
+        let Origin::Host(host) = &active.origin else {
+            return;
+        };
+        if !host.actions().contains(&action) {
+            return;
+        }
+        match action {
+            Action::Next => {
+                self.cycle_preset(window, cx);
+            }
+            Action::Source => match host.saved.layout.source {
+                Source::Webdav => self.begin_sources(window, cx),
+                Source::File | Source::Folder => {
+                    let command = if host.saved.layout.source == Source::File {
+                        Command::OpenFile
+                    } else {
+                        Command::OpenFolder
+                    };
+                    self.execute_command(command, owner, window, cx);
+                }
+                Source::Hidden => {}
+            },
+            Action::Reference => {
+                if !self.open_preset_reference(host.saved.layout.reference, window, cx) {
+                    self.message = Some(self.appearance.label(
+                        "当前窗口无法打开参考窗。",
+                        "A reference window is unavailable here.",
+                    ));
+                    cx.notify();
+                }
+            }
+            Action::Import | Action::Export => {
+                self.pick_preset(action == Action::Export, owner, window, cx)
+            }
+            Action::Apply => {
+                let Some(editor) = &host.editor else { return };
+                let saved = Saved {
+                    profile: host.saved.profile,
+                    layout: editor.draft.clone(),
+                };
+                self.workspace.personal = Some(saved.clone());
+                self.mount_preset(Slot::Personal, saved, window, cx);
+            }
+            Action::Forget => {
+                self.workspace.personal = None;
+                self.restore_workspace(window, cx);
+                self.message = Some(self.appearance.label(
+                    "已移除本窗口的个人预设，导出文件不受影响。",
+                    "Personal preset removed from this window. Exported files are unchanged.",
+                ));
+                cx.notify();
+            }
+            _ => self.edit_preset(action, window, cx),
+        }
+    }
+
+    fn edit_preset(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Active {
+            origin: Origin::Host(host),
+            ..
+        }) = &mut self.workspace.active
+        else {
+            return;
+        };
+        let focus = match action {
+            Action::Edit => {
+                host.editor = Some(Editor {
+                    draft: host.saved.layout.clone(),
+                    notice: None,
+                    transfer: None,
+                });
+                Action::Change(Edit::Side)
+            }
+            Action::Change(edit) => {
+                let Some(editor) = &mut host.editor else {
+                    return;
+                };
+                editor.draft.change(edit);
+                editor.notice = None;
+                action
+            }
+            Action::CancelTransfer => {
+                let Some(editor) = &mut host.editor else {
+                    return;
+                };
+                editor.transfer = None;
+                editor.notice = None;
+                Action::Cancel
+            }
+            Action::Cancel => {
+                host.editor = None;
+                Action::Edit
+            }
+            _ => return,
+        };
+        self.rebind_preset(focus, window, cx);
+    }
+}

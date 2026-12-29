@@ -263,6 +263,37 @@ fn crash_at_each_published_state_never_mixes_the_pair() {
 }
 
 #[test]
+fn local_policy_requires_an_exact_choice_and_never_activates_offline_work() {
+    for (name, expected) in [
+        ("notify", Policy::Notify),
+        ("pre-download", Policy::PreDownload),
+        ("disabled", Policy::Disabled),
+    ] {
+        let choice = Policy::from_preference(name.as_bytes()).unwrap();
+        assert_eq!(choice, expected);
+        assert_eq!(choice.preference(), name);
+        for request in [Request::Automatic, Request::CheckNow, Request::DownloadNow] {
+            assert_eq!(choice.action(Mode::Offline, request), Action::Stop);
+        }
+    }
+    for invalid in [
+        b"".as_slice(),
+        b"disabled\n",
+        b"pre-downloa",
+        b"notify\0disabled",
+        b"Notify",
+        b"auto_update=on",
+        b"off",
+        b"\xff",
+    ] {
+        assert_eq!(
+            Policy::from_preference(invalid),
+            Err(Failure::InvalidRecord)
+        );
+    }
+}
+
+#[test]
 fn automatic_policy_and_offline_precedence() {
     use Action::{Notify, Stage, Stop};
     use Mode::{Offline, Online, Restricted};

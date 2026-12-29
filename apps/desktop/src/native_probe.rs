@@ -1,3 +1,4 @@
+#![cfg(feature = "devtools")]
 //! Linux and Windows development smoke test. Observe decoded frames before
 //! composition. Physical input and screen readers require separate checks.
 use crate::{platform::probe_key as press, ui::Desktop};
@@ -20,6 +21,7 @@ pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, _:
 enum Stage {
     Red,
     Pausing,
+    Measuring,
     Blue,
     Open,
     Toggle,
@@ -80,8 +82,25 @@ impl Trial {
                     return Err("pause did not fire exactly once");
                 }
                 println!("iris-probe: paused once");
-                press("right", window, cx)?;
                 self.stage = Stage::Blue;
+                if let Ok(mode) = std::env::var("IRIS_PROBE_OUTPUT")
+                    && let Some(request) = mode.strip_prefix("seek:")
+                {
+                    let pixel = rgb(view);
+                    self.root
+                        .update(cx, |view, _| view.begin_seek_trial(request, window, pixel))?;
+                    self.stage = Stage::Measuring;
+                }
+                press("right", window, cx)?;
+            }
+            Stage::Measuring => {
+                let pixel = rgb(view);
+                if self
+                    .root
+                    .update(cx, |view, _| view.poll_seek_trial(window, pixel))?
+                {
+                    self.stage = Stage::Blue;
+                }
             }
             Stage::Blue if phase == Phase::Paused && state.position >= Duration::from_secs(5) => {
                 let Some([r, g, b]) = rgb(view) else {
