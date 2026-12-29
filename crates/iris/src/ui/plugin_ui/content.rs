@@ -66,12 +66,6 @@ impl State {
         });
     }
 
-    fn has_attachment(&self, source: &Origin) -> bool {
-        self.files
-            .iter()
-            .any(|file| file.owner() == source.owner && file.target() == &source.target)
-    }
-
     fn unknown_invocation(&self, source: &Origin, action: &str) -> Option<Id> {
         self.results
             .iter()
@@ -328,14 +322,14 @@ impl Origin {
         let state = &shell.plugin_ui.content;
         if let Some(invocation) = state.unknown_invocation(self, &action_id) {
             let source = self.clone();
-            let attached = state.has_attachment(self);
+            let attached = state.attachment(self).is_some();
             let dialog = Dialog::repeat(shell.ui_locale(), move |s, _, cx| {
                 // A late receipt may have arrived since the last UI poll.
                 s.receive_content_results(cx);
                 let state = &s.plugin_ui.content;
                 if state.unknown_invocation(&source, &action_id) == Some(invocation)
                     && source.media == s.plugins().generation().media
-                    && attached == state.has_attachment(&source)
+                    && attached == state.attachment(&source).is_some()
                 {
                     source.dispatch(s, action_id, revision, cx);
                 }
