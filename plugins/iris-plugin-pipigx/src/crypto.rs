@@ -11,7 +11,8 @@ use cbc::{
 };
 use flate2::read::GzDecoder;
 use iris_plugin_sdk::{api::v2::ErrorCode, client::Host};
-use rand::{SeedableRng, rngs::StdRng};
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
 use rsa::{Oaep, RsaPublicKey, pkcs8::DecodePublicKey};
 use sha2::Sha256;
 
@@ -43,7 +44,7 @@ impl CryptoSession {
         // trying to access an OS RNG directly inside the Wasm sandbox.
         let mut seed = [0u8; 32];
         host.random(&mut seed)?;
-        let mut rng = StdRng::from_seed(seed);
+        let mut rng = ChaCha20Rng::from_seed(seed);
         seed.fill(0);
 
         let public_key =
