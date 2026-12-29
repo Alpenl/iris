@@ -39,6 +39,7 @@ jobs:
           cp libnet_crypto.so review/libnet_crypto.so
           grep -nEi 'Java_com_izuiyou_network_NetCrypto|AES|SHA|HMAC|MD5|EVP|crypto|protocol|sign|did|register' review/{readelf,nm,objdump-symbols,strings}.txt > review/crypto-hits.txt || true
       - name: Decompile request identity and API classes
+        if: false # Reuse the already uploaded JADX output; this workflow iteration targets native helpers.
         shell: bash
         env:
           JAVA_OPTS: -Xms512M -Xmx4G
@@ -77,7 +78,7 @@ jobs:
             https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.3.2_build/ghidra_11.3.2_PUBLIC_20250415.zip -o ghidra.zip
           unzip -q ghidra.zip -d ghidra-dist
           GHIDRA_DIR="$(find ghidra-dist -maxdepth 1 -type d -name 'ghidra_*' | head -1)"
-          mkdir -p scripts ghidra-project
+          mkdir -p scripts ghidra-project review
           cat > scripts/DumpNative.java <<'JAVA'
           // Ghidra headless post-script: decompile the JNI registration and native entrypoints.
           import ghidra.app.decompiler.*;
