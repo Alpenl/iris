@@ -881,14 +881,9 @@ impl WindowShell {
                 match self.focused_playlist_target(&view) {
                     Some(super::sidebar::playlist::PlaylistFocusTarget::Queue(qix)) => {
                         let slot = view.queue_slot(qix);
-                        let ready =
-                            view.queue_item_by_index(qix)
-                                .is_some_and(|item| match &item.uri {
-                                    iris_core::media_uri::MediaUri::Local(path) => {
-                                        self.cached_playlist_first_frame(path).is_some()
-                                    }
-                                    _ => false,
-                                });
+                        let ready = view.queue_item_by_index(qix).is_some_and(|item| {
+                            item.uri.is_local() && self.cached_playlist_first_frame(item).is_some()
+                        });
                         (slot, ready)
                     }
                     _ => (None, false),

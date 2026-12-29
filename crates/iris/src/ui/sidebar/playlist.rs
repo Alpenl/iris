@@ -530,16 +530,20 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn request_playlist_preview_for_focus(&mut self, cx: &mut Context<Self>) {
-        let item = {
+        let local = {
             let view = self.app.playlist_view();
             match self.focused_playlist_target(&view) {
-                Some(PlaylistFocusTarget::Queue(qix)) => view.queue_item_by_index(qix).cloned(),
+                Some(PlaylistFocusTarget::Queue(qix)) => {
+                    view.queue_item_by_index(qix).and_then(|item| {
+                        let path = item.uri.as_local_path()?;
+                        (!iris_core::library::is_slow_network_path(path))
+                            .then(|| (item.kind, path.to_owned()))
+                    })
+                }
                 _ => None,
             }
         };
-        if let Some(item) = item {
-            self.request_playlist_first_frame(&item, cx);
-        }
+        self.request_playlist_first_frame(local, cx);
     }
 
     pub(in crate::ui) fn select_playlist_row(
@@ -1886,22 +1890,19 @@ fn render_selected_queue_preview(
     };
 
     let (preview_img, is_loading, is_video_first_frame) = match &item.uri {
-        MediaUri::Local(path) if item.kind == Kind::Video => {
-            if iris_core::library::is_slow_network_path(path) {
-                (None, false, false)
-            } else if let Some(img) = m.cached_playlist_first_frame(path) {
-                (Some(img), false, true)
+        MediaUri::Local(path)
+            if item.kind != Kind::Audio && !iris_core::library::is_slow_network_path(path) =>
+        {
+            let video = item.kind == Kind::Video;
+            if let Some(img) = m.cached_playlist_first_frame(item) {
+                (Some(img), false, video)
             } else {
-                (None, m.is_playlist_first_frame_loading(path), false)
-            }
-        }
-        MediaUri::Local(path) if item.kind == Kind::Photo => {
-            if iris_core::library::is_slow_network_path(path) {
-                (None, false, false)
-            } else if let Some(img) = m.cached_playlist_first_frame(path) {
-                (Some(img), false, false)
-            } else {
-                (None, m.is_playlist_first_frame_loading(path), false)
+                let loading = if video {
+                    m.video_preview.is_first_frame_loading(path)
+                } else {
+                    m.catalog_ui.thumbs.playlist_loading(&item.uri)
+                };
+                (None, loading, false)
             }
         }
         MediaUri::Plugin { .. } => (m.plugin_queue_cover(&item.uri), false, false),

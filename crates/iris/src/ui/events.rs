@@ -923,28 +923,33 @@ impl WindowShell {
         self.scan_capture_times(cx);
         if self.gallery_open() {
             self.refresh_gallery(cx);
-            return;
+        } else {
+            let prioritized = self.app.prioritized_filmstrip_window();
+            self.catalog_ui.thumbs.enqueue_window(prioritized);
         }
-        let prioritized = self.app.prioritized_filmstrip_window();
-        self.catalog_ui.thumbs.enqueue_window(prioritized);
+        // A version change can invalidate the focused playlist preview even
+        // with a closed filmstrip and an unchanged gallery viewport.
         self.pump_thumbnail_queue(cx);
     }
 
     pub(super) fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
         for (job_id, uri) in self.catalog_ui.thumbs.pop_next_batch() {
+            let edge = self.catalog_ui.thumbs.decode_edge(&uri);
             let task = cx.background_executor().spawn(async move {
                 let version = backing_version(&uri);
-                let decoded = platform::decode_thumbnail_uri(&uri, 160, version.as_ref())
+                let decoded = platform::decode_thumbnail_uri(&uri, edge, version.as_ref())
                     .filter(|_| version.is_none() || backing_version(&uri) == version);
                 (uri, version, decoded)
             });
             cx.spawn(async move |this, cx| {
                 let (uri, version, decoded) = task.await;
                 let _ = this.update(cx, |this, cx| {
+                    let playlist = this.catalog_ui.thumbs.is_playlist_photo(&uri);
                     let changed = this.catalog_ui.thumbs.finish(job_id, uri, version, decoded);
                     this.pump_thumbnail_queue(cx);
                     if changed
-                        && (this.gallery_open()
+                        && (playlist
+                            || this.gallery_open()
                             || (this.dock_is_visible() && this.settings().photo_filmstrip))
                     {
                         this.notify_ui(cx);

@@ -2195,76 +2195,41 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn cached_playlist_first_frame(
-        &self,
-        path: &Path,
-    ) -> Option<Arc<RenderImage>> {
-        self.video_preview
-            .cached_first_frame(path)
-            .or_else(|| self.catalog_ui.thumbs.get(&MediaUri::from(path)))
+    fn cached_playlist_first_frame(&self, item: &QueueItem) -> Option<Arc<RenderImage>> {
+        match item.kind {
+            Kind::Video => self
+                .video_preview
+                .cached_first_frame(item.uri.as_local_path()?),
+            Kind::Photo => self.catalog_ui.thumbs.get(&item.uri),
+            Kind::Audio => None,
+        }
     }
 
-    pub(in crate::ui) fn is_playlist_first_frame_loading(&self, path: &Path) -> bool {
-        self.video_preview.is_first_frame_loading(path)
-    }
-
-    pub(in crate::ui) fn request_playlist_first_frame(
+    fn request_playlist_first_frame(
         &mut self,
-        item: &QueueItem,
+        local: Option<(Kind, PathBuf)>,
         cx: &mut Context<Self>,
     ) {
-        let MediaUri::Local(path) = &item.uri else {
-            return;
-        };
-        if iris_core::library::is_slow_network_path(path) {
+        if let Some((Kind::Photo, path)) = local {
+            self.catalog_ui
+                .thumbs
+                .focus_playlist(Some(MediaUri::Local(path)));
+            self.pump_thumbnail_queue(cx);
             return;
         }
-        match item.kind {
-            Kind::Video => {
-                if self.video_preview.cached_first_frame(path).is_some()
-                    || self.video_preview.is_first_frame_failed(path)
-                {
-                    return;
-                }
-                let Some(immediate) = self
-                    .with_video_preview_service(cx, |svc| svc.request_first_frame(path.clone()))
-                else {
-                    return;
-                };
-                if let Some(img) = Self::decoded_frame_to_render_image(immediate) {
-                    self.video_preview
-                        .insert_first_frame_image(path.clone(), img);
-                    self.notify_ui(cx);
-                }
-            }
-            Kind::Photo => {
-                if self.cached_playlist_first_frame(path).is_some()
-                    || self.video_preview.is_first_frame_failed(path)
-                {
-                    return;
-                }
-                let Some(epoch) = self.video_preview.begin_photo_first_frame(path) else {
-                    return;
-                };
-                let decode_path = path.clone();
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { platform::decode_thumbnail(&decode_path, 240) });
-                let result_path = path.clone();
-                cx.spawn(async move |this, cx| {
-                    let decoded = task.await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this
-                            .video_preview
-                            .finish_photo_first_frame(epoch, result_path, decoded)
-                        {
-                            this.notify_ui(cx);
-                        }
-                    });
-                })
-                .detach();
-            }
-            Kind::Audio => {}
+        self.catalog_ui.thumbs.focus_playlist(None);
+        let Some((Kind::Video, path)) = local else {
+            return;
+        };
+        if self.video_preview.cached_first_frame(&path).is_some() {
+            return;
+        }
+        if let Some(immediate) =
+            self.with_video_preview_service(cx, |svc| svc.request_first_frame(path.clone()))
+            && let Some(img) = Self::decoded_frame_to_render_image(immediate)
+        {
+            self.video_preview.insert_first_frame_image(path, img);
+            self.notify_ui(cx);
         }
     }
 
