@@ -193,7 +193,6 @@ impl Rows {
                         return;
                     };
                     this.set_settings_target(next);
-                    this.overlays.clear_pending_confirm();
                     this.reconcile_input_focus(w, cx);
                     this.notify_ui(cx);
                 })),
@@ -917,7 +916,6 @@ impl WindowShell {
         self.overlays.recording_shortcut = None;
         self.overlays.shortcut_conflict = None;
         self.overlays.shortcut_filter = ShortcutFilter::All;
-        self.overlays.clear_pending_confirm();
         self.overlays.plugin_detail = None;
         if self.overlays.settings_tab != target.tab() {
             self.set_settings_target(SettingsTarget::root(self.overlays.settings_tab));

@@ -2,9 +2,8 @@
 //! and input state. Lower-level controls only need the layer snapshot.
 
 use std::cell::OnceCell;
-use std::time::Instant;
 
-use gpui::{ScrollHandle, SharedString, Task};
+use gpui::{ScrollHandle, SharedString};
 use iris_core::keymap::ShortcutConflict;
 
 use super::kit::text_buffer::TextInputBuffers;
@@ -58,8 +57,6 @@ pub(super) struct OverlayState {
     pub(super) dialog_error: Option<SharedString>,
     pub(super) recording_shortcut: Option<RecordingShortcut>,
     pub(super) shortcut_conflict: Option<ShortcutConflict>,
-    pub(super) pending_confirm: Option<(String, Instant)>,
-    pub(super) pending_confirm_task: Option<Task<()>>,
     pub(super) thumbnail_status: Option<crate::platform::thumbnails::Status>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
     pub(super) portable_import_probe: Option<iris_core::portable_import::PortableImportCandidate>,
@@ -108,8 +105,6 @@ impl Default for OverlayState {
             dialog_error: None,
             recording_shortcut: None,
             shortcut_conflict: None,
-            pending_confirm: None,
-            pending_confirm_task: None,
             thumbnail_status: None,
             file_association_status: None,
             portable_import_probe: None,
@@ -235,11 +230,6 @@ impl OverlayState {
         self.dialog_error = None;
     }
 
-    pub(super) fn clear_pending_confirm(&mut self) {
-        self.pending_confirm = None;
-        self.pending_confirm_task = None;
-    }
-
     fn close_palette_state(&mut self) {
         self.palette_open = false;
         self.palette_selection.take();
@@ -333,45 +323,6 @@ impl OverlayState {
         self.reset_menu_scroll();
     }
 
-    pub(super) fn is_confirming(&self, key: &str, now: Instant) -> bool {
-        self.pending_confirm
-            .as_ref()
-            .is_some_and(|(k, until)| k == key && now < *until)
-    }
-
-    pub(super) fn is_confirming_parts(&self, parts: &[&str], now: Instant) -> bool {
-        self.pending_confirm.as_ref().is_some_and(|(k, until)| {
-            if now >= *until {
-                return false;
-            }
-            let mut rest = k.as_str();
-            for &part in parts {
-                let Some(tail) = rest.strip_prefix(part) else {
-                    return false;
-                };
-                rest = tail;
-            }
-            rest.is_empty()
-        })
-    }
-
-    pub(super) fn confirm_or_arm(
-        &mut self,
-        key: impl Into<String>,
-        now: Instant,
-        ttl: std::time::Duration,
-    ) -> bool {
-        let key = key.into();
-        if self.is_confirming(&key, now) {
-            self.clear_pending_confirm();
-            true
-        } else {
-            self.pending_confirm_task = None;
-            self.pending_confirm = Some((key, now + ttl));
-            false
-        }
-    }
-
     pub(super) fn reset_settings_scroll(&mut self) {
         self.settings_search_index = None;
         // A handle may have a deferred scroll_to_item for the previous result set.
@@ -414,16 +365,12 @@ impl OverlayState {
         self.shortcut_filter = ShortcutFilter::All;
         self.file_association_status = None;
         self.portable_import_probe = None;
-        self.clear_pending_confirm();
         self.reset_settings_scroll();
     }
 
-    /// Closes menus, command palette, built-in dialogs, and pending
-    /// confirmations while preserving an open floating directory popup (e.g., for
-    /// inline sidebar plugin forms).
+    /// Close blocking overlays without dismissing a floating directory or its form.
     pub(in crate::ui) fn close_overlays_keep_dir_popup(&mut self) {
         self.close_blocking_overlays();
-        self.clear_pending_confirm();
     }
 
     pub(super) fn close_all(&mut self) -> bool {

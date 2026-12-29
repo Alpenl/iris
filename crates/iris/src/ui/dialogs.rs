@@ -4,7 +4,7 @@ pub(super) mod confirm;
 
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -36,45 +36,6 @@ use super::window_manager::WindowManager;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 impl WindowShell {
-    pub(super) fn is_confirming(&self, key: &str) -> bool {
-        self.overlays.is_confirming(key, Instant::now())
-    }
-
-    pub(super) fn is_confirming_parts(&self, parts: &[&str]) -> bool {
-        self.overlays.is_confirming_parts(parts, Instant::now())
-    }
-
-    /// Two-click inline confirmation guard for destructive actions (3s auto-reset).
-    pub(super) fn confirm_destructive(
-        &mut self,
-        key: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let key = key.into();
-        let now = Instant::now();
-        let ttl = Duration::from_secs(3);
-        if self.overlays.confirm_or_arm(key.clone(), now, ttl) {
-            self.notify_ui(cx);
-            return true;
-        }
-        self.overlays.pending_confirm_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ttl).await;
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .overlays
-                    .pending_confirm
-                    .as_ref()
-                    .is_some_and(|(k, until)| k == &key && Instant::now() >= *until)
-                {
-                    this.overlays.clear_pending_confirm();
-                    this.notify_ui(cx);
-                }
-            });
-        }));
-        self.notify_ui(cx);
-        false
-    }
-
     pub(super) fn form_value(&self, key: &str) -> &str {
         self.text_inputs
             .form_fields

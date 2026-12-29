@@ -1886,7 +1886,6 @@ mod tests {
     use crate::ui::overlays::OverlayState;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn plugin_controls_and_uninstall_follow_the_displayed_installation() {
@@ -2440,29 +2439,6 @@ mod tests {
     }
 
     #[test]
-    fn is_confirming_parts_matches_joined_key_without_formatting() {
-        let mut s = OverlayState::default();
-        let now = Instant::now();
-        assert!(!s.is_confirming_parts(&["rm-src:", "demo", ":", "s1"], now));
-        assert!(!s.confirm_or_arm("rm-src:demo:s1", now, Duration::from_secs(3)));
-        assert!(s.is_confirming_parts(
-            &["rm-src:", "demo", ":", "s1"],
-            now + Duration::from_secs(1)
-        ));
-        assert!(
-            !s.is_confirming_parts(&["rm-src:", "demo", ":", "s"], now + Duration::from_secs(1))
-        );
-        assert!(!s.is_confirming_parts(
-            &["rm-src:", "demo", ":", "s1", "x"],
-            now + Duration::from_secs(1)
-        ));
-        assert!(!s.is_confirming_parts(
-            &["rm-src:", "demo", ":", "s1"],
-            now + Duration::from_secs(4)
-        ));
-    }
-
-    #[test]
     fn cache_lru_hits_do_not_bump_image_revision_or_trigger_presented_images_rebuild() {
         #[derive(Default)]
         struct EmptyLiveSet;
@@ -2585,7 +2561,6 @@ mod tests {
         let mut overlays = OverlayState::default();
         overlays.open_settings(None);
         overlays.dir_popup = super::DirectoryPopup::Manual;
-        overlays.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
         assert!(overlays.file_association_status.is_some());
 
         overlays.close_overlays_keep_dir_popup();
@@ -2593,7 +2568,6 @@ mod tests {
         assert!(overlays.file_association_status.is_some());
         overlays.close_settings();
         assert!(overlays.file_association_status.is_none());
-        assert!(overlays.pending_confirm.is_none());
         assert_eq!(overlays.dir_popup, super::DirectoryPopup::Manual);
 
         overlays.close_all();
@@ -2806,13 +2780,11 @@ mod tests {
     }
 
     #[test]
-    fn keymap_changes_cancel_pending_shortcut_edits_only() {
+    fn keymap_changes_cancel_pending_shortcut_edits_once() {
         use super::RecordingShortcut;
         use iris_app::ShortcutRecordMode;
 
         let mut ov = OverlayState::default();
-        let now = Instant::now();
-        let ttl = Duration::from_secs(3);
         let rec = RecordingShortcut {
             target_id: "seek_back".into(),
             mode: ShortcutRecordMode::Replace(Some("alt-9".into())),
@@ -2822,9 +2794,7 @@ mod tests {
         assert!(ov.reconcile_shortcut_edits(true, |_| true));
         assert!(ov.recording_shortcut.is_none());
         assert!(ov.shortcut_conflict.is_none());
-        assert!(!ov.confirm_or_arm("clear-diag:demo", now, ttl));
         assert!(!ov.reconcile_shortcut_edits(true, |_| true));
-        assert!(ov.is_confirming("clear-diag:demo", now));
     }
 
     #[test]
@@ -2852,14 +2822,13 @@ mod tests {
     }
 
     #[test]
-    fn asymmetric_overlay_teardown_clears_transient_inputs_confirm_and_conflicts() {
+    fn asymmetric_overlay_teardown_clears_transient_inputs_and_conflicts() {
         use super::settings_keys;
         use crate::ui::kit::text_buffer::TextInputState;
 
         let mut ov = OverlayState::default();
         let mut buf = TextInputBuffers::default();
         ov.open_settings_with_inputs(Some(super::SettingsTab::Shortcuts), &mut buf);
-        ov.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
         ov.shortcut_conflict = Some(pending_shortcut("seek_back"));
         ov.palette_selection = std::cell::OnceCell::from((0, gpui::ElementId::from("selected")));
         ov.palette_scroll.reset(12);
@@ -2885,7 +2854,6 @@ mod tests {
         ov.close_settings();
         ov.sync_closed_overlay_inputs(&mut buf);
         assert!(ov.dialog.is_none());
-        assert!(ov.pending_confirm.is_none());
         assert!(!buf.form_fields.contains_key(settings_keys::GLOBAL_SEARCH));
     }
 
