@@ -24,6 +24,88 @@ def cargo(root, *args):
     )
 
 
+class DependencyDiagnosticsTests(unittest.TestCase):
+    """Exercise Cargo's resolved names independently of the current checkout's graph."""
+
+    def setUp(self):
+        self.core = ROOT / "crates/iris-core"
+        self.packages = {
+            "iris-core": dict(manifest_path=str(self.core / "Cargo.toml"), dependencies=[]),
+            "iris-app": dict(manifest_path=str(ROOT / "crates/iris-app/Cargo.toml"),
+                             dependencies=[dict(name="iris-core", path=str(self.core))]),
+        }
+
+    def test_direct_dependency_names_the_manifest_table_and_renamed_key(self):
+        checks.check_workspace_edges(self.packages)
+        edges = self.packages["iris-core"]["dependencies"]
+        for package in ("gpui", "rusqlite"):
+            with self.subTest(package=package):
+                edges[:] = [dict(name=package, kind="build", rename="adapter", target="cfg(windows)", optional=True)]
+                with self.assertRaisesRegex(AssertionError, "IRIS-ARCH-001") as error:
+                    checks.check_workspace_edges(self.packages)
+                message = str(error.exception)
+                self.assertIn("crates/iris-core/Cargo.toml", message)
+                self.assertIn("[target.'cfg(windows)'.build-dependencies] adapter", message)
+                self.assertIn(f"adapter (package {package}) (optional)", message)
+                self.assertIn("Remove", message)
+                self.assertNotIn(str(ROOT), message)
+
+    def test_missing_misdirected_and_forbidden_edges_have_distinct_remedies(self):
+        edges = self.packages["iris-app"]["dependencies"]
+        cases = (
+            ([], "missing required production edges", "Restore", "[dependencies]"),
+            ([dict(name="iris-core", kind="dev", rename="fixture")], "iris-core", "Restore",
+             "[dev-dependencies] fixture"),
+            ([dict(name="iris-core", path=str(ROOT / "private-copy"))], "from the workspace", 'path = "../iris-core"',
+             "crates/iris-core"),
+            (edges + [dict(name="iris-media")], "forbidden workspace", "Remove", "[dependencies] iris-media"),
+            (edges + [dict(name="accesskit", rename="reader")], "forbidden backend or UI", "Remove",
+             "[dependencies] reader"),
+        )
+        for dependencies, reason, remedy, location in cases:
+            with self.subTest(reason=reason, location=location):
+                self.packages["iris-app"]["dependencies"] = dependencies
+                with self.assertRaisesRegex(AssertionError, "IRIS-ARCH-001") as error:
+                    checks.check_workspace_edges(self.packages)
+                message = str(error.exception)
+                for part in ("crates/iris-app/Cargo.toml", reason, remedy, location):
+                    self.assertIn(part, message)
+                self.assertNotIn("private-copy", message)
+
+    def test_direct_restrictions_keep_their_existing_kind_and_package_scope(self):
+        for owner, normal in (("iris-api", ["serde"]), ("iris-mpv", [])):
+            edges = [dict(name=name) for name in normal] + [dict(name="fixture", kind="dev")]
+            pkg = dict(manifest_path=str(ROOT / "crates" / owner / "Cargo.toml"), dependencies=edges)
+            checks.check_workspace_edges({owner: pkg})
+            for name, kind in (("extra", None), ("bindgen", "build"), ("tokio", "dev")):
+                with self.subTest(owner=owner, name=name):
+                    bad = dict(pkg, dependencies=edges + [dict(name=name, kind=kind)])
+                    with self.assertRaisesRegex(AssertionError, f"IRIS-ARCH-001.*{owner}.*{name}"):
+                        checks.check_workspace_edges({owner: bad})
+
+    def test_indirect_edge_locates_only_the_offending_branch_and_replays_offline(self):
+        tree = ("iris-app v0.0.67 (/private/source)\n"
+                "|-- iris-core v0.0.67\n"
+                "[dev-dependencies]\n"
+                "`-- helper v1\n"
+                "    [build-dependencies]\n")
+        checks.check_no_transitive_gpui(tree + "    `-- allowed v1\n")
+        with self.assertRaisesRegex(AssertionError, "IRIS-ARCH-002") as error:
+            checks.check_no_transitive_gpui(tree + "    `-- iris-media v1 (/private/source)\n")
+        message = str(error.exception)
+        self.assertIn("line 6", message)
+        self.assertIn("iris-app [dev-dependencies] -> helper [build-dependencies] -> iris-media", message)
+        self.assertIn("Remove", message)
+        self.assertIn("cargo tree --offline --locked -p iris-app", message)
+        self.assertIn("--target all --all-features", message)
+        self.assertNotIn("iris-core", message)
+        self.assertNotIn("/private", message)
+        with self.assertRaisesRegex(AssertionError, "IRIS-ARCH-002") as error:
+            checks.check_no_transitive_gpui("iris-media v1\nunknown prefix gpui v1 (/private/source)", "iris-media")
+        self.assertIn("cargo tree --offline --locked -p iris-media", str(error.exception))
+        self.assertNotIn("/private", str(error.exception))
+
+
 class WorkspaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

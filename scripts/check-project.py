@@ -39,6 +39,9 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_video_probe.py",
     "scripts/test_plugin_ui_probe.py",
     "scripts/test_webdav_probe.py",
+    "scripts/test_community_plugins.py",
+    "scripts/test_windows_uia.py",
+    "scripts/test_timeline_probe.py",
     "scripts/test_fetch_media_sdk.py",
 }
 
@@ -815,9 +818,12 @@ def check_scaffold_pins(packages: dict, pins: dict):
                  f"{crate} and its scaffold must agree on the Cargo version")
 
 
+TREE_COMMAND = ["cargo", "tree", "--offline", "--locked"]
+
+
 def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
     """Only --prepare may fetch missing Cargo dependencies."""
-    cmd = ["cargo", "tree", "--offline", "--locked", *extra_args]
+    cmd = [*TREE_COMMAND, *extra_args]
     result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         with _STDERR_LOCK:
@@ -853,6 +859,29 @@ FORBIDDEN_APP_DEPS = {
 FORBIDDEN_MEDIA_DEPS = (FORBIDDEN_APP_DEPS - {"iris-mpv", "iris-media"}) | {"iris-app", "iris"}
 
 
+def _manifest_label(pkg: dict) -> str:
+    path = Path(pkg["manifest_path"])
+    return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.name
+
+
+def _dependency_error(pkg: dict, deps: list[dict], reason: str, remedy: str) -> AssertionError:
+    # Cargo resolves package aliases, but the author edits the local key in a
+    # target-specific table. Use that address even for dotted or multiline TOML.
+    locations = []
+    for dep in deps:
+        table = "dependencies"
+        if kind := dep.get("kind"):
+            table = f"{kind}-{table}"
+        if target := dep.get("target"):
+            table = f"target.{target!r}.{table}"
+        key = dep["name"]
+        if alias := dep.get("rename"):
+            key = f"{alias} (package {key})"
+        locations.append(f"[{table}] {key}" + (" (optional)" if dep.get("optional") else ""))
+    where = ", ".join(sorted(locations)) or "[dependencies]"
+    return AssertionError(f"IRIS-ARCH-001 {_manifest_label(pkg)} {where}: {reason}.\n  {remedy}")
+
+
 def check_workspace_edges(pkgs: dict):
     """Cargo resolves alias names. Include optional, target, build and test edges."""
     allowed = {
@@ -864,34 +893,64 @@ def check_workspace_edges(pkgs: dict):
     for name, pkg in pkgs.items():
         deps = pkg["dependencies"]
         permitted = allowed.get(name, {"iris-plugin-sdk"})
-        edges = {d["name"] for d in deps if d["name"] in pkgs or d["name"].startswith("iris-")}
-        illegal = edges - permitted
-        _require(not illegal, f"{name} forbidden workspace dependencies: {sorted(illegal)}")
+        illegal = [d for d in deps if (d["name"] in pkgs or d["name"].startswith("iris-"))
+                   and d["name"] not in permitted]
+        if illegal:
+            allowed_names = ", ".join(sorted(permitted)) or "none"
+            raise _dependency_error(pkg, illegal, f"{name} forbidden workspace dependencies",
+                                    f"Remove the listed dependencies. Allowed workspace packages: {allowed_names}.")
         required = {d["name"] for d in deps if not d.get("kind") and not d.get("target") and not d.get("optional")}
-        _require(permitted <= required, f"{name} missing required production edges: {sorted(permitted - required)}")
+        if missing := permitted - required:
+            raise _dependency_error(pkg, [d for d in deps if d["name"] in missing],
+                                    f"{name} missing required production edges: {sorted(missing)}",
+                                    "Restore these workspace paths as non-optional, unconditional [dependencies].")
         if name == "iris":
             probes = [t for t in pkg["targets"] if t["name"] == "plugin_ui_probe"]
             _require(len(probes) == 1 and probes[0]["kind"] == ["example"]
                      and "devtools" in probes[0].get("required-features", []),
                      "plugin_ui_probe must be a devtools-only example")
-        if name == "iris-core":
-            _require(not deps, "iris-core must remain dependency-free")
+        if name == "iris-core" and deps:
+            raise _dependency_error(pkg, deps, "iris-core must remain dependency-free",
+                                    "Remove these dependencies. Keep adapters outside the domain model.")
+        for dep in deps:
+            if dep["name"] == "bindgen":
+                raise _dependency_error(pkg, [dep], f"{name} must not depend on bindgen",
+                                        "Remove bindgen and use the checked-in native bindings.")
+            if dep["name"] == "tokio":
+                raise _dependency_error(pkg, [dep], f"{name} must not depend directly on tokio",
+                                        "Remove tokio and delegate scheduling to the host runtime.")
+        if name in {"iris-api", "iris-mpv"}:
+            normal = [d for d in deps if d.get("kind") is None]
+            expected = ["serde"] if name == "iris-api" else []
+            actual = [d["name"] for d in normal]
+            if actual != expected:
+                raise _dependency_error(pkg, normal, f"{name} expected normal dependencies {expected}, got {actual}",
+                                        "Restore serde as the only normal dependency." if expected else
+                                        "Remove all normal dependencies from the native bindings.")
         if name in {"iris-app", "iris-base", "iris-updater", "iris-media", "iris-mpv"}:
             forbidden = FORBIDDEN_MEDIA_DEPS if name == "iris-media" else FORBIDDEN_APP_DEPS
-            bad = {d["name"] for d in deps if d["name"] in forbidden or re.fullmatch(NATIVE_UI_CRATE, d["name"])}
-            _require(not bad, f"{name} forbidden backend or UI: {sorted(bad)}")
+            bad = [d for d in deps if d["name"] in forbidden or re.fullmatch(NATIVE_UI_CRATE, d["name"])]
+            if bad:
+                raise _dependency_error(pkg, bad, f"{name} forbidden backend or UI",
+                                        "Remove these dependencies and keep adapter wiring in apps/desktop.")
         for dep in deps:
             if dep["name"] in pkgs:
-                expected = Path(pkgs[dep["name"]]["manifest_path"]).parent.resolve()
-                _require(dep.get("path") and Path(dep["path"]).resolve() == expected,
-                         f"{name} must resolve {dep['name']} from the workspace")
+                member = pkgs[dep["name"]]
+                directory = Path(member["manifest_path"]).parent.resolve()
+                if not dep.get("path") or Path(dep["path"]).resolve() != directory:
+                    base = Path(pkg["manifest_path"]).parent
+                    fix = "Point the dependency path at the workspace member."
+                    if directory.is_relative_to(ROOT) and base.is_relative_to(ROOT):
+                        path = Path(os.path.relpath(directory, base)).as_posix()
+                        fix = f'Set path = "{path}" to use {_manifest_label(member)}.'
+                    raise _dependency_error(pkg, [dep], f"{name} must resolve {dep['name']} from the workspace", fix)
 
 
 def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
     """Reject GPUI and AccessKit, showing the offending branch including build/dev edges."""
     forbidden = {"iris-media": FORBIDDEN_MEDIA_DEPS, "iris-app": FORBIDDEN_APP_DEPS}[owner]
     path: list[str] = []
-    for line in tree_output.splitlines():
+    for number, line in enumerate(tree_output.splitlines(), 1):
         # Both Cargo charsets use four columns per level. Headers belong to
         # the parent at that depth, and apply until its next dependency group.
         item = line.lstrip(" |`-│├└─")
@@ -909,9 +968,13 @@ def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
         match = NATIVE_UI_TREE_RE.search(line)
         if match or package in forbidden:
             matched_pkg = match.group(1) if match else package
-            detail = " -> ".join(path) if package == matched_pkg else line.strip()
+            detail = " -> ".join(path) if package == matched_pkg else matched_pkg
+            rerun = _rerun_command([*TREE_COMMAND, "-p", owner, *TREE_OPTIONS])
             raise AssertionError(
-                f"{owner} transitive dependency graph must never contain `{matched_pkg}`: {detail}"
+                f"IRIS-ARCH-002 cargo tree line {number}: {owner} transitive dependency graph "
+                f"must never contain `{matched_pkg}`: {detail}.\n"
+                f"  Remove the edge or feature that pulls in `{matched_pkg}` on this branch.\n"
+                f"  Rerun: {rerun}"
             )
 
 
@@ -1686,15 +1749,6 @@ def main():
                 bool(re.search(r"(?m)^\[lints\]\s+workspace\s*=\s*true\b", manifest_text)),
                 f"{name} must inherit `[lints] workspace = true`",
             )
-            all_deps = {d["name"] for d in pkg["dependencies"]}
-            _require("bindgen" not in all_deps, f"{name} must not depend on bindgen")
-            _require("tokio" not in all_deps, f"{name} must not depend directly on tokio")
-
-        mpv_normal = [d["name"] for d in pkgs["iris-mpv"]["dependencies"] if d["kind"] is None]
-        _require(mpv_normal == [], f"iris-mpv must stay zero-dependency, got {mpv_normal}")
-
-        api_normal = [d["name"] for d in pkgs["iris-api"]["dependencies"] if d["kind"] is None]
-        _require(api_normal == ["serde"], f"iris-api normal deps must be ['serde'] only, got {api_normal}")
 
         check_workspace_edges(pkgs)
         check_workspace_manifests(ROOT, pkgs)
