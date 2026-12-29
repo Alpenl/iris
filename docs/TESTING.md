@@ -199,6 +199,7 @@ python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordina
 python3 -B scripts/probe_profile_maintenance.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_forward_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_workspace_uia.py --ordinary-bin "$ordinary"
+python3 -B scripts/probe_photo_marks_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_windows_uia.py --bin "$dev" --local-accessibility
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-x11
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-wayland
@@ -214,6 +215,7 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - 每个宿主仅运行对应会话。macOS 核对硬件与软件路径、故障注入、照片及双窗。Windows 核对媒体键盘导航、命令与插件面板、隐私隔离、自动续播、图集失效控件和跨窗反馈。Linux 在两次独立的 Xvfb 与 D-Bus 会话中分别直连 X11 和启动 Weston。在真实 Wayland 会话中去掉 `--weston`。分别记录退出、后端、输入及焦点，自动化不能替代真人读屏。
 - Windows 普通构建在可见交互桌面运行 `probe_forward_uia.py`。用临时资料与三段合成片检查第二进程转发一次、原窗与新窗的播放进度、隐私窗独立及退出后的资料锁释放。检查无文件和验证命令不能转发。仅核对界面与时钟，不证明实际合成输出、物理媒体键或系统文件关联。
 - Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设，另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、旧控件失效和播放进度。来源和参考窗只检查入口，跳过系统文件选择器。
+- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。只用自启进程的目录选择器将两张合成静图加入临时普通资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。未覆盖旧笔记导入和附件导出。
 - Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
 - Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。
 - **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
@@ -222,6 +224,35 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
 
 在 macOS 和 Linux 运行 `cargo test --locked -p iris-data --lib occupied_only_resolves_the_selected_locked_profile`。保留同一文件描述的副本模拟并行启动，确认占用期间第二位写者被拒绝，原会话结束后可立即重开，迟到的副本关闭不能释放新会话的锁。
+
+### 合成信息流、账号与诊断
+
+从仓库根运行。前三条只用 Python 3.11 及以上检查驱动的判定和反例，不启动播放器。其余命令需要已缓存的锁定依赖和桌面媒体库。逐组核对实际命中的测试，普通构建和 `devtools` 分开记录。
+
+```sh
+python3 -B tests/probes/feed/test_uia.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_account_uia.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_diagnostics_uia.py
+cargo test --locked --offline -p iris-app --lib feed::
+cargo test --locked --offline -p iris --bin iris -- ui::feed:: native_note_fields_reject_overflow_without_losing_composition
+cargo test --locked --offline -p iris --bin iris -- ui::account:: ui::feedback::privacy::
+cargo test --locked --offline -p iris --features devtools --bin iris -- \
+  ui::account:: ui::feedback::privacy:: account_exercise_rechecks_the_isolated_primary_window_on_every_action
+```
+
+Windows 实窗另用空闲、可见的前台桌面和系统 PowerShell。将 libmpv 的 DLL 目录加入当前进程的 `PATH`，沿用[两份程序](#窗口与资料复验)，逐条运行。驱动只操作自己启动的窗口，使用临时资料和合成视频。
+
+```powershell
+python -B tests/probes/feed/uia.py --bin "$ordinary"
+python -B scripts/probe_account_uia.py --bin "$dev"
+python -B scripts/probe_diagnostics_uia.py --bin "$dev"
+```
+
+- **[信息流](ACCEPTANCE.md#m0-6f)用普通构建。** 暂停后从命令面板打开“浏览合成信息流”。核对翻到第 64 条再返回，首帖、第 8 条转帖和另一分屏的草稿互不覆盖。波形到达后只撑高本行，邻行衔接和顶部插入后的定位误差不超过 2 像素。删掉转帖后选中第 9 条，旧定位须提示失效，退出后仍暂停。另按 [M3-2e](ACCEPTANCE.md#m3-2e) 实测附件试听、手动暂停后返回、原队列和系统媒体键。
+- **[账号](ACCEPTANCE.md#m4-1a)用开发构建和隔离资料。** 在主窗口从“账号与同步”进入“离线账号演练”。初始访客的模拟请求为零。让 A 留下一条待确认的收藏，切换到 B 后拒收 A 的旧登录和收藏回执，同邮箱不自动合并。分别撤销私库和来源授权，切回 A 手动重试，待确认数从 1 变为 0。退出演练再进应回到访客。
+- **[诊断](ACCEPTANCE.md#m4-2a)用开发构建和隔离资料。** 驱动仅为演练子进程设置 `IRIS_DEV_DIAGNOSTICS=memory`。从“本机诊断 → 自动上报与隐私”核对使用统计与自动错误摘要的四种组合。显式生成样本并交给本机模拟接收方，逐项比对预览与接收内容。关闭一项只清该项待发内容，再开不补报，离页即清空演练。撤去模拟接收方后，两项开关都应禁用。
+
+普通构建不提供这两项开发演练，账号页显示访客，自动上报不可用。隐私窗口不开放演练。两项模拟均在内存中完成，不验证真实登录、系统凭据、在线同步或上报服务。UIA 观测与实际读屏、其他桌面平台的证据分列。
 
 ### 目录、照片与断点恢复
 
@@ -309,6 +340,27 @@ cargo test --locked --offline -p iris --features devtools --bin iris -- --ignore
 ```
 
 最后两条各执行一次。第二条经过审批、安装、确认授权和真实 Wasm 命令，复核比较、标记、复制及撤销。开发构建针对 Wasmtime 及相关编译依赖单独优化，首次调用仍受同一 10 秒上限约束。记录完整用例耗时和失败位置，不把用例总时间换算为插件内部耗时。
+
+#### 两个签名测试包共用本地模型
+
+[M3-2g](ACCEPTANCE.md#m3-2g) 使用 `devtools` 测试目标，普通界面没有模型入口。在已备齐离线依赖和桌面媒体库的机器上，从仓库根用 POSIX shell 执行。每次在进程临时目录下新建权限为 `0700` 的空子目录，两份独立审批生成后一小时内完成演练。
+
+```sh
+(
+  set -e
+  cargo test --locked --offline -p iris-plugin-host --test jobs
+  cargo test --locked --offline -p iris --features devtools --bin iris ui::plugins::offline::installation::jobs::
+  IRIS_JOBS_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-jobs.XXXXXXXX")"
+  export IRIS_JOBS_FIXTURE_DIR
+  cargo test --locked --offline -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_jobs_pair
+  cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --test-threads=1 --exact \
+    ui::plugins::offline::installation::jobs::signed_model_pair_yields_to_playback_and_reclaims_on_cancel
+)
+```
+
+第二次运行 Cargo 应执行两项、忽略一项。最后两次各执行一项。核对常规安装审核拒绝这两个包，未接受许可时不能使用模型。两项任务共用只读权重，各自隔离音频输入。打开媒体或播放时暂停计算，取消并卸载一方、更新模型后，另一方按原权重继续，三帧中命中两帧，全部卸载后任务队列占用归零。
+
+测试包不执行 Wasm，播放状态由合成观测驱动。临时签名只覆盖测试包，不授予模型发行资格。结束后清理本次生成的测试包和审批。正式来源、许可界面、跨重启恢复和高码率实播另验。
 
 #### 平台与动图复验
 

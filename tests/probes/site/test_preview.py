@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import preview
-from scripts import test_user_docs as docs
+from scripts import test_next_install, test_user_docs as docs
 from scripts.test_package import _openssl_with_ed25519_rawin
 
 
@@ -179,6 +179,11 @@ class PreviewTests(unittest.TestCase):
 
     def test_unknown_resources_and_fragments_stop_before_writing(self):
         for mutation in ('<img src="broken.png">', '<meta http-equiv="refresh" content="0;url=elsewhere">',
+                         '<link rel="stylesheet" href="https://example.invalid/font.css">',
+                         '<a download href="index.html">Verified installer</a>',
+                         '<a href="index.html" ping="https://example.invalid/">Continue</a>',
+                         '<form action="https://example.invalid/signin"></form>',
+                         '<a href="index.html" onclick="location.reload()">Reload</a>',
                          '<a href="https://github.com/Alpenl/iris/releases/latest">bad</a>',
                          '<a href="https://example.invalid">external</a>', '<a href="index.html#L1">stale</a>',
                          '<a href="//example.invalid/index.html">foreign</a>', '<a href="missing.html">broken</a>',
@@ -319,6 +324,187 @@ class PreviewTests(unittest.TestCase):
             package.unlink()
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 preview.verify_downloads(self.root, player, keys)
+
+
+class OfflineSiteTests(test_next_install._Fixture):
+    @classmethod
+    def setUpClass(cls):
+        if preview.legacy.git(docs.ROOT, "cat-file", "-e", docs.BASELINE["source"], optional=True) is None:
+            raise unittest.SkipTest("missing frozen checkout for the historical guide")
+
+    def test_bilingual_tree_is_self_contained_and_cannot_advertise_unverified_files(self):
+        result = preview.export_offline(self.out)
+        self.assertEqual(Path(result["index"]), self.out / "index.html")
+        self.assertFalse(result["downloads_enabled"] or result["publication_authorized"])
+        self.assertTrue(result["manual_review_required"])
+        self.assertFalse(result["installation_verified"] or result["signatures_checked"] or result["release_eligible"])
+        self.assertIsNone(result["candidate"])
+        self.assertEqual(len(result["review"]["files"]), 23)
+        self.assertEqual(len(result["historical_minimums"]), 6)
+        for name, _, checksum in result["review"]["files"]:
+            page = (self.out / name).read_text(encoding="utf-8")
+            self.assertEqual(preview.digest(page), checksum)
+            self.assertTrue(name.endswith(".html"))
+            self.assertNotRegex(page, r"https?:|<script|<iframe|<form|<img|/Users/|docs/|\.exe|\.dmg")
+            self.assertIn("default-src 'none'", page)
+            self.assertIn("Downloads disabled" if 'lang="en"' in page.split("<head>")[0] else "不可下载", page)
+        for locale, other in (("en", "zh-Hans"), ("zh-Hans", "en")):
+            def read(key):
+                return (self.out / locale / f"{key}.html").read_text(encoding="utf-8")
+            for page in ("index", "guide", "privacy", "recovery", "licenses", "history"):
+                self.assertIn(f'href="../{other}/{page}.html"', read(page))
+            for term in ("macos-arm64", "macos-x86_64", "windows-x86_64", "linux-x86_64", "AppImage", "DMG", "ZIP"):
+                self.assertIn(term, read("index"))
+            for term in ("iris.guides 0.0.7", "iris.webdav 0.0.13", "0.0.9", "Wayland", "X11"):
+                self.assertIn(term, read("guide"))
+            for term in ("Alpenl", "MIT", "Apache-2.0", "LGPL", "compliance/"):
+                self.assertIn(term, read("licenses"))
+            for term in ("0.0.59", "0.0.67", "community.youtube", "Iris 0.0.43", "API 0.0.3", "Iris 0.0.63"):
+                self.assertIn(term, read("history"))
+            self.assertIn("off by default" if locale == "en" else "默认关闭", read("privacy"))
+            self.assertIn("enable telemetry by default" if locale == "en" else "默认开启遥测", read("history"))
+            self.assertIn("Account &amp; diagnostics" if locale == "en" else "账号与诊断", read("history"))
+        with self.assertRaises(FileExistsError):
+            preview.export_offline(self.out)
+
+    def test_valid_internal_paths_cannot_replace_an_approved_destination_or_wording(self):
+        draft, review, _ = preview.prepare_offline(now=50)
+        with self.assertRaisesRegex(ValueError, "unreachable"):
+            preview.check_links({**draft, "unused.html": draft["index.html"]}, {}, offline=True)
+        for before, replacement in (
+            ("Downloads disabled", "Signed download available"),
+            ('href="guide.html"', 'href="history.html"'),
+            ('href="guide.html"', 'href="missing.html"'),
+            ('href="guide.html"', 'href="index.html#missing"'),
+            ('href="guide.html"', f'href="{preview.REPORT}"'),
+            ("color-scheme: light dark", "background: url(https://example.invalid/)"),
+        ):
+            changed = dict(draft)
+            changed["en/index.html"] = draft["en/index.html"].replace(before, replacement)
+            self.assertNotEqual(changed, draft)
+            with self.subTest(replacement=replacement):
+                if "missing" in replacement or "https:" in replacement:
+                    with self.assertRaises(ValueError):
+                        preview.check_links(changed, {}, offline=True)
+                with self.assertRaisesRegex(ValueError, "unreviewed"):
+                    preview.stage(self.out, changed, review, now=51)
+                self.assertFalse(self.out.exists())
+
+    def test_withdrawals_cover_both_languages_and_stale_historical_routes(self):
+        normal, before, _ = preview.prepare_offline(now=50)
+        pages, active, _ = preview.prepare_offline(now=50, withdrawn=["windows-x86_64"])
+        self.assertEqual(active.previous, before.identity)
+        self.assertTrue(active.withdrawn)
+        preview.stage(self.out, pages, active, now=51)
+        for lang in ("en", "zh-Hans"):
+            home = pages[f"{lang}/index.html"]
+            self.assertIn("recovery.html#withdrawal", home)
+            self.assertNotIn("Setup / ZIP" if lang == "en" else "安装程序 / ZIP", home)
+            self.assertIn("DMG / ZIP", home)
+            self.assertIn("Windows x64", pages[f"{lang}/recovery.html"])
+            for route in ("getting-started", "install", "plugins", "privacy", "whats-new"):
+                self.assertIn(f"/guide/{route}/index.html", pages[f"{lang}/history.html"])
+        for name, page in pages.items():
+            if name.startswith("iris-website/"):
+                self.assertIn("recovery.html#withdrawal", page)
+        alias = "iris-website/en/guide/install/index.html"
+        (self.out / alias).write_bytes(normal[alias].encode())
+        with self.assertRaises(ValueError):
+            preview.readback(self.out, active, now=52)
+        paused, _, details = preview.prepare_offline(now=53, withdrawn=["all"])
+        self.assertEqual(len(details["withdrawn"]), 4)
+        self.assertNotIn("DMG / ZIP", paused["index.html"])
+        for invalid in (["all", "linux-x86_64"], ["macos"], ["macos-arm64", "macos-arm64"]):
+            with self.assertRaisesRegex(ValueError, "withdrawal"):
+                preview.prepare_offline(now=53, withdrawn=invalid)
+
+    def test_local_assembly_is_checked_before_render_and_never_exported(self):
+        result, digest = self.stage(self.source())
+        site = self.root / "site"
+        info = preview.export_offline(site, [(self.out, digest)])
+        self.assertEqual(info["assemblies"], {"windows-x86_64": {"windows-setup": digest}})
+        self.assertFalse(info["downloads_enabled"])
+        home = (site / "en/index.html").read_text(encoding="utf-8")
+        self.assertIn("Unsigned layout checked", home)
+        self.assertIn("dev · 0.0.68 · build 7", home)
+        self.assertNotIn(str(self.root), home)
+        self.assertNotIn(result["commit"], home)
+        self.assertFalse(list(site.rglob("*.exe")))
+        with self.assertRaises(ValueError):
+            preview.export_offline(self.out / "nested", [(self.out, digest)])
+        with self.assertRaises(ValueError):
+            preview.export_offline(self.root / "mismatch", [(self.out, "0" * 64)])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            preview.export_offline(self.root / "duplicate", [(self.out, digest)] * 2)
+        old = self.out
+        self.out = self.root / "different"
+        _, other = self.stage(self.source(channel="preview"))
+        with self.assertRaisesRegex(ValueError, "mixed candidate"):
+            preview.export_offline(self.root / "mixed", [(old, digest), (self.out, other)])
+        executable = next(old.rglob("iris.exe"))
+        executable.unlink()
+        with self.assertRaises((OSError, ValueError)):
+            preview.export_offline(self.root / "absent", [(old, digest)])
+        for folder in ("mismatch", "absent", "mixed", "duplicate"):
+            self.assertFalse((self.root / folder).exists())
+
+    def test_seven_local_files_are_bound_to_reviewed_roles_and_never_turned_into_downloads(self):
+        # These bytes deliberately contain no actual executable or publisher material.
+        # A digest check must never make a signature or installation claim.
+        build = "Iris-Next-stable-0.0.68-b23-"
+        names = {
+            "windows-x64-installer": "windows-x86_64-setup.exe", "windows-x64-zip": "windows-x86_64.zip",
+            "macos-arm64-dmg": "macos-arm64.dmg", "macos-arm64-zip": "macos-arm64.zip",
+            "macos-x64-dmg": "macos-x86_64.dmg", "macos-x64-zip": "macos-x86_64.zip",
+            "linux-x64-appimage": "linux-x86_64.AppImage",
+        }
+        records = {}
+        for role, suffix in names.items():
+            raw = ("offline test data only " + role).encode()
+            (self.payload / (build + suffix)).write_bytes(raw)
+            records[build + suffix] = dict(role=role, sha256=sha256(raw).hexdigest(), size=len(raw))
+        manifest = dict(schema=1, revision="a1" * 20, version="0.0.68", build=23, channel="stable",
+                        legacy_notice=False, files=records)
+
+        def inputs(**changes):
+            # The private fields of the artifact inventory must stay out of the preview.
+            raw = json.dumps(dict(redelivery=dict(manifest, **changes), note="restricted-sample-18")).encode()
+            self.build.write_bytes(raw)
+            return self.payload, self.build, sha256(raw).hexdigest()
+
+        files = inputs()
+        result = preview.export_offline(self.out, packages=files)
+        self.assertEqual(set(result["packages"]), names.keys())
+        self.assertFalse(result["downloads_enabled"])
+        for lang in ("en", "zh-Hans"):
+            page = (self.out / lang / "index.html").read_text(encoding="utf-8")
+            for name, row in records.items():
+                self.assertEqual(page.count(name), 1)
+                self.assertIn(row["sha256"], page)
+                self.assertNotIn('href="' + name, page)
+            self.assertNotIn("restricted-sample-18", page)
+            self.assertIn("signatures" if lang == "en" else "签名", page)
+        withdrawn, _, _ = preview.prepare_offline(now=50, packages=files, withdrawn=["macos-arm64"])
+        for path, page in withdrawn.items():
+            self.assertNotIn(build + "macos-arm64", page, path)
+        self.assertIn(build + "macos-x86_64.dmg", withdrawn["index.html"])
+        bad = self.root / "bad"
+        for changes in (dict(channel="preview"), dict(build=24), dict(legacy_notice=True), dict(files={}),
+                        dict(revision="0" * 40), dict(revision=docs.BASELINE["source"]),
+                        dict(files={**records, build + "macos-arm64.dmg": records[build + "macos-x86_64.dmg"]})):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                preview.export_offline(bad, packages=inputs(**changes))
+        files = inputs()
+        with self.assertRaises(ValueError):
+            preview.export_offline(bad, packages=(*files[:2], "0" * 64))
+        target = self.payload / (build + "linux-x86_64.AppImage")
+        target.write_bytes(target.read_bytes()[::-1])
+        with self.assertRaisesRegex(ValueError, "digest"):
+            preview.export_offline(bad, packages=files)
+        target.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            preview.export_offline(bad, packages=files)
+        self.assertFalse(bad.exists())
 
 
 if __name__ == "__main__":

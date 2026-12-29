@@ -4,7 +4,8 @@ python3 -B author_archive.py --cli /absolute/iris-cli [--validator /absolute/val
 
 Use trusted prebuilt executables. The optional 0.0.10 and 0.0.9 validators
 receive the exact files in each selected archive. --sdk-reference adds both
-exported manifests with a synthetic Wasm header. No guest, signing or publish.
+exported manifests with a synthetic Wasm header. --viewer-project additionally
+packages a locally built viewer starter. No guest, signing or publish.
 """
 from hashlib import sha256
 import argparse
@@ -19,9 +20,13 @@ import tempfile
 import zipfile
 
 
+class ReplayError(ValueError):
+    """An expected self-check failure with a portable diagnostic."""
+
+
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise ReplayError(message)
 
 
 def stored(files):
@@ -39,7 +44,85 @@ def canonical(manifest):
     return (json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode()
 
 
-def replay(root, cli, validator, legacy_validator=None, reference=None):
+def check_build_paths(module, project):
+    # rustc can keep absolute dependency paths in panic messages even when
+    # debug symbols are stripped. Never print the matched bytes.
+    markers = [b"/Users/", b"/home/", b"/private/tmp/", b"/var/folders/", b"/.cargo/registry/src/"]
+    for path in (project, os.environ.get("CARGO_HOME"), os.environ.get("RUSTUP_HOME")):
+        if path and Path(path).is_absolute() and Path(path).parent != Path(path):
+            absolute = Path(path).resolve().as_posix()
+            if absolute not in ("/cargo", "/rustup", "/viewer"):
+                markers.append(os.fsencode(absolute.rstrip("/") + "/"))
+    normalized = module.replace(b"\\", b"/")
+    require(not any(marker in normalized for marker in markers),
+            "viewer module contains a local build path, rebuild with --remap-path-prefix")
+
+
+def compare_build_output(project, module):
+    """Compare the starter's local build when present, never a shared Cargo target."""
+    output = project / "build"
+    if not output.exists() and not output.is_symlink():
+        return False
+    for part in ("wasm32-unknown-unknown", "release", "iris_viewer_example.wasm"):
+        require(output.is_dir() and not output.is_symlink(), "expected a private starter build directory")
+        output = output / part
+    require(not output.is_symlink() and output.is_file(), "missing viewer module in the local build directory")
+    with output.open("rb") as file:
+        require(file.read(len(module) + 1) == module, "plugin.wasm differs from this project's build output")
+    return True
+
+
+def check_viewer_project(root, project, invoke, cross_check):
+    """Package the actual starter module. Keep edits and all failures in scratch."""
+    invoke("lint", project)
+    require((project / "plugin.wasm").is_file(), "build the viewer and copy its module to plugin.wasm")
+    checked = invoke("check", project)
+    require(checked.get("experimental") and checked["minimum_api"] == "0.0.10"
+            and checked["permissions"] == ["read_selected_resource"], "unexpected viewer permissions or API")
+    source = (project / "plugin.json").read_bytes()
+    manifest = json.loads(source)
+    module = (project / "plugin.wasm").read_bytes()
+    require(len(module) > 8, "supply the built module, not an empty Wasm header")
+    check_build_paths(module, project)
+    matched = compare_build_output(project, module)
+    built = invoke("pack", "--out", "viewer", project)
+    archive, = (root / "viewer").glob("*.irisplugin")
+    data = archive.read_bytes()
+    digest = sha256(data).hexdigest()
+    selected = invoke("check", "--sha256", digest, archive)
+    require(selected["digest_matched"] and built["archive"] == archive.name, "wrong viewer archive")
+    for report in (built, selected):
+        require(report["sha256"] == digest and report["minimum_api"] == manifest["api_version"]
+                and report["permissions"] == manifest["permissions"] and report["viewer"] == manifest["viewer"]
+                and report["verification"] == "UNVERIFIED" and not report["publishable"]
+                and not report["runtime_executed"] and not report["signed"] and report["grants"] == [],
+                "wrong viewer scope")
+    files = {"plugin.json": canonical(manifest), "plugin.wasm": module}
+    cross_check(data, files)
+
+    # Even independently assembled ZIPs with correct hashes must reject
+    # incompatible minima, missing capabilities and undeclared contributions.
+    target = root / "invalid-viewer.irisplugin"
+    for field, variant in (
+        ("api_version", manifest | {"api_version": "0.0.9"}),
+        ("permissions", manifest | {"permissions": []}),
+        ("permissions", {key: value for key, value in manifest.items() if key != "viewer"}),
+        ("viewer", manifest | {"viewer": {"experiment": 1, "magic_hex": "not-hex"}}),
+    ):
+        raw = stored(files | {"plugin.json": canonical(variant)})
+        target.write_bytes(raw)
+        issue = invoke("check", "--sha256", sha256(raw).hexdigest(), target, status=1)
+        require(issue["diagnostics"][0]["field"] == field, f"wrong viewer diagnostic for {field}")
+    target.write_bytes(stored(files | {"plugin.wasm": module[:-1]}))
+    issue = invoke("check", "--sha256", digest, target, status=1)
+    require(issue["diagnostics"][0]["field"] == "sha256", "viewer replacement accepted")
+    require(archive.read_bytes() == data and (project / "plugin.json").read_bytes() == source
+            and (project / "plugin.wasm").read_bytes() == module, "viewer input changed")
+    return dict(archive_sha256=digest, wasm_sha256=sha256(module).hexdigest(),
+                build_output_matched=matched, wasm_check=selected["wasm_check"])
+
+
+def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_project=None):
     env = {name: str(root) for name in ("HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR")}
     if os.name == "nt":
         env["SystemRoot"] = os.environ["SystemRoot"]
@@ -206,8 +289,13 @@ def replay(root, cli, validator, legacy_validator=None, reference=None):
         target.write_bytes(invalid)
         invoke("check", target, status=1)
     require(candidate.read_bytes() == data, "original candidate changed")
-    return dict(ok=True, sha256=digest, sdk_checked=bool(validator), legacy_sdk_checked=bool(legacy_validator),
-                reference_checked=bool(reference), runtime_executed=False, published=False)
+    report = dict(ok=True, sha256=digest, sdk_checked=bool(validator), legacy_sdk_checked=bool(legacy_validator),
+                  reference_checked=bool(reference), runtime_executed=False, published=False)
+    if viewer_project:
+        if viewer_project / "reference" != reference:
+            invoke("check", "--sdk-reference", viewer_project / "reference")
+        report["viewer"] = check_viewer_project(root, viewer_project, invoke, cross_check)
+    return report
 
 
 def main():
@@ -216,15 +304,24 @@ def main():
     parser.add_argument("--validator", type=Path)
     parser.add_argument("--legacy-validator", type=Path, help="trusted original 0.0.9 validate-manifest")
     parser.add_argument("--sdk-reference", type=Path, help="absolute path to the exported SDK reference")
+    parser.add_argument("--viewer-project", type=Path, help="absolute path to the built viewer starter")
     args = parser.parse_args()
     for binary in (args.cli, args.validator, args.legacy_validator):
         if binary and (not binary.is_absolute() or binary.is_symlink() or not binary.is_file()):
             parser.error("supply a trusted absolute executable path")
     if args.sdk_reference and not args.sdk_reference.is_absolute():
         parser.error("supply an absolute SDK reference path")
-    with tempfile.TemporaryDirectory(prefix="iris-author-archive-") as tmp:
-        print(json.dumps(replay(Path(tmp), args.cli, args.validator, args.legacy_validator,
-                                args.sdk_reference), sort_keys=True))
+    if args.viewer_project:
+        if not args.viewer_project.is_absolute() or args.viewer_project.is_symlink() or not args.viewer_project.is_dir():
+            parser.error("supply an absolute path to a regular viewer directory")
+        if not args.sdk_reference:
+            args.sdk_reference = args.viewer_project / "reference"
+    try:
+        with tempfile.TemporaryDirectory(prefix="iris-author-archive-") as tmp:
+            print(json.dumps(replay(Path(tmp), args.cli, args.validator, args.legacy_validator,
+                                    args.sdk_reference, args.viewer_project), sort_keys=True))
+    except ReplayError as error:
+        parser.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":

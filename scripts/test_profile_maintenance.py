@@ -67,6 +67,32 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(probe.Maintenance, "verify", verify):
             probe.run(Path(sys.executable))
 
+    def test_real_frozen_records_and_queue_have_the_same_escaped_unregistered_uri(self):
+        player = self.player
+        probe.legacy_source(player.old)
+        before = probe.snapshot(player.case)
+        records, queue = probe.media_samples(player.old)
+        for sample, flag in ((records, "--import-favorites"), (queue, "--import-queue")):
+            self.assertEqual(player.args(sample.action), ["--profile-dir", player.parent, flag, player.old])
+        self.assertEqual(records.name, "records.tsv")
+        self.assertEqual(queue.name, "queue.json")
+        key, rest = records.selected.split(b"\t", 1)
+        self.assertEqual(rest, b"1\t42.500\t120.000\n")
+        self.assertEqual(records.empty, key + b"\t0\t42.500\t120.000\n")
+        uri = (player.old / "未登记 #1.mkv").as_uri()
+        self.assertEqual(key, uri.encode().hex().encode())
+        self.assertIn("%20%23", uri)
+        item = dict(uri=uri, title="Clip", kind="video")
+        self.assertEqual(json.loads(queue.selected), dict(version=1, order="sequential", items=[item, item]))
+        self.assertEqual(json.loads(queue.empty), dict(version=1, order="sequential", items=[]))
+        self.assertEqual(len(records.invalid[0].split(b"\t")), 5)
+        self.assertEqual(records.invalid[1], records.selected * 2)
+        self.assertFalse(records.invalid[2].endswith(b"\n"))
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(queue.invalid[0])
+        self.assertEqual(json.loads(queue.invalid[1])["version"], 2)
+        self.assertEqual(probe.snapshot(player.case), before)
+
     def test_cleanup_and_home_isolation_even_on_failure(self):
         selected = []
 
@@ -116,6 +142,23 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 probe.rejected(code, out, err, "conflict")
 
+    def test_unknown_media_and_separate_missing_and_damaged_counts_are_required(self):
+        message = (b"iris-next-dev: profile maintenance cannot match each item uniquely, "
+                   b"check the local library before importing\n")
+        probe.rejected(1, b"", message, "unmatched")
+        for wrong in (CONFLICT, message.replace(b"uniquely", b"uniquely /private/clip")):
+            with self.assertRaises(RuntimeError):
+                probe.rejected(1, b"", wrong, "unmatched")
+        fields = dict(status="ready", issues=2, damaged_frames=1, missing_frames=1,
+                      source_bytes=51, write_bytes=31, unmatched="false")
+        line = (b"iris-next: preview action=import-note status=ready source_bytes=51 write_bytes=31 "
+                b"issues=2 missing_frames=1 damaged_frames=1 unmatched=false confirm=" + TOKEN + b"\n")
+        self.assertEqual(probe.receipt(line, "preview", "import-note", fields), TOKEN)
+        for wrong in (line.replace(b"damaged_frames=1 ", b""), line.replace(b"missing_frames=1", b"missing_frames=0"),
+                      line.replace(b"issues=2", b"issues=1"), line.replace(b"write_bytes=31", b"write_bytes=51")):
+            with self.assertRaises(RuntimeError):
+                probe.receipt(wrong, "preview", "import-note", fields)
+
     def dialogue(self, decision, expect_input, output, *, error=b"", code=0, before="", after="", **kwargs):
         # A real short-lived pipe peer exercises the reader and its cleanup.
         # This only checks the probe. It never initializes or repairs a profile.
@@ -155,6 +198,16 @@ class MaintenanceTests(unittest.TestCase):
             self.dialogue("confirm", b"confirm " + TOKEN + b"\n", b"", error=CHANGED, code=1,
                           between=lambda: probe.create(edit, b"edit"), after=f"os.unlink('{self.player.case.name}/new')")
 
+    def test_complete_code_without_a_newline_must_be_rejected_without_any_write(self):
+        self.dialogue("truncated", b"confirm " + TOKEN, b"", error=REPLAY, code=1)
+        self.player.used.clear()
+        with self.assertRaises(RuntimeError):
+            self.dialogue("truncated", b"confirm " + TOKEN, COMPLETED)
+        self.player.used.clear()
+        with self.assertRaisesRegex(RuntimeError, "wrote data"):
+            self.dialogue("truncated", b"confirm " + TOKEN, b"", error=REPLAY, code=1,
+                          after=f"open('{self.player.case.name}/new','xb').close()")
+
     def test_preview_and_cancel_cannot_write_or_claim_success(self):
         for index, phase in enumerate(["before", "after"]):
             with self.subTest(phase=phase), self.assertRaisesRegex(RuntimeError, "changed data|wrote data"):
@@ -166,6 +219,18 @@ class MaintenanceTests(unittest.TestCase):
         self.player.used.clear()
         with self.assertRaises(RuntimeError):
             self.dialogue("confirm", b"confirm " + TOKEN + b"\n", COMPLETED * 2, completed=EXPECTED)
+
+    def test_pending_changes_cannot_be_mistaken_for_a_valid_decision(self):
+        path = self.player.case / "while-reviewing"
+        with self.assertRaisesRegex(RuntimeError, "before a decision"):
+            self.dialogue("cancel", b"cancel\n", CANCELLED, between=lambda: probe.create(path))
+        self.player.used.clear()
+        with self.assertRaisesRegex(RuntimeError, "completion"):
+            self.dialogue("cancel", b"cancel\n", CANCELLED, completed=EXPECTED)
+        self.player.used.clear()
+        with self.assertRaisesRegex(RuntimeError, "did not change"):
+            self.dialogue("confirm", b"confirm " + TOKEN + b"\n", b"", error=CHANGED, code=1,
+                          between=lambda: None)
 
     def test_originals_require_every_byte_and_no_extra_files(self):
         folder = self.player.archive
@@ -223,6 +288,26 @@ class MaintenanceTests(unittest.TestCase):
                     db.execute("UPDATE state SET revision=1")
                     db.execute("INSERT INTO records VALUES(3,?,1,?)", (key, raw))
                     db.execute("INSERT INTO changes VALUES(3,?,1,NULL)", (key,))
+
+            stem = probe.UNMATCHED_STEM
+            key = hashlib.sha256(b"iris legacy note" + (12).to_bytes(8, "big") + stem.encode()).hexdigest()[:32]
+            owner = list(bytes.fromhex(key))
+            card = dict(card, legacy_digest=stem, id=owner, assets=owner)
+            digest = hashlib.sha256(probe.UNMATCHED).hexdigest()
+            raw = json.dumps(dict(card=card, digest=digest)).encode()
+            with db:
+                db.execute("UPDATE records SET key=?, value=?", (key, raw))
+                db.execute("UPDATE changes SET key=?", (key,))
+            self.assertEqual(probe.read_note(folder, 12, stem=stem, markdown=probe.UNMATCHED), (key, raw))
+            with self.assertRaises(RuntimeError):
+                probe.read_note(folder, 12, stem=stem)
+            for broken in (dict(card, legacy_digest=None), dict(card, media=[1, 1]),
+                           dict(card, legacy_digest="de" * 32), dict(card, conflict_of=owner)):
+                with db:
+                    db.execute("UPDATE records SET value=?",
+                               (json.dumps(dict(card=broken, digest=digest)).encode(),))
+                with self.assertRaises(RuntimeError):
+                    probe.read_note(folder, 12, stem=stem, markdown=probe.UNMATCHED)
 
 
 if __name__ == "__main__":

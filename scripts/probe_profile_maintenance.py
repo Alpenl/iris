@@ -2,7 +2,7 @@
 
 The only inputs are a player binary and an optional Linux development library.
 Only the player initializes the database, publishes imports and restores files.
-Synthetic old-format notes and preferences are written by this script.
+Synthetic old-format notes, preferences, records and queues are written by this script.
 """
 import argparse
 from contextlib import closing
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import tomllib
+from typing import NamedTuple
 
 if __package__:
     from . import probe_profile_restart as restart
@@ -42,7 +43,8 @@ MARKDOWN = (f"# 原稿\r\n> 字幕与转写\r\n[时间](#t=400)\r\n![帧](attach
             f"![未找到](attachment:{'ab' * 32})\r\n").encode()
 DETACHED = b"earlier revision\n"
 UNMATCHED = b"[time](#t=400)\n"
-UNMATCHED_STEM = hashlib.sha256(b"unavailable synthetic media").hexdigest()
+UNMATCHED_KEY = b"file:///legacy/offline%20sample.mkv"
+UNMATCHED_STEM = hashlib.sha256(UNMATCHED_KEY).hexdigest()
 LIMIT = 1024
 OPTIONS = {
     "backup": "--backup-profile",
@@ -50,6 +52,8 @@ OPTIONS = {
     "repair": "--repair-profile",
     "import-preferences": "--import-preferences",
     "import-note": "--import-note",
+    "import-favorites": "--import-favorites",
+    "import-queue": "--import-queue",
 }
 ERRORS = {
     "busy": b"busy, close the other instance and retry",
@@ -57,6 +61,7 @@ ERRORS = {
     "conflict": b"conflict, existing data cannot be overwritten",
     "reply": b"confirmation rejected; preview again",
     "legacy": b"legacy source unavailable or invalid",
+    "unmatched": b"cannot match each item uniquely, check the local library before importing",
     "unfinished": b"found an unfinished legacy operation",
     "storage": b"storage unavailable, check the files and free space",
     "journal": b"access denied or unfinished transaction",
@@ -70,8 +75,9 @@ def create(path, content=b""):
         stream.write(content)
 
 
-def legacy_source(folder):
+def legacy_source(folder, *, unmatched_key=UNMATCHED_KEY):
     notes = folder / "notes"
+    unmatched_stem = hashlib.sha256(unmatched_key).hexdigest()
     images = notes / "notes.attachments" / hashlib.sha256(b"notes").hexdigest()
     images.mkdir(parents=True, mode=0o700)
     for path in (folder / ".iris-instance.lock", folder / ".iris-profile-restore.lock",
@@ -79,10 +85,34 @@ def legacy_source(folder):
         create(path)
     create(folder / "settings.conf", SETTINGS)
     create(notes / "notes.md", MARKDOWN)
-    create(notes / (UNMATCHED_STEM + ".lock"))
-    create(notes / (UNMATCHED_STEM + ".md"), UNMATCHED)
+    create(notes / (unmatched_stem + ".lock"))
+    create(notes / (unmatched_stem + ".md"), UNMATCHED)
     create(images / (FRAME_DIGEST + ".jpg"), FRAME)
     create(images / "unreferenced.jpg", OMITTED)
+
+
+class MediaSample(NamedTuple):
+    action: str
+    name: str
+    selected: bytes
+    empty: bytes
+    invalid: tuple[bytes, ...]
+
+
+def media_samples(folder):
+    """The URI is deliberately absent from the new library. No media access is granted."""
+    uri = (folder / "未登记 #1.mkv").as_uri()
+    key = uri.encode().hex().encode()
+    record = key + b"\t1\t42.500\t120.000\n"
+    item = {"uri": uri, "title": "Clip", "kind": "video"}
+    queue = dict(version=1, order="sequential", items=[item, item])
+    encoded = json.dumps(queue).encode()
+    return (
+        MediaSample("import-favorites", "records.tsv", record, record.replace(b"\t1\t", b"\t0\t"),
+                    (record[:-1] + b"\tunknown\n", record + record, record[:-5])),
+        MediaSample("import-queue", "queue.json", encoded, json.dumps(dict(queue, items=[])).encode(),
+                    (encoded[:-1], json.dumps(dict(queue, version=2)).encode())),
+    )
 
 
 def receipt(line, phase, action, expected):
@@ -107,7 +137,7 @@ def rejected(code, out, err, reason):
             f"expected a sanitized {reason} error")
 
 
-def read_note(folder, identity):
+def read_note(folder, identity, *, stem="notes", markdown=MARKDOWN):
     """Read the actual SQLite snapshot without creating any journal or sidecar."""
     uri = (folder / DATABASE).as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -119,15 +149,16 @@ def read_note(folder, identity):
         rows = db.execute("SELECT collection,key,revision,value FROM records").fetchmany(2)
         require(len(rows) == 1, "expected exactly one imported note")
         collection, key, revision, raw = rows[0]
-        expected_key = hashlib.sha256(b"iris legacy note" + identity.to_bytes(8, "big") + b"notes").hexdigest()[:32]
+        expected_key = hashlib.sha256(b"iris legacy note" + identity.to_bytes(8, "big") + stem.encode()).hexdigest()[:32]
         require(collection == 3 and revision == 1 and key == expected_key
                 and type(raw) is bytes and len(raw) < 4096
                 and db.execute("SELECT collection,key,revision,previous FROM changes").fetchmany(2)
                 == [(3, key, 1, None)], "note revision or change marker mismatch")
     document = restart.parse_evidence_json(raw)
-    digest = hashlib.sha256(MARKDOWN).hexdigest()
+    digest = hashlib.sha256(markdown).hexdigest()
     owner = list(bytes.fromhex(key))
-    card = dict(profile=identity, id=owner, assets=owner, conflict_of=None, media=None, legacy_digest=None)
+    card = dict(profile=identity, id=owner, assets=owner, conflict_of=None, media=None,
+                legacy_digest=None if stem == "notes" else stem)
     require(json.dumps(document, sort_keys=True) == json.dumps(dict(card=card, digest=digest), sort_keys=True),
             "note index does not match its original")
     return key, raw
@@ -148,8 +179,9 @@ def review(player, args, action, preview, *, completed=None, decision="confirm",
     The test can replace an input between preview and confirmation. The player
     must leave the resulting state untouched when the decision is rejected.
     """
-    require(completed is not None or decision != "confirm" or between is not None,
-            "expected a completion report or a deliberate stale preview")
+    stale = decision == "confirm" and completed is None
+    require(decision == "confirm" or completed is None, "unexpected completion for a rejected decision")
+    require(not stale or between is not None, "expected a completion report or a deliberate stale preview")
     before = snapshot(player.case)
     with subprocess.Popen([player.binary, *args], cwd=player.root, env=player.env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -166,8 +198,15 @@ def review(player, args, action, preview, *, completed=None, decision="confirm",
             if between is not None:
                 between()
             prior = snapshot(player.case)
+            require(child.poll() is None, "preview exited before a decision")
+            if stale:
+                require(prior != before, "stale preview test did not change the input")
+            else:
+                require(prior == before, "preview changed data before a decision")
             if decision == "confirm":
                 command = b"confirm " + token + b"\n"
+            elif decision == "truncated":
+                command = b"confirm " + token
             elif decision == "cancel":
                 command = b"cancel\n"
             elif decision == "eof":
@@ -178,7 +217,7 @@ def review(player, args, action, preview, *, completed=None, decision="confirm",
                 command = b"confirm " + decision + b"\n"
             out, err = child.communicate(command, timeout=15)
             if completed is None and decision not in ("cancel", "eof"):
-                rejected(child.returncode, out, err, "reply" if isinstance(decision, bytes) else "changed")
+                rejected(child.returncode, out, err, "changed" if stale else "reply")
             else:
                 require(child.returncode == 0 and not err, f"{action} did not close cleanly")
                 if decision in ("cancel", "eof"):
@@ -224,9 +263,9 @@ class Maintenance(restart.Player):
         rejected(result.returncode, result.stdout, result.stderr, reason)
         require(before == snapshot(self.case), "failed preflight changed data")
 
-    def reopen(self, *, busy=False):
+    def reopen(self, *, busy=False, parent=None):
         before = snapshot(self.case)
-        result = self.run("--profile-dir", self.parent, "--verify-profile", rejected=busy)
+        result = self.run("--profile-dir", parent or self.parent, "--verify-profile", rejected=busy)
         if busy:
             require(b"selected profile already in use" in result, "maintenance did not own the profile")
         else:
@@ -248,23 +287,23 @@ class Maintenance(restart.Player):
                      ["--safe-mode", *request], ["--check-startup", *request],
                      ["--private-window", *request], ["--probe-video", *request],
                      request[:2] + ["--portable", *request[2:]], request[:-1] + ["relative"],
+                     self.args("import-favorites") + ["--confirm"], self.args("import-queue")[:-1],
                      self.args("import-note", stem="../notes"), self.args("import-note")[:-1]):
             self.run(*args, rejected=True)
         require(before == snapshot(self.case), "invalid arguments selected a profile")
 
-    def imports(self):
+    def imports(self, identity):
         prefs = "import-preferences"
         note = "import-note"
         preferences = dict(status="ready", differences=2, omitted=4,
                            source_bytes=len(SETTINGS), write_bytes=len(PREFERENCES))
         size = len(MARKDOWN) + len(FRAME)
-        original = dict(status="ready", issues=1, unmatched="false", source_bytes=size, write_bytes=size)
+        original = dict(status="ready", issues=1, missing_frames=1, damaged_frames=0,
+                        unmatched="false", source_bytes=size, write_bytes=size)
         token = review(self, self.args(prefs), prefs, preferences, decision="cancel")
         review(self, self.args(prefs), prefs, preferences, decision=token)
         review(self, self.args(note), note, original, decision="eof")
-        unmatched = dict(status="ready", issues=0, unmatched="true",
-                         source_bytes=len(UNMATCHED), write_bytes=len(UNMATCHED))
-        review(self, self.args(note, stem=UNMATCHED_STEM), note, unmatched, decision="cancel")
+        review(self, self.args(note), note, original, decision="truncated")
         for lock in (".iris-instance.lock", ".iris-profile-restore.lock"):
             with restart.writer_lock(self.old / lock):
                 self.deny(prefs, "busy")
@@ -296,6 +335,7 @@ class Maintenance(restart.Player):
             review(self, self.args(action), action, dict(fields, status="already-matches", write_bytes=0),
                    completed=dict(outcome="already-matches"))
         require(snapshot(self.case) == before, "repeat import rewrote matching data")
+        self.attachment_recovery(identity, replacement, original)
         (replacement / "settings.conf").write_bytes(b"seek_step=8\n")
         self.deny(prefs, "conflict", folder=replacement)
         (replacement / "settings.conf").write_bytes(b"seek_step=8")
@@ -304,6 +344,158 @@ class Maintenance(restart.Player):
         self.deny(note, "conflict", folder=replacement)
         create(replacement / ".iris-portable-import")
         self.deny(note, "unfinished", folder=replacement)
+
+    def attachment_recovery(self, identity, replacement, original):
+        # One damaged attachment and one missing attachment. Recover the text
+        # first, then import just the verified frame without rewriting the note.
+        primary = snapshot(self.profile)
+        parent = self.case / "d"
+        parent.mkdir(mode=0o700)
+        other = self.initialize(parent)
+        require(other != identity, "profile identity reused")
+        profile = parent / "iris-next"
+        note = "import-note"
+        args = self.args(note, folder=replacement, parent=parent)
+        images = replacement / "notes" / "notes.attachments" / hashlib.sha256(b"notes").hexdigest()
+        (images / (FRAME_DIGEST + ".jpg")).write_bytes(FRAME[:-1])
+        damaged = dict(original, issues=2, damaged_frames=1,
+                       source_bytes=len(MARKDOWN) + len(FRAME) - 1, write_bytes=len(MARKDOWN))
+        with restart.writer_lock(images / ".lock"):
+            self.deny(note, "busy", folder=replacement, parent=parent)
+        source = snapshot(replacement)
+        review(self, args, note, damaged, decision="cancel")
+        review(self, args, note, damaged, completed=dict(outcome="imported"))
+        require(snapshot(replacement) == source, "import replaced a damaged source attachment")
+        self.reopen(parent=parent)
+        key, _ = read_note(profile, other)
+        body = f"{key}-{hashlib.sha256(MARKDOWN).hexdigest()}.md"
+        works = profile / "works"
+        check_originals(works, {body: MARKDOWN})
+        before = snapshot(profile)
+        review(self, self.args(note, parent=parent), note, dict(original, write_bytes=len(FRAME)),
+               completed=dict(outcome="imported"))
+        self.reopen(parent=parent)
+        after = snapshot(profile)
+        require(all(after[name] == before[name] for name in (Path(DATABASE), Path("works") / body)),
+                "retry replaced the note or index")
+        check_originals(works, {body: MARKDOWN, f"{key}-{FRAME_DIGEST}.jpg": FRAME})
+        require(snapshot(self.profile) == primary, "attachment recovery crossed profiles")
+
+    def independent_imports(self, identity):
+        """A second profile starts with an unbound media note and broken preferences."""
+        parent = self.case / "p"
+        parent.mkdir(mode=0o700)
+        other = self.initialize(parent)
+        require(other != identity, "profile identity reused")
+        profile = parent / "iris-next"
+        original = snapshot(self.profile)
+        old = self.case / "s"
+        legacy_source(old)
+        paths = dict(parent=parent, folder=old)
+        preferences = old / "settings.conf"
+        preferences.write_bytes(SETTINGS[:-1])
+        self.deny("import-preferences", "legacy", **paths)
+        note = "import-note"
+        fields = dict(status="ready", issues=0, damaged_frames=0, missing_frames=0, unmatched="true",
+                      source_bytes=len(UNMATCHED), write_bytes=len(UNMATCHED))
+        selected = self.args(note, stem=UNMATCHED_STEM, **paths)
+        with restart.writer_lock(old / "notes" / (UNMATCHED_STEM + ".lock")):
+            self.deny(note, "busy", stem=UNMATCHED_STEM, **paths)
+        source = snapshot(old)
+        token = review(self, selected, note, fields, decision="cancel")
+        self.reopen(parent=parent)
+        restart.check_initialized(profile)
+        review(self, selected, note, fields, completed=dict(outcome="imported"))
+        self.reopen(parent=parent)
+        require(source == snapshot(old) and not (profile / "settings.toml").exists(),
+                "note import touched source data or preferences")
+        key, _ = read_note(profile, other, stem=UNMATCHED_STEM, markdown=UNMATCHED)
+        body = f"{key}-{hashlib.sha256(UNMATCHED).hexdigest()}.md"
+        check_originals(profile / "works", {body: UNMATCHED})
+        before = snapshot(profile)
+        review(self, selected, note, dict(fields, status="already-matches", write_bytes=0),
+               completed=dict(outcome="already-matches"))
+        require(snapshot(profile) == before, "repeat import replaced or rebound an unlinked note")
+
+        # Damaged Markdown cannot prevent importing independently valid preferences.
+        preferences.write_bytes(SETTINGS)
+        broken = old / "notes" / "notes.md"
+        for damaged in (b"\xff", b"one\x00two"):
+            broken.write_bytes(damaged)
+            self.deny(note, "legacy", **paths)
+        prefs = "import-preferences"
+        options = dict(status="ready", differences=2, omitted=4,
+                       source_bytes=len(SETTINGS), write_bytes=len(PREFERENCES))
+        source = snapshot(old)
+        review(self, self.args(prefs, **paths), prefs, options, decision=token)
+        review(self, self.args(prefs, **paths), prefs, options, completed=dict(outcome="imported"))
+        self.reopen(parent=parent)
+        target = profile / "settings.toml"
+        require(target.read_bytes() == PREFERENCES and snapshot(old) == source,
+                "settings import copied unrelated data or changed the source")
+        after = snapshot(profile)
+        require(after.keys() == before.keys() | {Path("settings.toml")} and
+                all(after[key] == value for key, value in before.items() if key != Path(".")),
+                "settings import modified another record")
+
+        # Both copies have independent edits. The conflict may not replace
+        # either the selected preferences or the already imported original.
+        edited = PREFERENCES.replace(b"2.5", b"7.5")
+        review(self, self.args(prefs, **paths), prefs,
+               dict(options, status="already-matches", differences=0, write_bytes=0),
+               between=lambda: target.write_bytes(edited))
+        preferences.write_bytes(SETTINGS.replace(b"2.5", b"8.5"))
+        (old / "notes" / (UNMATCHED_STEM + ".md")).write_bytes(b"old-side edit\n")
+        self.deny(prefs, "conflict", **paths)
+        self.deny(note, "conflict", stem=UNMATCHED_STEM, **paths)
+        self.reopen(parent=parent)
+        require(target.read_bytes() == edited, "import discarded the newer local preferences")
+        read_note(profile, other, stem=UNMATCHED_STEM, markdown=UNMATCHED)
+        check_originals(profile / "works", {body: UNMATCHED})
+        require(snapshot(self.profile) == original, "second import wrote the first profile")
+
+    def media_imports(self):
+        # This profile contains works but no library registration. A frozen
+        # URI cannot confer access or create a match, even for a local path.
+        folder = self.case / "v"
+        legacy_source(folder)
+        samples = media_samples(folder)
+        for sample in samples:
+            path = folder / sample.name
+            create(path.with_suffix(".lock"))
+            create(path, sample.selected)
+        before = snapshot(self.profile)
+        for sample in samples:
+            action = sample.action
+            args = self.args(action, folder=folder)
+            path = folder / sample.name
+            self.deny(action, "unmatched", folder=folder)
+            with restart.writer_lock(path.with_suffix(".lock")):
+                self.deny(action, "busy", folder=folder)
+            for content in sample.invalid:
+                path.write_bytes(content)
+                self.deny(action, "legacy", folder=folder)
+
+            # Zero favorites and an empty queue are valid, independent
+            # selections. Recheck the actual file even for a no-op.
+            path.write_bytes(sample.empty)
+            fields = dict(status="already-matches", items=0, source_bytes=len(sample.empty),
+                          offline=0, duplicates=0, unmatched=0)
+            review(self, args, action, fields, decision="cancel")
+
+            def replace_input(current=path, content=sample.empty):
+                current.rename(self.case / current.name)
+                create(current, content)
+
+            review(self, args, action, fields, between=replace_input)
+            same = snapshot(self.case)
+            review(self, args, action, fields, completed=dict(outcome="already-matches"))
+            self.reopen()
+            require(snapshot(self.case) == same, "an empty selection created or modified data")
+        create(folder / ".iris-portable-import")
+        for sample in samples:
+            self.deny(sample.action, "unfinished", folder=folder)
+        require(snapshot(self.profile) == before, "unresolved or empty media changed the library")
 
     def backup_and_recover(self, identity):
         row = read_note(self.profile, identity)
@@ -409,7 +601,9 @@ class Maintenance(restart.Player):
         legacy_before = snapshot(self.old)
         self.admission()
         identity = self.initialize(self.parent)
-        self.imports()
+        self.imports(identity)
+        self.independent_imports(identity)
+        self.media_imports()
         self.backup_and_recover(identity)
         self.reopen()
         require(snapshot(self.old) == legacy_before, "old source changed during maintenance")
@@ -432,7 +626,7 @@ def main():
     parser.add_argument("--mpv-lib-dir", type=Path, help="explicit Linux development library directory")
     args = parser.parse_args()
     run(args.ordinary_bin, args.mpv_lib_dir)
-    print("profile-maintenance: ordinary import, cancellation, backup, repair and restore passed")
+    print("profile-maintenance: preferences, notes, media checks, cancellation, backup, repair and restore passed")
 
 
 if __name__ == "__main__":

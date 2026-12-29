@@ -76,6 +76,18 @@ class ProfileTests(unittest.TestCase):
             if not name.startswith("p/"):
                 self.assertNotIn(b"synthetic-private-marker", data)
 
+    def test_unmatched_note_identity_is_specific_to_each_fixture(self):
+        frozen = sha256(b"unavailable synthetic media").hexdigest()
+        maintenance = sha256(b"file:///legacy/offline%20sample.mkv").hexdigest()
+        self.assertEqual(json.loads(self.index.read_bytes())["base"]["p"]["unmatched_stem"], frozen)
+        run.probe.legacy_source(self.new)
+        for root, stem, other in ((self.profile, frozen, maintenance), (self.new, maintenance, frozen)):
+            notes = root / "notes"
+            self.assertEqual((notes / f"{stem}.md").read_bytes(), b"[time](#t=400)\n")
+            self.assertEqual((notes / f"{stem}.lock").read_bytes(), b"")
+            self.assertFalse((notes / f"{other}.md").exists())
+            self.assertFalse((notes / f"{other}.lock").exists())
+
     def test_each_case_is_one_independent_mutation(self):
         original = contents(self.profile)
         cases = json.loads(self.index.read_bytes())["cases"]

@@ -132,8 +132,22 @@ python3 -B scripts/dev.py evidence audit
 
 新会话先对照实际工作树和运行回执。PID 复用、基准变化、未知写入结果或并行编辑冲突时，先查证，不能重复发起副作用、终止陌生进程、覆盖他人修改或沿用旧结论。模拟 Agent、测试驱动和真实用户分别记录。外部协作遵守[贡献规则](COMMUNITY.md)。
 
+准备 Git 和 Python 3.11 或更新版本，在仓库根运行[只读交接检查](../scripts/iris_handoff.py)。先列受测或整合工作树的根目录 `$CANDIDATE`，再用 `--tree` 逐个列出协作树 `$PEER`。`$BASE_TREE` 填入事先核实的共享暂存基线的完整 Git 树 ID。没有共享基线时，两次都省略 `--base`，各树以自己的 `HEAD^{tree}` 为准。`$SNAPSHOT` 指向所有受查树之外的新文件，仅在本地保管。
+
+```sh
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_handoff.py
+python3 -B scripts/iris_handoff.py --task M0-4g --base "$BASE_TREE" \
+  --tree "$CANDIDATE" --tree "$PEER" > "$SNAPSHOT"
+python3 -B scripts/iris_handoff.py --task M0-4g --base "$BASE_TREE" \
+  --tree "$CANDIDATE" --tree "$PEER" --tested "$SNAPSHOT"
+```
+
+- 验证时保存清单，续接时按相同任务和顺序回读。`staged` 列出基线到索引的差异，`working` 列出索引到磁盘的差异，另列未忽略的新文件和正常检出的 CRLF。检查同路径修改、不同 HEAD 或基线，以及 `comparison` 中的换树、漏树和源码变化。清单不能冻结并行编辑或证明测试成功。
+- 有未完成的长测时，两次检查都带上 `--pending "$RUN_ID" "$PID"`，首次放在重定向前。仅查询点名的进程，关联第一棵树的身份、提交和输入。`observed` 只表示观察到启动时间，`unknown` 表示无法确认，`identity-mismatch` 表示身份或输入不符。回读时省略该参数不会查询旧 PID，仍保留 `check-result` 或原有的身份冲突。核对原始回执后另取新清单。
+- 退出 0 表示未发现交接冲突，1 表示有重叠、差异或待核项（包括仍在运行），2 表示参数或现场无法核实。单测模拟多树元数据和进程，实际并行工作树、活动进程及最终整合树仍须分别复核。
+
 ## M0 目标与演练
 
-主仓保留 Python 标准库入口 `python3 -B scripts/dev.py`。现有 doctor、task、check、test 和 evidence 共用同一入口，handoff 是目标能力。先复用查询、选测、证据与交接记录，工具落地前按上述步骤执行。外部作者使用独立 Rust CLI。四个 Skill 只路由到同一套工具，未形成重复流程前不增加入口。
+主仓保留 Python 标准库入口 `python3 -B scripts/dev.py`。现有 doctor、task、check、test 和 evidence 共用同一入口。[交接核对](#交接与续接)单独运行，沿用同一份任务和证据记录。外部作者使用独立 Rust CLI。四个 Skill 只路由到同一套工具，未形成重复流程前不增加入口。
 
 可共用一次演练的夹具、受控记录与失败现场。[M0-4e](ACCEPTANCE.md#m0-4e) 验证缺工具、零命中、空报告、基准或候选变化和缺平台。[M0-4f](ACCEPTANCE.md#m0-4f) 比较新克隆中有无 Agent 的执行结果。[M0-4g](ACCEPTANCE.md#m0-4g) 让无先前对话的会话接管中断长测，复核已有补丁、集成冲突、自批与替换金样。远端认领和合并权限仍由 M0-5 独立验收。 [M0-4i](ACCEPTANCE.md#m0-4i) 用同一现场模拟回填、回执失效和重开。每项独立复核。

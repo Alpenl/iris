@@ -99,6 +99,12 @@ iris-cli test --expect-position 5 --sha256 "$REVIEWED_SHA256" candidate/demo.rev
 
 本地结果始终显示 `UNVERIFIED`、`publishable=false` 和 `signed=false`。它不执行作者代码、安装或发布。正式交付还须由对应版本的独立校验器检查同一归档并经过审核。
 
+## 在主仓外创建查看器
+
+查看器实验使用[独立 Rust 起步工程](templates/viewer.md)。请从可信的 SDK 提供方取得已导出的 `viewer-starter` 目录、匹配的 `iris-cli` 和离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。`iris-cli create` 的配置和脚本模板不生成 Wasm。
+
+在副本目录中，先运行 `iris-cli check --sdk-reference reference` 和 `iris-cli lint .`。按工程内的 `README.md` 运行离线测试、构建 Wasm 并复制为 `plugin.wasm`，再运行 `iris-cli check .` 与 `iris-cli pack --out candidate .`。起步示例通过文件首部识别无扩展名的两行文本。它不覆盖冻结后由独立作者选择的未知格式。
+
 ## 在主仓外对照 SDK
 
 将 [author_archive.py](tests/author_archive.py) 单独复制到空目录，准备可信的预编译程序和下文导出的 `example-reference`。将示例中的绝对路径换成本机路径。只使用 Python 标准库和 CLI 时，可单独运行第一条命令。
@@ -114,6 +120,10 @@ python3 -B author_archive.py --cli /opt/bin/iris-cli \
 第二条把同一份归档中的文件交给两个校验器。两者都应接受 0.0.9 时间笔记，只有 0.0.10 候选应接受查看器实验。两份样本使用公开清单和合成的八字节 Wasm 文件头，只验证打包与声明。回放还会替换同 ID、同版本包的权限，检查原摘要是否阻止对替换件的检查与行为测试。
 
 双版本复验成功时，`sdk_checked`、`legacy_sdk_checked`、`reference_checked` 均为 `true`。省略可选输入时对应项为 `false`。显式传入缺失或版本错配的校验器会使复验失败。
+
+在第二条命令中把 `--sdk-reference /opt/iris/example-reference` 换成 `--viewer-project /work/my-viewer`，可再复核已经构建的查看器起步工程。脚本会读工程的 `reference/`，在临时目录打包真实的 `plugin.wasm`，检查归档只含入口和清单，复验权限、版本、文件特征及替换入口的反例。若 Wasm 仍含常见本机目录，请按工程说明启用路径重映射再构建。`viewer.archive_sha256` 和 `viewer.wasm_sha256` 对应查看器，顶层 `sha256` 仍对应配置夹具。脚本不构建或执行插件。
+
+每份工程使用独立的新 `build/` 目录，避免同名 Rust 库复用旧输出。自检会比对当前工程的构建结果与 `plugin.wasm`，不一致时停止。无本地构建目录时可检查预编译入口，报告中的 `viewer.build_output_matched` 为 `false`，无法据此判断源码与入口是否一致。
 
 ## 测试
 
@@ -143,8 +153,10 @@ python3 -B tools/cli/sdk_reference.py --emit example-reference
 python3 -B tools/cli/sdk_reference.py --snapshot example-reference
 python3 -B tools/cli/sdk_reference.py --export-example example-consumer
 cargo test --offline --locked --manifest-path example-consumer/Cargo.toml --lib
+python3 -B tools/cli/sdk_reference.py --export-viewer viewer-starter
+python3 -B tools/cli/tests/test_viewer_starter.py
 ```
 
-两种导出均要求不存在的新目录。第一种生成离线参考，第二种沿用现有插件脚手架和锁定的 SDK，在新目录生成可携带的 Rust 测试工程。可将整个工程移至主仓之外再执行最后一条命令。编译需要已备齐锁中依赖的本地 Cargo 缓存。运行 `tests/offline.py` 时还会把相同命令样本交给 TypeScript 检查，并验证误用毫秒的反例。
+各导出目标都必须是不存在的新目录。`--emit` 生成参考，`--export-example` 生成独立 Rust 测试工程。`--export-viewer` 提取同一套公开 SDK、锁定依赖和查看器示例，生成可编辑的插件工程。最后一条测试独立目录结构、依赖锁和保护已有文件的行为。导出不调用 Cargo。构建需要本机已备齐锁中的依赖。运行 `tests/offline.py` 时还会把相同命令样本交给 TypeScript 检查，并验证误用毫秒的反例。
 
 原始 0.0.3 清单来自 Iris v0.0.43。0.0.9 示例使用时间笔记插件。异步任务的取消与定位完成分别验证。源码摘要用于标记需要复核的改动，静态检查的 `runtime_tested` 始终为 `false`。旧版二进制重放、真实播放器的事件时机、迁移通知与紧急停用审批仍需独立验证。

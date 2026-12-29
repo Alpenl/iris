@@ -1,7 +1,8 @@
 """Build an isolated, unpublished Iris documentation preview without fetching anything.
 
 Paragraph digests limit the rehearsal. Publication remains disabled. The report
-and frozen registry stay outside the site. Use --keep to inspect a fresh temp tree.
+and frozen registry stay outside the site. Use --keep for the historical preview
+or --offline NEW_DIR for a private, fully local bilingual Next review.
 """
 import argparse
 from dataclasses import dataclass
@@ -17,13 +18,13 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[3])]
 from scripts import legacy_snapshot as legacy, test_user_docs as docs
 from scripts.docs_baseline import pin_author_links
 from scripts.legacy_snapshot import require
 from scripts.release.release_notes import changes_for_version
 from scripts.run_evidence import parse_evidence_json
-from scripts.test_docs import link_errors, references
+from scripts.test_docs import HTMLReferences, link_errors
 
 
 USER_LINES = (14, 33, 34, 35, 37, 62, 63, 69, 71, 73, 74, 76, 125)
@@ -199,6 +200,17 @@ def user_guide(lang, lines, report):
     return body
 
 
+def legacy_routes(lang, lines):
+    zh = lang == "zh-CN"
+    first = "首次打开" if zh else "first-launch"
+    root = "iris-website/" + ("" if zh else "en/") + "guide/"
+    for route, target in (("getting-started", ""), ("install", "#" + first), ("plugins", "#plugins"),
+                          ("privacy", "#privacy"), ("whats-new", "#history")):
+        old_url = f"https://iris-plugins.github.io/{root}{route}/"
+        require(old_url in "\n".join(lines.values()), "missing old guide route")
+        yield f"{root}{route}/index.html", target
+
+
 def pages(selected, report, revision, *, withdrawn=False):
     result = {}
     for lang, name in LANGUAGES.items():
@@ -208,16 +220,12 @@ def pages(selected, report, revision, *, withdrawn=False):
         label = "使用文档" if zh else "User guide"
         title = "Iris" if withdrawn else f"Iris {PLAYER}"
         first = "首次打开" if zh else "first-launch"
-        legacy_root = "iris-website/" + ("" if zh else "en/") + "guide/"
-        for route, target in (("getting-started", ""), ("install", "#" + first), ("plugins", "#plugins"),
-                              ("privacy", "#privacy"), ("whats-new", "#history")):
-            old_url = f"https://iris-plugins.github.io/{legacy_root}{route}/"
-            require(old_url in "\n".join(selected[name].values()), "missing old guide route")
-            relative = "../" * (legacy_root.count("/") + 1) + lang + "/index.html" + target
+        for alias, target in legacy_routes(lang, selected[name]):
+            relative = posixpath.relpath(f"{lang}/index.html", posixpath.dirname(alias)) + target
             body = paragraphs(notice) if withdrawn else link(relative, label)
-            if route == "install":
+            if target == "#" + first:
                 body = f'<section id="{first}">{body}</section>'
-            result[f"{legacy_root}{route}/index.html"] = html(lang, title, body, revision)
+            result[alias] = html(lang, title, body, revision)
         if withdrawn:
             result[f"{lang}/index.html"] = html(lang, title, switch + paragraphs(notice), revision)
             continue
@@ -275,13 +283,59 @@ def append_erratum(draft, selected, verified_manifest, *, reviewed_notes, decisi
         draft[f"{lang}/erratum.html"] = html(lang, correction, fixed, revision)
 
 
-def check_links(draft, report):
-    allowed = {REPORT, report["example"]}
-    if report["installers_verified"]:
+class PageReferences(HTMLReferences):
+    """A static document must not submit, fetch or suggest a download on its own."""
+    tags = frozenset(("html head title body header footer nav main section article div h1 h2 h3 "
+                      "p ol ul li strong small span code pre details summary dl dt dd").split())
+
+    def __init__(self, css):
+        super().__init__()
+        self.css = css
+        self.in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        allowed = {"id", "class", "lang", "aria-label", "aria-current", "aria-hidden"}
+        if tag == "meta":
+            allowed = {"charset", "http-equiv", "name", "content"}
+            require(dict(attrs).get("http-equiv", "") in {"", "Content-Security-Policy"}, "unexpected metadata")
+        elif tag == "a":
+            allowed |= {"href", "hreflang"}
+            require(dict(attrs).get("href"), "missing link")
+        elif tag == "style":
+            require(self.css and not attrs, "unexpected style")
+            self.in_style = True
+        else:
+            require(tag in self.tags, "unexpected resource or path")
+        require(len(attrs) == len(dict(attrs)) and all(k in allowed and v for k, v in attrs),
+                "unexpected page attribute")
+        require("id" not in dict(attrs) or dict(attrs)["id"] not in self.ids, "duplicate anchor")
+        super().handle_starttag(tag, attrs)
+
+    def handle_data(self, data):
+        if self.in_style:
+            require(data == self.css, "unexpected stylesheet")
+
+    def handle_endtag(self, tag):
+        if tag == "style":
+            self.in_style = False
+
+
+def check_links(draft, report, *, offline=False):
+    css = None
+    if offline:
+        from offline_site import STYLE
+        css = STYLE
+    allowed = set() if offline else {REPORT, report["example"]}
+    if not offline and report["installers_verified"]:
         allowed.update(f"{REPOSITORY}/releases/download/v{PLAYER}/{name}" for name in report["installers"])
     # All inline markup comes from the renderer. No images, scripts, redirects,
     # arbitrary local resources or query-based navigation were reviewed.
-    refs = {name: references(text, markdown=False) for name, text in draft.items()}
+    refs = {}
+    for name, text in draft.items():
+        page = PageReferences(css)
+        page.feed(text)
+        page.close()
+        refs[name] = page
     for name, page in refs.items():
         require(re.fullmatch(r"(?:[\w-]+/)*[\w-]+\.html", name)
                 and not re.search(r"<(?:img|script|iframe|base)\b|http-equiv=[\"']?refresh", draft[name], re.I),
@@ -295,6 +349,19 @@ def check_links(draft, report):
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(name), path))
                 require(target in refs and anchor in refs[target].ids, "missing fragment")
     require(not list(link_errors(draft, set(draft))), "broken internal link")
+    if offline:
+        require("index.html" in refs, "missing offline index")
+        seen = set()
+        pending = {"index.html"}
+        while pending:
+            name = pending.pop()
+            seen.add(name)
+            for _, link in refs[name].links:
+                path = posixpath.join(posixpath.dirname(name), link.partition("#")[0])
+                target = posixpath.normpath(path)
+                if target not in seen:
+                    pending.add(target)
+        require(seen == refs.keys(), "unreachable offline page")
 
 
 @dataclass(frozen=True)
@@ -384,11 +451,62 @@ def readback(directory, active, *, now):
     return active.identity
 
 
-def main():
+def prepare_offline(*, now, assemblies=(), withdrawn=(), packages=None):
+    """Rebuild facts from pinned inputs. A cached site cannot enable downloads."""
+    import offline_site
+    selected = sources()
+    report = inspect_inputs(selected)
+    data = offline_site.facts(report, assemblies, withdrawn, packages)
+    routes = {lang: list(legacy_routes(lang, selected[name])) for lang, name in LANGUAGES.items()}
+
+    def build(details, previous=None):
+        draft = offline_site.render(details, selected, routes)
+        check_links(draft, report, offline=True)
+        review = Review(1 if previous is None else previous.revision + 1, now, now + 3600,
+                        previous.identity if previous else None, bool(details["withdrawn"]), None, inventory(draft))
+        return draft, review
+
+    previous = build(dict(data, withdrawn=[]))[1] if withdrawn else None
+    draft, review = build(data, previous)
+    return draft, review, data
+
+
+def export_offline(directory, assemblies=(), withdrawn=(), packages=None):
+    from scripts.release import next_install
+    directory = Path(directory).absolute()
+    for folder, _ in assemblies:
+        next_install._fresh(directory, next_install._directory(Path(folder)))
+    if packages:
+        next_install._fresh(directory, next_install._directory(Path(packages[0])))
+    draft, review, data = prepare_offline(now=int(time.time()), assemblies=assemblies, withdrawn=withdrawn,
+                                          packages=packages)
+    read = stage(directory, draft, review, now=int(time.time()))
+    return dict(data, index=str(directory / "index.html"), review=vars(review), readback=read)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keep", action="store_true", help="keep a private temporary preview for local inspection")
     parser.add_argument("--artifacts", type=Path, help="optional local legacy_snapshot directory with all six installers")
-    args = parser.parse_args()
+    parser.add_argument("--offline", type=Path, metavar="NEW_DIR", help="write a self-contained bilingual Next review")
+    parser.add_argument("--assembly", nargs=2, action="append", default=[], metavar=("DIR", "BUILD_SHA256"),
+                        help="check a next_install assembly with an independently retained build digest")
+    parser.add_argument("--packages", nargs=3, metavar=("DIR", "INVENTORY", "INVENTORY_SHA256"),
+                        help="compare exactly seven local desktop files to a separately pinned redelivery inventory")
+    parser.add_argument("--withdraw", action="append", default=[], metavar="TARGET",
+                        help="rehearse a withdrawal (all, windows-x86_64, macos-arm64, macos-x86_64 or linux-x86_64)")
+    args = parser.parse_args(argv)
+    if args.offline is not None:
+        if args.keep or args.artifacts:
+            parser.error("--offline is separate from the historical --keep/--artifacts rehearsal")
+        try:
+            result = export_offline(args.offline, args.assembly, args.withdraw, args.packages)
+        except (ValueError, OSError) as error:
+            parser.exit(1, f"Offline preview failed: {error}\n")
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+    if args.assembly or args.withdraw or args.packages:
+        parser.error("--assembly, --packages and --withdraw require --offline")
     selected = sources()
     report = inspect_inputs(selected, args.artifacts)
     draft, review = prepare(report, now=int(time.time()))

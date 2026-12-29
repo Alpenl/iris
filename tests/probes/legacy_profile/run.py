@@ -37,6 +37,8 @@ SOURCE = "a0453e7320117f7a67bff1612b89a83cf6a1cd97"
 CLIPS = (("https://example.invalid/clip.mp4", "Clip One"),
          ("https://example.invalid/next.mp4", "第二段"))
 INVENTORY = "inventory.json"
+# The reviewed M0-1d fixture predates the maintenance probe's local file URI.
+UNMATCHED_KEY = b"unavailable synthetic media"
 
 
 def encode(value):
@@ -44,10 +46,10 @@ def encode(value):
 
 
 def legacy_files():
-    # Keep one source of truth for locks, settings, stems, CRLF and JPEG.
+    # Share the writer, but keep the reviewed synthetic identity stable.
     with tempfile.TemporaryDirectory(prefix="") as tmp:
         root = Path(tmp).resolve(strict=True)
-        probe.legacy_source(root)
+        probe.legacy_source(root, unmatched_key=UNMATCHED_KEY)
         files = {name.as_posix(): (root / name).read_bytes()
                  for name, (mode, *_) in probe.snapshot(root).items() if stat.S_ISREG(mode)}
     uri, title = CLIPS[0]
@@ -108,7 +110,7 @@ def corpus():
         "source": SOURCE, "tag": pins["player"]["tag"],
         "base": {
             "p": dict(favorites=1, recent=1, progress=1, queue=2, notes=2, referenced_frames=2,
-                      valid_frames=1, missing_frames=1, unmatched_stem=probe.UNMATCHED_STEM,
+                      valid_frames=1, missing_frames=1, unmatched_stem=sha256(UNMATCHED_KEY).hexdigest(),
                       primary_overrides=1, extra_bindings=2),
             "relations": dict(favorite_recent_and_progress=CLIPS[0][0], position_ms=42500,
                               duration_ms=120000, queue_and_m3u8=[uri for uri, _ in CLIPS],

@@ -430,21 +430,40 @@ def verify(root: Path, snapshot: Path) -> dict[str, bytes]:
     return expected
 
 
-def export(target: Path, artifacts: dict[str, bytes], *, consumer=False):
+def export(target: Path, artifacts: dict[str, bytes], *, consumer=False, viewer=False):
     """Always create a new destination. Never update the baseline in place."""
     target.mkdir()
     destination = target
-    if consumer:
+    if consumer or viewer:
         # Reuse the official scaffold's offline SDK sources and exact registry
         # pins. Never import code from a caller-supplied snapshot or run Cargo.
         tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
         tools["_scaffold_sdk"](target, ROOT / SDK)
-        manifest = tools["_render_cargo_toml"]("iris-reference-test", "0.0.1", "Public SDK replay")
+        if viewer:
+            crate = tomllib.loads(read(ROOT, VIEWER / "Cargo.toml").decode())["package"]
+            manifest = tools["_render_cargo_toml"](crate["name"], crate["version"], "Selected resource viewer")
+            manifest = manifest.replace("[package]\n", "[package]\npublish = false\n", 1)
+        else:
+            manifest = tools["_render_cargo_toml"]("iris-reference-test", "0.0.1", "Public SDK replay")
         (target / "Cargo.toml").write_bytes(manifest.encode())
         tools["_write_scaffold_lock"](target, ROOT / SDK)
-        destination = target / "src"
-        destination.mkdir()
-        (destination / "lib.rs").write_bytes(b"#[cfg(test)]\nmod replay;\n")
+        source = target / "src"
+        source.mkdir()
+        destination = source
+        if viewer:
+            # Keep the editable project separate from the reference inputs.
+            # Cargo picks up the original example's unit tests and the shared
+            # SDK replay without adding any guest dependencies.
+            for name in ("lib.rs", "tests.rs"):
+                (source / name).write_bytes(read(ROOT, VIEWER / "src" / name, size_limit=65536))
+            (target / "plugin.json").write_bytes(artifacts[f"{CURRENT}/plugin.json"])
+            (target / "README.md").write_bytes(read(ROOT, "tools/cli/templates/viewer.md"))
+            (target / "tests").mkdir()
+            (target / "tests/reference.rs").write_bytes(b'#[path = "../reference/replay.rs"]\nmod replay;\n')
+            destination = target / "reference"
+            destination.mkdir()
+        else:
+            (source / "lib.rs").write_bytes(b"#[cfg(test)]\nmod replay;\n")
     for name, data in artifacts.items():
         path = destination / name
         path.parent.mkdir(exist_ok=True)
@@ -458,11 +477,13 @@ def main() -> int:
     group.add_argument("--snapshot", type=Path, help="compare another copy to the reviewed source")
     group.add_argument("--emit", type=Path, help="generate into a new directory for review")
     group.add_argument("--export-example", type=Path, help="create a new locked offline SDK test project")
+    group.add_argument("--export-viewer", type=Path, help="create an editable offline Wasm viewer with SDK tests")
     args = parser.parse_args()
     try:
         artifacts = generate(ROOT) if args.emit else verify(ROOT, args.snapshot or ROOT / FIXTURES)
-        if args.emit or args.export_example:
-            export(args.emit or args.export_example, artifacts, consumer=args.export_example is not None)
+        target = args.emit or args.export_example or args.export_viewer
+        if target:
+            export(target, artifacts, consumer=args.export_example is not None, viewer=args.export_viewer is not None)
     except Drift as error:
         print(json.dumps({"ok": False, "diagnostics": [error.issue]}))
         return 1
@@ -471,8 +492,8 @@ def main() -> int:
                           "field": "reference", "reason": type(error).__name__}]}))
         return 1
     print(json.dumps({"ok": True, "files": len(artifacts), "api_versions": [LEGACY, PLAYBACK, CURRENT],
-                      "scope": "generated" if args.emit else "reference_drift",
-                      "consumer_created": bool(args.export_example), "runtime_tested": False}))
+                      "scope": "viewer_project" if args.export_viewer else "generated" if args.emit else "reference_drift",
+                      "consumer_created": bool(args.export_example or args.export_viewer), "runtime_tested": False}))
     return 0
 
 
