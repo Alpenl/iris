@@ -58,6 +58,10 @@ class OfficialSource(unittest.TestCase):
         with source.workspace() as frozen:
             self.assertNotEqual(frozen, source.ROOT)
             self.assertFalse((frozen / ".git").exists())
+            self.assertEqual(digest(frozen / "apps/desktop/build.rs"),
+                             "c29d214b6a0d6a1003cc4423214c7ad7801378bf6ef2cff4f31d7881d661d1d0")
+            self.assertEqual((frozen / "apps/desktop/build.rs").read_bytes(),
+                             (old / "apps/desktop/build.rs").read_bytes())
             self.assertEqual((frozen / "Cargo.lock").read_bytes(), (old / "Cargo.lock").read_bytes())
             for name in ("iris-api", "iris-plugin-sdk"):
                 path = Path("crates") / name
@@ -91,7 +95,8 @@ class OfficialSource(unittest.TestCase):
         for path in (snap / "Cargo.lock", snap / "Cargo.toml", snap / "tools/cli/Cargo.toml",
                      snap / "crates/iris-api/src/lib.rs", root / "rust-toolchain.toml",
                      root / "crates/iris-plugin-sdk/src/json.rs", root / "crates/iris-plugin-guides/plugin.json",
-                     root / "crates/iris-plugin-webdav/src/lib.rs", root / "apps/desktop/build.rs",
+                     root / "crates/iris-plugin-webdav/src/lib.rs", snap / "apps/desktop/build.rs",
+                     snap / "apps/desktop/app.ico", snap / "apps/desktop/app.manifest",
                      root / "Resources/Plugins/iris.guides.irisplugin", root / "Resources/Plugins/index.json"):
             with self.subTest(name=path.relative_to(root)):
                 data = path.read_bytes()

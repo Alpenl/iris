@@ -31,7 +31,16 @@ fn main() {
         .strip_prefix("0.0.")
         .and_then(|patch| patch.parse::<u16>().ok())
         .expect("Only 0.0.x Iris builds are authorized");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets the target OS");
+    // Select the native video driver and its command hooks as one capability.
+    // The AppKit trial uses a separate AX and composition sequence.
+    println!("cargo:rustc-check-cfg=cfg(iris_native_video_probe)");
+    if std::env::var_os("CARGO_FEATURE_DEVTOOLS").is_some()
+        && matches!(os.as_str(), "windows" | "linux")
+    {
+        println!("cargo:rustc-cfg=iris_native_video_probe");
+    }
+    if os == "windows" {
         let target = std::env::var("TARGET").expect("Cargo sets TARGET");
         assert_eq!(
             target, "x86_64-pc-windows-msvc",
@@ -83,6 +92,14 @@ END
         println!("cargo:rerun-if-env-changed=RC");
         println!("cargo:rerun-if-changed=app.manifest");
         println!("cargo:rerun-if-changed=app.ico");
+        // GPUI imports TaskDialogIndirect. Its examples need the same
+        // version 6 common controls activation as the player, but not its
+        // identity resources (icon and original filename).
+        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
         println!("cargo:rustc-link-arg-bin=iris=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=iris=/MANIFESTINPUT:{}",

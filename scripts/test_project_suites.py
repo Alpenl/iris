@@ -70,6 +70,7 @@ class ProjectSuiteTests(unittest.TestCase):
             "test_sdk_reference.py",
             "test_linux_atspi.py", "test_profile_restart.py", "test_community_recovery.py",
             "test_community_topics.py", "test_profile_maintenance.py", "test_probe_drivers.py",
+            "test_bench_video_interaction.py", "test_ci_summary.py",
             "test_redelivery.py", "test_site_preview.py",
             "test_next_install.py", "test_verify_payload.py",
             "test_community_plugins.py", "test_windows_uia.py", "test_timeline_probe.py", "test_fetch_media_sdk.py",

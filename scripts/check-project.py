@@ -57,6 +57,8 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_community_topics.py",
     "scripts/test_profile_maintenance.py",
     "scripts/test_probe_drivers.py",
+    "scripts/test_bench_video_interaction.py",
+    "scripts/test_ci_summary.py",
     "scripts/test_redelivery.py",
     "scripts/test_official_source.py",
     "scripts/test_site_preview.py",

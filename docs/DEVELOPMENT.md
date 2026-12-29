@@ -38,6 +38,18 @@ M0-1b 的操作清单与 M0-1d 的资料样本可并行准备，正式签收时�
 
 基线中 `IRIS_SETTINGS` 优先于 `IRIS_DATA_DIR`，覆盖会改变便携路径。Windows 设置覆盖变量还会改变单实例路径。`IRIS_TEST_VAULT` 仅适用于开发工具构建。正式安装用隔离系统和默认环境，测试替身另记。不同 Git 工作树不会自动隔离系统账号、资料和凭据。
 
+[M0-1d](ACCEPTANCE.md#m0-1d) 可先用[合成样本](../tests/probes/legacy_profile/run.py)离线准备。仓库根运行，使用 Python 3.11 以上版本、已有的私有短路径 `out/` 和两个尚不存在的子目录，路径中不要使用链接。脚本不启动播放器。
+
+```sh
+python3 -B tests/probes/legacy_profile/run.py create out/l
+python3 -B tests/probes/legacy_profile/run.py verify out/l
+python3 -B tests/probes/legacy_profile/run.py restore out/l out/r
+```
+
+`inventory.json` 列出数量、关系、逐文件摘要和预期。`base/p` 为模拟资料，`backup.json` 仅含键位，`portable_data` 是独立便携样本，`works` 存放外部播放列表和图片。`cases` 每份只有一处差异。可改动其中一份复查 `verify` 拒绝。`restore` 仅从核对过的 `base` 恢复到新目录，保留受损副本。中断后另选新目标。此演练只验证夹具，真实导入与恢复另用[资料维护探针](../scripts/probe_profile_maintenance.py)。
+
+旧端实测时按 M0-1a 分别在两端正常与便携模式用固定本地素材写入收藏、队列、进度、笔记与多键绑定，另存配置备份和外部作品。退出并确认锁已释放后，脱敏保管各类原件、内容摘要与关联关系。在独立副本重做每个异常，逐项核对预期和还原结果。合成样本无法证明正式旧版的写出、便携继承或恢复行为。
+
 ## 当前检出的快速开始
 
 在仓库根目录运行。基线 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 需要 Python 3.11 及以上版本和 [Rust 固定工具链](../rust-toolchain.toml)。Windows 可把 `python3` 换为 `python`。先确认环境和本次变更影响的范围，这组命令不编译播放器。
@@ -129,6 +141,10 @@ iris --profile-dir "$parent" -- "$movie"
 - 图库中选择同组的两张照片标记起点和终点，选择“放映”或“随机”。未指定范围时，图库从选中项开始，内容区按 `P` 从当前项开始。默认每张 5 秒，间隔可换为 10、30、3 或 5 秒。轮播范围只在本窗口有效。
 - 普通窗口载入已核实的本地资料库静态照片后，即使没有安装插件也可评分、淘汰、选色标，或撤销本次载入中的标记。编辑笔记遇到其他窗口的改动，可选择“另存冲突副本”。原笔记与未保存的输入分开保留。
 - 另存有稳定版本的 WebDAV 单文件时可按段暂停。希望重启后续传，需使用可写的持久资料并明确保留断点。重新授权同一来源、文件版本和目标位置后再继续。丢弃断点会单独显示位置和字节数。若目标已存在或内容变动，先核对文件，勿覆盖。
+
+### 本地更新偏好
+
+关闭占用资料的实例后，`iris --profile-dir "$parent" --update-status` 查看标准资料的设备偏好。使用 `--update-policy disabled`、`--update-policy notify` 或 `--update-policy pre-download` 代替 `--update-status` 可预览修改。按提示输入 `confirm`、空格和本次确认码，或输入 `cancel` 或空行放弃。无记录时默认通知。当前没有启用线上检查、下载或安装。单独运行 `iris --update-status` 只读随包状态。
 
 ### 离线插件与作者工具
 

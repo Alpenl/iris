@@ -47,6 +47,10 @@ M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输�
 
 用 `python3 -B scripts/dev.py check --dry-run` 解释本地选择，用 `python3 -B scripts/ci-changes.py --base HEAD^ --head HEAD` 复查一笔已提交差异。完整命令见[开发手册](DEVELOPMENT.md)。空工作树且未指定基准时，输出表示保守选择全量检查，不代表工具已经执行重建。主仓保留 Python 维护工具，准备锁定依赖与离线检查分开，见[开发手册](DEVELOPMENT.md)。工作流负责任务依赖、平台、审批和产物，不在 YAML 中再实现一套业务判断。
 
+### Next 的检查汇总
+
+[Next checks summary](../.github/workflows/check.yml) 按固定提交检出，以 [ci-summary.py](../scripts/ci-summary.py) 复核九个直接依赖及选测理由。检查实际事件与计划，拒绝缺项、异常跳过、取消和错误的矩阵输出。仅 PR 可按变更缩小范围。合并队列、分支推送、手动与周期运行要求全量和官方包重建。非定时运行仍排除周检查。稳定汇总作业提供分支保护候选，启用规则和队列前须另查远端设置。它不授予发版权限。
+
 ### 目标检查和证据
 
 1. **开发与 PR。** 快检先给出影响范围。PR 只运行只读验证，记录基准、候选、选中和排除的目标。保持稳定的汇总作业名，读取各任务结论及选测计划。仅计划明确排除的任务可跳过。失败、取消、缺平台、零命中和报告缺失不得成为通过。

@@ -29,6 +29,7 @@ struct Gallery {
     root: FocusHandle,
     controls: Vec<(Control, FocusHandle)>,
     scroll: ScrollHandle,
+    unnamed_submit: bool,
 }
 
 impl Gallery {
@@ -42,6 +43,7 @@ impl Gallery {
             root: cx.focus_handle(),
             controls,
             scroll: ScrollHandle::new(),
+            unnamed_submit: false,
         }
     }
     fn handle(&self, control: Control) -> &FocusHandle {
@@ -179,6 +181,9 @@ impl Gallery {
             cx,
             self.action(control),
         )
+        .when(self.unnamed_submit && control == Submit, |v| {
+            v.aria_label("")
+        })
         .when(control == Control::Width, |v| {
             v.border_t_1().border_color(rgb(a.colors().line))
         })
@@ -469,11 +474,17 @@ fn application() -> Result<Application, &'static str> {
 }
 
 fn main() -> Result<(), &'static str> {
+    const USAGE: &str = "usage: ui_gallery [--check | --check-a11y | --check-faults | --help]";
     let (check, require_tree) = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
         [] => (false, false),
         [v] if v == "--check" => (true, false),
         [v] if v == "--check-a11y" => (true, true),
-        _ => return Err("usage: ui_gallery [--check | --check-a11y]"),
+        [v] if v == "--check-faults" => return check::faults::run(),
+        [v] if v == "--help" || v == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => return Err(USAGE),
     };
     let complete = Rc::new(Cell::new(false));
     let finished = complete.clone();

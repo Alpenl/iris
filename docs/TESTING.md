@@ -391,6 +391,21 @@ M0 用隔离的主线与重写工作树分别取证。Windows 和 macOS 固定�
 
 ---
 
+### 控件故障和输入延迟
+
+使用普通桌面的独立测试会话和开发版程序。对每个可用平台替换下例会话名，Windows 可执行文件带 `.exe`。控件检查支持 `windows`、`macos`、`linux-x11` 与 `linux-wayland`。测量命令仅用于 Windows 和 Linux 的单窗原生探针。保持样本和输出目录相互隔离。
+
+```sh
+cargo build --locked -p iris --features devtools --bin iris --example ui_gallery
+python3 -B tests/probes/gallery_faults/run.py --session linux-x11 --bin target/debug/examples/ui_gallery
+python3 -B scripts/bench_video_interaction.py capture --session linux-x11 --bin target/debug/iris --pairs 2 --delay-ms 250 --output "$fresh/seek.json"
+python3 -B scripts/bench_video_interaction.py verify "$fresh/seek.json"
+```
+
+Windows 的 GPUI 示例和播放器均需内嵌第六版系统控件清单。云端先运行 `cargo run --locked -p iris --features devtools --example ui_gallery -- --help` 检查可执行文件能加载并进入命令行。随后在可见会话运行完整六窗检查。
+
+逐对检查实体未释放、名称缺失和过期回调各自被检出，正常对照通过，六窗全部回收。对暂停视频记录方向键输入、命令回执和变色帧。两组仅供检查工具链，少于 30 组不作性能判断。保留同次程序、环境和原始样本，不能代替物理输入、平台读屏或正式基线。
+
 ### 资料占用、恢复与重联
 
 用隔离资料测试普通版和开发版。运行 `cargo test --locked -p iris --bin iris startup::forward:: -- --nocapture` 和 `cargo test --locked -p iris --bin iris startup::safe::`。Windows 交互桌面需看到双进程通信完成的记录，非交互环境单独记录覆盖范围。对照两个真实进程投递、无文件启动、另一资料与失效锁。打开文件后继续核对窗口内容和播放。不要将通信确认计作解码通过。

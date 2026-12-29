@@ -1,5 +1,8 @@
 //! Optional real-window exercise. The debug accessibility tree never leaves
 //! the process and is not a substitute for listening with a screen reader.
+#[path = "faults.rs"]
+pub(super) mod faults;
+
 #[cfg(target_os = "macos")]
 use super::macos_probe as ax;
 use super::{Change, Control, Gallery};
@@ -279,6 +282,8 @@ fn check_tree(window: &Window, expected: Control) -> Result<(), &'static str> {
     check_focus(&snapshot, expected)
 }
 
+const MISSING_NAME: &str = "submit has no accessible name";
+
 fn check_focus(snapshot: &serde_json::Value, expected: Control) -> Result<(), &'static str> {
     let nodes = snapshot["nodes"]
         .as_object()
@@ -291,13 +296,20 @@ fn check_focus(snapshot: &serde_json::Value, expected: Control) -> Result<(), &'
     let supports = |name: &str| actions.iter().any(|action| action.as_str() == Some(name));
     if expected == Submit {
         if node["role"] != "Button"
-            || node["label"] != "Submit sample"
             || ["selected", "toggled", "expanded"]
                 .iter()
                 .any(|name| node.get(*name).is_some())
             || !supports("Click")
         {
             return Err("submit is not an invocable button");
+        }
+        match node.get("label") {
+            Some(serde_json::Value::String(label)) if label == "Submit sample" => {}
+            Some(serde_json::Value::String(label)) if label.trim().is_empty() => {
+                return Err(MISSING_NAME);
+            }
+            None => return Err(MISSING_NAME),
+            _ => return Err("incorrect submit name"),
         }
     } else if expected == Busy {
         if node["role"] != "Button"
@@ -330,6 +342,35 @@ mod tests {
 
     fn focused(aria: Value) -> Value {
         json!({"gpui_focus":"b","nodes":{"b":{"aria":aria}}})
+    }
+
+    #[test]
+    fn only_an_invocable_unnamed_submit_is_the_missing_name_fault() {
+        let mut aria = json!({"role":"Button","on_action":["Click"]});
+        assert_eq!(
+            check_focus(&focused(aria.clone()), Submit),
+            Err(MISSING_NAME)
+        );
+        for label in ["", "  "] {
+            aria["label"] = json!(label);
+            assert_eq!(
+                check_focus(&focused(aria.clone()), Submit),
+                Err(MISSING_NAME)
+            );
+        }
+        for label in [json!("Other"), json!(42)] {
+            aria["label"] = label;
+            assert_eq!(
+                check_focus(&focused(aria.clone()), Submit),
+                Err("incorrect submit name")
+            );
+        }
+        aria["label"] = json!("");
+        aria["on_action"] = json!(["Focus"]);
+        assert_eq!(
+            check_focus(&focused(aria), Submit),
+            Err("submit is not an invocable button")
+        );
     }
 
     #[test]

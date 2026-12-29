@@ -55,6 +55,9 @@ jobs:
         shell: bash
         run: python3 -B scripts/ci-deps-hash.py --github-output "$GITHUB_OUTPUT"
   official-plugins:
+    outputs:
+      verify: ${{ steps.verify.outcome }}
+      rebuild: ${{ steps.rebuild.outcome }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -71,6 +74,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify committed official Wasm plugins without rebuild (unchanged PR)
+        id: verify
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed != 'true'
         shell: bash
         run: |
@@ -96,6 +100,7 @@ jobs:
           restore-keys: |
             iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte
+        id: rebuild
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true'
         shell: bash
         run: |
@@ -142,6 +147,8 @@ jobs:
           compression-level: 0
           retention-days: 3
   wasm-fixtures:
+    outputs:
+      verify: ${{ steps.verify.outcome }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -206,6 +213,7 @@ jobs:
           set -euo pipefail
           python3 -B scripts/run-plugin-v2-ci.py --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"
       - name: Verify fresh or cached Wasm example and contract fixtures
+        id: verify
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         shell: bash
         run: |
@@ -227,6 +235,8 @@ jobs:
           compression-level: 0
           retention-days: 1
   linux-headless:
+    outputs:
+      tests: ${{ steps.portable_tests.outcome }}
     needs: changes
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
     runs-on: ubuntu-24.04
@@ -246,6 +256,7 @@ jobs:
           rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Test portable session and player logic without a desktop SDK
+        id: portable_tests
         shell: bash
         run: |
           set -euo pipefail
@@ -269,6 +280,9 @@ jobs:
               passed_tests(package, result.stdout)
           PYTHON
   linux-native:
+    outputs:
+      x11: ${{ runner.os == 'Linux' && runner.arch == 'X64' && steps.x11.outcome || '' }}
+      wayland: ${{ runner.os == 'Linux' && runner.arch == 'X64' && steps.wayland.outcome || '' }}
     name: Next Linux (native build)
     needs: changes
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
@@ -363,11 +377,24 @@ jobs:
           exit "$status"
       - name: Build the development-only native window probe
         run: cargo build --locked -p iris --features iris/devtools
+      - name: Verify Gallery fault detection and clean controls on both desktops
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p iris --example ui_gallery --features devtools
+          status=0
+          for session in linux-x11 linux-wayland; do
+            timeout --kill-after=10s 125s python3 -B tests/probes/gallery_faults/run.py --session "$session" --bin target/debug/examples/ui_gallery || status=1
+          done
+          exit "$status"
       - name: Verify X11 window, frames and keyboard in a private X server
+        id: x11
         run: |
           xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
             python3 -B scripts/dev.py test playback --bin target/debug/iris --session linux-x11
       - name: Verify Wayland window, frames and keyboard on a separate nested Weston
+        id: wayland
         run: |
           xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
             python3 -B scripts/dev.py test playback --bin target/debug/iris --session linux-wayland --weston
@@ -380,6 +407,10 @@ jobs:
   # Preserve job IDs for dependencies. New display names cannot satisfy the
   # legacy release gate. M5 must establish its own desktop acceptance matrix.
   macos:
+    outputs:
+      project: ${{ runner.os == 'macOS' && runner.arch == 'ARM64' && steps.project_checks.outcome || '' }}
+      arm64: ${{ runner.os == 'macOS' && runner.arch == 'ARM64' && steps.playback_tests.outcome || '' }}
+      intel: ${{ runner.os == 'macOS' && runner.arch == 'X64' && steps.playback_tests.outcome || '' }}
     name: Next macOS (${{ matrix.runner }})
     needs: [changes, official-plugins, wasm-fixtures]
     timeout-minutes: 30
@@ -539,6 +570,7 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
         run: python3 -B scripts/check-project.py --prepare
       - if: needs.changes.outputs.docs_only != 'true' && matrix.runner != 'macos-15-intel'
+        id: project_checks
         run: python3 -B scripts/check-project.py
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo fmt --all -- --check
@@ -562,6 +594,7 @@ jobs:
           fi
           python3 -B scripts/build-official-plugins.py --verify-embedded "$@"
       - name: Verify non-empty Next playback tests using the workspace binaries
+        id: playback_tests
         if: steps.workspace_tests.outcome == 'success'
         run: python3 -B scripts/dev.py test playback --workspace
       - name: Check Next desktop startup
@@ -644,6 +677,9 @@ jobs:
       test_runtime_only: true
       skip: ${{ needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true' }}
   windows:
+    outputs:
+      project: ${{ runner.os == 'Windows' && runner.arch == 'X64' && steps.project_checks.outcome || '' }}
+      playback: ${{ runner.os == 'Windows' && runner.arch == 'X64' && steps.playback_tests.outcome || '' }}
     name: Next Windows
     needs: [changes, official-plugins, wasm-fixtures, windows-media]
     runs-on: windows-2025
@@ -746,6 +782,7 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         run: python -B scripts/check-project.py --prepare
       - if: needs.changes.outputs.docs_only != 'true'
+        id: project_checks
         run: python -B scripts/check-project.py
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         id: workspace_tests
@@ -765,6 +802,7 @@ jobs:
           fi
           python -B scripts/build-official-plugins.py --verify-embedded "$@"
       - name: Verify non-empty Next playback tests using the workspace binaries
+        id: playback_tests
         if: steps.workspace_tests.outcome == 'success'
         run: python -B scripts/dev.py test playback --workspace
       - name: Check Next desktop startup
@@ -808,6 +846,9 @@ jobs:
                   raise
               print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host and iris-updater.exe.")
           PYTHON
+      - name: Verify the Windows Gallery starts before display initialization
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo run --locked -p iris --features devtools --example ui_gallery -- --help
       - name: Link the Windows native probe after checking the ordinary binary
         if: steps.workspace_tests.outcome == 'success'
         run: cargo build --locked -p iris --features iris/devtools
@@ -861,6 +902,26 @@ jobs:
                           else:
                               entry.unlink()
           PY
+  checks-summary:
+    name: Next checks summary
+    if: ${{ always() }}
+    needs: [changes, official-plugins, wasm-fixtures, linux-headless, linux-native, macos, windows-media, windows, advisories]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Compare job results with the selected checks
+        shell: bash
+        env:
+          CHECKS_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          CHECKS_QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          CHECKS_NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -B scripts/ci-summary.py | tee -a "$GITHUB_STEP_SUMMARY"
   advisories:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
