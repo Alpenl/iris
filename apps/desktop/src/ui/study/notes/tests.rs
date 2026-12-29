@@ -3,6 +3,8 @@ use crate::ui::study::NoteTarget;
 use iris_data::{Profile, ProfileMode, annotations::Draft, db::Database};
 use std::{fs, io::Cursor};
 
+mod export;
+
 fn call(db: &mut Database<'_>, request: Request) -> Result<Reply, DbError> {
     let owner = (db.profile_id(), db.session_id());
     source::run(db, owner, &CancelToken::new(), request)
@@ -70,7 +72,7 @@ fn explicit_viewer_annotation_survives_restart_and_exports_guest_markup_as_liter
     assert_eq!(note.body(), expected);
     let zip = root.join("annotation.zip");
     let export = Request::Export(note.selection, destination(zip.clone()).unwrap());
-    assert!(matches!(call(&mut db, export), Ok(Reply::Exported(0))));
+    assert!(matches!(call(&mut db, export), Ok(Reply::Exported(issues)) if issues.is_empty()));
     let archive = fs::read(zip).unwrap();
     for item in ["original.md", "note.md", "note.json", &expected] {
         assert!(
@@ -146,7 +148,7 @@ fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
     assert!(!path.exists());
     assert!(matches!(
         call(&mut db, Request::Export(updated.selection, current)),
-        Ok(Reply::Exported(0))
+        Ok(Reply::Exported(issues)) if issues.is_empty()
     ));
     let bytes = fs::read(&path).unwrap();
     // The existing profile exporter stores these members verbatim.
@@ -203,7 +205,7 @@ fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
     assert_eq!(db.note(note.id()).unwrap().markdown(), updated.body());
     let copy_path = root.join("copy.zip");
     let export = Request::Export(copy.selection, destination(copy_path.clone()).unwrap());
-    assert!(matches!(call(&mut db, export), Ok(Reply::Exported(0))));
+    assert!(matches!(call(&mut db, export), Ok(Reply::Exported(issues)) if issues.is_empty()));
     let archive = fs::read(copy_path).unwrap();
     for content in [copy.body().as_bytes(), jpeg.as_slice()] {
         assert!(archive.windows(content.len()).any(|bytes| bytes == content));
@@ -327,7 +329,7 @@ fn invalid_destinations_and_missing_attachments_are_explicit() {
             &mut db,
             Request::Export(selected, destination(output.clone()).unwrap())
         ),
-        Ok(Reply::Exported(1))
+        Ok(Reply::Exported(issues)) if issues == [iris_data::annotations::FrameIssue::Missing("a".repeat(64))]
     ));
     let bytes = fs::read(output).unwrap();
     assert!(
@@ -357,7 +359,7 @@ fn recreated_directory_cannot_take_over_a_reviewed_destination() {
         assert!(fs::rename(&folder, &retired).is_err());
         assert!(matches!(
             call(&mut db, Request::Export(doc.selection, reviewed)),
-            Ok(Reply::Exported(0))
+            Ok(Reply::Exported(issues)) if issues.is_empty()
         ));
         assert!(folder.join("note.zip").exists());
         assert!(!retired.exists());

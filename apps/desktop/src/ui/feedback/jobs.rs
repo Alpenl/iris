@@ -73,7 +73,8 @@ impl Drafts {
         }
         self.latest = generation;
         self.cached = if saved.text().is_some()
-            && (command == Command::Retry || (command == Command::ShowDraft && composing))
+            && (command == Command::Retry
+                || (composing && matches!(command, Command::ShowDraft | Command::Restore)))
         {
             Cached::Unseen
         } else {
@@ -171,13 +172,16 @@ impl Feedback {
         let result = result.and_then(|saved| self.drafts.accept(saved, command, composing));
         match result {
             Ok(storage) => match command {
-                Command::Restore => self.restore(cx, window),
                 Command::ShowDraft if storage == Storage::Empty => {
                     self.status = "当前没有已保存的文字草稿。"
                 }
-                Command::ShowDraft if composing => {
+                Command::ShowDraft | Command::Restore if composing => {
+                    // A late IME update must not lose the editor or an
+                    // attached screenshot while the writer checks a restore.
+                    self.edit(window);
                     self.status = "输入完成后，请再次选择查看文字草稿。";
                 }
+                Command::Restore => self.restore(cx, window),
                 Command::ShowDraft => {
                     self.page = Page::Draft;
                     self.status = "";

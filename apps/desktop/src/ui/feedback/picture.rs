@@ -106,6 +106,53 @@ fn decode(bytes: &[u8], token: &CancelToken) -> Result<Selection, &'static str> 
 }
 
 #[cfg(test)]
+impl Picture {
+    /// Verify the two named members with the app's independent ZIP reader.
+    /// Searching the whole ZIP for a PNG would also accept an unrelated
+    /// extra member or a different image under the approved filename.
+    pub(super) fn assert_export(&self, bytes: &[u8], text: &str) {
+        use iris_app::resources::{ReadPurpose, ReadSource, ResourceId, archive::Archive};
+        use std::time::{Duration, Instant};
+        let source = ReadSource::from_bytes(
+            ResourceId {
+                profile: 1,
+                account: 0,
+                source: 1,
+                object: 1,
+                revision: 1,
+                representation: 1,
+            },
+            Arc::from(bytes),
+        );
+        let grant = source
+            .grant(
+                ReadPurpose::Open,
+                0..source.size(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        let archive = Archive::open(grant).unwrap();
+        let entries = archive.entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        let read = |name: &str, expected: &[u8]| {
+            let index = entries.iter().position(|e| e.name == name).unwrap();
+            let body = archive.read(index, expected.len()).unwrap();
+            assert_eq!(body, expected);
+            body
+        };
+        read("iris-feedback.txt", text.as_bytes());
+        let png = read("screenshot.png", &self.png);
+        let mut pixels = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(pixels.dimensions(), (self.width, self.height));
+        for pixel in pixels.pixels_mut() {
+            assert_eq!(pixel.0[3], 255);
+            pixel.0.swap(0, 2);
+        }
+        assert_eq!(pixels.as_raw().as_slice(), self.image.as_bytes(0).unwrap());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -149,15 +196,14 @@ mod tests {
             .unwrap();
         fs::write(&source, bytes).unwrap();
         let token = CancelToken::new();
-        let selected = read(&source, &token).unwrap();
+        let selected = read(&source, &token).unwrap().mount();
         fs::write(&source, b"invalid replacement").unwrap();
         let report = FeedbackPreview::new("预览后的文字").unwrap();
-        let snapshot = selected.png.as_ref();
         let review = Review::new(report, Some(selected.png.clone()));
         review.save(dir.path(), &token).unwrap();
         let path = dir.path().join("iris-feedback.zip");
         let bytes = fs::read(&path).unwrap();
-        assert!(bytes.windows(snapshot.len()).any(|part| part == snapshot));
+        selected.assert_export(&bytes, "预览后的文字");
         let name = b"private-synthetic-filename";
         assert!(!bytes.windows(name.len()).any(|part| part == name));
         let changed = FeedbackPreview::new("另一个报告").unwrap();
@@ -200,6 +246,29 @@ mod tests {
             Err(SaveError::Cancelled)
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn picker_limits_apply_to_the_entire_file_even_when_the_png_prefix_decodes() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded.png");
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&[9, 71, 230, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        bytes.resize(SCREENSHOT_BYTES, 0);
+        fs::write(&path, &bytes).unwrap();
+        let token = CancelToken::new();
+        let accepted = read(&path, &token).unwrap().mount();
+        assert_eq!(accepted.image.as_bytes(0).unwrap(), &[230, 71, 9, 255]);
+        assert!(accepted.png.len() < SCREENSHOT_BYTES);
+        token.cancel();
+        assert_eq!(read(&path, &token).err(), Some(CANCELLED));
+        bytes.push(0);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read(&path, &CancelToken::new()).err(), Some(INVALID));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

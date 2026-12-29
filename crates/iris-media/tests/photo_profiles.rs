@@ -137,7 +137,7 @@ fn jpeg_assembles_split_app2_profiles_before_applying_exif() {
         input.extend_from_slice(data);
     }
     input.extend_from_slice(&jpeg[2..]);
-    fs::write(&path, input).unwrap();
+    fs::write(&path, &input).unwrap();
     let pixels = photo(&path, (8, 16));
     let top = &pixels[4 * (4 * 8 + 4)..][..4];
     let bottom = &pixels[4 * (12 * 8 + 4)..][..4];
@@ -146,6 +146,27 @@ fn jpeg_assembles_split_app2_profiles_before_applying_exif() {
         matches!(bottom, [0..=5, 0..=5, 250..=255, 255]),
         "{bottom:?}"
     );
+
+    // Remove the second fragment, retaining an otherwise valid JPEG.
+    // Falling back to untagged RGB would exchange the two visible colors.
+    input.drain(2..2 + 18 + second.len());
+    fs::write(&path, input).unwrap();
+    let stop = CancelToken::new();
+    assert_eq!(play(&path).unwrap_err(), Error::ImageProfile);
+    assert!(matches!(
+        thumbnail::load(&path, None, &stop),
+        Err(Error::ImageProfile)
+    ));
+    assert!(matches!(
+        thumbnail::reference(&path, &stop),
+        Err(Error::ImageProfile)
+    ));
+    fs::write(&path, jpeg).unwrap();
+    let original = photo(&path, (8, 16));
+    assert!(matches!(
+        &original[4 * (4 * 8 + 4)..][..4],
+        [0..=5, 0..=5, 250..=255, 255]
+    ));
 }
 
 #[test]

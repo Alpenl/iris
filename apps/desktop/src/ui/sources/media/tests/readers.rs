@@ -118,3 +118,84 @@ fn a_changed_last_range_discards_only_its_private_stage_and_never_borrows_a_live
     assert_eq!(count(), initial);
     scope.finish().unwrap();
 }
+
+#[test]
+fn changing_one_source_during_the_other_windows_get_never_rebinds_the_old_selection() {
+    let (scope, root) = scratch();
+    let count = || fs::read_dir(scope.temporary_root()).unwrap().count();
+    let initial = count();
+    let bytes = pcm();
+    let size = bytes.len() as u64;
+    let (server, left, withdrawn, a) = selected(size);
+    let (right, _, b) = second_window(&server, size);
+    let (range, wire) = response(&bytes);
+    let mut peer = None;
+    let mut replacement = None;
+    // The same leaf, length and strong ETag at another approved endpoint
+    // represent a different object. Keep both PCM payloads silent.
+    let mut next = bytes.clone();
+    next[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+    next[28..32].copy_from_slice(&32_000u32.to_le_bytes());
+
+    let stopped = exchange_bytes(
+        &server,
+        &range,
+        &[],
+        || {
+            // Both GETs have now started. Withdraw only the first decision,
+            // switch that window to the other endpoint and let it complete
+            // while the second window's exact original response is withheld.
+            peer = Some(
+                exchange_bytes(
+                    &server,
+                    &range,
+                    &wire,
+                    || {
+                        drop(left);
+                        assert_eq!(
+                            withdrawn
+                                .grant(ReadPurpose::Open, 0..size, right.expires)
+                                .err(),
+                            Some(ReadError::Revoked)
+                        );
+                        let (other, approved, source, grant) = selected(size);
+                        assert_ne!(source.identity().source, withdrawn.identity().source);
+                        assert_ne!(source.identity().source, right.id());
+                        let (_, changed) = response(&next);
+                        let fresh = exchange_bytes(
+                            &other,
+                            &range,
+                            &changed,
+                            || {},
+                            || prepare(root.clone(), grant),
+                        )
+                        .unwrap();
+                        replacement = Some((approved, fresh));
+                    },
+                    || prepare(root.clone(), b),
+                )
+                .unwrap(),
+            );
+        },
+        || prepare(root.clone(), a),
+    );
+    assert_eq!(stopped.err(), Some(Failure::Read(ReadError::Revoked)));
+    let (approved, fresh) = replacement.unwrap();
+    let peer = peer.unwrap();
+    assert_eq!(count(), initial + 2);
+    assert_ne!(fresh.path, peer.path);
+    fresh.check().unwrap();
+    peer.check().unwrap();
+    assert_eq!(fs::read(&fresh.path).unwrap(), next);
+    assert_eq!(fs::read(&peer.path).unwrap(), bytes);
+    drop(approved);
+    assert_eq!(fresh.check(), Err(Failure::Read(ReadError::Revoked)));
+    drop(fresh);
+    assert_eq!(count(), initial + 1);
+    peer.check().unwrap();
+    drop(right);
+    assert_eq!(peer.check(), Err(Failure::Read(ReadError::Revoked)));
+    drop(peer);
+    assert_eq!(count(), initial);
+    scope.finish().unwrap();
+}

@@ -4,12 +4,14 @@ use super::*;
 use crate::resources::{HttpDestination, HttpSelection, ReadSource, ResourceId};
 use iris_base::fs_util::read_regular_file_bounded;
 use std::{
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, TcpListener},
     path::Path,
     time::{Duration, Instant},
 };
 use tempfile::tempdir;
+
+mod deadlines;
 
 const ID: ResourceId = ResourceId {
     profile: 9,
@@ -72,10 +74,24 @@ fn exchange<T: Send>(
     reply: &[u8],
     work: impl FnOnce() -> T + Send,
 ) -> T {
+    exchange_when(
+        server,
+        range,
+        |_, writer| writer.write_all(reply).unwrap(),
+        work,
+    )
+}
+
+fn exchange_when<T: Send>(
+    server: &TcpListener,
+    range: &str,
+    serve: impl FnOnce(&mut dyn Read, &mut dyn Write),
+    work: impl FnOnce() -> T + Send,
+) -> T {
     let result = std::thread::scope(|scope| {
         let task = scope.spawn(work);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
+        let socket = loop {
             match server.accept() {
                 Ok((socket, _)) => break socket,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -102,7 +118,7 @@ fn exchange<T: Send>(
         assert!(request.contains(&format!("\r\nRange: bytes={range}\r\n")));
         assert!(request.contains("\r\nIf-Match: \"v1\"\r\n"));
         assert!(!request.to_ascii_lowercase().contains("authorization:"));
-        socket.write_all(reply).unwrap();
+        serve(&mut &socket, &mut &socket);
         drop(socket);
         task.join().unwrap()
     });

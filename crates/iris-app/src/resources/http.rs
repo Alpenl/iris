@@ -14,7 +14,8 @@ use std::{
 use iris_base::net::{
     http_client::{
         AddressKind, ConnectionPolicy, HttpCancel, HttpClientError, NetworkScope, Request,
-        address_kind, open_stream_once, read_bounded, validate_header_pairs, validate_stream_url,
+        address_kind, open_stream_once_checked, read_bounded, validate_header_pairs,
+        validate_stream_url,
     },
     range::HttpRange,
 };
@@ -249,7 +250,14 @@ impl Remote {
         let range = format!("bytes={}-{}", bytes.start, bytes.end - 1);
         let started = Instant::now();
         let deadline = expires.min(started + Duration::from_secs(30));
-        let mut stream = open_stream_once(
+        // The transfer may outlive the first grant, but only while the
+        // longer one is live. Its earlier cancellation alone cannot wake
+        // a silent peer at the remaining reader's subsequent expiry.
+        let recheck = reader.members.as_ref().and_then(|[a, b]| {
+            let (early, late) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+            (early.1 < deadline).then_some((early.1, &late.0))
+        });
+        let mut stream = open_stream_once_checked(
             Request {
                 method: "GET",
                 url: self.scope.source().clone(),
@@ -260,6 +268,7 @@ impl Remote {
             &self.scope,
             cancel,
             deadline,
+            recheck,
         )
         .map_err(request_error)?;
         let ttl = response::fresh_for(&stream.headers);

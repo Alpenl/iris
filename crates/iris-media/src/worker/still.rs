@@ -331,7 +331,7 @@ fn jpeg_sized(
         size,
         orientation,
         raw,
-        decoder.icc_profile().as_deref(),
+        icc::jpeg_profile(data, decoder.icc_profile().as_deref())?,
         stop,
     )
 }

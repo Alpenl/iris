@@ -240,8 +240,7 @@ impl Desktop {
 
     pub(in crate::ui) fn accept_library(
         &mut self,
-        batch: LocalBatch,
-        keys: Vec<Option<MediaKey>>,
+        imported: crate::library::GalleryBatch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -252,14 +251,14 @@ impl Desktop {
         let profile = ProfileId(profile.profile_id());
         self.stop_slideshow(window, cx);
         let rows = &mut self.inputs.navigation;
-        if !rows.accept_library(batch, keys, profile, session) {
+        if !rows.accept_library(imported.batch, imported.keys, profile, session) {
             self.message = Some("资料库内容已更改，请重新选择目录");
             cx.notify();
             return;
         }
         if let Some(browser) = rows.source() {
             self.gallery
-                .replace_source(&rows.batch, browser, session, window);
+                .replace_source(&rows.batch, browser, session, imported.stamps, window);
             self.gallery.refresh_slideshow_buttons(window, cx);
         }
         if self.inputs.focused(window) {

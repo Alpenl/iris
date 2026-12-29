@@ -97,6 +97,7 @@ pub(super) struct Gallery {
     rows: Rows,
     slides: slideshow::Slideshow,
     source: Option<local::Source>,
+    source_stamps: crate::library::PreviewStamps,
     next_id: u64,
     partial: bool,
     invalid: bool,
@@ -120,6 +121,7 @@ impl Gallery {
             rows: Rows::default(),
             slides: slideshow::Slideshow::default(),
             source: None,
+            source_stamps: Default::default(),
             next_id: 0,
             partial: false,
             invalid: false,
@@ -150,6 +152,7 @@ impl Gallery {
     /// every occurrence, including repeated paths and re-drops of the same file.
     pub(super) fn replace_local(&mut self, batch: &LocalBatch, window: &mut Window) {
         let snapshot = local::index(batch, &mut self.next_id);
+        self.source_stamps = Default::default();
         self.bind(Some(snapshot), None, batch.start_row(), window);
     }
 
@@ -158,6 +161,7 @@ impl Gallery {
         batch: &LocalBatch,
         browser: &SourceBrowser,
         session: u64,
+        stamps: crate::library::PreviewStamps,
         window: &mut Window,
     ) {
         let visible = local::Source::new(browser, session);
@@ -167,6 +171,7 @@ impl Gallery {
         {
             return;
         }
+        self.source_stamps = stamps;
         self.bind(
             local::source(batch, browser),
             Some(visible),

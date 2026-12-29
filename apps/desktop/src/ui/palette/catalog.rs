@@ -36,6 +36,7 @@ pub(super) enum Item {
     FolderSkip(crate::ui::skip::Edit),
     Reference(ReferenceMode),
     Notes,
+    TimeMarkers,
     PhotoMarks,
     Plugins,
     Sources,
@@ -68,7 +69,7 @@ impl Menu {
     pub fn permits(self, item: Item) -> bool {
         match item {
             Item::Reference(_) => self.normal && self.reference.is_none(),
-            Item::Feed | Item::PhotoMarks => {
+            Item::Feed | Item::PhotoMarks | Item::TimeMarkers => {
                 self.normal && self.profile && self.reference != Some(ReferenceMode::Preview)
             }
             Item::Notes => self.normal && self.profile,
@@ -242,6 +243,10 @@ impl Item {
                 "当前照片评分与色标".into(),
                 "photo rating marks color label reject undo redo 标记 淘汰 撤销 重做",
             ),
+            Self::TimeMarkers => (
+                "时间标记与导出".into(),
+                "time markers chapters copy export markdown ffmetadata 逐枚 章节 复制 跳转",
+            ),
             Self::Notes => (
                 "本机笔记与导出".into(),
                 "notes media history draft edit export 作品 随手记 媒体笔记 历史 草稿 编辑",
@@ -280,6 +285,7 @@ impl Item {
             Self::Trial(choice) => choice.names().1.into(),
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
+            Self::TimeMarkers => "Time markers and export".into(),
             Self::Notes => "Local notes and export".into(),
             Self::PhotoMarks => "Current photo rating and color label".into(),
             Self::Sources => "Browse WebDAV sources".into(),
@@ -456,6 +462,9 @@ pub(super) fn results(
                 if available(cmd) {
                     items.push(Item::Run(cmd));
                 }
+            }
+            if matches!(content, Content::Video | Content::Audio) {
+                items.push(Item::TimeMarkers);
             }
             if content == Content::Image && available(Command::ClearPhotoRating) {
                 items.push(Item::PhotoMarks);
@@ -640,6 +649,50 @@ mod tests {
             },
         ] {
             assert!(!shown(blocked, Content::Image, true, ""));
+        }
+    }
+
+    #[test]
+    fn time_marker_panel_requires_normal_profile_media_even_on_an_old_row() {
+        let menu = Menu {
+            normal: true,
+            profile: true,
+            ..Menu::default()
+        };
+        let offered = |menu, content, query: &str| {
+            results(
+                menu,
+                Page::Commands,
+                content,
+                &Keymap::default(),
+                query,
+                |_| false,
+            )
+            .iter()
+            .any(|row| row.item == Item::TimeMarkers)
+        };
+        assert!(offered(menu, Content::Video, "标记 导出"));
+        assert!(offered(menu, Content::Audio, "markdown ffmetadata"));
+        assert!(!offered(menu, Content::Video, "time_marker"));
+        for other in [Content::Image, Content::Idle] {
+            assert!(!offered(menu, other, ""));
+        }
+        for blocked in [
+            Menu {
+                normal: false,
+                ..menu
+            },
+            Menu {
+                profile: false,
+                ..menu
+            },
+            Menu {
+                reference: Some(ReferenceMode::Preview),
+                ..menu
+            },
+        ] {
+            assert!(!blocked.permits(Item::TimeMarkers));
+            assert!(!offered(blocked, Content::Video, ""));
         }
     }
 

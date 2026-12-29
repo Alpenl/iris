@@ -97,6 +97,7 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
             } else {
                 assert_eq!(parsed.items()[0].position_ms, 7810);
                 assert!(previous.as_ref().unwrap().decode(target, &player).is_none());
+                check_marker_exports(&tracker, &player, target, &row).await;
                 let changed = path.clone();
                 std::fs::write(&changed, b"different cut, same name").unwrap();
                 client
@@ -121,10 +122,149 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
                     Err(DbError::Stale)
                 ));
             }
+            for mode in [ProfileMode::Safe, ProfileMode::Private] {
+                let denied = Target { mode, ..target };
+                assert!(tracker.load_markers(&player, denied).is_none());
+                assert!(
+                    tracker
+                        .finish_markers(
+                            &player,
+                            denied,
+                            &row,
+                            iris_base::rt::CancelToken::new(),
+                            None
+                        )
+                        .is_none()
+                );
+            }
             player.close();
+            assert!(
+                tracker
+                    .finish_markers(
+                        &player,
+                        target,
+                        &row,
+                        iris_base::rt::CancelToken::new(),
+                        None
+                    )
+                    .is_none()
+            );
             assert!(tracker.add_marker(&player, target, &row).is_none());
             drop(history);
             worker.shutdown().unwrap();
         }
     });
+}
+
+/// Two paused-frame writes have the same link but independent selections.
+/// Stage the first export before another window's append, then try to publish it.
+async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Target, old: &Row) {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("example.md");
+    let cancel = iris_base::rt::CancelToken::new();
+    let stale = Format::Markdown.stage(&file, "stale", &cancel).unwrap();
+    let row = access
+        .add_marker(player, target, old)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(
+        access
+            .finish_markers(player, target, old, cancel.clone(), Some(stale))
+            .unwrap()
+            .await,
+        Err(DbError::Conflict)
+    );
+    assert!(!file.exists());
+    let markers = row.decode(target, player).unwrap();
+    let [first, second] = markers.items() else {
+        panic!("lost a same-time annotation")
+    };
+    assert_ne!(first.id, second.id);
+    assert_eq!(markers.neighbor(&first.id, true), Some(second));
+    assert_eq!(markers.neighbor(&second.id, false), Some(first));
+    for (item, number) in [(first, 1), (second, 2)] {
+        assert_eq!(
+            markers.seek(target.media, &item.id),
+            Some(iris_app::Action::Seek(Duration::from_millis(7810)))
+        );
+        let single = row
+            .render(Format::Markdown, player, Some(&item.id), &[Duration::ZERO])
+            .unwrap();
+        assert!(single.contains(&format!("Marker {number}\n")));
+        assert_eq!(single.matches("#t=7810&media=").count(), 1);
+        assert!(!single.contains("## Chapters"));
+        let ff = row
+            .render(Format::Ffmetadata, player, Some(&item.id), &[])
+            .unwrap();
+        assert!(ff.contains(&format!("title=Marker {number}\n")));
+        assert_eq!(ff.matches("[CHAPTER]").count(), 1);
+    }
+    assert!(
+        row.render(Format::Markdown, player, Some("gone"), &[])
+            .is_none()
+    );
+    let chapters = [Duration::from_millis(2000)];
+    let all = row
+        .render(Format::Markdown, player, None, &chapters)
+        .unwrap();
+    assert_eq!(
+        all.matches(&format!("#t=7810&media={}", row.digest))
+            .count(),
+        2
+    );
+    assert!(all.contains(&format!("#t=2000&media={}", row.digest)));
+    assert!(!all.contains("markers.mkv"));
+    let ff = row
+        .render(Format::Ffmetadata, player, None, &chapters)
+        .unwrap();
+    assert!(ff.starts_with(&format!(";FFMETADATA1\nmedia={}\n", row.digest)));
+    assert_eq!(ff.matches("\nSTART=7810\n").count(), 2);
+    assert!(ff.contains("START=2000\nEND=7810\n"));
+
+    let retired = iris_base::rt::CancelToken::new();
+    let stage = Format::Markdown.stage(&file, &all, &retired).unwrap();
+    retired.cancel();
+    assert_eq!(
+        access
+            .finish_markers(player, target, &row, retired, Some(stage))
+            .unwrap()
+            .await,
+        Err(DbError::Stale)
+    );
+    assert!(!file.exists());
+    assert!(Format::Ffmetadata.stage(&file, &ff, &cancel).is_err());
+    let metadata = file.with_extension("ffmetadata");
+    let stage = Format::Ffmetadata.stage(&metadata, &ff, &cancel).unwrap();
+    std::fs::write(&metadata, "another writer").unwrap();
+    assert_eq!(
+        access
+            .finish_markers(player, target, &row, cancel.clone(), Some(stage))
+            .unwrap()
+            .await,
+        Err(DbError::Storage)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&metadata).unwrap(),
+        "another writer"
+    );
+    let destination = file.with_file_name("verified.ffmetadata");
+    let stage = Format::Ffmetadata
+        .stage(&destination, &ff, &cancel)
+        .unwrap();
+    access
+        .finish_markers(player, target, &row, cancel.clone(), Some(stage))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), ff);
+    let stage = Format::Markdown.stage(&file, &all, &cancel).unwrap();
+    access
+        .finish_markers(player, target, &row, cancel.clone(), Some(stage))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
+    assert!(Format::Markdown.stage(&file, "overwrite", &cancel).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
 }

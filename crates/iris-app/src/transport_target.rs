@@ -49,7 +49,6 @@ pub struct TransportTargets {
     sessions: Vec<Session>,
     target: Option<LoadId>,
     sequence: u64,
-    latest: u64,
 }
 
 impl TransportTargets {
@@ -136,6 +135,15 @@ impl TransportTargets {
         })
     }
 
+    // A request can already be in flight when the local key is captured.
+    // Invalidate it on every change of owner, even on an A -> B -> A return.
+    fn bind(&mut self, owner: Option<LoadId>) {
+        if self.target != owner {
+            self.target = owner;
+            self.sequence = self.sequence.saturating_add(1);
+        }
+    }
+
     fn fallback(&self) -> Option<LoadId> {
         self.sessions
             .iter()
@@ -147,7 +155,7 @@ impl TransportTargets {
     pub fn retire(&mut self, id: LoadId) {
         self.sessions.retain(|s| s.id != id);
         if self.target == Some(id) {
-            self.target = self.fallback();
+            self.bind(self.fallback());
         }
     }
 
@@ -192,12 +200,16 @@ impl TransportTargets {
             }
         }
         let mut returned = None;
-        if phase == Phase::Ended
-            || session
-                .transition
-                .as_ref()
-                .is_some_and(|t| t.applied && t.destination == phase)
-        {
+        let settled = session
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.applied && t.destination == phase);
+        if settled && phase == Phase::Playing {
+            // The interruption kept this queue's earlier order. Returning
+            // must not outrank a newer explicit command in another window.
+            rank = rank.max(session.rank);
+        }
+        if phase == Phase::Ended || settled {
             session.transition = None;
         }
         if let Some(pause) = &mut session.pause {
@@ -212,11 +224,18 @@ impl TransportTargets {
             }
         }
         session.rank = session.rank.max(rank);
-        if rank > 0 && rank >= self.latest && matches!(phase, Phase::Playing | Phase::Paused) {
-            self.latest = rank;
-            self.target = Some(id);
+        if rank > 0 && matches!(phase, Phase::Playing | Phase::Paused) {
+            // Compare against the live owner. A retired attachment's order
+            // must not prevent a resumed queue or its next item regaining
+            // control from a less recent fallback.
+            let current = self
+                .target
+                .and_then(|id| self.sessions.iter().find(|s| s.id == id));
+            if current.is_none_or(|s| s.rank <= rank) {
+                self.bind(Some(id));
+            }
         } else if self.target.is_none() || (self.target == Some(id) && phase == Phase::Ended) {
-            self.target = self.fallback();
+            self.bind(self.fallback());
         }
         returned
     }

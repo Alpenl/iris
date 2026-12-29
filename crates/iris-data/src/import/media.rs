@@ -3,6 +3,8 @@
 //! keeps its existing identity. Never open a path, URL or plugin from a row.
 mod frozen;
 
+pub use frozen::UnmatchedReason;
+
 use super::{
     ImportError::{self, Conflict, Expired, InvalidSource, SourceChanged, TargetChanged},
     Outcome, Status,
@@ -69,14 +71,24 @@ struct Item {
     kind: String,
 }
 
+struct SourceRow {
+    row: usize,
+    uri: String,
+    title: Option<String>,
+}
+
 // a0453e73 store/queue.rs. Preserve each occurrence. Import the ordered
 // document only, without inventing a selection or changing playback policy.
-fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<(String, Option<String>)>> {
+fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<SourceRow>> {
     if selection == Selection::Favorites {
         return Ok(frozen::favorites(bytes)
             .ok_or(InvalidSource)?
             .into_iter()
-            .map(|uri| (uri, None))
+            .map(|(row, uri)| SourceRow {
+                row,
+                uri,
+                title: None,
+            })
             .collect());
     }
     // A struct deserializer alone also accepts positional arrays. Both the
@@ -94,7 +106,8 @@ fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<(String, Option<String
     queue
         .items
         .into_iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             if !matches!(row.kind.as_str(), "video" | "photo" | "audio")
                 || row.uri.is_empty()
                 || row.uri.len() > 8192
@@ -104,18 +117,31 @@ fn rows(selection: Selection, bytes: &[u8]) -> Result<Vec<(String, Option<String
             {
                 return Err(InvalidSource);
             }
-            Ok((row.uri, (!row.title.is_empty()).then_some(row.title)))
+            Ok(SourceRow {
+                row: index + 1,
+                uri: row.uri,
+                title: (!row.title.is_empty()).then_some(row.title),
+            })
         })
         .collect()
 }
 
-#[derive(PartialEq, Eq)]
-struct Summary {
-    status: Status,
-    items: usize,
-    unmatched: usize,
-    offline: usize,
-    duplicates: usize,
+/// One-based line of records.tsv, or occurrence in the queue items array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unmatched {
+    pub row: usize,
+    pub reason: UnmatchedReason,
+}
+
+/// The report carries neither import authority nor private source strings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    pub status: Status,
+    pub source_bytes: u64,
+    pub items: usize,
+    pub unmatched: Vec<Unmatched>,
+    pub offline: usize,
+    pub duplicates: usize,
 }
 
 struct Write {
@@ -125,7 +151,7 @@ struct Write {
 }
 
 struct Plan {
-    summary: Summary,
+    summary: Report,
     writes: Vec<Write>,
 }
 
@@ -135,7 +161,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         IndexError::Database(err) => ImportError::from(err),
         _ => ImportError::Database(DbError::Corrupt),
     })?;
-    let wanted: HashSet<_> = rows.iter().map(|(uri, _)| uri.as_str()).collect();
+    let wanted: HashSet<_> = rows.iter().map(|row| row.uri.as_str()).collect();
     let mut indexed = HashMap::new();
     for entry in library.view().entries() {
         if let Location::Local(file) = &entry.location
@@ -149,21 +175,30 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
                 .or_insert(Some(entry));
         }
     }
-    let mut summary = Summary {
+    let mut summary = Report {
         status: Status::Conflict,
+        source_bytes: bytes.len() as u64,
         items: rows.len(),
         duplicates: rows.len() - wanted.len(),
-        unmatched: 0,
+        unmatched: Vec::new(),
         offline: 0,
     };
     drop(wanted);
     let mut tracks = Vec::new();
     let mut all_favorites = true;
     let mut binding = digest::Context::new(&SHA256);
-    for (uri, title) in rows {
-        let Some(Some(entry)) = indexed.get(&uri) else {
-            summary.unmatched += 1;
-            continue;
+    for SourceRow { row, uri, title } in rows {
+        let entry = match indexed.get(&uri) {
+            Some(Some(entry)) => entry,
+            other => {
+                let reason = if other.is_some() {
+                    UnmatchedReason::Ambiguous
+                } else {
+                    frozen::absent(&uri)
+                };
+                summary.unmatched.push(Unmatched { row, reason });
+                continue;
+            }
         };
         summary.offline += usize::from(!entry.available);
         all_favorites &= entry.favorite;
@@ -176,7 +211,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         summary,
         writes: Vec::new(),
     };
-    if plan.summary.unmatched != 0 {
+    if !plan.summary.unmatched.is_empty() {
         return Ok(plan);
     }
     let (collection, marker) = selection.destination();
@@ -252,16 +287,35 @@ pub struct Preview {
     session: u64,
     destination: FileStamp,
     revision: u64,
-    summary: Summary,
+    summary: Report,
 }
 
-pub fn preview(source: &Path, db: &Database<'_>, selection: Selection) -> Result<Preview> {
-    let destination = db.writable_stamp()?;
+fn read_report(
+    source: &Path,
+    db: &Database<'_>,
+    selection: Selection,
+) -> Result<(u64, Snapshot, Report)> {
     let revision = db.revision()?;
     let snapshot = selection.read(source, db)?;
     let summary = plan(db, selection, &snapshot.bytes)?.summary;
     snapshot.verify()?;
-    if db.writable_stamp()? != destination || db.revision()? != revision {
+    if db.revision()? != revision {
+        return Err(TargetChanged);
+    }
+    Ok((revision, snapshot, summary))
+}
+
+/// A read-only database is sufficient. A subsequent import requires a fresh
+/// preview in its own profile session, even if every item is now registered.
+pub fn inspect(source: &Path, db: &Database<'_>, selection: Selection) -> Result<Report> {
+    let (_, _, report) = read_report(source, db, selection)?;
+    Ok(report)
+}
+
+pub fn preview(source: &Path, db: &Database<'_>, selection: Selection) -> Result<Preview> {
+    let destination = db.writable_stamp()?;
+    let (revision, snapshot, summary) = read_report(source, db, selection)?;
+    if db.writable_stamp()? != destination {
         return Err(TargetChanged);
     }
     Ok(Preview {
@@ -281,7 +335,7 @@ impl Preview {
         &self.source.identity.root
     }
     pub fn source_bytes(&self) -> u64 {
-        self.source.file.len()
+        self.summary.source_bytes
     }
     pub fn transaction_id(&self) -> u64 {
         self.transaction
@@ -296,7 +350,10 @@ impl Preview {
         self.summary.offline
     }
     pub fn unmatched(&self) -> usize {
-        self.summary.unmatched
+        self.summary.unmatched.len()
+    }
+    pub fn report(&self) -> &Report {
+        &self.summary
     }
     pub fn duplicates(&self) -> usize {
         self.summary.duplicates

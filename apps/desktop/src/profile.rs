@@ -12,6 +12,8 @@ use iris_data::{
 use std::{io, path::PathBuf, thread::JoinHandle};
 
 #[cfg(test)]
+pub(crate) mod journal;
+#[cfg(test)]
 mod tests;
 
 const CAPACITY: usize = 16;

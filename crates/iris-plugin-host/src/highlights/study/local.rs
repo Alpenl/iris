@@ -146,6 +146,7 @@ fn journal_error(error: Error) -> ErrorCode {
         Error::Changed => ErrorCode::StaleHandle,
         Error::Denied => ErrorCode::Denied,
         Error::Budget => ErrorCode::QuotaExceeded,
+        Error::Pending => ErrorCode::Backpressure,
         _ => ErrorCode::IoError,
     }
 }
@@ -290,6 +291,29 @@ impl LocalTranscription {
 
     pub fn next_pts(&self) -> i64 {
         self.record.cursor()
+    }
+
+    /// A different window may have claimed this task since the last segment.
+    /// Re-read the authenticated profile row before an external publication.
+    pub fn verify_checkpoint(
+        &self,
+        host: &Host<'_>,
+        current: LocalPlan<'_>,
+        journal: &dyn Journal,
+    ) -> Result<(), ErrorCode> {
+        self.check(host, current)?;
+        let (revision, bytes) = journal
+            .load(current.resource.profile, current.job)
+            .map_err(journal_error)?
+            .ok_or(ErrorCode::StaleHandle)?;
+        if self.revision != Some(revision)
+            || bytes
+                != bounded_json::encode(&self.record, MESSAGE_LIMIT)
+                    .map_err(|_| ErrorCode::QuotaExceeded)?
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        Ok(())
     }
 
     fn check(&self, host: &Host<'_>, current: LocalPlan<'_>) -> Result<(), ErrorCode> {

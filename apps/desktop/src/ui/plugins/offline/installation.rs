@@ -25,6 +25,9 @@ use std::{
 #[path = "../jobs.rs"]
 mod jobs;
 #[cfg(test)]
+#[path = "../playback.rs"]
+mod playback;
+#[cfg(test)]
 mod tests;
 
 pub(super) const UNAVAILABLE: &str = "无法访问测试资料，请检查独立审批和离线测试包。";
@@ -156,6 +159,8 @@ enum ReviewKind {
     Desktop,
     #[cfg(test)]
     ModelExercise,
+    #[cfg(test)]
+    PlaybackExercise,
 }
 
 impl Source {
@@ -217,6 +222,8 @@ impl Source {
             ReviewKind::Desktop => supported(package.manifest()),
             #[cfg(test)]
             ReviewKind::ModelExercise => jobs::eligible(&approval, package.manifest()),
+            #[cfg(test)]
+            ReviewKind::PlaybackExercise => playback::eligible(&approval, package.manifest()),
         };
         if !eligible {
             return Err(InstallError::ReadOnly);

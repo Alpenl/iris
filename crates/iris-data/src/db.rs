@@ -304,7 +304,11 @@ impl<'p> Database<'p> {
         self.commit_checked(session, changes, || Ok(()))
     }
 
-    pub(crate) fn commit_checked(
+    /// Same session and compare-and-swap checks as [`Self::commit`].
+    /// Run a final, nonblocking authorization check inside the SQLite
+    /// transaction immediately before commit. Failure rolls back every
+    /// row and the revision counter. Do not re-enter the profile writer.
+    pub fn commit_checked(
         &mut self,
         session: u64,
         changes: &[Change<'_>],

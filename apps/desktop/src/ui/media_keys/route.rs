@@ -147,6 +147,93 @@ mod tests {
     }
 
     #[test]
+    fn document_selection_and_muted_preview_leave_native_pause_and_play_on_music() {
+        use iris_app::{LocalBatch, LocalInput, OpenIntent};
+        let mut targets = TransportTargets::default();
+        let mut route = Route::default();
+        let mut music = active(&mut targets);
+        let music_id = targets.target().unwrap();
+        let mut publication = route.update(&targets).unwrap();
+        let reading = LocalBatch::route([LocalInput::File("chapter.pdf".into())]);
+        assert_eq!(reading.items()[0].intent(), OpenIntent::Document);
+        assert_eq!(reading.start_row(), None);
+        let mut reader = Player::default();
+        assert!(reader.open_batch(&reading, 0).is_none());
+        assert_eq!(reader.phase(), Phase::Empty);
+        let mut preview = Player::default();
+        let preview_id = preview.open("preview.mp4".into()).unwrap().id();
+        targets.advance(None, preview_id);
+        assert!(preview.observe(
+            preview_id,
+            State {
+                muted: true,
+                ..State::default()
+            }
+        ));
+        targets.observe(preview_id, preview.phase(), &[]);
+        assert!(route.update(&targets).is_none());
+        for (key, paused) in [(Key::Pause, true), (Key::Play, false)] {
+            let request = event(key, publication);
+            assert!(route.accepts(request, &targets));
+            assert_eq!(targets.target(), Some(music_id));
+            let toggle = music.command(Action::Toggle).unwrap();
+            targets.submitted(toggle);
+            assert_eq!(route.update(&targets).unwrap().generation, 0);
+            assert!(music.observe(
+                music_id,
+                State {
+                    paused,
+                    ..State::default()
+                }
+            ));
+            targets.observe(music_id, music.phase(), &[Receipt::Applied(toggle)]);
+            publication = route.update(&targets).unwrap();
+            assert_eq!(publication.playing, Some(!paused));
+            assert!(!route.accepts(request, &targets));
+            assert_eq!(preview.phase(), Phase::Playing);
+            assert!(preview.state().muted);
+        }
+    }
+
+    #[test]
+    fn automatic_return_republishes_for_music_and_rejects_the_fallbacks_queued_pause() {
+        let mut targets = TransportTargets::default();
+        let mut route = Route::default();
+        let _peer = active(&mut targets);
+        let peer = targets.target().unwrap();
+        let music = active(&mut targets);
+        let initial = route.update(&targets).unwrap();
+        let pause = music.command(Action::Toggle).unwrap();
+        assert!(targets.interrupt(pause));
+        assert_eq!(route.update(&targets).unwrap().generation, 0);
+        targets.observe(pause.id(), Phase::Paused, &[Receipt::Applied(pause)]);
+        assert_eq!(route.update(&targets).unwrap().generation, 0);
+        let _sample = active(&mut targets);
+        let clip = route.update(&targets).unwrap();
+        assert!(route.accepts(event(Key::Pause, clip), &targets));
+        targets.retire(targets.target().unwrap());
+        let fallback = route.update(&targets).unwrap();
+        assert_eq!(targets.target(), Some(peer));
+        let delayed = event(Key::Pause, fallback);
+        assert!(route.accepts(delayed, &targets));
+
+        assert!(targets.resume(pause));
+        let restore = music.command(Action::Toggle).unwrap();
+        targets.resuming(restore);
+        targets.observe(pause.id(), Phase::Paused, &[Receipt::Applied(restore)]);
+        assert!(route.update(&targets).is_none());
+        targets.observe(pause.id(), Phase::Playing, &[]);
+        assert!(!route.accepts(delayed, &targets));
+        let restored = route.update(&targets).unwrap();
+        assert_eq!(targets.playing_target(), Some(pause.id()));
+        assert!(route.accepts(event(Key::Pause, restored), &targets));
+        assert!(!route.accepts(event(Key::Play, restored), &targets));
+        for stale in [initial, clip, fallback] {
+            assert!(!route.accepts(event(Key::Pause, stale), &targets));
+        }
+    }
+
+    #[test]
     fn fallback_preserves_music_without_retargeting_commands_for_closed_windows() {
         let mut targets = TransportTargets::default();
         let mut route = Route::default();

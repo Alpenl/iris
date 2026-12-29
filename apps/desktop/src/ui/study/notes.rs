@@ -1,6 +1,7 @@
 //! Native, profile-owned notes remain available with every extension disabled.
 //! Only the current preview is rendered. No document is sent to a plugin.
 mod actions;
+mod export;
 mod lines;
 mod render;
 mod source;
@@ -12,9 +13,10 @@ use super::{
     WeakFocusHandle, Window, foreground,
 };
 use crate::ui::kit::Appearance;
+use export::{Destination, destination};
 use gpui::{AppContext, ScrollHandle};
 use source::{Edit, History, Key, Reply, Request, Selection};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -52,6 +54,7 @@ enum Page {
     Edit(Edit),
     Picking(Selection),
     Confirm(Selection),
+    Issues,
 }
 
 pub(super) struct Notes {
@@ -72,6 +75,7 @@ pub(super) struct Notes {
     conflict: bool,
     pending: Option<CancelToken>,
     destination: Option<Destination>,
+    issues: String,
     media: Option<super::Target>,
 }
 
@@ -117,7 +121,7 @@ impl Notes {
             Page::Edit(_) => vec![Back, Save, Copy],
             Page::Lines(_) => vec![Back, PreviousLine, NextLine, Change],
             Page::Confirm(_) => vec![Back, Confirm],
-            Page::Picking(_) => vec![Back],
+            Page::Picking(_) | Page::Issues => vec![Back],
             Page::Browse => {
                 let mut actions = vec![Close, History, Search, New];
                 if self.media.is_some() {
@@ -151,7 +155,10 @@ impl Notes {
         let focus = if self.field() {
             self.field.read(cx).focus.clone()
         } else if self.preview()
-            && matches!(self.page, Page::Browse | Page::Interrupted | Page::Lines(_))
+            && matches!(
+                self.page,
+                Page::Browse | Page::Interrupted | Page::Issues | Page::Lines(_)
+            )
         {
             self.document.clone()
         } else {
@@ -315,17 +322,16 @@ impl Notes {
                     )
                 }
             }
-            Ok(Reply::Exported(0)) => a.label(
+            Ok(Reply::Exported(issues)) if issues.is_empty() => a.label(
                 "已导出原文、便携版和附件。",
                 "Exported original, portable Markdown and attachments.",
             ),
-            Ok(Reply::Exported(n)) => {
-                self.page = Page::Browse;
-                let message = if a.english() {
-                    format!("Exported with {n} missing or damaged attachments. See note.json.")
-                } else {
-                    format!("已导出，{n} 个附件缺失或损坏。请在 note.json 中核对引用。")
-                };
+            Ok(Reply::Exported(issues)) => {
+                let (message, list) = export::report(&issues, a.english());
+                self.issues = list;
+                self.page = Page::Issues;
+                self.document = cx.focus_handle();
+                self.scroll = ScrollHandle::new();
                 self.show(message, window, cx);
                 return;
             }
@@ -335,7 +341,7 @@ impl Notes {
                     self.page = Page::Browse;
                 }
                 let error = match e {
-                    DbError::Stale | DbError::Conflict if exporting => a.label("笔记已改变或目标已存在。请刷新历史并另选新文件。","The note changed or the destination exists. Refresh History and choose a new file."),
+                    DbError::Stale | DbError::Conflict | DbError::Invalid if exporting => export::failure(a, e),
                     DbError::Conflict if self.conflict => a.label(
                         "作品已有更新或草稿。可将打开时的修订和本次编辑另存为副本，原作和已有草稿都会保留。",
                         "The note changed or has a draft. Save the version you opened with your edits as a copy to keep the original and existing drafts.",
@@ -467,6 +473,7 @@ impl Desktop {
             conflict: false,
             pending: None,
             destination: None,
+            issues: String::new(),
             media: self.current_progress(),
         });
     }
@@ -550,9 +557,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
         let Some(d) = self.study.notes.as_mut() else {
             return;
         };
+        let owner = d.owner;
         let token = CancelToken::new();
         d.page = Page::Picking(selected);
         d.pending = Some(token.clone());
@@ -565,12 +576,12 @@ impl Desktop {
         let picked = cx.prompt_for_new_path(Path::new(""), Some("Iris-note.zip"));
         cx.spawn_in(window, async move |weak,cx| {
             let output = match picked.await {
-                Ok(Ok(Some(path))) if !token.is_cancelled() => cx
-                    .background_executor()
-                    .spawn(async move { destination(path) })
-                    .await.map(Some),
+                Ok(Ok(Some(path))) if !token.is_cancelled() => {
+                    let target = cx.background_executor().spawn(async move { destination(path) }).await;
+                    export::review(profile, owner, token.clone(), selected, target).await.map(Some)
+                }
                 Ok(Ok(None)) => Ok(None),
-                _ => Err(()),
+                _ => Err(DbError::Invalid),
             };
             let _ = weak.update_in(cx, |view,window,cx| {
                 let Some(d) = view.notes_pending(&token) else { return };
@@ -588,39 +599,10 @@ impl Desktop {
                         )
                     }
                     Ok(None) => a.label("已取消导出。","Export cancelled."),
-                    Err(()) => a.label("请选择尚不存在的本地 .zip 文件。","Choose a new local .zip file."),
+                    Err(error) => export::failure(a, error),
                 };
                 d.show(status,window,cx);
             });
         }).detach();
     }
-}
-
-struct Destination {
-    path: PathBuf,
-    anchor: iris_base::fs_util::new_file::NewFile,
-}
-
-fn destination(path: PathBuf) -> Result<Destination, ()> {
-    let parent = path.parent().ok_or(())?;
-    let name = path.file_name().ok_or(())?;
-    if !path.is_absolute()
-        || path.as_os_str() != parent.join(name).as_os_str()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        || path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(());
-    }
-    let path = crate::startup::resolve_local(parent).ok_or(())?.join(name);
-    if path.to_str().is_none_or(|s| {
-        iris_base::text::has_control_or_bidi(s) || s.contains(['\u{2028}', '\u{2029}'])
-    }) {
-        return Err(());
-    }
-    let anchor = iris_base::fs_util::new_file::NewFile::selected(&path).map_err(|_| ())?;
-    Ok(Destination { path, anchor })
 }

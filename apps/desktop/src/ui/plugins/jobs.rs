@@ -30,6 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "jobs/restart.rs"]
+mod restart;
+
 const PAIR: [&str; 2] = ["sample.model-a", "sample.model-b"];
 const LICENSE: &str = "CC0-1.0";
 const MODEL: &[u8] = b"[-100,1,0]";
@@ -61,7 +64,8 @@ fn expected_consumer(manifest: &Manifest) -> bool {
         })
 }
 
-async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
+fn fixture_input(id: &str) -> PathBuf {
+    assert!(PAIR.contains(&id));
     let selected = PathBuf::from(
         std::env::var_os("IRIS_JOBS_FIXTURE_DIR").expect("run install_jobs_pair first"),
     );
@@ -79,16 +83,21 @@ async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
             0o700
         );
     }
+    let input = folder.join(id);
+    for dir in [&input, &input.join("trust"), &input.join("release")] {
+        checked_directory(dir).unwrap();
+    }
+    input
+}
+
+async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
     let profile = (client.profile_id(), client.session_id());
     let trust = LocalTrust::default();
     for dir in ["trust", "release"] {
         fs::create_dir(root.join(dir)).unwrap();
     }
     for id in PAIR {
-        let input = folder.join(id);
-        for dir in [&input, &input.join("trust"), &input.join("release")] {
-            checked_directory(dir).unwrap();
-        }
+        let input = fixture_input(id);
         let archive = format!("release/{id}-v0.0.1.irisplugin");
         for (name, limit) in [
             ("trust/approval.json", APPROVAL_LIMIT),
@@ -130,6 +139,11 @@ async fn installed(root: &Path, client: &ProfileClient) -> PluginCenter {
             .unwrap()
             .unwrap();
     }
+    scan(client, trust).await
+}
+
+async fn scan(client: &ProfileClient, trust: LocalTrust) -> PluginCenter {
+    let profile = (client.profile_id(), client.session_id());
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
     let request = center.scan_request(profile).unwrap();
     let request = client

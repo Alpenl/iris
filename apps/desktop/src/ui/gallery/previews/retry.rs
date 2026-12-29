@@ -110,6 +110,18 @@ impl Desktop {
         let failure = self.gallery.selected_failure()?;
         let ticket = failure.clone();
         let hint = match failure.error {
+            Error::ImageProfile if self.gallery.source.is_some() => a.label(
+                "无法读取图片的 ICC 色彩配置。更换文件后请重新扫描目录。",
+                "Cannot read the ICC color profile. Rescan the folder after replacing the file.",
+            ),
+            Error::ImageLimit if self.gallery.source.is_some() => a.label(
+                "图片超过预览上限。更换文件后请重新扫描目录。",
+                "Image exceeds the preview limit. Rescan the folder after replacing the file.",
+            ),
+            _ if self.gallery.source.is_some() => a.label(
+                "按 R 重试原文件。如文件已更改，请重新扫描目录。",
+                "Press R to retry the original file. Rescan the folder if it changed.",
+            ),
             Error::ImageProfile => a.label(
                 "无法读取图片的 ICC 色彩配置。更换文件后按 R 重试。",
                 "Cannot read the embedded ICC color profile. Replace the file and press R to retry.",

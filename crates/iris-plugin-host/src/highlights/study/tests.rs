@@ -409,9 +409,15 @@ fn a_restored_task_fences_a_suspended_writer_before_the_next_segment() {
         let input = plan();
         let event = invoke(host, input.access());
         let mut old = LocalTranscription::create(host, event, input, journal).unwrap();
+        old.verify_checkpoint(host, input, journal).unwrap();
         let late = process(&mut old, host, input, 0);
         let event = invoke(host, input.access());
         let mut restored = LocalTranscription::resume(host, event, input, journal).unwrap();
+        assert_eq!(
+            old.verify_checkpoint(host, input, journal),
+            Err(ErrorCode::StaleHandle)
+        );
+        restored.verify_checkpoint(host, input, journal).unwrap();
         let saved = journal.entry.clone();
         assert_eq!(
             old.confirm(host, input, late, journal),

@@ -96,7 +96,7 @@ impl Desktop {
                 Ok(scan) => {
                     let worker = client.clone();
                     cx.background_executor()
-                        .spawn(async move { scan.publish(&worker).await })
+                        .spawn(async move { scan.publish_gallery(&worker).await })
                         .await
                 }
                 Err(error) => Err(error),
@@ -107,13 +107,13 @@ impl Desktop {
                 }
                 view.inputs.library_scan = None;
                 match outcome {
-                    Ok((batch, keys)) => {
-                        view.message = Some(if batch.items().len() == 1 {
+                    Ok(imported) => {
+                        view.message = Some(if imported.batch.items().len() == 1 {
                             "已更新资料库，此文件夹中没有可播放的媒体"
                         } else {
                             "已更新资料库，可从图库选择媒体"
                         });
-                        view.accept_library(batch, keys, window, cx);
+                        view.accept_library(imported, window, cx);
                     }
                     Err(message) => view.message = Some(message),
                 }

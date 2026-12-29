@@ -134,6 +134,7 @@ fn independent_bookmark_edits_merge_but_label_conflicts_require_a_choice() {
             Some(id(5))
         })
         .unwrap();
+    assert_eq!(a.pending_count(now), Some(1));
 }
 
 #[test]
@@ -167,6 +168,7 @@ fn concurrent_bookmark_locators_are_kept_as_whole_handles() {
             Some(id(5))
         })
         .unwrap();
+    assert_eq!(a.pending_count(now), Some(0));
 }
 
 fn playlist(name: &str, order: &[(u64, &str)]) -> Playlist {
@@ -309,4 +311,5 @@ fn repeated_media_survive_renames_and_delete_edit_never_drops_an_occurrence() {
             Some(id(5))
         })
         .unwrap();
+    assert_eq!(a.pending_count(now), Some(1));
 }

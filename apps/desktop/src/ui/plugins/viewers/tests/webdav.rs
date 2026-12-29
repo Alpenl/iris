@@ -1,6 +1,8 @@
-//! Runs inside the existing ignored SDK installation exercise, after the
+//! Runs inside the ignored viewer installation exercises, after the
 //! detached signature, package digest and disabled-by-default state pass.
 //! No synthetic runner, extra trust root or ambient source grant.
+pub(super) mod leaf;
+
 use super::*;
 use crate::ui::{
     plugins::catalog::Lease,

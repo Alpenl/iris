@@ -1,3 +1,6 @@
+mod devices;
+mod reconnect;
+
 use super::*;
 use crate::account::sync::{
     Category, Coverage, Decision, Key, LocalRow, Preview, PreviewError, Record, RemoteRow,
@@ -34,6 +37,14 @@ fn progress(session: u64, millis: u64) -> Record {
             session: id(session),
             millis,
         }),
+    }
+}
+
+fn edit(record: Record, change: u64) -> LocalRow {
+    LocalRow {
+        record,
+        base: None,
+        change: Some(id(change)),
     }
 }
 

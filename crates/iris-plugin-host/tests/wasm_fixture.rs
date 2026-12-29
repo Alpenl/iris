@@ -2,6 +2,9 @@
 //! on an explicit --ignored run with IRIS_WASM_FIXTURE_DIR set to a fresh,
 //! private child of the process temporary directory. Keep trust/ separate
 //! from release/ when copying both to the initialized development profile.
+#[path = "wasm/playback/fixture.rs"]
+mod playback;
+
 use iris_api::v2::{Capability, HostCommand, pack};
 use iris_base::{
     fs_util::{is_symlink_or_reparse, new_file::NewFile},
@@ -248,6 +251,27 @@ fn install_culling_fixture() {
 #[test]
 #[ignore = "requires the SDK viewer package, expected digest and an empty private temporary directory"]
 fn install_viewer_fixture() {
+    install_viewer(
+        "example.viewer",
+        include_bytes!("../../iris-plugin-sdk/examples/viewer/plugin.json"),
+    );
+}
+
+#[test]
+#[ignore = "requires the controlled Leaf package, expected digest and an empty private temporary directory"]
+fn install_leaf_viewer_fixture() {
+    install_viewer(
+        "studio.leaf",
+        br#"{
+            "id": "studio.leaf", "name": "Leaf cards", "version": "0.0.1",
+            "api_version": "0.0.10", "protocol": 2, "abi": 2, "entry": "plugin.wasm",
+            "permissions": ["read_selected_resource"],
+            "viewer": {"experiment": 1, "magic_hex": "4c454146310a"}
+        }"#,
+    );
+}
+
+fn install_viewer(id: &str, expected_manifest: &[u8]) {
     let input = PathBuf::from(
         env::var_os("IRIS_VIEWER_FIXTURE_PACKAGE").expect("set IRIS_VIEWER_FIXTURE_PACKAGE"),
     );
@@ -257,17 +281,14 @@ fn install_viewer_fixture() {
     let (bytes, stamp) =
         iris_base::fs_util::read_stamped_file_bounded(&input, iris_api::PACKAGE_LIMIT)
             .unwrap()
-            .expect("existing SDK example");
+            .expect("existing viewer fixture");
     assert_eq!(
         hex_encode(digest(&SHA256, &bytes).as_ref()),
         expected.to_ascii_lowercase()
     );
     let manifest = inspect_archive(&bytes).unwrap();
-    let example = iris_plugin_host::manifest::parse_manifest(include_bytes!(
-        "../../iris-plugin-sdk/examples/viewer/plugin.json"
-    ))
-    .unwrap();
-    assert_eq!(manifest.id, "example.viewer");
+    let example = iris_plugin_host::manifest::parse_manifest(expected_manifest).unwrap();
+    assert_eq!(manifest.id, id);
     assert_eq!(manifest.version, VERSION);
     assert_eq!(manifest.permissions, [Capability::ReadSelectedResource]);
     assert!(manifest.commands.is_empty() && manifest.dependencies.is_empty());

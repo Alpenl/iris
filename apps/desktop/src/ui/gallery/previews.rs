@@ -16,10 +16,12 @@ use std::{
 };
 
 mod cache;
+mod grant;
 mod queue;
 mod retry;
 
 use cache::Cache;
+use grant::Grant;
 use retry::Retry;
 
 const PHOTO: &[u8] = include_bytes!("../../../../../Resources/Icons/photo.svg");
@@ -41,7 +43,7 @@ impl Drop for Slot {
 
 type Loaded = Result<Option<Thumbnail>, Error>;
 
-async fn read(job: Job, path: PathBuf, known: Option<FileStamp>) -> Loaded {
+async fn read(job: Job, path: PathBuf, grant: Grant, known: Option<FileStamp>) -> Loaded {
     if job.stop.is_cancelled() {
         return Err(Error::Closed);
     }
@@ -53,7 +55,7 @@ async fn read(job: Job, path: PathBuf, known: Option<FileStamp>) -> Loaded {
     if !valid() {
         return Err(Error::Open);
     }
-    let result = thumbnail::load(&path, known, &job.stop)?;
+    let result = grant.load(&path, known, &job.stop)?;
     if valid() {
         Ok(result)
     } else {
@@ -248,7 +250,8 @@ impl Desktop {
             return;
         }
         while let Some(job) = self.gallery.previews.queue.claim() {
-            let Some(path) = self
+            let stamps = self.gallery.source.map(|_| &self.gallery.source_stamps);
+            let Some((path, grant)) = self
                 .inputs
                 .gallery_batch()
                 .items()
@@ -256,6 +259,7 @@ impl Desktop {
                 .filter(|item| item.intent().can_play())
                 .and_then(|item| item.path())
                 .map(PathBuf::from)
+                .zip(Grant::for_slot(stamps, job.row.slot))
             else {
                 if self
                     .gallery
@@ -275,7 +279,7 @@ impl Desktop {
                 .map(|tile| tile.revision);
             let worker = cx
                 .background_executor()
-                .spawn(read(job.clone(), path, known));
+                .spawn(read(job.clone(), path, grant, known));
             cx.spawn_in(window, async move |weak, cx| {
                 let result = worker.await;
                 let _ = weak.update_in(cx, |view, window, cx| {

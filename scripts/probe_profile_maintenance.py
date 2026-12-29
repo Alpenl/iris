@@ -256,9 +256,12 @@ class Maintenance(restart.Player):
         return ["--profile-dir", parent or self.parent, OPTIONS[action], folder or source,
                 *([stem] if action == "import-note" else [])]
 
-    def deny(self, action, reason, **paths):
+    def deny(self, action, reason, *, explain=False, **paths):
         before = snapshot(self.case)
-        result = subprocess.run([self.binary, *self.args(action, **paths)], cwd=self.root, env=self.env,
+        args = self.args(action, **paths)
+        if explain:
+            args.append("--explain")
+        result = subprocess.run([self.binary, *args], cwd=self.root, env=self.env,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
         rejected(result.returncode, result.stdout, result.stderr, reason)
         require(before == snapshot(self.case), "failed preflight changed data")
@@ -454,6 +457,23 @@ class Maintenance(restart.Player):
         check_originals(profile / "works", {body: UNMATCHED})
         require(snapshot(self.profile) == original, "second import wrote the first profile")
 
+    def explain_media(self, action, folder, content, rows, duplicates=0):
+        # This synthetic library contains no media. All selected items must
+        # be reported separately, including repeated occurrences, in order.
+        before = snapshot(self.case)
+        args = self.args(action, folder=folder)
+        result = subprocess.run([self.binary, *args, "--explain"], cwd=self.root, env=self.env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        count = len(rows)
+        status = "conflict" if count else "already-matches"
+        expected = (f"iris-next: inspection action={action} status={status} source_bytes={len(content)} "
+                    f"items={count} unmatched={count} offline=0 duplicates={duplicates}\n")
+        for number, reason, step in rows:
+            expected += f"iris-next: unmatched row={number} reason={reason} next={step}\n"
+        require(result.returncode == 0 and not result.stderr and result.stdout == expected.encode(),
+                "media inspection did not return the exact private, non-authorizing report")
+        require(before == snapshot(self.case), "inspection changed data")
+
     def media_imports(self):
         # This profile contains works but no library registration. A frozen
         # URI cannot confer access or create a match, even for a local path.
@@ -470,15 +490,29 @@ class Maintenance(restart.Player):
             args = self.args(action, folder=folder)
             path = folder / sample.name
             self.deny(action, "unmatched", folder=folder)
+            local = ("not-indexed", "gallery-add-folder")
+            if action == "import-favorites":
+                self.explain_media(action, folder, sample.selected, [(1, *local)])
+                # Source line numbers must include filtered-out rows.
+                skipped = b"file:///not-selected.mkv".hex().encode() + b"\t0\t0.000\t0.000\n"
+                remote = b"https://example.invalid/private".hex().encode() + b"\t1\t0.000\t0.000\n"
+                data = skipped + sample.selected + remote
+                path.write_bytes(data)
+                self.explain_media(action, folder, data, [(2, *local), (3, "non-local", "keep-original")])
+            else:
+                self.explain_media(action, folder, sample.selected, [(1, *local), (2, *local)], duplicates=1)
             with restart.writer_lock(path.with_suffix(".lock")):
                 self.deny(action, "busy", folder=folder)
+                self.deny(action, "busy", explain=True, folder=folder)
             for content in sample.invalid:
                 path.write_bytes(content)
                 self.deny(action, "legacy", folder=folder)
+                self.deny(action, "legacy", explain=True, folder=folder)
 
             # Zero favorites and an empty queue are valid, independent
             # selections. Recheck the actual file even for a no-op.
             path.write_bytes(sample.empty)
+            self.explain_media(action, folder, sample.empty, [])
             fields = dict(status="already-matches", items=0, source_bytes=len(sample.empty),
                           offline=0, duplicates=0, unmatched=0)
             review(self, args, action, fields, decision="cancel")
@@ -495,6 +529,7 @@ class Maintenance(restart.Player):
         create(folder / ".iris-portable-import")
         for sample in samples:
             self.deny(sample.action, "unfinished", folder=folder)
+            self.deny(sample.action, "unfinished", explain=True, folder=folder)
         require(snapshot(self.profile) == before, "unresolved or empty media changed the library")
 
     def backup_and_recover(self, identity):

@@ -3,6 +3,8 @@
 mod sample;
 #[cfg(feature = "devtools")]
 mod webdav;
+#[cfg(feature = "devtools")]
+pub(in crate::ui::plugins) use webdav::leaf::exercise as exercise_leaf;
 
 use super::*;
 use iris_app::resources::{ReadError, ResourceId};

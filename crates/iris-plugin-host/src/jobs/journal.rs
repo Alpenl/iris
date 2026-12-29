@@ -13,6 +13,9 @@ use iris_base::bounded_json;
 use iris_core::resource::ResourceId;
 use serde::{Deserialize, Serialize};
 
+mod local;
+pub use local::LocalCheckpoint;
+
 /// Adapter to the current normal profile's SQLite writer. The key is the
 /// stable job id within that profile. None means insert only. Successful
 /// revisions strictly increase and cannot be reused after deletion.
@@ -36,6 +39,11 @@ pub enum Persistence<'a> {
     Resume {
         journal: &'a mut dyn Journal,
         recipient: Option<u64>,
+    },
+    /// An explicit choice of the particular local progress shown to the user.
+    ResumeLocal {
+        journal: &'a mut dyn Journal,
+        checkpoint: LocalCheckpoint,
     },
 }
 
@@ -67,6 +75,9 @@ struct Definition {
     license: String,
     weights: [u64; 6],
     weights_sha256: [u8; 32],
+    // Only an explicit null identifies a local result. Missing data must
+    // never convert an outbound checkpoint into a local one.
+    #[serde(deserialize_with = "Option::deserialize")]
     recipient: Option<u64>,
 }
 
@@ -74,6 +85,8 @@ struct Definition {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 enum Status {
     Running,
+    Paused,
+    Cancelled,
     Closed(DeliveryOutcome),
 }
 
@@ -98,10 +111,14 @@ impl Record {
         persistence: Persistence<'_>,
     ) -> Result<Self, Error> {
         let model = &selection.model.approval;
-        let (journal, recipient, resume) = match persistence {
-            Persistence::Temporary => (None, None, false),
-            Persistence::Create { journal, recipient } => (Some(journal), recipient, false),
-            Persistence::Resume { journal, recipient } => (Some(journal), recipient, true),
+        let (journal, recipient, resume, requested) = match persistence {
+            Persistence::Temporary => (None, None, false, None),
+            Persistence::Create { journal, recipient } => (Some(journal), recipient, false, None),
+            Persistence::Resume { journal, recipient } => (Some(journal), recipient, true, None),
+            Persistence::ResumeLocal {
+                journal,
+                checkpoint,
+            } => (Some(journal), None, true, Some(checkpoint)),
         };
         if journal.is_some()
             && (model.visibility == Visibility::Private
@@ -144,9 +161,17 @@ impl Record {
                 }
                 match previous.status {
                     Status::Closed(DeliveryOutcome::Unknown) => return Err(Error::Unknown),
-                    Status::Closed(_) => return Err(Error::Closed),
-                    Status::Running => record = previous,
+                    Status::Closed(_) | Status::Cancelled => return Err(Error::Closed),
+                    Status::Paused if requested.is_none() => return Err(Error::Denied),
+                    Status::Running | Status::Paused => {}
                 }
+                if let Some(checkpoint) = requested
+                    && previous.local_checkpoint()? != checkpoint
+                {
+                    return Err(Error::Changed);
+                }
+                record = previous;
+                record.status = Status::Running;
             }
             // Fence older instances, including a suspended transport preview.
             record.save(journal)?;
@@ -159,11 +184,24 @@ impl Record {
         let mut record: Self =
             bounded_json::decode_exact(&bytes, MESSAGE_LIMIT).map_err(|_| Error::Journal)?;
         if revision == 0
+            || profile == 0
+            || id == 0
             || record.definition.input[0] != profile
+            || record.definition.weights[0] != profile
+            || record.definition.input_bytes == 0
+            || !record
+                .definition
+                .input_bytes
+                .is_multiple_of(linear::FRAME_BYTES)
+            || record.definition.input_bytes
+                > (super::MEDIA_AUDIO_MAX_MS * super::MEDIA_AUDIO_SAMPLE_RATE / 1000 * 2) as usize
+            || record.definition.recipient == Some(0)
             || record.id() != id
             || record.counts.positive > record.counts.frames
             || record.counts.frames > record.definition.input_bytes / linear::FRAME_BYTES
-            || (record.status != Status::Running
+            || (matches!(record.status, Status::Cancelled | Status::Paused)
+                && record.definition.recipient.is_some())
+            || (matches!(record.status, Status::Closed(_))
                 && record.counts.frames != record.definition.input_bytes / linear::FRAME_BYTES)
         {
             return Err(Error::Journal);

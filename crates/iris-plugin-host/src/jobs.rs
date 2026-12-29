@@ -22,7 +22,7 @@ use iris_base::{bounded_json, rt::CancelToken};
 use iris_core::ProfileMode;
 pub use iris_core::resource::{ReadPurpose, ReadScope, ResourceId};
 use journal::Record;
-pub use journal::{Dispatch, Journal, Persistence, Review};
+pub use journal::{Dispatch, Journal, LocalCheckpoint, Persistence, Review};
 use model::Selection;
 pub use model::{Approval, PCM_LINEAR};
 use ring::digest::{SHA256, digest};

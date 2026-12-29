@@ -6,8 +6,8 @@ mod profile;
 pub(crate) mod safe;
 pub(crate) mod update;
 pub(crate) use launch::{Launch, Mode};
-pub(crate) use local::resolve as resolve_local;
 pub use local::{Selection, check_inputs, recheck_media};
+pub(crate) use local::{is_local as is_local_path, resolve as resolve_local};
 #[cfg(feature = "devtools")]
 pub(crate) use profile::Operation;
 pub(crate) use profile::{Action as ProfileAction, parse as parse_with_profile};

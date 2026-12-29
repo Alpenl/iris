@@ -9,6 +9,8 @@ mod panel;
 mod playback;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transcription;
 mod work;
 
 use super::{

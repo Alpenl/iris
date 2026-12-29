@@ -104,6 +104,31 @@ fn verify_bookmark(command: &str) {
             Err(ErrorCode::StaleHandle)
         );
     }
+    // Close while a callback is in flight, with no prior explicit revoke.
+    // Reopening the same registration at the same scope cannot adopt it.
+    let closing = session.bind(&index, access).unwrap();
+    let pending = session
+        .begin(&index, &closing, VIEW, access, later())
+        .unwrap();
+    session.disable();
+    assert!(pending.cancel_token().is_cancelled());
+    assert!(pending.worker().is_cancelled());
+    assert_eq!(
+        session.execute(&index, &pending, VIEW, access, &mut add),
+        Err(ErrorCode::Denied)
+    );
+    session = Session::enabled(registration, VIEW);
+    session
+        .grant(&index, Requester::User, access, later())
+        .unwrap();
+    assert!(matches!(
+        session.begin(&index, &closing, VIEW, access, later()),
+        Err(ErrorCode::StaleHandle)
+    ));
+    assert_eq!(
+        session.execute(&index, &pending, VIEW, access, &mut add),
+        Err(ErrorCode::StaleHandle)
+    );
     let fresh = session.bind(&index, access).unwrap();
     let reply = session
         .begin(&index, &fresh, VIEW, access, later())

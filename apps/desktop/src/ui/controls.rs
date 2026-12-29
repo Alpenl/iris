@@ -508,6 +508,10 @@ impl Desktop {
                 self.study_key(key, window, cx);
                 return;
             }
+            if self.marker_panel_open() {
+                self.marker_panel_key(key, window, cx);
+                return;
+            }
             if self.details.is_open() {
                 self.details_key(key, window, cx);
                 return;
@@ -1013,6 +1017,9 @@ impl Render for Desktop {
             .when_some(self.subtitle_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.culling_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.study_panel(cx), |v, panel| v.child(panel))
+            .when_some(self.marker_panel_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
             .when_some(self.details_overlay(cx), |v, overlay| v.child(overlay))
             .when_some(self.sources_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.document_overlay(window, cx), |v, panel| v.child(panel))

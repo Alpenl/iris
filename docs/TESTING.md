@@ -110,7 +110,7 @@ python3 -B scripts/probe_native_window.py --bin "${CARGO_TARGET_DIR:-target}/deb
 
 - [定位与时间轴](ACCEPTANCE.md#m1-1b)使用带已知帧时间的样本。暂停后悬停、反向拖动，核对画面和系统进度未变。命中区内松手只定位一次，移出后松手、按 `Escape`、失焦或换片后松手均不定位。用键盘和系统滑块抵达同一目标。窄窗、全屏和精细时间轴按 [M2-2a](ACCEPTANCE.md#m2-2a) 补验。
 - [倍速与区间](ACCEPTANCE.md#m1-1c)先测 0.25×、4× 和越界输入。改为 1.5× 并开启两项临时加速，短按 `→` 只前进 5 秒，长按 `→` 或按住 `D` 后松手应恢复 1.5×。再分别失焦、打开弹层、换片和主动改速，核对临时加速未残留，松手不覆盖新速度。定位至不同章节后设 A、B，清除后回到原结束策略。用有声双轨样本实测保调、选轨、静音、增益上限和同步偏移。[输出切换与设备移除](ACCEPTANCE.md#m1-1d)需另用实机，不能用静音样本或空输出代替。
-- [M2-2i](ACCEPTANCE.md#m2-2i) 除组前置外还需 M2-2a、M2-2h，核对键盘与读屏进入反馈、返回和焦点。[M4-2b](ACCEPTANCE.md#m4-2b) 另需 M2-2i。断网且无账号时，用合成草稿核对预览、取消、返回修改、超限与疑似敏感内容拒绝。导出至空目录，逐字节比对预览的 UTF-8 文本，再导出另一份至原目录须保留首份。文字导出未覆盖附件、重启恢复及联网后不补送。文字与附件服务分别按 M4-2e 和 M4-2f 独立启用。
+- [M2-2i](ACCEPTANCE.md#m2-2i) 除组前置外还需 M2-2a、M2-2h，核对键盘与读屏进入反馈、返回和焦点。[M4-2b](ACCEPTANCE.md#m4-2b) 另需 M2-2i。断网且无账号时，用合成草稿核对预览、取消、返回修改、超限与疑似敏感内容拒绝。导出至空目录，逐字节比对预览的 UTF-8 文本，再导出另一份至原目录须保留首份。附件和重启另按[导出复验](#windows-实窗与导出)检查，联网后不补送仍需独立取证。文字与附件服务分别按 M4-2e 和 M4-2f 独立启用。
 
 **资料、宿主和作者工具**
 
@@ -133,19 +133,21 @@ cargo test --locked -p iris --bin iris
 cargo build --locked -p iris --features devtools --example plugin_ui_probe
 python3 -B scripts/probe_plugin_ui.py --bin "${CARGO_TARGET_DIR:-target}/debug/examples/plugin_ui_probe"
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_plugin_ui_probe.py
+cargo test --locked -p iris-plugin-host --test session delayed_bookmark_never_uses_a_replacement_button_or_grant -- --exact
 ```
 
-[固定配置](../tests/probes/plugin_ui/plugin.json)重排三个槽位，不启动脚本引擎。扫描[单文件头](../tests/probes/plugin_ui/command.js)和拒权不执行脚本。[轻量 JSX](../tests/probes/plugin_ui/panel.jsx)离线编译后必须与配置生成相同控件，去掉名称即失败。第二个窗口用 Tab 聚焦后按空格，驱动收到唯一激活请求才运行该 JS，在原窗口再次检查命令、授权和视图身份。前两窗各核对系统按钮、权限拒绝、恢复布局、焦点及关闭。保留第一次实际执行过的系统按钮引用，同号重挂后再用它触发一次。要求系统拒绝旧动作，重新查找的按钮仍能执行且只执行一次。
+[固定配置](../tests/probes/plugin_ui/plugin.json)重排三个槽位，不启动脚本引擎。扫描[单文件头](../tests/probes/plugin_ui/command.js)和拒权不执行脚本。[轻量 JSX](../tests/probes/plugin_ui/panel.jsx)离线编译后必须与配置生成相同控件，去掉名称即失败。第二个窗口用 Tab 聚焦后按空格，再以系统辅助功能按下按钮。每次有效操作都须独立触发一次 JS，含重新挂载后的新按钮。原窗口收到命令后复核授权和视图身份。配置与脚本均调用应用的时间标记操作，核对内存中的标记名称、次数和合成时钟的 7.25 秒位置。前两窗各核对系统按钮、权限拒绝、恢复布局、焦点及关闭。保留第一次实际执行过的系统按钮引用，同号重挂后再用它触发一次。要求系统拒绝旧动作，重新查找的按钮仍能执行且只执行一次。
 
-驱动另开三个独立窗口，每次在 JS 已执行后暂扣实际命令，等指定状态变化后再交付。
+驱动另开四个独立窗口，每次在 JS 已执行后暂扣实际命令，等指定状态变化后再交付。
 
 | 交付时的状态 | 预期结果 |
 | --- | --- |
 | 仅撤权 | 旧命令被拒绝（`reply denied`）。重新授权后可执行新动作。 |
 | 同一视图撤权再授权 | 旧命令过期（`reply expired`）。保留焦点和原 AX 按钮引用，使用该引用发起的新动作仍可执行。 |
 | 撤权、卸载视图并同号重挂授权 | 旧命令过期（`reply expired`）。新视图的按钮仍可执行。 |
+| 仅卸载视图，保留原授权 | 焦点回到默认布局的关闭按钮。须在重新挂载前确认旧命令过期，随后验证新按钮。 |
 
-三次都要求旧回复没有写入，新动作仅写入一次，随后窗口关闭。激活事件失败、重复、缺失或顺序错误均停止。只在试验进程执行固定样本。Deno、标准输入输出和样本布局均不定义产品运行时或插件协议。
+四次都要求旧回复没有写入，新动作仅写入一次，随后窗口关闭。宿主会话另测关闭时取消未完成的调用，同一注册与视图重新打开也须拒绝旧回调。激活事件失败、重复、缺失或顺序错误均停止。只在试验进程执行固定样本。Deno、标准输入输出和样本布局均不定义产品运行时或插件协议。
 
 **M0-6c WebDAV 来源与 PDF 查看器**
 
@@ -169,7 +171,14 @@ python3 -B scripts/test_timeline_probe.py -v
 - **实播。** 上文第 4 步的 Rust 测试直接读取固定样片。定位到 2.35 秒应观测到 3 秒的画面。从 5.4 秒换轨后立即回到 1.4 秒，必须同时看见目标轨、实际位置和对应亮度。前八次不改倍速，后八次交替 1.5 倍和原速。再从片尾八处位置切轨，包含 5.95 秒的最后一帧。回到目标帧前也核对每条已交付的位置，不能前移、误报结束或跳到容器时长。只等命令回复会误落到 3 秒。即使容器报告 7.5 秒，收到结束事件后也应显示已结束并能重播。
 - **播放中切轨。** 先前进到 4.3 秒，再切回并退到 1.4 秒。每步都要收到定位和随后重启的事件，清空旧脉冲后按时间区间比对真实采样值。自然播放经过目标时间不能算成功。另在 1.25 倍速暂停换轨，恢复并播过中间断段。缺少音频时钟的反例分两批投递，恢复后持续缺失应报告切轨失败，不能凭已有视频帧判定恢复成功。以 `null` 输出，不占用系统扬声器。通过 `lavfi astats` 异步读取完整滤镜元数据再提取峰值，防止初始化前查询子字段导致旧版 libmpv 崩溃。
 
-脉冲识别只适用于该合成样片。正式语音转写与字幕导出、独立任务进度和断点恢复、拒绝云翻译及写入结果未知时的处理仍须按[验收行](ACCEPTANCE.md#m0-6h)另验。
+**断点与字幕。** 脉冲识别只适用于合成样本。备齐桌面媒体库和离线依赖，用测试目标复验合成 WAV。首段确认后中断，重新打开同一隔离资料时须重新授权，从第二段的原时间戳继续。
+
+```sh
+cargo test --locked --offline -p iris-plugin-host --lib highlights::study::
+cargo test --locked --offline -p iris --features devtools --bin iris -- ui::study::transcription:: profile::journal::
+```
+
+逐字节核对 SRT 的两段区间为 250–300 和 1500–1550 毫秒。撤权、旧会话、队列已满和同名文件被抢占时不覆盖目标。测试只恢复已确认的进度，未发布的字幕须重新选择目标。普通版没有此转写入口。真实语音模型、拒绝云翻译和写入结果未知时的处理按[验收行](ACCEPTANCE.md#m0-6h)另验。
 
 分隔线前规定重写版的检查方法。分隔线后的[主线测试与历史记录](#主线测试与历史记录)保留 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 收录的实测、命令和限制。历史结果只对记录中的版本和环境有效。下列检查是工程目标，实际可运行的命令见[开发手册](DEVELOPMENT.md)。
 
@@ -208,7 +217,8 @@ python3 -B tests/probes/mpris/run.py --bin "$ordinary" --session linux-wayland
 python3 -B tests/probes/capture/run.py --bin "$dev" --session macos --output iosurface
 python3 -B tests/probes/capture/run.py --bin "$dev" --session macos --output software
 python3 -B tests/probes/capture/run.py --bin "$dev" --session windows
-cargo test --locked -p iris-updater --lib recovery::
+cargo test --locked --offline -p iris-updater --lib recovery::
+cargo test --locked --offline -p iris --bin iris startup::update::
 cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 ```
 
@@ -221,7 +231,8 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
 - Windows 的 `--local-accessibility` 使用自建窗口核对隐私隔离、离线安装入口、本机诊断和反馈返回，并复用草稿重启演练。Linux 普通程序先跑两次 AT-SPI 和两次 MPRIS，再切换开发构建。每次创建单独的 D-Bus 和 Xvfb 会话，Wayland 还需要 Weston。验证系统树控件、焦点、滑块数值和旧控件失效。截图探针分别核对原生与软件输出，Windows 使用软件输出。
 - 资料探针仅用隔离临时目录验证导入、竞争打开、重启和原件保留。`--portable-copy` 在临时目录中另复制普通程序，避免触碰原程序旁的资料。还要检查普通程序拒绝开发入口。维护探针在同一临时范围内复验旧偏好、附帧笔记、取消与过期确认、备份、补件、恢复和再次打开。检查数据库与原件，保留测试前身份和旧资料。未覆盖真实安装包切换及用户资料。
-- 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
+- [更新恢复](ACCEPTANCE.md#m5-1c)另查试启后旧资料损坏时停止提交、中断后首次编辑不丢失。真实安装、断电及签名资格另验。
+- 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。另按[独立构建目录打包](../tools/cli/README.md#使用独立构建目录中的-wasm)复跑 `legacy_pack.py`，分列 Wasm 与新旧 ZIP 的摘要。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
 
 在 macOS 和 Linux 运行 `cargo test --locked -p iris-data --lib occupied_only_resolves_the_selected_locked_profile`。保留同一文件描述的副本模拟并行启动，确认占用期间第二位写者被拒绝，原会话结束后可立即重开，迟到的副本关闭不能释放新会话的锁。
 
@@ -233,8 +244,9 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 python3 -B tests/probes/feed/test_uia.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_account_uia.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_diagnostics_uia.py
-cargo test --locked --offline -p iris-app --lib feed::
-cargo test --locked --offline -p iris --bin iris -- ui::feed:: native_note_fields_reject_overflow_without_losing_composition
+cargo test --locked --offline -p iris-app --lib -- feed:: transport_target:: account::tests::recovery::
+cargo test --locked --offline -p iris --bin iris -- ui::feed:: ui::media_keys:: ui::windows::reference::mode:: \
+  native_note_fields_reject_overflow_without_losing_composition
 cargo test --locked --offline -p iris --bin iris -- ui::account:: ui::feedback::privacy::
 cargo test --locked --offline -p iris --features devtools --bin iris -- \
   ui::account:: ui::feedback::privacy:: account_exercise_rechecks_the_isolated_primary_window_on_every_action
@@ -248,8 +260,8 @@ python -B scripts/probe_account_uia.py --bin "$dev"
 python -B scripts/probe_diagnostics_uia.py --bin "$dev"
 ```
 
-- **[信息流](ACCEPTANCE.md#m0-6f)用普通构建。** 暂停后从命令面板打开“浏览合成信息流”。核对翻到第 64 条再返回，首帖、第 8 条转帖和另一分屏的草稿互不覆盖。波形到达后只撑高本行，邻行衔接和顶部插入后的定位误差不超过 2 像素。删掉转帖后选中第 9 条，旧定位须提示失效，退出后仍暂停。另按 [M3-2e](ACCEPTANCE.md#m3-2e) 实测附件试听、手动暂停后返回、原队列和系统媒体键。
-- **[账号](ACCEPTANCE.md#m4-1a)用开发构建和隔离资料。** 在主窗口从“账号与同步”进入“离线账号演练”。初始访客的模拟请求为零。让 A 留下一条待确认的收藏，切换到 B 后拒收 A 的旧登录和收藏回执，同邮箱不自动合并。分别撤销私库和来源授权，切回 A 手动重试，待确认数从 1 变为 0。退出演练再进应回到访客。
+- **[信息流](ACCEPTANCE.md#m0-6f)用普通构建。** 暂停后从命令面板打开“浏览合成信息流”。核对翻到第 64 条再返回，首帖、第 8 条转帖和另一分屏的草稿互不覆盖。波形到达后只撑高本行，邻行衔接和顶部插入后的定位误差不超过 2 像素。删掉转帖后选中第 9 条，旧定位须提示失效，退出后仍暂停。另按 [M3-2e](ACCEPTANCE.md#m3-2e) 在两窗依次播放 A、B，第三窗只读 PDF。从信息流试听后返回，待 B 恢复且时钟推进，系统媒体键仍应控制 B。若手动暂停附件或更换 B 的队列，不得自动恢复原会话。
+- **[账号](ACCEPTANCE.md#m4-1a)用开发构建和隔离资料。** 在主窗口从“账号与同步”进入“离线账号演练”。初始访客的模拟请求为零。让 A 留下一条待确认的收藏，切换到 B 后拒收 A 的旧登录和收藏回执，同邮箱不自动合并。分别撤销私库和来源授权，切回 A 手动重试，待确认数从 1 变为 0。退出演练再进应回到访客。应用层另用四个模拟客户端重放离线冲突。主动保留五分钟重看位置后仍有一项待确认，不能把一小时的旧回执用在新修改上。四个真实客户端和服务之间的收发见 [M4-1b](ACCEPTANCE.md#m4-1b)。
 - **[诊断](ACCEPTANCE.md#m4-2a)用开发构建和隔离资料。** 驱动仅为演练子进程设置 `IRIS_DEV_DIAGNOSTICS=memory`。从“本机诊断 → 自动上报与隐私”核对使用统计与自动错误摘要的四种组合。显式生成样本并交给本机模拟接收方，逐项比对预览与接收内容。关闭一项只清该项待发内容，再开不补报，离页即清空演练。撤去模拟接收方后，两项开关都应禁用。
 
 普通构建不提供这两项开发演练，账号页显示访客，自动上报不可用。隐私窗口不开放演练。两项模拟均在内存中完成，不验证真实登录、系统凭据、在线同步或上报服务。UIA 观测与实际读屏、其他桌面平台的证据分列。
@@ -259,14 +271,45 @@ python -B scripts/probe_diagnostics_uia.py --bin "$dev"
 单独复验应用层与桌面路由时，在同一检出执行以下检查。桌面构建使用前文对应平台的媒体依赖。
 
 ```sh
-cargo test --locked -p iris-app -p iris-base --lib -- download:: resume:: fs_util::new_file::checkpoint
-cargo test --locked -p iris --bin iris -- ui::gallery:: ui::skip:: ui::study:: ui::feedback:: ui::sources::save:: ui::palette:: progress::
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_profile_maintenance.py
+python3 -B tests/probes/legacy_profile/test_run.py
+cargo test --locked --offline -p iris-data --lib import::media::
+cargo test --locked --offline -p iris-data --test import_media
+cargo test --locked --offline -p iris-media --test photo_profiles --test dng_preview
+cargo test --locked --offline -p iris-app -p iris-base --lib -- download:: resume:: fs_util::new_file::checkpoint
+cargo test --locked --offline -p iris --bin iris -- ui::gallery:: ui::skip:: ui::study:: ui::feedback:: \
+  ui::sources::save:: ui::sources::media::tests::readers:: ui::palette:: progress:: startup::maintenance:: \
+  registry_keys_follow_the_correct_authorized_rows_across_rescans
 ```
 
 1. 同一资料两窗打开本地视频，分别试取消、确认、撤销、重启、切到同名子目录及手动回看。用续播点晚于片头的素材检查进度，再以循环播放、隐私窗口、静音预览和片头片尾相隔不足一秒的素材排查误跳。
-2. 混合静图与视频，标记选区并检查随机单轮不重复、失焦停止及停止后旧控件退役。另试切图时的延迟评分和笔记冲突，核对原图未改、另一窗口的修订仍在，冲突副本沿用原附件。
-3. 隔离回环服务按区间返回数据，先暂停再复用相同授权。复核接管者读回的整包摘要。加入旧窗口丢弃、目标抢占、相同长度内容替换、过期、错误区间和拒绝重用等反例，逐一核对文件和断点归属。临时资料仅试会话内继续。
+2. 混合静图与视频，标记选区并检查随机单轮不重复、失焦停止及停止后旧控件退役。另试切图时的延迟评分和笔记冲突，核对原图未改、另一窗口的修订仍在，冲突副本沿用原附件。JPEG 缺少已声明的 ICC 分片时不得按无配置图片继续。资料库扫描后替换同路径 DNG，重扫前不能把新版预览交给旧条目。
+3. 隔离回环服务按区间返回数据，先暂停再复用相同授权。复核接管者读回的整包摘要。加入旧窗口丢弃、目标抢占、相同长度内容替换、过期、错误区间和拒绝重用等反例，逐一核对文件和断点归属。临时资料仅试会话内继续。双读者共享一次请求时，长授权已撤销则在短授权到期后停止，长授权仍有效则沿原连接继续。两窗换源另测同名、同长度和同 ETag 的两份音频不能串用。
 4. 在“离线反馈”暂停和恢复本机诊断，用第二个窗口确认互不影响。检查清空后已附加的预览失效，两个外发开关仍不可用，隐私窗口不记本机诊断且不能附加会话记录。读屏、实窗和远端服务分别记录证据。
+
+普通版的 `probe_profile_maintenance.py` 另查旧收藏和队列的未匹配报告。手工复验时关闭使用该测试资料的窗口，指定已初始化的普通资料父目录 `$parent` 和合成旧资料目录 `$legacy`，两者都用绝对路径。
+
+```sh
+"$ordinary" --profile-dir "$parent" --import-favorites "$legacy" --explain
+"$ordinary" --profile-dir "$parent" --import-queue "$legacy" --explain
+```
+
+`--explain` 只读检查，报告从 1 起算的 TSV 行号或队列次序，不输出路径或确认码。遇到 `not-indexed` 时，在同一资料的图库用“添加目录”选择已核实的测试目录，关闭窗口后重查。多版本冲突不自动选择，非本地地址不联网。报告显示 `status=ready` 后，去掉 `--explain` 再次预览和确认。
+
+#### Windows 实窗与导出
+
+在空闲前台桌面完成[普通版资料库与目录跳过检查](#窗口与资料复验)后，另测普通版续播与时间点跳转。第二条用开发构建检查反馈草稿、焦点和窗口归属，已随 `test playback --session windows` 执行时可按需单跑。
+
+```powershell
+python -B scripts/probe_resume_uia.py --ordinary-bin "$ordinary"
+python -B scripts/probe_feedback_uia.py --bin "$dev"
+```
+
+以下操作另用普通构建、全新测试资料和独立导出目录手工复验，系统选择器、剪贴板及实际读屏分别留证。
+
+- [时间标记](ACCEPTANCE.md#m2-1e)。在已入库、无章节的合成视频 8.500 秒连建两枚标记，24.500 秒再建一枚。暂停在 32.500 秒，从命令面板打开“时间标记与导出”。方向键应逐枚选择且不跳转，列表聚焦时按回车定位。仅选第二枚时，复制 Markdown 核对 `Marker 2` 与媒体摘要，另存 FFmetadata 仅有一个 `START=8500`。选全部后应有两个 8500 和一个 24500。取消时不创建文件，目标已存在时不得覆盖。另一窗已改标记时应拒绝旧操作。
+- [本机笔记与导出](ACCEPTANCE.md#m2-1f)。用含正常、缺失和损坏帧图的笔记导出至资料目录外的新 ZIP。将“未能导出的附件”中每条完整引用与 `note.json` 核对，缺失和损坏须可区分。返回后原文仍在。
+- [离线反馈](ACCEPTANCE.md#m4-2b)。确认文字和合成截图预览后，用同尺寸的另一张图替换原文件。取消导出，再次选择目录。`iris-feedback.zip` 应仅含 `iris-feedback.txt` 和 `screenshot.png`，文字与可见像素均应匹配先前预览。显式保存草稿，重启后只可恢复作者原文，不能恢复截图或附加诊断的授权。
 
 ### Linux 最小窗首样
 
@@ -301,6 +344,25 @@ cargo test --offline --locked -p iris --features devtools --bin iris -- ui::plug
 
 首条测试应执行一次，第二条应执行两次，零匹配视为未测。分别检查安装前替换输入、信任不能转移、显式预览和撤销后拒绝执行。这组演练不授予发布资格。
 
+#### 签名 Wasm 播放订阅
+
+[M3-1d](ACCEPTANCE.md#m3-1d) 的订阅样本 `sample.playback` 只供 `devtools` 测试目标使用，普通版和交互式开发版都不能安装它。备齐离线依赖与桌面媒体库，从仓库根用 POSIX shell 在系统临时目录下创建独立的 `0700` 空目录。审批有效期一小时。
+
+```sh
+(
+  set -e
+  cargo test --locked --offline -p iris-plugin-host --test wasm playback::
+  cargo test --locked --offline -p iris --features devtools --bin iris ui::plugins::offline::installation::playback::
+  IRIS_PLAYBACK_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-playback.XXXXXXXX")"
+  export IRIS_PLAYBACK_FIXTURE_DIR
+  cargo test --locked --offline -p iris-plugin-host --test wasm_fixture -- --ignored --exact playback::install_playback_fixture
+  cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --exact \
+    ui::plugins::offline::installation::playback::tests::signed_playback_review_observe_stop_and_uninstall
+)
+```
+
+前两条分别执行七项和两项，最后两条各执行一项，先生成签名包，再验安装、订阅与卸载。安装后保持禁用，明确批准后只授予当前窗口和播放代次的 `read_state`。Wasm 实例依次核对 2 秒开始、2.5 秒暂停、3 秒继续、结束和关闭。故意从 8 秒开始应拒收，播放器仍可暂停。换片、撤权或卸载后旧订阅失效。结束后清理本次测试包和审批。播放观测由测试提供，真实解码和用户授权界面另验。
+
 #### 离线查看器与逐页授权
 
 在已经备好离线依赖及 Wasm 目标的完整检出中复核[示例](../crates/iris-plugin-sdk/examples/viewer/src/lib.rs)。以下命令的摘要只用于同次本地构建。跨机器使用时，另从构建端记录核对原件。每次使用独立的空目录，临时测试签名与实际发行无关。
@@ -321,6 +383,25 @@ cargo test --locked --offline -p iris --features devtools --bin iris -- --ignore
 ```
 
 两条测试各执行一次。核对当前页、前后页定位、单窗撤权不影响另一窗、整包撤权后拒绝晚到结果并释放所有相关会话。另测真实来源和桌面焦点。Linux 还应在独立 X11 与 Wayland 会话分别运行 `python3 -B tests/probes/linux_gallery/run.py --bin target/debug/iris --session linux-x11` 和相同命令的 `linux-wayland` 版本，核对缩放、胶片条、重排和失效节点。
+
+#### 回放两份指定的查看器归档
+
+[回放脚本](../tests/probes/webdav_viewer/replay.py)固定了 `example.viewer` 和 `studio.leaf` 两份仓外测试包的 SHA-256。将 `$sdk` 和 `$leaf` 分别设为这两份原始归档的路径。缺包时记录缺项，不能用上一步本地构建的同名文件替换。第一条仅核对输入，不签名、不执行，预期 `runtime_executed=false`、`tests_passed=0`。
+
+```sh
+python3 -B tests/probes/webdav_viewer/replay.py --inputs-only --sdk-package "$sdk" --leaf-package "$leaf"
+cargo test --locked --offline -p iris-plugin-host --test wasm_fixture --no-run
+cargo test --locked --offline -p iris --features devtools --bin iris --no-run
+```
+
+从本次 Cargo 输出取得两个**测试程序**的绝对路径，分别赋给 `$hostTest`（`wasm_fixture`）和 `$desktopTest`（`iris`）。保留运行库搜索路径，Windows 使用对应的 `.exe`。普通播放器、开发播放器和按修改时间挑选的旧程序都不能代用。
+
+```sh
+python3 -B tests/probes/webdav_viewer/replay.py --host-test "$hostTest" --desktop-test "$desktopTest" \
+  --sdk-package "$sdk" --leaf-package "$leaf"
+```
+
+每包独立生成临时签名并运行对应桌面用例，完整回放须见 `runtime_executed=true` 和 `tests_passed=4`。核对无后缀本地文件和回环 WebDAV，Leaf 按 1→2→3→2→1 翻页，第二页为“晴天”。逐页释放授权，拒绝旧定位、越界读取及撤权后的迟到结果。两份受控样本不能替代 [M3-2j](ACCEPTANCE.md#m3-2j) 的独立作者挑战和真实 NAS 复验。
 
 #### 离线挑片与撤权
 
@@ -355,12 +436,16 @@ cargo test --locked --offline -p iris --features devtools --bin iris -- --ignore
   cargo test --locked --offline -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_jobs_pair
   cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --test-threads=1 --exact \
     ui::plugins::offline::installation::jobs::signed_model_pair_yields_to_playback_and_reclaims_on_cancel
+  cargo test --locked --offline -p iris --features devtools --bin iris -- --ignored --test-threads=1 --exact \
+    ui::plugins::offline::installation::jobs::restart::signed_model_jobs_restart_with_fresh_grants_and_terminal_cancellation
 )
 ```
 
-第二次运行 Cargo 应执行两项、忽略一项。最后两次各执行一项。核对常规安装审核拒绝这两个包，未接受许可时不能使用模型。两项任务共用只读权重，各自隔离音频输入。打开媒体或播放时暂停计算，取消并卸载一方、更新模型后，另一方按原权重继续，三帧中命中两帧，全部卸载后任务队列占用归零。
+第二次运行 Cargo 应执行三项（包括临时资料拒绝持久化）、忽略两项。生成签名包及随后两次桌面测试各执行一项。核对常规安装审核拒绝这两个包，未接受许可时不能使用模型。两项任务共用只读权重，各自隔离音频输入。打开媒体或播放时暂停计算，取消并卸载一方、更新模型后，另一方按原权重继续，三帧中命中两帧，全部卸载后任务队列占用归零。
 
-测试包不执行 Wasm，播放状态由合成观测驱动。临时签名只覆盖测试包，不授予模型发行资格。结束后清理本次生成的测试包和审批。正式来源、许可界面、跨重启恢复和高码率实播另验。
+最后一项在同一测试进程中三次打开同一资料。两个任务各完成一帧后保存暂停进度，撤销第二个包。重开资料后复核原审批，第一项须重新授权才能从第二帧继续，第二项仍被撤销，卸载后可取消。再次重开，已完成和已取消的任务都不能续跑。
+
+测试包不执行 Wasm，播放状态由合成观测驱动。临时签名只覆盖测试包，不授予模型发行资格。结束后清理本次生成的测试包和审批。正式来源、许可界面、桌面进程重启和高码率实播另验。
 
 #### 平台与动图复验
 
@@ -451,6 +536,23 @@ M0 用隔离的主线与重写工作树分别取证。Windows 和 macOS 固定�
 - 比较空窗、视频、全屏、侧栏、命令面板、照片、音频、设置、窄窗和浮动窗口。关注橙色时间轴、紧凑排布、逻辑尺寸与原生画面遮挡。补查 824 逻辑像素宽窗口、398 集目录、中文输入、跨屏和大字体。
 - 分别记录截图、控件几何、焦点路径、语义树和实际呈现。Windows 验证 UIA，分别用 Narrator 和 NVDA 复验。macOS 验证 AX 与 VoiceOver，Linux 验证 AT-SPI 与 Orca。键盘、输入法、原生合成和实际朗读须在相应桌面环境复验。
 - 按[性能测量与判定](PERFORMANCE.md)固定机器及构建条件、负载、样本量、噪声与复测规则。单列后端就绪、帧回调和屏幕可见首帧。关闭全部插件、安装百个未激活插件、反复启停及重负载分别测量。崩溃、丢数据、越权、持续泄漏或无法恢复直接阻止签收。
+
+#### 同机重拍旧端十个场景
+
+Windows 和 macOS 各自在隔离的桌面上重拍。每次只截目标应用窗口，保留原件，另存同样范围、无阴影、不缩放的 sRGB 8 位 RGB PNG 供[离线回放](../tests/probes/visual_replay/run.py)。可在采集机用 [capture_srgb](../scripts/photo_frames.py) 转换颜色，再用 [encode_rgb_png](../scripts/plugin_ui_codecs.py) 无损编码，不带透明通道或额外元数据。单张上限 16,777,216 像素和 64 MiB。使用合成素材，截图和清单留在仓外。
+
+每次使用单独的目录，放置 `shots.json` 与十个按场景名命名的 `.png` 文件。清单为 JSON 对象，按实际采集记录填写。摘要均为小写十六进制 SHA-256。
+
+- `schema` 为 `iris.visual-replay/1`，`run_id` 为每次拍摄独立的 32 位十六进制标识。`platform` 为 `windows` 或 `macos`，`capture` 为 `own-window`。
+- `source_commit`、`version`、`binary_sha256` 记录完整提交、版本及实际程序摘要。首组对应[冻结源码](DEVELOPMENT.md#旧端封存)。`host_sha256`、`fonts_sha256`、`media_sha256`、`steps_sha256` 分别对应同机环境、字体、测试素材和有序操作记录。环境需区分机器、系统、屏幕、语言、主题和截图方式，保留脱敏原始记录供复核。
+- `scenes` 的十个键依次对应上文场景，使用 `empty video fullscreen sidebar palette photo audio settings narrow floating`。每项含 `window`（主窗用 `main`，独立窗口用场景名）、`logical_size`（逻辑宽高整数数组，窄窗宽 824）、`scale_percent`（整数百分比）和 `png_sha256`。图片宽高按逻辑尺寸乘倍率后逐轴四舍五入。
+
+```sh
+python3 -B tests/probes/visual_replay/run.py "$reference" "$replay"
+python3 -B tests/probes/visual_replay/run.py "$reference" "$candidate" --candidate "$commit" "$version" "$binary_sha256"
+```
+
+首条要求两次使用同一旧端程序。第二条对照另行核实的候选提交、版本和程序，允许两端版本号相同。退出码 0 表示逐像素相同，1 表示有差异，2 表示缺项或不可比。报告给出两份清单摘要、各场景变化像素数、最大通道差和外接矩形。`hotspots_px` 按变化数列出最多五块 64×64 区域，每项为左、上、右、下及变化数。坐标以窗口左上角为原点，单位为物理像素，不含右边和下边。工具不证明清单来源，不改写截图。差异、截图真实性、焦点、读屏和新基准仍需人工复核。离线反例用 `python3 -B tests/probes/visual_replay/test_run.py` 复跑。
 
 ### Zed 源码对照与适用范围
 

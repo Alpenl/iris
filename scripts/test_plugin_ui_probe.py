@@ -28,6 +28,8 @@ REQUEST = ["layout", "tab", "activate probe.mark"]
 REVOKED = ["revoked"]
 REGRANTED = ["revoked", "regranted"]
 REMOUNTED = ["revoked", "restored", "remounted"]
+UNMOUNTED = ["restored"]
+ACTIVATE = "activate probe.mark"
 
 
 class PluginUiTests(unittest.TestCase):
@@ -64,12 +66,16 @@ class PluginUiTests(unittest.TestCase):
             probe.jsx(omit_label=True)
 
     def test_script_runs_only_in_response_to_the_focused_button(self):
-        expected = ["layout", "tab", "activate probe.mark", "keyboard", "assistive",
-                    "denied", "restored", "retired AX rejected", "retired", "closed"]
+        expected = REQUEST + ["keyboard", ACTIVATE, "assistive", "denied", "restored",
+                              "retired AX rejected", ACTIVATE, "retired", "closed"]
         probe.validate_native(0, transcript(expected), scripted=True)
         with self.assertRaises(RuntimeError):
             probe.validate_native(0, transcript(expected))
-        for bad in (expected[:2] + expected[3:], [expected[2]] + expected[:2] + expected[3:],
+        for index, event in enumerate(expected):
+            if event == ACTIVATE:
+                with self.subTest(missing=index), self.assertRaises(RuntimeError):
+                    probe.validate_native(0, transcript(expected[:index] + expected[index + 1:]), scripted=True)
+        for bad in ([expected[2]] + expected[:2] + expected[3:],
                     expected[:3] + expected[2:], expected[:2] + ["activate other"] + expected[3:]):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 probe.validate_native(0, transcript(bad), scripted=True)
@@ -119,7 +125,8 @@ class PluginUiTests(unittest.TestCase):
             activate.assert_not_called()
 
     def test_driver_holds_actual_reply_until_native_transition(self):
-        for delay, gates in (("revoke", REVOKED), ("regrant", REGRANTED), ("remount", REMOUNTED)):
+        for delay, gates in (("revoke", REVOKED), ("regrant", REGRANTED), ("remount", REMOUNTED),
+                             ("unmount", UNMOUNTED)):
             child = Mock()
             child.poll.return_value = None
             request = transcript(REQUEST).encode()
@@ -144,7 +151,8 @@ class PluginUiTests(unittest.TestCase):
                              ("regrant", REMOUNTED), ("regrant", ["revoked", "revoked", "regranted"]),
                              ("remount", []), ("remount", REVOKED), ("remount", ["remounted"]),
                              ("remount", ["revoked", "remounted"]), ("remount", ["revoked", "restored"]),
-                             ("remount", REGRANTED)):
+                             ("remount", REGRANTED), ("unmount", []), ("unmount", REVOKED),
+                             ("unmount", ["restored", "remounted"])):
             child = Mock()
             child.poll.return_value = None
             chunks = [transcript(REQUEST).encode(), transcript(gates).encode(), b""]
@@ -157,17 +165,57 @@ class PluginUiTests(unittest.TestCase):
 
     def test_late_reply_evidence_requires_correct_rejection_and_live_button(self):
         for delay, gates, reason in (("revoke", REVOKED, "reply denied"), ("regrant", REGRANTED, "reply expired"),
-                                     ("remount", REMOUNTED, "reply expired")):
-            expected = REQUEST + gates + [reason, "fresh", "closed"]
+                                     ("remount", REMOUNTED, "reply expired"), ("unmount", UNMOUNTED, "reply expired")):
+            after = (["remounted"] if delay == "unmount" else []) + [ACTIVATE, "fresh", "closed"]
+            expected = REQUEST + gates + [reason] + after
             probe.validate_native(0, transcript(expected), scripted=True, delay=delay)
             invalid = [expected[:i] + expected[i + 1:] for i in range(len(expected))]
             invalid += [expected[:i] + [step] + expected[i:] for i, step in enumerate(expected)]
-            invalid += [REQUEST + gates + [wrong, "fresh", "closed"]
+            invalid += [REQUEST + gates + [wrong] + after
                         for wrong in ("keyboard", "reply denied", "reply expired") if wrong != reason]
-            invalid.append(REQUEST + [reason] + gates + ["fresh", "closed"])
+            invalid.append(REQUEST + [reason] + gates + after)
+            if delay == "unmount":
+                invalid.append(REQUEST + ["restored", "remounted", reason, ACTIVATE, "fresh", "closed"])
             for events in invalid:
                 with self.subTest(delay=delay, events=events), self.assertRaises(RuntimeError):
                     probe.validate_native(0, transcript(events), scripted=True, delay=delay)
+
+    def test_no_local_fallback_after_keyboard_or_reopen(self):
+        for delay, gates, next_requests in (
+            (None, [], [["keyboard", ACTIVATE], ["assistive", "denied", "restored", "retired AX rejected", ACTIVATE]]),
+            ("revoke", REVOKED, [["reply denied", ACTIVATE]]),
+            ("regrant", REGRANTED, [["reply expired", ACTIVATE]]),
+            ("remount", REMOUNTED, [["reply expired", ACTIVATE]]),
+            ("unmount", UNMOUNTED, [["reply expired", "remounted", ACTIVATE]]),
+        ):
+            child = Mock()
+            child.poll.return_value = None
+            chunks = [transcript(REQUEST).encode()]
+            if gates:
+                chunks.append(transcript(gates).encode())
+            chunks.extend(transcript(request).encode() for request in next_requests)
+            with self.subTest(delay=delay), patch.object(probe.select, "select", side_effect=select_after_write), \
+                    patch.object(probe.os, "read", side_effect=chunks), \
+                    patch.object(probe, "activate", return_value="bookmark.add") as activate:
+                self.assertEqual(probe.commands(child, "probe.mark", delay=delay),
+                                 (b"".join(chunks), b"bookmark.add\n"))
+                self.assertEqual(activate.call_args_list, [call("probe.mark", allowed=True)] * (1 + len(next_requests)))
+                acknowledgments = [call(b"!")] if gates else []
+                self.assertEqual(child.stdin.write.call_args_list,
+                                 acknowledgments + [call(b"bookmark.add\n")] * len(next_requests))
+
+    def test_unexpected_followup_does_not_run_js(self):
+        for bad in (["keyboard"], ["keyboard", "denied", ACTIVATE],
+                    ["keyboard", ACTIVATE, ACTIVATE], ["keyboard", "activate other"]):
+            child = Mock()
+            child.poll.return_value = None
+            chunks = [transcript(REQUEST).encode(), transcript(bad).encode(), b""]
+            with self.subTest(bad=bad), patch.object(probe.select, "select", side_effect=select_after_write), \
+                    patch.object(probe.os, "read", side_effect=chunks), \
+                    patch.object(probe, "activate", return_value="bookmark.add") as activate:
+                with self.assertRaises(RuntimeError):
+                    probe.commands(child, "probe.mark")
+                activate.assert_called_once_with("probe.mark", allowed=True)
 
     def test_run_requires_configuration_live_and_all_late_cases(self):
         binary = probe.SAMPLES / "plugin.json"
@@ -179,6 +227,7 @@ class PluginUiTests(unittest.TestCase):
             call(binary, EXPECTED), call(binary, EXPECTED, "probe.mark"),
             call(binary, EXPECTED, "probe.mark", delay="revoke"), call(binary, EXPECTED, "probe.mark", delay="regrant"),
             call(binary, EXPECTED, "probe.mark", delay="remount"),
+            call(binary, EXPECTED, "probe.mark", delay="unmount"),
         ])
 
     def test_only_complete_native_evidence_counts(self):

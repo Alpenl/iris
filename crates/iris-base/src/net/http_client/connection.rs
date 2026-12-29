@@ -258,6 +258,7 @@ pub struct TimedSocket {
     idle_timeout: Duration,
     last_read_timeout: Option<Duration>,
     last_write_timeout: Option<Duration>,
+    read_recheck: Option<(Instant, HttpCancel)>,
     #[cfg(windows)]
     read_cancel: Option<HttpCancel>,
 }
@@ -275,6 +276,7 @@ impl TimedSocket {
             idle_timeout,
             last_read_timeout: Some(initial_timeout),
             last_write_timeout: Some(initial_timeout),
+            read_recheck: None,
             #[cfg(windows)]
             read_cancel: None,
         }
@@ -396,6 +398,26 @@ impl TimedSocket {
         self.sync_read_timeout()?;
         self.tcp.peek(buf)
     }
+
+    fn read_socket(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sync_read_timeout()?;
+        #[cfg(windows)]
+        if let Some(cancel) = &self.read_cancel {
+            self.wait_readable(cancel)?;
+        }
+        self.tcp.read(buf)
+    }
+
+    // Use the same blocking read and Winsock cancellation path as an
+    // ordinary request. A reader boundary must not be rounded up by
+    // TIMEOUT_SYNC_STEP or carried over to a subsequent read.
+    fn read_until(&mut self, buf: &mut [u8], until: Instant) -> io::Result<usize> {
+        let absolute = self.deadline.replace(until);
+        self.last_read_timeout = None;
+        let result = self.read_socket(buf);
+        self.deadline = absolute;
+        result
+    }
 }
 
 impl Read for TimedSocket {
@@ -403,12 +425,41 @@ impl Read for TimedSocket {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.sync_read_timeout()?;
-        #[cfg(windows)]
-        if let Some(cancel) = &self.read_cancel {
-            self.wait_readable(cancel)?;
+        let Some(&(at, _)) = self.read_recheck.as_ref() else {
+            return self.read_socket(buf);
+        };
+        let idle = Instant::now() + self.idle_timeout;
+        let end = self.deadline.map_or(idle, |end| end.min(idle));
+        if at >= end {
+            return self.read_socket(buf);
         }
-        self.tcp.read(buf)
+
+        // Only a timeout at the scheduled boundary may continue waiting.
+        // Preserve bytes, EOF and other failures from the original socket.
+        let result = self.read_until(buf, at);
+        if Instant::now() < at {
+            return result;
+        }
+        if self
+            .read_recheck
+            .as_ref()
+            .is_some_and(|(_, owner)| owner.is_cancelled())
+        {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.read_recheck = None;
+        self.last_read_timeout = None;
+        match result {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                self.read_until(buf, end)
+            }
+            other => other,
+        }
     }
 }
 
@@ -482,6 +533,22 @@ impl Transport {
                 alive
             }
         }
+    }
+
+    pub(super) fn recheck_read_at(&mut self, at: Instant, owner: &HttpCancel) -> io::Result<()> {
+        if Instant::now() >= at {
+            return if owner.is_cancelled() {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(())
+            };
+        }
+        let socket = match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => &mut s.sock,
+        };
+        socket.read_recheck = Some((at, owner.clone()));
+        Ok(())
     }
 
     pub fn set_body_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {

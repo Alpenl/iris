@@ -1,7 +1,8 @@
-//! Profile-local index of already recorded change IDs. There is no payload,
+//! Profile-local index of already recorded edits. There is no media, path,
 //! persistence or transport here. A login alone cannot make a batch.
 use super::{
-    Account, Authority, Decision, Id, Key, Lease, Preview, PreviewError, Quota, Row, Space, Stamp,
+    Account, Authority, Decision, Id, Lease, LocalRow, Preview, PreviewError, Quota, Row, Space,
+    Stamp,
 };
 use crate::account::{Response, Slot};
 use std::{
@@ -10,8 +11,8 @@ use std::{
     time::Instant,
 };
 
-// Only the stable record key and its original remote base are retained.
-type PendingEdits = BTreeMap<Id, (Key, Option<Id>)>;
+// An idempotent retry must still represent the exact reviewed edit.
+type PendingEdits = BTreeMap<Id, LocalRow>;
 
 /// The Account is bound to one profile, channel and device for its lifetime.
 /// Each service/account/space keeps its own outstanding changes after logout.
@@ -125,7 +126,11 @@ impl Preview {
         }
         let ids = quota.eligible(&offered, costs)?;
         let pending = outbox.pending.entry(local.space).or_default();
-        pending.extend(offered.into_iter().map(|(id, row)| (id, row.change_key())));
+        pending.extend(
+            offered
+                .into_iter()
+                .filter_map(|(id, row)| Some((id, row.local?))),
+        );
         if ids.is_empty() {
             return Err(PreviewError::OverQuota);
         }

@@ -100,6 +100,7 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
     let parsed = command::parse(args)?;
     Some(parsed.and_then(|request| {
         let operation = request.action;
+        let explain = request.explain;
         let action = operation.name();
         let mut output = io::stdout().lock();
         let done = session(request, |details, code| {
@@ -129,6 +130,7 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
             command::confirmed(input.lock(), code)
         })?;
         match done {
+            Some(details) if explain => writeln!(output, "iris-next: inspection action={action} {details}"),
             Some(details) => writeln!(output, "iris-next: completed action={action} {details}"),
             None => writeln!(output, "iris-next: cancelled action={action}"),
         }
@@ -267,9 +269,23 @@ fn execute(
             imported(plan.confirm(&profile).map_err(import_error)?)
         }
         Action::Favorites => {
-            return media::migrate(&folder, &profile, Selection::Favorites, approve);
+            return media::migrate(
+                &folder,
+                &profile,
+                Selection::Favorites,
+                request.explain,
+                approve,
+            );
         }
-        Action::Queue => return media::migrate(&folder, &profile, Selection::Queue, approve),
+        Action::Queue => {
+            return media::migrate(
+                &folder,
+                &profile,
+                Selection::Queue,
+                request.explain,
+                approve,
+            );
+        }
         Action::Note(stem) => {
             let mut db = Database::open_current(&profile).map_err(database_error)?;
             // An offline import grants no permission to open or match media.

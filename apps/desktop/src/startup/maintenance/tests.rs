@@ -64,6 +64,18 @@ fn unexpected(_: &str, _: &str) -> Result<bool> {
     panic!("an unsafe request reached confirmation")
 }
 
+fn explain(parent: &Path, flag: &str, directory: &Path) -> Result<String> {
+    let args = [
+        "--profile-dir".into(),
+        parent.into(),
+        flag.into(),
+        directory.into(),
+        "--explain".into(),
+    ];
+    let request = command::parse(&args).unwrap().unwrap();
+    session(request, unexpected)?.ok_or("inspection cannot issue a confirmation")
+}
+
 #[test]
 fn no_implicit_profile_and_no_replaying_a_previous_confirmation() {
     let temp = tempfile::tempdir().unwrap();
@@ -191,7 +203,17 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
     ];
     let database = root.join("library.sqlite3");
     let empty = FileStamp::read(&database).unwrap();
-    for (flag, _, _, _) in actions {
+    for (flag, name, items, duplicates) in actions {
+        let bytes = fs::metadata(old.join(name)).unwrap().len();
+        let mut expected = format!(
+            "status=conflict source_bytes={bytes} items={items} unmatched={items} offline=0 duplicates={duplicates}"
+        );
+        for row in 1..=items {
+            expected.push_str(&format!(
+                "\niris-next: unmatched row={row} reason=not-indexed next=gallery-add-folder"
+            ));
+        }
+        assert_eq!(explain(&parent, flag, &old).unwrap(), expected);
         assert_eq!(
             operation(&parent, flag, &old, unexpected),
             Err(media::UNMATCHED)
@@ -207,6 +229,7 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
         );
         let before = FileStamp::read(&database).unwrap();
         let untouched = fs::read(&database).unwrap();
+        assert_eq!(explain(&parent, flag, &old).unwrap(), expected);
         assert_eq!(
             operation(&parent, flag, &old, |details, _| {
                 assert_eq!(details, expected);
@@ -231,6 +254,10 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
         let after = FileStamp::read(&database).unwrap();
         let written = fs::read(&database).unwrap();
         assert!(written != untouched);
+        assert_eq!(
+            explain(&parent, flag, &old).unwrap(),
+            expected.replace("status=ready", "status=already-matches")
+        );
         assert_eq!(
             operation(&parent, flag, &old, approve).unwrap().as_deref(),
             Some("outcome=already-matches")
@@ -263,6 +290,145 @@ fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() 
 }
 
 #[test]
+fn registering_a_missing_item_requires_new_review_in_the_reopened_profile() {
+    use iris_data::import::media::{Selection::Favorites, inspect, preview};
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    initialize(&parent);
+    let (old, path) = legacy_media(&parent);
+    let mut blocked = {
+        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let db = Database::open_current(&profile).unwrap();
+        let preview = preview(&old, &db, Favorites).unwrap();
+        assert_eq!(preview.status(), Status::Conflict);
+        assert_eq!(preview.unmatched(), 1);
+        preview
+    };
+    register_sample(&parent, &path);
+    {
+        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let db = Database::open_read_only(&profile).unwrap();
+        assert_eq!(inspect(&old, &db, Favorites).unwrap().status, Status::Ready);
+        assert_eq!(
+            preview(&old, &db, Favorites).err(),
+            Some(ImportError::Database(DbError::ReadOnly))
+        );
+    }
+    {
+        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let mut db = Database::open_current(&profile).unwrap();
+        let before = db.revision().unwrap();
+        assert_eq!(blocked.confirm(&mut db), Err(ImportError::TargetChanged));
+        assert_eq!(blocked.confirm(&mut db), Err(ImportError::Expired));
+        assert_eq!(db.revision().unwrap(), before);
+        let index = LibraryIndex::open(&db).unwrap();
+        assert!(!index.view().entries().next().unwrap().favorite);
+    }
+    let imported = operation(&parent, "--import-favorites", &old, approve).unwrap();
+    assert_eq!(imported.as_deref(), Some("outcome=imported"));
+}
+
+#[test]
+fn media_explanation_keeps_physical_line_numbers_and_never_selects_the_newest_cut() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = initialize(&parent);
+    let (old, path) = legacy_media(&parent);
+    register_sample(&parent, &path);
+    fs::write(&path, b"a new cut").unwrap();
+    register_sample(&parent, &path);
+    let file = old.join("records.tsv");
+    let repeated = fs::read_to_string(&file).unwrap();
+    let row = |uri: &str, favorite: u8| {
+        format!("{}\t{favorite}\t1.000\t2.000\n", hex_encode(uri.as_bytes()))
+    };
+    let data = row("file:///skipped", 0)
+        + &repeated
+        + &row("https://example.invalid/private", 1)
+        + &row("file:///bad%ZZ", 1);
+    fs::write(&file, &data).unwrap();
+    let database = root.join("library.sqlite3");
+    let before = fs::read(&database).unwrap();
+    let expected = format!(
+        "status=conflict source_bytes={} items=3 unmatched=3 offline=0 duplicates=0\n\
+         iris-next: unmatched row=2 reason=ambiguous next=review-library\n\
+         iris-next: unmatched row=3 reason=non-local next=keep-original\n\
+         iris-next: unmatched row=4 reason=unsupported next=keep-original",
+        data.len(),
+    );
+    assert_eq!(explain(&parent, "--import-favorites", &old), Ok(expected));
+    assert_eq!(
+        operation(&parent, "--import-favorites", &old, unexpected),
+        Err(media::UNMATCHED)
+    );
+    let guard = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(old.join("records.lock"))
+        .unwrap();
+    guard.try_lock().unwrap();
+    assert_eq!(explain(&parent, "--import-favorites", &old), Err(BUSY));
+    assert!(fs::read(database).unwrap() == before);
+    assert_eq!(fs::read_to_string(file).unwrap(), data);
+}
+
+#[test]
+fn inspection_and_retries_preserve_disconnected_media_without_opening_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    initialize(&parent);
+    let (old, path) = legacy_media(&parent);
+    register_sample(&parent, &path);
+    let key = {
+        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let mut db = Database::open_current(&profile).unwrap();
+        let mut index = LibraryIndex::open(&db).unwrap();
+        let key = index.view().entries().next().unwrap().key;
+        index
+            .disconnect(&mut db, index.revision(), path.parent().unwrap())
+            .unwrap();
+        key
+    };
+    fs::rename(&path, parent.join("held-media")).unwrap();
+    let flag = "--import-queue";
+    let bytes = fs::metadata(old.join("queue.json")).unwrap().len();
+    let expected =
+        format!("status=ready source_bytes={bytes} items=2 unmatched=0 offline=2 duplicates=1");
+    assert_eq!(explain(&parent, flag, &old).unwrap(), expected);
+    assert_eq!(
+        operation(&parent, flag, &old, |details, _| {
+            assert_eq!(details, expected);
+            Ok(false)
+        }),
+        Ok(None)
+    );
+    assert_eq!(
+        operation(&parent, flag, &old, approve).unwrap().as_deref(),
+        Some("outcome=imported")
+    );
+    assert_eq!(
+        explain(&parent, flag, &old).unwrap(),
+        expected.replace("status=ready", "status=already-matches")
+    );
+    assert_eq!(
+        operation(&parent, flag, &old, approve).unwrap().as_deref(),
+        Some("outcome=already-matches")
+    );
+    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let db = Database::open_read_only(&profile).unwrap();
+    assert!(!LibraryIndex::entry(&db, key).unwrap().available);
+    let catalog = PlaylistStore::catalog(&db).unwrap();
+    assert_eq!(catalog.len(), 1);
+    let store = PlaylistStore::open(&db, catalog[0].version.id)
+        .unwrap()
+        .unwrap();
+    let rows = store.list().rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.track.media == key));
+    assert!(!path.exists());
+}
+
+#[test]
 fn an_existing_playlist_name_is_not_permission_to_replace_it() {
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().canonicalize().unwrap();
@@ -279,6 +445,11 @@ fn an_existing_playlist_name_is_not_permission_to_replace_it() {
     };
     let database = root.join("library.sqlite3");
     let before = FileStamp::read(&database).unwrap();
+    let bytes = fs::metadata(old.join("queue.json")).unwrap().len();
+    assert_eq!(
+        explain(&parent, "--import-queue", &old).unwrap(),
+        format!("status=conflict source_bytes={bytes} items=2 unmatched=0 offline=0 duplicates=1")
+    );
     assert_eq!(
         operation(&parent, "--import-queue", &old, unexpected),
         Err(CONFLICT)

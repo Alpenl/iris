@@ -7,6 +7,40 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, ParsingOptions, ProfileClass}
 const PROFILE_LIMIT: usize = 1024 * 1024;
 const TAG_LIMIT: usize = 128;
 
+/// The JPEG decoder returns None both for untagged images and for an
+/// incomplete APP2 sequence. Never silently show uncorrected samples in
+/// the latter case. Skip entire metadata blocks, including EXIF thumbnails,
+/// and stop at the first scan instead of searching compressed pixels.
+pub(super) fn jpeg_profile<'a>(
+    mut data: &[u8],
+    assembled: Option<&'a [u8]>,
+) -> Result<Option<&'a [u8]>, Error> {
+    if assembled.is_some() {
+        return Ok(assembled);
+    }
+    while let [0xff, marker, rest @ ..] = data {
+        match marker {
+            0x00 | 0xd9 | 0xda => break,
+            0xff => data = &data[1..],
+            0x01 | 0xd0..=0xd8 => data = rest,
+            _ => {
+                let Some(length) = rest.first_chunk::<2>() else {
+                    break;
+                };
+                let len = u16::from_be_bytes(*length) as usize;
+                let Some(body) = rest.get(2..len) else {
+                    break;
+                };
+                if *marker == 0xe2 && body.starts_with(b"ICC_PROFILE\0") {
+                    return Err(Error::ImageProfile);
+                }
+                data = &rest[len..];
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn profile(bytes: &[u8]) -> Result<ColorProfile, Error> {
     if bytes.len() > PROFILE_LIMIT {
         return Err(Error::ImageProfile);
@@ -106,6 +140,21 @@ pub(super) fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_actual_app2_declaration_requires_an_assembled_profile() {
+        let app2 = b"\xff\xe2\0\x12ICC_PROFILE\0\x01\x02ab";
+        for prefix in [
+            &b"\xff\xd8\xff\xfe\0\x16"[..], // nested in a comment
+            b"\xff\xd8\xff\xe1\0\x16",      // embedded EXIF thumbnail
+            b"\xff\xd8\xff\xda",            // past the first scan header
+        ] {
+            let input = [prefix, app2].concat();
+            assert_eq!(jpeg_profile(&input, None), Ok(None));
+        }
+        let input = [&b"\xff\xd8\xff"[..], app2].concat();
+        assert_eq!(jpeg_profile(&input, None), Err(Error::ImageProfile));
+    }
 
     #[test]
     fn srgb_preserves_each_code_including_fully_transparent_rgb() {

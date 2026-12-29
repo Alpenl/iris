@@ -7,7 +7,7 @@ use iris_base::{
     text::{has_control_or_bidi, has_disallowed_multiline_char},
 };
 use iris_data::{
-    annotations::{Draft, Note, NoteId},
+    annotations::{Draft, FrameIssue, Note, NoteId},
     db::{Database, DbError},
 };
 use std::sync::Arc;
@@ -160,7 +160,7 @@ pub(super) enum Reply {
     Loaded(History),
     Selected(usize, Document),
     Saved(Document),
-    Exported(usize),
+    Exported(Vec<FrameIssue>),
 }
 
 fn check(stop: &CancelToken) -> Result<()> {
@@ -184,6 +184,28 @@ fn verified(db: &Database<'_>, selection: Selection) -> Result<Note> {
         return Err(DbError::Conflict);
     }
     Ok(note)
+}
+
+/// A picker result is only a proposal. Reject a changed entry, an occupied
+/// filename or the profile itself before asking the user to confirm.
+pub(super) fn review(
+    db: &Database<'_>,
+    owner: (u64, u64),
+    stop: &CancelToken,
+    selection: Selection,
+    target: super::Destination,
+) -> Result<super::Destination> {
+    if (db.profile_id(), db.session_id()) != owner {
+        return Err(DbError::Stale);
+    }
+    check(stop)?;
+    verified(db, selection)?;
+    if target.path.starts_with(db.profile().root()?) {
+        return Err(DbError::Invalid);
+    }
+    target.anchor.check().map_err(|_| DbError::Stale)?;
+    check(stop)?;
+    Ok(target)
 }
 
 fn editor(db: &Database<'_>, selection: Selection) -> Result<Draft> {
@@ -323,7 +345,7 @@ pub(super) fn run(
             let issues = note.export_checked(db, &destination.path, || {
                 !stop.is_cancelled() && destination.anchor.check().is_ok()
             })?;
-            Ok(Reply::Exported(issues.len()))
+            Ok(Reply::Exported(issues))
         }
     }
 }

@@ -37,6 +37,10 @@ impl Control {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
+
+    pub(super) fn same_invocation(&self, other: &Self) -> bool {
+        self.cancel.same_token(&other.cancel)
+    }
 }
 
 impl Jobs {

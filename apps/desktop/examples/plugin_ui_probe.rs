@@ -24,9 +24,14 @@ mod native {
         App, Application, Context, Entity, FocusHandle, KeyDownEvent, QuitMode, SharedString,
         WeakFocusHandle, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
     };
+    use iris_app::{
+        Player, State,
+        resume::{ContentId, ContentRevision, Markers, MediaKey, ProfileId, Target},
+    };
+    use iris_plugin_host::ProfileMode;
     use std::{
         cell::Cell,
-        io::{Read, Write},
+        io::{BufRead, Read, Write},
         rc::{Rc, Weak},
         time::{Duration, Instant},
     };
@@ -43,6 +48,7 @@ mod native {
         Revoke,
         Regrant,
         Remount,
+        Unmount,
     }
 
     struct Sample {
@@ -67,6 +73,7 @@ mod native {
                         [s] if s == "revoke" => Some(Delay::Revoke),
                         [s] if s == "regrant" => Some(Delay::Regrant),
                         [s] if s == "remount" => Some(Delay::Remount),
+                        [s] if s == "unmount" => Some(Delay::Unmount),
                         _ => return Err("unexpected reply test"),
                     };
                     (Some(name.clone()), delay)
@@ -122,7 +129,10 @@ mod native {
         pending: Option<Activation>,
         signal: Option<async_channel::Sender<()>>,
         activating: bool,
-        bookmarks: usize,
+        player: Player,
+        target: Target,
+        digest: String,
+        bookmarks: Markers,
         denied: usize,
         expired: usize,
     }
@@ -166,15 +176,15 @@ mod native {
                 .is_some_and(|mark| mark.is_focused(window))
         }
 
-        // Only the experiment driver has the JS fixture. One focused key
-        // asks it to activate. Never execute a script or wait on the UI thread.
+        // Only the experiment driver has the JS fixture. Each accepted
+        // press asks it to run once, including AX actions after a remount.
         fn press(&mut self, action: &Activation, cx: &mut Context<Self>) {
             if self.activating {
                 eprintln!("plugin-ui failed: duplicate activation");
                 return;
             }
             if self.is_current(action)
-                && let Some(entry) = self.sample.script.take()
+                && let Some(entry) = self.sample.script.clone()
             {
                 self.activating = true;
                 let origin = action.clone();
@@ -193,14 +203,16 @@ mod native {
                         }
                     }
                     let mut command = String::new();
-                    input.take(128).read_to_string(&mut command)?;
+                    input.take(128).read_line(&mut command)?;
                     Ok::<_, std::io::Error>(command)
                 });
                 cx.spawn(async move |view, cx| {
                     let command = response.await;
                     let _ = view.update(cx, |view, cx| {
                         view.activating = false;
-                        if command.is_ok_and(|name| name == view.sample.command) {
+                        if command.is_ok_and(|line| {
+                            line.strip_suffix('\n') == Some(view.sample.command.as_str())
+                        }) {
                             view.bookmark(&origin);
                         } else {
                             eprintln!("plugin-ui failed: unexpected script reply");
@@ -222,8 +234,19 @@ mod native {
             } else if !self.is_current(action) {
                 self.expired += 1;
             } else {
+                let id = format!("mark-{}", self.bookmarks.items().len());
+                if !self.target.add_marker(
+                    &self.player,
+                    &self.digest,
+                    &mut self.bookmarks,
+                    id,
+                    self.sample.label.to_string(),
+                    None,
+                ) {
+                    eprintln!("plugin-ui failed: application rejected the marker");
+                    return;
+                }
                 self.pending.get_or_insert_with(|| action.clone());
-                self.bookmarks += 1;
             }
         }
     }
@@ -273,8 +296,9 @@ mod native {
                         match slot {
                             Slot::Close => window.remove_window(),
                             Slot::Restore => {
+                                // Closing a view alone must retire its actions even
+                                // when no separate permission change has happened.
                                 view.mounted = None;
-                                view.grant = None;
                                 window.focus(&view.root, cx);
                             }
                             Slot::Mark => view.press(&action, cx),
@@ -359,6 +383,14 @@ mod native {
                 return Err("native action timeout");
             }
             let view = self.root.read(cx);
+            let marks = view.bookmarks.items();
+            if marks
+                .iter()
+                .any(|mark| mark.position_ms != 7250 || mark.label != "标记片段")
+            {
+                return Err("wrong marker time or label");
+            }
+            let bookmarks = marks.len();
             let named = |w: &Window| ax::inspect(w, "mark", Some("标记片段"));
             let next = match self.step {
                 Layout if !window.is_visible() || !named(window)? => Layout,
@@ -382,7 +414,7 @@ mod native {
                     ax::send_key("space", window, cx)?;
                     Keyboard
                 }
-                Keyboard if view.activating && view.bookmarks == 0 => {
+                Keyboard if view.activating && bookmarks == 0 => {
                     if self.waiting.try_recv().is_err() {
                         return Ok(Some(Keyboard));
                     }
@@ -394,18 +426,20 @@ mod native {
                         self.previous =
                             Some(ax::button(window, "mark")?.ok_or("AX button missing")?);
                     }
-                    self.root.update(cx, Workspace::revoke);
-                    println!("plugin-ui: revoked");
+                    if !matches!(delay, Delay::Unmount) {
+                        self.root.update(cx, Workspace::revoke);
+                        println!("plugin-ui: revoked");
+                    }
                     match delay {
                         Delay::Revoke => Late,
                         Delay::Regrant => Regrant,
-                        Delay::Remount => {
+                        Delay::Remount | Delay::Unmount => {
                             ax::send_key("shift-tab", window, cx)?;
                             Return
                         }
                     }
                 }
-                Keyboard if view.bookmarks == 1 && view.mark_focused(window) => {
+                Keyboard if bookmarks == 1 && view.mark_focused(window) => {
                     println!("plugin-ui: keyboard");
                     let target = ax::button(window, "mark")?.ok_or("AX button missing")?;
                     if !target.perform_press() {
@@ -414,14 +448,14 @@ mod native {
                     self.previous = Some(target);
                     Assistive
                 }
-                Assistive if view.bookmarks == 1 => Assistive,
-                Assistive if view.bookmarks == 2 => {
+                Assistive if bookmarks == 1 => Assistive,
+                Assistive if bookmarks == 2 => {
                     println!("plugin-ui: assistive");
                     self.root.update(cx, Workspace::revoke);
                     ax::send_key("enter", window, cx)?;
                     Denied
                 }
-                Denied if view.bookmarks == 2 && view.denied == 1 => {
+                Denied if bookmarks == 2 && view.denied == 1 => {
                     println!("plugin-ui: denied");
                     ax::send_key("shift-tab", window, cx)?;
                     Return
@@ -441,20 +475,31 @@ mod native {
                 }
                 Default if view.close.is_focused(window) => {
                     println!("plugin-ui: restored");
-                    self.root.update(cx, Workspace::remount);
-                    Reopened
+                    if matches!(view.sample.delay, Some(Delay::Unmount)) {
+                        Late
+                    } else {
+                        self.root.update(cx, Workspace::remount);
+                        Reopened
+                    }
                 }
                 Reopened if !ax::button_updated(window, "mark", "标记片段")? => Reopened,
                 Reopened
                     if matches!(view.sample.delay, Some(Delay::Remount))
                         && view.activating
                         && view.grant.is_some()
-                        && (view.bookmarks, view.expired, view.denied) == (0, 0, 0) =>
+                        && (bookmarks, view.expired, view.denied) == (0, 0, 0) =>
                 {
                     println!("plugin-ui: remounted");
                     Late
                 }
-                Reopened if view.expired == 1 && view.bookmarks == 2 => {
+                Reopened
+                    if matches!(view.sample.delay, Some(Delay::Unmount))
+                        && (bookmarks, view.expired, view.denied) == (0, 1, 0) =>
+                {
+                    println!("plugin-ui: remounted");
+                    PressFresh
+                }
+                Reopened if view.expired == 1 && bookmarks == 2 => {
                     let old = self.previous.take().ok_or("missing old AX button")?;
                     if old.perform_press() {
                         return Err("retired AX button still active");
@@ -465,8 +510,8 @@ mod native {
                     }
                     Retired
                 }
-                Retired if view.bookmarks == 2 => Retired,
-                Retired if (view.bookmarks, view.expired, view.denied) == (3, 1, 1) => {
+                Retired if bookmarks == 2 => Retired,
+                Retired if (bookmarks, view.expired, view.denied) == (3, 1, 1) => {
                     println!("plugin-ui: retired");
                     return Ok(None);
                 }
@@ -476,7 +521,17 @@ mod native {
                     Late
                 }
                 Late if view.activating => Late,
-                Late if view.bookmarks != 0 => return Err("late reply changed the live view"),
+                Late if bookmarks != 0 => return Err("late reply changed the live view"),
+                Late if matches!(view.sample.delay, Some(Delay::Unmount))
+                    && view.mounted.is_none()
+                    && view.grant.is_some()
+                    && view.close.is_focused(window)
+                    && (view.expired, view.denied) == (1, 0) =>
+                {
+                    println!("plugin-ui: reply expired");
+                    self.root.update(cx, Workspace::remount);
+                    Reopened
+                }
                 Late if view.mounted.is_some() => {
                     match (
                         view.sample.delay,
@@ -497,7 +552,7 @@ mod native {
                 }
                 // Let the current grant reach the rendered action. On same-view
                 // reauthorization, the original AX button must still work.
-                PressFresh if view.grant.is_some() && view.bookmarks == 0 => {
+                PressFresh if view.grant.is_some() && bookmarks == 0 => {
                     let accepted = if matches!(view.sample.delay, Some(Delay::Regrant)) {
                         view.mark_focused(window)
                             && self
@@ -513,8 +568,8 @@ mod native {
                     }
                     Fresh
                 }
-                Fresh if view.bookmarks == 0 => Fresh,
-                Fresh if view.bookmarks == 1 && view.denied + view.expired == 1 => {
+                Fresh if bookmarks == 0 => Fresh,
+                Fresh if bookmarks == 1 && view.denied + view.expired == 1 => {
                     println!("plugin-ui: fresh");
                     return Ok(None);
                 }
@@ -531,6 +586,34 @@ mod native {
 
     pub(super) fn run() -> Result<(), &'static str> {
         let sample = Sample::read()?;
+        // The clock and media identity are synthetic. Use the player's actual
+        // marker rules in memory, with no media backend or user profile.
+        let mut player = Player::default();
+        let load = player.open("probe.y4m".into()).ok_or("missing load")?.id();
+        let target = Target {
+            mode: ProfileMode::Normal,
+            session: 1,
+            media: MediaKey {
+                profile: ProfileId(1),
+                content: ContentId(2),
+                revision: ContentRevision(3),
+            },
+            load,
+        };
+        let digest = "ab".repeat(32);
+        if !player.observe(
+            load,
+            State {
+                position: Duration::from_millis(7250),
+                duration: Some(Duration::from_secs(12)),
+                ..State::default()
+            },
+        ) {
+            return Err("missing playback clock");
+        }
+        let bookmarks = target
+            .markers(&player, &digest, None)
+            .ok_or("missing markers")?;
         let completed = Rc::new(Cell::new(false));
         let success = completed.clone();
         Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
@@ -555,7 +638,10 @@ mod native {
                         grant: Some(Rc::new(())),
                         pending: None,
                         activating: false,
-                        bookmarks: 0,
+                        player,
+                        target,
+                        digest,
+                        bookmarks,
                         denied: 0,
                         expired: 0,
                     });

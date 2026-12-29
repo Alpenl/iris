@@ -72,7 +72,7 @@ impl Service {
         } else {
             Ok(Reply {
                 credential: id(31),
-                device: local().device,
+                device: request.local().device,
                 expires_at: later(now),
                 grant: Granted::Iris(identity),
             })

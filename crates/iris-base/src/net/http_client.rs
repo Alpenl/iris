@@ -504,7 +504,28 @@ pub fn open_stream_once(
     cancel: &HttpCancel,
     deadline: Instant,
 ) -> Result<HttpStream> {
-    open_stream_inner(req, scope.source(), scope, cancel, Some(deadline), 0)
+    open_stream_once_checked(req, scope, cancel, deadline, None)
+}
+
+/// Like open_stream_once, with one earlier check on a shared response.
+/// Once that time is reached the remaining reader must still be active.
+/// The request token still handles immediate withdrawal of all readers.
+pub fn open_stream_once_checked(
+    req: Request<'_>,
+    scope: &NetworkScope,
+    cancel: &HttpCancel,
+    deadline: Instant,
+    recheck: Option<(Instant, &HttpCancel)>,
+) -> Result<HttpStream> {
+    open_stream_inner(
+        req,
+        scope.source(),
+        scope,
+        cancel,
+        Some(deadline),
+        0,
+        recheck,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -617,6 +638,7 @@ fn open_stream_with_credentials(
         cancel,
         deadline,
         MAX_REDIRECTS,
+        None,
     )
 }
 
@@ -627,6 +649,7 @@ fn open_stream_inner(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
     redirect_limit: usize,
+    recheck: Option<(Instant, &HttpCancel)>,
 ) -> Result<HttpStream> {
     let Request {
         method,
@@ -657,6 +680,9 @@ fn open_stream_inner(
     for redirect in 0..=redirect_limit {
         let (mut transport, registration, proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
+        if let Some((at, remaining)) = recheck {
+            transport.recheck_read_at(at, remaining)?;
+        }
         let target = http_request_target(&cur_url, &proxy_mode);
         let host = host_header(&cur_url);
         let mut wire = String::with_capacity(256 + target.len());

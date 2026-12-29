@@ -6,10 +6,10 @@ pub(crate) mod relink;
 
 use crate::{profile::ProfileClient, startup};
 use directory::Directory;
-use iris_app::{LocalBatch, resume::MediaKey};
-use iris_base::rt::CancelToken;
+use iris_app::{LocalBatch, OpenIntent, file_intent, resume::MediaKey};
+use iris_base::{fs_util::FileStamp, rt::CancelToken};
 use iris_data::library::{IndexError, LibraryIndex, Scan};
-use std::{io::ErrorKind, path::PathBuf};
+use std::{collections::HashMap, io::ErrorKind, path::PathBuf};
 
 const BUSY: &str = "资料库暂不可用，请稍后重试";
 const CHANGED: &str = "文件或资料库已更改，请重新选择";
@@ -135,7 +135,50 @@ pub(crate) async fn prepare(
     })
 }
 
+pub(crate) type PreviewStamps = HashMap<usize, FileStamp>;
+
+pub(crate) struct GalleryBatch {
+    pub batch: LocalBatch,
+    pub keys: Vec<Option<MediaKey>>,
+    pub stamps: PreviewStamps,
+}
+
 impl Prepared {
+    /// Join the single-directory scan to the final sorted slots off the UI
+    /// thread. Neither the path nor the version comes from a later reopen.
+    pub(crate) async fn publish_gallery(
+        self,
+        client: &ProfileClient,
+    ) -> Result<GalleryBatch, &'static str> {
+        if self.cancel.is_cancelled() {
+            return Err(INTERRUPTED);
+        }
+        let mut photos = self
+            .scan
+            .file_stamps()
+            .filter(|(path, _)| file_intent(path) == OpenIntent::Image)
+            .filter_map(|(path, stamp)| Some((path.file_name()?.to_owned(), stamp)))
+            .collect::<HashMap<_, _>>();
+        let (batch, keys) = self.publish(client).await?;
+        // Directory::into_batch already checked the exact paths. Slot zero
+        // is the directory marker, even when it has an image-like name.
+        let stamps = batch
+            .items()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(slot, item)| Some((slot, photos.remove(item.path()?.file_name()?)?)))
+            .collect();
+        if !photos.is_empty() {
+            return Err(CHANGED);
+        }
+        Ok(GalleryBatch {
+            batch,
+            keys,
+            stamps,
+        })
+    }
+
     /// Run in the background after rechecking the window, profile session
     /// and input gesture. Sorting does not occupy the profile writer.
     pub(crate) async fn publish(
@@ -225,7 +268,13 @@ mod tests {
             let fresh = prepare(&client, folder.clone(), CancelToken::new())
                 .await
                 .unwrap();
-            let (batch, keys) = fresh.publish(&client).await.unwrap();
+            let GalleryBatch {
+                batch,
+                keys,
+                stamps,
+            } = fresh.publish_gallery(&client).await.unwrap();
+            assert_eq!(stamps.len(), 1);
+            assert_eq!(stamps.get(&2).copied(), FileStamp::read(&image).unwrap());
             assert_eq!(batch.items()[1].path(), Some(clip.as_path()));
             assert_eq!(batch.items()[2].path(), Some(image.as_path()));
             assert_eq!(keys.len(), 3);
@@ -245,7 +294,12 @@ mod tests {
                 None
             );
             let refreshed = prepare(&client, folder, CancelToken::new()).await.unwrap();
-            let (_, next) = refreshed.publish(&client).await.unwrap();
+            let GalleryBatch {
+                keys: next,
+                stamps: rescanned,
+                ..
+            } = refreshed.publish_gallery(&client).await.unwrap();
+            assert_eq!(rescanned, stamps);
             assert_ne!(next[1], keys[1]);
             assert_eq!(next[2], keys[2]);
             assert_eq!(next[3], keys[1]);

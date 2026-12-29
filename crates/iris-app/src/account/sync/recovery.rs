@@ -147,30 +147,35 @@ impl Preview {
             }
         }
         let mut used = self.changes;
-        let pending = account.outbox.pending.get(&local.space);
-        if let Some(pending) = pending {
+        if let Some(pending) = account.outbox.pending.get(&local.space) {
             used.extend(pending.keys().copied());
         }
-        let mut resolved = Vec::new();
         let mut rows = Vec::with_capacity(self.summary.rows.len());
         for row in &self.summary.rows {
-            let next = row.merged(decisions.remove(&row.key()), &mut used)?;
-            if let Some(id) = row.local.and_then(|r| r.change)
-                && next.local.change != Some(id)
-                && pending.is_some_and(|p| p.contains_key(&id))
-            {
-                resolved.push(id);
-            }
-            rows.push(next);
+            rows.push(row.merged(decisions.remove(&row.key()), &mut used)?);
         }
         if !decisions.is_empty() {
             return Err(PreviewError::InconsistentRecord);
         }
         let revision = commit(&rows).ok_or(PreviewError::CommitFailed)?;
-        if let Some(pending) = account.outbox.pending.get_mut(&local.space) {
-            for id in resolved {
+        // Mirror only the committed resolutions. A local or combined choice
+        // creates a pending edit even if this device has never sent a batch.
+        // Delivery still requires a fresh comparison and explicit approval.
+        let pending = account.outbox.pending.entry(local.space).or_default();
+        for (row, next) in self.summary.rows.iter().zip(&rows) {
+            let previous = row.local.and_then(|edit| edit.change);
+            if previous == next.local.change {
+                continue;
+            }
+            if let Some(id) = previous {
                 pending.remove(&id);
             }
+            if let Some(change) = next.local.change {
+                pending.insert(change, next.local);
+            }
+        }
+        if pending.is_empty() {
+            account.outbox.pending.remove(&local.space);
         }
         account.accepted_sync(remote);
         Ok(Cursor {

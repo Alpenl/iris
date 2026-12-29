@@ -1,5 +1,7 @@
 //! Only publish checked marker rows. Reads and writes use the shared profile
 //! queue. The window holds a single outstanding read or edit for this cut.
+mod panel;
+
 use super::{Desktop, scale};
 use crate::progress::markers::{Access, Read, Row};
 use futures::FutureExt;
@@ -22,6 +24,7 @@ pub(super) struct Notes {
     items: Option<Rc<Markers>>,
     pending: bool,
     pressed: Option<String>,
+    panel: Option<panel::Panel>,
     _read: Option<Task<bool>>,
 }
 
@@ -45,7 +48,8 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn marker_available(&self, command: Command) -> bool {
-        if self.timeline.pressing()
+        if self.marker_panel_open()
+            || self.timeline.pressing()
             || self.timeline.notes.pending
             || !self.marker_access().is_some_and(|t| t.markers_ready())
         {

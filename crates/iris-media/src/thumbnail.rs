@@ -118,17 +118,29 @@ pub fn load(
     previous: Option<FileStamp>,
     stop: &CancelToken,
 ) -> Result<Option<Thumbnail>, Error> {
-    read(path, previous, stop, true)
+    read(path, None, previous, stop, true)
+}
+
+/// Load only the file observed by the committed directory scan. A cached tile
+/// cannot authorize a different version, even if its own revision is current.
+pub fn load_indexed(
+    path: &Path,
+    observed: FileStamp,
+    previous: Option<FileStamp>,
+    stop: &CancelToken,
+) -> Result<Option<Thumbnail>, Error> {
+    read(path, Some(observed), previous, stop, true)
 }
 
 /// Explicit reference image for a comparison. This keeps the oriented
 /// original within the playback decoder's limits. Never use for list rows.
 pub fn reference(path: &Path, stop: &CancelToken) -> Result<Thumbnail, Error> {
-    read(path, None, stop, false)?.ok_or(Error::Open)
+    read(path, None, None, stop, false)?.ok_or(Error::Open)
 }
 
 fn read(
     path: &Path,
+    observed: Option<FileStamp>,
     previous: Option<FileStamp>,
     stop: &CancelToken,
     reduce: bool,
@@ -145,6 +157,9 @@ fn read(
         .ok_or(Error::Open)?;
     let meta = file.metadata().map_err(|_| Error::Open)?;
     let revision = FileStamp::from_file(&file, &meta).map_err(|_| Error::Open)?;
+    if observed.is_some_and(|grant| grant != revision) {
+        return Err(Error::Open);
+    }
     if revision.len() > MAX_INPUT as u64 {
         return Err(Error::ImageLimit);
     }

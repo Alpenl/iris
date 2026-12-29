@@ -287,11 +287,23 @@ impl Desktop {
         receipts: &[Receipt],
         cx: &mut Context<Self>,
     ) {
-        if self.player.state().still_image {
-            self.transport_retired(id, cx);
+        // Returning before the automatic pause was acknowledged can resume
+        // from this callback instead of MediaTargets::release. Both paths
+        // must still refer to the window and login that granted the pause.
+        let view = cx.entity_id();
+        let state = cx.default_global::<MediaTargets>();
+        let Some(owner) = state.owners.iter().find(|owner| owner.id == id) else {
+            return;
+        };
+        if owner.attachment || owner.view.entity_id() != view || !self.player.is_current(id) {
             return;
         }
-        let state = cx.default_global::<MediaTargets>();
+        if self.player.state().still_image
+            || owner.session != self.profile.as_ref().map(|p| p.session_id())
+        {
+            state.retire(id);
+            return;
+        }
         let release = state.targets.observe(id, self.player.phase(), receipts);
         state.wake(id);
         if release.is_some() {

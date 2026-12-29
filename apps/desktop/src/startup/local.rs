@@ -99,7 +99,7 @@ fn file_url(raw: &str) -> Option<PathBuf> {
     (path.is_absolute() && is_local(&path)).then_some(path)
 }
 
-fn is_local(path: &Path) -> bool {
+pub(crate) fn is_local(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };

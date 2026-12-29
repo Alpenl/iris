@@ -362,7 +362,26 @@ fn viewer_fixture_needs_an_isolated_read_only_declaration() {
 #[test]
 #[ignore = "requires install_viewer_fixture and independently checked IRIS_VIEWER_SHA256"]
 fn signed_viewer_fixture_reads_and_turns_one_page() {
-    let (dir, profile) = signed_fixture(("release/example.viewer-v0.0.1.irisplugin", 32 << 20));
+    signed_viewer(
+        "example.viewer",
+        crate::ui::plugins::viewers::tests::exercise_viewer,
+    );
+}
+
+#[test]
+#[ignore = "requires install_leaf_viewer_fixture and independently checked IRIS_VIEWER_SHA256"]
+fn signed_leaf_viewer_fixture_reads_three_pages() {
+    signed_viewer(
+        "studio.leaf",
+        crate::ui::plugins::viewers::tests::exercise_leaf,
+    );
+}
+
+fn signed_viewer(id: &str, exercise: fn(&mut PluginCenter, Scope, &Path)) {
+    use crate::ui::plugins::offline::package::{Management, Review as PackageReview};
+
+    let archive = format!("release/{id}-v0.0.1.irisplugin");
+    let (dir, profile) = signed_fixture((&archive, 32 << 20));
     let key = scope(&profile);
     let trust = LocalTrust::default();
     let token = CancelToken::new();
@@ -374,7 +393,7 @@ fn signed_viewer_fixture_reads_and_turns_one_page() {
         .unwrap()
         .review(&token)
         .unwrap();
-    assert_eq!(review.proof.approval.plugin_id, "example.viewer");
+    assert_eq!(review.proof.approval.plugin_id, id);
     assert_eq!(review.proof.approval.repository, "offline/viewer-fixture");
     assert_eq!(review.proof.approval.version, "0.0.1");
     assert_eq!(
@@ -384,7 +403,7 @@ fn signed_viewer_fixture_reads_and_turns_one_page() {
             .to_ascii_lowercase()
     );
     assert!(review.summary().contains("单文件只读"));
-    assert!(trust.verify("example.viewer", "0.0.1").is_err());
+    assert!(trust.verify(id, "0.0.1").is_err());
     review.install(&profile, &token).unwrap();
     scan(&mut center, &profile);
     let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
@@ -400,13 +419,32 @@ fn signed_viewer_fixture_reads_and_turns_one_page() {
         [(Capability::ReadSelectedResource, Grant::None)]
     );
     assert!(list.offers.is_empty());
-    crate::ui::plugins::viewers::tests::exercise_viewer(
-        &mut center,
-        key,
-        &dir.path().canonicalize().unwrap(),
-    );
+    exercise(&mut center, key, &dir.path().canonicalize().unwrap());
     assert!(matches!(
-        trust.verify("example.viewer", "0.0.1"),
+        trust.verify(id, "0.0.1"),
+        Err(InstallError::Revoked)
+    ));
+
+    scan(&mut center, &profile);
+    let revoked = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    assert!(revoked.current().unwrap().status == Status::Unverified);
+    assert!(revoked.offers.is_empty());
+    let selected = center.selected_release(key, &revoked).unwrap();
+    let (store, authority) = center.installer(key, &revoked).unwrap();
+    let removal = PackageReview::manage(
+        key,
+        store.unwrap(),
+        authority,
+        selected,
+        Management::Uninstall,
+    );
+    assert!(center.retire_selection(key, &revoked, removal.prior().unwrap(), removal.revoking()));
+    removal.apply(&profile, &token).unwrap();
+    scan(&mut center, &profile);
+    let empty = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    assert!(empty.items.is_empty() && empty.offers.is_empty());
+    assert!(matches!(
+        source(&profile, &trust).unwrap().review(&token),
         Err(InstallError::Revoked)
     ));
     center.take_runner().shutdown().unwrap();

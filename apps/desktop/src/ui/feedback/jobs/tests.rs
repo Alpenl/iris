@@ -6,6 +6,8 @@ use futures::executor::block_on;
 use iris_data::ProfileMode;
 use std::{fs, sync::mpsc, time::Duration};
 
+mod attachments;
+
 type Reply = Pending<Result<Draft, DbError>>;
 
 fn queue(client: &ProfileClient, request: Request, token: CancelToken) -> Reply {
@@ -76,6 +78,23 @@ fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text
     );
     assert_eq!(drafts.shown(), Some("其他窗口的文字"));
     assert!(drafts.request(Save, Some(&own)).is_none());
+    // Composition can also begin while the writer rechecks the revision
+    // selected for restore. A fresh read is required before another action.
+    let interrupted = run(&client, drafts.request(Restore, None).unwrap());
+    assert_eq!(
+        drafts.accept(interrupted, Restore, true),
+        Ok(Storage::Written)
+    );
+    assert!(drafts.shown().is_none());
+    for denied in [Restore, Delete, Replace] {
+        assert!(drafts.request(denied, Some(&own)).is_none());
+    }
+    let reread = run(&client, drafts.request(ShowDraft, None).unwrap());
+    assert_eq!(
+        drafts.accept(reread, ShowDraft, false),
+        Ok(Storage::Reviewed)
+    );
+    assert_eq!(drafts.shown(), Some("其他窗口的文字"));
     let late = run(&client, drafts.request(Restore, None).unwrap());
     let old_delete = drafts.request(Delete, None).unwrap();
     let changed = run(
@@ -105,6 +124,68 @@ fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text
         Ok(Storage::Reviewed)
     );
     assert_eq!(run(&peer, Request::Read(None)).text(), Some(own.author()));
+    writer.shutdown().unwrap();
+}
+
+#[test]
+fn replacing_a_draft_with_the_same_generation_and_length_requires_a_fresh_review() {
+    use Command::{Delete, Replace, Restore, Retry, ShowDraft};
+    let root = tempfile::tempdir().unwrap();
+    let writer = block_on(ProfileWorker::start(
+        root.path().into(),
+        ProfileMode::Normal,
+    ))
+    .unwrap();
+    let client = writer.client();
+    let empty = run(&client, Request::Read(None));
+    let original = run(
+        &client,
+        Request::Replace(empty.revision(), Some("line-A".into())),
+    );
+    let mut drafts = Drafts::default();
+    let shown = run(&client, drafts.request(ShowDraft, None).unwrap());
+    assert_eq!(
+        drafts.accept(shown, ShowDraft, false),
+        Ok(Storage::Reviewed)
+    );
+    let current = FeedbackPreview::new("未保存的本次文字").unwrap();
+    let stale = [Restore, Replace, Delete].map(|cmd| drafts.request(cmd, Some(&current)).unwrap());
+
+    // A restored file can legitimately carry the same counter. Retain
+    // both fixture files so the old object identity cannot be recycled.
+    let path = root.path().join("iris-next/feedback-draft.json");
+    let backup = root.path().join("old-draft.json");
+    let initial = fs::read_to_string(&path).unwrap();
+    let replaced = initial.replace("line-A", "line-B");
+    assert_ne!(initial, replaced);
+    assert_eq!(initial.len(), replaced.len());
+    fs::rename(&path, &backup).unwrap();
+    fs::write(&path, &replaced).unwrap();
+    for request in stale {
+        assert!(matches!(
+            finish(queue(&client, request, CancelToken::new())),
+            Err(DbError::Conflict)
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), replaced);
+    }
+    assert_eq!(fs::read_to_string(&backup).unwrap(), initial);
+    assert_eq!(current.text(), "未保存的本次文字");
+    drafts.forget();
+    let found = run(&client, drafts.request(Retry, None).unwrap());
+    assert_eq!(
+        found.revision().generation(),
+        original.revision().generation()
+    );
+    assert!(found.revision() != original.revision());
+    assert_eq!(drafts.accept(found, Retry, false), Ok(Storage::Written));
+    assert!(drafts.request(Restore, None).is_none());
+    let shown = run(&client, drafts.request(ShowDraft, None).unwrap());
+    assert_eq!(
+        drafts.accept(shown, ShowDraft, false),
+        Ok(Storage::Reviewed)
+    );
+    let restored = run(&client, drafts.request(Restore, None).unwrap());
+    assert_eq!(restored.text(), Some("line-B"));
     writer.shutdown().unwrap();
 }
 

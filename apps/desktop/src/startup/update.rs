@@ -71,9 +71,7 @@ fn installation(info: Installation, evidence: &str) -> String {
 
 fn recovery(record: Selection) -> String {
     let phase = match record.phase {
-        Phase::Selected if record.retained => {
-            "phase=committed preserve=current-work no-downgrade".to_owned()
-        }
+        Phase::Selected if record.retained => "phase=committed preserve=current-work".to_owned(),
         Phase::Selected => "phase=selected preserve=current-pair".to_owned(),
         Phase::Prepared(sequence) => {
             format!("phase=prepared uncommitted={sequence} preserve=selected-pair")
@@ -82,8 +80,9 @@ fn recovery(record: Selection) -> String {
             format!("phase=trial uncommitted={sequence} preserve=selected-pair")
         }
     };
+    let protection = if record.retained { " no-downgrade" } else { "" };
     format!(
-        "scope=selector-only selected={} data-format={} retained={} {phase} recovery=blocked reason=requires-live-authorization-and-program-profile-verification",
+        "scope=selector-only selected={} data-format={} retained={} {phase}{protection} recovery=blocked reason=requires-live-authorization-and-program-profile-verification",
         record.sequence, record.data_format, record.retained
     )
 }
@@ -210,6 +209,15 @@ mod tests {
             let text = recovery(record);
             assert!(text.contains("selected=7") && text.contains("uncommitted=8"));
             assert!(text.contains("preserve=selected-pair") && text.contains("recovery=blocked"));
+            // The previous commit can already contain new work when a
+            // subsequent update is interrupted.
+            assert!(text.contains("no-downgrade"));
+            let first = recovery(Selection {
+                retained: false,
+                ..record
+            });
+            assert!(first.contains("preserve=selected-pair"));
+            assert!(!first.contains("phase=committed"));
         }
         record.phase = Phase::Selected;
         let committed = recovery(record);

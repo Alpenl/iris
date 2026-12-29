@@ -79,6 +79,16 @@ pub struct Scan {
     observations: Vec<Observation>,
 }
 
+impl Scan {
+    /// Ephemeral versions of the handles inspected by this scan. Use only
+    /// with the original directory grants after successful publication.
+    pub fn file_stamps(&self) -> impl Iterator<Item = (&Path, FileStamp)> {
+        self.observations
+            .iter()
+            .map(|entry| (entry.file.path.as_path(), entry.stamp))
+    }
+}
+
 /// A transient match from one granted local file, never a grant to open it.
 pub struct LocalMatch {
     base: LibraryRevision,

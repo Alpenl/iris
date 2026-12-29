@@ -93,6 +93,33 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(json.loads(queue.invalid[1])["version"], 2)
         self.assertEqual(probe.snapshot(player.case), before)
 
+    def test_media_inspection_has_explicit_scope_exact_rows_and_no_authority(self):
+        player = self.player
+        action = "import-queue"
+        data = b"sample"
+        rows = [(2, "not-indexed", "gallery-add-folder"), (3, "non-local", "keep-original")]
+        report = (b"iris-next: inspection action=import-queue status=conflict source_bytes=6 "
+                  b"items=2 unmatched=2 offline=0 duplicates=0\n"
+                  b"iris-next: unmatched row=2 reason=not-indexed next=gallery-add-folder\n"
+                  b"iris-next: unmatched row=3 reason=non-local next=keep-original\n")
+        with patch.object(probe.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, report, b"")
+            player.explain_media(action, player.old, data, rows)
+            self.assertEqual(run.call_args.args[0], [player.binary, "--profile-dir", player.parent,
+                                                     "--import-queue", player.old, "--explain"])
+            self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            for code, out, error in (
+                (1, report, b""), (0, report, b"path"), (0, report + TOKEN, b""),
+                (0, report.replace(b"row=2", b"row=1"), b""),
+                (0, report.replace(b"non-local", b"not-indexed"), b""),
+                (0, report.replace(b"inspection", b"completed"), b""),
+                (0, report.replace(b"unmatched=2", b"unmatched=1"), b""),
+                (0, report.replace(b"gallery-add-folder", b"gallery-add-folder confirm=" + TOKEN), b""),
+            ):
+                run.return_value = subprocess.CompletedProcess([], code, out, error)
+                with self.assertRaises(RuntimeError):
+                    player.explain_media(action, player.old, data, rows)
+
     def test_cleanup_and_home_isolation_even_on_failure(self):
         selected = []
 

@@ -232,7 +232,8 @@ impl Desktop {
                 _ => self.command_available(cmd, target.owner),
             },
         )
-        .into_iter();
+        .into_iter()
+        .filter(|row| row.item != Item::TimeMarkers || self.can_open_markers());
         #[cfg(feature = "devtools")]
         let candidates = candidates.filter(|row| match row.item {
             Item::Trial(choice) => nav.trial.as_ref().is_some_and(|client| {
@@ -514,6 +515,10 @@ impl Desktop {
             Item::PhotoMarks => {
                 self.dismiss_palette(window, cx);
                 self.begin_photo_marks(window, cx);
+            }
+            Item::TimeMarkers => {
+                self.dismiss_palette(window, cx);
+                self.begin_marker_panel(window, cx);
             }
             Item::Notes => {
                 self.dismiss_palette(window, cx);

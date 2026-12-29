@@ -90,6 +90,11 @@ impl Desktop {
             Back | Discard | Keep => {
                 d.discard = action == Back && d.dirty(cx);
                 if !d.discard && action != Keep {
+                    if d.page == Page::Issues {
+                        d.issues.clear();
+                        d.document = cx.focus_handle();
+                        d.scroll = gpui::ScrollHandle::new();
+                    }
                     d.destination = None;
                     d.excerpt = None;
                     d.page = Page::Browse;

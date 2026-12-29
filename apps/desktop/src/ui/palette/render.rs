@@ -50,6 +50,7 @@ impl Desktop {
             Item::FolderSkip(edit) => edit.id().into(),
             Item::Reference(mode) if mode.preview() => "palette-silent-preview".into(),
             Item::Reference(_) => "palette-reference".into(),
+            Item::TimeMarkers => "palette-time-markers".into(),
             Item::Notes => "palette-notes".into(),
             Item::PhotoMarks => "palette-photo-marks".into(),
             Item::Plugins => "palette-plugins".into(),

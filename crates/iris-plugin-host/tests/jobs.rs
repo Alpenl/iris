@@ -489,6 +489,184 @@ fn playback_yields_interaction_prioritizes_foreground_and_revocation_releases_pa
 }
 
 #[test]
+fn an_explicit_pause_survives_restart_and_stale_controls_cannot_cancel_its_successor() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.pause");
+    let model = Sample::new(LOUD);
+    let mut audio = Sample::audio(-200, 3);
+    let mut journal = Records::default();
+    let mut queue = jobs();
+    model.install(&fx, &mut queue, &owner);
+    let mut active = fx.authorize(&audio.request(&owner, 8));
+    queue
+        .start(
+            &fx.host(),
+            &mut active,
+            audio.request(&owner, 8),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: None,
+            },
+        )
+        .unwrap();
+    let old = queue.control(8).unwrap();
+    let first = queue.advance(&fx.host(), Pressure::Idle).unwrap().unwrap();
+
+    journal.fail_revision = Some(2);
+    assert_eq!(
+        queue.pause_local(&fx.host(), &old, &mut journal),
+        Err(Error::Journal)
+    );
+    assert!(old.paused());
+    assert_eq!(queue.advance(&fx.host(), Pressure::Idle), Ok(None));
+    assert_eq!(
+        queue
+            .local_checkpoint(&journal, 8)
+            .unwrap()
+            .progress()
+            .frames,
+        0
+    );
+    journal.fail_revision = None;
+    let saved = queue.pause_local(&fx.host(), &old, &mut journal).unwrap();
+    assert_eq!(saved.progress(), first);
+    assert!(old.is_cancelled());
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+    drop(active);
+    drop(queue);
+
+    let mut queue = jobs();
+    model.install(&fx, &mut queue, &owner);
+    assert_eq!(queue.local_checkpoint(&journal, 8).unwrap(), saved);
+    let mut fresh = fx.authorize(&audio.request(&owner, 8));
+    assert_eq!(
+        queue.start(
+            &fx.host(),
+            &mut fresh,
+            audio.request(&owner, 8),
+            Persistence::Resume {
+                journal: &mut journal,
+                recipient: None
+            }
+        ),
+        Err(Error::Denied)
+    );
+    let resume =
+        |q: &mut Jobs, grant: &mut Session, data: &Sample, rows: &mut Records, checkpoint| {
+            q.start(
+                &fx.host(),
+                grant,
+                data.request(&owner, 8),
+                Persistence::ResumeLocal {
+                    journal: rows,
+                    checkpoint,
+                },
+            )
+        };
+    audio.data[0] ^= 1;
+    assert_eq!(
+        resume(&mut queue, &mut fresh, &audio, &mut journal, saved),
+        Err(Error::Changed)
+    );
+    audio.data[0] ^= 1;
+    resume(&mut queue, &mut fresh, &audio, &mut journal, saved).unwrap();
+    assert_eq!(
+        queue.pause_local(&fx.host(), &old, &mut journal),
+        Err(Error::Changed)
+    );
+    assert_eq!(queue.cancel_local(&mut journal, saved), Err(Error::Changed));
+    assert_eq!(
+        queue
+            .advance(&fx.host(), Pressure::Idle)
+            .unwrap()
+            .unwrap()
+            .frames,
+        2
+    );
+    let second = queue.control(8).unwrap();
+    let newer = queue
+        .pause_local(&fx.host(), &second, &mut journal)
+        .unwrap();
+    assert_eq!(
+        resume(&mut queue, &mut fresh, &audio, &mut journal, saved),
+        Err(Error::Changed)
+    );
+    assert_eq!(queue.cancel_local(&mut journal, saved), Err(Error::Changed));
+    assert_eq!(newer.progress().frames, 2);
+
+    let mut another = Jobs::new(2, ProfileMode::Normal, 8192).unwrap();
+    assert_eq!(
+        another.cancel_local(&mut journal, newer),
+        Err(Error::Denied)
+    );
+    assert_eq!(queue.local_checkpoint(&journal, 8).unwrap(), newer);
+    queue.cancel_local(&mut journal, newer).unwrap();
+    assert_eq!(queue.local_checkpoint(&journal, 8), Err(Error::Closed));
+    assert_eq!(
+        resume(&mut queue, &mut fresh, &audio, &mut journal, newer),
+        Err(Error::Closed)
+    );
+    assert_eq!(queue.cancel_local(&mut journal, newer), Err(Error::Closed));
+    assert_eq!(queue.uninstall(&owner), LOUD.len() + 12);
+    assert_eq!(queue.bytes_in_use(), 0);
+}
+
+#[test]
+fn local_pause_and_discard_never_capture_private_or_outbound_work() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.explicit");
+    let mut queue = jobs();
+    Sample::new(LOUD).install(&fx, &mut queue, &owner);
+    let mut journal = Records::default();
+    let mut input = Sample::audio(180, 2);
+    let mut session = fx.authorize(&input.request(&owner, 17));
+    input.visibility = Visibility::Private;
+    queue
+        .start(
+            &fx.host(),
+            &mut session,
+            input.request(&owner, 17),
+            Persistence::Temporary,
+        )
+        .unwrap();
+    let control = queue.control(17).unwrap();
+    assert_eq!(
+        queue.pause_local(&fx.host(), &control, &mut journal),
+        Err(Error::Denied)
+    );
+    assert!(journal.rows.is_empty());
+    assert!(!control.paused());
+    assert!(queue.cancel(17));
+    input.visibility = Visibility::PublicReadOnly;
+    queue
+        .start(
+            &fx.host(),
+            &mut session,
+            input.request(&owner, 17),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: Some(91),
+            },
+        )
+        .unwrap();
+    let control = queue.control(17).unwrap();
+    assert_eq!(
+        queue.pause_local(&fx.host(), &control, &mut journal),
+        Err(Error::Denied)
+    );
+    assert_eq!(queue.local_checkpoint(&journal, 17), Err(Error::Denied));
+    assert!(!control.paused());
+    assert_eq!(journal.rows[&(1, 17)].0, 1);
+    let mut partial: serde_json::Value = serde_json::from_slice(&journal.rows[&(1, 17)].1).unwrap();
+    partial["definition"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recipient");
+    journal.rows.get_mut(&(1, 17)).unwrap().1 = serde_json::to_vec(&partial).unwrap();
+    assert_eq!(queue.local_checkpoint(&journal, 17), Err(Error::Journal));
+}
+
+#[test]
 fn restart_requires_fresh_grant_unmodified_bytes_exact_model_and_valid_progress() {
     let mut fx = Fixture::new();
     let owner = fx.register("sample.resume");

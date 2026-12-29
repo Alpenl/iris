@@ -46,6 +46,7 @@ impl Notes {
             Page::Interrupted => a.label("已保留本次输入", "Retained note input"),
             Page::Search => a.label("搜索已保存笔记的正文", "Search saved note text"),
             Page::Picking(_) | Page::Confirm(_) => a.label("导出所选笔记", "Export selected note"),
+            Page::Issues => a.label("未能导出的附件", "Attachments omitted from the ZIP"),
             Page::Lines(_) => a.label("选择要编辑的行", "Select a line to edit"),
             Page::Edit(Edit::New(None)) if self.excerpt.is_some() => {
                 a.label("为所选段落添加批注", "Annotate selected passage")
@@ -105,7 +106,9 @@ impl Notes {
             .text_color(rgb(p.text))
             .text_size(px(a.metrics().text))
             .child(div().text_size(px(a.metrics().text + 4.)).child(title));
-        if self.preview()
+        if self.page == Page::Issues {
+            card = card.child(self.body("notes-export-issues", title.into(), self.issues.clone()));
+        } else if self.preview()
             && let Some(excerpt) = &self.excerpt
         {
             card = card.child(self.body(

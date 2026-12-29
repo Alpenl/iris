@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path},
 };
 
-const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR, --import-queue OLD_DIR or --import-note OLD_DIR STEM";
+const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR [--explain], --import-queue OLD_DIR [--explain] or --import-note OLD_DIR STEM";
 const BAD_REPLY: &str = "profile maintenance confirmation rejected; preview again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub(super) struct Request<'a> {
     pub selector: &'a [OsString],
     pub action: Action<'a>,
     pub directory: &'a Path,
+    pub explain: bool,
 }
 
 fn explicit(path: &Path) -> bool {
@@ -73,7 +74,9 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         },
         _ => return None,
     };
-    if rest.len() != 1 + usize::from(matches!(action, Action::Note(_)))
+    let explain = matches!(action, Action::Favorites | Action::Queue)
+        && matches!(rest, [_, option] if option == "--explain");
+    if rest.len() != 1 + usize::from(explain || matches!(action, Action::Note(_)))
         || !explicit(Path::new(parent))
         || !explicit(Path::new(&rest[0]))
     {
@@ -83,6 +86,7 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         selector: &args[..2],
         action,
         directory: Path::new(&rest[0]),
+        explain,
     }))
 }
 
@@ -179,6 +183,7 @@ mod tests {
             assert!(parse(&args).is_some_and(|result| result.is_err()), "{flag}");
             args.push(PARENT.into());
             let request = parse(&args).unwrap().unwrap();
+            assert!(!request.explain);
             assert_eq!(request.selector, &args[..2]);
             assert_eq!(request.directory, Path::new(PARENT));
             if flag.starts_with("--import-") {
@@ -218,6 +223,63 @@ mod tests {
                 parse(&args).unwrap().is_ok(),
                 stem == "notes" || stem.starts_with('f')
             );
+        }
+    }
+
+    #[test]
+    fn only_the_two_explicit_media_imports_can_request_a_read_only_explanation() {
+        for flag in ["--import-favorites", "--import-queue"] {
+            let args = ["--profile-dir", PARENT, flag, PARENT, "--explain"].map(OsString::from);
+            let parsed = parse(&args).unwrap().unwrap();
+            assert!(parsed.explain);
+            assert_eq!(parsed.action.name(), &flag[2..]);
+            assert_eq!(parsed.directory, Path::new(PARENT));
+            for extra in ["--explain", "--confirm", "clip", "--private-window"] {
+                let mut extended = args.to_vec();
+                extended.push(extra.into());
+                assert!(parse(&extended).unwrap().is_err());
+            }
+        }
+        for args in [
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--import-note",
+                PARENT,
+                "notes",
+                "--explain",
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--import-preferences",
+                PARENT,
+                "--explain",
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--backup-profile",
+                PARENT,
+                "--explain",
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--import-queue",
+                "--explain",
+                PARENT,
+            ],
+            vec![
+                "--profile-dir",
+                PARENT,
+                "--import-favorites",
+                "relative",
+                "--explain",
+            ],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(parse(&args).unwrap().is_err());
         }
     }
 

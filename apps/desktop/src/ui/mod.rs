@@ -250,6 +250,7 @@ impl Desktop {
             || self.culling.is_open()
             || self.study.is_open()
             || self.details.is_open()
+            || self.marker_panel_open()
             || self.document.is_some()
             || self.sources.is_some()
             || self.feedback.is_some()
