@@ -254,6 +254,12 @@ impl MacRenderer {
         unsafe { self.render.update() & RenderContext::UPDATE_FRAME != 0 }
     }
 
+    /// Query after an update, before consuming the pending image.
+    pub fn next_is_video(&mut self) -> Result<bool> {
+        // SAFETY: same exclusive render-thread access as update().
+        unsafe { self.render.next_is_video() }
+    }
+
     pub fn skip_frame(&mut self) -> Result<()> {
         // SAFETY: This instance owns the worker's current GL context.
         unsafe { self.render.skip_frame() }
@@ -265,18 +271,20 @@ impl MacRenderer {
         if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || w * h > 3840 * 2160 {
             return Err(unavailable("surface dimensions out of bounds"));
         }
-        let index = match self.targets.iter_mut().position(Target::available) {
+        // A downshift must release all obsolete free targets. Old leases,
+        // including compositor-held buffers, still count against the cap.
+        self.targets
+            .retain_mut(|target| target.size == (w, h) || !target.available());
+        let index = match self
+            .targets
+            .iter_mut()
+            .position(|target| target.size == (w, h) && target.available())
+        {
             Some(i) => i,
             None if self.targets.len() < MAX_SURFACES => self.targets.len(),
             None => return Ok(None),
         };
-        if index < self.targets.len() && self.targets[index].size != (w, h) {
-            // Drop before allocating its replacement. Even a changing
-            // source resolution must not transiently add a fifth surface.
-            self.targets.remove(index);
-            self.targets
-                .insert(index, Target::new(&self.context, w, h)?);
-        } else if index == self.targets.len() {
+        if index == self.targets.len() {
             self.targets.push(Target::new(&self.context, w, h)?);
         }
         let target = &self.targets[index];
@@ -291,5 +299,47 @@ impl MacRenderer {
             }
         }
         Ok(Some(SurfaceFrame(Arc::clone(&target.surface))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolution_change_reclaims_unused_slots_but_keeps_leases() -> Result<()> {
+        let mut mpv = crate::Mpv::create()?;
+        for (name, value) in [
+            ("terminal", "no"),
+            ("config", "no"),
+            ("vo", "libmpv"),
+            ("ao", "null"),
+        ] {
+            mpv.set_option(name, value)?;
+        }
+        mpv.initialize()?;
+        let mut renderer = match MacRenderer::new(RenderHandle::new(Arc::new(mpv))) {
+            Ok(renderer) => renderer,
+            Err(_) if std::env::var_os("IRIS_TEST_REQUIRE_SURFACE").is_none() => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_SURFACES {
+            held.push(renderer.render(512, 288)?.unwrap());
+        }
+        held.truncate(1);
+        let next = renderer.render(64, 36)?.unwrap();
+        assert_eq!(renderer.targets.len(), 2);
+        assert_eq!(renderer.targets[0].surface.handle.ptr(), held[0].as_ptr());
+        drop(held);
+        let second = renderer.render(64, 36)?.unwrap();
+        assert_ne!(next.as_ptr(), second.as_ptr());
+        assert!(
+            renderer
+                .targets
+                .iter()
+                .all(|target| target.size == (64, 36))
+        );
+        Ok(())
     }
 }

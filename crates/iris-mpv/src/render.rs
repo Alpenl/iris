@@ -226,6 +226,26 @@ impl RenderContext {
         unsafe { sys::mpv_render_context_update(self.ctx) }
     }
 
+    /// A redraw or a repeated buffer alone cannot establish first video.
+    ///
+    /// # Safety
+    /// The same context and serialization conditions as update() must hold.
+    unsafe fn next_is_video(&self) -> Result<bool> {
+        let mut info = sys::mpv_render_frame_info::default();
+        let param = sys::mpv_render_param {
+            type_: sys::MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+            data: (&raw mut info).cast(),
+        };
+        // SAFETY: info has the ABI of the requested parameter. The call
+        // writes it synchronously and the owning context is live.
+        check(
+            unsafe { sys::mpv_render_context_get_info(self.ctx, param) },
+            || "mpv_render_context_get_info(next frame)".into(),
+        )?;
+        let redraw = sys::MPV_RENDER_FRAME_INFO_REDRAW | sys::MPV_RENDER_FRAME_INFO_REPEAT;
+        Ok(info.flags & sys::MPV_RENDER_FRAME_INFO_PRESENT != 0 && info.flags & redraw == 0)
+    }
+
     /// Advances the current frame without drawing to a target. mpv holds the
     /// image for the next redraw. Follow a successful skip with `report_swap`
     /// if the context normally reports frame presentations.

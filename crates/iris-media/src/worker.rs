@@ -31,6 +31,9 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
         ("keep-open", "yes"),
         ("hwdec", "no"),
         ("vo", "libmpv"),
+        // Both render paths disable BLOCK_FOR_TARGET_TIME. Let the player
+        // schedule the frame at its timestamp instead of waking us early.
+        ("video-timing-offset", "0"),
         ("volume-max", "100"),
     ] {
         client.set_option(name, value)?;
@@ -449,6 +452,16 @@ mod tests {
 
     #[test]
     fn loading_a_file_is_not_a_video_frame() {
+        let client = Arc::new(open(0).unwrap());
+        let mut renderer =
+            Renderer::new(RenderHandle::new(client), crate::VideoOutput::Software).unwrap();
+        assert!(
+            renderer
+                .present(Some((320, 180)), true, Instant::now())
+                .unwrap()
+                .is_none(),
+            "a resize without a decoded frame is not a successful open"
+        );
         let mut input = Observed {
             loaded: true,
             width: 320,

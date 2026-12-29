@@ -59,6 +59,12 @@ impl SoftwareRenderer {
         unsafe { self.0.update() & RenderContext::UPDATE_FRAME != 0 }
     }
 
+    /// Query after an update, before consuming the pending image.
+    pub fn next_is_video(&mut self) -> Result<bool> {
+        // SAFETY: same exclusive render-thread access as update().
+        unsafe { self.0.next_is_video() }
+    }
+
     /// Return tightly packed opaque BGRA. Dimensions are non-zero, with at most
     /// 1920 × 1080 pixels in total and at most 4096 pixels per edge.
     pub fn render(&mut self, width: u32, height: u32) -> Result<Vec<u8>> {

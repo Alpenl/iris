@@ -141,6 +141,7 @@ pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: mpv_render_param_type = 2;
 pub const MPV_RENDER_PARAM_OPENGL_FBO: mpv_render_param_type = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: mpv_render_param_type = 4;
 pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: mpv_render_param_type = 10;
+pub const MPV_RENDER_PARAM_NEXT_FRAME_INFO: mpv_render_param_type = 11;
 pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: mpv_render_param_type = 12;
 pub const MPV_RENDER_PARAM_SKIP_RENDERING: mpv_render_param_type = 13;
 pub const MPV_RENDER_PARAM_SW_SIZE: mpv_render_param_type = 17;
@@ -154,6 +155,16 @@ pub const MPV_RENDER_API_TYPE_OPENGL: &[u8] = b"opengl\0";
 pub const MPV_RENDER_API_TYPE_D3D11: &[u8] = b"d3d11\0";
 
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1 << 0;
+pub const MPV_RENDER_FRAME_INFO_PRESENT: u64 = 1 << 0;
+pub const MPV_RENDER_FRAME_INFO_REDRAW: u64 = 1 << 1;
+pub const MPV_RENDER_FRAME_INFO_REPEAT: u64 = 1 << 2;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct mpv_render_frame_info {
+    pub flags: u64,
+    pub target_time: i64,
+}
 
 #[repr(C)]
 pub struct mpv_render_param {
@@ -271,6 +282,10 @@ unsafe extern "C" {
         callback: mpv_render_update_fn,
         callback_ctx: *mut c_void,
     );
+    pub fn mpv_render_context_get_info(
+        ctx: *mut mpv_render_context,
+        param: mpv_render_param,
+    ) -> c_int;
     pub fn mpv_render_context_update(ctx: *mut mpv_render_context) -> u64;
     pub fn mpv_render_context_render(
         ctx: *mut mpv_render_context,

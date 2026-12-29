@@ -9,6 +9,7 @@ use std::{thread, time::Instant};
 pub(super) struct Renderer {
     backend: Backend,
     blocked_since: Option<Instant>,
+    decoded: bool,
 }
 
 enum Backend {
@@ -47,6 +48,7 @@ impl Renderer {
         Ok(Self {
             backend,
             blocked_since: None,
+            decoded: false,
         })
     }
 
@@ -87,8 +89,22 @@ impl Renderer {
             #[cfg(target_os = "macos")]
             Backend::Surface(renderer) => renderer.update(),
         };
+        // A resize, empty redraw or configured video output can precede
+        // the first decoded picture. Remember a real picture even if it
+        // was skipped while hidden or while waiting for its geometry.
+        if changed && !self.decoded {
+            self.decoded = match &mut self.backend {
+                Backend::Software(renderer) => {
+                    renderer.next_is_video().map_err(|_| Error::Render)?
+                }
+                #[cfg(target_os = "macos")]
+                Backend::Surface(renderer) => {
+                    renderer.next_is_video().map_err(|_| Error::Surface)?
+                }
+            };
+        }
         let blocked_since = self.blocked_since.take();
-        let requested = changed || redraw || blocked_since.is_some();
+        let requested = self.decoded && (changed || redraw || blocked_since.is_some());
         if requested && let Some((width, height)) = size {
             match &mut self.backend {
                 Backend::Software(renderer) => {

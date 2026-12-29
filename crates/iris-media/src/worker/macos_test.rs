@@ -153,9 +153,42 @@ fn encode(dir: &Path, size: &str, seconds: u8) -> std::path::PathBuf {
 
 #[test]
 fn only_one_context_and_bounded_retry_even_while_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("held.mkv");
+    std::fs::write(&file, crate::timeline::CLIP).unwrap();
     let create = || {
         let client = Arc::new(open(0).unwrap());
-        Renderer::new(RenderHandle::new(client), VideoOutput::PreferSurface).unwrap()
+        client.set_property_string("pause", "yes").unwrap();
+        let mut renderer = Renderer::new(
+            RenderHandle::new(client.clone()),
+            VideoOutput::PreferSurface,
+        )
+        .unwrap();
+        assert!(
+            renderer
+                .present(Some((64, 32)), true, Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        renderer.load(&client, file.to_str().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < until,
+                "no decoded image before saturation test"
+            );
+            while let Some(event) = client.wait_event(0.0) {
+                assert!(!matches!(event, Event::EndFile { .. } | Event::Shutdown));
+            }
+            if renderer
+                .present(Some((64, 32)), false, Instant::now())
+                .unwrap()
+                .is_some()
+            {
+                return renderer;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
     };
     let mut primary = create();
     let size = Some((64, 32));
