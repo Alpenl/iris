@@ -34,6 +34,7 @@ fn only_explicit_creator_pack_and_formatter_actions_can_write() {
                 path: "a b".into(),
                 deno: None,
                 output: None,
+                wasm: None,
                 sha256: None,
             })
         );
@@ -44,6 +45,7 @@ fn only_explicit_creator_pack_and_formatter_actions_can_write() {
                 path: "--test.js".into(),
                 deno: None,
                 output: None,
+                wasm: None,
                 sha256: None,
             })
         );
@@ -92,6 +94,81 @@ fn pack_requires_an_explicit_new_folder_and_digest_checks_only_apply_to_archives
         &["lint", "--sha256", &digest, archive],
     ] {
         assert_eq!(parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn external_entry_requires_a_separate_local_module_and_digest_for_pack_only() {
+    let digest = "AF".repeat(32);
+    let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
+    let wasm = "build/iris_example_study.wasm";
+    let args = [
+        "pack",
+        "--out",
+        "candidate",
+        "--wasm",
+        wasm,
+        "--wasm-sha256",
+        &digest,
+        "study",
+    ];
+    let request = parse(&args).unwrap();
+    assert_eq!(request.mode, Mode::Pack);
+    assert_eq!(request.sha256, None);
+    assert_eq!(
+        request.wasm,
+        Some(WasmInput {
+            path: wasm.into(),
+            sha256: digest.to_lowercase()
+        })
+    );
+    let reversed = [
+        "pack",
+        "--wasm-sha256",
+        &digest,
+        "--wasm",
+        wasm,
+        "--out",
+        "candidate",
+        "study",
+    ];
+    assert_eq!(parse(&reversed), Some(request));
+    for bad in [
+        &["pack", "--out", "out", "--wasm", wasm, "study"][..],
+        &["pack", "--out", "out", "--wasm-sha256", &digest, "study"],
+        &[
+            "pack", "--out", "out", "--wasm", wasm, "--sha256", &digest, "study",
+        ],
+        &[
+            "pack",
+            "--out",
+            "out",
+            "--wasm",
+            wasm,
+            "--wasm-sha256",
+            "bad",
+            "study",
+        ],
+        &["pack", "--wasm", wasm, "--wasm-sha256", &digest, "study"],
+        &["check", "--wasm", wasm, "--wasm-sha256", &digest, "study"],
+        &["lint", "--wasm", wasm, "--wasm-sha256", &digest, "study"],
+    ] {
+        assert_eq!(parse(bad), None, "{bad:?}");
+    }
+    for bad_path in [
+        "",
+        "https://example.invalid/guest.wasm",
+        r"\\host\x.wasm",
+        "--out",
+    ] {
+        let mut bad = args;
+        bad[4] = bad_path;
+        assert_eq!(parse(&bad), None, "{bad_path}");
+    }
+    for flag in [3, 5] {
+        let mut bad = args.to_vec();
+        bad.splice(3..3, args[flag..flag + 2].iter().copied());
+        assert_eq!(parse(&bad), None, "{bad:?}");
     }
 }
 

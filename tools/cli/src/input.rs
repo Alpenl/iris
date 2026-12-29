@@ -27,11 +27,18 @@ pub(crate) enum Template {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WasmInput {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Request {
     pub mode: Mode,
     pub path: PathBuf,
     pub deno: Option<PathBuf>,
     pub output: Option<PathBuf>,
+    pub wasm: Option<WasmInput>,
     pub sha256: Option<String>,
 }
 
@@ -64,6 +71,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
             path: path.into(),
             deno: None,
             output: None,
+            wasm: None,
             sha256: None,
         });
     }
@@ -74,6 +82,8 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     let mut template = None;
     let mut write = None;
     let mut output = None;
+    let mut wasm = None;
+    let mut wasm_sha256 = None;
     let mut sha256 = None;
     let path = loop {
         let arg = args.next()?;
@@ -89,12 +99,20 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
                     _ => return None,
                 });
             }
-            Some("--out") if cmd == "pack" && output.is_none() => {
-                let folder = args.next()?;
-                if !local(&folder) || folder.to_string_lossy().starts_with('-') {
+            Some("--out" | "--wasm") if cmd == "pack" => {
+                let value = args.next()?;
+                let target = if arg == "--out" {
+                    &mut output
+                } else {
+                    &mut wasm
+                };
+                if target.is_some() || !local(&value) || value.to_string_lossy().starts_with('-') {
                     return None;
                 }
-                output = Some(PathBuf::from(folder));
+                *target = Some(PathBuf::from(value));
+            }
+            Some("--wasm-sha256") if cmd == "pack" && wasm_sha256.is_none() => {
+                wasm_sha256 = Some(digest_arg(&args.next()?)?);
             }
             Some("--sha256") if cmd == "check" && sha256.is_none() => {
                 sha256 = Some(digest_arg(&args.next()?)?);
@@ -120,6 +138,11 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     if (sha256.is_some() && !archive) || (archive && cmd == "check" && deno.is_some()) {
         return None;
     }
+    let wasm = match (wasm, wasm_sha256) {
+        (Some(path), Some(sha256)) => Some(WasmInput { path, sha256 }),
+        (None, None) => None,
+        _ => return None,
+    };
     let mode = match cmd {
         "check" => Mode::Check,
         "lint" => Mode::Lint,
@@ -135,6 +158,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
         path: path.into(),
         deno,
         output,
+        wasm,
         sha256,
     })
 }

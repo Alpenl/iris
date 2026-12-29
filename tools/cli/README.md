@@ -99,6 +99,28 @@ iris-cli test --expect-position 5 --sha256 "$REVIEWED_SHA256" candidate/demo.rev
 
 本地结果始终显示 `UNVERIFIED`、`publishable=false` 和 `signed=false`。它不执行作者代码、安装或发布。正式交付还须由对应版本的独立校验器检查同一归档并经过审核。
 
+### 使用独立构建目录中的 Wasm
+
+对清单已声明 `"entry": "plugin.wasm"` 的工程，可直接选择构建结果，保留原项目目录。以下示例使用影音纪要的旧工程。请将 `WASM_SHA256` 设为独立核对过的该模块摘要，`ARCHIVE_SHA256` 设为打包后另行核对的归档摘要。
+
+```sh
+iris-cli pack --out candidate --wasm build/iris_example_minutes.wasm \
+  --wasm-sha256 "$WASM_SHA256" minutes
+iris-cli check --sha256 "$ARCHIVE_SHA256" candidate/example.minutes-v0.0.1.irisplugin
+```
+
+`--wasm` 与 `--wasm-sha256` 必须同时给出。工程已有 `plugin.wasm` 时，省略这两个参数。两处同时提供会拒绝打包。CLI 不调用 Cargo。`wasm_digest_matched` 只说明选中的模块字节匹配，归档摘要由 `digest_matched` 单独报告。包仍须按既有流程核验来源和签名。
+
+维护者可用[离线重打包测试](tests/legacy_pack.py)复验[锁定的 11 个 Wasm 示例](tests/legacy_build.py)。在有冻结 Git 对象的主仓中运行，`LOCK_SHA256` 取自独立复核的候选目录 `SHA256SUMS` 文件。
+
+```sh
+python3 -B tools/cli/tests/legacy_pack.py --cli /opt/bin/iris-cli \
+  --wasm-examples /work/rebuilt-examples --wasm-lock-sha256 "$LOCK_SHA256" \
+  --validator /opt/iris/0.0.10/validate-manifest
+```
+
+测试每次在临时目录重打包，逐文件比较清单、资源和模块，再用新归档摘要回读。原候选和新 ZIP 的摘要分别记录。省略 `--validator` 时 `sdk_checked` 为 `false`。此项不执行插件，不签收安装和交互。
+
 ## 在主仓外创建查看器
 
 查看器实验使用[独立 Rust 起步工程](templates/viewer.md)。请从可信的 SDK 提供方取得已导出的 `viewer-starter` 目录、匹配的 `iris-cli` 和离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。`iris-cli create` 的配置和脚本模板不生成 Wasm。

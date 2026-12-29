@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import io
 import json
@@ -73,6 +73,11 @@ class Options:
     wasm_lock_sha256: str | None = None
     validator: Path | None = None
     host_version: str | None = None
+    # The frozen player's supported APIs stay fixed when the validator grows.
+    # inventory() checks the original guide against Git.
+    frozen_api_version: str = field(
+        init=False, default_factory=lambda: legacy.inputs()[0]["guide"]["crates"]["iris-api"]
+    )
 
 
 def local(path: Path):
@@ -350,6 +355,9 @@ def inspect(row: dict, data: bytes, expected: dict | None, options: Options, val
         if (any(manifest[key] != row[key] for key in ("id", "version", "api_version"))
                 or bool(manifest.get("entry")) != ("plugin.wasm" in parts)):
             raise ValueError("unexpected identity or entry")
+        if not plugin.compatible_api(manifest["api_version"], options.frozen_api_version):
+            row["reason"] = "frozen_api_incompatible"
+            raise ValueError("unsupported minimum API in the frozen player")
         if expected is not None:
             row["reason"] = "frozen_example_contents"
             if row["kind"] == "wasm":
@@ -493,7 +501,8 @@ def run(options: Options) -> dict:
     return dict(ok=complete, scope="offline_package_inputs", source=source, registry=pins["registry_commit"],
                 frozen_host=snapshot["source"]["version"], registry_sha256=pins["registry_sha256"],
                 validator_sha256=validator_sha, host_version=options.host_version,
-                sdk_api_version=plugin.PLUGIN_API_VERSION, wasm_lock_sha256=options.wasm_lock_sha256,
+                frozen_api_version=options.frozen_api_version, sdk_api_version=plugin.PLUGIN_API_VERSION,
+                wasm_lock_sha256=options.wasm_lock_sha256,
                 local_example_rebuilds=sum(r["origin"] == "local_example_rebuild" and r["archive_checked"]
                                            for r in rows),
                 example_declarations_checked=sum(r.get("declaration_checked", False) for r in rows),

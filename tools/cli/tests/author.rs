@@ -254,6 +254,98 @@ fn pack_does_not_execute_scripts_or_compile_or_substitute_an_entry() {
 }
 
 #[test]
+fn pinned_build_output_packages_the_same_entry_without_editing_the_project() {
+    let project = Project::new();
+    let source = project.0.join("notebook");
+    fs::create_dir(&source).unwrap();
+    let original = include_bytes!("../../../tests/fixtures/sdk/0.0.9/plugin.json");
+    let manifest = source.join("plugin.json");
+    fs::write(&manifest, original).unwrap();
+    let module = project.0.join("notebook.wasm");
+    let header = b"\0asm\x01\0\0\0";
+    let digest = "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476";
+    let pack = |hash: &str, output: &str, status| {
+        project.run(
+            &[
+                "pack",
+                "--out",
+                output,
+                "--wasm",
+                "notebook.wasm",
+                "--wasm-sha256",
+                hash,
+                "notebook",
+            ],
+            status,
+        )
+    };
+    fs::write(&module, header).unwrap();
+    let missing = project.run(&["pack", "--out", "missing", "notebook"], 1);
+    assert_eq!(missing["diagnostics"][0]["field"], "entry");
+    let result = pack(digest, "out", 0);
+    assert_eq!(result["wasm_sha256"], digest);
+    assert_eq!(result["wasm_digest_matched"], true);
+    assert_eq!(result["digest_matched"], false);
+    assert_eq!(result["verification"], "UNVERIFIED");
+    assert_eq!(result["signed"], false);
+    assert_eq!(result["publishable"], false);
+    assert_eq!(result["runtime_executed"], false);
+    assert_eq!(result["grants"], json!([]));
+    assert_eq!(result["minimum_api"], "0.0.9");
+    assert_eq!(result["wasm_check"], "header_only");
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    assert_eq!(fs::read(&module).unwrap(), header);
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+    let archive = "out/example.notebook-v0.0.1.irisplugin";
+    let hash = result["sha256"].as_str().unwrap();
+    let checked = project.run(&["check", "--sha256", hash, archive], 0);
+    assert_eq!(checked["digest_matched"], true);
+    assert_eq!(
+        checked["permissions"],
+        json!(["ui_sidebar", "read_state", "control_playback"])
+    );
+    assert_eq!(
+        project.run(&["check", "--sha256", digest, archive], 1)["diagnostics"][0]["field"],
+        "sha256"
+    );
+    let local = source.join("plugin.wasm");
+    fs::write(&local, header).unwrap();
+    let together = project.run(&["pack", "--out", "co-located", "notebook"], 0);
+    assert_eq!(together["sha256"], hash);
+    let reject = |hash, field: &str| {
+        assert_eq!(pack(hash, "refused", 1)["diagnostics"][0]["field"], field);
+        assert!(!project.0.join("refused").exists());
+    };
+    reject(digest, "wasm");
+    fs::remove_file(local).unwrap();
+    fs::write(&module, b"\0asm\x02\0\0\0").unwrap();
+    reject(digest, "wasm_sha256");
+    reject(
+        "593ab0b4d166fc4aa2d6956ea38019e2c575134f8139b0a18235f7abd595103f",
+        "entry",
+    );
+    fs::write(&module, header).unwrap();
+    let mut changed: Value = serde_json::from_slice(original).unwrap();
+    changed["id"] = "iris.guides".into();
+    fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+    reject(digest, "id");
+    project.run(&["create", "--template", "config", "config"], 0);
+    fs::copy(project.0.join("config/plugin.json"), &manifest).unwrap();
+    reject(digest, "entry");
+    fs::File::create(&module)
+        .unwrap()
+        .set_len(iris_api::WASM_LIMIT as u64 + 1)
+        .unwrap();
+    reject(digest, "wasm");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&module).unwrap();
+        std::os::unix::fs::symlink(&manifest, &module).unwrap();
+        reject(digest, "wasm");
+    }
+}
+
+#[test]
 fn simple_starters_validate_offline_and_refuse_overwrites() {
     let project = Project::new();
     for (kind, target, src) in [

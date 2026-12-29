@@ -93,6 +93,10 @@ class CacheCases(unittest.TestCase):
                 self.entry["api_version"] = api
                 row = self.review(pin=self.store(self.manifest | {"api_version": api}))
                 self.assertEqual(row["status"] == "checked", api in {"0.0.3", "0.1.0", "0.1.8", "0.0.9"})
+                if api == "0.0.10":
+                    self.assertTrue(check.plugin.compatible_api(api))
+                    self.assertEqual(row["reason"], "frozen_api_incompatible")
+                    self.assertFalse(row["archive_checked"])
                 self.assertEqual(row["version"], "0.0.1")
                 self.assertEqual(row["min_iris_version"], "0.0.63")
 
@@ -212,6 +216,8 @@ class FrozenGitCases(unittest.TestCase):
             result = check.run(check.Options())
         self.assertEqual((result["expected"], result["checked"], result["missing"], result["failed"]),
                          (29, 12, 17, 0))
+        self.assertEqual(result["frozen_api_version"], "0.0.9")
+        self.assertEqual(result["sdk_api_version"], check.plugin.PLUGIN_API_VERSION)
         self.assertFalse(result["ok"] or result["acceptance"] or result["runtime_tested"])
         examples = [item for item in result["packages"] if item["group"] == "example"]
         self.assertEqual(len(examples), 21)

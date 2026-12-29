@@ -5,7 +5,7 @@ mod envelope;
 use crate::{
     Diagnostic, MANIFEST, PLUGIN_API_VERSION,
     author::Source,
-    input::{self, InputError, Template},
+    input::{self, InputError, Template, WasmInput},
     package::{self, Display, Files},
     starter,
 };
@@ -28,6 +28,8 @@ fn reject(field: &str, reason: &'static str) -> Diagnostic {
         "sha256" => {
             "Compare the selected bytes to an independently reviewed SHA-256 before retrying."
         }
+        "wasm_sha256" => "Check the module digest from the selected build, not the ZIP digest.",
+        "wasm" => "Use either the project's plugin.wasm or a separately built local module.",
         "output" => {
             "Choose a new directory outside packaged assets with a writable existing parent."
         }
@@ -88,6 +90,28 @@ struct Inventory {
 }
 
 impl Inventory {
+    /// The author chooses the build artifact. Never discover it from Cargo
+    /// settings or overwrite a module already present in the source tree.
+    fn add_wasm(&mut self, module: &WasmInput) -> Result<(), Diagnostic> {
+        let entry = "plugin.wasm";
+        if self.files.contains_key(entry) {
+            return Err(reject("wasm", "the project already contains plugin.wasm"));
+        }
+        self.path(entry, false)?;
+        let bytes = input::read(&module.path, self.remaining(entry)).map_err(|error| {
+            let mut issue = Diagnostic::input("archive", "wasm", error);
+            issue.hint = "Select a local regular Wasm file within the package and module limits.";
+            issue
+        })?;
+        if sha256(&bytes) != module.sha256 {
+            return Err(reject(
+                "wasm_sha256",
+                "selected Wasm module digest mismatch",
+            ));
+        }
+        self.insert(entry.to_owned(), bytes)
+    }
+
     fn path(&mut self, name: &str, dir: bool) -> Result<(), Diagnostic> {
         let selected = match name {
             MANIFEST | "plugin.wasm" => !dir,
@@ -344,7 +368,7 @@ fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Resu
     result
 }
 
-pub(super) fn pack(path: &Path, out: &Path) -> Result<Value, Diagnostic> {
+pub(super) fn pack(path: &Path, out: &Path, wasm: Option<&WasmInput>) -> Result<Value, Diagnostic> {
     let source = Source::resolve(path)?;
     if source.kind != Template::Config {
         return Err(reject(
@@ -354,6 +378,9 @@ pub(super) fn pack(path: &Path, out: &Path) -> Result<Value, Diagnostic> {
     }
     let mut inventory = Inventory::default();
     inventory.collect(&source.root, "")?;
+    if let Some(module) = wasm {
+        inventory.add_wasm(module)?;
+    }
     let mut files = inventory.finish()?;
     let mut manifest = package::inspect_archive(&files, None)?;
     let version = manifest["version"].as_str().and_then(ApiVersion::parse);
@@ -384,6 +411,10 @@ pub(super) fn pack(path: &Path, out: &Path) -> Result<Value, Diagnostic> {
     write_candidate(&source.root, out, &filename, &data)?;
     result["scope"] = json!("local_v2_pack");
     result["archive"] = json!(filename);
+    if let Some(module) = wasm {
+        result["wasm_sha256"] = json!(module.sha256);
+        result["wasm_digest_matched"] = json!(true);
+    }
     Ok(result)
 }
 
