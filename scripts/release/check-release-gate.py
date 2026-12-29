@@ -14,9 +14,17 @@ sys.dont_write_bytecode = True
 
 REQUIRED_JOBS = ("official-plugins", "macos (macos-15)", "macos (macos-15-intel)",
                  "windows-media / build", "windows")
+NEXT_DESKTOP_JOBS = ("Next Linux (native build)", "Next macOS (macos-15)",
+                     "Next macOS (macos-15-intel)", "Next Windows")
 WORKFLOW_PATH = ".github/workflows/check.yml"
+REPOSITORY = "Alpenl/iris"
 TRUSTED_EVENTS = frozenset({"push"})
 MAX_TAG_DEPTH = 5
+PUBLISH_WORKFLOWS = {
+    "iris-release": ("release-build.yml", r"v0\.0\.(?:0|[1-9][0-9]*)"),
+    "crates-io": ("plugin-sdk-publish.yml", r"plugin-sdk-v0\.0\.(?:0|[1-9][0-9]*)"),
+    "media-sdk-release": ("media-sdk-release.yml", r"media-sdk-v[0-9A-Za-z._-]+"),
+}
 
 
 def gh_api(path):
@@ -44,24 +52,41 @@ def run_eligibility(run, repo, sha):
     return not reasons, "; ".join(reasons)
 
 
-def jobs_verdict(data, attempt):
+def jobs_verdict(data, attempt, *, run_id, sha):
     jobs = complete_list(data, "jobs")
+    ids = [job.get("id") for job in jobs]
     reasons = []
-    for name in REQUIRED_JOBS:
+    required = REQUIRED_JOBS
+    if any(job.get("name") in NEXT_DESKTOP_JOBS for job in jobs):
+        # Report missing targets, but never turn a development or mixed run
+        # into permission to publish through the legacy clients' update path.
+        reasons.append("Next desktop checks cannot authorize the shared latest release")
+        required += NEXT_DESKTOP_JOBS
+    for name in required:
         matches = [job for job in jobs if job.get("name") == name]
         if len(matches) != 1:
             reasons.append(f"{name}: expected exactly once, got {len(matches)}")
-        elif matches[0].get("run_attempt") != attempt:
+            continue
+        job = matches[0]
+        if type(job.get("id")) is not int or job["id"] < 1 or ids.count(job["id"]) != 1:
+            reasons.append(f"{name}: invalid or duplicate job ID")
+        elif type(job.get("run_id")) is not int or job["run_id"] != run_id or job.get("head_sha") != sha:
+            reasons.append(f"{name}: wrong run or commit")
+        elif type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt:
             reasons.append(f"{name}: wrong attempt")
-        elif matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success":
-            reasons.append(f"{name}: {matches[0].get('status')}/{matches[0].get('conclusion')}")
+        elif job.get("status") != "completed" or job.get("conclusion") != "success":
+            reasons.append(f"{name}: {job.get('status')}/{job.get('conclusion')}")
     return not reasons, "; ".join(reasons)
 
 
 def checks(repo, sha, fetch):
+    if repo != REPOSITORY:
+        return False, f"Checks must come from {REPOSITORY}"
     runs = complete_list(fetch(f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&per_page=100"), "workflow_runs")
     if not runs:
         return False, f"No Checks runs found for {sha}. A successful Checks run for this push to main is required."
+    if len({run.get("id") for run in runs}) != len(runs):
+        return False, "Ambiguous latest attempt: duplicate Checks run ID"
     reasons, pending = [], False
     for run in runs:
         eligible, reason = run_eligibility(run, repo, sha)
@@ -73,7 +98,7 @@ def checks(repo, sha, fetch):
         if type(attempt) is not int or attempt < 1 or type(run_id) is not int or run_id < 1:
             raise ValueError(f"{label}: invalid run id/attempt")
         data = fetch(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-        passed, reason = jobs_verdict(data, attempt)
+        passed, reason = jobs_verdict(data, attempt, run_id=run_id, sha=sha)
         if run.get("status") != "completed" or run.get("conclusion") != "success":
             passed = False
             reason = f"run {run.get('status')}/{run.get('conclusion')} {reason}".strip()
@@ -95,6 +120,8 @@ def tag_verdict(data, sha):
 
 def tag(repo, name, sha, fetch):
     data = fetch(f"repos/{repo}/git/ref/tags/{quote(name, safe='')}")
+    if data.get("ref") != f"refs/tags/{name}":
+        return False, "release tag ref mismatch"
     for depth in range(MAX_TAG_DEPTH + 1):
         obj = data.get("object") or {}
         if obj.get("type") != "tag":
@@ -105,9 +132,13 @@ def tag(repo, name, sha, fetch):
         if not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{40}", target):
             return False, "invalid annotated tag object SHA"
         data = fetch(f"repos/{repo}/git/tags/{target}")
+        if data.get("sha") != target or (depth == 0 and data.get("tag") != name):
+            return False, "annotated tag identity mismatch"
 
 
-def candidate_digest(directory):
+def candidate_digest(directory, env=None):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Expected a real candidate directory")
     files = {}
     for path in sorted(directory.rglob("*")):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
@@ -117,13 +148,24 @@ def candidate_digest(directory):
                 files[path.relative_to(directory).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
     if not files:
         raise ValueError("Missing candidate files")
+    # The application approval receives the digest via needs.candidate. Bind it
+    # to that exact run without changing the offline media SDK file digest.
+    workflow = PUBLISH_WORKFLOWS["iris-release"][0]
+    if env and env.get("GITHUB_WORKFLOW_REF", "").startswith(f"{REPOSITORY}/.github/workflows/{workflow}@"):
+        source = {k: env[k] for k in ("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_SHA",
+                                      "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
+        files = {"source": source, "files": files}
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def independent_approval(environment, expected_tag, env, fetch):
     # Approval history is scoped to a run, not an attempt. Never reuse it after a rerun.
     repo, run_id = env["GITHUB_REPOSITORY"], env["GITHUB_RUN_ID"]
-    if (repo != "Alpenl/iris" or env["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+    workflow, pattern = PUBLISH_WORKFLOWS[environment]
+    if (repo != REPOSITORY or env["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+            or not re.fullmatch(pattern, expected_tag)
+            or env["GITHUB_WORKFLOW_REF"] != f"{repo}/.github/workflows/{workflow}@refs/tags/{expected_tag}"
+            or env["GITHUB_WORKFLOW_SHA"] != env["GITHUB_SHA"]
             or env["GITHUB_REF"] != f"refs/tags/{expected_tag}" or env["GITHUB_RUN_ATTEMPT"] != "1"
             or not re.fullmatch("[1-9][0-9]*", run_id) or not re.fullmatch("[1-9][0-9]*", env["GITHUB_ACTOR_ID"])
             or not re.fullmatch("[0-9a-f]{40}", env["GITHUB_SHA"])):
@@ -160,10 +202,10 @@ def main(argv: list[str] | None = None, fetch=gh_api) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "candidate":
-            print(f"digest={candidate_digest(args.directory)}")
+            print(f"digest={candidate_digest(args.directory, os.environ)}")
             return 0
         if args.command == "approval":
-            if candidate_digest(args.directory) != args.digest:
+            if candidate_digest(args.directory, os.environ) != args.digest:
                 raise ValueError("Candidate files differ from the verified build")
             passed, reason = independent_approval(args.environment, args.tag, os.environ, fetch)
         elif not re.fullmatch(r"[0-9a-f]{40}", args.sha):

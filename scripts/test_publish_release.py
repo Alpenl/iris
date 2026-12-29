@@ -157,7 +157,7 @@ class PublishTests(unittest.TestCase):
             self.writes.append("publish")
             return reply(self.info)
         if url == f"https://api.github.com/repos/{r.repo}/git/ref/tags/{r.tag}":
-            return reply({"object": {"type": "commit", "sha": self.tag_sha}})
+            return reply({"ref": f"refs/tags/{r.tag}", "object": {"type": "commit", "sha": self.tag_sha}})
         if url == api + "?per_page=100&page=1":
             self.assertTrue(auth)
             return reply(self.other + ([self.info] if self.info else []))

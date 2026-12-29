@@ -126,6 +126,26 @@ winapi-x86_64-pc-windows-gnu zed-xim-ctext zed-xim-parser zune-inflate
 # https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE
 ALLOC_STDLIB_LICENSE_SHA256 = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
 
+# rsqlite-vfs 0.2.0 inherits its workspace MIT license but omits the file.
+# sqlite-wasm-rs 0.6.3 lists crates/rsqlite-vfs in Cargo.toml.orig and
+# pins this exact published member in Cargo.lock. Its root LICENSE is:
+# https://github.com/Spxg/sqlite-wasm-rs/blob/8511f047f18a7dd2543a644cd710268396e7e0bb/LICENSE
+RSQLITE_VFS_LICENSE_SHA256 = "e1c1975c3474cce31722836f101a40ffaf1cc784e4d2f38ce3e77b9712934e78"
+
+
+def _shared_workspace_license(package, packages):
+    identity = (package["name"], package["version"], package["license"])
+    if identity == ("alloc-stdlib", "0.2.4", "BSD-3-Clause"):
+        return "alloc-no-stdlib-2.0.4", ALLOC_STDLIB_LICENSE_SHA256
+    if (identity == ("rsqlite-vfs", "0.2.0", "MIT")
+            and package["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+            and package.get("repository") == "https://github.com/Spxg/sqlite-wasm-rs"
+            and any(p["name"] == "sqlite-wasm-rs" and p["version"] == "0.6.3"
+                    and all(p.get(k) == package[k] for k in ("license", "source", "repository"))
+                    for p in packages)):
+        return "sqlite-wasm-rs-0.6.3", RSQLITE_VFS_LICENSE_SHA256
+    return None
+
 
 def resolve_metadata_licenses(lock_path=None):
     lock = ROOT / "Cargo.lock" if lock_path is None else Path(lock_path)
@@ -625,12 +645,13 @@ def rust_notices(destination, env, checkpoint, state):
             for name in files
         ):
             raise RuntimeError(f"No license file for local dependency: {crate}")
-        if not files and crate == "alloc-stdlib@0.2.4" and package["license"] == "BSD-3-Clause":
-            shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
-            if shared.is_symlink() or not shared.is_file():
+        if not files and (source := _shared_workspace_license(package, metadata["packages"])):
+            sibling, expected_digest = source
+            shared = vendor / sibling / "LICENSE"
+            if shared.parent.is_symlink() or shared.is_symlink() or not shared.is_file():
                 raise RuntimeError(f"Missing shared upstream license for {crate}")
             notice = shared.read_bytes()
-            if hashlib.sha256(notice).hexdigest() != ALLOC_STDLIB_LICENSE_SHA256:
+            if hashlib.sha256(notice).hexdigest() != expected_digest:
                 raise RuntimeError(f"Shared upstream license checksum mismatch for {crate}")
             target = notices / directory.name / "LICENSE"
             target.parent.mkdir(parents=True, exist_ok=True)

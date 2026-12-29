@@ -1719,6 +1719,58 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             self.assertEqual(entry["notices"], ["LICENSE"])
             self.assertEqual(entry["notice_basis"], "upstream-files")
 
+    def test_rsqlite_vfs_requires_its_exact_locked_workspace_license(self):
+        origin = dict(source="registry+https://github.com/rust-lang/crates.io-index",
+                      repository="https://github.com/Spxg/sqlite-wasm-rs", license="MIT", license_file=None)
+        vfs = dict(origin, name="rsqlite-vfs", version="0.2.0")
+        workspace = dict(origin, name="sqlite-wasm-rs", version="0.6.3")
+        notice = b"fixture workspace license\n"
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp)
+            (dest / "cargo-vendor-config.toml").touch()
+
+            def stage(row, license_bytes=None):
+                folder = dest / "rust-vendor" / f"{row['name']}-{row['version']}"
+                folder.mkdir(parents=True, exist_ok=True)
+                manifest = "[package]\n" + "".join(
+                    f"{k} = {json.dumps(row[k])}\n" for k in ("name", "version", "license", "repository"))
+                (folder / "Cargo.toml").write_text(manifest, encoding="utf-8")
+                files = {"Cargo.toml": package.sha(folder / "Cargo.toml")}
+                if license_bytes is not None:
+                    (folder / "LICENSE").write_bytes(license_bytes)
+                    files["LICENSE"] = package.sha(folder / "LICENSE")
+                (folder / ".cargo-checksum.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+
+            def collect(member=vfs, sibling=workspace):
+                stage(member)
+                rows = [member, sibling] if sibling else [member]
+                metadata = subprocess.CompletedProcess([], 0, json.dumps({"packages": rows}))
+                with patch.object(package.subprocess, "run", return_value=metadata):
+                    package.rust_notices(dest, {}, dest / "checkpoint.json", {"vendor": True})
+
+            self.assertNotIn("rsqlite-vfs", package.METADATA_LICENSE_CRATES)
+            stage(workspace)
+            with self.assertRaisesRegex(RuntimeError, "Missing shared upstream license"):
+                collect()
+            stage(workspace, notice)
+            with self.assertRaisesRegex(RuntimeError, "license checksum mismatch"):
+                collect()
+            with patch.object(package, "RSQLITE_VFS_LICENSE_SHA256", hashlib.sha256(notice).hexdigest()):
+                # A stale vendor directory must not stand in for a resolved sibling.
+                with self.assertRaisesRegex(RuntimeError, "No upstream license notice"):
+                    collect(sibling=None)
+                for change in (dict(version="0.2.1"), dict(license="ISC"), dict(source="git+file:///other"),
+                               dict(repository="https://example.invalid/other")):
+                    for key, row in (("member", vfs), ("sibling", workspace)):
+                        with self.subTest(key=key, change=change), self.assertRaisesRegex(
+                                RuntimeError, "No upstream license notice"):
+                            collect(**{key: dict(row, **change)})
+                collect()
+            entry, _ = json.loads((dest / "rust-license-manifest.json").read_bytes())
+            self.assertEqual(entry["notices"], ["LICENSE"])
+            self.assertEqual(entry["notice_basis"], "upstream-files")
+            self.assertEqual((dest / "rust-licenses/rsqlite-vfs-0.2.0/LICENSE").read_bytes(), notice)
+
     def test_metadata_licenses_require_the_verified_manifest_to_match(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -3680,30 +3732,45 @@ class ReleaseGateScriptTests(unittest.TestCase):
     def test_publication_requires_this_runs_review_and_exact_candidate(self):
         env = dict(GITHUB_REPOSITORY=self.REPO, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=self.SHA,
                    GITHUB_RUN_ID="183", GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="author", GITHUB_ACTOR_ID="10",
+                   GITHUB_WORKFLOW_REF=f"{self.REPO}/.github/workflows/release-build.yml@refs/tags/v0.0.43",
+                   GITHUB_WORKFLOW_SHA=self.SHA,
                    GITHUB_REF="refs/tags/v0.0.43")
         user = dict(type="User", id=20, login="reviewer")
         approval = dict(state="approved", environments=[{"name": "iris-release"}], user=user)
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
             file = Path(directory) / "asset"
             file.write_bytes(b"verified archive")
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(self.mod.main(["candidate", directory]), 0)
-            digest = out.getvalue().strip().removeprefix("digest=")
-            self.assertRegex(digest, "^[a-f0-9]{64}$")
 
-            def run(reviews, *, sha=self.SHA, **changes):
+            def candidate(source):
+                out = io.StringIO()
+                with patch.dict(os.environ, source, clear=True), contextlib.redirect_stdout(out):
+                    self.assertEqual(self.mod.main(["candidate", directory]), 0)
+                digest = out.getvalue().strip().removeprefix("digest=")
+                self.assertRegex(digest, "^[a-f0-9]{64}$")
+                return digest
+
+            reviewed = candidate(env)
+
+            def run(reviews, *, sha=self.SHA, digest=reviewed, **changes):
                 paths = []
                 def fetch(path):
                     paths.append(path)
                     return {f"repos/{self.REPO}/actions/runs/183/approvals": reviews,
-                            f"repos/{self.REPO}/git/ref/tags/v0.0.43": {"object": {"type": "commit", "sha": sha}}}[path]
+                            f"repos/{self.REPO}/git/ref/tags/v0.0.43": {
+                                "ref": env["GITHUB_REF"], "object": {"type": "commit", "sha": sha}}}[path]
                 with patch.dict(os.environ, dict(env, **changes), clear=True), contextlib.redirect_stdout(io.StringIO()):
                     result = self.mod.main(["approval", "--tag", "v0.0.43", "--environment", "iris-release",
                                             "--digest", digest, directory], fetch=fetch)
                 return result, len(paths)
 
             self.assertEqual(run([approval]), (0, 2))
+            # A trial, a different run and the unsigned local inventory can all
+            # contain byte-identical files. None is the candidate approved here.
+            for other in ({}, dict(env, GITHUB_EVENT_NAME="push"), dict(env, GITHUB_RUN_ID="182"),
+                          dict(env, GITHUB_RUN_ATTEMPT="2"), dict(env, GITHUB_SHA="b" * 40),
+                          dict(env, GITHUB_WORKFLOW_SHA="f" * 40), dict(env, GITHUB_REF="refs/tags/v0.0.42")):
+                with self.subTest(source=other):
+                    self.assertEqual(run([approval], digest=candidate(other)), (1, 0))
             for reviews in ([], {}, [approval, approval], [dict(approval, state="rejected")],
                             [dict(approval, environments=[{"name": "crates-io"}])],
                             [dict(approval, user=dict(user, type="Bot"))], [dict(approval, user=dict(user, id=10))],
@@ -3711,8 +3778,13 @@ class ReleaseGateScriptTests(unittest.TestCase):
                 with self.subTest(reviews=reviews):
                     self.assertEqual(run(reviews), (1, 1))
             for changes in ({"GITHUB_REF": "refs/heads/codex/iris-next"}, {"GITHUB_REPOSITORY": "other/iris"},
+                            {"GITHUB_WORKFLOW_SHA": "0" * 40},
+                            {"GITHUB_WORKFLOW_REF": env["GITHUB_WORKFLOW_REF"].replace("release-build", "check")},
+                            {"GITHUB_WORKFLOW_REF": env["GITHUB_WORKFLOW_REF"].replace("v0.0.43", "v0.0.42")},
                             {"GITHUB_EVENT_NAME": "push"}, {"GITHUB_RUN_ATTEMPT": "2"}):
-                self.assertEqual(run([approval], **changes), (1, 0))
+                with self.subTest(changes=changes):
+                    # Even a matching digest cannot legitimize a bad dispatch.
+                    self.assertEqual(run([approval], digest=candidate(dict(env, **changes)), **changes), (1, 0))
             self.assertEqual(run([approval], sha="0" * 40), (1, 2))
             file.write_bytes(b"changed archive")
             self.assertEqual(run([approval]), (1, 0))
@@ -3745,6 +3817,57 @@ class ReleaseGateScriptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid index"):
             pending()
 
+    def test_approval_is_specific_to_the_delivery_workflow_and_tag_family(self):
+        for environment, workflow, tag, wrong in (
+            ("iris-release", "release-build", "v0.0.67", "plugin-sdk-v0.0.9"),
+            ("crates-io", "plugin-sdk-publish", "plugin-sdk-v0.0.9", "v0.0.67"),
+            ("media-sdk-release", "media-sdk-release", "media-sdk-v11", "v0.0.67"),
+        ):
+            for name in (tag, wrong):
+                with self.subTest(environment=environment, name=name):
+                    ref = f"refs/tags/{name}"
+                    env = dict(GITHUB_REPOSITORY=self.REPO, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=self.SHA,
+                               GITHUB_RUN_ID="183", GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="author", GITHUB_ACTOR_ID="10",
+                               GITHUB_WORKFLOW_REF=f"{self.REPO}/.github/workflows/{workflow}.yml@{ref}",
+                               GITHUB_WORKFLOW_SHA=self.SHA, GITHUB_REF=ref)
+                    review = dict(state="approved", environments=[{"name": environment}],
+                                  user=dict(type="User", id=20, login="reviewer"))
+                    fetch = Mock(side_effect=[[review], {"ref": ref, "object": {"type": "commit", "sha": self.SHA}}])
+                    if name == tag:
+                        passed, _ = self.mod.independent_approval(environment, name, env, fetch)
+                        self.assertTrue(passed)
+                    else:
+                        with self.assertRaises(ValueError):
+                            self.mod.independent_approval(environment, name, env, fetch)
+                        fetch.assert_not_called()
+
+    def test_local_and_media_sdk_candidate_digests_remain_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "asset").write_bytes(b"offline")
+            expected = hashlib.sha256(json.dumps({"asset": hashlib.sha256(b"offline").hexdigest()}).encode())
+            workflow = f"{self.REPO}/.github/workflows/media-sdk-release.yml@refs/heads/codex/iris-next"
+            fetch = Mock()
+            for env in ({}, {"GITHUB_WORKFLOW_REF": workflow}):
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(output):
+                    self.assertEqual(self.mod.main(["candidate", directory], fetch=fetch), 0)
+                self.assertEqual(output.getvalue().strip(), f"digest={expected.hexdigest()}")
+            fetch.assert_not_called()
+
+    def test_isolated_candidate_cannot_be_replaced_by_a_directory_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "other").mkdir()
+            (root / "other/asset").write_bytes(b"offline")
+            try:
+                (root / "candidate").symlink_to(root / "other", target_is_directory=True)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows requires permission to create symlinks")
+                raise
+            with self.assertRaisesRegex(ValueError, "candidate directory"):
+                self.mod.candidate_digest(root / "candidate")
+
     def test_plugin_sdk_consumer_rejects_unused_patch_or_another_registry_version(self):
         api = dict(name="iris-api", version="0.0.9")
         sdk = dict(name="iris-plugin-sdk", version="0.0.9", dependencies=["iris-api"])
@@ -3769,10 +3892,12 @@ class ReleaseGateScriptTests(unittest.TestCase):
                      "head_repository": {"full_name": self.REPO},
                      "html_url": "https://github.com/Alpenl/iris/actions/runs/46398733205"}, **changes)
 
-    def jobs_data(self, attempt=2):
+    def jobs_data(self, attempt=2, run_id=46398733205):
         return {"total_count": 5, "jobs": [
-            {"name": name, "status": "completed", "conclusion": "success", "run_attempt": attempt}
-            for name in self.mod.REQUIRED_JOBS]}
+            {"name": name, "status": "completed", "conclusion": "success", "run_attempt": attempt,
+             "head_sha": self.SHA, "run_id": run_id, "id": i}
+            for i, name in enumerate(("official-plugins", "macos (macos-15)", "macos (macos-15-intel)",
+                                      "windows-media / build", "windows"), start=100)]}
 
     def check_runs(self, runs, jobs):
         paths = []
@@ -3847,9 +3972,34 @@ class ReleaseGateScriptTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertFalse(any("/attempts/1/" in path for path in paths))
 
+    def test_required_jobs_are_bound_to_the_exact_push(self):
+        run = self.run_data(run_attempt=1)
+        for change in ({"run_id": run["id"] - 1}, {"head_sha": "0" * 40}, {"head_sha": None},
+                       {"run_attempt": True}, {"id": 101}):
+            jobs = self.jobs_data(attempt=1)
+            jobs["jobs"][0].update(change)
+            with self.subTest(change=change):
+                (passed, reason), _ = self.check_runs([run], {(run["id"], 1): jobs})
+                self.assertFalse(passed)
+                self.assertIn("official-plugins", reason)
+
+    def test_a_fork_cannot_qualify_its_own_main_or_pick_a_stale_attempt(self):
+        repo = "fork/iris"
+        run = self.run_data(repository={"full_name": repo}, head_repository={"full_name": repo})
+        fetch = Mock(side_effect=[dict(workflow_runs=[run], total_count=1), self.jobs_data()])
+        passed, _ = self.mod.checks(repo, self.SHA, fetch)
+        self.assertFalse(passed)
+        fetch.assert_not_called()
+        stale = self.run_data(run_attempt=1)
+        latest = self.run_data(conclusion="failure")
+        (passed, reason), paths = self.check_runs([stale, latest], {(stale["id"], 1): self.jobs_data(attempt=1)})
+        self.assertFalse(passed)
+        self.assertIn("duplicate", reason)
+        self.assertEqual(len(paths), 1)
+
     def test_runs_are_not_combined_and_each_failure_is_reported(self):
         runs = [self.run_data(id=1), self.run_data(id=2)]
-        jobs = {(1, 2): self.jobs_data(), (2, 2): self.jobs_data()}
+        jobs = {(1, 2): self.jobs_data(run_id=1), (2, 2): self.jobs_data(run_id=2)}
         jobs[(1, 2)]["jobs"][0]["conclusion"] = "failure"
         for job in jobs[(2, 2)]["jobs"][1:]:
             job["conclusion"] = "failure"
@@ -3857,7 +4007,7 @@ class ReleaseGateScriptTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("run 1", reason)
         self.assertIn("run 2", reason)
-        jobs[(2, 2)] = self.jobs_data()
+        jobs[(2, 2)] = self.jobs_data(run_id=2)
         (passed, _), _ = self.check_runs(runs, jobs)
         self.assertTrue(passed)
 
@@ -3891,10 +4041,11 @@ class ReleaseGateScriptTests(unittest.TestCase):
                 paths = []
                 ref = f"repos/{self.REPO}/git/ref/tags/v0.0.6"
                 target = "f" * 40
-                responses = {ref: {"object": {"type": "tag" if annotated else "commit",
-                                             "sha": target if annotated else self.SHA}},
+                responses = {ref: {"ref": "refs/tags/v0.0.6",
+                                   "object": {"type": "tag" if annotated else "commit",
+                                              "sha": target if annotated else self.SHA}},
                              f"repos/{self.REPO}/git/tags/{target}":
-                             {"object": {"type": "commit", "sha": self.SHA}}}
+                             {"sha": target, "tag": "v0.0.6", "object": {"type": "commit", "sha": self.SHA}}}
 
                 def fetch(path):
                     paths.append(path)
@@ -3903,6 +4054,12 @@ class ReleaseGateScriptTests(unittest.TestCase):
                 result, _ = self.invoke("tag", fetch)
                 self.assertEqual(result, 0)
                 self.assertEqual(paths, list(responses) if annotated else [ref])
+                with patch.dict(responses[ref], ref="refs/tags/v0.0.5"):
+                    self.assertEqual(self.invoke("tag", fetch)[0], 1)
+                if annotated:
+                    for mismatch in ({"tag": "v0.0.5"}, {"sha": "0" * 40}):
+                        with patch.dict(responses[f"repos/{self.REPO}/git/tags/{target}"], mismatch):
+                            self.assertEqual(self.invoke("tag", fetch)[0], 1)
 
     def test_tag_mismatch_invalid_object_and_depth_limit(self):
         for obj in ({"type": "commit", "sha": "b" * 40}, {"type": "tree", "sha": self.SHA},
@@ -3912,7 +4069,7 @@ class ReleaseGateScriptTests(unittest.TestCase):
 
                 def fetch(path):
                     calls.append(path)
-                    return {"object": obj}
+                    return {"ref": "refs/tags/v0.0.6", "sha": "f" * 40, "tag": "v0.0.6", "object": obj}
 
                 result, output = self.invoke("tag", fetch)
                 self.assertEqual(result, 1)
@@ -5185,13 +5342,28 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 names.append(f"{name} / build")
             else:
                 names.append(name)
-        jobs = [dict(name=name, run_attempt=1, status="completed", conclusion="success") for name in names]
-        passed, reason = gate.jobs_verdict(dict(jobs=jobs, total_count=len(jobs)), 1)
+        jobs = [dict(name=name, id=i, run_id=123, head_sha="a" * 40, run_attempt=1,
+                     status="completed", conclusion="success") for i, name in enumerate(names, 1)]
+        passed, reason = gate.jobs_verdict(dict(jobs=jobs, total_count=len(jobs)), 1, run_id=123, sha="a" * 40)
         self.assertFalse(passed)
         for missing in ("macos (macos-15)", "macos (macos-15-intel)", "windows"):
             self.assertIn(f"{missing}: expected exactly once, got 0", reason)
-        for current in ("Next macOS (macos-15)", "Next macOS (macos-15-intel)", "Next Windows"):
+        targets = ("Next Linux (native build)", "Next macOS (macos-15)", "Next macOS (macos-15-intel)", "Next Windows")
+        for current in targets:
             self.assertEqual(names.count(current), 1, current)
+        # A mixed payload must not authorize the old clients' shared latest even
+        # if it also contains a complete set of successful legacy job names.
+        for name in ("macos (macos-15)", "macos (macos-15-intel)", "windows"):
+            jobs.append(dict(jobs[0], id=len(jobs) + 1, name=name))
+        for missing in (None, *targets):
+            with self.subTest(missing=missing):
+                selected = [row for row in jobs if row["name"] != missing]
+                passed, reason = gate.jobs_verdict(dict(jobs=selected, total_count=len(selected)), 1,
+                                                   run_id=123, sha="a" * 40)
+                self.assertFalse(passed)
+                self.assertIn("shared latest", reason)
+                if missing:
+                    self.assertIn(missing, reason)
 
     def test_release_build_workflow_speedup_and_security_policies(self):
         root = Path(__file__).resolve().parents[1]
