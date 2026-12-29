@@ -116,7 +116,7 @@ jobs:
                           // ELF .init_array constructors (may decode obfuscated protocol strings).
                           "0x7470c","0x748b0","0x74a98","0x76088","0x76108","0x76144",
                           // Request-sign URL matcher, string conversion, legacy signature and response gzip helper.
-                          "0x1a2450","0x189500","0x1a51a0","0x19c6a0","0x19f51c",
+                          "0x89500","0x9c6a0","0x9f51c",
                           "0x8e08c","0x81aa8","0x8cfdc","0x81cf4","0x8d310","0x8d9dc",
                           "0x17dca0","0x17def0","0x17e054","0x17e1b8","0x17e330","0x17e5dc","0x17e7f0","0x17d45c","0x17d93c",
                           "0x7c4f4","0x7cea4","0x7cc94","0x7cfdc"};
