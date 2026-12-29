@@ -237,7 +237,7 @@ Windows 媒体库已在 WSL 中从固定源码实际编译：mpv `d11ffba253def0
   - 链接 `libmpv` 后的完整 `cargo test --locked --workspace`（含 `iris-core::backup`、`iris-core::store`、`iris-plugin-host::github::registry`、`iris-app::workbench::backup`、`iris-app::plugins::directory`、`iris-app::i18n` 与 `tests/presets.rs`）；
   - `python3 -B scripts/test-plugin-v2-examples.py --release` 与 `python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins`。
 - **未实机验证（待 macOS Apple Silicon/Intel 与 Windows 11 实体机验收）**：
-  - 完整逐项点验清单及 Track 2A（原生色彩管理照片管线）/ Track 2B（HDR / EDR）硬件门控说明见 [docs/PLUGIN_REGISTRY.md §4](PLUGIN_REGISTRY.md#4-v008v0011-双平台-ci-与实机验收操作手册)。
+  - 完整逐项点验清单及 Track 2A（原生色彩管理照片管线）/ Track 2B（HDR / EDR）硬件门控说明见 [docs/PLUGIN_REGISTRY.md §4](https://github.com/Alpenl/iris/blob/2c0cba32a8170b6125fb4c0089745114427c624d/docs/PLUGIN_REGISTRY.md#L92-L126)。
 
 ### v0.0.29 Windows x64 实窗验证记录（2026-12-11，main 5a7951d）
 

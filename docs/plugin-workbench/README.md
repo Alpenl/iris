@@ -39,6 +39,6 @@
 
 ## 相关文档
 
-- 同日下午的[窗口尺寸管理](../WINDOW-GEOMETRY-PROPOSAL.md)记录本体的普通尺寸、手动调整和还原规则。[跨平台测试指南](../TESTING.md)保留播放器整体验收步骤。
+- 同日下午的[窗口尺寸管理](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/docs/WINDOW-GEOMETRY-PROPOSAL.md)记录本体的普通尺寸、手动调整和还原规则。[跨平台测试指南](../TESTING.md)保留播放器整体验收步骤。
 - [现行插件架构](../PLUGIN_V2_ARCHITECTURE.md)与[界面控件规范](../UI-CONTROLS.md)说明当前实现。早期探索见[自定义界面与能力边界调研](../ux-and-plugins/05-customizable-ui-and-boundaries-design.md)。
 - [返回 Iris 决议讨论记录](../DISCUSSIONS.md)

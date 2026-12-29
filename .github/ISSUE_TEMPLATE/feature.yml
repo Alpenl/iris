@@ -2,11 +2,15 @@ name: 功能建议 / Feature request
 description: 想要的新功能或改进
 labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        此处公开可见。请使用虚构示例，分享截图前遮挡账号、文件路径和私人内容。安全问题请按 SECURITY.md 私下报告。
   - type: textarea
     id: problem
     attributes:
       label: 遇到了什么问题
-      description: 先说场景和痛点，而不是方案。比如“看剧时每集都要手动跳过片头”。
+      description: 描述想完成的操作和遇到的困难，例如“看剧时每集都要手动跳过片头”。
     validations:
       required: true
   - type: textarea
@@ -18,7 +22,7 @@ body:
     id: proposal
     attributes:
       label: 希望怎么做
-      description: 可以附截图或草图。
+      description: 写出期望的结果和需要保留的现有操作，可附草图。
   - type: dropdown
     id: plugin
     attributes:

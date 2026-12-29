@@ -41,7 +41,7 @@
 
 ## 4. 基线、引用与数字
 
-**§3.3 基线差异成立。** 当前分支含[窗口尺寸方案](../WINDOW-GEOMETRY-PROPOSAL.md)，本地对照的 main 不含该文件。08 所列七处引用涉及分支改动，其中三处在对照版本发生漂移。另有三处受 main 自身改动影响，涉及 [preset/runtime.rs](../../crates/iris-core/src/preset/runtime.rs)、[workbench/mod.rs](../../crates/iris-app/src/workbench/mod.rs) 和 [workbench_ops.rs](../../crates/iris-app/src/model/workbench_ops.rs)。跨分支使用前重查链接和窗口行为。此处未查询远端 #265、#267 的实时状态，也未取得 05 首版用于逐字比对。
+**§3.3 基线差异成立。** 当前分支含[窗口尺寸方案](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/docs/WINDOW-GEOMETRY-PROPOSAL.md)，本地对照的 main 不含该文件。08 所列七处引用涉及分支改动，其中三处在对照版本发生漂移。另有三处受 main 自身改动影响，涉及 [preset/runtime.rs](../../crates/iris-core/src/preset/runtime.rs)、[workbench/mod.rs](../../crates/iris-app/src/workbench/mod.rs) 和 [workbench_ops.rs](../../crates/iris-app/src/model/workbench_ops.rs)。跨分支使用前重查链接和窗口行为。此处未查询远端 #265、#267 的实时状态，也未取得 05 首版用于逐字比对。
 
 **§3.8 引用统计可复现。** 以新增索引项之前的 README 和 01–07 为准，352 个相对链接，157 个行号引用，02、03、04、06 各有 57、63、29、8 个，另有 12 个标题锚点。目标文件存在不保证落在正确的语句上。08 的前四处错位成立，其中两处建议落点需要修正。
 

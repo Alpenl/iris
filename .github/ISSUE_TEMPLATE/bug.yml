@@ -5,14 +5,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        谢谢反馈。下面几项填全，通常就不用再来回追问了。英文也可以。
+        中英文都可以。此处公开可见，请勿上传个人媒体、完整日志、账号或凭据。安全问题请按 SECURITY.md 私下报告。
         社区插件（哔哩哔哩、YouTube、主题等）的问题请到 iris-plugins 下对应仓库反馈。
   - type: input
     id: version
     attributes:
       label: Iris 版本
-      description: 下载的版本号，或命令行 `iris --version` 的输出。
-      placeholder: v0.0.30
+      description: 填版本号或 `iris --version` 的输出。自行构建时可附分支与提交号。
     validations:
       required: true
   - type: dropdown
@@ -23,6 +22,9 @@ body:
         - macOS（Apple 芯片）
         - macOS（Intel）
         - Windows x64
+        - Linux（Wayland）
+        - Linux（X11）
+        - Linux（不确定会话类型）
         - 其他
     validations:
       required: true
@@ -30,7 +32,7 @@ body:
     id: os-version
     attributes:
       label: 系统版本
-      placeholder: macOS 15.2 / Windows 11 24H2
+      placeholder: macOS 15.2 / Windows 11 24H2 / Ubuntu 24.04
   - type: dropdown
     id: source
     attributes:
@@ -68,8 +70,8 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 日志
+      label: 错误提示或日志片段（可选）
       description: |
-        macOS：`~/Library/Logs/Iris/iris.log`；Windows：`%LOCALAPPDATA%\Iris\iris.log`。
-        日志已统一脱敏，贴之前仍请自己看一遍有没有不想公开的内容。截图、录屏可直接拖进上面的输入框。
+        只贴必要的几行。提交前请遮挡截图、录屏和文字里的个人路径、链接参数等隐私信息。
+        已发布桌面版的日志位置为 macOS `~/Library/Logs/Iris/iris.log` 和 Windows `%LOCALAPPDATA%\Iris\iris.log`。
       render: text

@@ -2,6 +2,12 @@
 
 先按[产品范围](PRODUCT.md)和[功能清单](FEATURES.md)定位用户能完成的操作，再按[架构](ARCHITECTURE.md)确认状态所有者、依赖和平台边界。本文先列出当前检出可执行的命令，再说明 M0 起要实现的目标流程。进度以[任务书](TASKS.md)和[验收要求](ACCEPTANCE.md)为准。
 
+维护文档、任务表和工作流时先读[文档治理](GOVERNANCE.md)与[仓库自动化](AUTOMATION.md)。新文件加入 Git 索引后，可单独执行轻量校验。
+
+```sh
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
+```
+
 ## 当前检出的快速开始
 
 在仓库根目录运行。基线 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 需要 Python 3.11 及以上版本和 [Rust 固定工具链](../rust-toolchain.toml)。Windows 可把 `python3` 换为 `python`。先确认环境和本次变更影响的范围，这组命令不编译播放器。

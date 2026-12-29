@@ -41,7 +41,7 @@ Zed 在[官方公告](https://zed.dev/blog/gpui-own-repository)中说明 GPUI �
 | --- | --- | --- |
 | [窗口管理](../../crates/iris/src/ui/window_manager.rs) | [新版开窗](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/app.rs#L1768)返回任务。当前 `open_window_inner` 同步创建会话、取得句柄、登记窗口，再返回 ID。异步上下文更新与关窗回调签名也有变化 | 发起时标记正在打开，完成时核对请求仍有效，成功才登记。失败、退出、取消都释放预留和会话。连续打开两个不同文件、连点同一辅助窗、启动中退出各测一次。等待期间不重复建会话，不遗留孤窗 |
 | [按键](../../crates/iris/src/ui/actions.rs)、焦点与菜单 | 动态键名不能再借给静态 `Keystroke::parse`。[上游解析入口](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/platform/keystroke.rs#L120)提供 `parse_with_os`。焦点移动需要上下文，菜单须明确禁用状态 | 核对用户改键、两端 `secondary-`、IME、焦点回退、禁用项和 Esc。一次按键只能触发一个动作 |
-| [文字省略](../../crates/iris/src/ui/kit/ellipsis.rs)、[输入框](../../crates/iris/src/ui/kit/text_field.rs)、[插件覆盖层](../../crates/iris/src/ui/plugin_runtime/overlay.rs) | 换行、截断、文字区段及绘制参数变化，`IntoElement` 实现冲突 | 中英混排、组合输入、长标题、高 DPI、截断及选区按实际像素和命中验收 |
+| [文字省略](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/crates/iris/src/ui/kit/ellipsis.rs#L36-L43)、[输入框](../../crates/iris/src/ui/kit/text_field.rs)、[插件覆盖层](../../crates/iris/src/ui/plugin_runtime/overlay.rs) | 换行、截断、文字区段及绘制参数变化，`IntoElement` 实现冲突 | 中英混排、组合输入、长标题、高 DPI、截断及选区按实际像素和命中验收 |
 | 滚动、指针与列表 | 滚动偏移由尺寸变为点，列表句柄借用变化，滚轮接口出现弃用警告，原隐藏光标枚举项不可用 | 触控板和鼠标分别测。确认拖动不穿透、长列表定位正确、视频空闲隐藏光标只影响目标窗口 |
 
 另外有两个编译检查覆盖不到的风险。macOS [视频层](../../crates/iris/src/video/mac.rs)依赖 NSView 层级与透明合成。Windows [视频层](../../crates/iris/src/video/windows.rs)依赖同一 HWND 上的 D3D11 与 DirectComposition。分别验证播放、暂停、缩放、全屏、跨屏、照片切视频、窗口关闭和图形资源恢复。重新核对[决议 2.4](../DECISIONS.md)中关于旧 Objective-C 依赖的理由，不能由框架升版直接推出 Iris 也应同时替换原生桥接。

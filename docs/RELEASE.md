@@ -49,9 +49,11 @@
 
 现有可执行命令见[开发手册](DEVELOPMENT.md)。目标流程用 `cargo xtask` 和单一目标清单驱动本地及 CI 的检查、构建、打包和验包。插件作者使用独立 Iris CLI。GitHub Actions 分配原生构建环境、编排任务、隔离凭据和执行审批。固定工具链、工作流依赖、Cargo 和 JS 锁文件，最低支持版本单独声明。正式构建关闭增量，在干净目录按锁构建。缓存按系统、架构、工具链、特性、锁文件、媒体配方和信任域区分。
 
-libmpv、FFmpeg 共享库和依赖按目标构建并复用，记录源码、补丁、工具链、系统基线、配置、接口及文件摘要。核心库随程序成套更新，插件不能替换。改动[媒体配方](../scripts/release/build-media.py)或[源码锁](../scripts/release/sources.lock.json)时，从该 PR 分支经 [Media SDK 工作流](../.github/workflows/media-sdk-release.yml)的 `workflow_dispatch` 重建受影响目标。用 [fetch-media-sdk.py](../scripts/release/fetch-media-sdk.py) 的 `write-lock` 在同一 PR 刷新[预编译锁](../scripts/release/media-sdk-prebuilt.lock.json)，离线校验不得接受过期记录。GPUI 随 Rust 依赖锁定，局部补丁保留来源、许可、最小差异、回归用例和删除条件。
+libmpv、FFmpeg 共享库和依赖按目标构建并复用，记录源码、补丁、工具链、系统基线、配置、接口及文件摘要。核心库随程序成套更新，插件不能替换。改动[媒体配方](../scripts/release/build-media.py)或[源码锁](../scripts/release/sources.lock.json)时，从该 PR 分支经 [Media SDK 工作流](../.github/workflows/media-sdk-release.yml)的 `workflow_dispatch` 重建受影响目标。仅验证时明确使用分支引用并关闭 `publish_release`，不能沿用默认值或选择媒体 SDK 标签。候选锁须与最终可取得的实物一致。用 [fetch-media-sdk.py](../scripts/release/fetch-media-sdk.py) 的 `write-lock` 在同一 PR 刷新[预编译锁](../scripts/release/media-sdk-prebuilt.lock.json)，离线校验不得接受过期记录。GPUI 随 Rust 依赖锁定，局部补丁保留来源、许可、最小差异、回归用例和删除条件。
 
 ### 合并、打标签与验包
+
+下列步骤是正式渠道要求。现行脚本尚可接受其他事件，也未全面验证三端和整次结论。具体差异、重跑与缺项处置见[发布资格](AUTOMATION.md#发布资格与重跑)。媒体和插件 SDK 的手动入口具有实际发布能力。授权、试跑和交付必须分开。
 
 1. 经授权批量合并时，在最终整合树上集中验证。已通过审查的 PR 发现高优先级问题时先报告并确认处理策略，不擅自拆分或改写历史。
 2. 已明确要求合并后直接发版时，将版本号及 `CHANGELOG.md` 更新直接跟在合并后提交到 `main`。发版期间暂停其他合并。核对标签 `v0.0.x`、`Cargo.toml` 和目标提交，目标必须已进入受信 `main`。可选版本正确且已通过检查的后续提交。

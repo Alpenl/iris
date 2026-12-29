@@ -507,7 +507,7 @@
 - [主题同步 `sync_theme_tokens`](../../crates/iris/src/ui/workbench_ctrl.rs)会写入应用全局的颜色和字体，[主题图标](../../crates/iris/src/assets.rs)也共用一份当前图标包。[图标加载 `AssetSource::load`](../../crates/iris/src/assets.rs)虽有版本路径，读取时仍按名字查当前包。现有机制服务于共享外观。允许两窗独立后，旧请求就可能取到另一包的同名图标。临时样式与资源选择需要按窗口和实际提供者解析。
 - [插件包校验](../../crates/iris-plugin-host/src/package.rs)已接受 `assets/`，现有[静态 SVG 校验](../../crates/iris-plugin-host/src/validation/ui.rs)和[主题图标限额](../../crates/iris-plugin-host/src/validation/ui.rs)可以复用。归档可容纳文件只说明能保存它，具体字体、图片和效果仍需各自的校验与展示规则。
 - [内置字体注册](../../crates/iris/src/main.rs)在应用启动时完成，[字体解析](../../crates/iris/src/theme/mod.rs)优先采用用户明确设置。随包字体需要另验同名字体隔离、缺字替补和卸载回收。
-- [标题栏渐变](../../crates/iris/src/ui/titlebar.rs)已有使用场景。[北欧霜镜主题](../../examples/plugins/nordic-glass/plugin.json)使用半透明控制栏，[原生视频合成](../../crates/iris/src/theme/contrast.rs)仍要求窗口底色不透明。实时模糊视频、透出桌面和系统窗口材质都需要独立证据。
+- [标题栏渐变](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/crates/iris/src/ui/titlebar.rs#L843-L871)已有使用场景。[北欧霜镜主题](../../examples/plugins/nordic-glass/plugin.json)使用半透明控制栏，[原生视频合成](../../crates/iris/src/theme/contrast.rs)仍要求窗口底色不透明。实时模糊视频、透出桌面和系统窗口材质都需要独立证据。
 
 ## 33. 工作台、主题与用户偏好谁优先
 

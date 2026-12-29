@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        开立前先过 AGENTS.md 第 1 节的“三问”：现在坏了什么？能删掉什么概念？推迟 3 个月会怎样？
-        模块请用 `area:*` 标签标注，标题不必加 `[UI/侧栏]` 这类前缀。
+        结构调整请说明现在有什么问题、能删掉什么概念、推迟三个月会怎样。模块沿用 `area:*` 标签。
+        关联 PR 在跟踪期间用 `Refs #N`，满足全部关闭条件后才用 `Fixes #N`。
   - type: textarea
     id: why
     attributes:
@@ -18,21 +18,23 @@ body:
     id: plan
     attributes:
       label: 方案
-      description: 结构、取舍、分阶段计划。能删掉的概念写在这里。
+      description: 写明取舍、状态归属、实施顺序和要保持的行为。
     validations:
       required: true
   - type: textarea
     id: close
     attributes:
       label: 关闭条件
-      description: 满足哪些条件才能关闭。要改条件，先在 issue 里写明原因。
+      description: 写明可观察的结果。变更条件时先在本单说明原因。
       placeholder: |
-        - [ ] ...
-        - [ ] macOS / Windows 实机验收记录
+        - [ ] 原失败可复现，修改后通过同一场景
+        - [ ] 适用平台已有验证记录，缺口已说明
     validations:
       required: true
   - type: textarea
     id: verify
     attributes:
       label: 验收方式
-      description: 用哪些测试、实机步骤或 CI 证明可用；哪些平台暂时无法验证。
+      description: |
+        重写任务附 docs/TASKS.md 和 docs/ACCEPTANCE.md 同号行链接，适用时注明 F 编号。
+        写明反例和预期，按 Windows、macOS、Linux（Wayland / X11）区分实机、仅 CI 和未验证。证据须脱敏。

@@ -4,7 +4,7 @@
 
 ## 开始和交付
 
-1. 先读[文档索引](docs/README.md)与[产品范围](docs/PRODUCT.md)。定位[用户行为](docs/FEATURES.md)、[任务编号和依赖](docs/TASKS.md)、[状态所有者](docs/ARCHITECTURE.md)和同号验收行。说明哪个用户问题或具体风险需要这次改动，哪些体验不能变。
+1. 先读[文档索引](docs/README.md)与[产品范围](docs/PRODUCT.md)。文档或 CI 变更另查[文档治理](docs/GOVERNANCE.md)与[仓库自动化](docs/AUTOMATION.md)。定位[用户行为](docs/FEATURES.md)、[任务编号和依赖](docs/TASKS.md)、[状态所有者](docs/ARCHITECTURE.md)和同号验收行。说明哪个用户问题或具体风险需要这次改动，哪些体验不能变。
 2. 只修改当前任务涉及的文件。保持原主线可运行，重写在独立工作树集中实现，验收后一次切换。不要往旧产品塞临时分支、并行运行时或双写。不要覆盖用户的未提交修改或其他工作树。
 3. 新代码按[已确认决策](docs/decisions/0001-iris-next.md)及各主题规范实现。旧决策、旧 ABI 指南和测试记录提供已发布行为的证据。替换实现时同步更新相应检查、测试、现行文档和引用。范围变化先登记理由、影响和反例。
 4. 开工先保留独立预期与可失败的反例，交付说明用户能观察到的变化、实际运行结果、风险、缺失平台和证据。先验收高风险流程再叠加改动。仅按[验收表](docs/ACCEPTANCE.md)更新同号任务。问题和建议优先考虑正确性、安全与数据完整性。
@@ -33,6 +33,12 @@
 - 官方、随附、社区插件同用[公开契约](docs/PLUGINS.md)、沙箱和权限。安装不预授权。基于声明和实际能力绑定服务。新能力同步更新契约、绑定、SDK、参考、最小样例和兼容测试。示例声明真实最低需求，禁止为了本体改动批量提高接口版本。
 - `iris-api` 与 `iris-plugin-sdk` 在 crates.io 的版本不可覆盖。改变发布内容或清理旧协议时，在同一 PR 为相应包使用新的未发布补丁号，重建受影响的官方产物与清单。现行源码涉及这两个包或 `iris-plugin-guides`、`iris-plugin-webdav` 时必须校验或更新 `Resources/Plugins/` 及摘要。保留已发布包、安装身份和历史恢复记录。
 - [升级测试](scripts/release/verify_upgrade.py)保护存量客户端的 `latest.json`、`latest.json.sig` 和 `IRIS-DELTA v1`。旧端切换和真实包全量复验按[发行规范](docs/RELEASE.md)。原样旧包与协同交接结果分列，不删除失败项。
+
+## 文档和自动化
+
+- 文档改动按读者和版本选唯一维护位置。变更契约、默认值、工作流或命令时，同步受影响的生成物、示例、双语说明与反例。保护旧路径、公开锚点和机器读取的基线表。禁止用历史结果、自动评论或仅编译成功代替实机签收。
+- 新文档和工作流加入 Git 索引后，运行 `python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py`。新增、移动或删除工作流还要更新触发、权限和产物清单，检查 YAML、actionlint、调用方、变更分类、必需作业名与失败路径。
+- 把外部贡献验证与写入操作分开。默认只读，外部动作固定完整提交，禁止在有发布能力的环境中执行外部 PR 代码。需要远端证据时记录运行、提交、目标和尝试次数。没有核实的分支保护、环境审批、站点部署和标签一律标为待核实。
 
 ## 验证命令
 
@@ -65,19 +71,19 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 1. **不私自打碎已绿 PR**：Review 已在 CI 全绿的 PR 时，先向用户汇报高优先级缺陷并确认处理策略（直接合并 / 汇总到最后一个 PR 统一修复 / 单独开 follow-up PR），不要逐个强推覆盖已绿提交导致串行重跑多轮 CI。
 2. **批量合并只在最终整合树上验一次**：连续合入多个 PR 时，不在每个中间 rebase 节点反复跑全套本地测试、`clippy` 或 Wasm 重建；只在最终整合好的代码树上集中跑一次验证。
 3. **合并后立即发版走单次 `main` Checks 闭环**：用户要求“合并后直接发下个版本”时，将版本号 bump 与 `CHANGELOG.md` 直接跟在合并之后提交到 `main`（不再额外开版本 bump PR 跑重复的 `pull_request` CI），只等待最终发版 commit 的一次受信任 `push` `Checks` 全绿后即打 tag 触发发布构建。
-4. **失败只重跑失败项**：`main` 的 push `Checks` 失败时，在该次运行上选择 “Re-run failed jobs”，不要用 `workflow_dispatch` 重跑整套；门禁读取同一次运行最新 attempt 的 jobs，要求必需 job 均属于该 attempt 且成功。
+4. **失败只重跑失败项**：`main` 的 push `Checks` 失败时，在该次运行上选择 “Re-run failed jobs”，不要用 `workflow_dispatch` 重跑整套；门禁读取同一次运行最新 attempt 的 jobs，要求必需 job 均属于该 attempt 且成功。部分重跑缺少必需项时停止打标，按[重跑规则](docs/AUTOMATION.md#发布资格与重跑)报告缺项。
 5. **Tag 选择已绿提交**：tag 不必打在 prepare 提交上；任何已在 `main` 上、`Cargo.toml` 版本正确且 push `Checks` 全绿的后续提交都可以。
 6. **发版期间暂停合并**：暂停合并其他 PR，避免 `main` 前移导致 `Checks` 被取消重跑。
-7. **媒体配方与预编译包同步**：改动 `build-media.py` 或 `sources.lock.json` 的 PR，必须从该分支通过 `media-sdk-release.yml` 的 `workflow_dispatch` 构建预编译包，再用 `fetch-media-sdk.py write-lock` 在同一 PR 刷新 lock；PR 离线校验会拒绝过期 lock。
+7. **媒体配方与预编译包同步**：改动 `build-media.py` 或 `sources.lock.json` 的 PR，必须从该分支通过 `media-sdk-release.yml` 的 `workflow_dispatch` 构建预编译包。仅验证时必须选择分支并显式设 `publish_release=false`，禁止选择发布标签。正式 SDK 发布另行授权。再用 `fetch-media-sdk.py write-lock` 在同一 PR 刷新 lock；PR 离线校验会拒绝过期 lock。
 8. **每次本体或接口发版都验收社区包**。按[发行规范](docs/RELEASE.md)及[基线兼容矩阵](docs/PLUGIN_API_0_0_1_MIGRATION.md)检查最低宿主、候选宿主和已安装插件的原地升级。普通本体升级保持接口版本，新增可选操作须检查版本和已授权能力。发版前用 `scripts/release/community_plugins.py` 驱动候选宿主验证线上目录全部真实包。发现不兼容时先完成 SDK、官方包、社区包与主题、模板、目录和文档的协同交付，禁止删条目或跳过失败包放行。
 
 ---
 
-## 5. Issue、标签与提交约定
+## Issue、标签与提交约定
 
 1. **用模板开 issue**：用户反馈走 `.github/ISSUE_TEMPLATE/` 的问题反馈 / 功能建议表单；重构、设计调整和多步骤功能用“规划 / 跟踪”表单，必须写关闭条件。用 `gh` 等 API 开 issue 时同样按对应表单的小节写。
-2. **模块看标签，不看标题前缀**：用 `area:*` 标记模块（`player`、`ui`、`plugin`、`core`、`updater`）；只在部分平台复现的问题加 对应仓库已登记的 `platform:*` 标签。标题不再加 `[UI/侧栏]`、`[重构]` 这类前缀，类型交给 `bug` / `enhancement` / `refactor` / `tracking` 标签。
-3. **关闭时说明版本**：PR 用 `Fixes #N` 关联。用户报的 bug 或建议在修复发版后，回复一句“vX.Y.Z 已修复/已加入”，请对方验证；不修的用“Close as not planned”并写原因。
+2. **模块看标签，不看标题前缀**：用 `area:*` 标记模块（`player`、`ui`、`plugin`、`core`、`updater`）；只在部分平台复现的问题加对应仓库已登记的 `platform:*` 标签。标题不再加 `[UI/侧栏]`、`[重构]` 这类前缀，类型交给 `bug` / `enhancement` / `refactor` / `tracking` 标签。
+3. **关闭时说明版本**：持续任务用 `Refs #N`，满足全部关闭条件后才用 `Fixes #N`。用户报的 bug 或建议在修复发版后，回复一句“vX.Y.Z 已修复/已加入”，请对方验证；不修的用“Close as not planned”并写原因。
 4. **插件需求转社区仓库**：确定由插件实现的需求，在 `iris-plugins` 组织新建社区插件仓库，写明 `README.md` 并关联主仓与原 Issue，在原 Issue `@` 提交者回复仓库链接后关闭。
 5. **争议或长期规划需求转 Discussions**：有争议或决定长期延后讨论的需求，在 `https://github.com/Alpenl/iris/discussions` 开设关联讨论帖并写明原 Issue 链接，在原 Issue 评论讨论帖链接后关闭。
 6. **提交与 PR 标题**：Conventional Commits，`类型(范围): 说明`，范围用 crate 或模块名（`player`、`ui`、`plugin-host`、`sidebar` 等），中文或英文都行。PR 按 `.github/pull_request_template.md` 填写验证证据，未验证的平台写明。

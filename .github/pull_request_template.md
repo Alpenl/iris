@@ -1,27 +1,28 @@
-<!-- 标题用 Conventional Commits：`fix(player): …`、`feat(ui): …`。合并时会作为提交信息。 -->
+<!-- 标题使用 Conventional Commits，例如 fix(player): 恢复暂停位置。 -->
 
-关联：Fixes #
+- 关联 Issue <!-- 持续任务用 Refs #N，满足全部关闭条件后才用 Fixes #N。 -->
+- 任务与验收 <!-- 重写任务附 docs/TASKS.md 和 docs/ACCEPTANCE.md 同号行的链接。适用时注明 F 编号。 -->
 
-## 改了什么，为什么
+## 用户能观察到的变化
 
-<!-- 对应哪个用户问题或具体风险。纯结构调整请先过 AGENTS.md 第 1 节的“三问”。 -->
+<!-- 从操作、问题或风险写起。说明哪些状态必须保持，异步结果由谁接收。 -->
 
-<!-- 从用户操作写起。哪个入口改哪个对象，哪些媒体、窗口、偏好或草稿必须保持原样？异步操作说明谁还可以接收迟到结果。 -->
+## 验证与缺口
 
-## 验证
+<!-- 写明基线、候选提交、输入、原失败和修复结果，附命令、测试名或 CI 记录。 -->
+<!-- 涉及共享状态时，在最终整合树检查组合操作、取消或重启。附件须脱敏，勿上传真实资料和凭据。 -->
 
-<!-- 写明基线和候选版本、复现输入、原失败与修复结果，再核对下一次输入、取消、失败重试或重启。附测试名、实机记录或 CI 链接。 -->
-<!-- 多个改动共用焦点、隐私、队列或同一偏好时，写出共享状态，在最终整合树验证一次组合操作。最短路径见 docs/TESTING.md 开头。 -->
+| 平台 | 实机结果 / 仅 CI / 未验证 / 不适用及理由 | 证据或缺口 |
+| --- | --- | --- |
+| Windows x64 | | |
+| macOS Apple 芯片 | | |
+| macOS Intel | | |
+| Linux Wayland | | |
+| Linux X11 | | |
 
-| 平台 | 状态 |
-|---|---|
-| macOS Apple 芯片 | 实测 / 仅 CI / 未验证 |
-| macOS Intel | 实测 / 仅 CI / 未验证 |
-| Windows x64 | 实测 / 仅 CI / 未验证 |
+## 相关检查
 
-## 检查清单
-
-- [ ] `python3 -B scripts/check-project.py`、`cargo fmt --all -- --check`、`cargo test --locked --workspace`、clippy 已通过（见 AGENTS.md 第 3 节）
-- [ ] 改了 `iris-api`、`iris-plugin-sdk` 或官方插件：已运行 `scripts/build-official-plugins.py` 并更新 `Resources/Plugins/`
-- [ ] 改了会进入 `iris-api` / `iris-plugin-sdk` 发布包的内容：已升对应 crate 版本
-- [ ] 改了用户可见行为：已更新 `CHANGELOG.md` 或相关文档
+<!-- 仅勾选实际完成的检查。按 AGENTS.md 和 docs/DEVELOPMENT.md 核对适用范围。 -->
+- [ ] 本地检查与回归测试已有结果，未验证项已说明
+- [ ] 涉及插件契约、SDK 或随附包时，已核对最低能力、原样已发包、生成物及相应版本
+- [ ] 变更用户可见行为时，已更新相关文档或 CHANGELOG.md

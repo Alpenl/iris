@@ -25,7 +25,7 @@
 
 ## 3. 按需激活与授权
 
-本窗默认关闭自动唤醒。用户可为符合条件的 Wasm 插件选择视频、音频或照片。授权绑定会话、安装身份和包摘要，启用状态、故障、换包与排队后身份变化都要复查。该选择只改变唤醒时机，不增加权限、不冒充用户手势。关闭唤醒不会强制销毁正在服务的实例。见[设置入口](../../crates/iris/src/ui/settings/plugins.rs)和[宿主派发](../../crates/iris-plugin-host/src/hub/dispatch.rs)。
+本窗默认关闭自动唤醒。用户可为符合条件的 Wasm 插件选择视频、音频或照片。授权绑定会话、安装身份和包摘要，启用状态、故障、换包与排队后身份变化都要复查。该选择只改变唤醒时机，不增加权限、不冒充用户手势。关闭唤醒不会强制销毁正在服务的实例。见[设置入口](https://github.com/Alpenl/iris/blob/fc17161bf900f61d802df192e87cee15b03d15cb/crates/iris/src/ui/settings/plugins.rs#L1255-L1286)和[宿主派发](../../crates/iris-plugin-host/src/hub/dispatch.rs)。
 
 macOS 在 `36183366` 的隔离观测构建中读取生命周期计数。用独立配置安装 50 个有效的空操作 Wasm 包，打开真实 PNG 和菜单。授权调用与设置界面相同的方法，未模拟勾选动作。观测命令只存在于本次临时构建。
 
@@ -43,7 +43,7 @@ macOS 在 `36183366` 的隔离观测构建中读取生命周期计数。用独�
 
 ## 4. 琥珀唱盘与真实播放
 
-[真实播放回归脚本](../../scripts/test-window-interactions.py)使用 100 秒媒体，经 GPUI 输入和真实 mpv 属性核对[绘制与命中](../../crates/iris/src/ui/workbench_view/canvas.rs)、[焦点与键盘](../../crates/iris/src/ui/workbench_view/layout.rs)及[工作台状态](../../crates/iris-app/src/plugins/custom_workbench.rs)。
+[真实播放回归脚本](../../scripts/test-window-interactions.py)使用 100 秒媒体，经 GPUI 输入和真实 mpv 属性核对[绘制与命中](../../crates/iris/src/ui/workbench_view/canvas.rs)、[焦点与键盘](https://github.com/Alpenl/iris/blob/fc17161bf900f61d802df192e87cee15b03d15cb/crates/iris/src/ui/workbench_view/layout.rs)及[工作台状态](../../crates/iris-app/src/plugins/custom_workbench.rs)。
 
 - 环内空白点击无跳转。按下 20%，拖到 50% 仅预览，在 75% 松手只提交一次，mpv 实际落点约 75 秒。修复前使用了最后一次移动位置。
 - 右方向键步进 5 秒，Tab 和 Shift+Tab 移出再返回，左方向键退回 5 秒。合计三次提交，无全局快捷键重复触发。另测中心按钮、空格暂停和恢复、上下键步进与弧形缺口。
