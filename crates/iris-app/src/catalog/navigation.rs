@@ -444,21 +444,9 @@ impl CatalogController {
     /// Re-pin just the removed location. The store allocates an unused ID
     /// under its lock so a newly pinned bookmark can keep the old ID.
     pub fn restore_bookmark(&mut self, bookmark: &PinnedBookmark) -> Result<bool, &'static str> {
-        self.locations.reload();
-        if self
-            .locations
-            .bookmarks
-            .iter()
-            .any(|item| item.uri == bookmark.uri && item.folder_id == bookmark.folder_id)
-        {
-            return Ok(false);
-        }
-        self.pin_bookmark(
-            bookmark.name.clone(),
-            bookmark.uri.clone(),
-            bookmark.folder_id.clone(),
-        )
-        .map(|_| true)
+        self.locations
+            .restore_bookmark(bookmark)
+            .map_err(|err| self.bookmark_save_error(err.kind()))
     }
 
     fn bookmark_save_error(&self, kind: std::io::ErrorKind) -> &'static str {

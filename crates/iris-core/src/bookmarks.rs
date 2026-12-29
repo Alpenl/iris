@@ -352,19 +352,48 @@ impl LocationStore {
                 existing.name = name;
                 return Ok(existing.clone());
             }
-            let id = (1..)
-                .map(|n| format!("bm-{n}"))
-                .find(|id| !items.iter().any(|bm| bm.id.trim() == id))
-                .expect("finite bookmark list");
-            let bookmark = PinnedBookmark {
-                id,
-                name,
-                uri,
-                folder_id,
-            };
-            items.push(bookmark.clone());
-            Ok(bookmark)
+            Ok(Self::append_bookmark(items, name, uri, folder_id))
         })
+    }
+
+    /// Undo a removal without renaming a location pinned by another window.
+    /// Both the location check and ID allocation use the latest locked list.
+    pub fn restore_bookmark(&mut self, removed: &PinnedBookmark) -> io::Result<bool> {
+        self.edit_bookmarks(|items| {
+            if items
+                .iter()
+                .any(|b| b.uri == removed.uri && b.folder_id == removed.folder_id)
+            {
+                return Ok(false);
+            }
+            Self::append_bookmark(
+                items,
+                removed.name.clone(),
+                removed.uri.clone(),
+                removed.folder_id.clone(),
+            );
+            Ok(true)
+        })
+    }
+
+    fn append_bookmark(
+        items: &mut Vec<PinnedBookmark>,
+        name: String,
+        uri: MediaUri,
+        folder_id: Option<String>,
+    ) -> PinnedBookmark {
+        let id = (1..)
+            .map(|n| format!("bm-{n}"))
+            .find(|id| !items.iter().any(|bm| bm.id.trim() == id))
+            .expect("finite bookmark list");
+        let bookmark = PinnedBookmark {
+            id,
+            name,
+            uri,
+            folder_id,
+        };
+        items.push(bookmark.clone());
+        bookmark
     }
 
     pub fn add_bookmark(&mut self, bookmark: PinnedBookmark) -> io::Result<()> {
@@ -400,6 +429,34 @@ impl LocationStore {
 #[cfg(test)]
 mod tests {
     use super::{LocationStore, MediaUri, PinnedBookmark};
+
+    #[test]
+    fn undo_reads_the_locked_list_and_keeps_other_windows_edits() {
+        let dir = crate::test_util::TestDir::new("bookmark-undo");
+        let file = dir.join("locations.json");
+        let mut store = LocationStore::load_from(&file);
+        let removed = store
+            .pin_bookmark("Old".into(), MediaUri::from(dir.join("video")), None)
+            .unwrap();
+        store.remove_bookmark(&removed).unwrap();
+        let mut sibling = LocationStore::load_from(&file);
+        let other = sibling
+            .pin_bookmark("Other".into(), MediaUri::from(dir.join("other")), None)
+            .unwrap();
+        assert_eq!(other.id, removed.id);
+        let renamed = sibling
+            .pin_bookmark("New".into(), removed.uri.clone(), None)
+            .unwrap();
+        assert!(!store.restore_bookmark(&removed).unwrap());
+        assert_eq!(store.bookmarks, [other.clone(), renamed.clone()]);
+        sibling.remove_bookmark(&renamed).unwrap();
+        assert!(store.restore_bookmark(&removed).unwrap());
+        let reloaded = LocationStore::load_from(&file);
+        assert_eq!(reloaded.bookmarks[0], other);
+        assert_eq!(reloaded.bookmarks[1].name, removed.name);
+        assert_eq!(reloaded.bookmarks[1].uri, removed.uri);
+        assert_ne!(reloaded.bookmarks[1].id, other.id);
+    }
 
     #[test]
     fn location_store_load_from_roundtrips_and_reloads_bookmarks() {
