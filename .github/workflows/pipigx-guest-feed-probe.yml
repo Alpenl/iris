@@ -81,6 +81,20 @@ jobs:
                   if (!m.find()) return "";
                   return m.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
               }
+              static int postCount(String json) {
+                  Matcher m = Pattern.compile("\\\"_id\\\"\\s*:").matcher(json);
+                  int count = 0; while (m.find()) count++; return count;
+              }
+              static String firstPostIds(String json) {
+                  Matcher m = Pattern.compile("\\\"_id\\\"\\s*:\\s*([0-9]+)").matcher(json);
+                  StringBuilder out = new StringBuilder();
+                  int count = 0;
+                  while (m.find() && count < 5) {
+                      if (count++ > 0) out.append(",");
+                      out.append(m.group(1));
+                  }
+                  return out.toString();
+              }
               static String numeric(String json, String key) {
                   Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?[0-9]+)").matcher(json);
                   return m.find() ? m.group(1) : "0";
@@ -256,19 +270,15 @@ jobs:
                           + "\"android_id\":\"0123456789abcdef\",\"session_id\":\"" + session + "\","
                           + "\"from_page\":\"other\",\"cur_page\":\"other\"}";
                       String rec = post(vm, crypto, "/index/recommend", mid, recBody);
-                      String recData = field(rec, "data");
-                      int arrayCount = 0;
-                      Matcher arrays = Pattern.compile("\\[[^\\]]*\\]").matcher(rec);
-                      while (arrays.find()) arrayCount++;
-                      int postIds = 0;
-                      Matcher postMatcher = Pattern.compile("\\\"(post_id|pid)\\\"\\s*:").matcher(rec);
-                      while (postMatcher.find()) postIds++;
-                      System.out.println("RECOMMEND_DATA_FIELD_PRESENT=" + !recData.isEmpty());
-                      System.out.println("RECOMMEND_ARRAY_COUNT=" + arrayCount);
-                      System.out.println("RECOMMEND_POST_ID_FIELDS=" + postIds);
-                      System.out.println("RECOMMEND_RESPONSE_HAS_VIDEO_URL=" + (rec.contains(".mp4") || rec.contains("video_url")));
-                      System.out.println("RECOMMEND_RESPONSE_HAS_IMAGE_URL=" + (rec.contains("file.ippzone") || rec.contains("image_url")));
-                      System.out.println("RECOMMEND_RESULT_REDACTED=" + rec.replaceAll("(?i)(\"token\"\\s*:\\s*\")[^\"]*(\")", "$1[REDACTED]$2"));
+                      System.out.println("RECOMMEND_PAGE1_POSTS=" + postCount(rec));
+                      System.out.println("RECOMMEND_PAGE1_IDS=" + firstPostIds(rec));
+                      System.out.println("RECOMMEND_PAGE1_HAS_VIDEO_MAP=" + rec.contains("\\"videos\\":"));
+                      System.out.println("RECOMMEND_PAGE1_HAS_IMAGE_URL=" + (rec.contains("file.ippzone") || rec.contains("image_url")));
+                      String page2Body = recBody.replace("\\"direction\\":\\"up\\"", "\\"direction\\":\\"down\\"");
+                      String rec2 = post(vm, crypto, "/index/recommend", mid, page2Body);
+                      System.out.println("RECOMMEND_PAGE2_POSTS=" + postCount(rec2));
+                      System.out.println("RECOMMEND_PAGE2_IDS=" + firstPostIds(rec2));
+                      System.out.println("RECOMMEND_PAGE2_HAS_VIDEO_MAP=" + rec2.contains("\\"videos\\":"));
                   } finally {
                       emulatorRef.close();
                   }
