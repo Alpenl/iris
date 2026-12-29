@@ -79,7 +79,7 @@ class PathPolicyTests(unittest.TestCase):
         for path in ("scripts/probe_video.py", "scripts/probe_native_window.py", "scripts/probe_plugin_ui.py",
                      "scripts/playback_probes.py", "scripts/probe_photo_window.py", "scripts/probe_windows_uia.py",
                      "scripts/probe_profile_restart.py", "scripts/probe_profile_uia.py", "scripts/probe_gallery_uia.py",
-                     "scripts/probe_feedback_uia.py", "scripts/probe_ui_gallery.py",
+                     "scripts/probe_feedback_uia.py", "scripts/probe_forward_uia.py", "scripts/probe_ui_gallery.py",
                      "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                      "tests/probes/plugin_ui/plugin.json", "tests/probes/media/generate.py",
                      "tests/probes/media/timeline.mkv"):
@@ -111,6 +111,45 @@ class PathPolicyTests(unittest.TestCase):
                 self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
                 self.assertEqual(changes.classify(["docs/TESTING.md", path], self.crates)[:3], SCRIPTS)
                 self.assertEqual(changes.classify([path, "apps/desktop/src/ui/mod.rs"], self.crates)[:3], PLATFORMS)
+
+    def test_sdk_reference_inputs_cannot_skip_the_offline_consumer(self):
+        # Documentation CI alone does not run scripts/test_sdk_reference.py.
+        sdk = runpy.run_path(str(changes.ROOT / "tools/cli/sdk_reference.py"))
+        sources = {Path(source).as_posix() for source in sdk["SOURCES"]}
+        pages = {"docs/PLUGINS.md", "docs/PLUGIN_PLAYBACK.md", "docs/PLUGIN_API_0_0_1_MIGRATION.md"}
+        self.assertTrue(pages <= sources)
+        for path in sorted(sources):
+            with self.subTest(path=path):
+                selected = changes.classify([path], self.crates)
+                self.assertFalse(selected.docs_only, path)
+                if path in pages:
+                    self.assertEqual(selected[:3], SCRIPTS)
+        self.assertEqual(changes.classify(["docs/PLUGINS-notes.md", "docs/TASKS.md"], self.crates)[:3], DOCS)
+
+    def test_profile_fixtures_and_delivery_inputs_keep_the_stronger_selection(self):
+        for expected, paths in (
+            (SCRIPTS, ("scripts/test_profile_restart.py", "scripts/test_profile_maintenance.py",
+                       "scripts/test_sdk_reference.py", "scripts/test_next_install.py",
+                       "scripts/release/package.py", "scripts/release/verify_payload.py")),
+            (PLATFORMS, ("apps/desktop/src/ui/windows/session.rs", "scripts/probe_profile_maintenance.py",
+                         "scripts/probe_profile_restart.py", "scripts/probe_linux_atspi.py",
+                         "scripts/probe_linux_session.py", "scripts/release/next_install.py",
+                         "scripts/release/next_install_layout.py", "scripts/release/fixtures/audio-switch.m4a",
+                         "scripts/release/plugin_sdk.py", ".github/workflows/plugin-sdk-publish.yml",
+                         "scripts/release/fetch-media-sdk.py", "scripts/release/verify-media.py",
+                         "scripts/release/media-sdk-prebuilt.lock.json", "scripts/release/sources.lock.json")),
+            (REBUILD, ("apps/desktop/src/startup/profile/fixture.rs", "apps/desktop/src/profile.rs",
+                       "apps/desktop/tests/startup.rs", "crates/iris-data/src/profile.rs",
+                       "tests/probes/plugin_runtime/worker.rs", "tests/probes/pdf_component/worker.rs",
+                       "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/0.0.9/bindings.d.ts",
+                       "tests/fixtures/sdk/0.0.9/en.md", "tools/cli/sdk_reference.py",
+                       "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock",
+                       "tests/probes/unknown/fixture.rs", "scripts/release/plugin_runtime.py")),
+        ):
+            for path in paths:
+                with self.subTest(path=path):
+                    for mixed in ([path], ["docs/PLUGINS.md", path], [path, "docs/PLUGINS.md"]):
+                        self.assertEqual(changes.classify(mixed, self.crates)[:3], expected)
 
     def test_every_official_source_and_published_readme_requires_rebuild(self):
         builder = runpy.run_path(str(changes.ROOT / "scripts/build-official-plugins.py"))
@@ -271,6 +310,26 @@ class GitChangesTests(unittest.TestCase):
                     self.write("unexpected", "uncommitted")
                     self.check(PLATFORMS, "--event", "pull_request")
                     (self.root / "unexpected").unlink()
+
+    def test_live_inputs_select_the_same_checks_locally_on_commits_and_on_pr_merges(self):
+        cases = (
+            ("docs/PLUGIN_PLAYBACK.md", SCRIPTS),
+            ("scripts/probe_profile_maintenance.py", PLATFORMS),
+            ("tests/probes/media/timeline.mkv", PLATFORMS),
+            ("scripts/release/next_install_layout.py", PLATFORMS),
+            ("tests/fixtures/sdk/0.0.9/en.md", REBUILD),
+        )
+        for index, (path, expected) in enumerate(cases):
+            with self.subTest(path=path):
+                branch = f"input-{index}"
+                self.git("switch", "-qc", branch)
+                self.write(path, "fixture\n")
+                self.check(expected, "--local")
+                self.commit()
+                self.check(expected, "--base", "HEAD^")
+                self.git("switch", "-q", "main")
+                self.git("merge", "--no-ff", "-m", "merge fixture", branch)
+                self.check(expected, "--event", "pull_request", "--github-output", str(self.output))
 
     def test_pr_compares_merge_to_first_parent_and_all_other_events_rebuild(self):
         self.git("switch", "-qc", "topic")

@@ -197,6 +197,7 @@ python3 -B scripts/dev.py test playback --session linux-x11 --bin "$dev"
 python3 -B scripts/dev.py test playback --session linux-wayland --weston --bin "$dev"
 python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordinary" --portable-copy
 python3 -B scripts/probe_profile_maintenance.py --ordinary-bin "$ordinary"
+python3 -B scripts/probe_forward_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_windows_uia.py --bin "$dev" --local-accessibility
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-x11
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-wayland
@@ -210,6 +211,7 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 ```
 
 - 每个宿主仅运行对应会话。macOS 核对硬件与软件路径、故障注入、照片及双窗。Windows 核对媒体键盘导航、命令与插件面板、隐私隔离、自动续播、图集失效控件和跨窗反馈。Linux 在两次独立的 Xvfb 与 D-Bus 会话中分别直连 X11 和启动 Weston。在真实 Wayland 会话中去掉 `--weston`。分别记录退出、后端、输入及焦点，自动化不能替代真人读屏。
+- Windows 普通构建在可见交互桌面运行 `probe_forward_uia.py`。用临时资料与三段合成片检查第二进程转发一次、原窗与新窗的播放进度、隐私窗独立及退出后的资料锁释放。检查无文件和验证命令不能转发。仅核对界面与时钟，不证明实际合成输出、物理媒体键或系统文件关联。
 - Windows 的 `--local-accessibility` 使用自建窗口核对隐私隔离、离线安装入口、本机诊断和反馈返回，并复用草稿重启演练。Linux 普通程序先跑两次 AT-SPI 和两次 MPRIS，再切换开发构建。每次创建单独的 D-Bus 和 Xvfb 会话，Wayland 还需要 Weston。验证系统树控件、焦点、滑块数值和旧控件失效。截图探针分别核对原生与软件输出，Windows 使用软件输出。
 - 资料探针仅用隔离临时目录验证导入、竞争打开、重启和原件保留。`--portable-copy` 在临时目录中另复制普通程序，避免触碰原程序旁的资料。还要检查普通程序拒绝开发入口。维护探针在同一临时范围内复验旧偏好、附帧笔记、取消与过期确认、备份、补件、恢复和再次打开。检查数据库与原件，保留测试前身份和旧资料。未覆盖真实安装包切换及用户资料。
 - 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
@@ -351,6 +353,12 @@ M0 用隔离的主线与重写工作树分别取证。Windows 和 macOS 固定�
 单项测试结论区分通过、失败、缺少环境和经审查的不适用。缺少环境说明具体阻碍和待补项目。不适用需写明适用范围及审查依据。汇总各平台与场景证据后的验收状态只在[验收表](ACCEPTANCE.md)维护。
 
 ---
+
+### 资料占用、恢复与重联
+
+用隔离资料测试普通版和开发版。运行 `cargo test --locked -p iris --bin iris startup::forward:: -- --nocapture` 和 `cargo test --locked -p iris --bin iris startup::safe::`。Windows 交互桌面需看到双进程通信完成的记录，非交互环境单独记录覆盖范围。对照两个真实进程投递、无文件启动、另一资料与失效锁。打开文件后继续核对窗口内容和播放。不要将通信确认计作解码通过。
+
+在 Windows 可见桌面上运行 `python -B scripts/probe_recovery_uia.py --bin <普通版可执行文件>`。脚本用新建的测试资料触发两次首窗前配置解析失败。分别检查退出、安全模式、普通重试和重开，观察写回失败提示。资料库在断开前后分别核对收藏、失联筛选、焦点、旧按钮失效、目录授权与重联后播放。使用仅由测试创建的文件，保留独立副本比对。
 
 ## 主线测试与历史记录
 

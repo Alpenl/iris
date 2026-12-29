@@ -10,10 +10,13 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 if __package__:
+    from . import iris_tasks as tasks
     from .iris_tasks import print_task, task_context, verify_evidence
 else:
+    import iris_tasks as tasks
     from iris_tasks import print_task, task_context, verify_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +55,7 @@ class TaskTests(unittest.TestCase):
             payload = json.dumps(data)
             args.verify.write_text(payload, encoding="utf-8")
             output = io.StringIO()
-            with redirect_stdout(output):
+            with redirect_stdout(output), patch.object(tasks, "source_state", return_value=("a" * 40, False)):
                 self.assertEqual(print_task(ROOT, args, ("a" * 40, False)), 0)
             result = json.loads(output.getvalue())
             self.assertEqual(result["evidence"], "summary_valid")
@@ -87,3 +90,60 @@ class TaskTests(unittest.TestCase):
             verify_evidence(context | {"dirty": True}, data, "b" * 40)
         with self.assertRaises(ValueError):
             verify_evidence(task_context(ROOT, "F40", ("a" * 40, False)), data, "b" * 40)
+
+    def test_checkout_must_still_match_when_the_summary_has_been_read(self):
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(id="M0-4g", base="b" * 40, verify=Path(tmp) / "receipt.json")
+            data = dict(schema=1, task=args.id, revision=head, base=args.base, dirty=False,
+                        checks=[dict(id=name, status="passed", matched=1, sha256="c" * 64)
+                                for name in ("local", "ci")])
+            args.verify.write_text(json.dumps(data), encoding="utf-8")
+            for final in (("f" * 40, False), (head, True), (None, None)):
+                output = io.StringIO()
+                with (self.subTest(final=final), redirect_stdout(output),
+                      patch.object(tasks, "source_state", return_value=final),
+                      self.assertRaisesRegex(ValueError, "IRIS-TEST-001.*checkout")):
+                    print_task(ROOT, args, (head, False))
+                self.assertEqual(output.getvalue(), "")
+
+    def test_history_uses_the_same_checkout_as_source_state(self):
+        overrides = {name: "other-checkout" for name in
+                     ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
+        with (patch.dict(os.environ, overrides),
+              patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b"commit\n")) as run):
+            tasks.git(ROOT, "cat-file", "-t", "a" * 40)
+        env = run.call_args.kwargs["env"]
+        self.assertFalse(overrides.keys() & env.keys())
+        self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(run.call_args.kwargs["cwd"], ROOT)
+
+    def test_rejected_proposal_leaves_no_pass_or_link_for_the_next_run(self):
+        head, key = "a" * 40, "M5-1e"
+        checks = ["local", "ci", *tasks.DESKTOP, "release"]
+        rows = {key: dict(scope="发行", status="待验", requires=[], evidence_links=[], required_checks=checks)}
+        original = copy.deepcopy(rows)
+        receipt = dict(schema=1, task=key, revision=head, base=head, dirty=False, scope="发行",
+                       run_id="run", review_id="review", performed_by="runner", reviewed_by="owner",
+                       reviewed_on="2026-12-29", artifact_sha256="c" * 64, support_sha256="d" * 64,
+                       packages=dict.fromkeys(tasks.RELEASE_FILES, "e" * 64), enabled=[],
+                       checks=[dict(id=name, status="passed", matched=1, sha256="f" * 64) for name in checks])
+
+        def attempt(digest):
+            raw = json.dumps(receipt | {"coverage_sha256": digest}).encode()
+            tasks.validate_proposal(ROOT, head, rows, {}, {key: raw})
+
+        with (patch.object(tasks, "check_base"),
+              patch.object(tasks, "source_state", return_value=(head, False)) as state):
+            with self.assertRaisesRegex(ValueError, "stale candidate coverage"):
+                attempt("0" * 64)
+            self.assertEqual(rows, original)
+            valid = tasks.coverage_digest(rows, [], key)
+            state.return_value = ("f" * 40, False)
+            with self.assertRaisesRegex(ValueError, "checkout"):
+                attempt(valid)
+            self.assertEqual(rows, original)
+            state.return_value = (head, False)
+            attempt(valid)
+            self.assertEqual(rows[key]["status"], "通过")
+            self.assertEqual(len(rows[key]["evidence_links"]), 1)

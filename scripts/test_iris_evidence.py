@@ -12,6 +12,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import iris_evidence as evidence, iris_tasks as tasks
@@ -183,6 +184,102 @@ class EvidenceTests(unittest.TestCase):
             self.prepare("M0-4a", "M0-4a")
         self.assertFalse((self.work / self.head).exists())
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_handoff_cannot_audit_or_prepare_for_a_previous_checkout(self):
+        original = self.head
+        self.prepare("M0-4a")
+        output = self.work / "stale"
+        (self.root / "concurrent-change").touch()
+        for state in ("dirty", "later clean commit"):
+            if state == "later clean commit":
+                self.commit()
+            for operation in ("audit", "prepare"):
+                args = SimpleNamespace(operation=operation, batch=self.work / "batch.json", out=output)
+                report = io.StringIO()
+                with (self.subTest(state=state, operation=operation), redirect_stdout(report),
+                      self.assertRaisesRegex(ValueError, "checkout")):
+                    evidence.execute(self.root, args, (original, False))
+                self.assertEqual(report.getvalue(), "")
+                self.assertFalse(output.exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_audit_rechecks_after_history_and_ignores_an_inherited_checkout(self):
+        revision = self.head
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / ".git"), "GIT_WORK_TREE": str(self.root)}):
+            with self.assertRaises(ValueError):
+                tasks.check_base(self.work, revision, revision)
+        with patch.dict(os.environ, {"GIT_DIR": str(self.work / "missing")}):
+            self.assertEqual(self.public("M0-4a")["evidence"], "receipt_valid")
+        audit = tasks.audit_history
+
+        def concurrent_edit(*args):
+            audit(*args)
+            (self.root / "new-work").write_bytes(b"keep")
+
+        with (patch.object(tasks, "audit_history", side_effect=concurrent_edit),
+              self.assertRaisesRegex(ValueError, "checkout")):
+            tasks.load_records(self.root, full=True)
+        self.assertEqual((self.root / "new-work").read_bytes(), b"keep")
+
+    def test_edit_while_rendering_registers_cannot_publish_a_stale_draft(self):
+        self.prepare("M0-4a")
+        pages = tasks.registration_pages
+        output = self.work / "later"
+        new_work = self.root / "concurrent-edit"
+
+        def render(*args):
+            result = pages(*args)
+            new_work.write_bytes(b"keep this edit")
+            return result
+
+        with (patch.object(tasks, "registration_pages", side_effect=render),
+              self.assertRaisesRegex(ValueError, "checkout")):
+            evidence.prepare(self.root, self.head, self.work / "batch.json", output)
+        self.assertFalse(output.exists())
+        self.assertEqual(new_work.read_bytes(), b"keep this edit")
+
+    def phase_history(self, *groups):
+        # Hold the final receipts constant. Only the history of the two
+        # registrations differs. The full 77/88 input sets are tested in
+        # test_iris_governance, here we isolate the original C..D commits.
+        rows, files = {}, {}
+        required = ["local", "ci", *tasks.DESKTOP, "release"]
+        for key in ("M5-1e", "M5-2a"):
+            record = self.summary(key) | self.shared | dict(
+                scope="发行", artifact_sha256="d" * 64, enabled=[], support_sha256="5" * 64,
+                run_id="run-" + key, review_id="review-" + key,
+                coverage_sha256=tasks.coverage_digest(rows, [], key),
+                packages=dict.fromkeys(tasks.RELEASE_FILES, "f" * 64),
+                checks=[dict(id=c, status="passed", matched=1, sha256="a" * 64) for c in required])
+            raw = json.dumps(record).encode()
+            rel = f"records/{key}/{sha256(raw).hexdigest()}.json"
+            rows[key] = dict(scope="发行", required_checks=required, status="通过", evidence_links=[rel])
+            files[key] = rel, raw
+        folder = self.root / "docs"
+        pages = [folder / name for name in ("TASKS.md", "ACCEPTANCE.md")]
+        for group in groups:
+            for key in group:
+                rel, raw = files[key]
+                target = folder / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                changed = tasks.registration_pages(*(p.read_text(encoding="utf-8") for p in pages), key, rel)
+                for path, body in zip(pages, changed):
+                    path.write_bytes(body.encode())
+            self.commit()
+        tasks.check_approvals(self.root, rows)
+        tasks.check_history(self.root, rows, full=True)
+
+    def test_prior_candidate_was_available_at_registration(self):
+        self.phase_history(["M5-1e"], ["M5-2a"])
+
+    def test_later_registration_cannot_backfill_a_missing_predecessor(self):
+        with self.assertRaisesRegex(ValueError, "prior candidate"):
+            self.phase_history(["M5-2a"], ["M5-1e"])
+
+    def test_candidate_phases_cannot_share_a_registration(self):
+        with self.assertRaisesRegex(ValueError, "separately"):
+            self.phase_history(["M5-1e", "M5-2a"])
 
     def test_same_size_and_timestamp_registration_reads_actual_bytes(self):
         self.git("config", "core.checkstat", "minimal")

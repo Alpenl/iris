@@ -31,6 +31,11 @@ SCRIPT_INPUTS = {
     "docs/GOVERNANCE.md",
     "docs/PLUGIN_V2_ARCHITECTURE.md",
     "docs/TESTING.md",
+    # tools/cli/sdk_reference.py reads these as release inputs. The separate
+    # documentation workflow does not run scripts/test_sdk_reference.py.
+    "docs/PLUGINS.md",
+    "docs/PLUGIN_PLAYBACK.md",
+    "docs/PLUGIN_API_0_0_1_MIGRATION.md",
     "scripts/benchmark-plugin-v2.py",
     "scripts/performance.py",
     "scripts/bench_photo.py",

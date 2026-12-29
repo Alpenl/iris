@@ -23,7 +23,7 @@ def prepare(root, head, batch, out):
                   and isinstance(data["results"], list) and data["results"], "Malformed batch")
     with required_path(batch.parent, data["artifact"]).open("rb") as stream:
         artifact = file_digest(stream, "sha256").hexdigest()
-    rows, approved = tasks.load_records(root, full=True)
+    rows, approved = tasks.load_records(root, full=True, expected_head=head)
     proposals = {}
     for result in data["results"]:
         tasks.require(isinstance(result, dict) and "summary" in result, "Missing summary")
@@ -53,6 +53,9 @@ def prepare(root, head, batch, out):
         tasks.require(pages, f"Cannot register: {key}")
         files[rel] = raw
     files.update({name: page.encode() for name, page in zip(tables, pages)})
+    # The tables were read again after proposal validation. A concurrent
+    # edit or checkout switch must not become part of the external draft.
+    tasks.check_checkout(root, head)
     out.mkdir()
     for name, raw in files.items():
         target = out / "docs" / name
@@ -65,7 +68,7 @@ def execute(root, args, source):
     head, dirty = source
     tasks.require(head and dirty is False, "Need a clean checkout and identified revision")
     if args.operation == "audit":
-        rows, approved = tasks.load_records(root, full=True)
+        rows, approved = tasks.load_records(root, full=True, expected_head=head)
         result = {"history_audited": True, "revision": head, "tasks": len(rows), "approved": len(approved)}
     else:
         result = prepare(root, head, args.batch, args.out)

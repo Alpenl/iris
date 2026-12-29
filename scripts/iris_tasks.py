@@ -12,10 +12,10 @@ import sys
 
 if __package__:
     from .docs_baseline import check_baseline
-    from .run_evidence import COMMIT, DIGEST, parse_evidence_json
+    from .run_evidence import COMMIT, DIGEST, parse_evidence_json, source_state
 else:
     from docs_baseline import check_baseline
-    from run_evidence import COMMIT, DIGEST, parse_evidence_json
+    from run_evidence import COMMIT, DIGEST, parse_evidence_json, source_state
 
 
 TASK = r"M\d+-\d+[a-z]+"
@@ -144,11 +144,21 @@ def registration_pages(before_tasks, before_acceptance, key, rel):
 
 
 def git(root, *args):
-    result = subprocess.run(["git", "--no-optional-locks", *args], cwd=root,
-                            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+    # Match source_state: a hook or an earlier session can still point at
+    # another worktree's refs or index. Never use them for local receipts.
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    result = subprocess.run(["git", "--no-optional-locks", "--git-dir=.git", *args], cwd=root, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     require(result.returncode == 0, f"Cannot verify {args[0]} in local Git history")
     return result.stdout.decode("utf-8")
+
+
+def check_checkout(root, expected):
+    revision, dirty = source_state(root)
+    require(revision and revision == expected and dirty is False,
+            "Need the same clean checkout after verification")
 
 
 def check_base(root, base, candidate):
@@ -615,20 +625,24 @@ def audit_history(root, records, links):
                 require(rel in first, f"Unregistered historical result: {rel}")
     missing = (first.keys() | incidents) - links - lost
     require(not missing, f"ACCEPTANCE lost historical receipt: {sorted(missing)}")
-    checked, stages = {}, set()
+    checked = {}
+    registrations = Counter(first.values())
     for key, row in records.items():
         if row.get("status") != "通过":
             continue
         rel = row["evidence_links"][0]
         require(rel not in withdrawn, f"Reused withdrawn receipt: {key}")
         candidate = row.get("tested_revision")
-        if key in CANDIDATE:
-            require(first[rel] not in stages, "Register release phases separately")
-            stages.add(first[rel])
         pair = (candidate, first[rel])
         if pair not in checked:
             checked[pair] = registration_keys(root, *pair)
         require(key in checked[pair], f"Missing registration: {key}")
+        if key in CANDIDATE:
+            # A correct final table cannot retroactively supply a predecessor
+            # missing from the tested revision's actual registration chain.
+            require(registrations[first[rel]] == 1, "Register release phases separately")
+            require(set(CANDIDATE[:CANDIDATE.index(key)]) <= checked[pair],
+                    f"Missing prior candidate registration: {key}")
 
 
 def task_context(root, key, source):
@@ -736,19 +750,24 @@ def verify_evidence(context, receipt, base):
                 f"Missing or invalid {field} digest: {key}")
 
 
-def load_records(root, *, full=False):
+def load_records(root, *, full=False, expected_head=None):
+    if full and expected_head is None:
+        expected_head, dirty = source_state(root)
+        require(expected_head and dirty is False, "Need a clean checkout for history audit")
     pages = [(root / "docs" / f"{name}.md").read_text(encoding="utf-8")
              for name in ("FEATURES", "TASKS", "ACCEPTANCE")]
     _, rows = read_registers(*pages)
     approved = check_approvals(root, rows)
     check_history(root, rows, full=full)
+    if full:
+        check_checkout(root, expected_head)
     return rows, approved
 
 
 def validate_proposal(root, head, rows, approved, proposals):
     """Validate the prospective register without touching the checkout or granting approval."""
     require(proposals, "Empty registration")
-    pending = {}
+    pending, updates = {}, {}
     candidate = None
     for key, raw in proposals.items():
         require(key in rows and key not in approved, f"Unknown or already approved task: {key}")
@@ -765,8 +784,12 @@ def validate_proposal(root, head, rows, approved, proposals):
         rel = f"records/{key}/{sha256(raw).hexdigest()}.json"
         require(rel not in rows[key]["evidence_links"], f"Reused historical receipt: {key}")
         pending[key] = record
-        rows[key] = dict(rows[key], status="通过", evidence_links=[rel, *rows[key]["evidence_links"]])
-    check_consistency(rows, approved | pending)
+        updates[key] = dict(rows[key], status="通过", evidence_links=[rel, *rows[key]["evidence_links"]])
+    # Neither a stale checkout nor a later failing row may leak a proposed
+    # first link into a subsequent attempt using the same in-memory register.
+    check_consistency(rows | updates, approved | pending)
+    check_checkout(root, head)
+    rows.update(updates)
 
 
 def print_task(root, args, source):
@@ -784,6 +807,7 @@ def print_task(root, args, source):
                 validate_proposal(root, source[0], rows, approved, {args.id: raw})
             else:
                 verify_evidence(context, record, args.base)
+                check_checkout(root, source[0])
         except (OSError, ValueError) as error:
             raise ValueError(f"IRIS-TEST-001: {error}") from error
         context.update(evidence="receipt_valid" if public else "summary_valid", base=args.base)
@@ -791,7 +815,7 @@ def print_task(root, args, source):
         require(not args.base and re.fullmatch(TASK, args.id) and "error" not in context
                 and source[0] and source[1] is False, "Need one task in a clean valid registration checkout")
         check_registration(root, context["tasks"][0], source[0])
-        load_records(root, full=True)
+        load_records(root, full=True, expected_head=source[0])
         context.update(evidence="registration_valid", history_audited=True)
     else:
         require(args.base is None, "--base requires --verify or --verify-receipt")
