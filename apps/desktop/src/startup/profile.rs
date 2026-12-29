@@ -34,7 +34,7 @@ fn beside_program(exe: &Path) -> io::Result<&Path> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
-fn checked_parent(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn checked_parent(path: &Path) -> io::Result<PathBuf> {
     // A portable program can be at the root of a removable volume.
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());

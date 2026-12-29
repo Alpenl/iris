@@ -9,8 +9,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub(super) struct Playback {
-    step: Duration,
-    simultaneous: bool,
+    pub(super) step: Duration,
+    pub(super) simultaneous: bool,
 }
 
 impl From<&Preferences> for Playback {
@@ -84,7 +84,10 @@ impl Desktop {
         // event-loop turn, only the latest confirmed player can pause peers.
         cx.defer(move |cx| {
             let windows = cx.global::<Windows>();
-            if windows.quitting || windows.latest_playing != Some(id) {
+            if windows.quitting
+                || windows.playback.simultaneous
+                || windows.latest_playing != Some(id)
+            {
                 return;
             }
             let Some(owner) = windows.owners.get(&current) else {
@@ -167,7 +170,6 @@ mod tests {
         );
         for restricted in [
             Mode::Safe,
-            #[cfg(feature = "devtools")]
             Mode::Private,
             #[cfg(feature = "devtools")]
             Mode::Probe,

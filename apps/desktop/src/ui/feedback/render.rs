@@ -1,27 +1,12 @@
-use super::{Command, Desktop, Feedback, Page, Picture, Storage};
+use super::{Command, Desktop, Feedback, Page, Picture, Storage, help};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, controls::command_button};
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, ObjectFit, Role, div, img, prelude::*, px, relative,
-    rgb, rgba,
+    AnyElement, Context, Div, FocusHandle, ObjectFit, Role, SharedString, div, img, prelude::*, px,
+    relative, rgb, rgba,
 };
 use iris_app::diagnostics::{Channel, Status};
 
-const SOURCE: &str = "https://github.com/Alpenl/iris";
-const RELEASES: &str = "https://github.com/Alpenl/iris/releases";
-const SECURITY: &str = "https://github.com/Alpenl/iris/security/advisories/new";
-const PLUGINS: &str = "https://github.com/iris-plugins";
-
 impl Command {
-    pub(super) fn url(self) -> Option<&'static str> {
-        match self {
-            Self::Source => Some(SOURCE),
-            Self::Release => Some(RELEASES),
-            Self::Plugins => Some(PLUGINS),
-            Self::Security => Some(SECURITY),
-            _ => None,
-        }
-    }
-
     fn label(self, d: &Feedback) -> (&'static str, &'static str) {
         use Command::*;
         match self {
@@ -88,6 +73,18 @@ fn picture_name(picture: &Picture) -> String {
     )
 }
 
+// A Label's accessible name comes from its value. Keep these static hints
+// out of both the tab order and the live status announcements.
+fn note(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
+    let text = text.into();
+    div()
+        .id(id)
+        .role(Role::Label)
+        .accessibility_id(id)
+        .aria_value(text.clone())
+        .child(text)
+}
+
 fn status(state: Status) -> &'static str {
     match state {
         Status::Unavailable => "服务未启用",
@@ -107,7 +104,7 @@ impl Desktop {
             .aria_value(body.clone())
             .track_scroll(&d.scroll)
             .overflow_scroll()
-            .h(px(120.))
+            .h(px(if d.page == Page::Help { 192. } else { 120. }))
             .p(px(7.))
             .bg(rgb(0x101113))
             .border_1()
@@ -121,33 +118,38 @@ impl Desktop {
         let content = div().flex().flex_col().gap(px(7.));
         match d.page {
             Page::Edit => {
-                let hint = if d.storage() == Storage::Off {
-                    "仅保留在本窗口。关闭后清除本次文字与截图。"
-                } else {
-                    "预览后可手动保存文字草稿。关闭会丢弃未保存的内容，临时资料退出时清除。"
-                };
+                let hint = help::retention(d.storage());
                 (
                     "帮助与离线反馈",
                     content
-                        .child("无需登录。仅在本机处理，不发送、不自动补交。")
+                        .child(note("feedback-local", help::LOCAL))
                         .child(d.field.clone())
-                        .child(div().text_color(rgb(SECONDARY)).child(hint))
-                        .when_some(d.picture.as_ref(), |v, p| v.child(picture_name(p)))
+                        .child(
+                            div()
+                                .text_color(rgb(SECONDARY))
+                                .child(note("feedback-retention", hint)),
+                        )
+                        .when_some(d.picture.as_ref(), |v, p| {
+                            v.child(note("feedback-selected-picture", picture_name(p)))
+                        })
                         .when(d.errors.is_some(), |v| {
-                            v.child("已选本机错误摘要，预览后可返回移除。")
+                            v.child(note(
+                                "feedback-selected-summary",
+                                "已选本机错误摘要，预览后可返回移除。",
+                            ))
                         }),
                 )
             }
             Page::Help => {
-                let help = format!(
-                    "Iris {}\nGitHub 源码与公开问题\n{SOURCE}\n{SOURCE}/issues\n发行说明  {RELEASES}\n插件组织  {PLUGINS}\n安全问题请私密报告  {SECURITY}\n插件自身的问题请联系发布者。公开问题中请勿粘贴私密报告。",
-                    env!("CARGO_PKG_VERSION")
-                );
+                let help = help::document(d.storage());
                 (
                     "关于与报告渠道",
                     content
                         .child(self.feedback_document(d, "项目与安全报告地址", help))
-                        .child("按钮只复制所选网址，不会打开网页或转交反馈。"),
+                        .child(note(
+                            "feedback-link-note",
+                            "用方向键或翻页键阅读。网址按钮只复制，不打开网页或转交反馈。",
+                        )),
                 )
             }
             Page::Draft => {
@@ -156,7 +158,10 @@ impl Desktop {
                     "本机文字草稿",
                     content
                         .child(self.feedback_document(d, "已保存的原文", body))
-                        .child("恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。"),
+                        .child(note(
+                            "feedback-draft-note",
+                            "恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。",
+                        )),
                 )
             }
             Page::Picture => {
@@ -205,8 +210,14 @@ impl Desktop {
                 (
                     "本机诊断",
                     content
-                        .child(format!("使用统计{usage}。自动错误摘要{errors}。"))
-                        .child("只有下方的类别、代码和次数可由你手动附加。")
+                        .child(note(
+                            "feedback-services",
+                            format!("使用统计{usage}。自动错误摘要{errors}。"),
+                        ))
+                        .child(note(
+                            "feedback-services-note",
+                            "只有下方的类别、代码和次数可由你手动附加。",
+                        ))
                         .child(self.feedback_document(d, "本机错误计数", counts.to_owned())),
                 )
             }
@@ -238,14 +249,21 @@ impl Desktop {
                                     ),
                             )
                         })
-                        .child(hint)
-                        .when(
-                            d.storage() == Storage::Written,
-                            |v| v.child("已存在文字草稿。请先查看，返回预览后可选择替换。"),
-                        )
+                        .child(note("feedback-output", hint))
+                        .when(d.storage() == Storage::Written, |v| {
+                            v.child(note(
+                                "feedback-revision",
+                                "已存在文字草稿。请先查看，返回预览后可选择替换。",
+                            ))
+                        })
                         .when(
                             matches!(d.storage(), Storage::Empty | Storage::Reviewed),
-                            |v| v.child("草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。"),
+                            |v| {
+                                v.child(note(
+                                    "feedback-save-note",
+                                    "草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。",
+                                ))
+                            },
                         ),
                 )
             }

@@ -111,6 +111,14 @@ impl Draft {
         // Never execute a truncated paste as a command, timestamp or report.
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
+            Purpose::PlaylistName { english } => (
+                256,
+                if english {
+                    "Use one line of up to 256 bytes."
+                } else {
+                    "请输入单行名称，最多 256 字节。"
+                },
+            ),
             Purpose::Search { english } | Purpose::NoteSearch { english } => {
                 (240, search_error(english))
             }

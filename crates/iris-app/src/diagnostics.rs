@@ -133,8 +133,16 @@ enum Pending {
     Errors(Weak<ErrorCounts>),
 }
 
+/// Display only. A count does not authorize export, clearing or delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalStatus {
+    pub recording: bool,
+    pub count: u32,
+}
+
 pub struct Diagnostics {
-    scope: Scope,
+    scope: Option<Scope>,
+    recording: bool,
     usage_status: Status,
     error_status: Status,
     local: Arc<ErrorCounts>,
@@ -145,13 +153,41 @@ pub struct Diagnostics {
 impl Diagnostics {
     pub fn new(scope: Scope) -> Self {
         Self {
-            scope,
+            scope: Some(scope),
+            recording: scope != Scope::Private,
             usage_status: Status::Unavailable,
             error_status: Status::Unavailable,
             local: Arc::default(),
             usage: Arc::default(),
             errors: Arc::default(),
         }
+    }
+
+    /// This window's bounded counters only. Even a mismatched view must not
+    /// show the normal session's total in a private or recovery window.
+    pub fn local_status(&self, scope: Scope) -> Option<LocalStatus> {
+        (self.scope == Some(scope) && scope != Scope::Private).then(|| LocalStatus {
+            recording: self.recording,
+            count: self.local.values().copied().map(u32::from).sum(),
+        })
+    }
+
+    /// Pause future local counts without discarding an inspected summary.
+    /// Automatic reporting permissions and queues remain independent.
+    pub fn set_local_recording(&mut self, recording: bool) {
+        if matches!(self.scope, Some(Scope::Normal | Scope::Safe)) {
+            self.recording = recording;
+        }
+    }
+
+    /// End the session before waiting on window teardown. Old reviews stop
+    /// working immediately and late events cannot populate a new profile.
+    pub fn close(&mut self) {
+        self.scope = None;
+        self.recording = false;
+        self.clear_local();
+        self.set_status(Channel::Usage, Status::Unavailable);
+        self.set_status(Channel::Errors, Status::Unavailable);
     }
 
     pub fn status(&self, channel: Channel) -> Status {
@@ -166,7 +202,7 @@ impl Diagnostics {
     pub fn set_available(&mut self, channel: Channel, available: bool) {
         if !available {
             self.set_status(channel, Status::Unavailable);
-        } else if self.scope == Scope::Normal && self.status(channel) == Status::Unavailable {
+        } else if self.scope == Some(Scope::Normal) && self.status(channel) == Status::Unavailable {
             self.set_status(channel, Status::Off);
         }
     }
@@ -212,7 +248,7 @@ impl Diagnostics {
     }
 
     pub fn record_error(&mut self, fault: Fault) {
-        if self.scope != Scope::Private {
+        if self.recording {
             increment(&mut self.local, fault);
         }
         if self.error_status == Status::On {
@@ -530,5 +566,124 @@ mod tests {
         assert!(d.export_local(review, |_| panic!()).is_none());
         assert!(d.preview_local(|_| panic!()).is_none());
         assert_eq!(inspected(&d, Errors).unwrap().1, "video surface 1");
+    }
+
+    #[test]
+    fn pausing_and_clearing_window_counts_leave_each_automatic_choice_alone() {
+        for usage in [false, true] {
+            for errors in [false, true] {
+                let mut d = configured(Scope::Normal);
+                d.set_consent(Usage, usage);
+                d.set_consent(Errors, errors);
+                sample(&mut d);
+                let displayed = d.preview_local(|_| {}).unwrap();
+                d.set_local_recording(false);
+                sample(&mut d);
+                assert!(d.current_local(&displayed));
+                assert_eq!(
+                    d.local_status(Scope::Normal),
+                    Some(LocalStatus {
+                        recording: false,
+                        count: 1
+                    })
+                );
+                let activity = inspected(&d, Usage);
+                let automatic = inspected(&d, Errors);
+                d.clear_local();
+                assert!(!displayed.live());
+                assert!(d.export_local(displayed, |_| panic!()).is_none());
+                assert_eq!(d.local_status(Scope::Normal).unwrap().count, 0);
+                assert_eq!(activity.is_some(), usage);
+                assert_eq!(automatic.is_some(), errors);
+                if let Some((ticket, text)) = activity {
+                    assert!(text.ends_with("{Open: 2}"));
+                    assert_eq!(d.publish(ticket, receive), Some(text));
+                }
+                if let Some((ticket, text)) = automatic {
+                    assert_eq!(text, "player decoder 2");
+                    assert_eq!(d.publish(ticket, receive), Some(text));
+                }
+                d.record_error(Fault::Audio);
+                d.set_local_recording(true);
+                assert!(d.preview_local(|_| panic!()).is_none());
+                d.record_error(Fault::Surface);
+                let local = d
+                    .preview_local(|s| assert_eq!(s, "video surface 1\n"))
+                    .unwrap();
+                assert!(d.current_local(&local));
+                assert_eq!(d.status(Usage) == On, usage);
+                assert_eq!(d.status(Errors) == On, errors);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_invalidates_every_ticket_before_the_window_object_is_dropped() {
+        let mut owner = configured(Scope::Normal);
+        let mut peer = configured(Scope::Normal);
+        for d in [&mut owner, &mut peer] {
+            d.set_consent(Usage, true);
+            d.set_consent(Errors, true);
+            sample(d);
+        }
+        let displayed = owner.preview_local(|_| {}).unwrap();
+        let peer_ticket = peer.preview_local(|_| {}).unwrap();
+        assert!(!peer.current_local(&displayed));
+        let old = [Usage, Errors].map(|channel| inspected(&owner, channel).unwrap().0);
+        let stale = [Usage, Errors].map(|channel| inspected(&owner, channel).unwrap().0);
+        owner.close();
+        owner.close();
+        assert!(!displayed.live());
+        assert!(peer.current_local(&peer_ticket));
+        owner.set_local_recording(true);
+        for channel in [Usage, Errors] {
+            owner.set_available(channel, true);
+            owner.set_consent(channel, true);
+            assert_eq!(owner.status(channel), Unavailable);
+        }
+        sample(&mut owner);
+        assert!(owner.local_status(Scope::Normal).is_none());
+        assert!(owner.preview_local(|_| panic!()).is_none());
+        for ticket in old {
+            assert!(owner.publish(ticket, |_| panic!()).is_none());
+        }
+        let mut reopened = configured(Scope::Normal);
+        assert_eq!(reopened.local_status(Scope::Normal).unwrap().count, 0);
+        for channel in [Usage, Errors] {
+            assert_eq!(reopened.status(channel), Off);
+            reopened.set_consent(channel, true);
+        }
+        sample(&mut reopened);
+        assert!(!reopened.current_local(&displayed));
+        for ticket in stale {
+            assert!(reopened.publish(ticket, |_| panic!()).is_none());
+        }
+        for d in [&peer, &reopened] {
+            assert_eq!(inspected(d, Errors).unwrap().1, "player decoder 1");
+            assert!(inspected(d, Usage).unwrap().1.ends_with("{Open: 1}"));
+        }
+    }
+
+    #[test]
+    fn private_counts_stay_unavailable_and_safe_counts_cannot_cross_scopes() {
+        let mut private = configured(Scope::Private);
+        private.set_local_recording(true);
+        sample(&mut private);
+        assert!(private.preview_local(|_| panic!()).is_none());
+        for scope in [Scope::Normal, Scope::Private, Scope::Safe] {
+            assert!(private.local_status(scope).is_none());
+        }
+        let mut safe = configured(Scope::Safe);
+        sample(&mut safe);
+        assert!(safe.local_status(Scope::Normal).is_none());
+        assert!(safe.local_status(Scope::Private).is_none());
+        safe.set_local_recording(false);
+        sample(&mut safe);
+        assert_eq!(safe.local_status(Scope::Safe).unwrap().count, 1);
+        safe.clear_local();
+        safe.set_local_recording(true);
+        assert_eq!(safe.local_status(Scope::Safe).unwrap().count, 0);
+        assert_eq!(safe.status(Usage), Unavailable);
+        assert_eq!(safe.status(Errors), Unavailable);
     }
 }

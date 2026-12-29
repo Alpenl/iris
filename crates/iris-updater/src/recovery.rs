@@ -8,6 +8,7 @@
 mod engine;
 mod journal;
 mod packages;
+pub mod status;
 
 pub use engine::{
     Action, Authorization, Data, Delta, Digest, Failure, Health, Launcher, Mode, Package, Pair,

@@ -208,8 +208,15 @@ impl InstallReview {
         Ok(())
     }
     pub(crate) fn matches_prior(&self, expected: Option<&SelectedRelease>) -> bool {
-        expected.is_none_or(|prior| Arc::ptr_eq(&self.owner, &prior.owner))
-            && self.record_stamp == expected.map(|prior| prior.record_stamp)
+        // A removed selection still has a history stamp for commit-time checks.
+        match expected {
+            None => self.prior_version.is_none(),
+            Some(prior) => {
+                self.prior_version() == Some(prior.version())
+                    && Arc::ptr_eq(&self.owner, &prior.owner)
+                    && self.record_stamp == Some(prior.record_stamp)
+            }
+        }
     }
     pub(crate) fn replaces(&self, prior: &InstalledPackage) -> bool {
         self.manifest().id == prior.manifest().id

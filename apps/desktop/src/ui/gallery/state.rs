@@ -156,6 +156,29 @@ pub struct Rows {
     pub moved: bool,
 }
 
+pub fn destination(
+    current: usize,
+    count: usize,
+    height: f32,
+    row_height: f32,
+    key: &str,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    if current > last {
+        return None;
+    }
+    let page = ((height / row_height) as usize).saturating_sub(1).max(1);
+    Some(match key {
+        "home" => 0,
+        "end" => last,
+        "up" => current.saturating_sub(1),
+        "down" => current.saturating_add(1).min(last),
+        "pageup" => current.saturating_sub(page),
+        "pagedown" => current.saturating_add(page).min(last),
+        _ => return None,
+    })
+}
+
 impl Rows {
     pub fn len(&self) -> usize {
         self.visible.len()
@@ -203,20 +226,7 @@ impl Rows {
     }
 
     pub fn navigate(&mut self, key: &str, viewport: f32) -> Option<usize> {
-        let cursor = self.cursor?;
-        let last = self.len().checked_sub(1)?;
-        let page = ((viewport / self.height()) as usize)
-            .saturating_sub(1)
-            .max(1);
-        let next = match key {
-            "home" => 0,
-            "end" => last,
-            "up" => cursor.saturating_sub(1),
-            "down" => (cursor + 1).min(last),
-            "pageup" => cursor.saturating_sub(page),
-            "pagedown" => cursor.saturating_add(page).min(last),
-            _ => return None,
-        };
+        let next = destination(self.cursor?, self.len(), viewport, self.height(), key)?;
         self.select(next);
         Some(next)
     }

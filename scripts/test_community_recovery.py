@@ -68,6 +68,17 @@ class CommunityRecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             history["replay"]([])
 
+    def test_case_only_alias_in_a_later_snapshot_cannot_reset_source_history(self):
+        old = json.loads(community.BASELINE.read_bytes())
+        original = old["entries"][-1]
+        later = dict(original, id=original["id"].upper(), github_spec="new/owner")
+        replaced = dict(old, entries=[*old["entries"][:-1], later])
+        first, review = history["replay"]([("old", json.dumps(old).encode()),
+                                            ("replacement", json.dumps(replaced).encode())])
+        self.assertEqual(set(first), {entry["id"] for entry in old["entries"]})
+        self.assertEqual(first[original["id"]]["repository"], original["github_spec"])
+        self.assertEqual({item["reason"] for item in review}, {"id_changed", "source_changed"})
+
     def test_sdk_partial_delivery_needs_both_fresh_index_and_independent_consumer(self):
         # The reference and dependency graph are real. Registry responses
         # and public checksums are synthetic. No credential or network path.

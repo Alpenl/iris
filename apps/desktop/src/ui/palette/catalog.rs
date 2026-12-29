@@ -1,5 +1,7 @@
 //! The same typed command and keymap supply labels, search and activation.
 use crate::ui::kit::{Appearance, Change};
+use crate::ui::video::DecodeChoice;
+use crate::ui::windows::PlaybackEdit;
 use iris_app::shortcuts::{Command, Content, Keymap, Scheme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7,6 +9,7 @@ pub(super) enum Page {
     Commands,
     Settings,
     Appearance,
+    Decode,
     Account,
     Guide,
     Schemes,
@@ -20,7 +23,10 @@ pub(super) enum Item {
     Page(Page),
     Audio,
     Speed,
+    Decode(DecodeChoice),
     Feedback,
+    LocalRecording(bool),
+    Playback(PlaybackEdit),
     Notes,
     Plugins,
     Sources,
@@ -39,6 +45,8 @@ pub(super) struct Menu {
     pub appearance: Appearance,
     pub normal: bool,
     pub profile: bool,
+    pub local_recording: Option<bool>,
+    pub playback: Option<[PlaybackEdit; 2]>,
 }
 
 impl Menu {
@@ -46,6 +54,8 @@ impl Menu {
         match item {
             Item::Feed | Item::Notes => self.normal && self.profile,
             Item::Sources => self.normal,
+            Item::LocalRecording(enabled) => self.local_recording == Some(!enabled),
+            Item::Playback(_) => self.normal && self.profile && self.playback.is_some(),
             Item::Adjust(change) => self.appearance.supports(change),
             _ => true,
         }
@@ -98,6 +108,7 @@ impl Page {
                 Self::Commands => "Command palette".into(),
                 Self::Settings => "Settings".into(),
                 Self::Appearance => "Appearance".into(),
+                Self::Decode => "Video decoding and deinterlacing".into(),
                 Self::Account => "Account and sync".into(),
                 Self::Guide => "Getting started".into(),
                 Self::Schemes => "Shortcut schemes".into(),
@@ -109,6 +120,7 @@ impl Page {
             Self::Commands => "命令面板".into(),
             Self::Settings => "设置".into(),
             Self::Appearance => "外观".into(),
+            Self::Decode => "视频解码与去隔行".into(),
             Self::Account => "账号与同步".into(),
             Self::Guide => "帮助与入门".into(),
             Self::Schemes => "快捷键方案".into(),
@@ -121,6 +133,9 @@ impl Page {
 impl Item {
     fn label(self) -> (String, &'static str) {
         match self {
+            Self::Run(Command::TogglePrivacyMode) => {
+                ("新建隐私窗口".into(), "new private window 隐私模式")
+            }
             Self::Run(cmd) => (cmd.zh().into(), cmd.en()),
             Self::Page(Page::Editor(_, cmd)) => (cmd.zh().into(), cmd.en()),
             Self::Page(page) => (
@@ -128,11 +143,14 @@ impl Item {
                 match page {
                     Page::Commands => "command palette",
                     Page::Settings => "settings preferences",
+                    Page::Decode => {
+                        "video decoding hardware software hwdec deinterlace 硬件解码 软件解码 硬解 软解 反交错"
+                    }
                     Page::Appearance => {
                         "appearance theme language fonts size 主题 语言 字体 字号 界面大小"
                     }
                     Page::Account => {
-                        "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权"
+                        "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权 diagnostics usage statistics automatic error reports 本机诊断 使用统计 自动错误摘要 清空错误计数"
                     }
                     Page::Guide => "help getting started tutorial 引导",
                     Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
@@ -151,9 +169,19 @@ impl Item {
                 "audio tracks volume delay 音量 延迟",
             ),
             Self::Speed => ("播放速度设置".into(), "playback speed pitch 倍速 音调"),
+            Self::Decode(choice) => (choice.name(Appearance::default()).into(), choice.keywords()),
+            Self::Playback(edit) => (edit.label(false), edit.keywords()),
+            Self::LocalRecording(false) => (
+                "暂停本窗口的错误计数".into(),
+                "pause local error counts diagnostics 本机诊断",
+            ),
+            Self::LocalRecording(true) => (
+                "恢复本窗口的错误计数".into(),
+                "resume local error counts diagnostics 本机诊断",
+            ),
             Self::Feedback => (
                 "离线反馈".into(),
-                "feedback guest private 访客 问题 帮助与反馈",
+                "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数",
             ),
             Self::Plugins => ("插件中心".into(), "plugins extensions 扩展"),
             Self::Notes => (
@@ -177,10 +205,15 @@ impl Item {
 impl Item {
     fn english(self, a: Appearance) -> String {
         match self {
+            Self::Run(Command::TogglePrivacyMode) => "New private window".into(),
             Self::Run(cmd) | Self::Page(Page::Editor(_, cmd)) => cmd.en().into(),
             Self::Page(page) => page.title(a),
             Self::Audio => "Audio settings".into(),
             Self::Speed => "Playback speed".into(),
+            Self::Decode(choice) => choice.name(a).into(),
+            Self::Playback(edit) => edit.label(true),
+            Self::LocalRecording(false) => "Pause error counts in this window".into(),
+            Self::LocalRecording(true) => "Resume error counts in this window".into(),
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
             Self::Notes => "Local notes and export".into(),
@@ -252,6 +285,7 @@ fn candidate(
         }
         (_, Item::Page(_)) => "›".into(),
         (_, Item::Adjust(setting)) => a.value(setting).into(),
+        (_, Item::Playback(_)) => a.label("保存到资料", "Save to profile").into(),
         _ => String::new(),
     };
     let text = format!("{name} {zh} {aliases} {hint} {recorded}").to_ascii_lowercase();
@@ -308,6 +342,15 @@ pub(super) fn results(
     let settings = |items: &mut Vec<Item>| {
         if available(Command::TogglePause) {
             items.extend([Item::Speed, Item::Audio]);
+            if content == Content::Video {
+                items.push(Item::Page(Page::Decode));
+            }
+        }
+        if let Some(playback) = menu.playback {
+            items.extend(playback.map(Item::Playback));
+        }
+        if page == Page::Settings && available(Command::TogglePrivacyMode) {
+            items.push(Item::Run(Command::TogglePrivacyMode));
         }
         items.extend([Item::Page(Page::Appearance), Item::Page(Page::Schemes)]);
         for scope in Content::ALL {
@@ -348,6 +391,11 @@ pub(super) fn results(
         }
         Page::Settings => settings(&mut items),
         Page::Appearance => items.extend(Change::ALL.map(Item::Adjust)),
+        Page::Decode => {
+            if content == Content::Video && available(Command::TogglePause) {
+                items.extend(DecodeChoice::ALL.map(Item::Decode));
+            }
+        }
         Page::Account => {
             for cmd in [OpenFile, OpenFolder] {
                 if available(cmd) {
@@ -358,6 +406,9 @@ pub(super) fn results(
                 // Existing local permission controls and the anonymous
                 // address review. Opening either page never signs in.
                 items.extend([Item::Plugins, Item::Sources]);
+            }
+            if let Some(recording) = menu.local_recording {
+                items.push(Item::LocalRecording(!recording));
             }
             items.push(Item::Feedback);
         }
@@ -400,6 +451,26 @@ pub(super) fn results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_command_opens_a_new_window_and_respects_the_live_route() {
+        let map = Keymap::default();
+        for page in [Page::Commands, Page::Settings] {
+            for query in ["新建隐私窗口", "private window", "隐私模式"] {
+                let rows = results(Menu::default(), page, Content::Idle, &map, query, |cmd| {
+                    cmd == Command::TogglePrivacyMode
+                });
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].item, Item::Run(Command::TogglePrivacyMode));
+                assert_eq!(rows[0].name, "新建隐私窗口");
+                assert!(!rows[0].hint.is_empty());
+                assert!(
+                    results(Menu::default(), page, Content::Idle, &map, query, |_| false)
+                        .is_empty()
+                );
+            }
+        }
+    }
 
     #[test]
     fn local_works_are_available_offline_without_a_plugin_or_media() {
@@ -481,6 +552,32 @@ mod tests {
         assert!(entries(Page::Guide).contains(&Item::Feedback));
         assert!(entries(Page::Guide).contains(&Item::Run(Command::OpenFolder)));
         assert!(!entries(Page::Commands).contains(&Item::Run(Command::NextHighlight)));
+    }
+
+    #[test]
+    fn local_diagnostic_controls_recheck_the_window_before_activation() {
+        let map = Keymap::default();
+        for local_recording in [None, Some(false), Some(true)] {
+            let menu = Menu {
+                local_recording,
+                ..Menu::default()
+            };
+            let rows = results(
+                menu,
+                Page::Account,
+                Content::Idle,
+                &map,
+                "本机诊断",
+                |_| false,
+            );
+            let expected = local_recording.map(|on| Item::LocalRecording(!on));
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
+            assert_eq!(rows.first().map(|row| row.item), expected);
+            for on in [false, true] {
+                let action = Item::LocalRecording(on);
+                assert_eq!(menu.permits(action), Some(action) == expected);
+            }
+        }
     }
 
     #[test]

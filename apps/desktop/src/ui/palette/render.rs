@@ -42,11 +42,14 @@ impl Desktop {
             Item::Page(Page::Editor(_, cmd)) => format!("binding-{}", cmd.id()),
             Item::Scheme(scheme) => format!("scheme-{}", scheme.id()),
             Item::Feedback => "palette-feedback".into(),
+            Item::LocalRecording(_) => "palette-local-recording".into(),
+            Item::Playback(edit) => edit.id().into(),
             Item::Notes => "palette-notes".into(),
             Item::Plugins => "palette-plugins".into(),
             Item::Sources => "palette-sources".into(),
             Item::Feed => "palette-feed".into(),
             Item::Page(Page::Appearance) => "palette-appearance".into(),
+            Item::Page(Page::Decode) => "palette-video-decode".into(),
             Item::Adjust(change) => format!("appearance-{}", change.id()),
             Item::Page(Page::Guide) => "palette-guide".into(),
             Item::Page(Page::Account) => "palette-account".into(),
@@ -55,11 +58,14 @@ impl Desktop {
         let origin = row.focus.clone();
         kit::row(
             self.appearance,
-            kit::Row {
-                id: id.into(),
-                name: result.name.clone().into(),
-                hint: result.hint.clone().into(),
-                state: kit::ControlState::default(),
+            match result.item {
+                Item::Decode(choice) => self.decode_row(choice),
+                _ => kit::Row {
+                    id: id.into(),
+                    name: result.name.clone().into(),
+                    hint: result.hint.clone().into(),
+                    state: kit::ControlState::default(),
+                },
             },
             &row.focus,
             cx,
@@ -69,18 +75,29 @@ impl Desktop {
         .into_any_element()
     }
 
-    fn page_tip(&self, panel: &Palette) -> Option<String> {
+    fn page_tip(&self, panel: &Palette, cx: &Context<Self>) -> Option<String> {
         let a = self.appearance;
         let text = match panel.page {
             Page::Guide => a.label(
                 "拖入文件或文件夹。播放时可用时间跳转代替拖动。Tab 遍历控件，F6 切换区域，Esc 返回。反馈可在本机预览和导出。",
                 "Drop a file or folder. Use Jump to seek by time. Tab moves focus, F6 switches regions and Esc goes back. Feedback stays local.",
             ),
-            Page::Settings => a.label(
-                "更改只影响本窗口。播放时可调整速度和音频。",
-                "Changes apply to this window. Playback adds speed and audio controls.",
+            Page::Settings if self.playback_choices(cx).is_some() => a.label(
+                "短跳步长和同时播放会保存到资料，供普通窗口共用。外观和快捷键只影响本窗口。",
+                "Regular windows share saved seek and simultaneous playback settings. Appearance and shortcuts stay in this window.",
             ),
-            Page::Account => crate::ui::account::notice(self.mode, a.english()),
+            Page::Settings => a.label(
+                "更改只影响本窗口。播放时可调整速度、音频和视频解码。",
+                "This window only. Playback adds speed, audio and video decoding controls.",
+            ),
+            Page::Account => {
+                return Some(crate::ui::account::notice(
+                    self.mode,
+                    a.english(),
+                    &self.diagnostics,
+                ));
+            }
+            Page::Decode => return Some(self.decode_tip()),
             Page::Appearance => a.label(
                 "选择一项即可切换。更改只影响当前窗口。",
                 "Select a row to cycle its value in this window.",
@@ -138,8 +155,12 @@ impl Desktop {
         .child(label);
         let search = panel.field.read(cx).focus.is_focused(window);
         let short = f32::from(window.viewport_size().height) < 360.;
-        let status = panel.status.or((!panel.invalid && panel.rows.is_empty())
-            .then_some(a.label("没有匹配的命令", "No matching commands")));
+        let first = self.first_row(panel);
+        let status = panel
+            .status
+            .or((!panel.invalid && panel.rows.is_empty())
+                .then_some(a.label("没有匹配的命令", "No matching commands")))
+            .or_else(|| self.decode_status(panel));
         div()
             .flex()
             .flex_col()
@@ -156,7 +177,7 @@ impl Desktop {
                     .child(back),
             )
             .child(panel.field.clone())
-            .when_some(self.page_tip(panel), |v, tip| {
+            .when_some(self.page_tip(panel, cx), |v, tip| {
                 v.child(
                     div()
                         .id("palette-tip")
@@ -189,7 +210,7 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .children(panel.rows.iter().enumerate().map(|(i, row)| {
-                        let selected = (search && i == 0) || row.focus.is_focused(window);
+                        let selected = (search && Some(i) == first) || row.focus.is_focused(window);
                         self.palette_row(row, i, selected, cx)
                     })),
             )

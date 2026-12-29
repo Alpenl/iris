@@ -1,6 +1,8 @@
 mod launch;
 mod local;
+pub(crate) mod maintenance;
 mod profile;
+pub(crate) mod update;
 pub(crate) use launch::{Launch, Mode};
 pub(crate) use local::resolve as resolve_local;
 pub use local::{Selection, check_inputs, recheck_media};
@@ -72,6 +74,11 @@ impl Scope {
             Err(std::fs::TryLockError::WouldBlock) => Ok(()),
             _ => Err("session lock is not exclusive"),
         }
+    }
+
+    pub(crate) fn source_root(&self) -> Option<std::path::PathBuf> {
+        (self.mode == Mode::Normal && self.owns_directory().is_ok())
+            .then(|| self.directory.path().to_owned())
     }
 
     fn owns_directory(&self) -> std::io::Result<()> {

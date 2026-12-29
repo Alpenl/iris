@@ -1,7 +1,7 @@
 //! Sequence commands without blocking the media event loop.
 use super::audio_output::{AudioOutput, Progress as OutputProgress};
 use super::{
-    Error, Observed,
+    Error, Observed, decoder,
     levels::{self, Change, Write},
 };
 mod ab_loop;
@@ -33,6 +33,7 @@ pub(super) struct Receipts {
     paused_chapter: Option<chapter::Paused>,
     loop_change: Option<ab_loop::Change>,
     levels: Option<Change>,
+    decoding: Option<decoder::Change>,
 }
 
 /// mpv can merge consecutive backsteps and a seek clears the native
@@ -199,6 +200,10 @@ impl Receipts {
         let now = Instant::now();
         self.output.observe(event, now);
         self.audio_event(event, current, now);
+        if let Some(change) = &mut self.decoding {
+            change.observe(self.last, event);
+            return Ok(None);
+        }
         if self.loop_change.is_some() {
             return self.observe_loop(current, event, |id, request| {
                 request.send(client, id).is_ok()
@@ -245,6 +250,11 @@ impl Receipts {
         }
         if self.loop_change.is_some() {
             return self.poll_loop(Instant::now());
+        }
+        if self.decoding.is_some() {
+            return Ok(self.poll_decoder(current, Instant::now(), |id, request| {
+                request.send(client, id).is_ok()
+            }));
         }
         if self.switching.is_some() || self.resume_clock.is_some() {
             let restoring = self.restoring();
@@ -316,6 +326,34 @@ impl Receipts {
             && self.motion.is_none()
             && self.loop_change.is_none()
             && self.levels.is_none()
+            && self.decoding.is_none()
+    }
+
+    pub(super) fn decoder_action(&self) -> Option<Action> {
+        self.decoding.as_ref().map(|change| change.action)
+    }
+
+    fn poll_decoder(
+        &mut self,
+        current: &mut Observed,
+        now: Instant,
+        issue: impl FnOnce(u64, decoder::Request) -> bool,
+    ) -> Option<Action> {
+        let id = self.next_id();
+        let change = self.decoding.as_mut()?;
+        match change.poll(current, now) {
+            decoder::Progress::Wait => return None,
+            decoder::Progress::Applied => {
+                self.decoding = None;
+                return None;
+            }
+            decoder::Progress::Send(request) if issue(id, request) => {
+                self.last = id;
+                return None;
+            }
+            decoder::Progress::Rejected | decoder::Progress::Send(_) => {}
+        }
+        self.decoding.take().map(|change| change.action)
     }
 
     fn poll_motion(&mut self, current: &Observed, now: Instant) -> Option<Action> {
@@ -539,6 +577,16 @@ impl Receipts {
                 .then_some(action);
             }
             Action::Subtitle(_) => return (!observed.subtitles.apply(command)).then_some(action),
+            Action::Hwdec(_) | Action::Deinterlace(_) => {
+                let now = Instant::now();
+                let Some(change) = decoder::Change::new(action, observed, now) else {
+                    return Some(action);
+                };
+                self.decoding = Some(change);
+                return self.poll_decoder(observed, now, |id, request| {
+                    request.send(client, id).is_ok()
+                });
+            }
             Action::Volume(_)
             | Action::Mute(_)
             | Action::VolumeBoost(_)
@@ -602,6 +650,90 @@ mod tests {
         receipts.last = receipts.next_id();
         receipts.pending = Some(action);
         receipts.last
+    }
+
+    #[test]
+    fn decoder_writes_and_readbacks_own_one_receipt_even_after_a_timeout() {
+        use iris_core::DeinterlaceMode;
+        let now = Instant::now();
+        let action = Action::Deinterlace(DeinterlaceMode::Yes);
+        let mut session = iris_core::Session::default();
+        let id = session.begin().unwrap();
+        let mut c = Observed {
+            loaded: true,
+            has_frame: true,
+            ..Observed::default()
+        };
+        c.state.can_step_frames = true;
+        c.property("vid", Value::Str("3".into()));
+        c.property("deinterlace", Value::Str("no".into()));
+        c.decoder.publish(&mut c.state, None);
+        assert!(session.observe(id, c.state));
+        let mut r = Receipts::default();
+        let mut old = 0;
+        for (queued, complete) in [(false, false), (true, false), (true, true)] {
+            let command = session.command(action).unwrap();
+            assert!(r.ready());
+            r.active = Some(command);
+            r.decoding = decoder::Change::new(action, &c, now);
+            assert_eq!(r.decoder_action(), Some(action));
+            let mut failed = r.poll_decoder(&mut c, now, |_, request| {
+                assert_eq!(request, decoder::Request::Set("deinterlace", "yes"));
+                queued
+            });
+            if queued {
+                let write = r.last;
+                assert!(write > old);
+                r.decoding.as_mut().unwrap().observe(
+                    write,
+                    &Event::CommandReply {
+                        id: write,
+                        error: 0,
+                    },
+                );
+                c.property("deinterlace", Value::Str("yes".into()));
+                assert_eq!(
+                    r.poll_decoder(&mut c, now, |_, request| {
+                        assert_eq!(request, decoder::Request::Read("deinterlace"));
+                        true
+                    }),
+                    None
+                );
+                let read = r.last;
+                assert!(read > write);
+                let reply = |id| Event::GetPropertyReply {
+                    id,
+                    error: 0,
+                    name: "deinterlace".into(),
+                    value: Value::Str("yes".into()),
+                };
+                r.decoding.as_mut().unwrap().observe(read, &reply(old));
+                assert_eq!(r.poll_decoder(&mut c, now, |_, _| panic!()), None);
+                r.settle(None);
+                assert!(r.finished.is_empty());
+                r.decoding.as_mut().unwrap().observe(read, &reply(read));
+                let when = if complete {
+                    now
+                } else {
+                    now + Duration::from_secs(3)
+                };
+                failed = r.poll_decoder(&mut c, when, |_, _| panic!());
+                old = read;
+            }
+            assert_eq!(failed, (!complete).then_some(action));
+            r.settle(failed);
+            r.settle(None);
+            assert_eq!(
+                r.finished,
+                [if complete {
+                    Receipt::Applied(command)
+                } else {
+                    Receipt::Rejected(command)
+                }]
+            );
+            r.finished.clear();
+            assert!(r.ready());
+        }
     }
 
     #[test]

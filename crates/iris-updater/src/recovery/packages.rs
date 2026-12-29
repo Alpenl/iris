@@ -252,26 +252,8 @@ impl Offer {
         store.authorize(target)?;
         store.reserve(target, self.format(), package.size)?;
         let mut file = store.package(package)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() != package.size {
-            return Err(Failure::DamagedPackage);
-        }
-        let stamp = FileStamp::from_file(&file, &meta)?;
-        file.rewind()?;
-        let mut remaining = package.size;
-        let mut buffer = [0; 32 * 1024];
-        let mut hash = Context::new(&SHA256);
-        while remaining > 0 {
-            store.authorize(target)?;
-            let limit = remaining.min(buffer.len() as u64) as usize;
-            let n = file.read(&mut buffer[..limit])?;
-            if n == 0 {
-                return Err(Failure::DamagedPackage);
-            }
-            hash.update(&buffer[..n]);
-            remaining -= n as u64;
-        }
-        if hash.finish().as_ref() != package.sha256 {
+        let (stamp, digest) = hash_file(&mut file, package.size, || store.authorize(target))?;
+        if digest != package.sha256 {
             return Err(Failure::DamagedPackage);
         }
         store.authorize(target)?;
@@ -291,4 +273,35 @@ impl Offer {
         }
         Ok(())
     }
+}
+
+/// Only reads the supplied handle. The caller checks the digest and the
+/// captured revision before using the result.
+pub(super) fn hash_file(
+    file: &mut File,
+    size: u64,
+    mut before_chunk: impl FnMut() -> Result<()>,
+) -> Result<(FileStamp, Digest)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != size {
+        return Err(Failure::DamagedPackage);
+    }
+    let stamp = FileStamp::from_file(file, &meta)?;
+    file.rewind()?;
+    let mut remaining = size;
+    let mut buffer = [0; 32 * 1024];
+    let mut hash = Context::new(&SHA256);
+    while remaining > 0 {
+        before_chunk()?;
+        let limit = remaining.min(buffer.len() as u64) as usize;
+        let n = file.read(&mut buffer[..limit])?;
+        if n == 0 {
+            return Err(Failure::DamagedPackage);
+        }
+        hash.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    let mut digest = [0; 32];
+    digest.copy_from_slice(hash.finish().as_ref());
+    Ok((stamp, digest))
 }

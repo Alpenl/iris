@@ -132,7 +132,12 @@ impl Navigation {
         active.paths.get(index).cloned()
     }
 
-    fn visible_target(&self, player: &Player) -> Option<usize> {
+    pub(super) fn detach_source(&mut self) {
+        self.active = None;
+        self.album = None;
+    }
+
+    pub(super) fn visible_target(&self, player: &Player) -> Option<usize> {
         if let Some(directory) = &self.directory {
             if Rc::ptr_eq(directory, self.active.as_ref()?) {
                 return player.queue_target()?.checked_add(1);

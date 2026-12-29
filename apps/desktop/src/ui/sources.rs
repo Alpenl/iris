@@ -1,6 +1,8 @@
 //! Per-window, one-session source browser. A directory permission permits
 //! listing one level at a time. Opening an individual file needs a second
 //! decision and the viewer sees only its bounded, revocable byte reader.
+mod media;
+pub(super) use media::{Playing, SourceRoot};
 mod render;
 mod save;
 mod session;
@@ -11,7 +13,7 @@ use super::{
 };
 use crate::startup::Mode;
 use gpui::{Context, Entity, FocusHandle, KeyDownEvent, Task, WeakFocusHandle, Window, prelude::*};
-use iris_app::Phase;
+use iris_app::{LoadId, Phase, resources::ReadSource};
 use iris_plugin_host::webdav::{Error, Folder, Target};
 use session::{Review, Session};
 use std::{rc::Rc, time::Instant};
@@ -27,6 +29,8 @@ pub(super) struct Panel {
     offset: usize,
     selected: Option<usize>,
     save: Option<save::Save>,
+    reading: Option<Rc<ReadSource>>,
+    playing: Option<LoadId>,
     notice: Option<&'static str>,
     controls: Rc<Vec<(Action, FocusHandle)>>,
     loading: Option<Task<()>>,
@@ -39,6 +43,9 @@ enum Action {
     Approve,
     Back,
     Open,
+    Play,
+    CancelPlay,
+    Stop,
     SaveAs,
     ConfirmSave,
     PauseSave,
@@ -69,10 +76,11 @@ fn message(error: Error) -> &'static str {
 
 impl Panel {
     fn editing(&self) -> bool {
-        self.session.is_none() && self.review.is_none()
+        self.playing.is_none() && self.session.is_none() && self.review.is_none()
     }
 
     fn disconnect(&mut self) {
+        self.cancel_reading();
         self.save = None;
         self.session = None;
         self.deadline = None;
@@ -85,13 +93,28 @@ impl Panel {
     fn rebuild(&mut self, cx: &Context<Desktop>) -> FocusHandle {
         let mut controls = Vec::new();
         let mut add = |action| controls.push((action, cx.focus_handle()));
-        if let Some(session) = &self.session {
-            if self.loading.is_none() {
+        if self.playing.is_some() {
+            add(Action::Stop);
+        } else if let Some(session) = &self.session {
+            if self.reading.is_some() {
+                add(Action::CancelPlay);
+            } else if self.loading.is_none() {
                 if let Some(save) = &self.save {
                     save.controls(&mut add);
-                } else if self.selected.is_some() {
+                } else if let Some(index) = self.selected {
                     add(Action::Back);
                     add(Action::Open);
+                    if session.rows().get(index).is_some_and(|item| {
+                        matches!(
+                            item.target,
+                            Target::File {
+                                size: Some(1..=media::MAX_BYTES),
+                                ..
+                            }
+                        )
+                    }) {
+                        add(Action::Play);
+                    }
                     add(Action::SaveAs);
                 } else {
                     let len = session.rows().len();
@@ -180,6 +203,8 @@ impl Desktop {
             offset: 0,
             selected: None,
             save: None,
+            reading: None,
+            playing: self.source_playback.as_ref().map(|active| active.id),
             notice: None,
             controls: Rc::default(),
             loading: None,
@@ -217,6 +242,18 @@ impl Desktop {
         match action {
             Action::Close => return,
             Action::Disconnect => panel.disconnect(),
+            Action::Play => {
+                self.begin_source_media(window, cx);
+                return;
+            }
+            Action::CancelPlay => panel.cancel_reading(),
+            Action::Stop => {
+                let Some(id) = panel.playing else { return };
+                self.sources = None;
+                self.stop_source_media(id, "已停止点播并断开来源。", window, cx);
+                cx.notify();
+                return;
+            }
             Action::Check => {
                 let draft = &panel.field.read(cx).draft;
                 if draft.mark.is_some() || draft.error.is_some() {
@@ -432,7 +469,9 @@ impl Desktop {
                 window.focus(&focus, cx);
             }
             "escape" if !event.is_held => {
-                let action = if panel.save.is_some() {
+                let action = if panel.reading.is_some() {
+                    Action::CancelPlay
+                } else if panel.save.is_some() {
                     Action::CancelSave
                 } else if panel.review.is_some() || panel.selected.is_some() {
                     Action::Back

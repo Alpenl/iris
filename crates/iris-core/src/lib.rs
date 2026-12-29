@@ -67,6 +67,12 @@ pub struct State {
     pub ab_loop: AbLoop,
     pub speed_percent: u16,
     pub pitch_correction: bool,
+    /// Decoder policy read from the current video. None means unavailable.
+    pub hwdec: Option<Hwdec>,
+    /// Actual decoder, independent of the policy. Auto may use software.
+    pub hwdec_active: Option<bool>,
+    /// Confirmed filter policy, not a claim about a particular frame.
+    pub deinterlace: Option<DeinterlaceMode>,
     /// A timed video frame has been decoded in this load.
     pub can_step_frames: bool,
 }
@@ -114,9 +120,25 @@ impl Default for State {
             ab_loop: AbLoop::Off,
             speed_percent: 100,
             pitch_correction: true,
+            hwdec: None,
+            hwdec_active: None,
+            deinterlace: None,
             can_step_frames: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hwdec {
+    AutoSafe,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeinterlaceMode {
+    Auto,
+    Yes,
+    No,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +193,8 @@ pub enum Action {
     ClearAbLoop,
     SpeedPercent(u16),
     PitchCorrection(bool),
+    Hwdec(Hwdec),
+    Deinterlace(DeinterlaceMode),
     Video(VideoAction),
 }
 
@@ -292,6 +316,13 @@ impl Session {
             }
             Action::FrameForward if self.state.ended => return None,
             Action::FrameForward | Action::FrameBack if !self.state.can_step_frames => return None,
+            Action::Hwdec(_) | Action::Deinterlace(_)
+                if !self.state.can_step_frames || self.state.ended =>
+            {
+                return None;
+            }
+            Action::Hwdec(_) if self.state.hwdec.is_none() => return None,
+            Action::Deinterlace(_) if self.state.deinterlace.is_none() => return None,
             Action::Volume(volume) => Action::Volume(volume.min(self.state.volume_limit())),
             Action::AudioDelayMs(ms) => {
                 Action::AudioDelayMs(ms.clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS))
@@ -352,6 +383,54 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_choices_belong_only_to_a_live_observed_video() {
+        let mut player = Session::default();
+        let id = player.begin().unwrap();
+        let hardware = Action::Hwdec(Hwdec::AutoSafe);
+        let fields = Action::Deinterlace(DeinterlaceMode::Yes);
+        let video = State {
+            can_step_frames: true,
+            paused: true,
+            hwdec: Some(Hwdec::Off),
+            hwdec_active: Some(false),
+            deinterlace: Some(DeinterlaceMode::No),
+            ..State::default()
+        };
+        for state in [
+            State {
+                can_step_frames: false,
+                ..video
+            },
+            State {
+                still_image: true,
+                ..video
+            },
+            State {
+                ended: true,
+                ..video
+            },
+            State {
+                hwdec: None,
+                deinterlace: None,
+                ..video
+            },
+        ] {
+            assert!(player.observe(id, state));
+            assert!(player.command(hardware).is_none());
+            assert!(player.command(fields).is_none());
+        }
+        assert!(player.observe(id, video));
+        assert_eq!(player.command(hardware).unwrap().id(), id);
+        assert_eq!(player.command(fields).unwrap().action(), fields);
+        assert_eq!(player.state(), video);
+        let fresh = player.begin().unwrap();
+        assert!(!player.observe(id, video));
+        assert!(player.observe(fresh, State::default()));
+        assert_eq!(player.state().hwdec_active, None);
+        assert!(player.command(hardware).is_none());
+    }
 
     #[test]
     fn output_choice_requires_the_observed_menu_even_for_automatic_selection() {

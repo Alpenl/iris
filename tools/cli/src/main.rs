@@ -1,6 +1,7 @@
-//! Offline starter creation, read-only validation and explicit formatting.
+//! Offline starter creation, validation, local packaging and explicit formatting.
 #![forbid(unsafe_code)]
 
+mod archive;
 mod author;
 mod deno;
 mod input;
@@ -22,8 +23,8 @@ use std::{ffi::OsString, io::Write, process::ExitCode};
 
 const MANIFEST: &str = "plugin.json";
 const SCRIPT: &str = "script.js";
-const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli test --expect-position SECONDS [--sdk-reference DIRECTORY] [--] INPUT\niris-cli dev [--plain] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--] INPUT";
-const HELP: &str = "create makes a new project (default ts) or a new .js file. check and lint are read-only. The JS declaration and plugin.json need no external tools. The TS, JSX and TSX starters and all formatting require explicit --deno with a pinned local executable. fmt checks by default. Only fmt --write replaces a validated source. dev (alias preview) renders a local terminal preview. --watch is limited to 1..120 seconds and requires --deno for JS. Failed changes keep the last validated preview. --sdk-reference verifies the public wire examples. test checks a preset seek target in the offline sample. No project code is run. No archives, signatures or installation. Exit 0 for success, 1 for a rejection or formatting differences, 2 for usage.";
+const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli pack --out NEW_DIRECTORY [--] V2_PROJECT\niris-cli check [--sha256 HEX] [--] FILE.irisplugin\niris-cli test --expect-position SECONDS [--sha256 HEX] [--sdk-reference DIRECTORY] [--] INPUT\niris-cli dev [--plain] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--] INPUT";
+const HELP: &str = "create makes a new project (default ts) or a new .js file. check and lint are read-only. The JS declaration and plugin.json need no external tools. The TS, JSX and TSX starters and all formatting require explicit --deno with a pinned local executable. fmt checks by default. Only fmt --write replaces a validated source. dev (alias preview) renders a local terminal preview. --watch is limited to 1..120 seconds and requires --deno for JS. Failed changes keep the last validated preview. --sdk-reference verifies the public wire examples. pack writes a local V2 Stored ZIP and SHA256SUMS in a new directory. Provide plugin.json, assets and any prebuilt plugin.wasm. Script starters are preview-only. check reads an archive in memory. test checks a preset seek target in the offline sample. For test on an archive, pass --sha256 with an independently reviewed digest. Local archives remain UNVERIFIED for release. No project code, signing, installation or publication. Exit 0 for success, 1 for a rejection or formatting differences, 2 for usage.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Position {
@@ -97,12 +98,17 @@ fn execute(args: Vec<OsString>) -> (u8, Value) {
     let Some(request) = input::parse(args) else {
         return (2, json!({"ok": false, "usage": USAGE}));
     };
-    match author::execute(&request) {
-        Ok(scope) => (
-            0,
-            json!({"ok":true, "api_version": PLUGIN_API_VERSION, "scope":scope,
-                                "diagnostics": []}),
-        ),
+    let result = if let Some(out) = &request.output {
+        archive::pack(&request.path, out)
+    } else if request.mode == Mode::Check && input::is_archive(&request.path) {
+        archive::open(&request.path, request.sha256.as_deref(), None).map(|checked| checked.report)
+    } else {
+        author::execute(&request).map(|scope| {
+            json!({"ok":true, "api_version": PLUGIN_API_VERSION, "scope":scope, "diagnostics":[]})
+        })
+    };
+    match result {
+        Ok(report) => (0, report),
         Err(diagnostic) => (
             1,
             json!({"ok":false, "api_version": PLUGIN_API_VERSION,

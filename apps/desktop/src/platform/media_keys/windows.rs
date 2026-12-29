@@ -1,8 +1,5 @@
 //! Windows binds System Media Transport Controls to a top-level HWND. Only
 //! the window owning the selected load has a live session. No keyboard hook.
-mod listener;
-pub(crate) use listener::Listener;
-
 use super::{
     Event, Key, Publication,
     buttons::{Button, SendEvent},
@@ -142,34 +139,34 @@ impl Drop for Session {
     }
 }
 
-struct Controls {
+pub(super) struct Controls {
     send: SendEvent,
     session: Option<Session>,
 }
 
 impl Controls {
-    fn new(send: impl Fn(Event) -> bool + Send + Sync + 'static) -> Self {
+    pub(super) fn new(_: &gpui::App, send: impl Fn(Event) -> bool + Send + Sync + 'static) -> Self {
         Self {
             send: Arc::new(send),
             session: None,
         }
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.button.is_some())
     }
 
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.session = None;
     }
 
-    fn revoke(&mut self) {
+    pub(super) fn revoke(&mut self, _: iris_app::LoadId) {
         if self.session.as_mut().is_some_and(|s| s.revoke().is_err()) {
             self.close();
         }
     }
 
-    fn publish(&mut self, window: &Window, state: Publication) {
+    pub(super) fn publish(&mut self, window: &Window, _: iris_app::LoadId, state: Publication) {
         let Some(playing) = state.playing else {
             self.close();
             return;

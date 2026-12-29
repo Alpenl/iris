@@ -8,8 +8,10 @@ publish.workspace = true
 
 [dependencies]
 iris-api = { path = "../../crates/iris-api", version = "=0.0.9" }
+ring.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

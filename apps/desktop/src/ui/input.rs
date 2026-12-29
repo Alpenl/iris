@@ -24,6 +24,9 @@ pub(super) enum Purpose {
     Source,
     Feedback,
     Study,
+    PlaylistName {
+        english: bool,
+    },
     NoteSearch {
         english: bool,
     },
@@ -288,6 +291,21 @@ impl Render for SingleLine {
                 "填写一段文字，最多 4,000 字。只有确认后才会写入所选笔记。",
                 "study-hint",
                 "study-text",
+            ),
+            Purpose::PlaylistName { english } => (
+                "playlist-name",
+                if english {
+                    "Playlist name"
+                } else {
+                    "播放列表名称"
+                },
+                if english {
+                    "One line, up to 256 bytes. Enter creates the playlist."
+                } else {
+                    "单行名称，最多 256 字节。回车创建。"
+                },
+                "playlist-name-hint",
+                "playlist-name-text",
             ),
             Purpose::NoteSearch { english } => (
                 "notes-search-field",

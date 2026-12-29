@@ -324,6 +324,24 @@ fn cross_process_recovery() {
         let temp = sandbox();
         let root = temp.path();
         run(root, writer, INTERRUPTED);
+        // A diagnostic in the parent sees only the persisted state. It
+        // must leave the pending step available for the real restart.
+        let control = root.canonicalize().unwrap().join("control");
+        let selected = inspection::inspect(&control).unwrap();
+        assert_eq!(selected.sequence, if observed == COMMITTED { 8 } else { 4 });
+        assert_eq!(
+            selected.data_format,
+            if observed == COMMITTED { 2 } else { 1 }
+        );
+        assert_eq!(selected.retained, observed == COMMITTED);
+        assert_eq!(
+            selected.phase,
+            match observed {
+                PREPARED => status::Phase::Prepared(8),
+                TRIAL => status::Phase::Trial(8),
+                _ => status::Phase::Selected,
+            }
+        );
         run(root, "recover", observed);
         run(
             root,
@@ -381,6 +399,16 @@ fn withdrawn_after_edits_requires_confirmed_full_repair_even_after_another_crash
     run(root, "unconfirmed", INTERRUPTED);
     run(root, "recover", WITHDRAWN);
     run(root, "repair-trial", INTERRUPTED);
+    assert_eq!(
+        inspection::inspect(&root.canonicalize().unwrap().join("control")).unwrap(),
+        status::Selection {
+            sequence: 8,
+            data_format: 2,
+            retained: true,
+            phase: status::Phase::Trial(12)
+        }
+    );
+    check_edits(root);
     run(root, "recover", REPAIR_TRIAL);
     run(root, "recover", WITHDRAWN);
     run(root, "repair", INTERRUPTED);

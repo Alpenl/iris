@@ -78,6 +78,22 @@ iris-cli test --expect-position 124.75 --sdk-reference example-reference review
 
 示例窗口 2 请求 120 秒，实际完成事件位于 119.75 秒。默认步长 5 秒对应下一目标 124.75 秒。把步长改为合法的 10 秒后，`check review` 仍通过，上述 `test` 会定位到 `preset.playback.seek_step` 并退出 1。运行 `iris-cli dev --sdk-reference example-reference review` 可查看 `sample_seek_target_seconds`。不带参考目录时可直接用 `iris-cli test --expect-position 5 review`。这项断言只比较离线预览的目标秒数，未测量真实媒体的跳转结果。
 
+## 创建和回读本地包
+
+在独立空目录中操作。输出目录必须尚不存在。通过独立复核取得归档的 64 位十六进制 SHA-256 并赋给 `REVIEWED_SHA256`。
+
+```sh
+iris-cli create --template config review
+iris-cli pack --out candidate review
+iris-cli check candidate/demo.review-v0.0.1.irisplugin
+iris-cli check --sha256 "$REVIEWED_SHA256" candidate/demo.review-v0.0.1.irisplugin
+iris-cli test --expect-position 5 --sha256 "$REVIEWED_SHA256" candidate/demo.review-v0.0.1.irisplugin
+```
+
+`pack` 按路径排序，固定 ZIP 时间与权限，收取 V2 清单、声明的 Wasm 入口和普通资产，同时生成 `SHA256SUMS`。本地回读只接受单盘、无注释、非 ZIP64 的 Stored ZIP。脚本模板仅作开发预览，Wasm 只查版本头。省略摘要时 `check` 返回 `digest_matched=false`，归档行为测试必须提供摘要。
+
+本地结果始终显示 `UNVERIFIED`、`publishable=false` 和 `signed=false`。它不执行作者代码、安装或发布。正式交付还须由对应版本的独立校验器检查同一归档并经过审核。
+
 ## 测试
 
 ```sh

@@ -1,0 +1,177 @@
+//! A single GPUI background task drives zbus's async-io executor. No
+//! blocking calls on the UI thread, independent runtime, or global hotkey.
+use super::{
+    Remote,
+    player::{Application, NAME, PATH, Player},
+};
+use async_channel::{Receiver, RecvError};
+use futures::{FutureExt, pin_mut, select_biased};
+use gpui::BackgroundExecutor;
+use std::{future::Future, os::unix::fs::MetadataExt, sync::Arc, time::Duration};
+use zbus::{
+    Address, Connection,
+    address::{Transport, transport::UnixSocket},
+    connection::Builder,
+    fdo::{RequestNameFlags, RequestNameReply},
+};
+
+type Change = Option<Arc<Remote>>;
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+fn local(address: &Address) -> bool {
+    let Transport::Unix(unix) = address.transport() else {
+        return false;
+    };
+    match unix.path() {
+        UnixSocket::File(path) => path.is_absolute() && !path.ends_with("system_bus_socket"),
+        UnixSocket::Abstract(_) => true,
+        _ => false,
+    }
+}
+
+async fn bounded<F: Future>(executor: &BackgroundExecutor, work: F) -> Option<F::Output> {
+    select_biased! {
+        result = work.fuse() => Some(result),
+        _ = executor.timer(TIMEOUT).fuse() => None,
+    }
+}
+
+async fn drive<F: Future>(connection: &Connection, work: F) -> F::Output {
+    let task = work.fuse();
+    pin_mut!(task);
+    loop {
+        select_biased! {
+            result = task => return result,
+            _ = connection.executor().tick().fuse() => {},
+        }
+    }
+}
+
+async fn open(player: &Player) -> Option<Connection> {
+    let address = Address::session().ok()?;
+    // A session address may specify TCP or a helper executable. Do not
+    // contact those, a configured system bus, or a different user's bus.
+    if !local(&address) || Address::system().is_ok_and(|s| s.transport() == address.transport()) {
+        return None;
+    }
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let connection = Builder::address(address)
+        .ok()?
+        .internal_executor(false)
+        .method_timeout(TIMEOUT)
+        .max_queued(8)
+        .serve_at(PATH, Application)
+        .ok()?
+        .serve_at(PATH, player.clone())
+        .ok()?
+        .build()
+        .await
+        .ok()?;
+    if connection.peer_creds().await.ok()?.unix_user_id() != Some(uid) || !player.0.online(false) {
+        return None;
+    }
+    // Do not queue or request replacement if another instance owns NAME.
+    let reply = drive(
+        &connection,
+        connection.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into()),
+    )
+    .await
+    .ok()?;
+    (reply == RequestNameReply::PrimaryOwner).then_some(connection)
+}
+
+async fn serve(
+    connection: &Connection,
+    player: &Player,
+    updates: &Receiver<Change>,
+    executor: &BackgroundExecutor,
+) -> Result<Change, RecvError> {
+    let mut previous = None;
+    while let Some(state) = player.0.snapshot() {
+        // A new volume/seek command advances the route generation but
+        // shouldn't publish a signal revealing an unrelated interaction.
+        let display = (state.playing, state.generation != 0);
+        if previous != Some(display) {
+            if !matches!(
+                bounded(
+                    executor,
+                    Player::changed(connection, state, previous.is_none())
+                )
+                .await,
+                Some(Ok(()))
+            ) {
+                break;
+            }
+            previous = Some(display);
+        }
+        select_biased! {
+            change = updates.recv().fuse() => match change? {
+                Some(input) if Arc::ptr_eq(&input, &player.0) => {},
+                next => return Ok(next),
+            },
+            _ = connection.closed().fuse() => break,
+        }
+    }
+    Ok(None)
+}
+
+pub(super) async fn run(updates: Receiver<Change>, executor: BackgroundExecutor) {
+    let mut next = updates.recv().await;
+    while let Ok(change) = next {
+        let Some(input) = change else {
+            next = updates.recv().await;
+            continue;
+        };
+        let player = Player(input);
+        // Abort the handshake on supersession or exit. A slow or missing
+        // session bus must not disable the local command path.
+        let connection = select_biased! {
+            change = updates.recv().fuse() => {
+                next = change;
+                continue;
+            },
+            opened = bounded(&executor, open(&player)).fuse() => opened.flatten(),
+        };
+        let Some(connection) = connection else {
+            next = updates.recv().await;
+            continue;
+        };
+        next = if player.0.online(true) {
+            drive(
+                &connection,
+                serve(&connection, &player, &updates, &executor),
+            )
+            .await
+        } else {
+            Ok(None)
+        };
+        player.0.online(false);
+        // Closing this dedicated connection also releases the bus name.
+        // Finish the old owner before another connection may claim it.
+        let _ = bounded(&executor, drive(&connection, connection.clone().close())).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_transport_must_be_local_and_must_not_start_a_helper() {
+        for address in [
+            "unix:path=/run/user/1000/bus",
+            "unix:abstract=/tmp/dbus-example",
+        ] {
+            assert!(local(&address.parse().unwrap()));
+        }
+        for address in [
+            "tcp:host=localhost,port=1234",
+            "unixexec:path=/bin/false",
+            "unix:path=relative",
+            "unix:path=/run/dbus/system_bus_socket",
+            "unix:dir=/tmp",
+        ] {
+            assert!(!local(&address.parse().unwrap()));
+        }
+    }
+}

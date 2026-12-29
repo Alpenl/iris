@@ -4,11 +4,12 @@ use crate::ui::plugins::{
     catalog::{Lease, Purpose},
     offline::available,
 };
+use iris_plugin_host::ProfileMode;
 use iris_plugin_host::{
     grants::{Access, Requester, Scope as CallScope},
     runner,
 };
-use std::time::Instant;
+use std::{fs, time::Instant};
 
 fn fixture() -> (tempfile::TempDir, Profile) {
     let dir = tempfile::tempdir().unwrap();
@@ -47,7 +48,7 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
     let mut center = PluginCenter::for_profile(ProfileMode::Normal);
     let key = scope(&profile);
     let before = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    assert!(center.fixture_installer(key, &before).is_none());
+    assert!(center.installer(key, &before).is_none());
     scan(&mut center, &profile);
     let current = center.snapshot(ProfileMode::Normal, Filters::default(), None);
     assert!(!available(false, &current));
@@ -57,14 +58,14 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
             .unwrap()
             .snapshot(ProfileMode::Normal, Filters::default(), None);
     assert!(!available(true, &examples));
-    assert!(center.fixture_installer(key, &current).is_some());
+    assert!(center.installer(key, &current).is_some());
     for other in [
         (0, key.1),
         (key.0, 0),
         (key.0 + 1, key.1),
         (key.0, key.1 + 1),
     ] {
-        assert!(center.fixture_installer(other, &current).is_none());
+        assert!(center.installer(other, &current).is_none());
         assert!(matches!(
             Source::open(
                 &profile,
@@ -79,7 +80,7 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
     for mode in [ProfileMode::Safe, ProfileMode::Private] {
         let restricted = center.snapshot(mode, Filters::default(), None);
         assert!(!available(true, &restricted));
-        assert!(center.fixture_installer(key, &restricted).is_none());
+        assert!(center.installer(key, &restricted).is_none());
     }
     let directory = center.project(
         ProfileMode::Normal,
@@ -87,10 +88,10 @@ fn installation_requires_the_current_profile_session_and_installed_view() {
         None,
         Some([].into()),
     );
-    assert!(center.fixture_installer(key, &directory).is_none());
+    assert!(center.installer(key, &directory).is_none());
     assert!(!available(true, &directory));
     center.edit(|_, _| ()).unwrap();
-    assert!(center.fixture_installer(key, &current).is_none());
+    assert!(center.installer(key, &current).is_none());
     assert!(!center.revoke_fixture(key, &current));
     let cancelled = CancelToken::new();
     cancelled.cancel();
@@ -284,7 +285,7 @@ fn offline_signed_install_preview_and_revoke() {
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
     scan(&mut center, &profile);
     let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    let (prior, authority) = center.fixture_installer(key, &list).unwrap();
+    let (prior, authority) = center.installer(key, &list).unwrap();
     let review = Source::open(&profile, key, prior, authority, &token)
         .unwrap()
         .review(&token)

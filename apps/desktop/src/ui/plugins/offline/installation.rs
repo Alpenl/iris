@@ -1,6 +1,7 @@
 //! Test credentials live in the *selected fixture*, outside the release
 //! directory. No discovery, archive metadata, or checksum filename supplies a
 //! key, source, host requirement, validity interval or expected archive hash.
+use super::store::{Result, Scope, current_root, open_store};
 use iris_base::{
     bounded_json,
     fs_util::{self, FileStamp},
@@ -9,14 +10,12 @@ use iris_base::{
 };
 use iris_data::Profile;
 use iris_plugin_host::{
-    Capability, ProfileMode,
+    Capability,
     catalog::{LocalApproval, LocalTrust},
     install::{InstallError, InstallReview, InstallStore, ReleaseVerifier, VerifiedRelease},
 };
 use serde::Deserialize;
 use std::{
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -24,8 +23,24 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-type Result<T> = std::result::Result<T, InstallError>;
-type Scope = (u64, u64);
+pub(super) const UNAVAILABLE: &str = "无法访问测试资料，请检查独立审批和离线测试包。";
+pub(super) const INSTALLED: &str = "已安装测试包，未启用或授权。选择“功能…”可核对本窗的单次预览。";
+
+pub(super) fn problem(error: InstallError) -> &'static str {
+    match error {
+        InstallError::Stale => super::STALE,
+        InstallError::Expired => "测试审批尚未生效或已过期，请重新生成测试材料。",
+        InstallError::Revoked => "该测试版的信任已撤销，无法继续。",
+        InstallError::Untrusted | InstallError::SourceChanged => {
+            "测试公钥、来源、版本、签名或包摘要无法核验。"
+        }
+        InstallError::ReadOnly => "此测试入口仅支持无依赖、只声明通知权限的 Wasm 命令包。",
+        InstallError::Pinned => "已固定此版本，未更新测试包。",
+        InstallError::Conflict => "版本已安装或与保留的安装记录冲突，请使用独立的新测试资料。",
+        _ => UNAVAILABLE,
+    }
+}
+
 const APPROVAL_LIMIT: usize = 4096;
 const SUMS_LIMIT: usize = 64 * 1024;
 
@@ -85,13 +100,6 @@ fn read(path: &Path, limit: usize) -> Result<(Vec<u8>, FileStamp)> {
     fs_util::read_stamped_file_bounded(path, limit)?.ok_or(InstallError::Untrusted)
 }
 
-fn current_root<'a>(profile: &'a Profile, scope: Scope, cancel: &CancelToken) -> Result<&'a Path> {
-    if cancel.is_cancelled() || (profile.id(), profile.session_id()) != scope {
-        return Err(InstallError::Stale);
-    }
-    Ok(profile.root()?)
-}
-
 pub(super) struct Source {
     fixture: PathBuf,
     scope: Scope,
@@ -112,30 +120,11 @@ impl Source {
         let fixture = root.parent().ok_or(InstallError::UnsafePath)?.to_owned();
         checked_directory(&fixture.join("trust"))?;
         checked_directory(&fixture.join("release"))?;
-        let path = root.join("plugins");
-        if existing
-            .as_ref()
-            .is_some_and(|store| !store.belongs_to(&path))
-        {
-            return Err(InstallError::Stale);
-        }
-        let directory = &mut fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
-        }
-        match directory.create(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
-        }
-        let fresh = InstallStore::open(&path, ProfileMode::Normal)?;
-        current_root(profile, scope, cancel)?;
+        let store = open_store(profile, scope, existing, cancel)?;
         Ok(Self {
             fixture,
             scope,
-            store: existing.unwrap_or(fresh),
+            store,
             trust,
         })
     }

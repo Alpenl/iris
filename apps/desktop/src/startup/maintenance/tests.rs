@@ -1,0 +1,246 @@
+use super::*;
+use iris_base::fs_util::FileStamp;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const BODY: &str = "# 合成笔记\r\n不显示于维护输出\r\n";
+
+fn initialize(parent: &Path) -> PathBuf {
+    let profile = Profile::create(parent, ProfileMode::Normal, false).unwrap();
+    Database::open(&profile).unwrap();
+    profile.root().unwrap().to_owned()
+}
+
+fn legacy(parent: &Path) -> PathBuf {
+    let source = parent.join("legacy");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    for file in [
+        ".iris-instance.lock",
+        ".iris-profile-restore.lock",
+        "notes/notes.lock",
+    ] {
+        fs::write(source.join(file), []).unwrap();
+    }
+    fs::write(source.join("notes/notes.md"), BODY).unwrap();
+    fs::write(
+        source.join("settings.conf"),
+        "seek_step=2.5\ntelemetry_enabled=true\n",
+    )
+    .unwrap();
+    source
+}
+
+fn operation(
+    parent: &Path,
+    flag: &str,
+    directory: &Path,
+    answer: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<Option<String>> {
+    let mut args = vec![
+        "--profile-dir".into(),
+        parent.into(),
+        flag.into(),
+        directory.into(),
+    ];
+    if flag == "--import-note" {
+        args.push("notes".into());
+    }
+    session(command::parse(&args).unwrap().unwrap(), answer)
+}
+
+fn approve(details: &str, code: &str) -> Result<bool> {
+    assert!(!details.contains("合成笔记"));
+    assert_eq!(code.len(), 64);
+    command::confirmed(format!("confirm {code}\n").as_bytes(), code)
+}
+
+fn unexpected(_: &str, _: &str) -> Result<bool> {
+    panic!("an unsafe request reached confirmation")
+}
+
+#[test]
+fn no_implicit_profile_and_no_replaying_a_previous_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let out = parent.join("archive");
+    fs::create_dir(&out).unwrap();
+    assert!(operation(&parent, "--backup-profile", &out, unexpected).is_err());
+    assert!(!parent.join("iris-next").exists());
+    let root = initialize(&parent);
+    let db = root.join("library.sqlite3");
+    let original = FileStamp::read(&db).unwrap().unwrap();
+    let mut prior = String::new();
+    let cancelled = operation(&parent, "--backup-profile", &out, |details, code| {
+        assert!(details.contains("notes=0 drafts=0"));
+        assert!(details.contains(&format!("source_bytes={} files=0", original.len())));
+        prior = code.to_owned();
+        assert_eq!(
+            operation(&parent, "--backup-profile", &out, unexpected),
+            Err(BUSY)
+        );
+        command::confirmed(&b"cancel\n"[..], code)
+    });
+    assert_eq!(cancelled, Ok(None));
+    let replay = operation(&parent, "--backup-profile", &out, |_, code| {
+        assert_ne!(code, prior);
+        command::confirmed(format!("confirm {prior}\n").as_bytes(), code)
+    });
+    assert!(replay.unwrap_err().contains("confirmation"));
+    assert!(operation(&parent, "--backup-profile", &root, unexpected).is_err());
+    assert!(operation(&parent, "--backup-profile", &parent, unexpected).is_err());
+    assert_eq!(FileStamp::read(&db).unwrap(), Some(original));
+    assert!(!root.join("works").exists());
+    assert_eq!(out.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn stale_and_conflicting_preferences_leave_both_sides_intact() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = initialize(&parent);
+    let old = legacy(&parent);
+    let input = old.join("settings.conf");
+    let target = root.join("settings.toml");
+    let stale = operation(&parent, "--import-preferences", &old, |details, code| {
+        assert!(details.contains("status=ready"));
+        assert!(details.contains("omitted=1"));
+        assert!(!details.contains("telemetry"));
+        let saved = parent.join("original");
+        fs::rename(&input, &saved).unwrap();
+        fs::copy(saved, &input).unwrap();
+        approve(details, code)
+    });
+    assert_eq!(stale, Err(CHANGED));
+    assert!(!target.exists());
+    let stamp = FileStamp::read(&input).unwrap();
+    let preferences = || {
+        operation(&parent, "--import-preferences", &old, approve)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(preferences(), "outcome=imported");
+    let written = FileStamp::read(&target).unwrap().unwrap();
+    assert_eq!(preferences(), "outcome=already-matches");
+    assert_eq!(FileStamp::read(&input).unwrap(), stamp);
+    assert!(!fs::read_to_string(&target).unwrap().contains("telemetry"));
+    fs::write(&input, "seek_step=9\n").unwrap();
+    assert_eq!(
+        operation(&parent, "--import-preferences", &old, unexpected),
+        Err(CONFLICT)
+    );
+    assert_eq!(FileStamp::read(&target).unwrap(), Some(written));
+    assert_eq!(fs::read_to_string(input).unwrap(), "seek_step=9\n");
+}
+
+#[test]
+fn notes_survive_broken_legacy_settings_then_repair_and_absent_only_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = initialize(&parent);
+    let old = legacy(&parent);
+    let input = old.join("notes/notes.md");
+    let original = FileStamp::read(&input).unwrap().unwrap();
+    fs::write(old.join("settings.conf"), b"seek_step=?\n").unwrap();
+    assert!(operation(&parent, "--import-preferences", &old, unexpected).is_err());
+    let notes = || {
+        operation(&parent, "--import-note", &old, approve)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(notes(), "outcome=imported");
+    assert_eq!(notes(), "outcome=already-matches");
+    assert!(!root.join("settings.toml").exists());
+    let out = parent.join("archive");
+    fs::create_dir(&out).unwrap();
+    let works = root.join("works");
+    let text = works.read_dir().unwrap().next().unwrap().unwrap().path();
+    let displaced = parent.join("held.md");
+    let replaced = operation(&parent, "--backup-profile", &out, |details, code| {
+        assert!(details.contains("notes=1 drafts=0"));
+        fs::rename(&text, &displaced).unwrap();
+        fs::copy(&displaced, &text).unwrap();
+        approve(details, code)
+    });
+    assert_eq!(replaced, Err(CHANGED));
+    assert_eq!(out.read_dir().unwrap().count(), 0);
+    #[cfg(unix)]
+    {
+        let leftovers = out.join("works");
+        fs::create_dir(&leftovers).unwrap();
+        let stale = operation(&parent, "--backup-profile", &out, |details, code| {
+            fs::rename(&leftovers, parent.join("displaced-empty")).unwrap();
+            fs::create_dir(&leftovers).unwrap();
+            approve(details, code)
+        });
+        assert_eq!(stale, Err(CHANGED));
+        assert_eq!(leftovers.read_dir().unwrap().count(), 0);
+    }
+    let completed = operation(&parent, "--backup-profile", &out, approve)
+        .unwrap()
+        .unwrap();
+    assert!(completed.contains("notes=1 drafts=0 missing_frames=0"));
+    assert_eq!(
+        operation(&parent, "--backup-profile", &out, unexpected),
+        Err(CONFLICT)
+    );
+    assert_eq!(
+        operation(&parent, "--restore-profile", &out, unexpected),
+        Err(CONFLICT)
+    );
+    fs::rename(&text, parent.join("missing.md")).unwrap();
+    let repaired = operation(&parent, "--repair-profile", &out, approve)
+        .unwrap()
+        .unwrap();
+    assert!(repaired.contains("to_copy=1"));
+    assert_eq!(fs::read_to_string(&text).unwrap(), BODY);
+    let database = root.join("library.sqlite3");
+    fs::rename(&database, parent.join("held.sqlite3")).unwrap();
+    fs::rename(&works, parent.join("held-works")).unwrap();
+    let cancel = operation(&parent, "--restore-profile", &out, |_, code| {
+        command::confirmed(&b""[..], code)
+    });
+    assert_eq!(cancel, Ok(None));
+    assert!(!database.exists() && !works.exists());
+    let restored = operation(&parent, "--restore-profile", &out, approve)
+        .unwrap()
+        .unwrap();
+    assert!(restored.contains("to_copy=1"));
+    assert_eq!(FileStamp::read(&input).unwrap(), Some(original));
+    assert_eq!(fs::read_to_string(&input).unwrap(), BODY);
+    assert_eq!(fs::read_to_string(&text).unwrap(), BODY);
+    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let db = Database::open_read_only(&profile).unwrap();
+    assert_eq!(db.search_notes("合成笔记").unwrap().matches.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_reviewed_destination_or_linking_its_parent_cannot_redirect_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    initialize(&parent);
+    let out = parent.join("chosen").join("archive");
+    fs::create_dir_all(&out).unwrap();
+    let saved = parent.join("moved");
+    let stale = operation(&parent, "--backup-profile", &out, |details, code| {
+        fs::rename(&out, &saved).unwrap();
+        fs::create_dir(&out).unwrap();
+        approve(details, code)
+    });
+    assert_eq!(stale, Err(CHANGED));
+    let link = parent.join("alias");
+    std::os::unix::fs::symlink(out.parent().unwrap(), &link).unwrap();
+    assert!(
+        operation(
+            &parent,
+            "--backup-profile",
+            &link.join("archive"),
+            unexpected
+        )
+        .is_err()
+    );
+    assert_eq!(out.read_dir().unwrap().count(), 0);
+    assert_eq!(saved.read_dir().unwrap().count(), 0);
+}

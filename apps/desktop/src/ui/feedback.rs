@@ -2,6 +2,7 @@
 //! a text draft or export a snapshot. Connectivity is never observed here.
 mod export;
 mod flow;
+mod help;
 mod jobs;
 mod picture;
 mod pixels;
@@ -29,8 +30,9 @@ pub(super) fn diagnostics(mode: Mode) -> Diagnostics {
     Diagnostics::new(match mode {
         Mode::Normal => Scope::Normal,
         Mode::Safe => Scope::Safe,
+        Mode::Private => Scope::Private,
         #[cfg(feature = "devtools")]
-        Mode::Private | Mode::Probe => Scope::Private,
+        Mode::Probe => Scope::Private,
     })
 }
 

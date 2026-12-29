@@ -20,6 +20,7 @@ from run_evidence import parse_evidence_json
 def replay(snapshots):
     """Keep the first source even across delisting, a missing page or a rename."""
     sources = {}
+    spellings = {}
     missing = set()
     reported = set()
     changes = []
@@ -29,13 +30,19 @@ def replay(snapshots):
         old = parse_evidence_json(raw)
         # Historical public snapshots also used schema 1.
         entries = community.directory_entries(old, schemas=(1, 2))
-        current = dict(community.source(entry) for entry in entries)
-        for pid, repo in current.items():
+        current = set()
+        for entry in entries:
+            claim, repo = community.source(entry)
+            pid = spellings.setdefault(claim.lower(), claim)
+            current.add(pid)
+            if pid != claim and (pid, claim) not in reported:
+                reported.add((pid, claim))
+                changes.append({"release": release, "id": pid, "reason": "id_changed", "claimed": claim})
             first = sources.setdefault(pid, {"release": release, "repository": repo})
             if first["repository"].lower() != repo.lower() and (pid, repo.lower()) not in reported:
                 reported.add((pid, repo.lower()))
                 changes.append({"release": release, "id": pid, "reason": "source_changed", "repository": repo})
-        absent = sources.keys() - current.keys()
+        absent = sources.keys() - current
         for pid in sorted(absent - missing):
             changes.append({"release": release, "id": pid, "reason": "not_listed"})
         missing = absent

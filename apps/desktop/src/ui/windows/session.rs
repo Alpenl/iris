@@ -15,7 +15,6 @@ use iris_data::{
 struct Settings {
     layout: Option<LayoutState>,
     preferences: Option<Preferences>,
-    #[cfg(any(test, feature = "devtools"))]
     base: Option<iris_data::config::Revision>,
 }
 
@@ -30,7 +29,6 @@ fn prepare<'p>(
     };
     let mut state = Settings {
         preferences: Some(config.preferences().clone()),
-        #[cfg(any(test, feature = "devtools"))]
         base: Some(config.revision()),
         ..Settings::default()
     };
@@ -164,10 +162,18 @@ impl Session {
         &self.scope
     }
 
-    #[cfg(any(test, feature = "devtools"))]
     pub(super) fn preferences(&self) -> Option<(iris_data::config::Revision, Preferences)> {
         self.settings.layout.as_ref()?;
         Some((self.settings.base?, self.settings.preferences.clone()?))
+    }
+
+    /// The persistent settings UI exists only for an explicitly reopened
+    /// ordinary profile. The diagnostic fixture has its own command path.
+    pub(super) fn editable_revision(&self) -> Option<iris_data::config::Revision> {
+        if self.scope.persistent.as_ref()?.action != ProfileAction::Window {
+            return None;
+        }
+        Some(self.preferences()?.0)
     }
 
     pub(super) fn client(&self) -> Option<ProfileClient> {
@@ -239,6 +245,7 @@ mod tests {
         assert_eq!(parent.read_dir().unwrap().count(), 0);
         let init = open(Some("--init-profile")).unwrap();
         assert!(init.maintenance());
+        assert!(init.editable_revision().is_none());
         let id = init.client().unwrap().profile_id();
         let temporary = init.scope.temporary_root();
         init.finish_maintenance().unwrap();
@@ -250,6 +257,7 @@ mod tests {
         assert_eq!(client.profile_id(), id);
         assert!(first.resume_playback());
         let (base, _) = first.preferences().unwrap();
+        assert_eq!(first.editable_revision(), Some(base));
         let edit = client
             .edit_preferences(base, vec![ResumePlayback(false)])
             .unwrap();
@@ -277,6 +285,7 @@ mod tests {
         first.finish().unwrap();
         let verify = open(Some("--verify-profile")).unwrap();
         assert!(!verify.resume_playback());
+        assert!(verify.editable_revision().is_none());
         let (base, _) = verify.preferences().unwrap();
         let denied = verify
             .client()
@@ -324,6 +333,7 @@ mod tests {
         let scope = Scope::acquire(Mode::Normal).unwrap();
         let root = scope.profile_parent().unwrap();
         let mut session = block_on(Session::activate(scope)).unwrap();
+        assert!(session.editable_revision().is_none());
         let client = session.client().unwrap();
         let second = session.client().unwrap();
         assert_eq!(client.session_id(), second.session_id());
@@ -345,7 +355,6 @@ mod tests {
     fn limited_modes_never_activate_normal_services() {
         for mode in [
             Mode::Safe,
-            #[cfg(feature = "devtools")]
             Mode::Private,
             #[cfg(feature = "devtools")]
             Mode::Probe,
@@ -355,6 +364,7 @@ mod tests {
             assert!(scope.profile_parent().is_none());
             let mut session = block_on(Session::activate(scope)).unwrap();
             assert!(session.client().is_none());
+            assert!(session.editable_revision().is_none());
             assert!(!session.resume_playback());
             assert!(session.take_layout().is_none());
             assert_eq!(path.read_dir().unwrap().count(), 1);

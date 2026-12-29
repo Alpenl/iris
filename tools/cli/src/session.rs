@@ -16,6 +16,7 @@ pub struct Options {
     pub deadline: Deadline,
     pub plain: bool,
     pub expected_position: Option<f64>,
+    pub sha256: Option<String>,
 }
 
 fn local_path(arg: OsString) -> Option<PathBuf> {
@@ -73,6 +74,7 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
         reference,
         plain,
         expected_position: None,
+        sha256: None,
         deadline: Deadline { until, stop_file },
     })
 }
@@ -85,16 +87,22 @@ pub fn parse_scenario(args: &[OsString]) -> Option<Options> {
         return None;
     }
     let value = position.to_str()?.parse::<f64>().ok()?;
+    let (sha256, rest) = match rest {
+        [flag, hash, args @ ..] if flag == "--sha256" => (Some(input::digest_arg(hash)?), args),
+        _ => (None, rest),
+    };
     let mut options = parse(rest.to_vec())?;
     if !value.is_finite()
         || value < 0.0
         || options.plain
         || options.deadline.until.is_some()
         || options.deno.is_some()
+        || input::is_archive(&options.path) != sha256.is_some()
     {
         return None;
     }
     options.expected_position = Some(value);
+    options.sha256 = sha256;
     Some(options)
 }
 
@@ -234,6 +242,25 @@ mod tests {
         assert!(options.deadline.until.is_some());
         assert!(parse(&["p"]).unwrap().deadline.until.is_none());
     }
+    #[test]
+    fn archive_scenarios_require_a_digest_selected_outside_the_package() {
+        let parse =
+            |args: &[&str]| parse_scenario(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        let hash = "ab".repeat(32);
+        let options = parse(&[
+            "--expect-position",
+            "5",
+            "--sha256",
+            &hash,
+            "sample.irisplugin",
+        ])
+        .unwrap();
+        assert_eq!(options.sha256.as_ref(), Some(&hash));
+        assert!(parse(&["--expect-position", "5", "sample.irisplugin"]).is_none());
+        assert!(parse(&["--expect-position", "5", "--sha256", &hash, "sample"]).is_none());
+        assert!(parse(&["--expect-position", "5", "sample"]).is_some());
+    }
+
     #[test]
     fn a_seek_scenario_is_finite_and_never_enables_tools_or_watching() {
         let scenario =

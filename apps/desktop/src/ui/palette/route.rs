@@ -17,6 +17,7 @@ pub(super) enum Operation {
     ToggleLoop,
     Choose { folder: bool },
     Window,
+    PrivateWindow,
     Fullscreen,
     Palette,
     Settings,
@@ -57,6 +58,7 @@ impl Target {
                 folder: cmd == OpenFolder,
             },
             NewWindow => Operation::Window,
+            TogglePrivacyMode => Operation::PrivateWindow,
             ToggleFullscreen => Operation::Fullscreen,
             OpenPalette => Operation::Palette,
             OpenSettings => Operation::Settings,
@@ -143,6 +145,11 @@ mod tests {
         assert!(!target.current(owner, Content::Audio));
         assert!(target.current(owner, Content::Video));
         assert!(!target.current(None, Content::Video));
+        assert!(
+            target
+                .plan(Command::TogglePrivacyMode, &player, 5)
+                .is_none()
+        );
     }
 
     #[test]
@@ -156,6 +163,10 @@ mod tests {
         for cmd in [OpenSettings, OpenPalette, OpenFolder, OpenFile, NewWindow] {
             assert!(idle.plan(cmd, &player, 5).is_some());
         }
+        assert!(matches!(
+            idle.plan(TogglePrivacyMode, &player, 5),
+            Some(Operation::PrivateWindow)
+        ));
         for cmd in [
             SeekBack,
             JumpToTime,

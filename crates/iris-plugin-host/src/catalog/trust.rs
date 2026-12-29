@@ -3,17 +3,21 @@
 //! No update signing key, package-provided key or writable index is trusted.
 use super::{Revocations, release};
 use crate::{
-    install::{InstallError, InstalledPackage, ReleaseVerifier, VerifiedRelease, VerifiedSource},
+    install::{
+        InstallError, InstallReview, InstalledPackage, ReleaseVerifier, VerifiedRelease,
+        VerifiedSource, read_local,
+    },
     manifest::{ManifestIndex, Registration},
     session::Session,
 };
-use iris_base::text::hex_encode;
+use iris_base::{fs_util::FileStamp, text::hex_encode};
 use ring::{
     digest::{SHA256, digest},
     signature::{ED25519, UnparsedPublicKey},
 };
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
     time::SystemTime,
 };
@@ -41,10 +45,34 @@ struct Record {
     allow_rollback: bool,
 }
 
+impl Record {
+    fn verify_signature(
+        &self,
+        key: &[u8; 32],
+        sums: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InstallError> {
+        if sums.len() > release::SUMS_LIMIT || signature.len() != 64 {
+            return Err(InstallError::Untrusted);
+        }
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(sums, signature)
+            .map_err(|_| InstallError::Untrusted)?;
+        let asset = release::asset(&self.release.plugin_id, sums).ok_or(InstallError::Untrusted)?;
+        if asset.version.to_string() != self.release.version || asset.sha256 != self.release.sha256
+        {
+            return Err(InstallError::Untrusted);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Records {
     approvals: BTreeMap<String, BTreeMap<String, Record>>,
     revoked: Revocations,
+    revocations_path: Option<PathBuf>,
+    revocations_unavailable: bool,
 }
 
 impl Records {
@@ -56,6 +84,9 @@ impl Records {
             || self.revoked.source_blocked(&release.source)
         {
             return Err(InstallError::Revoked);
+        }
+        if self.revocations_unavailable {
+            return Err(InstallError::Untrusted);
         }
         let now = SystemTime::now();
         if now < record.approved_at || now >= release.valid_until {
@@ -94,20 +125,41 @@ impl LocalTrust {
         sums: &[u8],
         signature: &[u8],
     ) -> Result<(), InstallError> {
+        let key = scope.public_key;
+        let record = self.pending(scope)?;
+        record.verify_signature(&key, sums, signature)?;
+        self.publish(record)
+    }
+
+    /// Authenticate only the author's two fixed files. The application supplies
+    /// the independent decision for this profile. No key, policy or approval
+    /// file from the release directory can establish trust. The selected archive
+    /// still needs its own InstallStore review and confirmation.
+    pub fn approve_local(
+        &self,
+        scope: LocalApproval,
+        directory: &Path,
+    ) -> Result<(), InstallError> {
+        let key = scope.public_key;
+        let record = self.pending(scope)?;
+        let sums_path = directory.join("SHA256SUMS");
+        let signature_path = directory.join("SHA256SUMS.sig");
+        let (sums, sums_stamp) = read_local(&sums_path, release::SUMS_LIMIT)?;
+        let (signature, signature_stamp) = read_local(&signature_path, 64)?;
+        record.verify_signature(&key, &sums, &signature)?;
+        FileStamp::verify(&sums_path, Some(&sums_stamp)).map_err(|_| InstallError::Stale)?;
+        FileStamp::verify(&signature_path, Some(&signature_stamp))
+            .map_err(|_| InstallError::Stale)?;
+        self.publish(record)
+    }
+
+    fn pending(&self, scope: LocalApproval) -> Result<Record, InstallError> {
         if !iris_api::is_valid_id(&scope.plugin_id)
             || iris_api::is_reserved_official_id(&scope.plugin_id)
             || !release::repository(&scope.repository)
             || scope.host_version != env!("CARGO_PKG_VERSION")
-            || sums.len() > release::SUMS_LIMIT
-            || signature.len() != 64
+            || release::version(&scope.version).is_none()
         {
-            return Err(InstallError::Untrusted);
-        }
-        UnparsedPublicKey::new(&ED25519, scope.public_key)
-            .verify(sums, signature)
-            .map_err(|_| InstallError::Untrusted)?;
-        let asset = release::asset(&scope.plugin_id, sums).ok_or(InstallError::Untrusted)?;
-        if asset.version.to_string() != scope.version || asset.sha256 != scope.sha256 {
             return Err(InstallError::Untrusted);
         }
         let source = VerifiedSource {
@@ -126,6 +178,14 @@ impl LocalTrust {
             approved_at: scope.approved_at,
             allow_rollback: scope.allow_rollback,
         };
+        self.0
+            .read()
+            .map_err(|_| InstallError::Untrusted)?
+            .check(&record)?;
+        Ok(record)
+    }
+
+    fn publish(&self, record: Record) -> Result<(), InstallError> {
         let mut state = self.0.write().map_err(|_| InstallError::Untrusted)?;
         state.check(&record)?;
         let release = &record.release;
@@ -160,6 +220,24 @@ impl LocalTrust {
         Ok(state.lookup(id, version)?.approved_at)
     }
 
+    /// The displayed decision and deadline must belong to the reviewed bytes
+    /// and publisher. Resolve both under one lock and recheck on confirmation.
+    pub fn review_window(
+        &self,
+        review: &InstallReview,
+    ) -> Result<(SystemTime, SystemTime), InstallError> {
+        let state = self.0.read().map_err(|_| InstallError::Untrusted)?;
+        let manifest = review.manifest();
+        let record = state.lookup(&manifest.id, &manifest.version)?;
+        if &record.release.source != review.source() {
+            return Err(InstallError::SourceChanged);
+        }
+        if record.release.sha256 != review.sha256() {
+            return Err(InstallError::Untrusted);
+        }
+        Ok((record.approved_at, record.release.valid_until))
+    }
+
     pub fn revoke_version(&self, id: &str, version: &str) {
         self.0
             .write()
@@ -191,10 +269,9 @@ impl LocalTrust {
     ) -> bool {
         // Worker cancellation can synchronously invoke callbacks. Do not
         // keep a trust lock across code that may report further revocations.
-        let blocked = self
-            .0
-            .read()
-            .map_or(true, |records| records.revoked.blocks(package));
+        let blocked = self.0.read().map_or(true, |records| {
+            records.revocations_unavailable || records.revoked.blocks(package)
+        });
         blocked && Revocations::retire(package, owner, index, sessions)
     }
 }
@@ -216,3 +293,5 @@ impl ReleaseVerifier for LocalTrust {
 
 #[cfg(test)]
 mod tests;
+
+mod persistence;

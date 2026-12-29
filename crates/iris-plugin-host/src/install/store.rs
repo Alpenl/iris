@@ -30,17 +30,28 @@ struct Selection {
     previous: Option<String>,
     versions: BTreeMap<String, [u8; 32]>,
     pinned: bool,
+    // A removed selection retains source continuity, immutable version
+    // digests and pin policy, but cannot be loaded or rolled back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
 }
 
 impl Selection {
     fn check_update(&self, package: &Package, rollback: bool) -> Result<(), InstallError> {
-        if self.pinned {
-            return Err(InstallError::Pinned);
-        }
         if self.id != package.manifest.id || self.source != package.source {
             return Err(InstallError::SourceChanged);
         }
         let version = &package.manifest.version;
+        if self.removed && !rollback && &self.current == version {
+            return if self.versions.get(version) == Some(&package.sha256) {
+                Ok(())
+            } else {
+                Err(InstallError::Conflict)
+            };
+        }
+        if self.pinned {
+            return Err(InstallError::Pinned);
+        }
         if &self.current == version
             || self
                 .versions
@@ -50,7 +61,7 @@ impl Selection {
             return Err(InstallError::Conflict);
         }
         if rollback {
-            if self.previous.as_ref() != Some(version) {
+            if self.removed || self.previous.as_ref() != Some(version) {
                 return Err(InstallError::NoRollback);
             }
         } else if parse_semver(version)
@@ -70,10 +81,13 @@ impl Selection {
     ) -> Result<Self, InstallError> {
         let mut state = if let Some(mut state) = existing {
             state.check_update(package, rollback)?;
-            state.previous = Some(std::mem::replace(
-                &mut state.current,
-                package.manifest.version.clone(),
-            ));
+            if state.current != package.manifest.version {
+                state.previous = Some(std::mem::replace(
+                    &mut state.current,
+                    package.manifest.version.clone(),
+                ));
+            }
+            state.removed = false;
             state
         } else {
             Self {
@@ -82,6 +96,7 @@ impl Selection {
                 current: package.manifest.version.clone(),
                 previous: None,
                 pinned: false,
+                removed: false,
                 versions: BTreeMap::new(),
             }
         };
@@ -129,6 +144,11 @@ impl InstallStore {
         }
         check_directory(&self.root)?;
         Ok(self.root.join(format!("{}.json", id.to_ascii_lowercase())))
+    }
+
+    pub(crate) fn revocations_path(&self) -> Result<PathBuf, InstallError> {
+        check_directory(&self.root)?;
+        Ok(self.root.join(".revocations"))
     }
 
     fn read_selection(&self, id: &str) -> Result<Option<(Selection, FileStamp)>, InstallError> {
@@ -203,6 +223,7 @@ impl InstallStore {
     pub fn selected(&self, id: &str) -> Result<Option<SelectedRelease>, InstallError> {
         Ok(self
             .read_selection(id)?
+            .filter(|(state, _)| !state.removed)
             .map(|(state, stamp)| self.snapshot(state, stamp)))
     }
 
@@ -224,18 +245,23 @@ impl InstallStore {
         const MAX_RECORDS: usize = 1024;
         check_directory(&self.root)?;
         let mut selected = BTreeMap::new();
+        let mut records = 0;
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
             let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
                 continue;
             };
-            if selected.len() >= MAX_RECORDS {
+            records += 1;
+            if records > MAX_RECORDS {
                 return Err(InstallError::Limit);
             }
             if !is_valid_id(key) || key.bytes().any(|b| b.is_ascii_uppercase()) {
                 return Err(InstallError::CorruptRecord);
             }
             let (state, stamp) = self.read_record(key)?.ok_or(InstallError::Stale)?;
+            if state.removed {
+                continue;
+            }
             if selected
                 .insert(key.to_owned(), self.snapshot(state, stamp))
                 .is_some()
@@ -255,6 +281,9 @@ impl InstallStore {
         let Some((state, stamp)) = self.read_selection(id)? else {
             return Ok(None);
         };
+        if state.removed {
+            return Ok(None);
+        }
         let (package, _, _) = self.load(&state, &state.current, trust)?;
         FileStamp::verify(&self.selection_path(id)?, Some(&stamp))?;
         Ok(Some(InstalledPackage {
@@ -292,7 +321,7 @@ impl InstallStore {
             input: path.to_owned(),
             owner: self.owner.clone(),
             record_stamp: state.as_ref().map(|(_, stamp)| *stamp),
-            prior_version: state.map(|(state, _)| state.current),
+            prior_version: state.and_then(|(state, _)| (!state.removed).then_some(state.current)),
             rollback: false,
         })
     }
@@ -305,6 +334,9 @@ impl InstallStore {
         trust: &impl ReleaseVerifier,
     ) -> Result<InstallReview, InstallError> {
         let (state, stamp) = self.read_selection(id)?.ok_or(InstallError::NoRollback)?;
+        if state.removed {
+            return Err(InstallError::NoRollback);
+        }
         if state.pinned {
             return Err(InstallError::Pinned);
         }
@@ -358,6 +390,32 @@ impl InstallStore {
         })
     }
 
+    /// Retire the displayed selection, even if trust has expired or the archive
+    /// was revoked. The profile owner must also cancel the old registration and
+    /// its grants. No archive or independent user work is opened or deleted.
+    pub fn uninstall(&self, selected: &SelectedRelease) -> Result<(), InstallError> {
+        if !self.owns_selection(selected) {
+            return Err(InstallError::Stale);
+        }
+        let path = self.selection_path(selected.id())?;
+        let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
+        let (mut state, stamp) = self
+            .read_selection(selected.id())?
+            .ok_or(InstallError::Stale)?;
+        if state.removed
+            || stamp != selected.record_stamp
+            || state.current != selected.version
+            || state.source != selected.source
+            || state.versions[&state.current] != selected.sha256
+            || state.pinned != selected.pinned
+        {
+            return Err(InstallError::Stale);
+        }
+        state.removed = true;
+        publish(&path, &state, Some(&stamp), || Ok(()))?;
+        Ok(())
+    }
+
     /// Pin changes are scoped to the exact installed version displayed to the user.
     pub fn set_pinned(&self, package: &InstalledPackage, pinned: bool) -> Result<(), InstallError> {
         self.change_pin(
@@ -394,7 +452,7 @@ impl InstallStore {
         let path = self.selection_path(id)?;
         let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
         let (mut state, stamp) = self.read_selection(id)?.ok_or(InstallError::Stale)?;
-        if stamp != revision {
+        if state.removed || stamp != revision {
             return Err(InstallError::Stale);
         }
         if state.pinned != pinned {

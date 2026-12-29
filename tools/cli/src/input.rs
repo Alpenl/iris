@@ -11,6 +11,7 @@ use std::{
 pub(crate) enum Mode {
     Check,
     Lint,
+    Pack,
     Reference,
     Create(Template),
     Format { write: bool },
@@ -30,6 +31,18 @@ pub(crate) struct Request {
     pub mode: Mode,
     pub path: PathBuf,
     pub deno: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub sha256: Option<String>,
+}
+
+pub(crate) fn digest_arg(value: &OsStr) -> Option<String> {
+    let value = value.to_str()?;
+    (value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+pub(crate) fn is_archive(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "irisplugin")
 }
 
 pub(crate) fn local(name: &OsStr) -> bool {
@@ -50,6 +63,8 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
             mode: Mode::Reference,
             path: path.into(),
             deno: None,
+            output: None,
+            sha256: None,
         });
     }
     let mut args = args.into_iter();
@@ -58,6 +73,8 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     let mut deno = None;
     let mut template = None;
     let mut write = None;
+    let mut output = None;
+    let mut sha256 = None;
     let path = loop {
         let arg = args.next()?;
         match arg.to_str() {
@@ -72,7 +89,17 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
                     _ => return None,
                 });
             }
-            Some("--deno") if cmd != "create" && deno.is_none() => {
+            Some("--out") if cmd == "pack" && output.is_none() => {
+                let folder = args.next()?;
+                if !local(&folder) || folder.to_string_lossy().starts_with('-') {
+                    return None;
+                }
+                output = Some(PathBuf::from(folder));
+            }
+            Some("--sha256") if cmd == "check" && sha256.is_none() => {
+                sha256 = Some(digest_arg(&args.next()?)?);
+            }
+            Some("--deno") if matches!(cmd, "check" | "lint" | "fmt") && deno.is_none() => {
                 let executable = args.next()?;
                 if !local(&executable) || !Path::new(&executable).is_absolute() {
                     return None;
@@ -89,9 +116,14 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
     if args.next().is_some() || !local(&path) {
         return None;
     }
+    let archive = is_archive(Path::new(&path));
+    if (sha256.is_some() && !archive) || (archive && cmd == "check" && deno.is_some()) {
+        return None;
+    }
     let mode = match cmd {
         "check" => Mode::Check,
         "lint" => Mode::Lint,
+        "pack" if output.is_some() => Mode::Pack,
         "create" => Mode::Create(template.unwrap_or(Template::Ts)),
         "fmt" => Mode::Format {
             write: write.unwrap_or(false),
@@ -102,6 +134,8 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
         mode,
         path: path.into(),
         deno,
+        output,
+        sha256,
     })
 }
 

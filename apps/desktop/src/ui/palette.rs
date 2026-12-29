@@ -2,6 +2,7 @@
 //! Search results never carry executable callbacks or saved player state.
 mod bindings;
 mod catalog;
+mod decode;
 mod dispatch;
 mod files;
 mod navigation;
@@ -33,6 +34,7 @@ pub(super) struct Palette {
     rows: Vec<Row>,
     scroll: ScrollHandle,
     back: FocusHandle,
+    decode_resume: Option<FocusHandle>,
     prompt: Option<Prompt>,
     status: Option<&'static str>,
 }
@@ -175,17 +177,21 @@ impl Desktop {
             rows,
             scroll,
             back: cx.focus_handle(),
+            decode_resume: None,
             prompt: None,
             status: None,
         });
         cx.notify();
     }
 
-    fn palette_menu(&self) -> Menu {
+    fn palette_menu(&self, cx: &Context<Self>) -> Menu {
         Menu {
             appearance: self.appearance,
+            playback: self.playback_choices(cx),
             normal: self.mode == crate::startup::Mode::Normal,
             profile: self.profile.is_some(),
+            local_recording: super::account::local_status(self.mode, &self.diagnostics)
+                .map(|local| local.recording),
         }
     }
 
@@ -200,7 +206,7 @@ impl Desktop {
             return Vec::new();
         }
         results(
-            self.palette_menu(),
+            self.palette_menu(cx),
             page,
             target.content,
             &self.keymap,
@@ -355,12 +361,17 @@ impl Desktop {
         }
         let owner = panel.nav.target.owner;
         let item = row.result.item;
-        if !self.verify_palette(window, cx) || !self.palette_menu().permits(item) {
+        if !self.verify_palette(window, cx) || !self.palette_menu(cx).permits(item) {
             return;
         }
         match item {
             Item::Page(page) => self.palette_page(page, window, cx),
             Item::Adjust(change) => self.apply_appearance(change, window, cx),
+            Item::Decode(choice) => self.select_decode(choice, window, cx),
+            Item::Playback(edit) => {
+                self.dismiss_palette(window, cx);
+                self.save_playback_choice(edit, window, cx);
+            }
             Item::Sources => {
                 self.dismiss_palette(window, cx);
                 self.begin_sources(window, cx);
@@ -393,6 +404,15 @@ impl Desktop {
                 self.dismiss_palette(window, cx);
                 self.show_speed(owner, window, cx);
             }
+            Item::LocalRecording(enabled) => {
+                let Some(panel) = self.palette.take() else {
+                    return;
+                };
+                let mut location = panel.location(window);
+                self.diagnostics.set_local_recording(enabled);
+                location.focused = Some(Item::LocalRecording(!enabled));
+                self.mount_palette(panel.nav, location, window, cx);
+            }
             Item::Feedback => {
                 self.dismiss_palette(window, cx);
                 self.begin_feedback(window, cx);
@@ -423,7 +443,7 @@ impl Desktop {
             self.cancel_preview(cx);
             self.restore_workspace(window, cx);
         }
-        let menu = self.palette_menu();
+        let menu = self.palette_menu(cx);
         let Some(panel) = self
             .palette
             .as_mut()
@@ -515,13 +535,13 @@ impl Desktop {
             "enter" if search.is_focused(window) => {
                 if !event.is_held
                     && !mods.shift
-                    && let Some(first) = panel.rows.first()
+                    && let Some(first) = self.first_row(panel).and_then(|i| panel.rows.get(i))
                 {
                     self.activate_row(&first.focus.clone(), window, cx);
                 }
             }
             _ => {
-                let Some(next) = navigate(at, panel.rows.len(), &key.key, mods.shift) else {
+                let Some(next) = self.palette_move(panel, at, &key.key, mods.shift) else {
                     return;
                 };
                 let focus = match next {

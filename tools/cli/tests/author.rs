@@ -40,6 +40,148 @@ impl Drop for Project {
 }
 
 #[test]
+fn offline_pack_is_reproducible_and_scenarios_follow_the_selected_archive() {
+    let project = Project::new();
+    project.run(&["create", "--template", "config", "review"], 0);
+    let source = project.0.join("review/plugin.json");
+    let raw = fs::read(&source).unwrap();
+    fs::write(project.0.join("review/unrelated.txt"), b"private").unwrap();
+    let first = project.run(&["pack", "--out", "out", "review"], 0);
+    assert_eq!(first["verification"], "UNVERIFIED");
+    assert_eq!(first["publishable"], false);
+    assert_eq!(first["signed"], false);
+    assert_eq!(first["runtime_executed"], false);
+    assert_eq!(first["entries"], 1);
+    assert_eq!(first["archive"], "demo.review-v0.0.1.irisplugin");
+    assert_eq!(fs::read(&source).unwrap(), raw);
+    let hash = first["sha256"].as_str().unwrap();
+    let name = "out/demo.review-v0.0.1.irisplugin";
+    let archive = project.0.join(name);
+    let bytes = fs::read(&archive).unwrap();
+    assert_eq!(
+        fs::read_to_string(project.0.join("out/SHA256SUMS")).unwrap(),
+        format!("{hash}  demo.review-v0.0.1.irisplugin\n")
+    );
+    project.run(&["pack", "--out", "out", "review"], 1);
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    let mut cfg: Value = serde_json::from_slice(&raw).unwrap();
+    fs::write(&source, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let repeated = project.run(&["pack", "--out", "other", "review/plugin.json"], 0);
+    assert_eq!(repeated["sha256"], hash);
+    assert_eq!(
+        fs::read(project.0.join("other/demo.review-v0.0.1.irisplugin")).unwrap(),
+        bytes
+    );
+
+    // Same ID and version, but a different valid step and permission set.
+    cfg["preset"]["playback"]["seek_step"] = 10.into();
+    cfg["permissions"] = serde_json::json!(["read_state"]);
+    fs::write(&source, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    project.run(&["check", "review"], 0);
+    let changed = project.run(&["pack", "--out", "changed", "review"], 0);
+    assert_ne!(changed["sha256"], hash);
+    fs::remove_dir_all(project.0.join("review")).unwrap();
+    let probe = project.run(&["check", "--sha256", hash, name], 0);
+    assert_eq!(probe["digest_matched"], true);
+    assert_eq!(probe["permissions"], serde_json::json!([]));
+    let test = project.run(
+        &["test", "--expect-position", "5", "--sha256", hash, name],
+        0,
+    );
+    assert_eq!(test["archive"]["sha256"], hash);
+    assert_eq!(test["archive"]["publishable"], false);
+    assert_eq!(test["runtime_executed"], false);
+    let bad = project.run(
+        &["test", "--expect-position", "10", "--sha256", hash, name],
+        1,
+    );
+    assert_eq!(bad["diagnostics"][0]["field"], "preset.playback.seek_step");
+    project.run(&["test", "--expect-position", "5", name], 2);
+    fs::copy(
+        project.0.join("changed/demo.review-v0.0.1.irisplugin"),
+        &archive,
+    )
+    .unwrap();
+    fs::copy(
+        project.0.join("changed/SHA256SUMS"),
+        project.0.join("out/SHA256SUMS"),
+    )
+    .unwrap();
+    let unpinned = project.run(&["check", name], 0);
+    assert_eq!(unpinned["digest_matched"], false);
+    assert_eq!(unpinned["permissions"], serde_json::json!(["read_state"]));
+    for args in [
+        &["check", "--sha256", hash, name][..],
+        &["test", "--expect-position", "10", "--sha256", hash, name],
+    ] {
+        let issue = project.run(args, 1);
+        assert_eq!(issue["diagnostics"][0]["field"], "sha256");
+    }
+}
+
+#[test]
+fn all_assets_are_inspected_and_only_portable_project_files_are_written() {
+    let project = Project::new();
+    let root = project.0.join("board");
+    fs::create_dir_all(root.join("assets")).unwrap();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/board");
+    for path in ["plugin.json", "assets/en.json", "assets/main.json"] {
+        fs::copy(fixture.join(path), root.join(path)).unwrap();
+    }
+    let pack = ["pack", "--out", "out", "board"];
+    let asset = root.join("assets/unused.bin");
+    fs::write(&asset, b"\x7fELFpayload").unwrap();
+    let issue = project.run(&pack, 1);
+    assert_eq!(issue["diagnostics"][0]["field"], "assets");
+    assert!(!project.0.join("out").exists());
+    fs::write(&asset, b"data").unwrap();
+    project.run(&["pack", "--out", "board/assets/nested", "board"], 1);
+    assert!(!root.join("assets/nested").exists());
+    let report = project.run(&pack, 0);
+    assert_eq!(report["entries"], 4);
+    fs::remove_dir_all(&root).unwrap();
+    let name = "out/studio.desk-v0.0.1.irisplugin";
+    let read = project.run(&["check", name], 0);
+    assert_eq!(read["sha256"], report["sha256"]);
+    assert_eq!(read["grants"], serde_json::json!([]));
+    assert!(!root.exists());
+}
+
+#[test]
+fn pack_does_not_execute_scripts_or_compile_or_substitute_an_entry() {
+    let project = Project::new();
+    project.run(&["create", "--template", "js", "local.js"], 0);
+    project.run(&["pack", "--out", "out", "local.js"], 1);
+    project.run(&["create", "--template", "config", "review"], 0);
+    let pack = ["pack", "--out", "out", "review"];
+    let path = project.0.join("review/plugin.json");
+    let wasm = project.0.join("review/plugin.wasm");
+    fs::write(&wasm, b"stray").unwrap();
+    project.run(&pack, 1);
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["entry"] = "plugin.wasm".into();
+    fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    project.run(&pack, 1);
+    fs::remove_file(&wasm).unwrap();
+    project.run(&pack, 1);
+    assert!(!project.0.join("out").exists());
+    // Only the Wasm header is checked in the CLI. No code is executed here.
+    fs::write(&wasm, b"\0asm\x01\0\0\0").unwrap();
+    let report = project.run(&pack, 0);
+    assert_eq!(report["entries"], 2);
+    assert_eq!(report["wasm_check"], "header_only");
+    assert_eq!(report["verification"], "UNVERIFIED");
+    let name = "out/demo.review-v0.0.1.irisplugin";
+    project.run(&["check", name], 0);
+    let hash = report["sha256"].as_str().unwrap();
+    let issue = project.run(
+        &["test", "--expect-position", "5", "--sha256", hash, name],
+        1,
+    );
+    assert_eq!(issue["diagnostics"][0]["field"], "entry");
+}
+
+#[test]
 fn simple_starters_validate_offline_and_refuse_overwrites() {
     let project = Project::new();
     for (kind, target, src) in [
@@ -136,5 +278,11 @@ fn linked_files_cannot_replace_or_redirect_an_author_input() {
     symlink(&target, project.0.join("linked.js")).unwrap();
     project.run(&["create", "--template", "js", "linked.js"], 1);
     project.run(&["fmt", "--write", "linked.js"], 1);
+    assert_eq!(fs::read(&target).unwrap(), b"existing work");
+    project.run(&["create", "--template", "config", "review"], 0);
+    fs::create_dir(project.0.join("review/assets")).unwrap();
+    symlink(&target, project.0.join("review/assets/linked.txt")).unwrap();
+    project.run(&["pack", "--out", "out", "review"], 1);
+    assert!(!project.0.join("out").exists());
     assert_eq!(fs::read(&target).unwrap(), b"existing work");
 }

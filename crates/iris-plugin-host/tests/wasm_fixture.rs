@@ -246,19 +246,25 @@ fn signed_fixture_requires_the_right_author_and_a_separate_notification_grant() 
     private_dir(&store_path).unwrap();
     let store = InstallStore::open(&store_path, ProfileMode::Normal).unwrap();
     let trust = LocalTrust::default();
+    trust.restore_revocations(&store).unwrap();
     let mut other = scope.clone();
     other.public_key = sign(&sums).0;
     assert_ne!(other.public_key, scope.public_key);
     assert_eq!(
-        trust.approve(other, &sums, &signature),
+        trust.approve_local(other, &release),
         Err(InstallError::Untrusted)
     );
     assert!(matches!(
         store.review(&archive, &trust),
         Err(InstallError::Untrusted)
     ));
-    trust.approve(scope, &sums, &signature).unwrap();
+    assert_eq!(signature.len(), 64);
+    trust.approve_local(scope.clone(), &release).unwrap();
     let review = store.review(&archive, &trust).unwrap();
+    assert_eq!(
+        trust.review_window(&review).unwrap(),
+        (scope.approved_at, scope.valid_until)
+    );
     assert!(!review.source().official);
     let package = store.install(review, &trust).unwrap();
     let mut index = ManifestIndex::default();
@@ -285,4 +291,21 @@ fn signed_fixture_requires_the_right_author_and_a_separate_notification_grant() 
         })
         .unwrap();
     assert_eq!(message, "Offline Wasm notice");
+    trust.revoke_version(ID, VERSION);
+    trust.persist_revocations(&store).unwrap();
+    store
+        .uninstall(&store.selected(ID).unwrap().unwrap())
+        .unwrap();
+    let restarted = LocalTrust::default();
+    let store = InstallStore::open(&store_path, ProfileMode::Normal).unwrap();
+    restarted.restore_revocations(&store).unwrap();
+    assert_eq!(
+        restarted.approve_local(scope, &release),
+        Err(InstallError::Revoked)
+    );
+    assert!(matches!(
+        store.review(&archive, &restarted),
+        Err(InstallError::Revoked)
+    ));
+    assert!(store.selected(ID).unwrap().is_none());
 }

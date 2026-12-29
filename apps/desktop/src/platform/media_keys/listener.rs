@@ -1,6 +1,10 @@
 //! Resolve only the selected load's GPUI root, outside the caller's window
 //! update. The one-slot wakeup coalesces publications, never user commands.
-use super::{Controls, Event, Publication};
+#[cfg(target_os = "linux")]
+use super::linux::Controls;
+#[cfg(target_os = "windows")]
+use super::windows::Controls;
+use super::{Event, Publication};
 use gpui::{App, Entity, Render, Task};
 use iris_app::LoadId;
 use std::{
@@ -21,7 +25,7 @@ impl Listener {
         owner: impl Fn(&App, LoadId) -> Option<Entity<V>> + 'static,
         send: impl Fn(Event) -> bool + Send + Sync + 'static,
     ) -> Self {
-        let controls = Rc::new(RefCell::new(Controls::new(send)));
+        let controls = Rc::new(RefCell::new(Controls::new(cx, send)));
         let weak = Rc::downgrade(&controls);
         let pending = Rc::new(Cell::new(None));
         let next = Rc::clone(&pending);
@@ -42,7 +46,7 @@ impl Listener {
                             if window.root::<V>().flatten().as_ref() != Some(&entity) {
                                 return false;
                             }
-                            controls.borrow_mut().publish(window, state);
+                            controls.borrow_mut().publish(window, id, state);
                             true
                         })
                     });
@@ -67,8 +71,8 @@ impl Listener {
             .filter(|_| state.playing.is_some())
             .map(|id| (id, state));
         self.pending.set(next);
-        if next.is_some() {
-            self.controls.borrow_mut().revoke();
+        if let Some((id, _)) = next {
+            self.controls.borrow_mut().revoke(id);
             let _ = self.wake.try_send(());
         } else {
             self.controls.borrow_mut().close();

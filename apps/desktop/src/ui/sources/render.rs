@@ -1,5 +1,5 @@
 //! Render only the current page. Never start a network request from render.
-use super::{Action, Desktop, PAGE, Panel, Target};
+use super::{Action, Desktop, PAGE, Panel, Target, media};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
 use gpui::{Context, Div, Role, div, prelude::*, px, relative, rgb, rgba};
 use std::rc::Rc;
@@ -23,7 +23,11 @@ fn address(mut value: &str) -> Div {
 
 impl Panel {
     fn heading(&self) -> &'static str {
-        if self.save.is_some() {
+        if self.playing.is_some() {
+            "WebDAV 点播"
+        } else if self.reading.is_some() {
+            "正在准备点播"
+        } else if self.save.is_some() {
             "另存单个文件"
         } else if self.review.is_some() {
             "确认只读浏览"
@@ -36,12 +40,16 @@ impl Panel {
 
     fn contents(&self) -> Div {
         let body = div().flex().flex_col().flex_none().gap(px(6.));
+        if self.playing.is_some() {
+            return body.child("当前窗口持有单个文件的临时点播授权。")
+                .child(hint("断开会立即停播并清理临时文件。返回播放会保留授权，直至换片、关闭窗口或授权到期。"));
+        }
         if let Some(review) = &self.review {
             return body
                 .child(address(review.folder.url().as_str()))
                 .child(hint(review.warning()))
                 .child("允许在此目录及子目录中逐层列出名称、大小和版本。打开文件前会再次确认。")
-                .child(hint("仅限本窗口，30 分钟后到期。关闭或断开会撤销授权。"));
+                .child(hint("仅限本窗口，30 分钟后到期。关闭浏览或断开会撤销授权。点播期间可在来源中手动断开。"));
         }
         let Some(session) = &self.session else {
             return body
@@ -60,6 +68,11 @@ impl Panel {
             } = &item.target
         {
             let body = body.child(address(url.as_str()));
+            if self.reading.is_some() {
+                return body.child(hint(format!(
+                    "正按范围读取 {size} 字节到本次会话的私有临时目录。取消会清理本次读取。"
+                )));
+            }
             if let Some(save) = &self.save {
                 let status = save.description(*size);
                 return body
@@ -77,9 +90,17 @@ impl Panel {
                         "默认仅本次有效。暂停后可将断点留在普通资料中。取消、关闭或断开会清理当前未保留的临时文件。",
                     ));
             }
-            return body.child(format!("所选版本共 {size} 字节。")).child(hint(
-                "打开会按范围读取整份文件并交给离线 PDF 组件。另存需要单独选择位置并确认。",
-            ));
+            let playback = if *size <= media::MAX_BYTES {
+                "点播会先按范围读取整个文件，写入本次会话的私有临时目录。仅支持 32 MiB 内的标准 16 位 PCM WAV 和自含 MP4（H.264、HEVC 或 AAC）。在“浏览 WebDAV 来源”中停止并断开，或换片、退出、授权到期后清理。"
+            } else {
+                "文件超过 32 MiB，无法临时点播。"
+            };
+            return body
+                .child(format!("所选版本共 {size} 字节。"))
+                .child(hint(playback))
+                .child(hint(
+                    "以 PDF 打开会读取整份文件并交给离线组件。另存需要单独选择位置并确认。",
+                ));
         }
         let body = body.child(
             div()
@@ -106,6 +127,9 @@ impl Panel {
             Action::Approve => "同意只读浏览",
             Action::Back => "返回",
             Action::Open => "允许并以 PDF 打开",
+            Action::Play => "允许临时读取并播放",
+            Action::CancelPlay => "取消点播",
+            Action::Stop => "停止点播并断开",
             Action::SaveAs => "另存为…",
             Action::ConfirmSave => "确认下载",
             Action::PauseSave => "暂停",
@@ -119,6 +143,7 @@ impl Panel {
             Action::Previous => "上一页",
             Action::Next => "下一页",
             Action::Disconnect => "断开",
+            Action::Close if self.playing.is_some() => "返回播放",
             Action::Close => "关闭",
             Action::Row(index) => {
                 let Some(item) = self.session.as_ref().and_then(|s| s.rows().get(index)) else {
@@ -181,6 +206,7 @@ impl Desktop {
             let primary = matches!(
                 action,
                 Action::Open
+                    | Action::Play
                     | Action::Approve
                     | Action::Check
                     | Action::ConfirmSave

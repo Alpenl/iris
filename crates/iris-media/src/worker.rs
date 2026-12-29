@@ -10,6 +10,7 @@ use std::{
 };
 
 mod audio_output;
+mod decoder;
 mod levels;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_test;
@@ -72,6 +73,7 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
         client.observe_property(i as u64 + 1, name, format)?;
     }
     audio_output::register(&client)?;
+    decoder::register(&client);
     super::landmarks::register(&client);
     subtitles::register(&client);
     Ok(client)
@@ -80,6 +82,7 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
 #[derive(Default)]
 struct Observed {
     state: State,
+    decoder: decoder::Settings,
     timeline: super::landmarks::Observed,
     subtitles: subtitles::Subtitles,
     output: OutputSnapshot,
@@ -291,7 +294,12 @@ impl Observed {
             ("duration", Value::None) => self.state.duration = None,
             ("dwidth", Value::Int(v)) => self.width = v,
             ("dheight", Value::Int(v)) => self.height = v,
-            ("vid", Value::Str(v)) => self.no_video = v == "no",
+            ("vid", value) => {
+                self.decoder.property("vid", &value);
+                if let Value::Str(v) = value {
+                    self.no_video = v == "no";
+                }
+            }
             ("current-tracks/video/image", value) => {
                 self.image = if let Value::Flag(v) = value {
                     Some(v)
@@ -362,7 +370,7 @@ impl Observed {
             ("speed", Value::Double(v)) if v.is_finite() && v > 0. => {
                 self.state.speed_percent = (v * 100.).round() as u16;
             }
-            _ => {}
+            (name, value) => self.decoder.property(name, &value),
         }
     }
 
@@ -501,6 +509,7 @@ fn pump(
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
     let mut current = Observed {
+        decoder: decoder::Settings::new(!software),
         subtitles: subtitles::Subtitles::new(id, shared.subtitle_input.clone()),
         ..Observed::default()
     };
@@ -538,6 +547,9 @@ fn pump(
             .and_then(|frame| current.prepare_video(frame, &mut receipts.finished));
         current.has_frame |= frame.is_some();
         current.state.can_step_frames = current.can_step_frames();
+        current
+            .decoder
+            .publish(&mut current.state, receipts.decoder_action());
         current.check_wait(visible, &mut waiting, Instant::now())?;
         was_visible = visible;
         // Unpublished receipts must not spin the pump while audio is down.

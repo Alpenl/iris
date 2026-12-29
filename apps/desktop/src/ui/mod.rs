@@ -74,6 +74,7 @@ pub(crate) struct Desktop {
     pub(crate) command_failed: bool,
     pub(crate) retiring: Option<Shutdown>,
     pub(crate) video: platform::Video,
+    decoding: video::Decoding,
     photo: photo::Photo,
     title: String,
     message: Option<&'static str>,
@@ -83,6 +84,7 @@ pub(crate) struct Desktop {
     details: details::Details,
     document: Option<document::Document>,
     sources: Option<sources::Panel>,
+    source_playback: Option<sources::Playing>,
     gallery: gallery::Gallery,
     plugin_center: Entity<plugins::PluginCenter>,
     contributions: plugins::Contributions,
@@ -181,6 +183,7 @@ impl Desktop {
             command_failed: false,
             retiring: None,
             video,
+            decoding: video::Decoding::default(),
             photo: photo::Photo::default(),
             title: String::new(),
             message: None,
@@ -190,6 +193,7 @@ impl Desktop {
             details: details::Details::default(),
             document: None,
             sources: None,
+            source_playback: None,
             gallery: gallery::Gallery::new(cx),
             plugin_center,
             contributions: Default::default(),
@@ -240,6 +244,7 @@ impl Desktop {
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
+        let source = self.source_playback.take().map(sources::Playing::retire);
         self.release_contributions(cx);
         self.retire_study();
         self.details.clear();
@@ -253,9 +258,11 @@ impl Desktop {
         if let Some(media) = self.media.take() {
             media.cancel();
             let earlier = self.retiring.take();
-            let shutdown = cx
-                .background_executor()
-                .spawn(async move { media.shutdown() });
+            let shutdown = cx.background_executor().spawn(async move {
+                let result = media.shutdown();
+                drop(source);
+                result
+            });
             // A progress checkpoint can own foreground-only state. Join its
             // receipt here while the actual media shutdown runs off the UI.
             self.retiring = Some(
@@ -279,6 +286,7 @@ impl Desktop {
         if !self.player.close() {
             return false;
         }
+        self.diagnostics.close();
         self.inputs.stop();
         self.close_feed(cx);
         self.transport_detach(cx);
@@ -381,6 +389,7 @@ impl Desktop {
         self.photo.prepare(same_album);
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
+        self.decoding = video::Decoding::default();
         self.subtitles = subtitles::Subtitles::new(cx);
         self.lyrics = lyrics::Lyrics::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
@@ -434,6 +443,9 @@ impl Desktop {
 
     fn attach(&mut self, request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         let id = request.id();
+        if !self.source_delivery(id, window, cx) {
+            return;
+        }
         let (notify, wake) = async_channel::bounded(1);
         match Playback::start_with_output(
             id,
@@ -497,6 +509,9 @@ impl Desktop {
     }
 
     fn receive(&mut self, id: LoadId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.source_delivery(id, window, cx) {
+            return;
+        }
         let Some(delivery) = self
             .media
             .as_ref()
@@ -540,6 +555,7 @@ impl Desktop {
         self.details.observe(&update);
         self.observe_lyrics(&update);
         self.observe_output(id, &update.output, &update.receipts, window, cx);
+        self.observe_decoding(id, &update.receipts, window, cx);
         self.observe_subtitles(id, update.subtitles, window, cx);
         self.study_tick(&update.receipts, cx);
         if self.player.state().duration != previous_duration {
@@ -570,6 +586,14 @@ impl Desktop {
             self.message = Some(match action {
                 Action::CycleAudio | Action::SelectAudio(_) => "未能确认音轨切换，请重新选择",
                 Action::Subtitle(_) => "未能更改字幕，请重试",
+                Action::Hwdec(_) => self.appearance.label(
+                    "解码设置未确认，请检查实际解码方式",
+                    "Decoder change unconfirmed. Check the active decoder.",
+                ),
+                Action::Deinterlace(_) => self.appearance.label(
+                    "去隔行设置未确认，请尝试其他选项",
+                    "Deinterlace change unconfirmed. Try another mode.",
+                ),
                 Action::AudioOutput(_) | Action::AudioEffects { .. } => {
                     "未能确认音频输出，请检查设备或设置"
                 }
@@ -623,6 +647,7 @@ impl Desktop {
                 Action::Replay if self.player.phase() == Phase::Ended => {}
                 Action::PitchCorrection(_) if self.speed.menu.is_some() => {}
                 Action::Subtitle(_) if self.subtitles.is_open() => {}
+                Action::Hwdec(_) | Action::Deinterlace(_) if self.permits_decode(action) => {}
                 Action::AudioOutput(_) | Action::AudioEffects { .. }
                     if self.audio_output.is_open() => {}
                 Action::VolumeBoost(_) | Action::AudioDelayMs(_)
@@ -667,6 +692,7 @@ impl Desktop {
             if accepted && let Some(command) = sent {
                 self.study_seek(command);
                 self.audio_output.submitted(command);
+                self.decoding.submitted(command);
                 self.submitted_progress(command, action);
                 if action != Action::Replay {
                     self.transport_submitted(command, cx);

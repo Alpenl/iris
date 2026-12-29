@@ -337,3 +337,14 @@ fn scrollbar_grab_and_cancel_preserve_fractional_offsets_without_moving_selectio
     let grab_track = thumb.grab(origin, origin + viewport / 2.);
     assert!((grab_track.top(origin + viewport / 2.) - (content - viewport) / 2.).abs() < 0.002);
 }
+
+#[test]
+fn keyboard_selection_stays_in_the_visible_document() {
+    assert_eq!(destination(0, 0, 40., 30., "end"), None);
+    assert_eq!(destination(1, 398, 120., 30., "pagedown"), Some(4));
+    assert_eq!(destination(4, 398, 120., 30., "pageup"), Some(1));
+    assert_eq!(destination(1, 398, 120., 30., "end"), Some(397));
+    assert_eq!(destination(397, 398, 120., 30., "down"), Some(397));
+    assert_eq!(destination(397, 398, 120., 30., "home"), Some(0));
+    assert_eq!(destination(0, 398, 120., 30., "enter"), None);
+}

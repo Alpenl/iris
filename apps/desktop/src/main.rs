@@ -12,8 +12,14 @@ mod ui;
 use std::process::ExitCode;
 
 fn run() -> Result<(), &'static str> {
-    let args = std::env::args_os().skip(1);
-    let (launch, selection) = startup::parse_with_profile(args)?;
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(result) = startup::update::run(&args) {
+        return result;
+    }
+    if let Some(result) = startup::maintenance::run(&args) {
+        return result;
+    }
+    let (launch, selection) = startup::parse_with_profile(args.into_iter())?;
     let startup::Launch {
         mode,
         check,

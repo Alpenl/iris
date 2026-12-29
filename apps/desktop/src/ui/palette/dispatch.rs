@@ -44,6 +44,7 @@ impl Desktop {
         }
         let operation = target.plan(command, &self.player, self.speed.step_points())?;
         match operation {
+            Operation::PrivateWindow if !self.can_open_private() => None,
             Operation::Directory if !self.directory_available() => None,
             Operation::Details if !self.details_available() => None,
             Operation::Filmstrip if !self.filmstrip_available() => None,
@@ -110,6 +111,7 @@ impl Desktop {
             }
             Operation::Choose { folder } => self.choose(folder, window, cx),
             Operation::Window => self.new_window(window, cx),
+            Operation::PrivateWindow => return self.new_private_window(window, cx),
             Operation::Fullscreen => self.toggle_display(window, cx),
             Operation::Palette => self.begin_palette(false, window, cx),
             Operation::Settings => self.begin_palette(true, window, cx),

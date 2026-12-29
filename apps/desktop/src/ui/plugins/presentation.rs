@@ -8,7 +8,7 @@ use gpui::{Context, Div, Role, Stateful, Window, div, prelude::*, px, relative, 
 use iris_plugin_host::Capability;
 use std::rc::Rc;
 
-fn permission_name(capability: Capability) -> &'static str {
+pub(super) fn permission_name(capability: Capability) -> &'static str {
     use Capability::*;
     match capability {
         ReadState => "读取播放状态",
@@ -485,6 +485,16 @@ impl Desktop {
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 20.).clamp(280., 680.);
         let height = (f32::from(size.height) - 174.).clamp(86., 248.);
+        let height = if page.has(Action::ReviewPackage) {
+            let controls = if width < 404. && data.current().is_some() {
+                75.
+            } else {
+                39.
+            };
+            (height - controls).max(60.)
+        } else {
+            height
+        };
         #[cfg(feature = "devtools")]
         let height = if page.has(Action::ReviewInstall) {
             (height - 39.).max(60.)
@@ -509,9 +519,8 @@ impl Desktop {
         } else {
             "插件中心"
         };
-        #[cfg(feature = "devtools")]
-        let title = if live && page.has(Action::ApproveInstall) {
-            "审核离线测试包"
+        let title = if live && let Some(confirmation) = &panel.install {
+            confirmation.title
         } else {
             title
         };
@@ -607,7 +616,6 @@ impl Desktop {
                     .track_scroll(&page.list),
             );
         } else if page.reviewing() {
-            #[cfg(feature = "devtools")]
             if let Some(confirmation) = &panel.install {
                 let summary = confirmation.summary.clone();
                 dialog = dialog
@@ -626,14 +634,49 @@ impl Desktop {
                             page,
                             Action::ApproveInstall,
                             "plugins-install-confirm",
-                            "确认安装到本测试资料，不授权或运行",
+                            format!("{}，{}", confirmation.title, confirmation.confirm),
                             cx,
                         )
                         .text_color(rgb(ACCENT))
-                        .child("仅安装，不授权"),
+                        .child(confirmation.confirm),
                     );
             }
         } else {
+            if page.has(Action::ReviewPackage) {
+                let mut row = div().flex().flex_wrap().gap(px(6.)).child(
+                    button(
+                        page,
+                        Action::ReviewPackage,
+                        "plugins-offline-open",
+                        "选择离线插件包，核验独立签名审批后再确认安装或更新",
+                        cx,
+                    )
+                    .child("安装离线包…"),
+                );
+                if let Some(item) = data.current() {
+                    for (action, id, label) in [
+                        (Action::ReviewPin, "plugins-offline-pin", "版本固定…"),
+                        (Action::ReviewUninstall, "plugins-offline-remove", "卸载…"),
+                        (
+                            Action::ReviewRevocation,
+                            "plugins-offline-revoke",
+                            "撤销信任…",
+                        ),
+                    ] {
+                        row = row.child(
+                            button(
+                                page,
+                                action,
+                                id,
+                                format!("{} · {label}", item.owner.id()),
+                                cx,
+                            )
+                            .child(label),
+                        );
+                    }
+                }
+                dialog = dialog.child(row);
+            }
             #[cfg(feature = "devtools")]
             if page.has(Action::ReviewInstall) {
                 dialog = dialog.child(

@@ -15,6 +15,7 @@ iris-base = { path = "../../crates/iris-base" }
 iris-media = { path = "../../crates/iris-media" }
 iris-data = { path = "../../crates/iris-data" }
 iris-plugin-host = { path = "../../crates/iris-plugin-host" }
+iris-updater = { path = "../../crates/iris-updater" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile = "3.27"
@@ -42,6 +43,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphic
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform_linux = { workspace = true, features = ["wayland", "x11"] }
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
 
 [lints]
 workspace = true

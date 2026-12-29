@@ -1,7 +1,7 @@
 //! Offline preview. Publish only complete, validated revisions. No handles,
 //! executable code or runtime grants are transferred between revisions.
 use crate::{
-    Diagnostic, Mode, PLUGIN_API_VERSION,
+    Diagnostic, Mode, PLUGIN_API_VERSION, archive,
     author::Source,
     deno::{Deno, Failure},
     input::{self, Template},
@@ -21,6 +21,7 @@ struct Frame {
     data: Vec<u8>,
     scope: &'static str,
     screen: Screen,
+    archive: Option<Value>,
 }
 
 type Checked = Result<(&'static str, Value), Diagnostic>;
@@ -69,6 +70,23 @@ fn changed(file: &str) -> Diagnostic {
     )
 }
 
+fn expect_position(screen: &Screen, expected: Option<f64>, file: &str) -> Result<(), Diagnostic> {
+    if let Some(expected) = expected
+        && screen
+            .sample_seek_target_seconds
+            .is_none_or(|target| (target - expected).abs() > 1e-9)
+    {
+        return Err(Diagnostic::new(
+            file,
+            "preset.playback.seek_step",
+            "IRIS-PLUGIN-003",
+            "unexpected preview seek position",
+            "Check dev's sample_seek_target_seconds with the same reference and compare the step in seconds.",
+        ));
+    }
+    Ok(())
+}
+
 fn prepare(
     options: &Options,
     last: Option<&Frame>,
@@ -83,6 +101,19 @@ fn prepare(
             window: 1,
             seconds: 0.0,
         });
+    if let Some(hash) = options.sha256.as_deref() {
+        let mut display = Display::default();
+        let checked = archive::open(&options.path, Some(hash), Some(&mut display))?;
+        let screen = Screen::build(Template::Config, &checked.wire, &display, sample)?;
+        expect_position(&screen, options.expected_position, crate::MANIFEST)?;
+        return Ok(Frame {
+            kind: Template::Config,
+            data: Vec::new(),
+            scope: "local_v2_archive",
+            screen,
+            archive: Some(checked.report),
+        });
+    }
     let source = Source::resolve(&options.path)?;
     let data = input::read(&source.path, MESSAGE_LIMIT)
         .map_err(|e| Diagnostic::input(source.name(), "$", e))?;
@@ -110,19 +141,7 @@ fn prepare(
         result?
     };
     let mut screen = Screen::build(source.kind, &wire, &display, sample)?;
-    if let Some(expected) = options.expected_position
-        && screen
-            .sample_seek_target_seconds
-            .is_none_or(|target| (target - expected).abs() > 1e-9)
-    {
-        return Err(Diagnostic::new(
-            source.name(),
-            "preset.playback.seek_step",
-            "IRIS-PLUGIN-003",
-            "unexpected preview seek position",
-            "Check dev's sample_seek_target_seconds with the same reference and compare the step in seconds.",
-        ));
-    }
+    expect_position(&screen, options.expected_position, source.name())?;
     if let Some(previous) = last {
         if source.kind != previous.kind {
             return Err(Diagnostic::new(
@@ -163,6 +182,7 @@ fn prepare(
         data,
         scope,
         screen,
+        archive: None,
     })
 }
 
@@ -220,6 +240,7 @@ fn publish(
             "ok":state.failure.is_none() && state.current.is_some(),
             "runtime_executed":false, "grants":[],
             "validation":state.current.as_ref().map(|f|f.scope),
+            "archive":state.current.as_ref().and_then(|f| f.archive.as_ref()),
             "preview":state.current.as_ref().map(|f|&f.screen),
             "diagnostics":state.failure.iter().collect::<Vec<_>>()
         });

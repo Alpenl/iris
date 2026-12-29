@@ -152,6 +152,13 @@ impl Desktop {
                 "Cancel scan",
                 "Cancel library scan",
             ),
+            Command::Lists => (
+                "gallery-playlists",
+                "列表",
+                "管理播放列表与插播",
+                "Lists",
+                "Manage playlists and queue next",
+            ),
             Command::Filmstrip => (
                 "gallery-filmstrip",
                 "胶片条",
@@ -408,7 +415,7 @@ impl Desktop {
                 .text_size(px(a.metrics().small.min(14.)))
                 .h(px(28.))
         };
-        div()
+        let shell = div()
             .id("gallery-panel")
             .role(Role::Group)
             .aria_label(a.label("图库侧栏", "Gallery sidebar"))
@@ -449,7 +456,11 @@ impl Desktop {
                 {
                     view.hide_gallery(Hide::Close, window, cx);
                 }
-            }))
+            }));
+        if let Some(lists) = &gallery.lists.view {
+            return shell.child(lists.render(a, cx));
+        }
+        shell
             .child(
                 line()
                     // Reuse the title slot. Shrinking the viewport on a
@@ -509,7 +520,11 @@ impl Desktop {
                             )
                             .when(self.filmstrip_available(), |line| {
                                 line.child(self.gallery_control(panel, 9, cx))
-                            }),
+                            })
+                            .when(
+                                self.library_available() && !self.library_scanning(),
+                                |line| line.child(self.gallery_control(panel, 10, cx)),
+                            ),
                     )
                 },
             )

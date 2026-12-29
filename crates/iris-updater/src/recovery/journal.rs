@@ -75,16 +75,37 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     bounded_json::encode(value, LIMIT).map_err(|_| Failure::InvalidRecord)
 }
 
-fn checked_root(root: &Path) -> Result<()> {
+pub(super) fn checked_root(root: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if !matches!(
+        root.components().next(),
+        Some(Component::Prefix(p)) if matches!(
+            p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+    ) || root.components().any(|c| {
+        matches!(c, Component::Normal(s)
+        if s.as_encoded_bytes().contains(&b':') || s.as_encoded_bytes().ends_with(b".")
+            || s.as_encoded_bytes().ends_with(b" "))
+    }) {
+        return Err(Failure::InvalidRecord);
+    }
     if !root.is_absolute()
         || root.parent().is_none()
+        || root.as_os_str().as_encoded_bytes().starts_with(b"//")
         || root
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Err(Failure::InvalidRecord);
     }
-    for dir in root.ancestors() {
+    // Check from the filesystem root down, before following any child path.
+    for dir in root
+        .ancestors()
+        .filter(|p| p.is_absolute())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
         let m = fs::symlink_metadata(dir)?;
         if !m.is_dir() || fs_util::is_symlink_or_reparse(&m) {
             return Err(Failure::InvalidRecord);
@@ -104,17 +125,24 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    fn locked(root: &Path, target: Target) -> Result<Self> {
-        checked_root(root)?;
-        let lock = fs_util::lock_file(&root.join(LOCK))?;
-        Ok(Self {
+    fn new(root: &Path, target: Target, lock: File) -> Self {
+        Self {
             target,
             root: root.to_path_buf(),
             lock,
             stamp: None,
             state: None,
             highest: (0, [0; 32]),
-        })
+        }
+    }
+
+    fn locked(root: &Path, target: Target) -> Result<Self> {
+        checked_root(root)?;
+        Ok(Self::new(
+            root,
+            target,
+            fs_util::lock_file(&root.join(LOCK))?,
+        ))
     }
 
     pub fn create(root: &Path, target: Target, active: Pair) -> Result<Self> {
@@ -125,12 +153,27 @@ impl Journal {
     }
 
     pub fn open(root: &Path, target: Target) -> Result<Self> {
-        let mut journal = Self::locked(root, target)?;
-        let (bytes, stamp) = fs_util::read_stamped_file_bounded(&root.join(SELECTOR), LIMIT)?
+        Self::locked(root, target)?.load()
+    }
+
+    /// Never create a control directory, lock or selector on a diagnostic read.
+    /// Do not return the journal itself: only the writer can publish changes.
+    pub(super) fn inspect(root: &Path, target: Target) -> Result<State> {
+        checked_root(root)?;
+        let lock = fs_util::open_regular_file(&root.join(LOCK))?.ok_or(Failure::InvalidRecord)?;
+        lock.try_lock_shared().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => Failure::NotReady,
+            fs::TryLockError::Error(error) => Failure::from(error),
+        })?;
+        Self::new(root, target, lock).load()?.state()
+    }
+
+    fn load(mut self) -> Result<Self> {
+        let (bytes, stamp) = fs_util::read_stamped_file_bounded(&self.root.join(SELECTOR), LIMIT)?
             .ok_or(Failure::InvalidRecord)?;
         let frame: Frame =
             bounded_json::decode(&bytes, LIMIT).map_err(|_| Failure::InvalidRecord)?;
-        if frame.record.target != journal.target
+        if frame.record.target != self.target
             || sha256(&encode(&frame.record)?) != frame.checksum
             || encode(&frame)? != bytes
         {
@@ -145,11 +188,11 @@ impl Journal {
                 Step::Trial(p) => Pending::Trial(p.into()),
             }),
         };
-        journal.highest = r.highest;
-        journal.stamp = Some(stamp);
-        journal.validate(state)?;
-        journal.state = Some(state);
-        Ok(journal)
+        self.highest = r.highest;
+        self.stamp = Some(stamp);
+        self.validate(state)?;
+        self.state = Some(state);
+        Ok(self)
     }
 
     fn validate(&self, state: State) -> Result<()> {

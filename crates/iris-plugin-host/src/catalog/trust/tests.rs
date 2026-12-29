@@ -53,11 +53,15 @@ struct Release {
 }
 
 fn release(root: &Path, seed: u8, version: &str) -> Release {
+    release_named(root, seed, version, "Reader")
+}
+
+fn release_named(root: &Path, seed: u8, version: &str, name: &str) -> Release {
     let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("plugin.json", SimpleFileOptions::default())
         .unwrap();
-    let manifest = serde_json::json!({"id":ID, "version":version, "name":"Reader", "api_version":"0.0.9", "protocol":2, "abi":2, "entry":"plugin.wasm","permissions":["read_state"]});
+    let manifest = serde_json::json!({"id":ID, "version":version, "name":name, "api_version":"0.0.9", "protocol":2, "abi":2, "entry":"plugin.wasm","permissions":["read_state"]});
     zip.write_all(manifest.to_string().as_bytes()).unwrap();
     zip.start_file("plugin.wasm", SimpleFileOptions::default())
         .unwrap();
@@ -91,6 +95,269 @@ impl Release {
     fn approve(&self, trust: &LocalTrust) -> Result<(), InstallError> {
         trust.approve(self.approval.clone(), &self.sums, &self.signature)
     }
+}
+
+#[test]
+fn a_local_release_cannot_supply_its_own_authority_or_extend_a_review() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let trust = LocalTrust::default();
+    let first = release(&temp.0, 7, "0.0.1");
+    let sums = temp.0.join("SHA256SUMS");
+    let sig = temp.0.join("SHA256SUMS.sig");
+    let approve = |scope| trust.approve_local(scope, &temp.0);
+    fs::write(&sums, &first.sums).unwrap();
+    fs::write(temp.0.join("approval.json"), b"{}").unwrap();
+    assert!(approve(first.approval.clone()).is_err());
+    fs::write(&sig, [0; 65]).unwrap();
+    assert!(approve(first.approval.clone()).is_err());
+    fs::write(&sig, &first.signature).unwrap();
+    fs::write(&sums, [&first.sums[..], b"\n"].concat()).unwrap();
+    assert_eq!(
+        approve(first.approval.clone()),
+        Err(InstallError::Untrusted)
+    );
+    fs::write(&sums, &first.sums).unwrap();
+    #[cfg(unix)]
+    {
+        let original = temp.0.join("original");
+        fs::rename(&sig, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &sig).unwrap();
+        assert!(approve(first.approval.clone()).is_err());
+        fs::remove_file(&sig).unwrap();
+        fs::rename(&original, &sig).unwrap();
+    }
+    let mut expired = first.approval.clone();
+    expired.valid_until = SystemTime::now();
+    assert_eq!(approve(expired), Err(InstallError::Expired));
+    assert!(matches!(
+        store.review(&first.path, &trust),
+        Err(InstallError::Untrusted)
+    ));
+    approve(first.approval.clone()).unwrap();
+    let review = store.review(&first.path, &trust).unwrap();
+    assert_eq!(
+        trust.review_window(&review).unwrap(),
+        (first.approval.approved_at, first.approval.valid_until)
+    );
+    let elsewhere = LocalTrust::default();
+    let mut changed = first.approval.clone();
+    changed.repository = "another/reader".into();
+    elsewhere.approve_local(changed, &temp.0).unwrap();
+    assert_eq!(
+        elsewhere.review_window(&review),
+        Err(InstallError::SourceChanged)
+    );
+    trust.revoke_repository("AUTHOR/reader");
+    assert_eq!(trust.review_window(&review), Err(InstallError::Revoked));
+    assert!(matches!(
+        store.install(review, &trust),
+        Err(InstallError::Revoked)
+    ));
+    fs::remove_file(&sums).unwrap();
+    assert_eq!(approve(first.approval.clone()), Err(InstallError::Revoked));
+    assert!(store.selections().unwrap().is_empty());
+}
+
+#[test]
+fn uninstall_retires_one_revision_and_retains_history_without_granting_access() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let trust = LocalTrust::default();
+    let first = release(&temp.0, 2, "0.0.1");
+    let next = release(&temp.0, 2, "0.0.2");
+    let newer = release(&temp.0, 2, "0.0.3");
+    for package in [&first, &next, &newer] {
+        package.approve(&trust).unwrap();
+    }
+    let original = store
+        .install(store.review(&first.path, &trust).unwrap(), &trust)
+        .unwrap();
+    let old = store.selected(ID).unwrap().unwrap();
+    let current = store
+        .install(store.review(&next.path, &trust).unwrap(), &trust)
+        .unwrap();
+    assert_eq!(store.uninstall(&old), Err(InstallError::Stale));
+    let unpinned = store.selected(ID).unwrap().unwrap();
+    let pending = store.review(&newer.path, &trust).unwrap();
+    store.set_pinned(&current, true).unwrap();
+    assert_eq!(store.uninstall(&unpinned), Err(InstallError::Stale));
+    let selected = store.selected(ID).unwrap().unwrap();
+    assert_eq!(temp.store().uninstall(&selected), Err(InstallError::Stale));
+    let work = temp.0.join("store/work");
+    fs::write(&work, b"kept").unwrap();
+    store.uninstall(&selected).unwrap();
+    assert_eq!(store.uninstall(&selected), Err(InstallError::Stale));
+    assert!(store.selected(ID).unwrap().is_none());
+    assert!(store.selections().unwrap().is_empty());
+    assert!(store.current(ID, &trust).unwrap().is_none());
+    assert!(matches!(
+        store.install(pending, &trust),
+        Err(InstallError::Stale)
+    ));
+    assert!(matches!(
+        store.review_rollback(ID, &trust),
+        Err(InstallError::NoRollback)
+    ));
+    assert!(matches!(
+        store.review(&newer.path, &trust),
+        Err(InstallError::Pinned)
+    ));
+    for package in [&original, &current] {
+        assert!(
+            temp.0
+                .join("store")
+                .join(hex_encode(&package.sha256()))
+                .join("package.irisplugin")
+                .is_file()
+        );
+    }
+    let store = temp.store();
+    let catalog = Catalog::parse(DIRECTORY).unwrap();
+    let preview = catalog.preview(ID, &next.sums, &store, &trust).unwrap();
+    let review = preview.review(&next.path, &trust).unwrap();
+    assert!(review.prior_version().is_none());
+    let restored = store.install(review, &trust).unwrap();
+    let fresh = store.selected(ID).unwrap().unwrap();
+    assert!(fresh.pinned());
+    assert!(!current.matches_selection(&fresh));
+    assert!(restored.matches_selection(&fresh));
+    assert_eq!(fs::read(work).unwrap(), b"kept");
+    let mut index = ManifestIndex::default();
+    let owner = index.register_installed(&restored).unwrap();
+    let mut sessions = [Session::enabled(owner.clone(), Scope::normal(1, 2, 3, 4))];
+    store.set_selection_pinned(&fresh, false).unwrap();
+    trust.revoke_version(ID, "0.0.2");
+    assert!(!trust.stop_revoked(&current, &owner, &mut index, &mut sessions));
+    assert!(sessions[0].is_enabled(&owner));
+    assert!(trust.stop_revoked(&restored, &owner, &mut index, &mut sessions));
+    assert!(!sessions[0].is_enabled(&owner));
+    store
+        .uninstall(&store.selected(ID).unwrap().unwrap())
+        .unwrap();
+    assert!(matches!(
+        store.review(&next.path, &trust),
+        Err(InstallError::Revoked)
+    ));
+    assert!(matches!(
+        store.review(&first.path, &trust),
+        Err(InstallError::Conflict)
+    ));
+    let other = LocalTrust::default();
+    let mut alternate = newer.approval.clone();
+    alternate.repository = "takeover/reader".into();
+    other
+        .approve(alternate, &newer.sums, &newer.signature)
+        .unwrap();
+    assert!(matches!(
+        store.review(&newer.path, &other),
+        Err(InstallError::SourceChanged)
+    ));
+    let changed = release_named(&temp.0, 2, "0.0.2", "Changed");
+    let alternate = LocalTrust::default();
+    changed.approve(&alternate).unwrap();
+    assert!(matches!(
+        store.review(&changed.path, &alternate),
+        Err(InstallError::Conflict)
+    ));
+    let review = store.review(&newer.path, &trust).unwrap();
+    store.install(review, &trust).unwrap();
+    assert!(matches!(
+        store.review_rollback(ID, &trust),
+        Err(InstallError::Revoked)
+    ));
+}
+
+#[test]
+fn restoring_revocations_merges_denials_without_restoring_any_approval() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let first = release(&temp.0, 3, "0.0.1");
+    let second = release(&temp.0, 3, "0.0.2");
+    let old = LocalTrust::default();
+    old.restore_revocations(&store).unwrap();
+    assert_eq!(fs::read_dir(temp.0.join("store")).unwrap().count(), 0);
+    first.approve(&old).unwrap();
+    second.approve(&old).unwrap();
+    let review = store.review(&first.path, &old).unwrap();
+    let updated = LocalTrust::default();
+    updated.revoke_version(ID, "0.0.1");
+    updated.persist_revocations(&store).unwrap();
+    old.revoke_version(ID, "0.0.9");
+    old.persist_revocations(&store).unwrap();
+    assert!(matches!(
+        store.install(review, &old),
+        Err(InstallError::Revoked)
+    ));
+    let after = LocalTrust::default();
+    after.restore_revocations(&temp.store()).unwrap();
+    assert_eq!(first.approve(&after), Err(InstallError::Revoked));
+    assert!(matches!(
+        after.verify(ID, "0.0.9"),
+        Err(InstallError::Revoked)
+    ));
+    assert!(matches!(
+        after.verify(ID, "0.0.2"),
+        Err(InstallError::Untrusted)
+    ));
+    second.approve(&after).unwrap();
+    let publisher = after.verify(ID, "0.0.2").unwrap().source.publisher;
+    after.revoke_publisher(&publisher);
+    after.revoke_repository("OTHER/READER");
+    after.persist_revocations(&store).unwrap();
+    let restarted = LocalTrust::default();
+    restarted.restore_revocations(&store).unwrap();
+    assert_eq!(second.approve(&restarted), Err(InstallError::Revoked));
+    let mut different = release(&temp.0, 4, "0.0.3");
+    different.approval.repository = "other/reader".into();
+    assert_eq!(different.approve(&restarted), Err(InstallError::Revoked));
+    assert!(store.selections().unwrap().is_empty());
+    let path = store.revocations_path().unwrap();
+    let other = Temp::new();
+    assert_eq!(
+        old.persist_revocations(&other.store()),
+        Err(InstallError::Stale)
+    );
+    assert_eq!(
+        old.restore_revocations(&other.store()),
+        Err(InstallError::Stale)
+    );
+    assert_eq!(fs::read_dir(other.0.join("store")).unwrap().count(), 0);
+    assert!(matches!(
+        old.verify(ID, "0.0.1"),
+        Err(InstallError::Revoked)
+    ));
+    fs::write(&path, b"{").unwrap();
+    assert!(old.restore_revocations(&store).is_err());
+    assert!(old.verify(ID, "0.0.2").is_err());
+    assert!(after.persist_revocations(&store).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        old.restore_revocations(&store),
+        Err(InstallError::CorruptRecord)
+    );
+    assert!(old.verify(ID, "0.0.2").is_err());
+}
+
+#[test]
+fn legacy_archive_identity_is_not_a_signed_next_approval() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let trust = LocalTrust::default();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Resources/Plugins");
+    for id in ["iris.guides", "iris.webdav"] {
+        let bytes = fs::read(root.join(format!("{id}.irisplugin"))).unwrap();
+        let manifest = crate::install::inspect_archive(&bytes).unwrap();
+        assert_eq!(manifest.id, id);
+        let path = temp.0.join(format!("{id}.irisplugin"));
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            store.review(&path, &trust),
+            Err(InstallError::Untrusted)
+        ));
+    }
+    assert!(store.selections().unwrap().is_empty());
 }
 
 #[test]

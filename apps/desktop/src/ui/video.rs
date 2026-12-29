@@ -1,4 +1,7 @@
 //! The player has already routed modal input and modified shortcuts.
+mod decode;
+
+pub(super) use decode::{DecodeChoice, Decoding, actual};
 use iris_app::{Action, VideoAction};
 use iris_media::{VideoAspect, VideoLayout};
 

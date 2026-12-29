@@ -5,7 +5,6 @@ mod activation;
 mod catalog;
 mod learning;
 mod loading;
-#[cfg(feature = "devtools")]
 mod offline;
 mod presentation;
 
@@ -46,7 +45,6 @@ pub(super) struct Panel {
     _updates: Subscription,
     loading: Option<loading::Loading>,
     // Retained accessibility actions keep the page, never a pending archive.
-    #[cfg(feature = "devtools")]
     install: Option<offline::Confirmation>,
 }
 
@@ -66,9 +64,12 @@ enum Action {
     #[cfg(feature = "devtools")]
     ReviewInstall,
     #[cfg(feature = "devtools")]
-    ApproveInstall,
-    #[cfg(feature = "devtools")]
     RevokeInstall,
+    ReviewPackage,
+    ReviewUninstall,
+    ReviewRevocation,
+    ReviewPin,
+    ApproveInstall,
     Tag,
     Status,
     Previous,
@@ -112,6 +113,16 @@ impl Page {
             add(Action::ReviewInstall);
             if !snapshot.offers.is_empty() {
                 add(Action::RevokeInstall);
+            }
+        }
+        #[cfg(not(feature = "devtools"))]
+        let fixture = false;
+        if offline::ordinary(fixture, &snapshot) {
+            add(Action::ReviewPackage);
+            if snapshot.current().is_some() {
+                add(Action::ReviewPin);
+                add(Action::ReviewUninstall);
+                add(Action::ReviewRevocation);
             }
         }
         if snapshot.can_filter() {
@@ -182,14 +193,12 @@ impl Page {
     }
 
     fn reviewing(&self) -> bool {
-        #[cfg(feature = "devtools")]
         if self.has(Action::ApproveInstall) {
             return true;
         }
         self.review.is_some() || self.run.is_some() || self.notification.is_some()
     }
 
-    #[cfg(feature = "devtools")]
     fn has(&self, action: Action) -> bool {
         self.handles
             .iter()
@@ -322,10 +331,7 @@ impl Desktop {
                     .current(profile(view.mode), &panel.page.snapshot)
             {
                 panel.loading = None;
-                #[cfg(feature = "devtools")]
-                {
-                    panel.install = None;
-                }
+                panel.install = None;
                 panel.page.focus(Action::Refresh, window, cx);
                 cx.notify();
             }
@@ -335,7 +341,6 @@ impl Desktop {
             page,
             _updates: updates,
             loading: None,
-            #[cfg(feature = "devtools")]
             install: None,
         });
         self.read_plugins(false, None, window, cx);
@@ -399,7 +404,18 @@ impl Desktop {
                     return;
                 }
                 #[cfg(feature = "devtools")]
-                Action::ReviewInstall | Action::ApproveInstall | Action::RevokeInstall => {
+                Action::ReviewInstall | Action::RevokeInstall => {
+                    match self.offline_action(page, action, window, cx) {
+                        Ok(()) => return,
+                        Err(problem) => message = Some(problem),
+                    }
+                    focus = Action::Refresh;
+                }
+                Action::ReviewPackage
+                | Action::ReviewUninstall
+                | Action::ReviewRevocation
+                | Action::ReviewPin
+                | Action::ApproveInstall => {
                     match self.offline_action(page, action, window, cx) {
                         Ok(()) => return,
                         Err(problem) => message = Some(problem),
@@ -492,10 +508,7 @@ impl Desktop {
         );
         next.focus(focus, window, cx);
         if let Some(panel) = self.plugins.as_mut() {
-            #[cfg(feature = "devtools")]
-            {
-                panel.install = None;
-            }
+            panel.install = None;
             panel.page = next;
         }
         if action == Action::Refresh && !page.reviewing() {

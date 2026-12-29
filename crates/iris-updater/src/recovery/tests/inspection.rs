@@ -1,0 +1,235 @@
+//! Local fixtures have no install authority, signature, URL or real profile.
+use super::*;
+use iris_base::{fs_util::FileStamp, text::hex_encode};
+use serde_json::{Value, json};
+
+pub(super) fn inspect(root: &Path) -> Result<status::Selection> {
+    let t = target();
+    status::selector(
+        root,
+        &t.channel,
+        &t.install_type,
+        &t.repository,
+        Mode::Offline,
+    )
+}
+
+#[test]
+fn inspection_never_initializes_a_missing_control_or_recreates_its_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = Lab::fresh(temp.path());
+    let root = lab.control();
+    assert!(inspect(&root.join("missing")).is_err());
+    assert_eq!(inspect(&root), Err(Failure::InvalidRecord));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let writer = lab.initialize();
+    assert_eq!(inspect(&root), Err(Failure::NotReady));
+    drop(writer);
+    let lock = root.join("update-pair.lock");
+    let record = root.join("update-pair.json");
+    let before = FileStamp::read(&record).unwrap();
+    let original_lock = FileStamp::read(&lock).unwrap();
+    assert_eq!(inspect(&root).unwrap().sequence, 4);
+    assert_eq!(FileStamp::read(&record).unwrap(), before);
+    assert_eq!(FileStamp::read(&lock).unwrap(), original_lock);
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(inspect(&root), Err(Failure::InvalidRecord));
+    assert!(!lock.exists());
+    assert_eq!(FileStamp::read(&record).unwrap(), before);
+}
+
+#[test]
+fn inspection_rejects_a_wrong_scope_and_uses_the_writers_strict_decoder() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = Lab::fresh(temp.path());
+    let t = target();
+    let root = lab.control();
+    drop(lab.initialize());
+    let read = |channel, repo, mode| status::selector(&root, channel, &t.install_type, repo, mode);
+    assert_eq!(
+        read("dev", "fixture/next", Mode::Restricted),
+        Err(Failure::Disabled)
+    );
+    assert_eq!(
+        read("dev", "alpenl/IRIS", Mode::Offline),
+        Err(Failure::Trust)
+    );
+    assert_eq!(
+        read("dev", "fixture/other", Mode::Offline),
+        Err(Failure::InvalidRecord)
+    );
+    assert_eq!(
+        read("stable", "fixture/next", Mode::Offline),
+        Err(Failure::InvalidRecord)
+    );
+    let record = root.join("update-pair.json");
+    let mut bytes = fs::read(&record).unwrap();
+    bytes.push(b' ');
+    for invalid in [bytes, b"{}".to_vec(), vec![0; 8193]] {
+        fs::write(&record, &invalid).unwrap();
+        assert!(inspect(&root).is_err());
+        assert_eq!(fs::read(&record).unwrap(), invalid);
+    }
+}
+
+struct Assembly {
+    path: PathBuf,
+    player: PathBuf,
+    policy: PathBuf,
+    digest: String,
+    embedded: Value,
+}
+
+impl Assembly {
+    fn create(directory: &Path) -> Self {
+        let t = target();
+        let (name, exe, compliance) = match t.platform.as_str() {
+            "macos" => (
+                "Iris Next Dev.app",
+                "Contents/MacOS/iris",
+                "Contents/Resources/compliance",
+            ),
+            "windows" => ("Iris Next Dev", "iris.exe", "compliance"),
+            "linux" => (
+                "Iris Next Dev.AppDir",
+                "usr/bin/iris",
+                "usr/share/iris/compliance",
+            ),
+            _ => panic!("unsupported target"),
+        };
+        let path = directory.canonicalize().unwrap();
+        let root = path.join("payload").join(name);
+        let player = root.join(exe);
+        let policy = root.join(compliance).join("next-install.json");
+        fs::create_dir_all(player.parent().unwrap()).unwrap();
+        fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        fs::write(&player, FULL).unwrap();
+        let mut embedded = json!({
+            "schema": 1, "version":"0.0.71", "build":31, "commit":"5".repeat(40),
+            "identity": {
+                "channel":"dev", "platform":t.platform, "arch":t.arch, "install_type":t.install_type,
+                "app_id":"io.github.alpenl.iris-next.dev", "root":name, "executable":exe, "compliance":compliance,
+                "update_namespace":"io.github.alpenl.iris-next.dev.updates", "update_owner":"unbound",
+                "auto_update":false, "manifest_url":null, "trusted_origin":null, "signing_identity":null,
+                "legacy_notice":false, "replace_legacy":false, "migration":"explicit-separate-copy",
+                "inherit_credentials":false, "inherit_permissions":false
+            },
+            "files":{ (exe): { "size":FULL.len(), "sha256":hex_encode(&sha256(FULL)), "executable":true }}
+        });
+        let input = serde_json::to_vec(&embedded).unwrap();
+        let digest = hex_encode(&sha256(&input));
+        fs::write(path.join("next-build.json"), input).unwrap();
+        embedded.as_object_mut().unwrap().remove("files");
+        embedded["stage"] = json!("offline-unsigned");
+        embedded["release_eligible"] = json!(false);
+        embedded["input_sha256"] = json!(digest);
+        fs::write(&policy, serde_json::to_vec(&embedded).unwrap()).unwrap();
+        Self {
+            path,
+            player,
+            policy,
+            digest,
+            embedded,
+        }
+    }
+
+    fn read(&self) -> Result<status::Installation> {
+        status::staged_player(&self.path, &self.digest, Mode::Offline)
+    }
+}
+
+#[test]
+fn a_matching_player_and_build_still_have_no_update_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    let info = a.read().unwrap();
+    assert_eq!(info.version, "0.0.71");
+    assert_eq!(info.policy, Policy::Disabled);
+    assert_eq!(
+        status::installed(&a.player, Mode::Offline).unwrap(),
+        Some(info)
+    );
+    assert_eq!(
+        status::installed(&a.player, Mode::Restricted),
+        Err(Failure::Disabled)
+    );
+    assert_eq!(
+        status::staged_player(&a.path, &a.digest, Mode::Restricted),
+        Err(Failure::Disabled)
+    );
+    assert_eq!(
+        status::staged_player(&a.path, &"1".repeat(64), Mode::Offline),
+        Err(Failure::Trust)
+    );
+    let mut changed = a.embedded.clone();
+    changed["build"] = json!(32);
+    fs::write(&a.policy, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert_eq!(a.read(), Err(Failure::Trust));
+    fs::write(&a.policy, serde_json::to_vec(&a.embedded).unwrap()).unwrap();
+    fs::write(&a.player, vec![b'x'; FULL.len()]).unwrap();
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+    assert_eq!(fs::read(&a.player).unwrap(), vec![b'x'; FULL.len()]);
+    fs::write(&a.player, FULL).unwrap();
+    fs::write(a.path.join("next-build.json"), b"{}").unwrap();
+    assert_eq!(a.read(), Err(Failure::Trust));
+}
+
+#[test]
+fn local_metadata_cannot_enable_a_feed_claim_trust_or_inherit_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    for (key, replacement) in [
+        ("manifest_url", json!("latest.json")),
+        ("trusted_origin", json!("old")),
+        ("signing_identity", json!("self")),
+        ("legacy_notice", json!(true)),
+        ("replace_legacy", json!(true)),
+        ("inherit_credentials", json!(true)),
+        ("inherit_permissions", json!(true)),
+        ("auto_update", json!(true)),
+        ("executable", json!("../other")),
+        ("update_owner", json!("self")),
+        ("arch", json!("other")),
+        ("channel", json!("stable")),
+    ] {
+        let mut input = a.embedded.clone();
+        input["identity"][key] = replacement;
+        fs::write(&a.policy, serde_json::to_vec(&input).unwrap()).unwrap();
+        assert_eq!(
+            status::installed(&a.player, Mode::Offline),
+            Err(Failure::Trust),
+            "{key}"
+        );
+    }
+    let mut input = a.embedded.clone();
+    input["identity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("manifest_url");
+    fs::write(&a.policy, serde_json::to_vec(&input).unwrap()).unwrap();
+    assert_eq!(
+        status::installed(&a.player, Mode::Offline),
+        Err(Failure::Trust)
+    );
+    fs::write(&a.policy, b"{\"schema\":1,\"schema\":1}").unwrap();
+    assert_eq!(
+        status::installed(&a.player, Mode::Offline),
+        Err(Failure::InvalidRecord)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inspection_rejects_linked_directories_and_replaced_players() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    let other = tempfile::tempdir().unwrap();
+    let alias = other.path().canonicalize().unwrap().join("alias");
+    symlink(&a.path, &alias).unwrap();
+    assert!(status::staged_player(&alias, &a.digest, Mode::Offline).is_err());
+    let moved = a.player.with_extension("other");
+    fs::rename(&a.player, &moved).unwrap();
+    symlink(moved, &a.player).unwrap();
+    assert!(a.read().is_err());
+}

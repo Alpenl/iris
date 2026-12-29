@@ -2727,6 +2727,7 @@ dependencies = [
  "iris-data",
  "iris-media",
  "iris-plugin-host",
+ "iris-updater",
  "objc",
  "raw-window-handle",
  "serde",
@@ -2737,6 +2738,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -2786,8 +2788,10 @@ name = "iris-cli"
 version = "0.0.67"
 dependencies = [
  "iris-api",
+ "ring",
  "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]

@@ -327,6 +327,21 @@ impl Desktop {
         }
     }
 
+    pub(in crate::ui) fn begin_named_request(
+        &mut self,
+        request: PlaylistRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.player.awaiting_playlist(&request) || !self.library_available() {
+            return;
+        }
+        self.inputs.request();
+        self.inputs.navigation.detach_source();
+        self.gallery.follow(None);
+        self.queue_action(QueueAction::Resolve(request), window, cx);
+    }
+
     fn resolve_source(
         &mut self,
         request: PlaylistRequest,
@@ -353,6 +368,7 @@ impl Desktop {
             .inputs
             .navigation
             .granted_path(&self.player, &request, session)
+            .or_else(|| self.gallery.playlist_path(key, session))
         else {
             self.message = Some("请重新选择媒体并授予访问权限");
             cx.notify();
@@ -428,7 +444,7 @@ impl Desktop {
         self.inputs.resolving = None;
         self.inputs.checking = None;
         self.gallery
-            .follow(self.inputs.navigation.batch.start_row());
+            .follow(self.inputs.navigation.visible_target(&self.player));
         let id = request.id();
         // The player has already moved to a new generation. Never leave the
         // previous worker audible or its frame visible while a file check waits.

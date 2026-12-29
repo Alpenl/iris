@@ -678,4 +678,5 @@ fn stale_tickets_and_corrupt_or_substituted_selectors_fail_closed() {
     assert_eq!(fs::read(file).unwrap(), b"{");
 }
 
+mod inspection;
 mod restarts;

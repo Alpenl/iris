@@ -380,6 +380,32 @@ impl PendingFile {
         Ok((bytes, before))
     }
 
+    /// Borrow a complete private input for a path-only local decoder. Never
+    /// publishes or transfers ownership. Keep this stage alive until the
+    /// decoder has joined. Recheck the grant, stage and stamp before opening.
+    pub fn verified_input(
+        &mut self,
+        mut allowed: impl FnMut() -> bool,
+    ) -> io::Result<(&Path, FileStamp)> {
+        if self.confirmed != self.size {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let (hash, stamp) = self.verified(&mut allowed)?;
+        if self
+            .expected_sha256
+            .is_some_and(|expected| hash != expected)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if !allowed() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        self.check()?;
+        let path = self.file.as_ref().ok_or(ErrorKind::BrokenPipe)?.path();
+        FileStamp::verify(path, Some(&stamp))?;
+        Ok((path, stamp))
+    }
+
     /// A successful no-clobber move is the commit point. Never retry a completed save.
     pub fn publish(&mut self, mut allowed: impl FnMut() -> bool) -> io::Result<[u8; 32]> {
         if self.confirmed != self.size {
@@ -576,12 +602,48 @@ mod tests {
             stage.publish(|| true).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+        assert_eq!(
+            stage.verified_input(|| true).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
         let scratch = stage.file.as_ref().unwrap().path().to_owned();
         fs::rename(&scratch, root.path().join("moved")).unwrap();
         fs::write(&scratch, b"mine").unwrap();
         assert!(stage.publish(|| true).is_err());
         drop(stage);
         assert_eq!(fs::read(scratch).unwrap(), b"mine");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_private_input_never_publishes_or_accepts_late_withdrawal_or_replacement() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("save");
+        let mut stage = NewFile::selected(&path).unwrap().stage(2, None).unwrap();
+        stage.append(b"a").unwrap();
+        assert_eq!(
+            stage.verified_input(|| true).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        stage.append(b"b").unwrap();
+        let mut allowed = true;
+        assert_eq!(
+            stage
+                .verified_input(|| std::mem::take(&mut allowed))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+        let (scratch, stamp) = stage.verified_input(|| true).unwrap();
+        let scratch = scratch.to_owned();
+        assert_ne!(path, scratch);
+        assert_eq!(fs::read(&scratch).unwrap(), b"ab");
+        FileStamp::verify(&scratch, Some(&stamp)).unwrap();
+        fs::rename(&scratch, root.path().join("moved")).unwrap();
+        fs::write(&scratch, b"ab").unwrap();
+        assert!(stage.verified_input(|| true).is_err());
+        drop(stage);
+        assert_eq!(fs::read(scratch).unwrap(), b"ab");
         assert!(!path.exists());
     }
 
@@ -655,6 +717,7 @@ mod tests {
         fs::rename(&folder, root.path().join("old")).unwrap();
         fs::create_dir(&folder).unwrap();
         assert!(anchor.sibling("other".as_ref()).is_err());
+        assert!(stage.verified_input(|| true).is_err());
         assert!(stage.publish(|| true).is_err());
         drop(stage);
         assert_eq!(folder.read_dir().unwrap().count(), 0);

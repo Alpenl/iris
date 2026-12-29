@@ -62,7 +62,7 @@ pub fn pin_check(root: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(super) fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut file = File::create_new(path)?;
     let result = file.write_all(data).and_then(|()| file.sync_all());
     if result.is_err() {

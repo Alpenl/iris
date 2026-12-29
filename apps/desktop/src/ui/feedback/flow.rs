@@ -203,6 +203,32 @@ mod tests {
     }
 
     #[test]
+    fn help_and_draft_actions_cycle_back_to_the_document_in_both_directions() {
+        assert_eq!(
+            choices(Page::Help, Storage::Off, false, false, false, false),
+            [Back, Source, Release, Plugins, Security]
+        );
+        for (page, storage) in [
+            (Page::Help, Storage::Off),
+            (Page::Review, Storage::Written),
+            (Page::Review, Storage::Reviewed),
+            (Page::Draft, Storage::Reviewed),
+            (Page::Draft, Storage::Retry),
+        ] {
+            let count = 1 + choices(page, storage, false, false, false, false).len();
+            for shift in [false, true] {
+                let mut current = 0;
+                for step in 1..count {
+                    current = next(current, count, shift, false);
+                    assert_eq!(current, if shift { count - step } else { step });
+                    assert_eq!(next(current, count, shift, true), 0);
+                }
+                assert_eq!(next(current, count, shift, false), 0);
+            }
+        }
+    }
+
+    #[test]
     fn navigation_never_focuses_an_unmounted_control() {
         assert_eq!(next(0, 4, false, false), 1);
         assert_eq!(next(0, 4, true, false), 3);

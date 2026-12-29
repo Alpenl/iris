@@ -1,0 +1,284 @@
+//! Explicit offline commands. No window, worker, media, implicit profile or
+//! command-line switch that can bypass reviewing this particular operation.
+mod command;
+mod inventory;
+#[cfg(test)]
+mod tests;
+
+use super::{Mode, ProfileAction, Scope, parse_with_profile, profile::checked_parent};
+use command::{Action, Request};
+use inventory::Inventory;
+use iris_base::{fs_util::new_file::checkpoint_digest, text::hex_encode};
+use iris_data::{
+    Profile, ProfileMode, backup,
+    db::{Database, DbError},
+    import::{self, ImportError, Outcome, Status},
+};
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Write},
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const BUSY: &str = "profile maintenance busy, close the other instance and retry";
+const CHANGED: &str = "profile maintenance source or target changed, preview again";
+const CONFLICT: &str = "profile maintenance conflict, existing data cannot be overwritten";
+const INVALID: &str = "profile maintenance requires an existing normal profile and a separate, explicit local directory";
+const OUTPUT: &str = "profile maintenance output unavailable";
+
+fn database_error(error: DbError) -> &'static str {
+    match error {
+        DbError::Busy => BUSY,
+        DbError::Stale => CHANGED,
+        DbError::Conflict => CONFLICT,
+        DbError::Invalid => INVALID,
+        DbError::Storage => {
+            "profile maintenance storage unavailable, check the files and free space"
+        }
+        DbError::ReadOnly => "profile maintenance access denied or unfinished transaction",
+        DbError::Corrupt => "profile maintenance found damaged data, preserve the originals",
+        DbError::Unsupported => "profile maintenance requires a compatible database",
+        DbError::Limit => "profile maintenance size limit exceeded",
+    }
+}
+
+fn import_error(error: ImportError) -> &'static str {
+    match error {
+        ImportError::Busy => BUSY,
+        ImportError::Conflict => CONFLICT,
+        ImportError::SourceChanged | ImportError::TargetChanged | ImportError::Expired => CHANGED,
+        ImportError::Unfinished => "profile maintenance found an unfinished legacy operation",
+        ImportError::InvalidSource | ImportError::Unavailable => {
+            "profile maintenance legacy source unavailable or invalid"
+        }
+        ImportError::NoPreferences => "profile maintenance found no supported preferences",
+        ImportError::Database(err) => database_error(err),
+        ImportError::Target(kind) => database_error(io::Error::from(kind).into()),
+    }
+}
+
+fn status(status: Status) -> Result<&'static str> {
+    match status {
+        Status::Ready => Ok("ready"),
+        Status::AlreadyMatches => Ok("already-matches"),
+        Status::Conflict => Err(CONFLICT),
+        Status::Expired => Err(CHANGED),
+    }
+}
+
+fn imported(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Imported => "outcome=imported",
+        Outcome::AlreadyMatches => "outcome=already-matches",
+    }
+    .to_owned()
+}
+
+fn summary(report: &backup::Report) -> String {
+    format!(
+        "revision={} notes={} drafts={} missing_frames={} detached={} unrecognized={} skipped={} already_present={} to_copy={} write_bytes={}",
+        report.revision,
+        report.notes,
+        report.drafts,
+        report.missing_frames.len(),
+        report.detached,
+        report.unrecognized,
+        report.skipped,
+        report.already_present,
+        report.to_copy,
+        report.write_bytes
+    )
+}
+
+/// None means ordinary startup. Once recognized, even a malformed command
+/// must return an error here instead of falling through to the window.
+pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
+    let parsed = command::parse(args)?;
+    Some(parsed.and_then(|request| {
+        let operation = request.action;
+        let action = operation.name();
+        let mut output = io::stdout().lock();
+        let done = session(request, |details, code| {
+            writeln!(
+                output,
+                "iris-next: preview action={action} {details} confirm={code}"
+            )
+            .and_then(|()| output.flush())
+            .map_err(|_| OUTPUT)?;
+            let input = io::stdin();
+            if input.is_terminal() {
+                let scope = match operation {
+                    Action::Backup => "Copy the library and native originals only. Settings, permissions and loose files are excluded.",
+                    Action::Restore => "Restore the missing library to its original profile. Keep the original profile identity.",
+                    Action::Repair => "Fill in missing originals for unchanged records. The library will not be replaced.",
+                    Action::Preferences => "Copy supported preferences only. Accounts and permissions stay unchanged.",
+                    Action::Note(_) => "Copy one note and verified frames. Media files will not be opened or matched.",
+                };
+                writeln!(
+                    io::stderr().lock(),
+                    "{scope}\nEnter 'confirm {code}' to proceed or 'cancel' to stop."
+                )
+                .map_err(|_| OUTPUT)?;
+            }
+            command::confirmed(input.lock(), code)
+        })?;
+        match done {
+            Some(details) => writeln!(output, "iris-next: completed action={action} {details}"),
+            None => writeln!(output, "iris-next: cancelled action={action}"),
+        }
+        .and_then(|()| output.flush())
+        .map_err(|_| OUTPUT)
+    }))
+}
+
+fn session(
+    request: Request<'_>,
+    answer: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<Option<String>> {
+    let (launch, selection) =
+        parse_with_profile(request.selector.iter().cloned()).map_err(|_| INVALID)?;
+    if launch.mode != Mode::Normal
+        || launch.check
+        || !launch.paths.is_empty()
+        || selection.is_none()
+    {
+        return Err(INVALID);
+    }
+    let scope = Scope::acquire(launch.mode)
+        .and_then(|scope| scope.select(selection, &[]))
+        .map_err(|_| INVALID)?;
+    let result = execute(&scope, request, answer);
+    scope
+        .finish()
+        .map_err(|_| "profile maintenance temporary session cleanup failed")?;
+    result
+}
+
+fn execute(
+    scope: &Scope,
+    request: Request<'_>,
+    answer: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<Option<String>> {
+    if !scope
+        .persistent
+        .as_ref()
+        .is_some_and(|s| !s.portable && s.action == ProfileAction::Window)
+    {
+        return Err(INVALID);
+    }
+    let parent = scope.profile_parent().ok_or(INVALID)?;
+    let folder = checked_parent(request.directory).map_err(|_| INVALID)?;
+    let profile = Profile::reopen(&parent, ProfileMode::Normal, false)
+        .map_err(|e| database_error(e.into()))?;
+    let root = profile.root().map_err(|_| CHANGED)?;
+    if folder.starts_with(root) || root.starts_with(&folder) {
+        return Err(INVALID);
+    }
+
+    // The randomly selected launch directory distinguishes even two separate
+    // processes with equal profile session numbers and identical summaries.
+    // Only the in-memory preview carries authority. It rechecks the original
+    // source, destination and lease after the user answers.
+    let approve = |details: &str, transaction: u64| {
+        let stem = match request.action {
+            Action::Note(stem) => stem,
+            _ => "",
+        };
+        let digest = checkpoint_digest(&[
+            scope.directory.path().as_os_str().as_encoded_bytes(),
+            &std::process::id().to_be_bytes(),
+            &profile.id().to_be_bytes(),
+            &profile.session_id().to_be_bytes(),
+            request.action.name().as_bytes(),
+            stem.as_bytes(),
+            folder.as_os_str().as_encoded_bytes(),
+            &transaction.to_be_bytes(),
+            details.as_bytes(),
+        ]);
+        if !answer(details, &hex_encode(&digest))? {
+            return Ok(false);
+        }
+        if scope.profile_parent().as_ref() != Some(&parent)
+            || checked_parent(request.directory).ok().as_ref() != Some(&folder)
+            || profile.root().is_err()
+        {
+            return Err(CHANGED);
+        }
+        Ok(true)
+    };
+
+    let completed = match request.action {
+        Action::Backup => {
+            let db = Database::open_read_only(&profile).map_err(database_error)?;
+            let before = Inventory::inspect(&db, &folder).map_err(database_error)?;
+            if !approve(&before.details, db.revision().map_err(database_error)?)? {
+                return Ok(None);
+            }
+            before.verify(&db, &folder).map_err(|_| CHANGED)?;
+            summary(&backup::create(&db, &folder).map_err(database_error)?)
+        }
+        Action::Restore | Action::Repair => {
+            let db = if request.action == Action::Repair {
+                Some(Database::open_current(&profile).map_err(database_error)?)
+            } else {
+                None
+            };
+            let plan = match &db {
+                Some(db) => backup::preview_repair(db, &folder),
+                None => backup::preview_restore(&profile, &folder),
+            }
+            .map_err(database_error)?;
+            let details = summary(plan.report());
+            let revision = plan.report().revision;
+            if !approve(&details, revision)? {
+                plan.cancel();
+                return Ok(None);
+            }
+            if let Some(db) = db {
+                summary(&plan.repair(&db).map_err(database_error)?)
+            } else {
+                let restored = plan.restore(&profile).map_err(database_error)?;
+                if restored.revision().map_err(database_error)? != revision {
+                    return Err(CHANGED);
+                }
+                details
+            }
+        }
+        Action::Preferences => {
+            let mut plan = import::preview(&folder, &profile).map_err(import_error)?;
+            let details = format!(
+                "status={} source_bytes={} write_bytes={} differences={} omitted={}",
+                status(plan.status())?,
+                plan.source_bytes(),
+                plan.write_bytes(),
+                plan.difference_count(),
+                plan.omitted()
+            );
+            if !approve(&details, plan.transaction_id())? {
+                plan.cancel();
+                return Ok(None);
+            }
+            imported(plan.confirm(&profile).map_err(import_error)?)
+        }
+        Action::Note(stem) => {
+            let mut db = Database::open_current(&profile).map_err(database_error)?;
+            // An offline import grants no permission to open or match media.
+            let mut plan =
+                import::notes::preview(&folder, stem, &db, None).map_err(import_error)?;
+            let details = format!(
+                "status={} source_bytes={} write_bytes={} issues={} unmatched={}",
+                status(plan.status())?,
+                plan.source_bytes(),
+                plan.write_bytes(),
+                plan.issues().len(),
+                stem != "notes"
+            );
+            if !approve(&details, plan.transaction_id())? {
+                plan.cancel();
+                return Ok(None);
+            }
+            imported(plan.confirm(&mut db, None).map_err(import_error)?.0)
+        }
+    };
+    Ok(Some(completed))
+}

@@ -22,6 +22,7 @@ use std::{
 use std::path::PathBuf;
 
 mod playback;
+mod preferences;
 #[cfg(feature = "devtools")]
 mod probe;
 #[cfg(feature = "devtools")]
@@ -29,11 +30,13 @@ mod restart;
 mod session;
 use playback::Playback;
 pub(super) use playback::configured_action;
+pub(super) use preferences::Edit as PlaybackEdit;
 
 #[derive(Default)]
 struct Windows {
     opening: usize,
     playback: Playback,
+    edits: Option<preferences::Writes>,
     latest_playing: Option<iris_app::LoadId>,
     quitting: bool,
     cleanup_failed: bool,
@@ -76,6 +79,7 @@ pub fn launch(
     let associations = mode.accepts_associations();
     #[cfg(feature = "devtools")]
     let associations = associations && scope.fixture.is_none();
+    let source_root = super::sources::SourceRoot::capture(&scope);
     // Storage runs on the writer before the platform event loop starts.
     let mut session = futures::executor::block_on(session::Session::activate(scope))?;
     if session.maintenance() {
@@ -104,6 +108,7 @@ pub fn launch(
         .filter(|(expected, client)| *expected == client.profile_id())
         .map(|(id, client)| (id, client.session_id()));
     let playback = session.playback();
+    let edits = session.editable_revision().map(preferences::Writes::new);
     let history = profile
         .clone()
         .filter(|_| session.resume_playback())
@@ -148,12 +153,14 @@ pub fn launch(
     application
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
+            cx.set_global(source_root);
             cx.set_global(layout.unwrap_or_default());
             super::feed::MediaTargets::install(mode, cx);
             let plugin_center =
                 (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
             cx.set_global(Windows {
                 playback,
+                edits,
                 profile,
                 #[cfg(feature = "devtools")]
                 fixture_session,
@@ -181,6 +188,7 @@ pub fn launch(
                 let failed = windows.cleanup_failed;
                 let history = windows.history.take();
                 windows.profile = None;
+                windows.edits = None;
                 let plugins = windows.plugin_center.take();
                 let owners = std::mem::take(&mut windows.owners);
                 let tasks: Vec<_> = owners
@@ -260,6 +268,12 @@ pub fn launch(
 }
 
 impl Windows {
+    // Window mode belongs to the destination. A private peer opened by a
+    // normal process cannot inherit any of that process's profile services.
+    fn normal(&self, mode: startup::Mode) -> Option<&Self> {
+        (mode == startup::Mode::Normal && !self.quitting).then_some(self)
+    }
+
     fn open_urls(cx: &mut App, urls: Vec<String>) {
         if cx.global::<Self>().quitting || urls.is_empty() {
             return;
@@ -296,19 +310,12 @@ impl Windows {
         }
         windows.opening += 1;
         let task = cx.open_window(options, move |window, cx| {
-            let windows = cx.global::<Self>();
-            let (profile, history, shared_center) =
-                if mode == startup::Mode::Normal && !windows.quitting {
-                    (
-                        windows.profile.clone(),
-                        windows.history.clone(),
-                        windows.plugin_center.clone(),
-                    )
-                } else {
-                    (None, None, None)
-                };
-            let plugin_center =
-                shared_center.unwrap_or_else(|| cx.new(|_| PluginCenter::new(mode)));
+            let normal = cx.global::<Self>().normal(mode);
+            let profile = normal.and_then(|w| w.profile.clone());
+            let history = normal.and_then(|w| w.history.clone());
+            let plugin_center = normal
+                .and_then(|w| w.plugin_center.clone())
+                .unwrap_or_else(|| cx.new(|_| PluginCenter::new(mode)));
             let root = cx.new(|cx| Desktop::new(mode, profile, history, plugin_center, window, cx));
             let windows = cx.global_mut::<Self>();
             windows
@@ -391,14 +398,54 @@ impl Desktop {
     }
 
     pub(super) fn new_window(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.player.phase() == Phase::Closed || self.modal_open() || self.choosing {
-            return;
+        self.open_peer(self.mode, window, cx);
+    }
+
+    pub(super) fn can_open_private(&self) -> bool {
+        self.mode.allows_peer(startup::Mode::Private)
+            && self.player.phase() != Phase::Closed
+            && !self.choosing
+    }
+
+    pub(super) fn new_private_window(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.can_open_private() && self.open_peer(startup::Mode::Private, window, cx)
+    }
+
+    fn open_peer(
+        &mut self,
+        destination: startup::Mode,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mode.allows_peer(destination)
+            || self.player.phase() == Phase::Closed
+            || self.modal_open()
+            || self.choosing
+        {
+            return false;
         }
+        let id = window.window_handle().window_id();
+        let windows = cx.global::<Windows>();
+        if windows.quitting
+            || windows
+                .owners
+                .get(&id)
+                .is_none_or(|view| view.entity_id() != cx.entity_id())
+        {
+            return false;
+        }
+        // No media, queue, open request or saved window placement is carried
+        // into the new private window. Its own inputs start out empty.
+        let options = if destination == startup::Mode::Private {
+            window_placement::initial(destination, cx)
+        } else {
+            window_placement::peer(window, cx)
+        };
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let options = window_placement::peer(window, cx);
         let origin = cx.weak_entity();
-        Windows::open(cx, options, self.mode, Some(origin), |_, _, _| {});
+        Windows::open(cx, options, destination, Some(origin), |_, _, _| {});
+        true
     }
 
     pub(super) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {

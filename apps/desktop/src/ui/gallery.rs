@@ -11,6 +11,7 @@ use iris_app::{LocalBatch, Phase, playlist::SourceBrowser};
 use state::{Dock, Filter, Layout, Mode, Mount, Pick, Row, Rows};
 
 mod filmstrip;
+mod lists;
 mod local;
 mod panel;
 mod previews;
@@ -39,6 +40,7 @@ enum Command {
     Add,
     Cancel,
     Filmstrip,
+    Lists,
 }
 
 // The header ends at 13, lyrics use 14–15 and the palette starts at 24.
@@ -47,7 +49,7 @@ enum Command {
 const LIST_TAB: isize = 18;
 const LIBRARY_TAB: isize = LIST_TAB + 2;
 
-const CONTROLS: [Command; 10] = [
+const CONTROLS: [Command; 11] = [
     Command::Density,
     Command::Side,
     Command::Close,
@@ -58,6 +60,7 @@ const CONTROLS: [Command; 10] = [
     Command::Add,
     Command::Cancel,
     Command::Filmstrip,
+    Command::Lists,
 ];
 
 struct Panel {
@@ -80,6 +83,7 @@ pub(super) struct Gallery {
     pub(super) trigger: FocusHandle,
     panel: Option<Panel>,
     strip: Option<filmstrip::Strip>,
+    lists: lists::Lists,
     previews: previews::Previews,
     resume_button: Option<usize>,
     mount: Mount,
@@ -100,6 +104,7 @@ impl Gallery {
             trigger: cx.focus_handle().tab_index(13).tab_stop(true),
             panel: None,
             strip: None,
+            lists: lists::Lists::default(),
             previews: previews::Previews::default(),
             resume_button: None,
             mount: Mount::default(),
@@ -167,6 +172,7 @@ impl Gallery {
         target: Option<usize>,
         window: &mut Window,
     ) {
+        self.lists.view = None;
         self.previews.clear(window);
         if let Some(strip) = self.strip.as_mut() {
             strip.wheel = state::Wheel::default();
@@ -194,7 +200,7 @@ impl Gallery {
     }
 
     /// The accepted batch may be unrelated to the still-playing queue.
-    /// Pass the batch's own start_row after Navigation::follow.
+    /// A named or unrelated queue has no visible directory target.
     pub(super) fn follow(&mut self, target: Option<usize>) {
         // A retry or a return to the same visible card must check the file
         // again, even when the earlier thumbnail was an error.
@@ -211,6 +217,7 @@ impl Gallery {
     }
 
     fn unmount(&mut self, reason: Hide, window: &mut Window) {
+        self.lists.view = None;
         self.mount = Mount::default();
         match reason {
             Hide::Switch => self.previews.suspend(window),
@@ -246,7 +253,8 @@ impl Gallery {
     }
 
     pub(super) fn focused(&self, window: &Window) -> bool {
-        self.panel.as_ref().is_some_and(|p| p.focused(window))
+        self.lists.view.as_ref().is_some_and(|v| v.focused(window))
+            || self.panel.as_ref().is_some_and(|p| p.focused(window))
             || self.strip.as_ref().is_some_and(|s| s.focused(window))
             || self.retry_focused(window)
     }
@@ -308,7 +316,10 @@ impl Desktop {
     }
 
     fn gallery_live(&self, mount: &Mount) -> bool {
-        self.gallery_enabled() && self.gallery.panel.is_some() && self.gallery.mount.same(mount)
+        self.gallery_enabled()
+            && self.gallery.panel.is_some()
+            && self.gallery.lists.view.is_none()
+            && self.gallery.mount.same(mount)
     }
 
     fn show_gallery(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,6 +334,8 @@ impl Desktop {
                     Command::Filter(_) | Command::Hover => 17,
                     Command::Add | Command::Cancel => LIBRARY_TAB,
                     Command::Filmstrip => LIBRARY_TAB + 1,
+                    // Keep the existing filmstrip → width keyboard sequence.
+                    Command::Lists => LIBRARY_TAB + 3,
                 })
             }),
             list: tab(LIST_TAB),
@@ -369,7 +382,11 @@ impl Desktop {
                 .filter(|&i| {
                     !matches!(
                         CONTROLS[i],
-                        Command::Close | Command::Add | Command::Cancel | Command::Filmstrip
+                        Command::Close
+                            | Command::Add
+                            | Command::Cancel
+                            | Command::Filmstrip
+                            | Command::Lists
                     )
                 });
             self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
@@ -455,6 +472,7 @@ impl Desktop {
         let top = gallery.top();
         match command {
             Command::Close => return self.hide_gallery(Hide::Close, window, cx),
+            Command::Lists => return self.open_playlists(window, cx),
             Command::Filmstrip => return self.toggle_filmstrip(window, cx),
             Command::Add | Command::Cancel => {
                 // A retained Cancel action must never start a new scan or
@@ -496,6 +514,7 @@ impl Desktop {
         if !self.gallery_enabled()
             || self.gallery_stale()
             || !self.gallery.mount.same(mount)
+            || self.gallery.lists.view.is_some()
             || !pick.accepts(mount, &self.gallery.rows, index, row)
         {
             return;
@@ -573,6 +592,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.gallery_enabled() && self.gallery.lists.view.is_some() {
+            return self.playlist_key(event, window, cx);
+        }
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         if !self.gallery_enabled() || mods.control || mods.platform || mods.alt || key == "tab" {

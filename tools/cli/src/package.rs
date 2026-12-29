@@ -87,11 +87,44 @@ pub(super) struct Display {
     pub checked: Vec<(String, Vec<u8>)>,
 }
 
+pub(super) type Files = BTreeMap<String, Vec<u8>>;
+
+#[derive(Clone, Copy)]
+enum Root<'a> {
+    Directory(&'a Path),
+    Archive(&'a Files),
+}
+
+impl Root<'_> {
+    fn read(self, path: &str, limit: usize) -> Result<Vec<u8>, InputError> {
+        match self {
+            Self::Directory(dir) => input::read(&input::reference(dir, path)?, limit),
+            Self::Archive(files) => match files.get(path) {
+                None => Err(InputError::Unreadable),
+                Some(data) if data.len() > limit => Err(InputError::TooLarge),
+                Some(data) => Ok(data.clone()),
+            },
+        }
+    }
+
+    fn has_module(self) -> Result<bool, Diagnostic> {
+        match self {
+            Self::Archive(files) => Ok(files.contains_key("plugin.wasm")),
+            Self::Directory(dir) => match dir.join("plugin.wasm").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(Diagnostic::input(MANIFEST, "entry", InputError::Unreadable)),
+                Ok(_) => Ok(true),
+            },
+        }
+    }
+}
+
 struct Project<'a> {
-    root: &'a Path,
+    root: Root<'a>,
     remaining: usize,
     reads: usize,
     display: Option<&'a mut Display>,
+    regions: BTreeSet<String>,
 }
 
 impl Project<'_> {
@@ -101,8 +134,9 @@ impl Project<'_> {
         if self.reads > ENTRY_LIMIT {
             return Err(contract(field, "too many referenced files"));
         }
-        let data = input::reference(self.root, path)
-            .and_then(|file| input::read(&file, limit.min(self.remaining)))
+        let data = self
+            .root
+            .read(path, limit.min(self.remaining))
             .map_err(|e| Diagnostic::input(path, field, e))?;
         self.remaining -= data.len();
         Ok(data)
@@ -213,6 +247,10 @@ impl Project<'_> {
                 "Check the declared minimum API against the capabilities used by this view.",
             ));
         }
+        if !self.regions.is_disjoint(&scope.region_ids) {
+            return Err(contract("view", "duplicate region across package views"));
+        }
+        self.regions.extend(scope.region_ids);
         components.merge(&scope.component, file).map_err(|err| {
             Diagnostic::new(
                 file,
@@ -293,8 +331,29 @@ pub(super) fn inspect_with_display(
     mode: Mode,
     display: Option<&mut Display>,
 ) -> Result<&'static str, Diagnostic> {
+    inspect_source(Root::Directory(root), data, mode, display)
+}
+
+pub(super) fn inspect_archive(
+    files: &Files,
+    display: Option<&mut Display>,
+) -> Result<(), Diagnostic> {
+    let manifest = files
+        .get(MANIFEST)
+        .ok_or_else(|| contract("$", "missing plugin.json"))?;
+    inspect_source(Root::Archive(files), manifest, Mode::Check, display).map(|_| ())
+}
+
+fn inspect_source(
+    root: Root<'_>,
+    data: &[u8],
+    mode: Mode,
+    display: Option<&mut Display>,
+) -> Result<&'static str, Diagnostic> {
     let mut wire = json::parse(MANIFEST, data)?;
-    if wire.get("layout").is_some() || wire.get("button").is_some() {
+    if matches!(root, Root::Directory(_))
+        && (wire.get("layout").is_some() || wire.get("button").is_some())
+    {
         return samples::workspace(data, &wire);
     }
     // Manifest denies unknown root fields on the original bytes, and omits
@@ -319,6 +378,7 @@ pub(super) fn inspect_with_display(
         remaining: EXPANDED_LIMIT.saturating_sub(data.len()),
         reads: 1,
         display,
+        regions: BTreeSet::new(),
     };
     project.assets(&manifest)?;
     if mode == Mode::Check {
@@ -333,12 +393,8 @@ pub(super) fn inspect_with_display(
                     "Build the declared WebAssembly module before checking.",
                 ));
             }
-        } else {
-            match root.join("plugin.wasm").symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return Err(Diagnostic::input(MANIFEST, "entry", InputError::Unreadable)),
-                Ok(_) => return Err(contract("entry", "undeclared Wasm entry")),
-            }
+        } else if root.has_module()? {
+            return Err(contract("entry", "undeclared Wasm entry"));
         }
         Ok("unpacked_declarations_and_entry_header")
     } else {

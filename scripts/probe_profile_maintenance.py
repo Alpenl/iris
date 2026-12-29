@@ -1,0 +1,444 @@
+"""Exercise the ordinary desktop's maintenance commands in new private directories.
+
+The only inputs are a player binary and an optional Linux development library.
+Only the player initializes the database, publishes imports and restores files.
+Synthetic old-format notes and preferences are written by this script.
+"""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+
+if __package__:
+    from . import probe_profile_restart as restart
+else:
+    import probe_profile_restart as restart
+
+
+require = restart.require
+snapshot = restart.snapshot
+DATABASE = "library.sqlite3"
+OMITTED = b"synthetic-private-marker"
+SETTINGS = (b"seek_step=2.5\nresume_playback=false\ntelemetry_enabled=true\n"
+            b"privacy_mode=true\nplugin_developer_mode=true\naccount_token=" + OMITTED + b"\n")
+PREFERENCES = b"resume_playback = false\nseek_step = 2.5\n"
+# A single gray pixel with one-bit DC and AC codes, no metadata or external codec.
+FRAME = bytes.fromhex(
+    "ffd8 ffdb004300" + "01" * 64 + "ffc0000b080001000101011100"
+    "ffc400260001" + "00" * 16 + "1001" + "00" * 16 + "ffda0008010100003f003fffd9"
+)
+FRAME_DIGEST = hashlib.sha256(FRAME).hexdigest()
+MARKDOWN = (f"# 原稿\r\n> 字幕与转写\r\n[时间](#t=400)\r\n![帧](attachment:{FRAME_DIGEST})\r\n"
+            f"![未找到](attachment:{'ab' * 32})\r\n").encode()
+DETACHED = b"earlier revision\n"
+UNMATCHED = b"[time](#t=400)\n"
+UNMATCHED_STEM = hashlib.sha256(b"unavailable synthetic media").hexdigest()
+LIMIT = 1024
+OPTIONS = {
+    "backup": "--backup-profile",
+    "restore": "--restore-profile",
+    "repair": "--repair-profile",
+    "import-preferences": "--import-preferences",
+    "import-note": "--import-note",
+}
+ERRORS = {
+    "busy": b"busy, close the other instance and retry",
+    "changed": b"source or target changed, preview again",
+    "conflict": b"conflict, existing data cannot be overwritten",
+    "reply": b"confirmation rejected; preview again",
+    "legacy": b"legacy source unavailable or invalid",
+    "unfinished": b"found an unfinished legacy operation",
+    "storage": b"storage unavailable, check the files and free space",
+    "journal": b"access denied or unfinished transaction",
+    "invalid": b"requires an existing normal profile and a separate, explicit local directory",
+    "damaged": b"found damaged data, preserve the originals",
+}
+
+
+def create(path, content=b""):
+    with path.open("xb") as stream:
+        stream.write(content)
+
+
+def legacy_source(folder):
+    notes = folder / "notes"
+    images = notes / "notes.attachments" / hashlib.sha256(b"notes").hexdigest()
+    images.mkdir(parents=True, mode=0o700)
+    for path in (folder / ".iris-instance.lock", folder / ".iris-profile-restore.lock",
+                 notes / "notes.lock", images / ".lock"):
+        create(path)
+    create(folder / "settings.conf", SETTINGS)
+    create(notes / "notes.md", MARKDOWN)
+    create(notes / (UNMATCHED_STEM + ".lock"))
+    create(notes / (UNMATCHED_STEM + ".md"), UNMATCHED)
+    create(images / (FRAME_DIGEST + ".jpg"), FRAME)
+    create(images / "unreferenced.jpg", OMITTED)
+
+
+def receipt(line, phase, action, expected):
+    """Match all fields against independently derived values before confirming."""
+    error = f"unexpected {action} {phase} receipt"
+    require(len(line) <= LIMIT and line.endswith(b"\n") and line.count(b"\n") == 1, error)
+    items = line[:-1].split(b" ")
+    require(items[:3] == [b"iris-next:", phase.encode(), b"action=" + action.encode()], error)
+    pairs = items[3:]
+    token = None
+    if phase == "preview":
+        require(pairs and re.fullmatch(rb"confirm=[0-9a-f]{64}", pairs[-1]), error)
+        token = pairs.pop()[8:]
+    fields = {key.encode() + b"=" + str(value).encode() for key, value in expected.items()}
+    require(len(pairs) == len(fields) and set(pairs) == fields, error)
+    return token
+
+
+def rejected(code, out, err, reason):
+    require(code == 1 and not out, "maintenance operation did not stop on error")
+    require(err == b"iris-next-dev: profile maintenance " + ERRORS[reason] + b"\n",
+            f"expected a sanitized {reason} error")
+
+
+def read_note(folder, identity):
+    """Read the actual SQLite snapshot without creating any journal or sidecar."""
+    uri = (folder / DATABASE).as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        require(db.execute("PRAGMA integrity_check(1)").fetchone() == ("ok",)
+                and db.execute("PRAGMA application_id").fetchone() == (int.from_bytes(b"IRIS", "big"),)
+                and db.execute("SELECT slot,profile,revision FROM state").fetchmany(2) == [(1, identity, 1)],
+                "wrong or incomplete database snapshot")
+        rows = db.execute("SELECT collection,key,revision,value FROM records").fetchmany(2)
+        require(len(rows) == 1, "expected exactly one imported note")
+        collection, key, revision, raw = rows[0]
+        expected_key = hashlib.sha256(b"iris legacy note" + identity.to_bytes(8, "big") + b"notes").hexdigest()[:32]
+        require(collection == 3 and revision == 1 and key == expected_key
+                and type(raw) is bytes and len(raw) < 4096
+                and db.execute("SELECT collection,key,revision,previous FROM changes").fetchmany(2)
+                == [(3, key, 1, None)], "note revision or change marker mismatch")
+    document = restart.parse_evidence_json(raw)
+    digest = hashlib.sha256(MARKDOWN).hexdigest()
+    owner = list(bytes.fromhex(key))
+    card = dict(profile=identity, id=owner, assets=owner, conflict_of=None, media=None, legacy_digest=None)
+    require(json.dumps(document, sort_keys=True) == json.dumps(dict(card=card, digest=digest), sort_keys=True),
+            "note index does not match its original")
+    return key, raw
+
+
+def check_originals(folder, expected):
+    files = snapshot(folder)
+    require(files.keys() == {Path("."), *map(Path, expected)}, "unexpected original or private file")
+    for name, content in expected.items():
+        path = folder / name
+        require(path.is_file() and path.stat().st_size == len(content) and path.read_bytes() == content,
+                "original bytes changed")
+
+
+def review(player, args, action, preview, *, completed=None, decision="confirm", between=None):
+    """Validate a fresh preview on the same pipe that supplies the decision.
+
+    The test can replace an input between preview and confirmation. The player
+    must leave the resulting state untouched when the decision is rejected.
+    """
+    require(completed is not None or decision != "confirm" or between is not None,
+            "expected a completion report or a deliberate stale preview")
+    before = snapshot(player.case)
+    with subprocess.Popen([player.binary, *args], cwd=player.root, env=player.env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          bufsize=0) as child:
+        watchdog = threading.Timer(40, child.kill)
+        watchdog.start()
+        try:
+            line = child.stdout.readline(LIMIT + 1)
+            token = receipt(line, "preview", action, preview)
+            require(child.poll() is None and before == snapshot(player.case),
+                    "preview changed data or exited before a decision")
+            require(token not in player.used, "reused a previous confirmation")
+            player.used.add(token)
+            if between is not None:
+                between()
+            prior = snapshot(player.case)
+            if decision == "confirm":
+                command = b"confirm " + token + b"\n"
+            elif decision == "cancel":
+                command = b"cancel\n"
+            elif decision == "eof":
+                command = b""
+            else:
+                require(isinstance(decision, bytes) and decision in player.used and decision != token,
+                        "invalid replay test")
+                command = b"confirm " + decision + b"\n"
+            out, err = child.communicate(command, timeout=15)
+            if completed is None and decision not in ("cancel", "eof"):
+                rejected(child.returncode, out, err, "reply" if isinstance(decision, bytes) else "changed")
+            else:
+                require(child.returncode == 0 and not err, f"{action} did not close cleanly")
+                if decision in ("cancel", "eof"):
+                    receipt(out, "cancelled", action, {})
+                else:
+                    receipt(out, "completed", action, completed)
+            if completed is None:
+                require(prior == snapshot(player.case), "cancelled or rejected operation wrote data")
+            return token
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            watchdog.cancel()
+            watchdog.join(timeout=1)
+
+
+class Maintenance(restart.Player):
+    def __init__(self, binary, root, env):
+        super().__init__(binary, root, env)
+        # The two legacy SHA-256 components alone take 128 characters.
+        # Keep the probe scaffolding small on Windows without shortening
+        # either identity or changing the caller's temporary directory.
+        self.case = root / "m"
+        self.case.mkdir(mode=0o700)
+        self.parent = self.case / "Next 独立资料"
+        self.parent.mkdir(mode=0o700)
+        self.profile = self.parent / "iris-next"
+        self.old = self.case / "旧资料"
+        self.archive = self.case / "备份 #1"
+        self.archive.mkdir(mode=0o700)
+        self.used = set()
+
+    def args(self, action, *, folder=None, parent=None, stem="notes"):
+        source = self.old if action.startswith("import-") else self.archive
+        return ["--profile-dir", parent or self.parent, OPTIONS[action], folder or source,
+                *([stem] if action == "import-note" else [])]
+
+    def deny(self, action, reason, **paths):
+        before = snapshot(self.case)
+        result = subprocess.run([self.binary, *self.args(action, **paths)], cwd=self.root, env=self.env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        rejected(result.returncode, result.stdout, result.stderr, reason)
+        require(before == snapshot(self.case), "failed preflight changed data")
+
+    def reopen(self, *, busy=False):
+        before = snapshot(self.case)
+        result = self.run("--profile-dir", self.parent, "--verify-profile", rejected=busy)
+        if busy:
+            require(b"selected profile already in use" in result, "maintenance did not own the profile")
+        else:
+            require(result == b"iris-next: profile verified\n", "ordinary profile did not reopen")
+        require(before == snapshot(self.case), "ordinary verification changed data")
+
+    def initialize(self, parent):
+        output = self.run("--profile-dir", parent, "--init-profile")
+        require(output == b"iris-next: profile initialized\n", "ordinary initialization failed")
+        return int(restart.check_initialized(parent / "iris-next").splitlines()[-1])
+
+    def admission(self):
+        before = snapshot(self.case)
+        for args in (["--dev-profile", self.parent], ["--probe-profile", self.parent, "inspect"]):
+            denial = self.run(*args, rejected=True)
+            require(b"usage: iris " in denial, "maintenance must use an ordinary binary")
+        request = self.args("backup")
+        for args in (request[2:], request + ["clip.y4m"], request + ["--safe-mode"],
+                     ["--safe-mode", *request], ["--check-startup", *request],
+                     ["--private-window", *request], ["--probe-video", *request],
+                     request[:2] + ["--portable", *request[2:]], request[:-1] + ["relative"],
+                     self.args("import-note", stem="../notes"), self.args("import-note")[:-1]):
+            self.run(*args, rejected=True)
+        require(before == snapshot(self.case), "invalid arguments selected a profile")
+
+    def imports(self):
+        prefs = "import-preferences"
+        note = "import-note"
+        preferences = dict(status="ready", differences=2, omitted=4,
+                           source_bytes=len(SETTINGS), write_bytes=len(PREFERENCES))
+        size = len(MARKDOWN) + len(FRAME)
+        original = dict(status="ready", issues=1, unmatched="false", source_bytes=size, write_bytes=size)
+        token = review(self, self.args(prefs), prefs, preferences, decision="cancel")
+        review(self, self.args(prefs), prefs, preferences, decision=token)
+        review(self, self.args(note), note, original, decision="eof")
+        unmatched = dict(status="ready", issues=0, unmatched="true",
+                         source_bytes=len(UNMATCHED), write_bytes=len(UNMATCHED))
+        review(self, self.args(note, stem=UNMATCHED_STEM), note, unmatched, decision="cancel")
+        for lock in (".iris-instance.lock", ".iris-profile-restore.lock"):
+            with restart.writer_lock(self.old / lock):
+                self.deny(prefs, "busy")
+                self.deny(note, "busy")
+
+        replacement = self.case / "swap"
+        shutil.copytree(self.old, replacement)
+
+        def change_source():
+            path = replacement / "notes" / "notes.md"
+            path.rename(replacement / "saved.md")
+            create(path, MARKDOWN)
+
+        review(self, self.args(note, folder=replacement), note, original, between=change_source)
+        review(self, self.args(prefs), prefs, preferences, completed=dict(outcome="imported"),
+               between=lambda: self.reopen(busy=True))
+        settings = self.profile / "settings.toml"
+        require(settings.read_bytes() == PREFERENCES and
+                tomllib.loads(settings.read_text(encoding="utf-8")) == dict(seek_step=2.5, resume_playback=False),
+                "unsupported legacy settings were imported")
+        review(self, self.args(note), note, original, completed=dict(outcome="imported"))
+        self.reopen()
+        # A selective import leaves permissions, caches and old settings behind.
+        require({path.name for path in self.profile.iterdir()}
+                == {DATABASE, "profile.id", "profile.lock", "library.writer", "settings.toml", "works"},
+                "unexpected file after import")
+        before = snapshot(self.case)
+        for action, fields in [(prefs, dict(preferences, differences=0)), (note, original)]:
+            review(self, self.args(action), action, dict(fields, status="already-matches", write_bytes=0),
+                   completed=dict(outcome="already-matches"))
+        require(snapshot(self.case) == before, "repeat import rewrote matching data")
+        (replacement / "settings.conf").write_bytes(b"seek_step=8\n")
+        self.deny(prefs, "conflict", folder=replacement)
+        (replacement / "settings.conf").write_bytes(b"seek_step=8")
+        self.deny(prefs, "legacy", folder=replacement)
+        (replacement / "notes" / "notes.md").write_bytes(b"another edit")
+        self.deny(note, "conflict", folder=replacement)
+        create(replacement / ".iris-portable-import")
+        self.deny(note, "unfinished", folder=replacement)
+
+    def backup_and_recover(self, identity):
+        row = read_note(self.profile, identity)
+        key, _ = row
+        markdown = f"{key}-{hashlib.sha256(MARKDOWN).hexdigest()}.md"
+        frame = f"{key}-{FRAME_DIGEST}.jpg"
+        detached = f"{key}-{hashlib.sha256(DETACHED).hexdigest()}.md"
+        live = {markdown: MARKDOWN, frame: FRAME}
+        originals = {**live, detached: DETACHED}
+        works = self.profile / "works"
+        check_originals(works, live)
+        create(works / detached, DETACHED)
+        create(works / "loose.txt", OMITTED)
+        db = self.profile / DATABASE
+        size = sum(map(len, originals.values()))
+        report = dict(revision=1, notes=1, drafts=0, missing_frames=1, detached=1,
+                      unrecognized=1, skipped=0, already_present=0, to_copy=3,
+                      write_bytes=db.stat().st_size + size)
+        source = dict(revision=1, notes=1, drafts=0, files=4,
+                      source_bytes=report["write_bytes"] + len(OMITTED))
+        before = snapshot(self.profile)
+        self.deny("backup", "invalid", folder=works)
+        review(self, self.args("backup"), "backup", source, decision="cancel")
+        changed = self.case / "changed-backup"
+        changed.mkdir(mode=0o700)
+        review(self, self.args("backup", folder=changed), "backup", source,
+               between=lambda: create(changed / "new-file", b"local edit"))
+        review(self, self.args("backup"), "backup", source, completed=report)
+        require(before == snapshot(self.profile), "backup modified the selected profile")
+        require({path.name for path in self.archive.iterdir()} == {DATABASE, "works"},
+                "backup included an unrelated file")
+        check_originals(self.archive / "works", originals)
+        require(read_note(self.archive, identity) == row, "backup changed the note index")
+        archive = snapshot(self.archive)
+        self.deny("backup", "conflict")
+        self.deny("restore", "conflict")
+
+        # Simulate missing local files in this temporary fixture only. A repair
+        # must recover the live note without also publishing its earlier version.
+        saved = self.case / "displaced"
+        saved.mkdir(mode=0o700)
+        for name in [markdown, detached]:
+            (works / name).rename(saved / name)
+        repair = dict(report, unrecognized=0, already_present=1, to_copy=1, write_bytes=len(MARKDOWN))
+        review(self, self.args("repair"), "repair", repair, decision="cancel")
+        review(self, self.args("repair"), "repair", repair,
+               between=lambda: create(works / markdown, b"new local edit"))
+        self.deny("repair", "conflict")
+        (works / markdown).rename(saved / "local-edit")
+        review(self, self.args("repair"), "repair", repair, completed=repair)
+        check_originals(works, {**live, "loose.txt": OMITTED})
+        repaired = snapshot(self.profile)
+        require(all(repaired[name] == before[name] for name in (Path(DATABASE), Path("works") / frame)),
+                "repair replaced the database or an existing frame")
+        matched = dict(repair, already_present=2, to_copy=0, write_bytes=0)
+        review(self, self.args("repair"), "repair", matched, completed=matched)
+        require(snapshot(self.profile) == repaired, "repeated repair rewrote matching originals")
+        self.reopen()
+
+        other = self.case / "other"
+        other.mkdir(mode=0o700)
+        require(self.initialize(other) != identity, "profile identity reused")
+        (other / "iris-next" / DATABASE).rename(saved / "other.sqlite3")
+        self.deny("restore", "changed", parent=other)
+
+        db.rename(saved / DATABASE)
+        works.rename(saved / "works")
+        self.deny("repair", "storage")
+        restore = dict(report, unrecognized=0, write_bytes=(self.archive / DATABASE).stat().st_size + size)
+        review(self, self.args("restore"), "restore", restore, decision="cancel")
+        replaced = self.case / "replaced-backup"
+        shutil.copytree(self.archive, replaced)
+
+        def replace_original():
+            original = replaced / "works" / markdown
+            original.rename(saved / "backup-copy.md")
+            create(original, MARKDOWN)
+
+        review(self, self.args("restore", folder=replaced), "restore", restore, between=replace_original)
+        create(replaced / (DATABASE + "-journal"))
+        self.deny("restore", "journal", folder=replaced)
+        (replaced / (DATABASE + "-journal")).rename(saved / "journal")
+        (replaced / DATABASE).write_bytes(b"incomplete")
+        self.deny("restore", "damaged", folder=replaced)
+        # Model an interrupted restore. An identical validated frame can be
+        # reused, without copying it a second time or replacing the inode.
+        works.mkdir(mode=0o700)
+        create(works / frame, FRAME)
+        existing = snapshot(works)[Path(frame)]
+        retry = dict(restore, already_present=1, to_copy=2, write_bytes=restore["write_bytes"] - len(FRAME))
+        review(self, self.args("restore"), "restore", retry, completed=retry)
+        check_originals(works, originals)
+        require(snapshot(works)[Path(frame)] == existing, "restore replaced a matching frame")
+        require(read_note(self.profile, identity) == row, "restored database lost the note")
+        restored = snapshot(self.profile)
+        for name in ["profile.id", "profile.lock", "library.writer", "settings.toml"]:
+            require(restored[Path(name)] == before[Path(name)], "restore replaced a local profile file")
+        self.deny("restore", "conflict")
+        require(snapshot(self.archive) == archive, "maintenance modified its backup")
+
+    def verify(self):
+        legacy_source(self.old)
+        legacy_before = snapshot(self.old)
+        self.admission()
+        identity = self.initialize(self.parent)
+        self.imports()
+        self.backup_and_recover(identity)
+        self.reopen()
+        require(snapshot(self.old) == legacy_before, "old source changed during maintenance")
+        require(not list(self.root.glob("iris-next-dev-*")), "startup scope leaked")
+
+
+def run(binary, mpv_lib_dir=None):
+    binary = binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="im-") as tmp:
+        root = Path(tmp).resolve(strict=True)
+        env = restart.environment("windows" if os.name == "nt" else "profile", root, os.environ)
+        if sys.platform.startswith("linux"):
+            env = restart.linux_player_environment(binary, env, mpv_lib_dir)
+        Maintenance(binary, root, env).verify()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--ordinary-bin", type=Path, required=True)
+    parser.add_argument("--mpv-lib-dir", type=Path, help="explicit Linux development library directory")
+    args = parser.parse_args()
+    run(args.ordinary_bin, args.mpv_lib_dir)
+    print("profile-maintenance: ordinary import, cancellation, backup, repair and restore passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+        reason = error if isinstance(error, RuntimeError) else type(error).__name__
+        print(f"profile-maintenance failed: {reason}", file=sys.stderr)
+        sys.exit(1)

@@ -1,6 +1,7 @@
 //! Local grants remain with the window. Hashing runs on a background executor,
 //! outside the profile writer, and only confirmed entries reach the gallery.
 mod directory;
+pub(crate) mod lists;
 
 use crate::{profile::ProfileClient, startup};
 use directory::Directory;

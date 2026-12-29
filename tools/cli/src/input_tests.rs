@@ -2,7 +2,7 @@ use super::*;
 use std::ffi::OsStr;
 
 #[test]
-fn only_explicit_creator_and_formatter_actions_can_write() {
+fn only_explicit_creator_pack_and_formatter_actions_can_write() {
     let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
     for bad in [
         &[][..],
@@ -32,7 +32,9 @@ fn only_explicit_creator_and_formatter_actions_can_write() {
             Some(Request {
                 mode,
                 path: "a b".into(),
-                deno: None
+                deno: None,
+                output: None,
+                sha256: None,
             })
         );
         assert_eq!(
@@ -40,7 +42,9 @@ fn only_explicit_creator_and_formatter_actions_can_write() {
             Some(Request {
                 mode,
                 path: "--test.js".into(),
-                deno: None
+                deno: None,
+                output: None,
+                sha256: None,
             })
         );
     }
@@ -64,6 +68,31 @@ fn only_explicit_creator_and_formatter_actions_can_write() {
         parse(&["fmt", "--write", "a"]).unwrap().mode,
         Mode::Format { write: true }
     );
+}
+
+#[test]
+fn pack_requires_an_explicit_new_folder_and_digest_checks_only_apply_to_archives() {
+    let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
+    let request = parse(&["pack", "--out", "candidate", "review"]).unwrap();
+    assert_eq!(request.mode, Mode::Pack);
+    assert_eq!(request.output.as_deref(), Some(Path::new("candidate")));
+    let digest = "A1".repeat(32);
+    let archive = "review.irisplugin";
+    let read = parse(&["check", "--sha256", &digest, archive]).unwrap();
+    assert_eq!(read.sha256, Some(digest.to_lowercase()));
+    for bad in [
+        &["pack", "review"][..],
+        &["pack", "--out", "https://example.invalid", "review"],
+        &["pack", "--out", "dir", "--out", "other", "review"],
+        &["pack", "--out", "dir", "--release", "review"],
+        &["check", "--sha256", "abcd", archive],
+        &["check", "--sha256", &digest, "review"],
+        &["check", "--sha256", &digest, "--sha256", &digest, archive],
+        &["check", "--out", "out", archive],
+        &["lint", "--sha256", &digest, archive],
+    ] {
+        assert_eq!(parse(bad), None, "{bad:?}");
+    }
 }
 
 #[test]

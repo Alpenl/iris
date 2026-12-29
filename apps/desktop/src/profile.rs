@@ -4,11 +4,9 @@
 use async_channel::{Receiver, Sender, TrySendError};
 use futures::channel::oneshot;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
-#[cfg(any(test, feature = "devtools"))]
-use iris_data::config::{Change as Preference, Preferences, Revision};
 use iris_data::{
     Profile, ProfileMode,
-    config::Config,
+    config::{Change as Preference, Config, Preferences, Revision},
     db::{Database, DbError},
 };
 use std::{io, path::PathBuf, thread::JoinHandle};
@@ -18,8 +16,7 @@ mod tests;
 
 const CAPACITY: usize = 16;
 type Job = Box<dyn FnOnce(&mut Database<'_>, Option<&mut Config<'_>>) + Send>;
-#[cfg(any(test, feature = "devtools"))]
-type PreferenceEdit = io::Result<(Revision, Preferences)>;
+pub(crate) type PreferenceEdit = io::Result<(Revision, Preferences)>;
 type Reply<T> = Result<T, SubmitError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +81,6 @@ impl ProfileClient {
 
     /// Windows hold only a revision and an owned snapshot. Edits and the
     /// last window's layout share the same Config and field history.
-    #[cfg(any(test, feature = "devtools"))]
     pub(crate) fn edit_preferences(
         &self,
         base: Revision,

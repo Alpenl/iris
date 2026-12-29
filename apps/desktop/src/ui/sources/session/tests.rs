@@ -36,6 +36,16 @@ fn exchange_when<T: Send>(
     on_request: impl FnOnce(),
     run: impl FnOnce() -> T + Send,
 ) -> T {
+    exchange_bytes(server, path, response.as_bytes(), on_request, run)
+}
+
+pub(in crate::ui::sources) fn exchange_bytes<T: Send>(
+    server: &TcpListener,
+    path: &str,
+    response: &[u8],
+    on_request: impl FnOnce(),
+    run: impl FnOnce() -> T + Send,
+) -> T {
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     let result = std::thread::scope(|scope| {
         let client = scope.spawn(run);
@@ -89,7 +99,7 @@ fn exchange_when<T: Send>(
                 std::thread::park_timeout(Duration::from_millis(1));
             }
         } else {
-            socket.write_all(response.as_bytes()).unwrap();
+            socket.write_all(response).unwrap();
         }
         drop(socket);
         client.join().unwrap()

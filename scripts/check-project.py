@@ -51,6 +51,9 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_linux_atspi.py",
     "scripts/test_profile_restart.py",
     "scripts/test_community_recovery.py",
+    "scripts/test_community_topics.py",
+    "scripts/test_profile_maintenance.py",
+    "scripts/test_probe_drivers.py",
     "scripts/test_next_install.py",
     "scripts/test_verify_payload.py",
     "scripts/test_timeline_probe.py",
@@ -855,7 +858,7 @@ TREE_OPTIONS = [
 # Only edges already wired in the desktop are mandatory. See the direct
 # dependency table at the start of docs/ARCHITECTURE.md, not the frozen graph.
 HOST_EDGES = {
-    "iris": {"iris-app", "iris-media", "iris-base", "iris-data", "iris-plugin-host"},
+    "iris": {"iris-app", "iris-media", "iris-base", "iris-data", "iris-plugin-host", "iris-updater"},
     "iris-app": {"iris-core", "iris-base"},
     "iris-core": set(),
     "iris-media": {"iris-base", "iris-core", "iris-mpv"},

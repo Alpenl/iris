@@ -69,6 +69,8 @@ impl ScanRequest {
                 ..Scan::default()
             });
         };
+        // A selection or restored approval must never supersede a local block.
+        self.trust.restore_revocations(&store)?;
         let mut records = Vec::new();
         for record in store.selections()? {
             if cancel.is_cancelled() {
@@ -201,10 +203,17 @@ impl Inventory {
             .map(|record| Item {
                 configurable: false,
                 owner: Target::Selection(record.selection.id().to_owned()),
-                detail: Some(version_label(
-                    record.selection.version(),
-                    record.selection.pinned(),
-                )),
+                detail: Some({
+                    let selected = &record.selection;
+                    let mut label = version_label(selected.version(), selected.pinned());
+                    if matches!(
+                        self.trust.verify(selected.id(), selected.version()),
+                        Err(InstallError::Revoked)
+                    ) {
+                        label.push_str(" · 此版本已撤销");
+                    }
+                    label
+                }),
                 tags: vec![],
                 status: Status::Unverified,
                 permissions: vec![],
@@ -213,8 +222,7 @@ impl Inventory {
 }
 
 impl PluginCenter {
-    #[cfg(feature = "devtools")]
-    pub(in crate::ui::plugins) fn fixture_installer(
+    pub(in crate::ui::plugins) fn installer(
         &self,
         scope: (u64, u64),
         snapshot: &super::Snapshot,
@@ -229,13 +237,73 @@ impl PluginCenter {
         Some((self.installed.store.clone(), self.installed.trust.clone()))
     }
 
+    /// Records remain removable even when an archive has disappeared or lost
+    /// approval. A discovery row can never stand in for the installed selection.
+    pub(in crate::ui::plugins) fn selected_release(
+        &self,
+        scope: (u64, u64),
+        snapshot: &super::Snapshot,
+    ) -> Option<SelectedRelease> {
+        self.installer(scope, snapshot)?;
+        let target = &snapshot.current()?.owner;
+        let record = self
+            .installed
+            .records
+            .get(&target.id().to_ascii_lowercase())?;
+        let matches = match target {
+            Target::Live(owner) => record.owner.as_ref() == Some(owner),
+            Target::Selection(id) => {
+                record.selection.id() == id
+                    && record
+                        .owner
+                        .as_ref()
+                        .is_none_or(|owner| !self.installed.authorized(owner))
+            }
+            Target::Listing(_) => false,
+        };
+        matches.then(|| record.selection.clone())
+    }
+
+    /// Stop the exact previous instance before queuing a confirmed replacement,
+    /// removal or block. A failed write can never resume sessions or grants.
+    pub(in crate::ui::plugins) fn retire_selection(
+        &mut self,
+        scope: (u64, u64),
+        snapshot: &super::Snapshot,
+        selected: &SelectedRelease,
+        revoke: bool,
+    ) -> bool {
+        if self.installer(scope, snapshot).is_none() {
+            return false;
+        }
+        let Some(record) = self
+            .installed
+            .records
+            .get_mut(&selected.id().to_ascii_lowercase())
+            .filter(|row| row.selection.same_selection(selected))
+        else {
+            return false;
+        };
+        if revoke {
+            self.installed
+                .trust
+                .revoke_version(selected.id(), selected.version());
+        }
+        if let Some(owner) = record.owner.take() {
+            retire(&mut self.index, &mut self.sessions, &owner);
+        }
+        record.surface = None;
+        self.revision = Rc::new(());
+        true
+    }
+
     #[cfg(feature = "devtools")]
     pub(in crate::ui::plugins) fn revoke_fixture(
         &mut self,
         scope: (u64, u64),
         snapshot: &super::Snapshot,
     ) -> bool {
-        if self.fixture_installer(scope, snapshot).is_none() {
+        if self.installer(scope, snapshot).is_none() {
             return false;
         }
         let Some((_, selected, trust)) = snapshot
