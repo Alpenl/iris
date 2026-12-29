@@ -6,9 +6,9 @@
 
 | 文件 | 触发与实际作用 | 限制和下一步 |
 | --- | --- | --- |
-| [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 新增。仅做[文档离线检查](GOVERNANCE.md#本地检查)，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
-| [check.yml](../.github/workflows/check.yml) | `main` 推送、PR、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | 只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写分支普通推送不会触发这份 Checks。 |
-| [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与 push、手动。actionlint、打包测试、媒体锁、依赖来源与许可检查。 | 运行时检查所有工作流，但路径列表未覆盖所有工作流及本地复合动作。下一版让所有相关变更都选中这些检查。 |
+| [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 做[文档及任务离线检查](GOVERNANCE.md#本地检查)，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
+| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | 只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
+| [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包测试、媒体锁、依赖来源与许可检查。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
 | [media-sdk.yml](../.github/workflows/media-sdk.yml) | 被 Checks、媒体发行、应用发行和预热调用。按目标取受锁约束的库、测试运行库或从源码构建。 | 区分跳过、缓存命中和实际构建。平台配方、源码、构建环境和输出摘要一起记录。 |
 | [media-sdk-release.yml](../.github/workflows/media-sdk-release.yml) | `media-sdk-v*` 标签或手动。源码构建、生成预编译锁，可写入预发布。 | **手动默认发布**。标签引用强制发布，已有资源可被覆盖。仅验证时选分支并显式关闭 `publish_release`。 |
@@ -26,6 +26,8 @@
 现有[分类器](../scripts/ci-changes.py)在 PR 合并结果上与第一父提交比较，要求两个父提交可用。重命名同时考虑删除与新增。本地使用 [dev.py](../scripts/dev.py) 检查索引、未暂存和未跟踪改动。带 `--base` 时还比较已提交差异。本地始终运行项目检查。GitHub 上原 Checks 对纯文档可以跳过主要步骤，独立文档作业给出明确结果。
 
 现有[文档工作流](../.github/workflows/documentation.yml)调用与[本地相同的测试](GOVERNANCE.md#本地检查)，覆盖任务依赖、冻结的动作和字段、复验节点及状态反例。运行通过只证明结构一致。按[交付决定](decisions/0003-delivery-boundaries.md)区分必需的贡献验证、受信发行检查与可单独启用的协作自动化。
+
+[独立插件生成器](../scripts/iris-plugin.py)生成的作者仓库工作流与主仓分开管理。PR 与手动运行只有读权限，构建匹配 SDK 的校验器，强制验包后复验归档与摘要。只有标签推送的独立交付作业取得写权限，核对标签、归档和已验摘要，不再构建。已有作者仓库须自行审阅更新模板，新规则不会回写外部仓库。
 
 | 代表性变更 | 基线判定 | 重写版要求 |
 | --- | --- | --- |
@@ -47,7 +49,7 @@
 
 ## 发布资格与重跑
 
-[现行脚本](../scripts/release/check-release-gate.py)按仓库、工作流路径、提交和允许的事件查找一次运行，在该次最新尝试中检查五个名字各出现一次且成功。它也接受手动和定时事件，未单独核对运行分支和整次运行结论。外层发行流程还验证标签目标和提交在主线历史中。两层合起来仍不能证明已满足 Next 的主线推送要求。
+[本分支资格脚本](../scripts/release/check-release-gate.py)只采信同仓 `main` 推送的指定 Checks 工作流与提交。整次运行须成功，在对应最新尝试中核对五个现有必需作业各一次且均成功。重写分支、合并队列、PR、手动与定时结果均不能替代。外层另验标签与主线历史。现有名单仍缺 Linux 桌面与完整发行材料，远端策略和三端正式资格保持待验。
 
 正式发行标签可能直接触发公开交付。只有候选授权时不得用现行发布路径试跑。Next 须先在隔离环境证明全签名、检查通过且无发布授权时仍停在候选，见 [M5-1g](ACCEPTANCE.md#m5-1g)。
 

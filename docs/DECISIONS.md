@@ -2,6 +2,8 @@
 
 ## Iris Next 生效决定
 
+2026-12-29 通过[决定 0004](decisions/0004-extensibility-and-harness.md)。采用冻结宿主、SDK 和来源的独立作者验证，明确[本地 Harness](HARNESS.md)、四个首批 Skills、[检查与格式化工具](ENGINEERING.md)和自动修复边界。
+
 2026-12-29 通过[决定 0003](decisions/0003-delivery-boundaries.md)。按[任务依赖](TASKS.md#开工与签收)分开核验桌面与独立启用能力。首次切换保护旧包与资料，以[架构场景](ARCHITECTURE-ACCEPTANCE.md)复核跨模块效果。
 
 2026-12-29 通过[决定 0002](decisions/0002-open-source-maintenance.md)。[开源治理](COMMUNITY.md)规定团队与独立作者分工、外部 PR、自动修复和受控合并。许可范围与实际运行情况分别核对。

@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 REQUIRED_JOBS = ("official-plugins", "macos (macos-15)", "macos (macos-15-intel)",
                  "windows-media / build", "windows")
 WORKFLOW_PATH = ".github/workflows/check.yml"
-TRUSTED_EVENTS = frozenset({"push", "workflow_dispatch", "schedule"})
+TRUSTED_EVENTS = frozenset({"push"})
 MAX_TAG_DEPTH = 5
 
 
@@ -31,7 +31,7 @@ def complete_list(data, key):
 
 
 def run_eligibility(run, repo, sha):
-    expected = {"path": WORKFLOW_PATH, "head_sha": sha}
+    expected = {"path": WORKFLOW_PATH, "head_sha": sha, "head_branch": "main"}
     reasons = [f"{key} mismatch" for key, value in expected.items() if run.get(key) != value]
     if run.get("event") not in TRUSTED_EVENTS:
         reasons.append("untrusted event")
@@ -58,8 +58,7 @@ def jobs_verdict(data, attempt):
 def checks(repo, sha, fetch):
     runs = complete_list(fetch(f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&per_page=100"), "workflow_runs")
     if not runs:
-        return False, (f"No Checks runs found for {sha}. Checks only runs for the head commit of a push to main; "
-                       "tag that commit, or run Checks on the tag via workflow_dispatch.")
+        return False, f"No Checks runs found for {sha}. A successful Checks run for this push to main is required."
     reasons, pending = [], False
     for run in runs:
         eligible, reason = run_eligibility(run, repo, sha)
@@ -72,6 +71,9 @@ def checks(repo, sha, fetch):
             raise ValueError(f"{label}: invalid run id/attempt")
         data = fetch(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
         passed, reason = jobs_verdict(data, attempt)
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            passed = False
+            reason = f"run {run.get('status')}/{run.get('conclusion')} {reason}".strip()
         if passed:
             return True, f"Checks passed: {run['html_url']} attempt {attempt}"
         pending |= run.get("status") != "completed" or any(job.get("status") != "completed" for job in data["jobs"])

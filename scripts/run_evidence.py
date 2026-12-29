@@ -323,11 +323,18 @@ def _validate(record: dict, kind: str, result: object) -> None:
         raise ValueError("malformed evidence") from error
 
 
-def _unique_keys(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return result
+def parse_evidence_json(raw):
+    """Reject ambiguous fields and non-JSON numbers in receipts and attached results."""
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    def invalid_number(_):
+        raise ValueError("invalid JSON number")
+
+    return json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_number)
 
 
 def load_evidence(path: Path, kind: str) -> tuple[dict, object | None]:
@@ -335,7 +342,7 @@ def load_evidence(path: Path, kind: str) -> tuple[dict, object | None]:
     sidecar = evidence_path(path)
     if sidecar.is_symlink() or path.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
         raise ValueError("evidence must use regular files")
-    record = json.loads(sidecar.read_bytes(), object_pairs_hook=_unique_keys)
+    record = parse_evidence_json(sidecar.read_bytes())
     result = None
     if isinstance(record, dict) and record.get("result_sha256") is not None:
         if not path.is_file():
@@ -343,6 +350,6 @@ def load_evidence(path: Path, kind: str) -> tuple[dict, object | None]:
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != record.get("result_sha256"):
             raise ValueError("evidence digest mismatch")
-        result = json.loads(raw, object_pairs_hook=_unique_keys)
+        result = parse_evidence_json(raw)
     _validate(record, kind, result)
     return record, result

@@ -552,7 +552,11 @@ def _rust_escape(text: str) -> str:
 
 def _scaffold_sdk(target: Path, sdk_path: Path | None) -> None:
     """Make the guest buildable from its own checkout, including on a clean CI runner."""
-    sdk = sdk_path or ROOT / "crates/iris-plugin-sdk"
+    _copy_sdk_sources(target, sdk_path or ROOT / "crates/iris-plugin-sdk")
+
+
+def _copy_sdk_sources(target: Path, sdk: Path) -> None:
+    """Include the canonical validator with the same API sources used for the guest."""
     crates = {"iris-plugin-sdk": sdk, "iris-api": sdk.parent / "iris-api"}
     files = {}
     for name, src in crates.items():
@@ -562,9 +566,12 @@ def _scaffold_sdk(target: Path, sdk_path: Path | None) -> None:
         package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
         if (package.get("name"), package.get("version")) != (name, SDK_CRATE_VERSION):
             raise ValueError(f"expected {name} {SDK_CRATE_VERSION} at {src}")
-        # Only include the two crates' source and notices. Never copy build artifacts or local config.
+        # Never copy build artifacts or local config.
         for path in (manifest, src / "README.md", *(src / "src").rglob("*.rs")):
             files[Path(name) / path.relative_to(src)] = path
+    example = sdk / "examples" / VALIDATOR_EXAMPLE
+    for path in (example.with_suffix(".rs"), *example.glob("*.rs")):
+        files[Path("iris-plugin-sdk") / path.relative_to(sdk)] = path
     for notice in ("LICENSE-APACHE", "LICENSE-MIT"):
         files[Path(notice)] = sdk.parent.parent / notice
 
@@ -578,6 +585,26 @@ def _scaffold_sdk(target: Path, sdk_path: Path | None) -> None:
             raise ValueError(f"invalid SDK file: {relative}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
+
+
+def _scaffold_config_validator(target: Path, sdk_path: Path | None) -> None:
+    """Keep native validation tools confined to CI for declarative projects."""
+    sdk = sdk_path or ROOT / "crates/iris-plugin-sdk"
+    if sdk_path is None and not sdk.is_dir():
+        print("warning: no SDK snapshot for CI validation. Local packaging remains available. "
+              "Generate the template with --sdk-path to enable verified releases.", file=sys.stderr)
+        return
+    build = target / ".github/validator"
+    _copy_sdk_sources(build, sdk)
+    (build / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["vendor/iris-api", "vendor/iris-plugin-sdk"]\nresolver = "2"\n'
+        '\n[workspace.package]\nedition = "2024"\nrust-version = "1.100"\nlicense = "MIT OR Apache-2.0"\n'
+        '\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n',
+        encoding="utf-8", newline="\n",
+    )
+    (build / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{PINNED_TOOLCHAIN}"\nprofile = "minimal"\n', encoding="utf-8", newline="\n"
+    )
 
 
 def _render_cargo_toml(crate_name: str, version: str, description: str) -> str:
@@ -964,6 +991,7 @@ mod tests {{
 
 
 def _render_release_workflow(plugin_id: str, wasm: bool) -> str:
+    workspace = "." if wasm else ".github/validator"
     build = f"""      - name: Install Rust toolchain
         run: |
           rustup toolchain install {PINNED_TOOLCHAIN} --profile minimal
@@ -975,28 +1003,71 @@ def _render_release_workflow(plugin_id: str, wasm: bool) -> str:
     return f"""name: Release Iris Plugin
 
 on:
+  pull_request:
   push:
     tags:
       - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   package:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    outputs:
+      sha256: ${{{{ steps.verify.outputs.sha256 }}}}
     steps:
-      - uses: actions/checkout@v4
-{build}      - name: Validate and package deterministic .irisplugin and SHA256SUMS
-        run: python3 -B .github/iris-plugin.py pack . --release
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          files: |
-            dist/{plugin_id}-v*.irisplugin
-            dist/SHA256SUMS
+          persist-credentials: false
+{build}      - name: Build standalone SDK validator
+        working-directory: {workspace}
+        run: cargo build -p iris-plugin-sdk --example {VALIDATOR_EXAMPLE} --target-dir "$RUNNER_TEMP/validator"
+      - name: Validate and package deterministic .irisplugin and SHA256SUMS
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          export IRIS_PLUGIN_VALIDATOR="$RUNNER_TEMP/validator/debug/examples/{VALIDATOR_EXAMPLE}"
+          out="$RUNNER_TEMP/candidate"
+          mkdir "$out"
+          python3 -B .github/iris-plugin.py pack . --release --require-verified --out "$out"
+          archives=("$out"/{plugin_id}-v*.irisplugin)
+          [[ ${{#archives[@]}} == 1 ]]
+          archive="${{archives[0]}}"
+          python3 -B .github/iris-plugin.py check "$archive" --require-verified
+          cd "$out"
+          sha256sum -c SHA256SUMS
+          echo "sha256=$(sha256sum "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-plugin
+          path: ${{{{ runner.temp }}}}/candidate/
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-plugin
+      - name: Verify tag and publish only the approved bytes
+        shell: bash
+        env:
+          EXPECTED: ${{{{ needs.package.outputs.sha256 }}}}
+          GH_TOKEN: ${{{{ github.token }}}}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          archive="{plugin_id}-$GITHUB_REF_NAME.irisplugin"
+          printf '%s  %s\\n' "$EXPECTED" "$archive" | cmp - SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$archive" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag
 """
 
 
@@ -1083,6 +1154,8 @@ def cmd_init(args: argparse.Namespace) -> Path:
 
     if args.template in WASM_TEMPLATES:
         _scaffold_sdk(target, args.sdk_path)
+    else:
+        _scaffold_config_validator(target, args.sdk_path)
     workflow_dir = target / ".github/workflows"
     workflow_dir.mkdir(parents=True, exist_ok=True)
     # Pin the same offline CLI that generated the project for its release workflow.
@@ -1621,9 +1694,9 @@ def _enforce_validation(validation: Validation, args: argparse.Namespace, subjec
     if validation.status == REJECTED:
         raise ValueError(f"canonical validation rejected {subject}:\n{format_diagnostics(validation.report)}")
     if validation.status == UNVERIFIED:
-        print(f"warning: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
         if getattr(args, "require_verified", False):
-            raise ValueError(f"{UNVERIFIED}: {validation.reason} (--require-verified)")
+            raise ValueError(f"IRIS-RELEASE-001: {UNVERIFIED}: {validation.reason} (--require-verified)")
+        print(f"warning: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
 
 
 def cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
@@ -1654,7 +1727,8 @@ def cmd_check(args: argparse.Namespace) -> tuple[dict, int]:
         print(f"error: canonical validation rejected {target}:\n{format_diagnostics(validation.report)}",
               file=sys.stderr)
         return result, 1
-    print(f"warning: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
+    label = "error: IRIS-RELEASE-001" if args.require_verified else "warning"
+    print(f"{label}: {UNVERIFIED}: {validation.reason}", file=sys.stderr)
     return result, 1 if args.require_verified else 0
 
 

@@ -321,9 +321,13 @@ QUALIFIED_REL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])((?:crate|super|self)(?::
 
 def expand_use_tree(tree: str) -> list[str]:
     """Expand a Rust `use` tree (including nested braces and `as` aliases) into flat `::` paths."""
+    return [path for path, _ in _use_bindings(tree)]
 
-    def parse_group(text: str, idx: int) -> tuple[list[str], int]:
-        items: list[str] = []
+
+def _use_bindings(tree: str) -> list[tuple[str, str | None]]:
+    """Return the original path and optional local name for each leaf."""
+    def parse_group(text: str, idx: int) -> tuple[list[tuple[str, str | None]], int]:
+        items = []
         n = len(text)
         while idx < n:
             while idx < n and text[idx].isspace():
@@ -343,17 +347,17 @@ def expand_use_tree(tree: str) -> list[str]:
                 if idx < n and text[idx] == "}":
                     idx += 1
                 compact_base = re.sub(r"\s+", "", raw_prefix).removesuffix("::")
-                for child in children:
+                for child, alias in children:
                     if child == "self":
                         if compact_base:
-                            items.append(compact_base)
+                            items.append((compact_base, alias))
                     else:
-                        items.append(f"{compact_base}::{child}" if compact_base else child)
+                        items.append((f"{compact_base}::{child}" if compact_base else child, alias))
             elif raw_prefix:
-                before_alias = re.split(r"\s+as\s+", raw_prefix, maxsplit=1)[0].strip()
+                before_alias, *alias = re.split(r"\s+as\s+", raw_prefix, maxsplit=1)
                 compact = re.sub(r"\s+", "", before_alias)
                 if compact:
-                    items.append(compact)
+                    items.append((compact, alias[0].strip() if alias else None))
         return items, idx
 
     expanded, _ = parse_group(tree, 0)
@@ -640,11 +644,69 @@ def check_ui_submodule_cycles(
         raise AssertionError("\n".join(lines))
 
 
-POISON_UNWRAP_RE = re.compile(r"\.(?:lock|read|write)\(\)\s*\.(?:unwrap|expect)\(")
+_LOCK_METHOD = r"\.\s*(?:lock|read|write)\s*\(\s*\)"
+_UNWRAP = r"\.\s*(?:unwrap|expect)\s*\("
+POISON_UNWRAP_RE = re.compile(_LOCK_METHOD + r"\s*" + _UNWRAP)
+_LET_LOCAL = re.compile(r"let\s+(?:mut\s+)?(\w+)\b(?:\s*:[^=]+)?\s*=\s*")
+_LOCK_RHS = re.compile(r"[\w:.\s()]+" + _LOCK_METHOD)
+_LOCAL_UNWRAP = re.compile(r"\b(\w+)\s*" + _UNWRAP)
 RAW_THREAD_SPAWN_RE = re.compile(
-    r"\bthread::(?:spawn|Builder|scope)\b"
+    r"\bthread\s*::\s*(?:spawn|Builder|scope)\b"
     r"|\buse\s+std::thread::(?:\{[^}]*\b(?:spawn|Builder|scope)\b|(?:spawn|Builder|scope)\b|\*)"
 )
+_THREAD_TOKENS = re.compile(USE_STMT_RE.pattern + r"|[{}]|\b(\w+)\s*::\s*(?:spawn|Builder|scope)\b")
+
+
+def _unwraps_lock_local(code: str) -> bool:
+    """Track simple let bindings in lexical blocks only, without inferring types or following moves."""
+    if not _LOCAL_UNWRAP.search(code):
+        return False
+    scopes = [set()]
+    start = 0
+    for end in _CFG_ITEM_DELIM_RE.finditer(code):
+        statement = code[start:end.start()].strip()
+        start = end.end()
+        names = scopes[-1]
+        if names:
+            for call in _LOCAL_UNWRAP.finditer(statement):
+                if call[1] in names and not statement[:call.start()].rstrip().endswith((".", "::")):
+                    return True
+        if end[0] == "{":
+            scopes.append(names.copy())
+        elif end[0] == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+        elif binding := _LET_LOCAL.match(statement):
+            names.discard(binding[1])
+            if _LOCK_RHS.fullmatch(statement, binding.end()):
+                names.add(binding[1])
+    return False
+
+
+def _thread_via_alias(code: str) -> re.Match | None:
+    """Recognize explicit std::thread aliases in the declaring block and nested blocks."""
+    scopes = [set()]
+    for token in _THREAD_TOKENS.finditer(code):
+        names = scopes[-1]
+        if token[0] == "{":
+            scopes.append(names.copy())
+        elif token[0] == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+        elif token[1]:
+            for path, alias in _use_bindings(token[1]):
+                path = path.removeprefix("::")
+                module, _, item = path.rpartition("::")
+                if (module == "std::thread" or module in names) and item in {"spawn", "scope", "Builder", "*"}:
+                    return token
+                name = alias or item
+                if path == "std::thread":
+                    names.add(name)
+                else:
+                    names.discard(name)
+        elif token[2] in names and not code[:token.start()].rstrip().endswith("::"):
+            return token
+    return None
 
 
 def check_lock_poisoning(rel: Path, text: str, *, prod_code: str | None = None):
@@ -652,7 +714,7 @@ def check_lock_poisoning(rel: Path, text: str, *, prod_code: str | None = None):
     code = prod_code_only(text) if prod_code is None else prod_code
     match = POISON_UNWRAP_RE.search(code)
     _require(
-        match is None,
+        match is None and not _unwraps_lock_local(code),
         f"{rel} unwraps a lock result in production code; use `.unwrap_or_else(PoisonError::into_inner)`",
     )
 
@@ -663,6 +725,8 @@ def check_thread_spawns(rel: Path, text: str, *, prod_code: str | None = None):
         return
     code = prod_code_only(text) if prod_code is None else prod_code
     match = RAW_THREAD_SPAWN_RE.search(code)
+    if match is None and "thread" in code:
+        match = _thread_via_alias(code)
     _require(
         match is None,
         f"{rel} spawns an unregistered OS thread via `{match.group(0) if match else ''}`; "

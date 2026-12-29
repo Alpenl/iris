@@ -1,8 +1,10 @@
 name: Checks
 on:
   push:
-    branches: [main]
+    branches: [main, codex/iris-next]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       photo_desktop:

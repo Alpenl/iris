@@ -39,6 +39,9 @@ class PathPolicyTests(unittest.TestCase):
             ([".github/actions/photo-desktop/action.yml"], PLATFORMS),
             (["docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"], SCRIPTS),
             (["scripts/test_docs.py", "scripts/docs_baseline.py"], SCRIPTS),
+            (["scripts/iris_tasks.py", "scripts/test_iris_tasks.py"], SCRIPTS),
+            ([f".agents/skills/iris-{role}/SKILL.md" for role in ("task", "fix", "review", "handoff")], SCRIPTS),
+            ([".agents/skills/iris-task/extra.py"], PLATFORMS),
             (["scripts/fixtures/iris-next-baseline.json", "docs/FEATURES.md"], SCRIPTS),
             (["scripts/docs_baseline.py", "crates/iris/src/main.rs"], PLATFORMS),
             (["scripts/ci-changes.py", "scripts/fixtures/iris-next-baseline.json"], REBUILD),
@@ -163,7 +166,7 @@ class GitChangesTests(unittest.TestCase):
         self.write("Cargo.lock", "main only\n")
         self.commit()
         self.git("merge", "--no-ff", "-m", "merge topic", "topic")
-        for event in ("pull_request", "push", "workflow_dispatch", "schedule", "pull_request_target"):
+        for event in ("pull_request", "push", "merge_group", "workflow_dispatch", "schedule", "pull_request_target"):
             with self.subTest(event=event):
                 self.check(DOCS if event == "pull_request" else REBUILD,
                            "--event", event, "--github-output", str(self.output))

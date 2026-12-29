@@ -1,6 +1,4 @@
 """Offline checks for Markdown links and the Iris engineering registers."""
-from collections import Counter, defaultdict
-from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 import posixpath
 import re
@@ -9,20 +7,11 @@ import unittest
 from urllib.parse import unquote
 
 if __package__:
-    from .docs_baseline import check_baseline
+    from .iris_tasks import (TASK, check_baseline, check_scenarios, dependency_graph, read_registers, signed_off)
 else:
-    from docs_baseline import check_baseline
+    from iris_tasks import (TASK, check_baseline, check_scenarios, dependency_graph, read_registers, signed_off)
 
 ROOT = Path(__file__).resolve().parents[1]
-TASK = r"M\d+-\d+[a-z]+"
-FEATURE = r"F\d{2,}"
-# Decision 0003. Adding a group or changing a classification must not silently
-# remove a desktop commitment from the release gate.
-INDEPENDENT = {
-    *(f"M0-5{letter}" for letter in "abcdefghi"),
-    "M2-1i", "M3-2i", "M3-3b", "M3-3d", "M3-3e",
-    "M4-1b", "M4-1c", "M4-1d", "M4-1e", "M4-2c", "M4-2d", "M4-2e",
-}
 
 
 def prose(text):
@@ -79,181 +68,22 @@ def link_errors(pages, files):
                         yield f"{page}:{number} missing anchor {dest}"
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
+def check_registers(*args):
+    return read_registers(*args)[0]
 
 
-def signed_off(key, result):
-    """Evidence text is not part of the status. Explanations live in linked records."""
-    status, _, evidence = result.partition(" ")
-    closed = status in {"通过", "经审查不适用"}
-    require(closed or status in {"待验", "失败", "缺少环境", "部分通过"},
-            f"ACCEPTANCE invalid status: {key}")
-    if closed:
-        require(evidence.strip(), f"ACCEPTANCE missing evidence: {key}")
-    if evidence:
-        require(re.fullmatch(r"(?:\s*\[\S[^\]\n]*\]\((?!#\))[^\s()]+\))+", evidence),
-                f"ACCEPTANCE malformed evidence: {key}")
-    return closed
-
-
-def dependency_graph(tasks, keys):
-    """Expand group rules and per-task additions, including the desktop release gate."""
-    members = defaultdict(set)
-    for key in keys:
-        members[re.sub("[a-z]+$", "", key)].add(key)
-    graph = {key: set() for key in keys}
-    independent, seen = set(), set()
-    header = "| 工作组或任务 | 开工依赖 | 独立启用 |"
-    require(tasks.count(header) == 1, "TASKS missing or duplicate dependency table")
-    table = tasks.split(header)[1].strip().split("\n\n")[0].splitlines()
-    require(table[0] == "| --- | --- | --- |", "TASKS malformed dependency table")
-    for row in table[1:]:
-        fields = [cell.strip() for cell in row.strip("|").split("|")]
-        require(len(fields) == 3 and all(fields), f"TASKS malformed dependency: {row}")
-        owner, needs, optional = fields
-        require(owner in keys or owner in members, f"TASKS unknown owner: {owner}")
-        require(owner not in seen, f"TASKS duplicate rule: {owner}")
-        seen.add(owner)
-        if optional != "—":
-            require(owner in members and owner != "M5-2", f"TASKS invalid scope: {owner}")
-            subset = members[owner] if optional == "全组" else set(optional.split())
-            require(subset <= members[owner], f"TASKS wrong scope: {owner}")
-            independent.update(subset)
-        if owner == "M5-2":
-            require(needs == "桌面联验", "TASKS missing desktop gate")
-            continue
-        deps = set() if needs == "—" else set(needs.split())
-        require(deps <= keys, f"TASKS unknown dependency: {owner} {sorted(deps - keys)}")
-        for key in members.get(owner, {owner}):
-            graph[key].update(deps)
-    require(members.keys() <= seen, f"TASKS missing group rules: {sorted(members.keys() - seen)}")
-    require(independent == INDEPENDENT,
-            f"TASKS changed independent scope: {sorted(independent ^ INDEPENDENT)}")
-    require({"M5-2a", "M5-2b", "M5-2c"} <= keys, "TASKS incomplete release sequence")
-    require("M5-2a" in graph["M5-2b"] and "M5-2b" in graph["M5-2c"],
-            "TASKS missing release order")
-    desktop = keys - independent
-    for key in members["M5-2"]:
-        graph[key].update(desktop - members["M5-2"])
-    for key in desktop:
-        require(not graph[key] & independent,
-                f"TASKS desktop depends on independent work: {key} {sorted(graph[key] & independent)}")
-    try:
-        order = list(TopologicalSorter(graph).static_order())
-    except CycleError as exc:
-        raise ValueError("TASKS cycle: " + " -> ".join(exc.args[1])) from exc
-    # An unavailable legacy package blocks the cutover, not the first native window.
-    waiting_for_packages = {"M0-1c"}
-    for key in order:
-        if graph[key] & waiting_for_packages:
-            require(not key.startswith(("M0-3", "M1-")), f"TASKS early desktop waits for packages: {key}")
-            waiting_for_packages.add(key)
-    return graph, independent
-
-
-def check_scenarios(page, desktop):
-    """Each architecture scenario reuses desktop evidence before the final review."""
-    expected = {f"V{i:02}" for i in range(1, 11)}
-    for row in page.splitlines():
-        if not row.startswith("| V"):
-            continue
-        cells = [cell.strip() for cell in row.strip("|").split("|")]
-        key = cells[0]
-        require(len(cells) == 5 and all(cells) and key in expected, f"Invalid or duplicate scenario: {key}")
-        expected.remove(key)
-        for link in cells[-1].split():
-            match = re.fullmatch(r"\[(" + TASK + r")\]\(ACCEPTANCE\.md#([^)]+)\)", link)
-            require(match and match[1] in desktop and not match[1].startswith("M5-2")
-                    and match[1].lower() == match[2], f"Invalid scenario evidence: {key} {link}")
-    require(not expected, f"Missing architecture scenarios: {sorted(expected)}")
-
-
-def check_registers(features, tasks, acceptance):
-    """Return all still-open nodes per feature, including required follow-ups."""
-    check_baseline(features)
-    reviews = defaultdict(set)
-
-    assignments, checklist, results, counts = {}, {}, {}, {}
-    for row in features.splitlines():
-        if not row.startswith("| F"):
-            continue
-        cells = [x.strip() for x in row.strip("|").split("|")]
-        key = cells[0]
-        require(len(cells) == 6 and re.fullmatch(FEATURE, key), f"FEATURES malformed: {key}")
-        links = re.findall(r"\[(" + TASK + r")\]\(TASKS\.md#([^)]+)\)", cells[3])
-        require(links and all(name.lower() == ref for name, ref in links)
-                and len(set(links)) == len(links) and links[0][0].split("-")[0] == cells[2]
-                and f'id="{key.lower()}"' in cells[3], f"FEATURES wrong task: {key}")
-        require(key not in assignments, f"FEATURES duplicate: {key}")
-        assignments[key] = links[0][0]
-        for name, _ in links[1:]:
-            reviews[name].add(key)
-    require({f"F{i:02}" for i in range(1, 46)} <= assignments.keys(), "FEATURES missing baseline ID")
-
-    group = stage = None
-    for row in tasks.splitlines():
-        if match := re.match(r"^\| \[(M\d+)\].*?\|[^|]*\|\s*(\d+)\s*\|", row):
-            require(match[1] not in counts, f"TASKS duplicate stage: {match[1]}")
-            counts[match[1]] = int(match[2])
-        if row.startswith("## M"):
-            stage, group = row[3:], None
-        if re.match(r"^### M\d+-\d+ ", row):
-            group = row.split()[1]
-            require(group.split("-")[0] == stage, f"TASKS wrong stage: {group}")
-        if not row.startswith("- ["):
-            continue
-        match = re.match(r'^- \[([ x])\] <a id="([^"]+)"></a>\*\*(' + TASK + r")\*\* (.+)", row)
-        require(match, f"TASKS malformed: {row[:60]}")
-        state, anchor, key, body = match.groups()
-        require(key not in checklist, f"TASKS duplicate: {key}")
-        require(re.sub("[a-z]+$", "", key) == group and anchor == key.lower()
-                and f"](ACCEPTANCE.md#{anchor})" in body, f"TASKS wrong reference: {key}")
-        covered = re.findall(FEATURE, body.partition("）")[0]) if body.startswith("（") else []
-        require(sorted(covered) == sorted(f for f, t in assignments.items() if t == key),
-                f"TASKS wrong coverage: {key}")
-        checklist[key] = (state == "x", covered)
-    actual = Counter(t.split("-")[0] for t in checklist)
-    require(actual and dict(actual) == counts, f"TASKS stage totals {counts} != {dict(actual)}")
-    require(set(assignments.values()) | reviews.keys() <= checklist.keys(), "FEATURES unknown task")
-    graph, independent = dependency_graph(tasks, set(checklist))
-    summary = re.search(r"(\d+) 个阶段、(\d+) 组工作、(\d+) 项", tasks)
-    require(summary and tuple(map(int, summary.groups())) == (
-        len(actual), len({re.sub("[a-z]+$", "", t) for t in checklist}), len(checklist)
-    ), "TASKS incorrect summary")
-
-    stage = None
-    for row in acceptance.splitlines():
-        if row.startswith("## M"):
-            stage = row[3:]
-        if not re.match(r"^\|\s*(?:<a |M\d)", row):
-            continue
-        cells = [x.strip() for x in row.strip("|").split("|")]
-        require(len(cells) == 6 and all(cells), f"ACCEPTANCE malformed: {cells[0]}")
-        match = re.fullmatch(r'<a id="([^"]+)"></a>(' + TASK + r")", cells[0])
-        require(match and match[1] == match[2].lower(), f"ACCEPTANCE malformed ID: {cells[0]}")
-        key = match[2]
-        require(key in checklist and key not in results and key.split("-")[0] == stage,
-                f"ACCEPTANCE unknown, misplaced or duplicate: {key}")
-        done, covered = checklist[key]
-        labels = covered + (["复验", *sorted(reviews[key])] if reviews[key] else [])
-        require(cells[1] == (" ".join(labels) or "—"), f"ACCEPTANCE wrong coverage: {key}")
-        closed = signed_off(key, cells[-1])
-        require(key not in independent or not cells[-1].startswith("经审查不适用"),
-                f"ACCEPTANCE independent task requires real verification: {key}")
-        require(closed == done, f"ACCEPTANCE status differs from TASKS: {key}")
-        results[key] = closed
-    require(checklist.keys() == results.keys(), f"ACCEPTANCE missing: {sorted(checklist.keys() - results.keys())}")
-    complete = {key for key, done in results.items() if done}
-    for key in complete:
-        require(graph[key] <= complete, f"ACCEPTANCE unmet prerequisites: {key} {sorted(graph[key] - complete)}")
-    pending = {feature: {first} - complete for feature, first in assignments.items()}
-    for key, features_here in reviews.items():
-        if key not in complete:
-            for feature in features_here:
-                pending[feature].add(key)
-    return pending
+def check_skills(pages):
+    """Keep the four local entry points discoverable without installing a YAML parser."""
+    for role in ("task", "fix", "review", "handoff"):
+        name = f"iris-{role}"
+        path = f".agents/skills/{name}/SKILL.md"
+        for index, prefix in (("AGENTS.md", ""), ("docs/HARNESS.md", "../")):
+            if f"]({prefix}{path})" not in pages[index]:
+                raise ValueError(f"{index}: missing skill link {name}")
+        header, sep, _ = pages.get(path, "").partition("\n---\n")
+        if not (sep and header.startswith("---\n") and f"name: {name}" in header.splitlines()
+                and re.search(r"(?m)^description: +\S", header)):
+            raise ValueError(f"{path}: missing or invalid skill metadata")
 
 
 class DocumentationTests(unittest.TestCase):
@@ -288,11 +118,30 @@ class DocumentationTests(unittest.TestCase):
     def test_local_links(self):
         self.assertEqual(list(link_errors(self.pages, self.files)), [])
 
+    def test_skill_discovery(self):
+        check_skills(self.pages)
+        path = ".agents/skills/iris-fix/SKILL.md"
+        for source, before in ((path, "name: iris-fix"), (path, "description:"),
+                               ("AGENTS.md", path), ("docs/HARNESS.md", path)):
+            with self.subTest(source=source, before=before), self.assertRaisesRegex(ValueError, "skill"):
+                check_skills(self.pages | {source: self.pages[source].replace(before, "missing")})
+
     def test_workflow_inventory(self):
         page = self.pages["docs/AUTOMATION.md"]
         for path in sorted(self.files):
             if path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml")):
                 self.assertIn(f"](../{path})", page, f"Document the trigger and scope of {path}")
+
+    def test_rewrite_and_merge_queue_checks(self):
+        for workflow in ("documentation", "check", "release-policy"):
+            text = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
+            triggers = text.split("permissions:", 1)[0]
+            self.assertIn("  merge_group:\n    types: [checks_requested]", triggers)
+            if workflow != "release-policy":
+                self.assertRegex(triggers, r"  push:\n    branches: \[.*codex/iris-next.*\]")
+            if workflow == "documentation":
+                for suite in ("test_docs", "test_iris_tasks"):
+                    self.assertIn(f"--python-unit-suite scripts/{suite}.py", text)
 
     def test_registers(self):
         check_registers(*self.registers)
@@ -309,9 +158,18 @@ class DocumentationTests(unittest.TestCase):
             ("| V02 |", "| V11 |"),
             ("[M0-3b](ACCEPTANCE.md#m0-3b)", "[M0-3b](ACCEPTANCE.md#m0-4c)"),
             ("[M0-3b](ACCEPTANCE.md#m0-3b)", "[M4-2e](ACCEPTANCE.md#m4-2e)"),
+            (" [M3-2j](ACCEPTANCE.md#m3-2j)", ""),
         ]:
             with self.subTest(after=after), self.assertRaisesRegex(ValueError, "scenario"):
                 check_scenarios(page.replace(before, after, 1), desktop)
+
+    def test_sdk_freeze_requires_the_independent_plugin(self):
+        features, tasks, rows = self.blank
+        for owner, predecessor in (("M3-2h", "M3-2j"), ("M3-2j", "M3-1g")):
+            row = next(line for line in tasks.splitlines() if line.startswith(f"| {owner} |"))
+            changed = tasks.replace(row, row.replace(" " + predecessor, ""))
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "SDK"):
+                check_registers(features, changed, rows)
 
     def test_frozen_actions_and_settings(self):
         features = self.registers[0]
@@ -358,7 +216,7 @@ class DocumentationTests(unittest.TestCase):
             ("| M5-1 | M0-4c", "| M5-1 | M0-5a", "desktop depends"),
             ("| M5-1 | M0-4c", "| M5-1 | M4-1d", "desktop depends"),
             ("| M0-5 | — | 全组 |", "| M0-5 | — | M0-4a |", "wrong scope"),
-            ("| M3-2i |", "| M3-2i M3-2c |", "independent scope"),
+            ("| M3-2i M3-2k M3-2l |", "| M3-2i M3-2k M3-2l M3-2c |", "independent scope"),
             ("| M0-1 | — | — |", "| M0-1 | — | — |\n| M0-1a | M0-1c | — |", "early desktop"),
             ("| M5-2 | 桌面联验 |", "| M5-2 | — |", "missing desktop gate"),
             ("| M5-2c | M5-2b |", "| M5-2c | — |", "release order"),

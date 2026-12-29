@@ -2,10 +2,12 @@
 
 先按[产品范围](PRODUCT.md)和[功能清单](FEATURES.md)定位用户能完成的操作，再按[架构](ARCHITECTURE.md)确认状态所有者、依赖和平台边界。本文先列出当前检出可执行的命令，再说明 M0 起要实现的目标流程。进度以[任务书](TASKS.md)和[验收要求](ACCEPTANCE.md)为准。
 
-维护文档、任务表和工作流时先读[文档治理](GOVERNANCE.md)与[仓库自动化](AUTOMATION.md)。新文件加入 Git 索引后，可单独执行轻量校验。
+维护文档、任务表和工作流时先读[文档治理](GOVERNANCE.md)与[仓库自动化](AUTOMATION.md)。新文件加入 Git 索引后，可单独执行轻量校验。 任务查询、交接和证据核对见[本地 Harness 与 Skills](HARNESS.md)，工具选型及自动修复边界见[检查与格式化](ENGINEERING.md)。
 
 ```sh
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.py
+python3 -B scripts/dev.py task M3-2c
 ```
 
 ## 当前检出的快速开始
@@ -33,9 +35,10 @@ cargo run --locked -p iris -- --version
 
 | 使用者 | 目标入口 | 要完成的工作 |
 | --- | --- | --- |
-| 本体维护者与 CI | `cargo xtask doctor`、`dev`、`check`、`test` | 共享环境检查、桌面启动、依赖与契约校验、受影响测试选择和完整矩阵。CI 负责原生环境、编排、凭据隔离和审批。 |
+| 本体维护者与 CI | `cargo xtask doctor`、`dev`、`fmt`、`lint`、`check`、`test`、`verify` | 共享环境检查、桌面启动、依赖与契约校验、受影响测试选择和完整矩阵。CI 负责原生环境、编排、凭据隔离和审批。 |
+| 任务开发与独立复核 | `cargo xtask task`、`evidence`、`handoff` | 关联任务、反例、选测、交接与证据。人和 Agent 使用相同命令。 |
 | 打包与发行维护者 | `cargo xtask build-media`、`package`、`verify-release` | 按同一目标清单管理媒体配方、打包、验包和候选证据。正式发布另需明确授权。 |
-| 插件作者 | `iris create`、`dev`、`check`、`test`、`pack`、`publish` | 安装独立开发工具后在作者自己的工程中创建、隔离预览、验证、测试和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[插件指南](PLUGINS.md)。 |
+| 插件作者 | `iris create`、`dev`、`fmt`、`lint`、`check`、`test`、`pack`、`publish` | 安装独立开发工具后在作者自己的工程中创建、隔离预览、验证、测试和打包，无须检出播放器仓库。发布先预览，确认后交付已验证的同一份包。详见[插件指南](PLUGINS.md)。 |
 
 ### 播放器与开发工具同机安装
 

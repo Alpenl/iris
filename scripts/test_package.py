@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import contextlib
+from fnmatch import fnmatchcase
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 import io
@@ -2406,6 +2407,27 @@ class CheckProjectHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "unwraps a lock result"):
                 check_project.check_lock_poisoning(rel, bad)
 
+    def test_lock_result_bound_to_a_local(self):
+        rel = Path("crates/iris-core/src/demo.rs")
+        for bad in (
+            "let result = m.lock(); let _guard = result.unwrap();",
+            "let result: LockResult<_> = m.lock();\n let _guard = result.unwrap();",
+            'let mut got = self.data.read();\ntrace!();\n got .expect("poison");',
+            "let r = m.write(); { let r = other(); r.unwrap(); } r.unwrap()",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "unwraps a lock result"):
+                check_project.check_lock_poisoning(rel, "fn f() { " + bad + " }")
+        for safe in (
+            "let r = m.lock(); r.unwrap_or_else(PoisonError::into_inner);",
+            "let r = m.lock(); let r = other(); r.unwrap();",
+            "let r = m.lock(); { let r = other(); r.unwrap(); }",
+            "{ let r = m.lock(); } r.unwrap();",
+            "let r = m.lock(); self.r.unwrap(); other.unwrap();",
+            'let r = m.lock(); /* r.unwrap(); */ let s = r#"r.expect()"#;',
+        ):
+            with self.subTest(safe=safe):
+                check_project.check_lock_poisoning(rel, "fn f() { " + safe + " }")
+
     def test_future_incompat_gate_allows_only_known_dependency_warnings(self):
         block = (
             "The package `block v0.1.6` currently triggers the following future incompatibility lints:\n"
@@ -2455,6 +2477,27 @@ class CheckProjectHelperTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
                 check_project.check_thread_spawns(rel_other, bad)
+
+    def test_thread_module_aliases(self):
+        rel = Path("crates/iris-core/src/demo.rs")
+        for bad in (
+            "use std::thread as t; fn f() { t::spawn(|| ()); }",
+            "use std::{sync::Mutex, thread as os}; fn f() { os :: Builder::new(); }",
+            "use std::thread::{self as os, sleep}; fn f() { os::scope(|_| ()); }",
+            "use std::thread as worker; use worker::spawn as start;",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
+                check_project.check_thread_spawns(rel, bad)
+        for safe in (
+            "use std::thread as t; fn f() { t::sleep(duration); task::spawn(f); }",
+            "use runtime::task as t; fn f() { t::spawn(f); }",
+            "use std::thread as t; fn f() { lib::t::spawn(f); }",
+            'use std::thread as t; fn f() { /* t::spawn */ let s = "t::Builder"; }',
+            "use std::thread as t; #[cfg(test)] fn f() { t::spawn(f); }",
+            "fn a() { use std::thread as t; t::yield_now(); } fn b() { use rt as t; t::spawn(f); }",
+        ):
+            with self.subTest(safe=safe):
+                check_project.check_thread_spawns(rel, safe)
 
     def test_gpui_gate_reports_only_the_offending_branch(self):
         tree = (
@@ -3490,7 +3533,7 @@ class ReleaseGateScriptTests(unittest.TestCase):
 
     def run_data(self, **changes):
         return dict({"id": 46398733205, "run_attempt": 2, "event": "push",
-                     "status": "completed", "conclusion": "success", "head_sha": self.SHA,
+                     "status": "completed", "conclusion": "success", "head_sha": self.SHA, "head_branch": "main",
                      "path": ".github/workflows/check.yml",
                      "repository": {"full_name": self.REPO},
                      "head_repository": {"full_name": self.REPO},
@@ -3548,7 +3591,9 @@ class ReleaseGateScriptTests(unittest.TestCase):
                     self.assertIn("Checks are still running; re-run this workflow after they finish.", reason)
 
     def test_untrusted_runs_ignored_without_fetching_jobs(self):
-        for changes in ({"event": "pull_request"}, {"head_repository": {"full_name": "fork/iris"}},
+        for changes in ({"event": "pull_request"}, {"event": "merge_group"}, {"event": "workflow_dispatch"},
+                        {"event": "schedule"}, {"head_branch": "codex/iris-next"}, {"head_branch": None},
+                        {"head_repository": {"full_name": "fork/iris"}},
                         {"repository": {"full_name": "fork/iris"}}, {"head_repository": None},
                         {"path": ".github/workflows/other.yml"}, {"head_sha": "b" * 40}):
             with self.subTest(changes=changes):
@@ -3556,6 +3601,13 @@ class ReleaseGateScriptTests(unittest.TestCase):
                 self.assertFalse(passed)
                 self.assertIn("ignored", reason)
                 self.assertEqual(len(paths), 1)
+
+    def test_required_jobs_cannot_hide_failed_or_unfinished_run(self):
+        for status, conclusion in [("completed", "failure"), ("in_progress", None), ("completed", "cancelled")]:
+            with self.subTest(status=status, conclusion=conclusion):
+                run = self.run_data(status=status, conclusion=conclusion)
+                (passed, _), _ = self.check_runs([run], {(run["id"], 2): self.jobs_data()})
+                self.assertFalse(passed)
 
     def test_only_latest_attempt_is_used(self):
         run, latest = self.run_data(), self.jobs_data()
@@ -3589,9 +3641,9 @@ class ReleaseGateScriptTests(unittest.TestCase):
         self.assertIn("Checks are still running; re-run this workflow after they finish.", reason)
         (passed, reason), paths = self.check_runs([], {})
         self.assertFalse(passed)
-        self.assertEqual(reason, f"No Checks runs found for {self.SHA}. "
-                         "Checks only runs for the head commit of a push to main; "
-                         "tag that commit, or run Checks on the tag via workflow_dispatch.")
+        self.assertIn(f"No Checks runs found for {self.SHA}.", reason)
+        self.assertIn("push to main", reason)
+        self.assertNotIn("workflow_dispatch", reason)
         self.assertEqual(len(paths), 1)
 
     def invoke(self, command, fetch, sha=None):
@@ -4077,7 +4129,18 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         self.assertIn("force_source_build: true", release_wf)
         self.assertIn("--prerelease", release_wf)
         self.assertIn("--latest=false", release_wf)
-        self.assertIn(".github/workflows/media-sdk*.yml", policy_wf)
+        # Match the concrete SDK files and both workflow extensions on both event paths.
+        for event in ("pull_request", "push"):
+            selection = re.search(rf"(?m)^  {event}:\n    paths: \[(.+)\]$", policy_wf)
+            self.assertIsNotNone(selection, event)
+            patterns = re.findall(r"'([^']+)'", selection[1])
+            for filename in ("media-sdk.yml", "media-sdk-release.yml", "documentation.yml", "future.yaml"):
+                path = ".github/workflows/" + filename
+                self.assertTrue(any(fnmatchcase(path, pattern) for pattern in patterns), (event, path))
+                self.assertFalse(any(fnmatchcase(path, pattern[1:]) for pattern in patterns
+                                     if pattern.startswith("!")), (event, path))
+        self.assertIn("workflows=(.github/workflows/*.yml .github/workflows/*.yaml)", policy_wf)
+        self.assertIn('"${workflows[@]}"', policy_wf)
         self.assertIn("fetch-media-sdk.py validate", policy_wf)
         lock = json.loads((root / "scripts/release/media-sdk-prebuilt.lock.json").read_text(encoding="utf-8"))
         fetch_media_sdk.validate_prebuilt_lock(lock)

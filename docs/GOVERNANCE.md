@@ -75,9 +75,12 @@
 
 ```sh
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.py
 git diff --cached --check
 ```
 
 [文档检查](../scripts/test_docs.py)读取 Git 跟踪的 Markdown，核对常用行内链接、图片、锚点、工作流清单、[架构场景](ARCHITECTURE-ACCEPTANCE.md)、任务依赖、验收和功能复验关系。用[冻结清单](../scripts/fixtures/iris-next-baseline.json)离线逐名核对 100 个动作、98 个设置与 F 归属。清单记录源修订和取值位置，复核方法见[基准校验](../scripts/docs_baseline.py)。不能从待检查的表格重新生成预期来消除失败。
+
+[任务检查](../scripts/test_iris_tasks.py)与本地开发者共用[登记表解析器](../scripts/iris_tasks.py)。新增或调整交付范围时，同步任务表、验收和独立预期。新 Skill 须能从 [AGENTS.md](../AGENTS.md) 与 [Harness](HARNESS.md) 定位，在干净会话演练适用与不适用的请求。规则修改按[检查与格式化](ENGINEERING.md)核对错误样本、正常对照和自动修复边界。
 
 缺失、重复、错归、循环、错误放行和断链均有反例。检查器不访问远端，不评判译文、用户体验或证据真伪。复杂 Markdown 和外部资料另行核对。生成漂移、站点和示例验证按[统一检查入口](AUTOMATION.md)跟进。

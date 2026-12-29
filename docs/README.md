@@ -4,6 +4,8 @@
 
 ## 从一个用户动作开始
 
+从仓库根运行 `python3 -B scripts/dev.py task F40` 或 `python3 -B scripts/dev.py task M3-2c`，可读取任务、复验、前置和场景。新会话从[本地 Harness 与 Skills](HARNESS.md)进入。
+
 1. 在[产品范围](PRODUCT.md)了解关闭插件后仍应可用的功能、免费范围、首发包与非目标。在[功能表](FEATURES.md)按旧动作名、设置字段或用户任务检索。
 2. 按 F 编号进入[任务清单](TASKS.md)，确认依赖、状态所有者和最先要通过的用例。每项的“验收”链接直达[验收表](ACCEPTANCE.md)同号记录。
 3. 改动前读[开发入口](../AGENTS.md)和涉及的规范。先做可失败的测试，再实现。交付时记录实际证据和缺口。
@@ -13,7 +15,7 @@
 | --- | --- | --- |
 | 文档与仓库维护 | [文档治理](GOVERNANCE.md) · [GitHub Actions 与仓库自动化](AUTOMATION.md) | 权威来源、历史资料、站点、触发条件、权限、远端设置及发布资格 |
 | 开源治理与自动维护 | [协作规范](COMMUNITY.md) · [维护任务](AUTOMATION.md#自动维护任务) · [社区索引](PLUGINS.md#社区发现与静态索引) | 认领与交接、贡献者权限、机器人、代码审查、目录和复盘 |
-| 设计依据 | [架构决定 0001](decisions/0001-iris-next.md) · [维护决定 0002](decisions/0002-open-source-maintenance.md) · [交付决定 0003](decisions/0003-delivery-boundaries.md) · [旧决策](DECISIONS.md) | 记录理由、被替代的历史限制和后续变更方式 |
+| 设计依据 | [架构决定 0001](decisions/0001-iris-next.md) · [维护决定 0002](decisions/0002-open-source-maintenance.md) · [交付决定 0003](decisions/0003-delivery-boundaries.md) · [扩展与工程工具 0004](decisions/0004-extensibility-and-harness.md) · [旧决策](DECISIONS.md) | 记录理由、被替代的历史限制和后续变更方式 |
 | 外部经验 | [Magpie 的社区发行与自动维护](references/MAGPIE.md) | 保存来源、案例、适用边界与 Iris 取舍，不作为本仓运行证据 |
 | 用户可见范围 | [产品](PRODUCT.md) · [功能与旧入口](FEATURES.md) | 按行为确定归属、首批名单和交付底线 |
 | 工程结构 | [架构](ARCHITECTURE.md) | 包依赖、进程、窗口、状态、内容、存储、资源、任务和传输 |
@@ -21,6 +23,7 @@
 | 扩展生态 | [插件与 SDK](PLUGINS.md) | 贡献、运行时、开发、服务、契约、目录、审核与安装 |
 | 数据与安全 | [隐私](PRIVACY.md) | 权限、账号、同步、恢复、反馈、配额和留存 |
 | 开发和自动检测 | [开发](DEVELOPMENT.md) · [测试](TESTING.md) · [性能](PERFORMANCE.md) | 可执行工具、目标流程、反例、证据与性能判定 |
+| 本地协作与质量 | [Harness 与 Skills](HARNESS.md) · [检查与格式化](ENGINEERING.md) | 人和 Agent 共用的任务入口、交接、证据边界、工具分工与专用规则 |
 | 交付 | [发行与恢复](RELEASE.md) | 安装形式、锁定构建、签名、旧端交接与回退 |
 | 实施与验证 | [任务](TASKS.md) · [验收](ACCEPTANCE.md) · [十个架构场景](ARCHITECTURE-ACCEPTANCE.md) | 谁先做什么、如何证明、哪些环境未验 |
 

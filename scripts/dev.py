@@ -243,6 +243,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
     dev_disk.register(commands)
+    task = commands.add_parser("task", allow_abbrev=False, help="Read Iris Next task/feature context as JSON")
+    task.add_argument("id", help="Task (M3-2c) or feature (F40)")
+    task.add_argument("--verify", type=Path, metavar="JSON", help="Check one task evidence summary for review")
+    task.add_argument("--base", help="Expected full baseline commit for --verify")
     commands.add_parser("doctor", help="Check local prerequisites without building or installing")
     checks = commands.add_parser("check", help="Select local gates using the Checks path policy")
     checks.add_argument("--base", help="Include changes between the named local revision and HEAD")
@@ -287,6 +291,9 @@ def main(argv=None) -> int:
     try:
         if args.action in ("disk", "clean"):
             return dev_disk.execute(args, ROOT)
+        if args.action == "task":
+            from iris_tasks import print_task
+            return print_task(ROOT, args, source_state(ROOT))
         if args.action == "doctor":
             return doctor()
         if args.action == "check":

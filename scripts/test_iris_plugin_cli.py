@@ -301,6 +301,105 @@ class IrisPluginCliTests(unittest.TestCase):
                        capture_output=True, check=True)
         self.assertTrue((project / "dist/SHA256SUMS").is_file())
 
+    def test_author_workflow_verifies_before_upload_and_separates_publishing(self):
+        for template in iris_plugin.TEMPLATES:
+            project = self.root / template
+            code, _, err = self._run_cli("init", str(project), "--template", template, "--id",
+                                          "vendor.demo", "--name", "Demo")
+            self.assertEqual(code, 0, err)
+            workflow = (project / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            with self.subTest(template=template):
+                package, sep, publish = workflow.partition("\n  publish:\n")
+                self.assertTrue(sep)
+                self.assertIn("pull_request:", package)
+                self.assertIn("contents: read", package)
+                self.assertNotIn("contents: write", package)
+                self.assertIn("persist-credentials: false", package)
+                self.assertIn("pack . --release --require-verified", package)
+                self.assertLess(package.index('check "$archive" --require-verified'),
+                                package.index("actions/upload-artifact@"))
+                self.assertIn("needs: package", publish)
+                self.assertIn("github.event_name == 'push'", publish)
+                self.assertIn("github.ref_type == 'tag'", publish)
+                self.assertIn("contents: write", publish)
+                self.assertNotIn("checkout@", publish)
+                self.assertNotIn("iris-plugin.py", publish)
+                self.assertIn("needs.package.outputs.sha256", publish)
+                self.assertLess(publish.index("sha256sum"), publish.index("gh release create"))
+                for ref in re.findall(r"uses: (\S+)", workflow):
+                    self.assertRegex(ref, r"@[0-9a-f]{40}$")
+
+                build = project if template in iris_plugin.WASM_TEMPLATES else project / ".github/validator"
+                for crate in ("iris-api", "iris-plugin-sdk"):
+                    manifest = tomllib.loads((build / "vendor" / crate / "Cargo.toml").read_text())
+                    self.assertEqual(manifest["package"]["version"], iris_plugin.SDK_CRATE_VERSION)
+                for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                    self.assertTrue((build / "vendor" / license_name).is_file())
+                validator = Path("iris-plugin-sdk/examples/validate-manifest.rs")
+                original = iris_plugin.ROOT / "crates" / validator
+                for source in [original, *original.with_suffix("").glob("*.rs")]:
+                    self.assertEqual((build / "vendor" / source.relative_to(iris_plugin.ROOT / "crates")).read_bytes(),
+                                     source.read_bytes())
+
+    def test_generated_workbench_requires_actual_validator_for_release_candidate(self):
+        project = self.root / "detached"
+        code, _, err = self._run_cli("init", str(project), "--template", "workbench",
+                                      "--id", "vendor.demo", "--name", "Demo")
+        self.assertEqual(code, 0, err)
+        pack = [sys.executable, "-B", ".github/iris-plugin.py", "pack", ".", "--release",
+                "--require-verified"]
+        env = dict(os.environ, IRIS_PLUGIN_VALIDATOR="", PATH="")
+        result = subprocess.run(pack, cwd=project, capture_output=True, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"IRIS-RELEASE-001: UNVERIFIED", result.stderr)
+        self.assertFalse((project / "dist").exists())
+
+        validator, reason = iris_plugin._build_checkout_validator()
+        self.assertIsNotNone(validator, reason)
+        pack += ["--validator", str(validator)]
+        view = project / "assets/player.json"
+        good = view.read_bytes()
+        view.write_bytes(b"{}")
+        result = subprocess.run(pack, cwd=project, capture_output=True, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"canonical validation rejected", result.stderr)
+        self.assertFalse((project / "dist").exists())
+        view.write_bytes(good)
+        result = subprocess.run(pack, cwd=project, capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        candidate = json.loads(result.stdout)
+        self.assertEqual(candidate["validation"], iris_plugin.VERIFIED)
+        archive = project / candidate["archive"]
+        self.assertEqual(candidate["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+        with zipfile.ZipFile(archive) as package:
+            self.assertFalse(any(p.startswith((".github/", "vendor/")) for p in package.namelist()))
+        if os.name != "nt" and all(shutil.which(tool) for tool in ("bash", "cmp", "sha256sum")):
+            # Exercise the generated Ubuntu publish gate without a token or any network access.
+            workflow = (project / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            publish = workflow.split("\n  publish:\n", 1)[1].split("run: |\n", 1)[1]
+            script = 'gh() { echo mock-release; }\n' + publish
+            release_env = dict(os.environ, EXPECTED=candidate["sha256"], GITHUB_REF_NAME="v0.0.1",
+                               GITHUB_REPOSITORY="vendor/demo")
+            for case in ("verified", "wrong-tag", "modified"):
+                with self.subTest(case=case):
+                    if case == "modified":
+                        archive.write_bytes(b"changed after validation")
+                    tag = "v0.0.2" if case == "wrong-tag" else "v0.0.1"
+                    attempt = subprocess.run(["bash", "-c", script], cwd=archive.parent,
+                                             env=dict(release_env, GITHUB_REF_NAME=tag), capture_output=True)
+                    self.assertEqual(attempt.returncode == 0, case == "verified", attempt.stderr)
+                    self.assertEqual(b"mock-release" in attempt.stdout, case == "verified")
+
+    def test_config_scaffold_without_sdk_stays_local_and_reports_missing_ci_validator(self):
+        project = self.root / "local-theme"
+        with patch.object(iris_plugin, "ROOT", self.root / "outside-checkout"):
+            code, _, err = self._run_cli("init", str(project), "--template", "theme",
+                                          "--id", "vendor.demo", "--name", "Demo")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--sdk-path", err)
+        self.assertFalse((project / ".github/validator").exists())
+        self.assertIn("--require-verified", (project / ".github/workflows/release.yml").read_text())
+
     def test_init_and_pack_reject_reserved_iris_namespace_and_invalid_ids(self):
         for bad_id in ("iris.official", "IRIS.Sneaky", "bad..id", "-leading", "trailing-", "has space", "vendor.CON", "a" * 65):
             code, _, err = self._run_cli(
@@ -959,7 +1058,7 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertIn("UNVERIFIED", err)
         code, _, err = self._run_cli("check", str(pkg), "--no-verify", "--require-verified")
         self.assertEqual(code, 1)
-        self.assertIn("UNVERIFIED", err)
+        self.assertIn("IRIS-RELEASE-001: UNVERIFIED", err)
         code, out, err = self._run_cli("pack", str(pkg), "--no-verify", "--out", str(self.root / "dist"))
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["validation"], iris_plugin.UNVERIFIED)
