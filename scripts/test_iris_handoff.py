@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -106,6 +107,41 @@ class HandoffTests(unittest.TestCase):
         os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns))
         diff = self.command("--tested", saved, expected=1)["comparison"]
         self.assertEqual(diff, [{"tree": 1, "changed": ["source"], "paths": [added]}])
+
+    def test_windows_compares_creation_time_across_path_and_handle(self):
+        fields = dict(st_dev=1, st_ino=2, st_mode=0o100666, st_nlink=1, st_size=4,
+                      st_mtime_ns=20, st_birthtime_ns=10, st_ctime_ns=10)
+        path = SimpleNamespace(**fields)
+        handle = SimpleNamespace(**{**fields, "st_ctime_ns": 20})
+        with patch.object(handoff.sys, "platform", "win32"):
+            key = handoff.source_identity(path)
+            self.assertEqual(key, handoff.source_identity(handle))
+            for name in fields.keys() - {"st_ctime_ns"}:
+                changed = SimpleNamespace(**{**fields, name: fields[name] + 1})
+                self.assertNotEqual(key, handoff.source_identity(changed), name)
+            # Python 3.11 has no separate creation-time field.
+            del path.st_birthtime_ns
+            self.assertEqual(key, handoff.source_identity(path))
+        with patch.object(handoff.sys, "platform", "linux"):
+            self.assertNotEqual(handoff.source_identity(path), handoff.source_identity(handle))
+
+    def test_changed_handle_during_read_stops_inspection(self):
+        original = os.fstat
+        calls = 0
+
+        def change(fd):
+            nonlocal calls
+            calls += 1
+            info = original(fd)
+            if calls != 2:
+                return info
+            fields = {name: getattr(info, name) for name in
+                      ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns")}
+            return SimpleNamespace(**fields, st_ctime_ns=info.st_ctime_ns + 1)
+
+        with patch.object(handoff.os, "fstat", side_effect=change):
+            self.command(expected=2)
+        self.assertEqual(calls, 2)
 
     def test_expected_crlf_is_distinct_from_real_edits(self):
         before = {"win.ps1": blob(b"source\n")}

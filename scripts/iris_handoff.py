@@ -129,6 +129,17 @@ def checkout_endings(root, index, content, algorithm):
     return converted
 
 
+def source_identity(info):
+    # On Windows CPython 3.12 can report creation time for lstat().st_ctime_ns
+    # and change time for fstat().st_ctime_ns on the same unchanged file.
+    # Compare creation times across APIs, and change times within each API.
+    clock = info.st_ctime_ns
+    if sys.platform == "win32":
+        clock = getattr(info, "st_birthtime_ns", clock)
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, clock)
+
+
 def source_stamp(root, name):
     parts = Path(name).parts
     require(parts and not Path(name).anchor and ".." not in parts, "invalid source path")
@@ -141,7 +152,7 @@ def source_stamp(root, name):
     except (FileNotFoundError, NotADirectoryError):
         return None
     require(stat.S_ISREG(info.st_mode), "expected a regular source file")
-    return _stamp(info), info.st_mode
+    return source_identity(info), info.st_ctime_ns
 
 
 def checkout(root, base):
@@ -163,10 +174,13 @@ def checkout(root, base):
             continue
         with (root / name).open("rb") as stream:
             info = os.fstat(stream.fileno())
-            require((_stamp(info), info.st_mode) == stamp, "source changed while opening")
+            require(source_identity(info) == stamp[0], "source changed while opening")
             digest = object_hash(algorithm, "blob", info.st_size)
             for chunk in iter(lambda: stream.read(256 * 1024), b""):
                 digest.update(chunk)
+            end = os.fstat(stream.fileno())
+            require(_stamp(end) == _stamp(info) and end.st_mode == info.st_mode,
+                    "source changed while reading")
         mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
         if os.name == "nt" and name in index:
             mode = index[name][0]

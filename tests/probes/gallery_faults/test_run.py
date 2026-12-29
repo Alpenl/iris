@@ -176,14 +176,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("timeout", timeout)
 
     def test_os_and_bus_startup_failures_do_not_echo_private_tool_errors(self):
-        with tempfile.TemporaryDirectory() as temp:
+        # Exercise the Linux callbacks with the native temporary directory.
+        # Faking sys.platform would force /tmp even on Windows.
+        with tempfile.TemporaryDirectory() as temp, patch.dict(run.HOST, {"linux-x11": run.sys.platform}):
             binary = Path(temp, "ui_gallery")
             binary.touch()
             for error, expected in ((FileNotFoundError(2, "private"), "desktop"),
                                     (RuntimeError("private"), "bus")):
-                with self.subTest(expected=expected), patch.object(run.sys, "platform", "linux"), \
+                with self.subTest(expected=expected), \
                         patch.object(run, "desktop") as desktop, \
-                        patch.object(run, "accessibility_address", side_effect=error), \
+                        patch.object(run, "accessibility_address", side_effect=error) as address, \
                         redirect_stderr(io.StringIO()) as log:
                     if expected == "desktop":
                         desktop.side_effect = error
@@ -192,6 +194,11 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(run.main(["--bin", str(binary), "--session", "linux-x11"]), 1)
                     self.assertIn(expected, log.getvalue())
                     self.assertNotIn("private", log.getvalue())
+                    desktop.assert_called_once()
+                    if expected == "desktop":
+                        address.assert_not_called()
+                    else:
+                        address.assert_called_once_with("private")
 
 
 class PowerFlags(unittest.TestCase):
