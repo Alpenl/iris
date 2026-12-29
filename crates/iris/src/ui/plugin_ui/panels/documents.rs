@@ -1425,24 +1425,23 @@ fn error_bar(model: &Entity<WindowShell>, d: &Document, cx: &App) -> Option<AnyE
             })),
     );
     if conflict {
-        let armed = shell.is_confirming(&format!("reopen-note:{}:{revision}", id.0));
-        let label = if armed {
-            loc.pick("确认载入磁盘版本", "Use disk version")
-        } else {
-            loc.pick("重新打开", "Reopen")
-        };
         row = row.child(
-            tool(("reopen-note", id.0), label, armed, t)
-                .tooltip(tip(
-                    loc.pick(
-                        "载入磁盘版本，可撤销恢复草稿",
-                        "Load disk version. Undo restores your draft.",
-                    ),
-                    None,
-                ))
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.reload_note(id, revision, cx)
-                })),
+            tool(
+                ("reopen-note", id.0),
+                loc.pick("重新打开", "Reopen"),
+                false,
+                t,
+            )
+            .tooltip(tip(
+                loc.pick(
+                    "载入磁盘版本，可撤销恢复草稿",
+                    "Load disk version. Undo restores your draft.",
+                ),
+                None,
+            ))
+            .on_click(model_listener(model, move |s, _, _, cx| {
+                s.reload_note(id, revision, cx)
+            })),
         );
     }
     Some(row.into_any_element())

@@ -12,9 +12,14 @@ use iris_app::{MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, PluginLogEntry, QuotaItem, error_
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
+use super::super::dialogs::confirm::DestructiveAction;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::chip_button;
-use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, text_label, vstack};
+use super::super::kit::{
+    Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, text_label,
+    vstack,
+};
+use super::super::state::PluginInstallTarget;
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
@@ -223,7 +228,12 @@ pub(super) fn render_plugin_diagnostics_panel(
     let snap = m.plugins().window().plugin_diagnostics(plugin_id);
 
     let pid_copy = plugin_id.to_owned();
-    let pid_clear = plugin_id.to_owned();
+    let installation = m
+        .plugins()
+        .list()
+        .iter()
+        .find(|info| info.id == plugin_id)
+        .map(PluginInstallTarget::capture);
     let header = hbetween(SPACE_SM)
         .w_full()
         .flex_wrap()
@@ -259,25 +269,27 @@ pub(super) fn render_plugin_diagnostics_panel(
                         true
                     },
                 ))
-                .child(
-                    super::confirm_button(
-                        "pl-diag-clear",
-                        s_ws::diag_clear_btn(loc),
-                        m.is_confirming_parts(&["clear-diag:", plugin_id]),
-                        crate::ui::kit::ButtonSize::Sm,
-                        loc,
-                        t,
+                .when_some(installation, |header, target| {
+                    header.child(
+                        Button::text(
+                            "pl-diag-clear",
+                            s_ws::diag_clear_btn(loc),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            t,
+                        )
+                        .on_click(model_listener(
+                            model,
+                            move |this, _, w, cx| {
+                                this.confirm_action(
+                                    DestructiveAction::ClearDiagnostics(target.clone()),
+                                    w,
+                                    cx,
+                                )
+                            },
+                        )),
                     )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        if this.overlays.plugin_detail.as_deref() != Some(pid_clear.as_str())
-                            || !this.confirm_destructive(format!("clear-diag:{pid_clear}"), cx)
-                        {
-                            return;
-                        }
-                        this.plugins().window().clear_plugin_diagnostics(&pid_clear);
-                        this.notify_ui(cx);
-                    })),
-                ),
+                }),
         );
 
     let last_error_box = snap.last_error.as_ref().map(|err| {

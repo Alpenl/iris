@@ -36,7 +36,7 @@ use super::kit::form::{
 };
 use super::kit::list_row::select_row;
 use super::kit::text_field::{FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{Button, ButtonSize, ButtonVariant, hbetween, hstack, text_label, vstack};
+use super::kit::{hbetween, hstack, text_label, vstack};
 use super::nav::ListCursor;
 use super::state::{PluginsView, SettingsTab, SettingsTarget, ShortcutFilter, settings_keys};
 use super::strings::settings::{self as s_str, Setting, SettingsSearchEntry};
@@ -275,23 +275,6 @@ pub(super) fn wb_listener<E: 'static>(
         let wb = mutate(this);
         this.apply_workbench_changes(wb, Some(w), cx);
     })
-}
-
-/// Two-click destructive button: the first click arms it, the second confirms.
-pub(super) fn confirm_button(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    confirming: bool,
-    size: ButtonSize,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> Button {
-    let (text, variant) = if confirming {
-        (s_str::confirm_again(loc), ButtonVariant::Danger)
-    } else {
-        (label, ButtonVariant::Secondary)
-    };
-    Button::text(id, text, variant, size, t)
 }
 
 pub(super) fn wb_toggle_row(
@@ -590,7 +573,11 @@ fn settings_hits(query: &str, safe_mode: bool) -> Vec<Hit> {
     if query.is_empty() {
         return vec![];
     }
+    // Direct labels come before section names and incidental matches in
+    // descriptions. Within a tier retain the same order as the settings pages.
     let mut hits = vec![];
+    let mut sections = vec![];
+    let mut keywords = vec![];
     for &entry in s_str::SETTINGS_SEARCH_INDEX {
         if safe_mode
             && matches!(entry.target, SettingsTarget::Plugins(view) if view != PluginsView::Installed)
@@ -606,9 +593,19 @@ fn settings_hits(query: &str, safe_mode: bool) -> Vec<Hit> {
             zh.as_str(),
             en.as_str(),
         ]) {
-            hits.push(Hit::Setting(entry));
+            let tier = if query.matches([entry.title(UiLocale::ZhHans), entry.title(UiLocale::En)])
+            {
+                &mut hits
+            } else if query.matches([zh.as_str(), en.as_str()]) {
+                &mut sections
+            } else {
+                &mut keywords
+            };
+            tier.push(Hit::Setting(entry));
         }
     }
+    hits.extend(sections);
+    hits.extend(keywords);
     for action in iris_core::keymap::actions() {
         let hit = Hit::Shortcut(action.id);
         if query.matches([
@@ -1268,6 +1265,28 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing {id:?} for {query}"))
+    }
+
+    #[test]
+    fn direct_names_and_section_titles_outrank_incidental_keywords() {
+        for (query, expected) in [
+            (
+                "presets",
+                SettingsTarget::Appearance(AppearanceView::Presets),
+            ),
+            ("预设", SettingsTarget::Appearance(AppearanceView::Presets)),
+            ("history", SettingsTarget::General(GeneralView::History)),
+            ("历史", SettingsTarget::General(GeneralView::History)),
+        ] {
+            assert!(
+                matches!(settings_hits(query, false).first(), Some(Hit::Setting(e)) if e.target == expected),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            destination("presets backup", Setting::Backup),
+            SettingsTarget::General(GeneralView::Backup)
+        );
     }
 
     #[test]

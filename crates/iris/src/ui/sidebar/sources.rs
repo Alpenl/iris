@@ -52,7 +52,7 @@ fn stable_home_row_id(prefix: &'static str, key: &str) -> gpui::ElementId {
 
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
 /// vs `+ 添加百度网盘`).
-pub(in crate::ui) fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
+fn format_add_provider_label(loc: UiLocale, provider_label: &str) -> String {
     let trimmed = provider_label.trim();
     match loc {
         UiLocale::ZhHans => {

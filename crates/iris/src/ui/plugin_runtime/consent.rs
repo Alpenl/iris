@@ -104,7 +104,7 @@ impl WindowShell {
 }
 
 /// Shared labeled metadata row for host-trusted security & consent modals.
-pub(in crate::ui) fn meta_field(
+fn meta_field(
     label: &'static str,
     value: String,
     mono: bool,
@@ -127,7 +127,7 @@ pub(in crate::ui) fn meta_field(
         .child(hstack(0.).w_full().min_w(px(0.)).child(val_div))
 }
 
-pub(in crate::ui) fn format_digest_chunks(digest: &[u8]) -> String {
+fn format_digest_chunks(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2 + digest.len() / 4);
     for (i, byte) in digest.iter().enumerate() {
         if i > 0 && i.is_multiple_of(4) {

@@ -316,17 +316,14 @@ impl WindowShell {
             return;
         }
         self.overlays.close_app_menu();
-        let (kind, loaded, is_live, duration) = {
-            let view = self.playback_view();
-            let st = view.state();
-            (view.kind(), view.is_loaded(), st.is_live, st.duration)
-        };
+        let view = self.playback_view();
+        let (kind, loaded) = (view.kind(), view.is_loaded());
         let loc = self.ui_locale();
         if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded {
             self.show_toast(feedback::open_media_first(loc), cx);
             return;
         }
-        if is_live || !duration.is_finite() || duration <= 0. {
+        if !self.can_jump_now() {
             self.show_toast(feedback::cannot_seek(loc), cx);
             return;
         }

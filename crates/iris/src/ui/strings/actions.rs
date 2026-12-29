@@ -54,7 +54,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "next_highlight" => locale.pick("下一个高能点", "Next Highlight"),
         "play_highlights" => locale.pick("只看高能片段", "Play Highlights Only"),
         "note_highlight" => locale.pick("高能点记笔记", "Add Highlight to Notes"),
-        "jump_to_time" => locale.pick("跳到指定时间", "Jump to Time"),
+        "jump_to_time" => locale.pick("跳转到", "Jump to"),
         "add_time_marker" => locale.pick("添加时间标记", "Add Time Marker"),
         "prev_time_marker" => locale.pick("上一个时间标记", "Previous Time Marker"),
         "next_time_marker" => locale.pick("下一个时间标记", "Next Time Marker"),
@@ -186,7 +186,7 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
             "开启或退出精彩片段连播 Toggle Highlight Playback highlight gaoneng 热度 精彩 高能 Play"
         }
         "note_highlight" => "highlight gaoneng 热度 精彩 高能 Note",
-        "jump_to_time" => "跳转到指定时间 jump goto time seek timestamp tz tiaozhuan shijian",
+        "jump_to_time" => "跳转到 时间 jump goto time seek timestamp tz tiaozhuan shijian",
         "add_time_marker" => "在当前时间添加标记 marker bookmark timestamp add bj biaoji tianjia",
         "prev_time_marker" => "marker bookmark prev syg shangyige biaoji",
         "next_time_marker" => "marker bookmark next xyg xiayige biaoji",

@@ -270,8 +270,6 @@ pub(in crate::ui) fn plugin_workbench_desc(
 
 l10n! {
     pub(in crate::ui), {
-        workbench_consent_confirm_btn => ("切换到此工作台", "Enter Workbench");
-        workbench_consent_cancel_btn => ("保持默认界面", "Keep Default UI");
 
         // ── Safe Mode plugin management ───────────────────────────────────────────────
         safe_mode_label => ("安全模式", "Safe Mode");
@@ -324,9 +322,6 @@ l10n_fmt! {
 
 l10n! {
     pub(in crate::ui), {
-        subtitle_transfer_consent_title => ("Iris · 确认字幕翻译传输", "Iris · Confirm Subtitle Translation Transfer");
-        subtitle_transfer_confirm_btn => ("仅本次允许", "Allow Once");
-        subtitle_transfer_cancel_btn => ("取消", "Cancel");
         plugin_failed_badge => ("异常", "Error");
         plugin_update_badge => ("有更新", "Update");
         plugin_theme_active_badge => ("当前主题", "Active Theme");

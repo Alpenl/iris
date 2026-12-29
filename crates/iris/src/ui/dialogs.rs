@@ -337,7 +337,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn can_jump_now(&self) -> bool {
+    pub(super) fn can_jump_now(&self) -> bool {
         let view = self.playback_view();
         let state = view.state();
         matches!(view.kind(), Some(Kind::Video | Kind::Audio))

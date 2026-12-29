@@ -433,14 +433,36 @@ fn tool_nodes(
             PopoverAction::dismiss("take_screenshot"),
         ));
     }
-    if timed && !state.is_live && state.duration.is_finite() && state.duration > 0. {
+    if m.can_jump_now() {
         nodes.push(MenuNode::action(
             "more-jump",
             Icon::Next,
-            loc.pick("跳转到时间", "Jump to Time"),
+            loc.pick("跳转到", "Jump to"),
             m.key_hint("jump_to_time"),
             PopoverAction::dismiss("jump_to_time"),
         ));
+    } else if timed {
+        let state_is_live = state.is_live;
+        // A block has no action or keyboard slot, even when the stream reports a duration.
+        nodes.push(MenuNode::block(move |_, t, _| {
+            hbetween(8.)
+                .w_full()
+                .px(px(PAD_X))
+                .py(px(6.))
+                .text_size(t.text_md)
+                .text_color(t.text_faint)
+                .child(
+                    crate::ui::kit::hstack(8.)
+                        .child(icon(Icon::Next, IconSize::Sm, t.text_faint, t))
+                        .child(loc.pick("跳转到", "Jump to")),
+                )
+                .child(if state_is_live {
+                    loc.pick("直播", "Live")
+                } else {
+                    loc.pick("时长未知", "Unknown duration")
+                })
+                .into_any_element()
+        }));
     }
     nodes.extend(chapter_nodes(m));
     if timed

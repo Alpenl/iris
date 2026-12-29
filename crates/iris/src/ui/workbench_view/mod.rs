@@ -1750,17 +1750,20 @@ pub(in crate::ui) fn render_custom_workbench(
     let player = shell
         .hidden_playback_page()
         .map(|_| layout::now_playing(model, shell, t, player_h, window_w));
-    let header = render_workbench_header(model, cx).map(|controls| {
-        div()
-            .flex()
-            .w_full()
-            .flex_none()
-            .h(t.titlebar_h)
-            .bg(t.window_bg)
-            .border_b_1()
-            .border_color(t.line)
-            .child(controls)
-    });
+    let header = (titlebar_h == 0.)
+        .then(|| render_workbench_header(model, cx))
+        .flatten()
+        .map(|controls| {
+            div()
+                .flex()
+                .w_full()
+                .flex_none()
+                .h(t.titlebar_h)
+                .bg(t.window_bg)
+                .border_b_1()
+                .border_color(t.line)
+                .child(controls)
+        });
     let header_h = if header.is_some() {
         f32::from(t.titlebar_h)
     } else {

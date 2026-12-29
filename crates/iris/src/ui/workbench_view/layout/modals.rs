@@ -20,9 +20,8 @@ use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 use super::super::super::kit::{
     Button,
     modal::{ModalCallback, ModalShellSpec, trusted_modal_shell},
-    stable_ui_hash, surface_card, text_label, vstack,
+    stable_ui_hash, text_label, vstack,
 };
-use super::super::super::plugin_runtime::meta_field as meta_line;
 use super::super::super::views::model_listener;
 use super::super::super::{WindowShell, WorkbenchInput, state::ActiveOverlayLayer};
 use super::super::{EntryPopup, SubtitlePicker, SubtitleTransferPromptState, TARGET_LANGUAGES};
@@ -326,7 +325,6 @@ struct ModalChrome {
     owner: WorkbenchInput,
     loc: UiLocale,
     tokens: ThemeTokens,
-    mono_font: SharedString,
     scrim_top: gpui::Pixels,
     width: f32,
     max_height: f32,
@@ -415,7 +413,6 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         // Security invariant: trusted host consent modals ALWAYS use built-in "graphite"
         // tokens and built-in fonts (never plugin themes or plugin bundled fonts).
         tokens: ThemeTokens::resolve_scaled("graphite", None, m.settings().ui_size),
-        mono_font: builtin_fonts.mono,
         scrim_top: scrim_top_px,
         width: (f32::from(vp.width) - 24.).clamp(0., 600.),
         max_height: (f32::from(vp.height) - scrim_top - 24.).clamp(0., 580.),

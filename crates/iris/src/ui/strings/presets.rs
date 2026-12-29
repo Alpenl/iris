@@ -225,22 +225,7 @@ l10n_fmt! {
     renamed_toast(name: &str) => ("已更新预设信息：{name}", "Updated preset details: {name}"),
     duplicated_toast(name: &str) => ("已复制为自定义预设：{name}", "Duplicated as custom preset: {name}"),
     deleted_toast(name: &str) => ("已删除预设：{name}", "Deleted preset: {name}"),
-    stream_guard_desc(preset_name: &str, affected_count: usize) => (
-        "切换到「{preset_name}」会停用下列插件，中断 {affected_count} 路播放。",
-        "Switching to “{preset_name}” will disable the listed plugins and interrupt {affected_count} active stream(s)."
-    ),
-    stream_guard_save(preset_name: &str, affected_count: usize) => (
-        "保存并切换到「{preset_name}」会停用下列插件，中断 {affected_count} 路播放。",
-        "Saving and switching to “{preset_name}” will disable the listed plugins and interrupt {affected_count} active stream(s)."
-    ),
-    stream_guard_duplicate(preset_name: &str, affected_count: usize) => (
-        "创建并切换到副本「{preset_name}」会停用下列插件，中断 {affected_count} 路播放。",
-        "Creating and switching to the copy “{preset_name}” will disable the listed plugins and interrupt {affected_count} active stream(s)."
-    ),
-    stream_guard_delete(preset_name: &str, affected_count: usize) => (
-        "删除「{preset_name}」并恢复默认工作区会停用下列插件，中断 {affected_count} 路播放。",
-        "Deleting “{preset_name}” and returning to the default workspace will disable the listed plugins and interrupt {affected_count} active stream(s)."
-    ),
+
 }
 
 l10n! {
@@ -249,10 +234,6 @@ l10n! {
 
         // ── Preset active-stream conflict guard ───────────────────────────────────────
         switch_invalidated => ("预设已变更或不可用，请重新选择", "The preset changed or is unavailable. Select it again.");
-        stream_guard_title => ("Iris · 切换预设将中断播放", "Iris · Switching Presets Will Interrupt Playback");
-        stream_guard_plugins_heading => ("受影响的窗口与插件", "Affected Windows and Plugins");
-        stream_guard_confirm_btn => ("仍然切换预设", "Switch Anyway");
-        stream_guard_cancel_btn => ("取消切换", "Cancel");
     }
 }
 
@@ -369,10 +350,6 @@ mod tests {
             renamed_toast(UiLocale::En, "Night"),
             duplicated_toast(UiLocale::En, "Night"),
             deleted_toast(UiLocale::En, "Night"),
-            stream_guard_desc(UiLocale::En, "Cinema", 2),
-            stream_guard_save(UiLocale::En, "Cinema", 2),
-            stream_guard_duplicate(UiLocale::En, "Cinema", 2),
-            stream_guard_delete(UiLocale::En, "Cinema", 2),
         ];
         for s in en_dynamic {
             assert!(!s.is_empty() && !has_cjk(&s), "unexpected CJK in EN: {s}");

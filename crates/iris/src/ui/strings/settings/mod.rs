@@ -235,7 +235,6 @@ settings_index! {
 
 l10n! {
     pub(in crate::ui), {
-        confirm_again => ("再次点击确认", "Click Again to Confirm");
         reset_default => ("恢复默认", "Reset Default");
         apply_label => ("应用", "Apply");
         cancel_label => ("取消", "Cancel");

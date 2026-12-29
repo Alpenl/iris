@@ -711,13 +711,13 @@ impl PreparedPluginModal {
         let loc = m.ui_locale();
         let (busy_lbl, default_submit, btn_size) = if inline_sidebar {
             (
-                loc.pick("连接中…", "Connecting…"),
-                loc.pick("保存并连接", "Save & Connect"),
+                loc.pick("正在连接", "Connecting…"),
+                loc.pick("连接", "Connect"),
                 ButtonSize::Sm,
             )
         } else {
             (
-                loc.pick("处理中…", "Working…"),
+                loc.pick("正在处理", "Working…"),
                 loc.pick("确认", "Confirm"),
                 ButtonSize::Md,
             )
@@ -729,8 +729,8 @@ impl PreparedPluginModal {
             .modal()
             .error()
             .map(|err| SharedString::from(err.to_owned()));
-        let submit_label = if is_submitting {
-            busy_lbl.into()
+        let submit_label = if modal_error.is_some() {
+            loc.pick("重试", "Retry").into()
         } else {
             modal
                 .submit_label
@@ -749,13 +749,17 @@ impl PreparedPluginModal {
             session,
             modal,
             btn_size,
-            is_submitting.then_some(submit_label.as_str()),
+            is_submitting.then_some(busy_lbl),
             t,
         );
-        let status = m.plugins().modal().status(modal).map(|st| {
-            let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-            (SharedString::from(st.text.clone()), color)
-        });
+        let status = if is_submitting {
+            Some((SharedString::from(busy_lbl), None))
+        } else {
+            m.plugins().modal().status(modal).map(|st| {
+                let color = st.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+                (SharedString::from(st.text.clone()), color)
+            })
+        };
         let widgets = m.text_inputs.filter_visible_modal_widgets(pid, modal);
         let surface = WidgetSurface::Modal {
             session,
@@ -808,6 +812,7 @@ fn render_inline_form_active_body(
     let footer = (!prep.hide_footer).then(|| {
         vstack(6.)
             .w_full()
+            .children(status_line)
             .pt(px(SPACE_XS))
             .child(
                 hstack(PAD_COMPACT)
@@ -844,7 +849,6 @@ fn render_inline_form_active_body(
                         )),
                     ),
             )
-            .children(status_line)
     });
 
     div()

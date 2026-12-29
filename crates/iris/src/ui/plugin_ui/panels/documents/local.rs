@@ -431,11 +431,6 @@ impl WindowShell {
         {
             return;
         }
-        if expected != 0
-            && !self.confirm_destructive(format!("reopen-note:{}:{expected}", id.0), cx)
-        {
-            return;
-        }
         let doc = self.panels.docs.get_mut(&id).unwrap();
         let Some(file) = doc.info.local.as_mut() else {
             return;

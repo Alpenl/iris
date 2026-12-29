@@ -92,6 +92,7 @@ pub(crate) enum DestructiveAction {
         recent: Vec<MediaUri>,
     },
     ClearProgress(HistoryOrigin),
+    ClearDiagnostics(PluginInstallTarget),
     PruneMissing(HistoryOrigin),
     DeletePreset(Box<WorkspacePreset>),
     ResetShortcuts(Keymap),
@@ -146,6 +147,11 @@ impl DestructiveAction {
             Self::ClearRecent { origin, recent } => {
                 origin.current(shell) && shell.catalog().store().recent() == recent.as_slice()
             }
+            Self::ClearDiagnostics(target) => {
+                shell.overlays.plugin_detail.as_ref() == Some(&target.plugin_id)
+                    && shell.is_plugin_diagnostics_open(&target.plugin_id)
+                    && target.current(shell.plugins().list()).is_some()
+            }
             Self::ClearProgress(origin) | Self::PruneMissing(origin) => origin.current(shell),
             Self::DeletePreset(expected) => {
                 preset_current(expected, shell.app.workbench().presets().get(&expected.id))
@@ -164,6 +170,14 @@ impl DestructiveAction {
                     "This also clears Iris’s recent items in the system menu. Favorites and playback progress are kept.",
                 ).into(),
                 loc.pick("清空", "Clear"),
+            ),
+            Self::ClearDiagnostics(target) => (
+                ws::diag_clear_btn(loc).into(),
+                match loc {
+                    UiLocale::ZhHans => format!("将清空 {} 的诊断日志和最近一次错误。清空后不能恢复。", target.plugin_id),
+                    UiLocale::En => format!("The diagnostic logs and last error for {} will be permanently cleared.",target.plugin_id),
+                },
+                loc.pick("清空","Clear"),
             ),
             Self::ClearProgress(_) => (
                 loc.pick("清除所有播放进度", "Clear all playback progress").into(),
@@ -358,6 +372,12 @@ impl WindowShell {
                     return;
                 }
                 self.clear_recent_and_os_history(cx);
+            }
+            DestructiveAction::ClearDiagnostics(target) => {
+                self.plugins()
+                    .window()
+                    .clear_plugin_diagnostics(&target.plugin_id);
+                self.notify_ui(cx);
             }
             DestructiveAction::ClearProgress(_) => self.clear_confirmed_progress(cx),
             DestructiveAction::PruneMissing(_) => self.prune_confirmed_missing(cx),

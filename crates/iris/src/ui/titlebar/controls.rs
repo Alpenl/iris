@@ -327,22 +327,18 @@ pub(super) fn render_workbench_control(
     }
     let loc = m.ui_locale();
     let scale = t.ui_scale.max(1.0);
-    if let Some(active) = m.app.active_custom_workbench() {
-        let name = m.plugins().display_name(&active.plugin_id);
+    if m.app.active_custom_workbench().is_some() {
         let label = if compact {
-            loc.pick("退出", "Exit").to_owned()
+            loc.pick("换回 Iris", "Back to Iris")
         } else {
-            match loc {
-                UiLocale::ZhHans => format!("退出{name}"),
-                UiLocale::En => format!("Exit {name}"),
-            }
+            loc.pick("换回 Iris 界面", "Back to Iris")
         };
         return Some(render_title_action(
             model,
             TitleAction {
                 id: "tb-exit-custom-workbench".into(),
                 label: label.into(),
-                tooltip_text: loc.pick("回到默认界面", "Back to the default view").into(),
+                tooltip_text: loc.pick("换回 Iris 界面", "Back to Iris").into(),
                 // Always reachable even if a plugin or floating modal stalls.
                 disabled_tip: None,
                 framed: true,

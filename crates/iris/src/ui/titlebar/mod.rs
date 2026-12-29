@@ -61,10 +61,14 @@ pub(super) fn render_titlebar(
     let mac = platform::IS_MACOS;
     let drag_pad = if mac { SPACE_SM } else { COMPACT_GAP };
 
+    let workbench = (m.shell_presentation().titlebar == super::chrome::TitlebarState::Docked)
+        .then(|| super::workbench_view::render_workbench_header(model, cx))
+        .flatten();
     let title = div()
         .id("drag")
         .relative()
-        .flex_1()
+        .when(workbench.is_none(), |d| d.flex_1())
+        .when(workbench.is_some(), |d| d.w(px(drag_pad * 2.)).flex_none())
         .min_w_0()
         .h_full()
         .overflow_hidden()
@@ -97,7 +101,9 @@ pub(super) fn render_titlebar(
                     .window_control_area(WindowControlArea::Drag),
             )
         })
-        .children(render_title_breadcrumb(m, normal_width, compact, t));
+        .when(workbench.is_none(), |d| {
+            d.children(render_title_breadcrumb(m, normal_width, compact, t))
+        });
 
     let sidebar = || controls::render_sidebar_button(model, m, t);
     let tools = div()
@@ -144,6 +150,7 @@ pub(super) fn render_titlebar(
                 .child(controls::render_app_menu_button(model, m, t))
         })
         .when(dir_side == Side::Left, |d| d.child(sidebar()))
+        .children(workbench)
         .child(title)
         .child(tools)
         .when(!mac, |d| {
