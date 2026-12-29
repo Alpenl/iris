@@ -15,12 +15,14 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, Window, div,
     px,
 };
+use iris_core::catalog::SidebarMode;
 
 pub(super) use actions::{PopoverAction, PopoverSelection};
 use menu::{ICON_INDENT, INDENT, MenuNode, PopoverModel};
 
 use super::WindowShell;
 use super::kit::modal::menu_backdrop;
+use super::plugin_ui::panels::PanelKey;
 use super::state::PopoverKind;
 use crate::theme::{FLOAT_GAP, SPACE_LG, SPACE_MD, SPACE_SM, ThemeTokens};
 
@@ -61,6 +63,18 @@ impl PopoverView {
             self.open_sections.push(section);
         }
     }
+}
+
+/// Only the playback mode button travels with a detached playlist.
+/// None denotes the player window, including docked and floating panels.
+fn detached_owner(kind: PopoverKind, playlist_detached: bool) -> Option<PanelKey> {
+    (kind == PopoverKind::PlaybackMode && playlist_detached)
+        .then_some(PanelKey::Native(SidebarMode::Playlist))
+}
+
+pub(super) fn for_window(m: &WindowShell, panel: Option<PanelKey>) -> Option<PopoverKind> {
+    let kind = m.overlays.popover?;
+    (detached_owner(kind, m.playlist_panel_detached()) == panel).then_some(kind)
 }
 
 /// The rows of whichever panel is open; drawing and key handling both start here.
@@ -276,9 +290,25 @@ pub(super) fn render_popover(
 mod tests {
     use iris_core::settings::UiSize;
 
-    use super::{POPOVER_MIN_W, PopoverSection, PopoverView, clamp_popover_left, popover_width};
+    use super::{
+        POPOVER_MIN_W, PanelKey, PopoverSection, PopoverView, SidebarMode, clamp_popover_left,
+        detached_owner, popover_width,
+    };
     use crate::theme::{SPACE_LG, SPACE_SM, ThemeTokens};
     use crate::ui::state::PopoverKind;
+
+    #[test]
+    fn playback_mode_follows_the_playlist_while_player_menus_stay_put() {
+        let mode = PopoverKind::PlaybackMode;
+        assert_eq!(detached_owner(mode, false), None);
+        assert_eq!(
+            detached_owner(mode, true),
+            Some(PanelKey::Native(SidebarMode::Playlist))
+        );
+        for kind in [PopoverKind::Speed, PopoverKind::More, PopoverKind::Presets] {
+            assert_eq!(detached_owner(kind, true), None);
+        }
+    }
 
     #[test]
     fn panels_fit_the_smallest_window_at_every_interface_size() {

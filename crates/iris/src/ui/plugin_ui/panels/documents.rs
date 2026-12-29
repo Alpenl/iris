@@ -13,8 +13,8 @@ macro_rules! note_control {
 
 mod find;
 mod menu;
+use crate::ui::draft::{self, Closing};
 use crate::ui::kit::{ButtonSize, ButtonVariant};
-use crate::ui::{draft, window_manager::draft_close::Closing};
 use iris_core::locale::UiLocale;
 pub(super) use menu::Menu;
 mod local;
@@ -802,7 +802,7 @@ impl WindowShell {
             if let Some(mount) = request.panel {
                 self.request_panel_close(mount, cx);
             } else if let Some(intent) = request.after.clone() {
-                intent.resume(self, cx);
+                self.resume_close(intent, cx);
             }
         }
     }
@@ -1078,7 +1078,7 @@ impl WindowShell {
         self.offer_orphaned_draft();
         self.notify_ui(cx);
         if let Some(intent) = request.after.clone() {
-            intent.resume(self, cx);
+            self.resume_close(intent, cx);
         }
     }
 

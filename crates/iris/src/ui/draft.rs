@@ -1,5 +1,6 @@
 //! Host-owned decisions above plugin surfaces, shared with detached panels.
 //! A stale press must not answer a later question, even for the same draft.
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::{
@@ -16,6 +17,46 @@ use super::{
     views::model_listener,
 };
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Exit {
+    Quit,
+    RestartForUpdate(u64),
+}
+
+#[derive(Clone)]
+pub(super) enum Closing {
+    Window,
+    Application(Exit, BTreeSet<u64>),
+}
+
+impl Closing {
+    pub(super) fn labels(&self, loc: UiLocale) -> (&'static str, &'static str) {
+        match self {
+            Self::Window => (
+                loc.pick("关窗前保存草稿", "Save drafts before closing"),
+                loc.pick(
+                    "这个窗口里有草稿没保存，关掉就没了。",
+                    "Closing this window will discard its unsaved drafts.",
+                ),
+            ),
+            Self::Application(Exit::Quit, _) => (
+                loc.pick("退出前保存草稿", "Save drafts before quitting"),
+                loc.pick(
+                    "有草稿没保存，退出就没了。",
+                    "Quitting Iris will discard unsaved drafts.",
+                ),
+            ),
+            Self::Application(Exit::RestartForUpdate(_), _) => (
+                loc.pick("更新前保存草稿", "Save drafts before updating"),
+                loc.pick(
+                    "有草稿没保存，重启就没了。",
+                    "Restarting Iris will discard unsaved drafts.",
+                ),
+            ),
+        }
+    }
+}
 
 type Action = Box<dyn FnOnce(&mut WindowShell, &mut Window, &mut Context<WindowShell>)>;
 
@@ -246,6 +287,30 @@ pub(super) fn card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_prompt_names_the_operation_that_will_resume_in_both_languages() {
+        for (intent, zh, en) in [
+            (
+                Closing::Window,
+                "关窗前保存草稿",
+                "Save drafts before closing",
+            ),
+            (
+                Closing::Application(Exit::Quit, BTreeSet::new()),
+                "退出前保存草稿",
+                "Save drafts before quitting",
+            ),
+            (
+                Closing::Application(Exit::RestartForUpdate(7), BTreeSet::from([42])),
+                "更新前保存草稿",
+                "Save drafts before updating",
+            ),
+        ] {
+            assert_eq!(intent.labels(UiLocale::ZhHans).0, zh);
+            assert_eq!(intent.labels(UiLocale::En).0, en);
+        }
+    }
 
     #[test]
     fn one_press_can_consume_only_the_rendered_decision_once() {

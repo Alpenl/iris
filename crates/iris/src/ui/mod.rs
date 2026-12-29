@@ -2411,6 +2411,117 @@ impl IrisWindow {
         }
     }
 
+    fn render_detached_panel(
+        model: &Entity<WindowShell>,
+        id: panels::PanelKey,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        use gpui::MouseButton;
+        use panels::PanelKey::Native;
+
+        let body = panels::detached_body(model, id, window, cx)?;
+        let child_menu = WindowShell::child_context_menu(model, window, cx);
+        let shell = model.read(cx);
+        let ui_font = shell.window_theme_fonts().ui;
+        let overlay = shell.text_inputs.overlay_focus.clone();
+        let focus = shell.focus.clone();
+        let popover = popover::for_window(shell, Some(id));
+        if matches!(id, Native(_)) && window.focused(cx).is_none() {
+            focus.focus(window, cx);
+        }
+        Some(
+            div()
+                .relative()
+                .size_full()
+                .bg(ThemeTokens::of(cx).panel)
+                .font_family(ui_font)
+                .text_color(ThemeTokens::of(cx).text)
+                .capture_key_down(model_listener(model, |shell, event, window, cx| {
+                    shell.capture_document_prompt_key(event, window, cx);
+                }))
+                .when(matches!(id, Native(_)), |d| {
+                    d.track_focus(&focus)
+                        .child(div().absolute().size(px(0.)).track_focus(&overlay))
+                        .on_key_down(model_listener(
+                            model,
+                            move |s, e: &gpui::KeyDownEvent, w, cx| {
+                                let Native(mode) = id else {
+                                    return;
+                                };
+                                if s.dismiss_sidebar_menu_key(&e.keystroke.key, w, cx) {
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if popover::for_window(s, Some(id)).is_some() {
+                                    if e.keystroke.key == "escape" {
+                                        s.dismiss_popover(cx);
+                                        s.reconcile_input_focus(w, cx);
+                                        s.notify_ui(cx);
+                                    } else {
+                                        s.handle_popover_key(&e.keystroke.key, w, cx);
+                                    }
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if s.overlays.context_menu.as_ref().is_some_and(|menu| {
+                                    menu.child == Some(w.window_handle().window_id())
+                                }) {
+                                    if e.keystroke.key == "escape" {
+                                        s.overlays.close_menus();
+                                        s.reconcile_input_focus(w, cx);
+                                        s.notify_ui(cx);
+                                    } else {
+                                        s.handle_context_menu_key(&e.keystroke.key, w, cx);
+                                    }
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if s.text_inputs.is_any_focused(w)
+                                    || s.has_blocking_overlay()
+                                    || e.keystroke.modifiers.modified()
+                                {
+                                    return;
+                                }
+                                s.app.catalog_mut().set_sidebar_mode(mode);
+                                s.catalog_ui.sidebar_kb_active = true;
+                                if s.handle_sidebar_workspace_key(&e.keystroke.key, w, cx) {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                })
+                .on_mouse_move(model_listener(model, |s, e, w, cx| {
+                    s.handle_text_field_drag_move(e, w, cx);
+                    s.handle_scrollbar_drag_move(e, cx);
+                    s.handle_plugin_slider_drag_move(
+                        e.position,
+                        e.pressed_button == Some(MouseButton::Left),
+                        w,
+                        cx,
+                    );
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    model_listener(model, |s, e: &gpui::MouseUpEvent, w, cx| {
+                        if s.handle_text_field_drag_up(e.position, w, cx) {
+                            s.notify_ui(cx);
+                        }
+                        s.finish_scrollbar_drag(cx);
+                        s.finish_plugin_slider_drag(Some(e.position), w, cx);
+                    }),
+                )
+                .child(body)
+                .when_some(popover, |d, kind| {
+                    d.child(popover::render_popover(model, kind, false, window, cx))
+                })
+                .children(child_menu)
+                .children(sidebar::files_confirmation(model, window, cx))
+                .children(panels::documents::confirmation(model, cx))
+                .into_any_element(),
+        )
+    }
+
     pub(in crate::ui) fn shell_entity(&self) -> Entity<WindowShell> {
         self.model.clone()
     }
@@ -2787,9 +2898,7 @@ impl Render for IrisWindow {
         let top_overlay = m.top_overlay_layer();
         let flow_docked_kind = m.flow_docked_dock_kind();
         let flow_docked_h = m.effective_dock_height(t);
-        let popover = m.overlays.popover.filter(|kind| {
-            *kind != state::PopoverKind::PlaybackMode || !m.playlist_panel_detached()
-        });
+        let popover = popover::for_window(m, None);
         let context_menu = m
             .overlays
             .context_menu

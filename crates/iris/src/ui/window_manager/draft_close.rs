@@ -1,64 +1,17 @@
 //! Drafts belong to one window. Never pass them to another window or to a
 //! replacement plugin, even if it chose exactly the same target identifiers.
 
-use crate::ui::{draft::Dialog, strings::feedback};
-use iris_core::locale::UiLocale;
 use std::collections::BTreeSet;
 
 use gpui::{App, ClipboardItem, Context, Window};
 
 use super::{ManagedWindow, WindowManager, WindowShell};
 use crate::platform::prompt_for_save_path;
-use crate::ui::kit::text_buffer::TextInputBuffers;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) enum Exit {
-    Quit,
-    RestartForUpdate(u64),
-}
-
-#[derive(Clone)]
-pub(in crate::ui) enum Closing {
-    Window,
-    Application(Exit, BTreeSet<u64>),
-}
-
-impl Closing {
-    fn labels(&self, loc: UiLocale) -> (&'static str, &'static str) {
-        match self {
-            Self::Window => (
-                loc.pick("关窗前保存草稿", "Save drafts before closing"),
-                loc.pick(
-                    "这个窗口里有草稿没保存，关掉就没了。",
-                    "Closing this window will discard its unsaved drafts.",
-                ),
-            ),
-            Self::Application(Exit::Quit, _) => (
-                loc.pick("退出前保存草稿", "Save drafts before quitting"),
-                loc.pick(
-                    "有草稿没保存，退出就没了。",
-                    "Quitting Iris will discard unsaved drafts.",
-                ),
-            ),
-            Self::Application(Exit::RestartForUpdate(_), _) => (
-                loc.pick("更新前保存草稿", "Save drafts before updating"),
-                loc.pick(
-                    "有草稿没保存，重启就没了。",
-                    "Restarting Iris will discard unsaved drafts.",
-                ),
-            ),
-        }
-    }
-
-    /// Resume only the operation that asked. Re-enter all guards, including
-    /// edits made in another window while the document save was in flight.
-    pub(in crate::ui) fn resume(self, shell: &WindowShell, cx: &mut Context<WindowShell>) {
-        match self {
-            Self::Window => shell.defer_on_player_window(cx, |s, w, cx| s.close_window(w, cx)),
-            Self::Application(exit, approved) => WindowManager::check_quit(exit, approved, cx),
-        }
-    }
-}
+use crate::ui::{
+    draft::{Closing, Dialog, Exit},
+    kit::text_buffer::TextInputBuffers,
+    strings::feedback,
+};
 
 fn revisions(buffers: &TextInputBuffers) -> BTreeSet<u64> {
     buffers
@@ -156,6 +109,15 @@ impl WindowManager {
 }
 
 impl WindowShell {
+    /// Resume only the operation that asked. Re-enter all guards, including
+    /// edits made in another window while the document save was in flight.
+    pub(in crate::ui) fn resume_close(&self, intent: Closing, cx: &mut Context<Self>) {
+        match intent {
+            Closing::Window => self.defer_on_player_window(cx, |s, w, cx| s.close_window(w, cx)),
+            Closing::Application(exit, approved) => WindowManager::check_quit(exit, approved, cx),
+        }
+    }
+
     fn guard_close(&mut self, intent: &Closing, cx: &mut Context<Self>) -> bool {
         self.text_inputs.draft_prompt_pending
             || self.guard_documents(intent, cx)
@@ -366,19 +328,6 @@ impl WindowShell {
 mod tests {
     use super::*;
     use crate::ui::kit::text_buffer::{TextInputState, text_area_key};
-
-    #[test]
-    fn close_quit_and_update_have_distinct_prompts_in_both_languages() {
-        for loc in [UiLocale::ZhHans, UiLocale::En] {
-            let titles = [
-                Closing::Window,
-                Closing::Application(Exit::Quit, BTreeSet::new()),
-                Closing::Application(Exit::RestartForUpdate(7), BTreeSet::new()),
-            ]
-            .map(|intent| intent.labels(loc).0);
-            assert_eq!(BTreeSet::from(titles).len(), 3);
-        }
-    }
 
     #[test]
     fn save_rechecks_privacy_extension_and_revision_without_mutating_the_draft() {
