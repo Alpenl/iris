@@ -157,6 +157,13 @@ fn prune_recent_titles<T>(recent: &[MediaUri], titles: &mut HashMap<MediaUri, T>
     titles.retain(|k, _| live.contains(k));
 }
 
+// A reopened row can leave the bounded push list before the next locked save.
+#[derive(Debug)]
+pub(super) enum RecentRemoval {
+    Removed,
+    Reopened,
+}
+
 /// A sibling may supply a title before we acquire the records lock.
 #[derive(Debug)]
 pub(super) enum TitleUpdate {
@@ -176,7 +183,7 @@ pub(super) struct RecentFile {
 }
 
 impl RecentFile {
-    fn write(&self, path: &Path) -> io::Result<()> {
+    fn write(&mut self, path: &Path) -> io::Result<()> {
         let mut text = String::with_capacity(self.items.len() * 96);
         for uri in &self.items {
             let extra = uri.with_uri_str(|key| {
@@ -197,7 +204,11 @@ impl RecentFile {
             text.push('\n');
         }
         crate::profile_restore::guard_store_write(path)?;
-        fs_util::atomic_write_at(path, text, self.original.as_ref()).map(drop)
+        let published = fs_util::atomic_write_at(path, text, self.original.as_ref())?;
+        // The write succeeded even if the OS cannot provide a new identity.
+        // Without a version, a later reopen must preserve the locked row.
+        self.original = fs_util::FileStamp::published(path, published).ok();
+        Ok(())
     }
 }
 
@@ -268,8 +279,25 @@ impl RecentStore {
         prune: &HashSet<&MediaUri>,
     ) -> io::Result<()> {
         let before = file.items.len();
-        file.items
-            .retain(|uri| !self.removals.contains(uri) && !prune.contains(uri));
+        file.items.retain(|uri| {
+            if prune.contains(uri) {
+                return false;
+            }
+            match self.removals.get(uri) {
+                None => true,
+                Some(RecentRemoval::Removed) => false,
+                Some(RecentRemoval::Reopened) => {
+                    // Recreate only the row we removed. A newer disk version
+                    // may contain a sibling's replacement and its unknown columns.
+                    if self.accepted.is_none() || self.accepted != file.original {
+                        return true;
+                    }
+                    file.titles.remove(uri);
+                    uri.with_uri_str(|key| file.extras.remove(key));
+                    false
+                }
+            }
+        });
         file.changed |= file.items.len() != before;
         file.changed |= promote_recent(
             &mut file.items,
@@ -300,6 +328,7 @@ impl RecentStore {
             self.replace_titles(file.titles);
         }
         write?;
+        self.accepted = file.original;
         self.pushes.clear();
         self.removals.clear();
         self.title_updates.clear();
@@ -337,7 +366,9 @@ impl Store {
             && !uri.has_forbidden_non_local_char()
             && uri.with_uri_str(|key| key.len() <= MAX_RECORD_KEY)
         {
-            self.recent.removals.remove(uri);
+            if let Some(removal) = self.recent.removals.get_mut(uri) {
+                *removal = RecentRemoval::Reopened;
+            }
             promote_recent(&mut self.recent.items, [uri]);
             promote_recent(&mut self.recent.pushes, [uri]);
             // Opens and catalog backfills share one pending title per key.
@@ -363,7 +394,9 @@ impl Store {
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
         let removed = self.recent.forget(uri);
         if removed {
-            self.recent.removals.insert(uri.clone());
+            self.recent
+                .removals
+                .insert(uri.clone(), RecentRemoval::Removed);
             self.save();
         }
         removed
@@ -465,6 +498,7 @@ impl Store {
     /// Mirror a completed clear before processing another open in this window.
     /// There is no second disk clear, so newer records remain intact.
     pub fn observe_recent_clear(&mut self) {
+        self.recent.accepted = None;
         self.recent.items.clear();
         self.recent.replace_titles(HashMap::new());
         self.recent.pushes.clear();

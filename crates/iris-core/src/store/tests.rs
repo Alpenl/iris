@@ -122,6 +122,67 @@ fn recent_alias_promotion_keeps_the_original_row_and_sibling_title() {
 }
 
 #[test]
+fn recent_reopen_after_contended_removal_does_not_restore_deleted_metadata() {
+    for (sibling_changed, evicted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = TestDir::new("recent-locked-reopen");
+        let path = dir.join("recent.tsv");
+        let original = MediaUri::parse("folder/./clip.mp4");
+        let alias = MediaUri::parse("folder/clip.mp4");
+        let row = |title: &str| {
+            format!(
+                "{}\t{}\tfuture\t42\n",
+                hex_str("folder/./clip.mp4"),
+                hex_str(title)
+            )
+        };
+        let other = format!("{}\t\tfuture\tkeep\n", hex_str("other.mp4"));
+        std::fs::write(&path, format!("{}{other}", row("Old"))).unwrap();
+        let mut store = Store::load_from_dir(dir.path());
+        let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+        assert!(store.remove_recent(&original));
+        store.push_recent(&alias);
+        if evicted {
+            // Force the reopen out of the bounded list, then make room for one
+            // on-disk row. The original delete must not target a newer record.
+            let extra = |i| MediaUri::parse(&format!("new-{i}.mp4"));
+            for i in 0..MAX_RECENT {
+                store.push_recent(&extra(i));
+            }
+            assert!(store.remove_recent(&extra(0)));
+        }
+        assert!(store.is_dirty());
+        assert_eq!(store.recent_title(&alias), None);
+        drop(lock);
+        if sibling_changed {
+            Store::load_from_dir(dir.path()).push_recent_with_title(&original, Some("Sibling"));
+        }
+        store.save();
+        assert!(!store.is_dirty());
+        let saved = std::fs::read_to_string(path).unwrap();
+        if evicted {
+            assert_eq!(store.recent().len(), MAX_RECENT);
+            let tail = if sibling_changed {
+                row("Sibling")
+            } else {
+                other
+            };
+            assert!(saved.ends_with(&tail));
+        } else {
+            let first = if sibling_changed {
+                row("Sibling")
+            } else {
+                format!("{}\n", hex_str("folder/clip.mp4"))
+            };
+            assert_eq!(saved, format!("{first}{other}"));
+        }
+        assert_eq!(
+            store.recent_title(&alias),
+            sibling_changed.then_some("Sibling")
+        );
+    }
+}
+
+#[test]
 fn recent_alias_retry_preserves_a_tail_row_promoted_within_the_same_batch() {
     let dir = TestDir::new("recent-alias-retry");
     let path = dir.join("recent.tsv");

@@ -623,11 +623,13 @@ impl RecordsStore {
 
 #[derive(Default, Debug)]
 pub(super) struct RecentStore {
+    /// Last accepted disk version, including the file identity after a rename.
+    accepted: Option<fs_util::FileStamp>,
     pub(super) items: Vec<MediaUri>,
     pub(super) titles: HashMap<MediaUri, String>,
     titles_revision: u64,
     pub(super) pushes: Vec<MediaUri>,
-    pub(super) removals: HashSet<MediaUri>,
+    removals: HashMap<MediaUri, recent::RecentRemoval>,
     title_updates: HashMap<MediaUri, recent::TitleUpdate>,
     pub(super) refresh: bool,
     pub(super) write_guard: WriteGuard,
@@ -707,6 +709,11 @@ impl Store {
                     &mut titles,
                     &mut ExtraColumns::new(),
                 );
+                if let Ok(outcome) = &recent
+                    && !outcome.corrupt
+                {
+                    store.recent.accepted = outcome.original;
+                }
                 check_unlocked_read(recent, &mut store.recent.write_guard, "recent list");
                 store.recent.replace_titles(titles);
             }
