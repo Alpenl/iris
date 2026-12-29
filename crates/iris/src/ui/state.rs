@@ -749,6 +749,7 @@ pub(crate) enum BuiltinDialog {
     },
     InstallGithubPlugin,
     ConfirmDestructive(Confirmation<DestructiveAction>),
+    DownloadingGithubPlugin(iris_app::plugins::GithubDialogInstall),
     ConfirmUninstallPlugin {
         target: Confirmation<UninstallTarget>,
         keep_data: bool,
@@ -772,7 +773,9 @@ impl BuiltinDialog {
             Self::JumpToTime => key == dialog_keys::JUMP_TIME,
             Self::EditTimeMarker { .. } => key == dialog_keys::MARKER_LABEL,
             Self::InstallGithubPlugin => key == dialog_keys::GITHUB_PLUGIN_SPEC,
-            Self::SavePreset { .. } | Self::EditPreset { .. } => {
+            Self::DownloadingGithubPlugin(_) => false,
+            Self::SavePreset { .. } => key == dialog_keys::PRESET_NAME,
+            Self::EditPreset { .. } => {
                 matches!(key, dialog_keys::PRESET_NAME | dialog_keys::PRESET_DESC)
             }
             Self::ConfirmDestructive(_)

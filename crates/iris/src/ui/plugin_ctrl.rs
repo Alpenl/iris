@@ -305,6 +305,11 @@ impl WindowShell {
             ..Default::default()
         };
 
+        // The updater is polled on the player even when Settings owns the input.
+        // Resolve only the receipt still owned by this shell's current dialog.
+        if self.finish_github_dialog() {
+            flags.dirty = true;
+        }
         if d.close_overlays {
             if self.catalog_ui.inline_form.is_some() {
                 self.overlays.close_overlays_keep_dir_popup();

@@ -496,11 +496,7 @@ impl DialogCx<'_> {
                 .pt(px(10.)),
             )
             .into_any_element();
-        let submit = if keep_data {
-            ws::plugin_remove_btn(loc)
-        } else {
-            loc.pick("全部删除", "Delete All")
-        };
+        let submit = super::uninstall_action(loc, keep_data).0;
         (title.into(), submit, content)
     }
 }

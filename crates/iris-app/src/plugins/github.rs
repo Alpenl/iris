@@ -2,10 +2,10 @@
 //! update checks, playback-idle deferred hot-reloads, and capability escalation reviews.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use iris_api::v2::{Capability, Id, PluginDependency};
+use iris_api::v2::{Capability, ErrorCode, Id, PluginDependency};
 use iris_core::media_uri::MediaUri;
 use iris_plugin_host::{
     GithubCheckTarget, GithubDownload, GithubInstall, GithubPluginSpec, GithubSourceRecord,
@@ -74,7 +74,55 @@ enum GithubUpgradePhase {
     FetchingReview(EscalatedGithubUpgrade, GithubDownload),
 }
 
+// The dialog owns the receipt. Closing the window, Escape and Cancel all drop
+// the same download, even when no further UI event reaches the controller.
+#[derive(Clone, Debug)]
+pub struct GithubDialogInstall(Arc<Mutex<DialogInstallState>>);
+
+impl PartialEq for GithubDialogInstall {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for GithubDialogInstall {}
+
+enum DialogInstallState {
+    Downloading(GithubDownload),
+    Reviewing,
+    Finished(Result<Id, String>),
+}
+
+impl std::fmt::Debug for DialogInstallState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Downloading(_) => "Downloading",
+            Self::Reviewing => "Reviewing",
+            Self::Finished(_) => "Finished",
+        })
+    }
+}
+
+impl GithubDialogInstall {
+    pub fn result(&self) -> Option<Result<Id, String>> {
+        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            DialogInstallState::Finished(result) => Some(result.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn reviewing(&self) -> bool {
+        matches!(
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            DialogInstallState::Reviewing
+        )
+    }
+}
+
+type DialogOwner = Weak<Mutex<DialogInstallState>>;
+
 enum InstallRequest {
+    Dialog(DialogOwner),
     Downloading {
         download: GithubDownload,
         dependency: Option<PluginDependency>,
@@ -100,6 +148,8 @@ pub struct PluginGithubMirror {
 pub(super) struct GithubPluginOrchestrator {
     pub(super) dependencies: std::collections::VecDeque<iris_api::v2::PluginDependency>,
     install: Option<InstallRequest>,
+    // A cancelled review may still be in the host inbox when a new one starts.
+    dialog_reviews: BTreeMap<Id, DialogOwner>,
     pub handle: Option<Arc<PluginUpdaterHandle>>,
     active_install: Option<ActiveGithubInstall>,
     pub checking_updates: bool,
@@ -109,7 +159,29 @@ pub(super) struct GithubPluginOrchestrator {
 }
 
 impl GithubPluginOrchestrator {
-    pub(super) fn downloads(&self) -> impl Iterator<Item = &GithubDownload> {
+    fn install_pending(&self) -> bool {
+        self.active_install.is_some()
+            || self.install.is_some()
+            || self
+                .dialog_reviews
+                .values()
+                .any(|owner| owner.strong_count() != 0)
+    }
+
+    pub(super) fn cancel_downloads(&self) {
+        if let Some(InstallRequest::Dialog(owner)) = &self.install
+            && let Some(request) = owner.upgrade()
+            && let DialogInstallState::Downloading(download) =
+                &*request.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            download.cancel();
+        }
+        for download in self.downloads() {
+            download.cancel();
+        }
+    }
+
+    fn downloads(&self) -> impl Iterator<Item = &GithubDownload> {
         self.install
             .iter()
             .filter_map(|request| match request {
@@ -156,11 +228,7 @@ impl PluginController {
     }
 
     pub fn dependency_ready(&self) -> bool {
-        if self.safe_mode
-            || self.has_host_consent()
-            || self.github.active_install.is_some()
-            || self.github.install.is_some()
-        {
+        if self.safe_mode || self.has_host_consent() || self.github.install_pending() {
             return false;
         }
         !self.github.dependencies.is_empty()
@@ -199,7 +267,8 @@ impl PluginController {
     }
 
     pub fn has_github_downloads(&self) -> bool {
-        self.github.downloads().next().is_some()
+        matches!(self.github.install, Some(InstallRequest::Dialog(_)))
+            || self.github.downloads().next().is_some()
     }
 
     /// Returns the attached GitHub plugin updater handle (`None` in Safe Mode).
@@ -368,11 +437,32 @@ impl PluginController {
         )
     }
 
-    pub(crate) fn start_github_install(
+    /// Starts the same verified fetch as the directory, with feedback owned by
+    /// the calling dialog instead of a window-wide toast.
+    pub fn install_github_dialog(&mut self, raw_spec: &str) -> Result<GithubDialogInstall, String> {
+        let spec = GithubPluginSpec::parse_for(raw_spec, self.locale)?;
+        let (download, _) = self.start_github_download(GithubInstall::Public(spec))?;
+        let request = GithubDialogInstall(Arc::new(Mutex::new(DialogInstallState::Downloading(
+            download,
+        ))));
+        self.github.install = Some(InstallRequest::Dialog(Arc::downgrade(&request.0)));
+        Ok(request)
+    }
+
+    fn start_github_download(
         &mut self,
         install: GithubInstall,
-        dependency: Option<PluginDependency>,
-    ) -> Result<PluginBatchOutcome, String> {
+    ) -> Result<(GithubDownload, String), String> {
+        if matches!(&self.github.install, Some(InstallRequest::Dialog(owner)) if owner.strong_count() == 0)
+        {
+            self.github.install = None;
+            self.github.active_install = self
+                .github
+                .handle
+                .as_ref()
+                .and_then(|h| h.installing_spec())
+                .map(|spec| ActiveGithubInstall::from_label(spec.display_spec()));
+        }
         if self.safe_mode {
             return Err(self
                 .locale
@@ -382,7 +472,7 @@ impl PluginController {
                 )
                 .to_owned());
         }
-        if self.github.active_install.is_some() || self.github.install.is_some() {
+        if self.github.install_pending() {
             return Err(self
                 .locale
                 .pick(
@@ -391,7 +481,12 @@ impl PluginController {
                 )
                 .to_owned());
         }
-        let Some(handle) = self.github.handle.as_ref() else {
+        let Some(handle) = self
+            .github
+            .handle
+            .as_ref()
+            .filter(|handle| handle.is_enabled())
+        else {
             return Err(self
                 .locale
                 .pick("插件更新服务未启用", "Plugin updater service is disabled")
@@ -399,14 +494,31 @@ impl PluginController {
         };
         let spec = install.spec();
         let label = spec.display_spec();
-        let download = handle.start_install(install)?;
-        self.github.install = Some(InstallRequest::Downloading {
-            download,
-            dependency,
-        });
+        let download = handle.start_install(install).map_err(|error| {
+            log::warn!("GitHub plugin download could not start: {error}");
+            self.locale
+                .pick(
+                    "没能开始下载，请稍后重试",
+                    "Couldn’t start the download. Try again shortly.",
+                )
+                .to_owned()
+        })?;
         self.github.active_install = Some(ActiveGithubInstall {
             label: label.clone(),
             parsed: Some(spec),
+        });
+        Ok((download, label))
+    }
+
+    pub(crate) fn start_github_install(
+        &mut self,
+        install: GithubInstall,
+        dependency: Option<PluginDependency>,
+    ) -> Result<PluginBatchOutcome, String> {
+        let (download, label) = self.start_github_download(install)?;
+        self.github.install = Some(InstallRequest::Downloading {
+            download,
+            dependency,
         });
         let mut out = PluginBatchOutcome {
             status_changed: true,
@@ -771,6 +883,99 @@ impl PluginController {
         out
     }
 
+    /// Consume a stale or failed dialog review here. A live success proceeds
+    /// through the ordinary host consent path, just like a directory install.
+    pub(super) fn finish_dialog_review(
+        &mut self,
+        id: Id,
+        error: Option<ErrorCode>,
+    ) -> Option<PluginBatchOutcome> {
+        let owner = self.github.dialog_reviews.remove(&id)?;
+        let request = owner.upgrade();
+        if error.is_none() && (request.is_none() || self.has_host_consent()) {
+            let _ = self.window.dismiss_review(id);
+        }
+        let Some(request) = request else {
+            return Some(PluginBatchOutcome::default());
+        };
+        let result = match error {
+            Some(code) => Err(self.dialog_review_error(code)),
+            None if self.has_host_consent() => Err(self
+                .locale
+                .pick(
+                    "请先处理当前授权，再重试",
+                    "Finish the current permission review, then retry.",
+                )
+                .to_owned()),
+            None => Ok(id),
+        };
+        let failed = result.is_err();
+        *request.lock().unwrap_or_else(PoisonError::into_inner) =
+            DialogInstallState::Finished(result);
+        failed.then(|| PluginBatchOutcome {
+            status_changed: true,
+            ..Default::default()
+        })
+    }
+
+    fn dialog_review_error(&self, code: ErrorCode) -> String {
+        let title = self.locale.pick("插件审核失败", "Plugin review failed");
+        format!(
+            "{title} · {}",
+            crate::i18n::error_code_label(self.locale, code)
+        )
+    }
+
+    fn finish_install_download(
+        &mut self,
+        result: Result<(Vec<u8>, Option<GithubSourceRecord>), String>,
+        out: &mut PluginBatchOutcome,
+    ) {
+        let Some(install) = self.github.install.take() else {
+            return;
+        };
+        out.status_changed = true;
+        let review = |(bytes, record)| self.window.review_github_package(bytes, record);
+        match install {
+            InstallRequest::Dialog(owner) => {
+                let Some(request) = owner.upgrade() else {
+                    return;
+                };
+                let state = match result.map(review) {
+                    Ok(Ok(id)) => {
+                        self.github.dialog_reviews.insert(id, owner);
+                        DialogInstallState::Reviewing
+                    }
+                    Ok(Err(code)) => DialogInstallState::Finished(Err(self.dialog_review_error(code))),
+                    Err(_) => DialogInstallState::Finished(Err(self.locale.pick(
+                        "没下载下来，检查网络或仓库名后重试",
+                        "Download failed. Check your connection or repository name and try again.",
+                    ).to_owned())),
+                };
+                *request.lock().unwrap_or_else(PoisonError::into_inner) = state;
+            }
+            InstallRequest::Downloading { dependency, .. } => match result.map(review) {
+                Ok(Ok(id)) => {
+                    self.github.install = dependency
+                        .map(|dependency| InstallRequest::AwaitingReview { id, dependency });
+                }
+                Ok(Err(err)) => self.push_rejected_toast(
+                    out,
+                    "提交 GitHub 插件审核失败",
+                    "Failed to submit GitHub plugin review",
+                    err,
+                ),
+                Err(err) => {
+                    let prefix = self
+                        .locale
+                        .pick("GitHub 插件获取失败", "Failed to fetch GitHub plugin");
+                    out.push_toast(format!("{prefix} · {err}"), true);
+                }
+            },
+            InstallRequest::AwaitingReview { .. } => unreachable!("reviews have no download"),
+        }
+    }
+
     /// Consume only this window's downloads. The shared worker wake can
     /// also represent another window's operation or a directory refresh.
     pub(crate) fn drain_github_downloads(&mut self) -> PluginBatchOutcome {
@@ -785,31 +990,24 @@ impl PluginController {
             self.github.active_install = label.map(ActiveGithubInstall::from_label);
             out.status_changed = true;
         }
-        if let Some(InstallRequest::Downloading { download, .. }) = &self.github.install
-            && let Some(result) = download.take_result()
-            && let Some(InstallRequest::Downloading { dependency, .. }) = self.github.install.take()
-        {
-            out.status_changed = true;
-            match result {
-                Ok((bytes, record)) => match self.window.review_github_package(bytes, record) {
-                    Ok(id) => {
-                        self.github.install = dependency
-                            .map(|dependency| InstallRequest::AwaitingReview { id, dependency });
+        let result = match &self.github.install {
+            Some(InstallRequest::Dialog(owner)) => {
+                if let Some(request) = owner.upgrade() {
+                    match &*request.lock().unwrap_or_else(PoisonError::into_inner) {
+                        DialogInstallState::Downloading(download) => download.take_result(),
+                        _ => None,
                     }
-                    Err(err) => self.push_rejected_toast(
-                        &mut out,
-                        "提交 GitHub 插件审核失败",
-                        "Failed to submit GitHub plugin review",
-                        err,
-                    ),
-                },
-                Err(err) => {
-                    let prefix = self
-                        .locale
-                        .pick("GitHub 插件获取失败", "Failed to fetch GitHub plugin");
-                    out.push_toast(format!("{prefix} · {err}"), true);
+                } else {
+                    self.github.install = None;
+                    out.status_changed = true;
+                    None
                 }
             }
+            Some(InstallRequest::Downloading { download, .. }) => download.take_result(),
+            _ => None,
+        };
+        if let Some(result) = result {
+            self.finish_install_download(result, &mut out);
         }
 
         for phase in self.github.upgrades.values_mut() {
@@ -1002,6 +1200,143 @@ mod tests {
     use super::*;
     use iris_core::vault::CredentialVault;
     use iris_plugin_host::PluginHost;
+
+    #[test]
+    fn dialog_spec_keeps_pins_and_accepts_an_unpinned_retry() {
+        use iris_core::locale::UiLocale;
+        let parse = |spec| GithubPluginSpec::parse_for(spec, UiLocale::ZhHans).unwrap();
+        let pinned = parse("author/repo@v0.0.2");
+        assert_eq!(pinned, parse("github:author/repo#v0.0.2"));
+        assert_eq!(
+            pinned,
+            parse("https://github.com/author/repo/releases/tag/v0.0.2")
+        );
+        assert!(!pinned.matches_same_package(&parse("author/repo")));
+    }
+
+    #[test]
+    fn dialog_review_failure_cancel_and_retry_only_affect_the_owner() {
+        use crate::plugins::ActiveSource;
+        use crate::test_support::{
+            FakePlayer, TempDir, build_routed_wat, command_reply, package_zip, wait_until,
+        };
+        use iris_core::{settings::Settings, store::Store};
+        use iris_plugin_host::{Notice, PollReport};
+
+        let root = TempDir::new("dialog-review");
+        let host = PluginHost::open_in(&root.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut ctrl, _wake) =
+            PluginController::open_window(host, &[], "graphite", Instant::now());
+        let mut ctx = PluginContext {
+            player: &mut FakePlayer::default(),
+            store: &mut Store::load_from_dir(&root.0),
+            settings: &Settings::default(),
+            active_source: &mut ActiveSource::Local,
+            ownership: None,
+        };
+        // The isolated window has a disabled updater. A rejected start must not
+        // claim the dialog or prevent another attempt.
+        assert!(
+            !ctrl
+                .install_github_dialog("author/repo")
+                .unwrap_err()
+                .is_empty()
+        );
+        assert!(!ctrl.github.install_pending());
+
+        // Supply the worker result locally. Use the real download result handler,
+        // package verifier and notice routing without contacting GitHub.
+        let receive = |ctrl: &mut PluginController, result| {
+            let receipt = GithubDialogInstall(Arc::new(Mutex::new(DialogInstallState::Reviewing)));
+            ctrl.github.install = Some(InstallRequest::Dialog(Arc::downgrade(&receipt.0)));
+            let mut out = PluginBatchOutcome::default();
+            ctrl.finish_install_download(result, &mut out);
+            assert!(out.status_changed && out.effects.is_empty());
+            receipt
+        };
+        let offline = receive(&mut ctrl, Err("offline".into()));
+        assert!(
+            matches!(offline.result(), Some(Err(msg)) if !msg.is_empty() && !msg.contains("offline"))
+        );
+        assert!(!ctrl.github.install_pending() && !ctrl.has_host_consent());
+        let begin = |ctrl: &mut PluginController, bytes| {
+            let receipt = receive(ctrl, Ok((bytes, None)));
+            assert!(ctrl.github.install_pending() && receipt.reviewing());
+            let id = *ctrl.github.dialog_reviews.keys().next().unwrap();
+            (id, receipt)
+        };
+        let (failed_id, failed) = begin(&mut ctrl, vec![0]);
+        let unrelated = PollReport {
+            notices: vec![Notice::Error {
+                plugin: Some("unrelated".into()),
+                request: Some(failed_id),
+                code: ErrorCode::InvalidArgument,
+                message: None,
+            }],
+            ..Default::default()
+        };
+        ctrl.apply_poll_report(&mut ctx, unrelated, Instant::now());
+        assert!(failed.reviewing() && failed.result().is_none());
+        wait_until("invalid package reports back to dialog", || {
+            let report = ctrl.window.poll();
+            let out = ctrl.apply_poll_report(&mut ctx, report, Instant::now());
+            if failed.result().is_some() {
+                assert!(out.status_changed && out.effects.is_empty());
+                return true;
+            }
+            false
+        });
+        assert!(matches!(failed.result(), Some(Err(_))));
+        assert!(!ctrl.has_host_consent());
+
+        let bytes = package_zip(
+            "demo.dialog",
+            &[Capability::UrlResolver],
+            &[],
+            &["https://video.example/*"],
+            None,
+            &build_routed_wat(&[], &command_reply(vec![])),
+        );
+        let (old_id, old) = begin(&mut ctrl, bytes.clone());
+        drop(old);
+        wait_until("cancelled review dismissed", || {
+            let report = ctrl.window.poll();
+            let out = ctrl.apply_poll_report(&mut ctx, report, Instant::now());
+            assert!(!out.domain.consent_changed && !ctrl.has_host_consent());
+            !ctrl.github.dialog_reviews.contains_key(&old_id)
+        });
+        let (retry_id, retry) = begin(&mut ctrl, bytes.clone());
+        assert_ne!(failed, retry);
+        assert!(
+            ctrl.finish_dialog_review(old_id, Some(ErrorCode::Cancelled))
+                .is_none()
+        );
+        assert!(retry.reviewing());
+        wait_until("retry reaches permission review", || {
+            let report = ctrl.window.poll();
+            let out = ctrl.apply_poll_report(&mut ctx, report, Instant::now());
+            if retry.result().is_some() {
+                assert!(out.domain.close_overlays && out.domain.consent_changed);
+                return true;
+            }
+            false
+        });
+        assert_eq!(retry.result(), Some(Ok(retry_id)));
+        assert_eq!(ctrl.active_consent_id(), Some(retry_id));
+        assert!(matches!(failed.result(), Some(Err(_))));
+
+        // Another approval can arrive while a Settings download is in flight.
+        let (_, late) = begin(&mut ctrl, bytes);
+        wait_until("existing consent keeps its identity", || {
+            let report = ctrl.window.poll();
+            let out = ctrl.apply_poll_report(&mut ctx, report, Instant::now());
+            assert!(!out.domain.close_overlays && !out.domain.consent_changed);
+            assert_eq!(ctrl.active_consent_id(), Some(retry_id));
+            late.result().is_some()
+        });
+        assert!(matches!(late.result(), Some(Err(_))));
+        ctrl.shutdown();
+    }
 
     #[test]
     fn github_policy_update_clears_deferred_update() {

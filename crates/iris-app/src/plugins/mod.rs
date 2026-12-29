@@ -61,7 +61,9 @@ pub use directory::{
 };
 pub(crate) use dispatch::queue_item_from_entry;
 pub use enhance::{PendingHostAnnotation, can_seek_skip_range};
-pub use github::{PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror};
+pub use github::{
+    GithubDialogInstall, PLUGIN_AUTO_CHECK_INTERVAL, PluginGithubCardState, PluginGithubMirror,
+};
 pub use iris_api::SourceErrorKind;
 pub use iris_plugin_host::{
     ActivePluginTheme, DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource,
@@ -391,9 +393,7 @@ impl PluginController {
     /// and `PluginUpdaterHandle` only when exclusively owned by this controller.
     pub fn shutdown(&self) {
         self.cancel_host_annotations();
-        for download in self.github.downloads() {
-            download.cancel();
-        }
+        self.github.cancel_downloads();
         if self.owns_github_updater
             && let Some(handle) = self.github.handle.as_ref()
         {
