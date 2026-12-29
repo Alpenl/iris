@@ -420,11 +420,11 @@ mod tests {
             "ret": 1,
             "data": { "list": [
                 {
-                    "id": 905987639842,
+                    "id": "905987639842",
                     "content": "一张图片",
                     "member": { "name": "皮友A" },
                     "imgs": [{
-                        "id": 2540171207,
+                        "id": "2540171207",
                         "video": 0,
                         "urls": {
                             "origin": { "urls": ["http://file.ippzone.com/img/view/id/2540171207/sz/src"] }
@@ -433,10 +433,10 @@ mod tests {
                     "c_type": 1
                 },
                 {
-                    "id": 906054757772,
+                    "id": "906054757772",
                     "content": "一个视频",
                     "member": { "name": "皮友B" },
-                    "imgs": [{ "id": 2540185755, "video": 1 }],
+                    "imgs": [{ "id": "2540185755", "video": 1 }],
                     "videos": {
                         "2540185755": {
                             "url": "http://video03.szsttkj.com/video/test",
