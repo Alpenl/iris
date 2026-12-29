@@ -43,6 +43,7 @@ class PathPolicyTests(unittest.TestCase):
             (["docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"], SCRIPTS),
             (["scripts/test_docs.py", "scripts/docs_baseline.py"], SCRIPTS),
             (["scripts/iris_tasks.py", "scripts/test_iris_tasks.py"], SCRIPTS),
+            (["scripts/iris_evidence.py", "scripts/test_iris_evidence.py"], SCRIPTS),
             ([f".agents/skills/iris-{role}/SKILL.md" for role in ("task", "fix", "review", "handoff")], SCRIPTS),
             ([".agents/skills/iris-task/extra.py"], PLATFORMS),
             (["scripts/fixtures/iris-next-baseline.json", "docs/FEATURES.md"], SCRIPTS),
@@ -205,7 +206,7 @@ class GitChangesTests(unittest.TestCase):
         self.assertEqual(self.output.read_text(encoding="utf-8"), before + extra)
         return reason
 
-    def test_only_one_valid_receipt_with_its_matching_registration_skips_platform_builds(self):
+    def test_only_valid_receipts_with_matching_registration_skip_platform_builds(self):
         for name in ("iris_tasks.py", "docs_baseline.py", "run_evidence.py",
                      "fixtures/iris-next-baseline.json", "fixtures/iris-next-acceptance.json"):
             self.write("scripts/" + name, (SCRIPT.parent / name).read_text(encoding="utf-8"))
@@ -243,6 +244,18 @@ class GitChangesTests(unittest.TestCase):
                     self.git("switch", "-q", "main")
                     self.git("merge", "--no-ff", "-m", "register one result", label)
                     self.check(SCRIPTS, "--event", "pull_request")
+                    # D2 registers a different result from the same C, after the merge of D1.
+                    raw2 = json.dumps(summary | {"task": "M0-4b"})
+                    rel2 = f"records/M0-4b/{hashlib.sha256(raw2.encode()).hexdigest()}.json"
+                    self.write("docs/" + rel2, raw2)
+                    self.write("docs/TASKS.md", checklist.replace('- [ ] <a id="m0-4b">', '- [x] <a id="m0-4b">'))
+                    page = (self.root / "docs/ACCEPTANCE.md").read_text(encoding="utf-8")
+                    row, = (r for r in page.splitlines() if r.startswith('| <a id="m0-4b">'))
+                    self.write("docs/ACCEPTANCE.md", page.replace(row, row.replace("待验 |", f"通过 [回执]({rel2}) |")))
+                    self.commit()
+                    self.check(SCRIPTS, "--base", candidate)
+                    self.check(SCRIPTS, "--base", "HEAD^")
+                    self.git("switch", "-q", "--detach", "HEAD^")
                     self.write("unexpected", "uncommitted")
                     self.check(PLATFORMS, "--event", "pull_request")
                     (self.root / "unexpected").unlink()

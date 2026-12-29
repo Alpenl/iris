@@ -62,7 +62,7 @@ class ProjectSuiteTests(unittest.TestCase):
     def test_normal_gate_rejects_empty_discovery_and_renamed_baselines(self):
         required = (
             "test_package.py", "test_iris_plugin_cli.py", "test_plugin_ui_harness.py",
-            "test_iris_governance.py", "test_user_docs.py",
+            "test_iris_governance.py", "test_iris_evidence.py", "test_user_docs.py",
         )
         empty = self.project()
         self.assertNotEqual(empty.returncode, 0)

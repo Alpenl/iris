@@ -9,6 +9,6 @@ description: 独立复核 Iris 补丁或验收材料。检查预期失败、候�
 
 按 `python3 -B scripts/dev.py task M3-2j` 查询实际任务，替换示例编号。对照[架构场景](../../../docs/ARCHITECTURE-ACCEPTANCE.md)复核旧输入与独立预期。核对检查是否覆盖改动、是否零命中，视觉差异需查主线金样、焦点与读屏。
 
-按[签收与重开](../../../docs/HARNESS.md#签收与重开)核对独立身份、受验修订和登记差异。在受测提交用 `task <编号> --base <基准> --verify-receipt <回执>` 预检，在登记提交用 `task <编号> --registration` 核对差异。复算首链摘要。回执异常只读查询影响，不签收。拒绝整行豁免。按[文档治理](../../../docs/GOVERNANCE.md#公开范围与发布清单)另查授权读者和公开内容。
+按[签收与重开](../../../docs/HARNESS.md#签收与重开)核对独立身份、受验修订和登记差异。在受测提交或同一修订的纯登记后继用 `task <编号> --base <基准> --verify-receipt <回执>` 预检，在登记提交用 `task <编号> --registration` 核对差异。复算首链摘要。同批复核可用 `evidence prepare` 生成仓外草稿，登记后以完整检出运行 `python3 -B scripts/dev.py evidence audit`。浅检出与单项实验不得作为完整复核。回执异常只读查询影响，不签收。拒绝整行豁免。按[文档治理](../../../docs/GOVERNANCE.md#公开范围与发布清单)另查授权读者和公开内容。
 
 按[证据检查](../../../docs/HARNESS.md#证据摘要)核对原始记录和产物。区分未运行、已失败和缺少环境。优先列出影响用户的具体缺陷、文件位置和可重放反例。未获单独授权不得写回审查、合并或发布。

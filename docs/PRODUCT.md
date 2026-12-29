@@ -4,10 +4,10 @@
 
 ## 桌面首发与独立启用
 
-沿用[决定 0003](decisions/0003-delivery-boundaries.md)对主线体验、用户资料、六个官方包和已承诺社区包的保护。按[决定 0006](decisions/0006-scope-and-verification.md)，Windows、macOS 和 Linux 同期交付原生播放、WebDAV、网络流、基础单文件下载和离线 PDF。合成信息流、轻量模型与独立作者开发的新查看器用于验证可扩展性，不宣传为完整应用。
+沿用[决定 0003](decisions/0003-delivery-boundaries.md)对主线体验、用户资料、六个官方包和已承诺社区包的保护。按[决定 0006](decisions/0006-scope-and-verification.md)和[执行顺序 0007](decisions/0007-execution-and-evidence.md)，Windows、macOS 和 Linux 同期交付原生播放、WebDAV、网络流、基础单文件下载和离线 PDF。合成信息流、轻量模型与独立作者开发的新查看器用于验证可扩展性，不宣传为完整应用。
 
-- **PPTX 静态预览有条件首发。** 负责人根据 [M0-6e](ACCEPTANCE.md#m0-6e) 的引擎、许可、三端隔离、体积和性能证据明确选择纳入或延期。纳入时 [M3-2f](ACCEPTANCE.md#m3-2f) 必须三端实装通过。延期时关闭该贡献，保留原件和 PDF 阅读，后续独立验收。
-- **WebView 与 GLB 独立启用。** [M0-6d](ACCEPTANCE.md#m0-6d) 先实测可行性，[M3-2m](ACCEPTANCE.md#m3-2m) 通过后才开放。逐包核查已承诺体验是否依赖网页环境，若确有依赖，须先证明等效交付或补齐所需能力。
+- **PPTX 静态预览优先延期。** [M0-6e](ACCEPTANCE.md#m0-6e) 仍须三端实测最小原生进程。负责人核对转换引擎、许可、隔离、体积和性能证据，明确记录延期或纳入的理由。延期时关闭该贡献，保留原件和 PDF 阅读。若纳入，[M3-2f](ACCEPTANCE.md#m3-2f) 必须在首发前三端实装通过。
+- **WebView 与 GLB 独立启用。** 逐包核对已承诺体验。没有已承诺功能依赖时，[M0-6d](ACCEPTANCE.md#m0-6d) 可留待调查，桌面照常交付。若实际依赖，须在首发前完成调查并通过 [M3-2m](ACCEPTANCE.md#m3-2m)，或以实测证明已等效交付。
 
 [决定 0005](decisions/0005-change-and-recovery.md)明确旧二进制 `.ppt` 另行评估。PPTX 范围不含动画、宏执行和编辑。X、微博等真实来源须另验接入资格与数据权限，GLB 样本只验证预览路径。
 

@@ -2,7 +2,7 @@
 
 **适用于 Iris Next，设计已确认，执行能力待验。** [决定 0002](decisions/0002-open-source-maintenance.md)记录十二项取舍与任务。[工作流清单](AUTOMATION.md#当前工作流清单)记录已有配置。本文约束未来自动化和当前参与者，不开通机器人、仓库、部署或合并权限。
 
-按[决定 0006](decisions/0006-scope-and-verification.md)优先交付人工维护的基础目录、来源核对和已有用户的兼容保护。Topic 发现、推荐、自动认领、修复、评论与合并默认关闭。各项共用事件核对、限额和回执，按[交付边界](decisions/0003-delivery-boundaries.md)分别授权和实测。桌面验收不要求常驻机器人。
+按[决定 0006](decisions/0006-scope-and-verification.md)优先交付人工维护的基础目录、来源核对和已有用户的兼容保护。Topic 发现、推荐、自动认领、修复、评论与合并默认关闭。记录实际维护负担后再评估自动化，按[交付边界](decisions/0003-delivery-boundaries.md)逐项授权和实测。保留人工处理路径，桌面验收不要求常驻机器人。
 
 ## 谁维护什么
 

@@ -30,6 +30,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_iris_plugin_cli.py",
     "scripts/test_plugin_ui_harness.py",
     "scripts/test_iris_governance.py",
+    "scripts/test_iris_evidence.py",
     "scripts/test_user_docs.py",
 }
 
@@ -318,9 +319,9 @@ SOURCE_ROOTS = ("crates", "examples", "scripts", "build", *NEXT_PACKAGE_ROOTS)
 SDK_FIXTURE_MANIFEST = "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.toml"
 
 
-def project_sources(root: Path, pattern: str):
+def project_sources(root: Path, pattern: str, *, directories=SOURCE_ROOTS):
     """Use the same source roots for Rust policies and Cargo membership."""
-    for directory in SOURCE_ROOTS:
+    for directory in directories:
         base = root / directory
         if not base.is_dir():
             continue
@@ -516,13 +517,13 @@ def check_module_cycle_ratchet(
     *,
     prod_code_reader=None,
 ):
-    """Enforce zero top-level module dependency cycles across `crates/*/src`."""
+    """Find conventional Rust roots at any depth, even before workspace registration."""
+    roots = {p.parent.parent for p in project_sources(crates_dir, "*.rs", directories=(".",))
+             if p.parent.name == "src" and p.name in {"lib.rs", "main.rs"}}
     seen_crates: set[str] = set()
-    for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
+    for crate_dir in sorted(roots):
         src_dir = crate_dir / "src"
-        if not src_dir.is_dir():
-            continue
-        crate_name = crate_dir.name
+        crate_name = crate_dir.relative_to(crates_dir).as_posix()
         seen_crates.add(crate_name)
         nodes, edges = extract_crate_module_edges(src_dir, prod_code_reader=prod_code_reader)
         sccs = tarjan_sccs(nodes, edges)
@@ -744,18 +745,27 @@ def check_lock_poisoning(rel: Path, text: str, *, prod_code: str | None = None):
     )
 
 
+# Register an exact tool path only with tests for bounds, cancellation, cleanup and redaction.
+TOOL_THREAD_ENTRIES: frozenset[str] = frozenset()
+
+
 def check_thread_spawns(rel: Path, text: str, *, prod_code: str | None = None):
-    """Production code must spawn OS threads only via `iris_base::rt::{spawn_thread, spawn_thread_named}`."""
-    if rel.as_posix() == "crates/iris-base/src/rt/mod.rs":
+    """Host threads use iris-base. Each reviewed standalone tool entry may open one scope."""
+    path = rel.as_posix()
+    if path == "crates/iris-base/src/rt/mod.rs":
         return
     code = prod_code_only(text) if prod_code is None else prod_code
+    tool = path.startswith("tools/")
+    if tool and path in TOOL_THREAD_ENTRIES:
+        code = re.sub(r"\bstd\s*::\s*thread\s*::\s*scope\s*(?=\()", "", code, count=1)
     match = RAW_THREAD_SPAWN_RE.search(code)
     if match is None and "thread" in code:
         match = _thread_via_alias(code)
     _require(
         match is None,
         f"{rel} spawns an unregistered OS thread via `{match.group(0) if match else ''}`; "
-        "use `iris_base::rt::{spawn_thread, spawn_thread_named}`",
+        + ("use a single `std::thread::scope` in a reviewed tool entry (TOOL_THREAD_ENTRIES)"
+           if tool else "use `iris_base::rt::{spawn_thread, spawn_thread_named}`"),
     )
 
 

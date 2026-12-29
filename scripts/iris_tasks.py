@@ -20,10 +20,10 @@ else:
 
 TASK = r"M\d+-\d+[a-z]+"
 FEATURE = r"F\d{2,}"
-# Decisions 0003–0006. Adding a group or changing a classification must not silently
+# Decisions 0003–0007. Adding a group or changing a classification must not silently
 # remove a desktop commitment from the release gate.
 INDEPENDENT = {
-    *(f"M0-5{letter}" for letter in "abcdefghi"),
+    "M0-6d", *(f"M0-5{letter}" for letter in "abcdefghi"),
     "M2-1i", "M3-2f", "M3-2m", "M3-2i", "M3-2k", "M3-2l", "M3-3b", "M3-3d", "M3-3e",
     "M4-1b", "M4-1c", "M4-1d", "M4-1e", "M4-2c", "M4-2d", "M4-2e", "M4-2f",
 }
@@ -35,7 +35,7 @@ def require(condition, message):
 
 
 def acceptance_floor():
-    """Independent commitments from the last reviewed revision and decision 0006."""
+    """Independent commitments from the last reviewed revision and decision 0007."""
     path = Path(__file__).with_name("fixtures") / "iris-next-acceptance.json"
     return parse_evidence_json(path.read_text(encoding="utf-8"))
 
@@ -55,6 +55,7 @@ def rechecks(page, keys):
                 and len(values) == len(set(values)) and set(values) <= keys,
                 f"TASKS invalid recheck: {line}")
         targets[key] = values
+    require(targets, "TASKS empty recheck table")
     return targets
 
 
@@ -75,6 +76,9 @@ def check_minimums(records, assignments, retests):
     graph = {k: row["requires"] for k, row in records.items()}
     for k in TopologicalSorter(graph).static_order():
         ancestors[k] = set(graph[k]).union(*(ancestors[p] for p in graph[k]))
+    for task, upstream in ancestors.items():
+        if task.startswith(("M0-3", "M0-6", "M1-1")):
+            require("M0-1a" not in upstream, f"TASKS isolated work waits for legacy install: {task}")
     for key, parents in floor["requires"].items():
         affected = [key] if key in records else [k for k in records if re.fullmatch(key + "[a-z]+", k)]
         require(affected, f"TASKS unknown prerequisite group: {key}")
@@ -98,6 +102,11 @@ def check_minimums(records, assignments, retests):
                 seen.add(child)
                 todo.append(child)
         row["affected_tasks"] = sorted(seen - {k})
+    # Guard actual consumers, including indirect paths, rather than a copy of the whole graph.
+    require(floor.get("rechecks"), "TASKS missing recheck baseline")
+    for key, targets in floor["rechecks"].items():
+        require(key in records and targets and set(targets) <= set(records[key]["affected_tasks"]),
+                f"TASKS missing recheck consumer of {key}")
 
 
 def signed_off(key, result):
@@ -134,10 +143,6 @@ def registration_pages(before_tasks, before_acceptance, key, rel):
     return before_tasks.replace(mark, "- [x] " + tag), before_acceptance.replace(rows[0], new)
 
 
-def is_registration(before_tasks, before_acceptance, after_tasks, after_acceptance, key, rel):
-    return registration_pages(before_tasks, before_acceptance, key, rel) == (after_tasks, after_acceptance)
-
-
 def git(root, *args):
     result = subprocess.run(["git", "--no-optional-locks", *args], cwd=root,
                             env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
@@ -146,10 +151,15 @@ def git(root, *args):
     return result.stdout.decode("utf-8")
 
 
-def check_registration(root, row, head):
-    """Compare the actual C and D trees. More than one receipt may refer to the same C."""
-    key, candidate = row["id"], row.get("tested_revision")
-    require(candidate and candidate != head, f"Missing distinct tested revision for {key}")
+def check_base(root, base, candidate):
+    require(isinstance(base, str) and COMMIT.fullmatch(base)
+            and git(root, "cat-file", "-t", base).strip() == "commit", "Invalid base commit")
+    git(root, "merge-base", "--is-ancestor", base, candidate)
+
+
+def registration_keys(root, candidate, head):
+    """Check C..D against the Git objects, including a batch or successive registrations."""
+    require(candidate and COMMIT.fullmatch(candidate) and candidate != head, "Missing distinct tested revision")
     git(root, "merge-base", "--is-ancestor", candidate, head)
     raw = git(root, "diff", "--raw", "--no-ext-diff", "--no-textconv", "--no-renames", candidate, head, "--")
     tables = ["docs/TASKS.md", "docs/ACCEPTANCE.md"]
@@ -164,14 +174,20 @@ def check_registration(root, row, head):
         require(match and (old, new, state) == (":000000", "100644", "A"),
                 "Registration changes files beyond the registers and new receipts")
         rel, item = match.groups()
-        receipt = read_receipt(root, item, rel)
+        receipt = decode_receipt(item, rel, git(root, "show", f"{head}:{path}").encode())
         require(receipt.get("revision") == candidate, "Mixed candidates in registration")
-        require(git(root, "cat-file", "-t", receipt["base"]).strip() == "commit", "Invalid base commit")
+        check_base(root, receipt.get("base"), candidate)
         pages = registration_pages(*pages, item, rel)
         require(pages, f"Unexpected prior result: {item}")
         seen.add(item)
-    require(key in seen and pages == tuple(git(root, "show", f"{head}:{name}") for name in tables),
+    require(seen and pages == tuple(git(root, "show", f"{head}:{name}") for name in tables),
             "Registration differs from the tested candidate")
+    return seen
+
+
+def check_registration(root, row, head):
+    keys = registration_keys(root, row.get("tested_revision"), head)
+    require(row["id"] in keys, "Missing task in registration")
 
 
 def dependency_graph(tasks, keys):
@@ -339,8 +355,12 @@ def read_registers(features, tasks, acceptance):
         )
         if key == "M0-6d":
             records[key]["required_any_platform"] = list(DESKTOP)
-        if key == "M3-2h":
+        if key in ("M3-2h", "M4-1b"):
             records[key]["required_checks"].extend(DESKTOP)
+        if key == "M3-2m":
+            records[key]["required_checks"].append("webview-resolution")
+        if key == "M3-2d":
+            records[key]["required_checks"].append("windows")
         results[key] = closed
     require(checklist.keys() == results.keys(), f"ACCEPTANCE missing: {sorted(checklist.keys() - results.keys())}")
     require(f"桌面 {len(records) - len(independent)} 项含末三步，独立启用 {len(independent)} 项" in tasks,
@@ -421,11 +441,22 @@ def check_receipt(key, row, record):
             f"ACCEPTANCE missing artifact manifest: {key}")
 
 
-def coverage_digest(records, enabled):
-    """Bind the first link of every desktop M0–M4 result and each enabled independent task."""
+def delivery_inputs(enabled):
+    # The investigation is required evidence, never itself a shipped feature.
+    return set(enabled) | ({"M0-6d"} if "M3-2m" in enabled else set())
+
+
+def coverage_digest(records, enabled, stage="M5-1e"):
+    """Bind inputs, never the receipt being generated. Each release step also binds the previous one."""
+    require(stage in CANDIDATE, f"Unknown candidate stage: {stage}")
     links = {}
+    included = delivery_inputs(enabled)
+    earlier = set(CANDIDATE[:CANDIDATE.index(stage)])
     for k, row in records.items():
-        if k in enabled or (not k.startswith("M5-") and k not in INDEPENDENT):
+        desktop = k not in INDEPENDENT and (
+            not k.startswith("M5-") or (stage != "M5-1e" and k.startswith("M5-1")) or k in earlier
+        )
+        if k in included or desktop:
             require(row["status"] == "通过", f"ACCEPTANCE incomplete candidate coverage: {k}")
             links[k] = row["evidence_links"][0]
     return sha256(json.dumps(links, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -445,19 +476,23 @@ def check_consistency(records, approved):
         record = approved[k]
         enabled = set(record["enabled"])
         require(enabled <= approved.keys(), f"ACCEPTANCE unapproved enabled tasks: {k}")
+        delivered = delivery_inputs(enabled)
+        require("M0-6d" not in enabled and delivered <= approved.keys(),
+                f"ACCEPTANCE incomplete WebView delivery: {k}")
         for item in enabled:
-            require(set(records[item]["requires"]) & INDEPENDENT <= enabled,
+            require(set(records[item]["requires"]) & INDEPENDENT <= delivered,
                     f"ACCEPTANCE missing enabled dependency: {item}")
         if pptx:
             require(("M3-2f" in enabled) == (pptx == "included"), f"ACCEPTANCE PPTX scope mismatch: {k}")
-        require(record["coverage_sha256"] == coverage_digest(records, enabled),
+        require(record["coverage_sha256"] == coverage_digest(records, enabled, k),
                 f"ACCEPTANCE stale candidate coverage: {k}")
         identity = tuple(record[f] for f in ("revision", "artifact_sha256", "packages", "enabled",
-                                             "support_sha256", "coverage_sha256"))
+                                             "support_sha256"))
         require(reference is None or reference == identity, f"ACCEPTANCE different candidate: {k}")
         reference = identity
-    if "M5-2c" in approved:
-        require("M5-2b" in approved, "ACCEPTANCE published release lacks approval")
+    for previous, step in zip(CANDIDATE, CANDIDATE[1:]):
+        require(step not in approved or previous in approved,
+                f"ACCEPTANCE missing prior candidate result: {step} needs {previous}")
 
 
 def read_receipt(root, key, rel):
@@ -465,10 +500,24 @@ def read_receipt(root, key, rel):
     path = root / "docs" / rel
     require(path.resolve() == root.resolve() / "docs" / rel and path.is_file(),
             f"ACCEPTANCE missing or redirected record: {key}")
-    raw = path.read_bytes()
-    require(sha256(raw).hexdigest() == path.stem, f"ACCEPTANCE altered receipt: {key}")
+    return decode_receipt(key, rel, path.read_bytes())
+
+
+def decode_receipt(key, rel, raw):
+    require(sha256(raw).hexdigest() == Path(rel).stem, f"ACCEPTANCE altered receipt: {key}")
     record = parse_evidence_json(raw.decode("utf-8"))
     require(isinstance(record, dict) and record.get("task") == key, f"ACCEPTANCE wrong receipt task: {key}")
+    if "lost_sha256" in record:
+        require(set(record) == {"schema", "task", "lost_sha256", "incident_id", "review_id",
+                                "reported_by", "reviewed_by", "reviewed_on"}
+                and type(record["schema"]) is int and record["schema"] == 1
+                and digest(record["lost_sha256"])
+                and all(isinstance(record[k], str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", record[k])
+                        for k in ("incident_id", "review_id", "reported_by", "reviewed_by"))
+                and record["reported_by"].casefold() != record["reviewed_by"].casefold()
+                and isinstance(record["reviewed_on"], str)
+                and date.fromisoformat(record["reviewed_on"]).isoformat() == record["reviewed_on"],
+                f"ACCEPTANCE invalid incident: {key}")
     return record
 
 
@@ -480,6 +529,7 @@ def check_approvals(root, records):
         closed = row["status"] == "通过"
         if closed:
             require(links and links[0].startswith("records/"), f"ACCEPTANCE missing receipt: {key}")
+        require(len(set(links)) == len(links), f"ACCEPTANCE duplicate evidence: {key}")
         for index, rel in enumerate(links):
             if not rel.startswith("records/"):
                 continue
@@ -493,21 +543,92 @@ def check_approvals(root, records):
     return approved
 
 
-def check_history(root, records):
+def history_scope(root):
+    if not (root / ".git").exists():
+        return "unavailable"
+    return "shallow" if git(root, "rev-parse", "--is-shallow-repository").strip() == "true" else "local"
+
+
+def check_history(root, records, *, full=False):
+    """Fast local reference check. Only the formal gate walks effective registration history."""
     links = {rel for row in records.values() for rel in row["evidence_links"] if rel.startswith("records/")}
     folder = root / "docs" / "records"
     if (root / ".git").exists():
         tracked = set(git(root, "ls-files", "-z", "--", "docs/records").split("\0"))
         require(all("docs/" + rel in tracked for rel in links), "ACCEPTANCE untracked receipt")
-        # A deletion and removal of its Markdown link must not conceal the old receipt.
-        previous = git(root, "log", "--format=", "--no-renames", "--name-only", "-z", "HEAD", "--", "docs/records")
-        for path in set(previous.split("\0")):
-            if path.endswith(".json"):
-                require(path.removeprefix("docs/") in links, f"ACCEPTANCE lost historical receipt: {path}")
     if folder.exists():
         for path in folder.rglob("*.json"):
             rel = path.relative_to(root / "docs").as_posix()
             require(rel in links, f"ACCEPTANCE unreferenced historical receipt: {rel}")
+    if full:
+        audit_history(root, records, links)
+
+
+def audit_history(root, records, links):
+    """Follow the original registrations, including those inherited from a merged rewrite branch."""
+    require(history_scope(root) == "local", "Complete Git history required for registration")
+    log = git(root, "log", "--full-history", "--reverse", "--topo-order", "--format=commit:%H",
+              "--diff-merges=first-parent", "-p", "-U0", "--no-ext-diff", "--no-textconv",
+              "--no-renames", "--", "docs/ACCEPTANCE.md")
+    first, incidents, withdrawn = {}, set(), set()
+    # Compare both sides of a row edit. A wording-only change keeps the active first link.
+    removed, added = set(), set()
+    for line in log.splitlines():
+        if line.startswith("commit:"):
+            withdrawn.update(removed - added)
+            removed.clear()
+            added.clear()
+            head = line[7:]
+            continue
+        match = re.match(r"^[+-]\| <a [^>]+></a>(" + TASK + r") \|", line)
+        if not match:
+            continue
+        key = match[1]
+        result = line.rsplit("|", 2)[-2].strip()
+        path = r"(records/" + key + r"/[0-9a-f]{64}\.json)"
+        if line.startswith("+"):
+            incidents.update(re.findall(r"\[事故\]\(" + path + r"\)", result))
+        active = re.match(r"通过 \[[^\]]+\]\(" + path + r"\)", result)
+        if not active:
+            continue
+        rel = active[1]
+        if line.startswith("-"):
+            removed.add(rel)
+        else:
+            added.add(rel)
+            first.setdefault(rel, head)
+    withdrawn.update(removed - added)
+
+    # An independently reviewed loss record is historical only, never a replacement approval.
+    lost = set()
+    for key, row in records.items():
+        for rel in row["evidence_links"]:
+            if not rel.startswith("records/"):
+                continue
+            item = read_receipt(root, key, rel)
+            if "lost_sha256" in item:
+                original = f"records/{key}/{item['lost_sha256']}.json"
+                require(original in first and original not in links and original not in lost,
+                        f"Invalid incident reference: {key}")
+                lost.add(original)
+            else:
+                require(rel in first, f"Unregistered historical result: {rel}")
+    missing = (first.keys() | incidents) - links - lost
+    require(not missing, f"ACCEPTANCE lost historical receipt: {sorted(missing)}")
+    checked, stages = {}, set()
+    for key, row in records.items():
+        if row.get("status") != "通过":
+            continue
+        rel = row["evidence_links"][0]
+        require(rel not in withdrawn, f"Reused withdrawn receipt: {key}")
+        candidate = row.get("tested_revision")
+        if key in CANDIDATE:
+            require(first[rel] not in stages, "Register release phases separately")
+            stages.add(first[rel])
+        pair = (candidate, first[rel])
+        if pair not in checked:
+            checked[pair] = registration_keys(root, *pair)
+        require(key in checked[pair], f"Missing registration: {key}")
 
 
 def task_context(root, key, source):
@@ -519,7 +640,8 @@ def task_context(root, key, source):
     check_scenarios(scenarios, records.keys() - INDEPENDENT)
     require(key in records or key in pending or key == "ready", f"Unknown task or feature: {key}")
     context = {"schema": 1, "query": key, "revision": source[0], "dirty": source[1],
-               "evidence": "not_checked", "manual_review_required": True}
+               "evidence": "not_checked", "manual_review_required": True,
+               "history": history_scope(root), "history_audited": False}
     try:
         approved = check_approvals(root, records)
         check_history(root, records)
@@ -532,7 +654,8 @@ def task_context(root, key, source):
     if "M5-1e" in records:
         missing = {k for k in records if not k.startswith("M5-") and k not in INDEPENDENT and k not in approved}
         records["M5-1e"]["blocked_by"] = sorted(missing | set(records["M5-1e"]["blocked_by"]))
-    if "M3-2f" in records and approved.get("M0-6e", {}).get("pptx") == "included":
+    if "M3-2f" in records and ("error" in context or approved.get("M0-6e", {}).get("pptx") == "included"):
+        scenarios = re.sub(r"(?m)^(\| V06 .*?) \|$", r"\1 [M3-2f](ACCEPTANCE.md#m3-2f) |", scenarios)
         records["M3-2f"]["affected_tasks"] = sorted(set(records["M3-2f"]["affected_tasks"]) |
                                                   {"M3-2h", *records["M3-2h"]["affected_tasks"]})
     if key == "ready":
@@ -557,10 +680,11 @@ def task_context(root, key, source):
         if impacted & INDEPENDENT and ("error" in context or
                 impacted.intersection(approved.get("M5-1e", {}).get("enabled", []))):
             record["affected_tasks"] = sorted(set(record["affected_tasks"]) | set(CANDIDATE))
-        if task in CANDIDATE and not context.get("error"):
-            enabled = sorted(approved.keys() & INDEPENDENT)
-            if all(k.startswith("M5-") or k in INDEPENDENT or k in approved for k in records):
-                context["coverage_if_all_approved_enabled"] = coverage_digest(records, enabled)
+        if task in CANDIDATE and not context.get("error") and not record["blocked_by"]:
+            enabled = approved.get("M5-1e", {}).get("enabled")
+            if enabled is not None:
+                context["candidate_enabled"] = enabled
+                context["candidate_coverage"] = coverage_digest(records, enabled, task)
         if task == "M3-2j":
             record["required_digests"] = {"inputs": sorted(CHALLENGE_INPUTS)}
         elif task in CANDIDATE:
@@ -612,17 +736,54 @@ def verify_evidence(context, receipt, base):
                 f"Missing or invalid {field} digest: {key}")
 
 
+def load_records(root, *, full=False):
+    pages = [(root / "docs" / f"{name}.md").read_text(encoding="utf-8")
+             for name in ("FEATURES", "TASKS", "ACCEPTANCE")]
+    _, rows = read_registers(*pages)
+    approved = check_approvals(root, rows)
+    check_history(root, rows, full=full)
+    return rows, approved
+
+
+def validate_proposal(root, head, rows, approved, proposals):
+    """Validate the prospective register without touching the checkout or granting approval."""
+    require(proposals, "Empty registration")
+    pending = {}
+    candidate = None
+    for key, raw in proposals.items():
+        require(key in rows and key not in approved, f"Unknown or already approved task: {key}")
+        record = parse_evidence_json(raw.decode("utf-8"))
+        check_receipt(key, rows[key], record)
+        if candidate is None:
+            candidate = record["revision"]
+            if head != candidate:
+                registration_keys(root, candidate, head)
+        require(candidate == record["revision"], "Mixed candidates")
+        check_base(root, record["base"], candidate)
+        missing = set(rows[key]["requires"]) - approved.keys() - proposals.keys()
+        require(not missing, f"Unmet prerequisites: {key} {sorted(missing)}")
+        rel = f"records/{key}/{sha256(raw).hexdigest()}.json"
+        require(rel not in rows[key]["evidence_links"], f"Reused historical receipt: {key}")
+        pending[key] = record
+        rows[key] = dict(rows[key], status="通过", evidence_links=[rel, *rows[key]["evidence_links"]])
+    check_consistency(rows, approved | pending)
+
+
 def print_task(root, args, source):
     context = task_context(root, args.id, source)
     public = getattr(args, "verify_receipt", None)
     if args.verify is not None or public is not None:
         try:
             require(args.base and COMMIT.fullmatch(args.base), "Supply the expected full base commit with --base")
-            record = parse_evidence_json((public or args.verify).read_text(encoding="utf-8"))
-            verify_evidence(context, record, args.base)
+            raw = (public or args.verify).read_bytes()
+            record = parse_evidence_json(raw.decode("utf-8"))
             if public:
-                check_receipt(args.id, context["tasks"][0], record)
-                require(git(root, "cat-file", "-t", args.base).strip() == "commit", "Invalid base commit")
+                require(source[0] and source[1] is False and isinstance(record, dict)
+                        and record.get("base") == args.base, "Need a clean checkout and matching baseline")
+                rows, approved = load_records(root)
+                validate_proposal(root, source[0], rows, approved, {args.id: raw})
+            else:
+                verify_evidence(context, record, args.base)
         except (OSError, ValueError) as error:
             raise ValueError(f"IRIS-TEST-001: {error}") from error
         context.update(evidence="receipt_valid" if public else "summary_valid", base=args.base)
@@ -630,7 +791,8 @@ def print_task(root, args, source):
         require(not args.base and re.fullmatch(TASK, args.id) and "error" not in context
                 and source[0] and source[1] is False, "Need one task in a clean valid registration checkout")
         check_registration(root, context["tasks"][0], source[0])
-        context.update(evidence="registration_valid")
+        load_records(root, full=True)
+        context.update(evidence="registration_valid", history_audited=True)
     else:
         require(args.base is None, "--base requires --verify or --verify-receipt")
     # Preserve readable Chinese on UTF-8 terminals and valid JSON on legacy Windows pipes.

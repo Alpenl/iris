@@ -1050,6 +1050,14 @@ jobs:
     outputs:
       sha256: ${{{{ steps.verify.outputs.sha256 }}}}
     steps:
+      - name: Require a release tag before packaging for publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$GITHUB_REF_NAME" =~ ^v0[.]0[.](0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Select a v0.0.x tag to publish, or clear publish_release to verify only."
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -1403,13 +1411,14 @@ def _build_or_find_wasm(plugin_dir: Path, *, release: bool, no_build: bool) -> b
         return candidate.read_bytes()
 
     lib_name = _cargo_lib_name(plugin_dir)
-    cmd = ["cargo", "build", "--target", "wasm32-unknown-unknown"]
-    if (plugin_dir / "Cargo.lock").is_file() or (plugin_dir / "vendor/iris-plugin-sdk/Cargo.toml").is_file():
-        cmd.extend(["--offline", "--locked"])
+    # Cargo selects the workspace lock. Keep the artifact path stable for workspace members.
+    target = _resolve_cargo_target_dir(plugin_dir).absolute()
+    cmd = ["cargo", "build", "--offline", "--locked", "--target", "wasm32-unknown-unknown",
+           "--target-dir", str(target)]
     if release:
         cmd.append("--release")
-    subprocess.run(cmd, cwd=plugin_dir, check=True)
-    candidate = _resolve_cargo_target_dir(plugin_dir) / "wasm32-unknown-unknown" / profile_dir / f"{lib_name}.wasm"
+    subprocess.run(cmd, cwd=plugin_dir, check=True, env=dict(os.environ, RUSTUP_AUTO_INSTALL="0"))
+    candidate = target / "wasm32-unknown-unknown" / profile_dir / f"{lib_name}.wasm"
     if candidate.is_symlink() or not candidate.is_file():
         raise FileNotFoundError(f"expected compiled Wasm at {candidate}")
     return candidate.read_bytes()

@@ -2,6 +2,8 @@
 
 2026-12-29 接受，适用于 `codex/iris-next`。第一轮独立审查的核对基准为 [df4082c6](https://github.com/Alpenl/iris/tree/df4082c63cfa15e520ed708286079e8c3a1b4ed8)。保留独立分支整体重写和一次切换。本决定调整 [0001](0001-iris-next.md) 的工具与装配、[0002](0002-open-source-maintenance.md) 的实施时机、[0003](0003-delivery-boundaries.md) 的首发范围、[0004](0004-extensibility-and-harness.md) 的探针与维护入口、[0005](0005-change-and-recovery.md) 的验收和切换条件。其余约束继续有效。设计确认不改变[验收状态](../ACCEPTANCE.md)。
 
+开工阻断、WebView 调查范围、签收与候选顺序以[后续决定 0007](0007-execution-and-evidence.md)为准。下表保留当时的取舍。
+
 ## 四条原则
 
 1. 保留主线视觉、原有操作和快捷键，保护无障碍、离线使用与用户作品。三端关闭全部插件仍能打开本地视频、音频和图片。

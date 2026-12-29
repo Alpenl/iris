@@ -47,6 +47,7 @@ SCRIPT_INPUTS = {
     "scripts/check-project.py",
     "scripts/docs_baseline.py",
     "scripts/iris_tasks.py",
+    "scripts/iris_evidence.py",
     ".agents/skills/iris-task/SKILL.md",
     ".agents/skills/iris-fix/SKILL.md",
     ".agents/skills/iris-review/SKILL.md",
@@ -164,36 +165,32 @@ def diff_paths(*revisions: str) -> list[str]:
     ))
 
 
-def single_registration(paths: list[str], base: str, head: str) -> bool:
-    """Only a clean checkout of one verified C -> D record can omit platform builds."""
+def pure_registration(paths: list[str], base: str, head: str) -> bool:
+    """Only a verified batch or continuation of the same candidate skips platform builds."""
     tables = {"docs/TASKS.md", "docs/ACCEPTANCE.md"}
-    if len(paths) != 3 or not tables.issubset(paths):
+    added = set(paths) - tables
+    if not added or not tables.issubset(paths) or head != commit("HEAD") or git("status", "--porcelain"):
         return False
-    path, = set(paths) - tables
-    match = re.fullmatch(r"docs/(records/(M[0-9]+-[0-9]+[a-z]+)/[0-9a-f]{64}\.json)", path)
-    if not match or head != commit("HEAD") or git("status", "--porcelain"):
+    keys = set()
+    for path in added:
+        match = re.fullmatch(r"docs/records/(M[0-9]+-[0-9]+[a-z]+)/[0-9a-f]{64}\.json", path)
+        if not match or match[1] in keys:
+            return False
+        keys.add(match[1])
+    from iris_tasks import load_records, registration_keys
+
+    _, approved = load_records(ROOT)
+    candidates = {approved[key]["revision"] for key in keys if key in approved}
+    if len(candidates) != 1 or not keys <= approved.keys():
         return False
-    # No deletions, mode changes, symlinks or historical receipt replacements.
-    raw = git("diff", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv", base, head, "--")
-    modes = {name: (old, new, status) for old, new, _, _, status, name in
-             (line.split() for line in raw.decode("ascii").splitlines())}
-    expected = dict.fromkeys(tables, (":100644", "100644", "M"))
-    if modes != {**expected, path: (":000000", "100644", "A")}:
+    candidate, = candidates
+    try:
+        before = set() if base == candidate else registration_keys(ROOT, candidate, base)
+        after = registration_keys(ROOT, candidate, head)
+        return not before.intersection(keys) and before | keys == after
+    except ValueError:
+        # A shallow PR or a mixed edit cannot prove the shortcut. Run platform checks.
         return False
-
-    from iris_tasks import check_approvals, is_registration, read_registers
-
-    rel, key = match.groups()
-
-    def registers(revision):
-        return [git("show", f"{revision}:docs/{name}.md").decode("utf-8") for name in ("TASKS", "ACCEPTANCE")]
-
-    current = registers(head)
-    if not is_registration(*registers(base), *current, key, rel):
-        return False
-    _, records = read_registers(git("show", f"{head}:docs/FEATURES.md").decode("utf-8"), *current)
-    check_approvals(ROOT, records)
-    return records[key].get("tested_revision") == base
 
 
 def select(event: str | None, base: str | None, head: str | None) -> Selection:
@@ -222,8 +219,8 @@ def select(event: str | None, base: str | None, head: str | None) -> Selection:
         source = git("show", f"{head}:{PLUGIN_BUILDER}") if head else (ROOT / PLUGIN_BUILDER).read_bytes()
         crates = official_crates(source)
         failure = "Could not verify the registration against its candidate."
-        if base and head and single_registration(paths, base, head):
-            return Selection(False, True, False, "Script checks. One matching receipt and registration.")
+        if base and head and pure_registration(paths, base, head):
+            return Selection(False, True, False, "Script checks. Verified registration for one candidate.")
         return classify(paths, crates)
     except (OSError, subprocess.CalledProcessError, ImportError, ValueError, SyntaxError):
         return full_rebuild(failure)

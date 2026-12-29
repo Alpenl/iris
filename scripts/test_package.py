@@ -2598,6 +2598,40 @@ class CheckProjectHelperTests(unittest.TestCase):
             self.assertNotIn("--offline", call.args[0])
             self.assertTrue(call.kwargs["check"])
 
+    def test_tool_thread_entry_is_explicit_scoped_and_independent_of_host(self):
+        entry = Path("tools/cli/src/workers.rs")
+        scoped = "fn work() { std::thread::scope(|s| { s.spawn(|| {}); }); }"
+        with self.assertRaisesRegex(AssertionError, "reviewed tool entry") as error:
+            check_project.check_thread_spawns(entry, scoped)
+        self.assertNotIn("iris_base", str(error.exception))
+        with patch.object(check_project, "TOOL_THREAD_ENTRIES", {entry.as_posix()}):
+            check_project.check_thread_spawns(entry, scoped)
+            for extra in ("std::thread::spawn(|| {});", "use std::thread as t; t::Builder::new();", scoped):
+                with self.subTest(extra=extra), self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
+                    check_project.check_thread_spawns(entry, scoped + extra)
+            with self.assertRaisesRegex(AssertionError, "reviewed tool entry"):
+                check_project.check_thread_spawns(Path("tools/cli/src/main.rs"), scoped)
+            with self.assertRaisesRegex(AssertionError, "iris_base"):
+                check_project.check_thread_spawns(Path("apps/desktop/src/workers.rs"), scoped)
+
+    def test_cycle_guard_discovers_nested_and_root_packages(self):
+        for directory in ("plugins/bundled/team/iris-plugin-webdav", "tools/team/sample", "sdk"):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pkg = root / directory
+                src = pkg / "src"
+                src.mkdir(parents=True)
+                manifest = pkg / "Cargo.toml"
+                manifest.write_text('[package]\nname = "sample"\nversion = "0.0.1"\n')
+                check_project.check_workspace_manifests(root, {"sample": {"manifest_path": manifest}})
+                (src / "main.rs").write_text("mod config;\nmod modal;\nfn main() {}\n")
+                (src / "config.rs").write_text("use crate::modal;\n")
+                (src / "modal.rs").write_text("pub fn show() {}\n")
+                check_project.check_rust_sources(root)
+                (src / "modal.rs").write_text("use crate::config;\n")
+                with self.assertRaisesRegex(AssertionError, "New cycle edges"):
+                    check_project.check_rust_sources(root)
+
     def test_only_the_frozen_webdav_path_may_retain_its_measured_edges(self):
         src = check_project.ROOT / "crates/iris-plugin-webdav/src"
         nodes, edges = check_project.extract_crate_module_edges(src)

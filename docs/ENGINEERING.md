@@ -6,7 +6,11 @@
 
 现有检出使用[开发手册](DEVELOPMENT.md#选取检查)中的 Python 与 Cargo。Rust 已有 [rustfmt](../rustfmt.toml)、[Clippy](../Cargo.toml) 与 [Iris 工程检查](../scripts/check-project.py)。文档与任务共用[登记表解析](../scripts/iris_tasks.py)。[工作流检查](AUTOMATION.md)与[作者模板](../scripts/iris-plugin.py)使用各自的验证环境。
 
-现有脚本同时检查 `apps/`、`tools/`、`sdk/`、`contracts/` 与 `plugins/bundled/` 中的 Rust 输入。新增包核对登记和依赖图，同时核对 CI 选测、缓存键及重建路径。随附 Rust 插件照常检查模块环，不能凭 `plugin.json` 跳过。仅旧 WebDAV 原路径保留 `config` 与 `modal` 现有环边上限。消除环时在同次变更中撤销对应例外，迁入 `plugins/bundled/` 时清零。以未登记的包、目录外的生产输入、全跳过的必需套件对照已登记包与实际通过的用例。过渡期仍以现有包图为准，新增路径的扫描不能证明目标依赖图已落地。
+现有脚本同时检查 `apps/`、`tools/`、`sdk/`、`contracts/` 与 `plugins/bundled/` 中的 Rust 输入。新增包核对登记和依赖图，同时核对 CI 选测、缓存键及重建路径。在各根目录及其任意层级子目录按 `src/lib.rs` 和 `src/main.rs` 发现模块环检查入口。随附 Rust 插件不能凭 `plugin.json`、同名包或嵌套目录跳过。自定义入口在采用前需补齐扫描和反例。仅旧 WebDAV 原路径保留 `config` 与 `modal` 现有环边上限。消除环时在同次变更中撤销对应例外，迁入 `plugins/bundled/` 时清零。以未登记的包、目录外的生产输入、全跳过的必需套件对照已登记包与实际通过的用例。过渡期仍以现有包图为准，新增路径的扫描不能证明目标依赖图已落地。
+
+播放宿主和运行时通过 `iris_base::rt` 登记线程。独立工具默认禁止直接开线程。首次确需并发时，提交有界并发、取消、退出回收和日志脱敏测试，经审查将 `tools/` 下的确切文件路径加入 `TOOL_THREAD_ENTRIES`。该文件只允许一处直接调用 `std::thread::scope`，其他调用和同目录文件仍受检。当前登记为空。文本检查无法证明线程实际行为，`iris-cli` 不引入 `iris-base`。
+
+作者脚本构建 Wasm 始终传 `--offline --locked`，关闭 rustup 自动安装。由 Cargo 选择有效的本地或工作区锁。缺锁、需改锁、缺缓存或工具链时直接失败。生成的作者工作流在只读作业中显式准备依赖。推送标签或未勾选 `publish_release` 只验证和上传候选。手动勾选发布时先检查选中的是规范 `v0.0.x` 标签，选分支或非法标签立即失败。独立写作业再核对标签、包名和摘要。
 
 [决定 0006](decisions/0006-scope-and-verification.md)保留主仓 Python 入口。下表按职责列出目标动作，维护者通过 [dev.py](DEVELOPMENT.md#m0-起的目标开发流程) 调度适用检查，独立作者使用 Rust 工具 `iris-cli`，经[入口分派](DEVELOPMENT.md#播放器与开发工具同机安装)也可用 `iris`。已实现的子命令以对应工具帮助为准。
 

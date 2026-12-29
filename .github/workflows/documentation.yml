@@ -21,9 +21,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Check local references and delivery records
         run: |
           python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
           python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.py
           python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_governance.py
           python3 -B scripts/check-project.py --python-unit-suite scripts/test_user_docs.py
+          python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_evidence.py
+      - name: Audit effective approvals against full history
+        run: python3 -B scripts/dev.py evidence audit

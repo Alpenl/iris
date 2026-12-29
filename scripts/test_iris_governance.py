@@ -80,24 +80,36 @@ class GovernanceTests(unittest.TestCase):
                 tasks.read_registers(self.features, changed, self.rows)
 
     def test_partial_and_independent_work_remains_possible(self):
-        self.assertEqual(set(self.records["M0-3e"]["requires"]), {"M0-1a", "M0-3c", "M0-3d"})
+        self.assertEqual(set(self.records["M0-3e"]["requires"]), {"M0-3c", "M0-3d"})
         self.assertNotIn("M4-2a", self.records["M4-2b"]["requires"])
         self.assertEqual(set(self.records["M5-2a"]["requires"]), self.desktop - {"M5-2a", "M5-2b", "M5-2c"})
-        self.assertEqual(len(self.desktop), 92)
-        self.assertEqual(len(tasks.INDEPENDENT), 26)
+        self.assertEqual(len(self.desktop), 91)
+        self.assertEqual(len(tasks.INDEPENDENT), 27)
+        self.assertEqual(sum(not key.startswith("M5-") for key in self.desktop), 77)
+        self.assertEqual(len(self.records["M5-2a"]["requires"]), 88)
+        self.assertNotIn("M2-2b", self.records["M2-2g"]["requires"])
+        self.assertNotIn("M2-2g", self.records["M2-2i"]["requires"])
+
+    def test_isolated_work_cannot_wait_for_legacy_release(self):
+        for group, gate in (("M0-3", "M0-1a"), ("M0-6", "M0-1d")):
+            edited = self.checklist.replace(f"| {group} | — |", f"| {group} | {gate} |")
+            with self.subTest(group=group), self.assertRaisesRegex(ValueError, "legacy install"):
+                tasks.read_registers(self.features, edited, self.rows)
 
     def test_delivery_and_retest_are_distinct(self):
         for source, target in (("M2-1a", "M2-1f"), ("M2-1b", "M2-1f"), ("M2-1f", "M3-2b"),
                                ("M2-2h", "M3-2a"), ("M2-2h", "M3-2b"), ("M2-1j", "M4-2a"),
                                ("M2-1c", "M4-1b"), ("M2-1d", "M4-1b"), ("M2-1e", "M4-1b"),
-                               ("M1-2a", "M1-2c"), ("M1-1d", "M2-2b"), ("M1-1e", "M5-1e")):
+                               ("M1-2a", "M1-2c"), ("M1-1d", "M2-2b"), ("M1-1e", "M5-1e"),
+                               ("M1-1b", "M1-1c"), ("M2-1a", "M2-1b"), ("M2-1j", "M4-2f"),
+                               ("M2-2i", "M3-1b"), ("M2-2i", "M3-1f"), ("M3-2d", "M3-2c")):
             with self.subTest(source=source, target=target):
                 self.assertIn(target, self.records[source]["affected_tasks"])
         self.assertNotIn("M1-1d", self.records["M2-2b"]["requires"])
         self.assertNotIn("M1-1d", self.records["M2-2b"]["blocked_by"])
         for key in ("M0-6d", "M0-6e", "M3-2f", "M3-2m"):
             self.assertNotIn("M1-1a", self.records[key]["affected_tasks"])
-        for k in ("M3-2m", "M3-2f", "M4-2f"):
+        for k in ("M0-6d", "M3-2m", "M3-2f", "M4-2f"):
             self.assertTrue(self.records[k]["independent"])
         self.assertIn("M0-6e", self.records["M3-2f"]["requires"])
         self.assertNotIn("M3-2f", self.records["M3-2c"]["requires"])
@@ -105,7 +117,10 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(self.records["M0-6f"]["scope"], "通用")
 
     def test_prerequisite_and_recheck_floors(self):
-        for row, missing in (("M0-6", "M0-1a"), ("M3-2d", "M0-1c"), ("M3-2f", "M0-6e"),
+        for row, missing in (("M0-2b", "M0-1a"), ("M1-2", "M0-2a"), ("M2-1e", "M2-1b"),
+                             ("M2-1d", "M2-1b"), ("M2-1j", "M2-1a"), ("M2-1j", "M2-1b"),
+                             ("M2-2g", "M2-2c"), ("M2-2i", "M2-2h"), ("M3-2m", "M0-6d"),
+                             ("M3-2d", "M0-1c"), ("M3-2f", "M0-6e"),
                              ("M3-2b", "M2-1f"), ("M4-1b", "M2-1e"), ("M4-2a", "M2-1j")):
             pattern = rf"(?m)^\| {row} \| (.+?) \| — \|$"
             def remove(match):
@@ -114,10 +129,20 @@ class GovernanceTests(unittest.TestCase):
             edited = re.sub(pattern, remove, self.checklist)
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "prerequisite"):
                 tasks.read_registers(self.features, edited, self.rows)
-        for replacement in ("M1-1d", "M7-9z", "M2-2b M2-2b", ""):
+        for replacement in ("M1-1d", "M7-9z", "M2-2b M2-2b", "M2-2b", ""):
             changed = self.checklist.replace("| M1-1d | M2-2b M2-2c |", "| M1-1d | " + replacement + " |")
             with self.assertRaisesRegex(ValueError, "recheck"):
                 tasks.read_registers(self.features, changed, self.rows)
+
+    def test_recheck_requires_reachability_not_a_direct_edge(self):
+        row = "| M4-2a | M4-2b M4-2e |"
+        via_feedback = self.checklist.replace(row, "| M4-2a | M4-2b |")
+        _, records = tasks.read_registers(self.features, via_feedback, self.rows)
+        self.assertIn("M4-2f", records["M2-1j"]["affected_tasks"])
+        for replacement in ("", "| M4-2a | M4-2e |"):
+            edited = self.checklist.replace(row + "\n", replacement + "\n" if replacement else "")
+            with self.subTest(row=replacement), self.assertRaisesRegex(ValueError, "recheck"):
+                tasks.read_registers(self.features, edited, self.rows)
 
     def test_actual_approved_receipts_and_impact(self):
         pages = [(ROOT / "docs" / (n + ".md")).read_text(encoding="utf-8")
@@ -231,7 +256,7 @@ class GovernanceTests(unittest.TestCase):
         results.write_text(self.rows, encoding="utf-8")
         commit()
         with self.assertRaisesRegex(ValueError, "lost historical receipt.*M0-4b"):
-            tasks.check_history(self.root, registered)
+            tasks.check_history(self.root, registered, full=True)
 
     def test_history_integrity_and_read_only_recovery(self):
         records = {k: r.copy() for k, r in self.records.items()}
@@ -258,6 +283,22 @@ class GovernanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             tasks.check_approvals(self.root, records)
 
+    def test_pptx_impact_and_scenario_follow_decision_and_fail_safe(self):
+        for decision in ("included", "deferred", "damaged"):
+            state = {"M0-6e": {"pptx": decision}}
+            def approved(*args):
+                if decision == "damaged":
+                    raise ValueError("bad evidence")
+                return state
+            with self.subTest(decision=decision), patch.object(tasks, "check_approvals", side_effect=approved):
+                row, = tasks.task_context(ROOT, "M3-2f", ("a"*40, False))["tasks"]
+                self.assertEqual("V06" in row["scenarios"], decision != "deferred")
+                self.assertEqual("M3-2h" in row["affected_tasks"], decision != "deferred")
+                if decision == "included":
+                    sdk, = tasks.task_context(ROOT, "M3-2h", ("a"*40, False))["tasks"]
+                    self.assertIn("M3-2f", sdk["blocked_by"])
+                    self.assertIn("M5-2c", row["affected_tasks"])
+
     def test_common_source_conditional_pptx_and_release_identity(self):
         a, b = "M0-1a", "M0-1b"
         with self.assertRaisesRegex(ValueError, "baseline"):
@@ -271,23 +312,41 @@ class GovernanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PPTX"):
             tasks.check_approvals(self.root, {probe: self.archive(probe, pptx=None)})
         keys = ("M5-1e", "M5-2a", "M5-2b", "M5-2c")
-        receipts = {k: self.archive(k) for k in keys}
+        receipts = self.candidate_chain({}, [])
         tasks.check_approvals(self.root, receipts)
         for k in keys:
             for fields in (dict(revision="e"*40), dict(artifact_sha256="d"*64),
                            dict(support_sha256="e"*64), dict(enabled=["M4-2e"]),
                            dict(coverage_sha256="b"*64), dict(enabled=["M5-1e"])):
                 with self.subTest(k=k, field=list(fields)), self.assertRaises(ValueError):
-                    tasks.check_approvals(self.root, receipts | {k: self.archive(k, **fields)})
+                    current = tasks.read_receipt(self.root, k, receipts[k]["evidence_links"][0])
+                    tasks.check_approvals(self.root, receipts | {k: self.archive(k, **(current | fields))})
+
+    def candidate_chain(self, prior, enabled):
+        final = {}
+        for key in tasks.CANDIDATE:
+            digest = tasks.coverage_digest(prior | final, enabled, key)
+            final[key] = self.archive(key, enabled=enabled, coverage_sha256=digest)
+        return final
+
+    def test_release_binds_resigned_results_including_the_previous_phase(self):
+        prior = {k: self.archive(k) for k in self.desktop - set(tasks.CANDIDATE)}
+        chain = prior | self.candidate_chain(prior, [])
+        tasks.check_approvals(self.root, chain)
+        for key in ("M5-1b", "M5-1j", "M5-1k", "M5-1e", "M5-2a", "M5-2b"):
+            row = chain[key]
+            record = tasks.read_receipt(self.root, key, row["evidence_links"][0])
+            changed = self.archive(key, **(record | {"review_id": "new-review"}))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "coverage"):
+                tasks.check_approvals(self.root, chain | {key: changed})
 
     def test_complete_desktop_candidate_with_and_without_pptx(self):
-        prior = {k: self.archive(k) for k in self.desktop if not k.startswith("M5-")}
+        prior = {k: self.archive(k) for k in self.desktop - set(tasks.CANDIDATE)}
         for decision, expected in (("deferred", []), ("included", ["M3-2f"])):
             prior["M0-6e"] = self.archive("M0-6e", pptx=decision)
             prior["M3-2f"] = self.archive("M3-2f")
             for enabled in ([], ["M3-2f"]):
-                digest = tasks.coverage_digest(prior, enabled)
-                final = {k: self.archive(k, enabled=enabled, coverage_sha256=digest) for k in tasks.CANDIDATE}
+                final = self.candidate_chain(prior, enabled)
                 with self.subTest(decision=decision, enabled=enabled):
                     if enabled == expected:
                         tasks.check_approvals(self.root, prior | final)
@@ -317,13 +376,27 @@ class GovernanceTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         tasks.check_approvals(self.root, submitted)
-        for key in ("M0-6d", "M3-2h"):
+        for key in ("M0-6d", "M3-2h", "M4-1b", "M3-2d"):
             checks = [dict(id=k, status="passed", matched=1, sha256="e"*64)
                       for k in ("local", "ci", "package")]
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "platform|Missing checks"):
                 tasks.check_approvals(self.root, {key: self.archive(key, checks=checks)})
         checks.append(dict(id="linux-wayland", status="passed", matched=1, sha256="e"*64))
         tasks.check_approvals(self.root, {"M0-6d": self.archive("M0-6d", checks=checks)})
+
+    def test_webview_investigation_is_evidence_only(self):
+        probe, feature = "M0-6d", "M3-2m"
+        prior = {k: self.archive(k) for k in (probe, feature)}
+        chain = prior | self.candidate_chain(prior, [feature])
+        tasks.check_approvals(self.root, chain)
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            tasks.check_approvals(self.root, chain | {probe: self.archive(probe, review_id="new")})
+        with self.assertRaisesRegex(ValueError, "WebView"):
+            tasks.check_approvals(self.root, prior | self.candidate_chain(prior, [probe]))
+        checks = [dict(id=k, status="passed", matched=1, sha256="a"*64)
+                  for k in ("local", "ci", *tasks.DESKTOP)]
+        with self.assertRaisesRegex(ValueError, "webview-resolution"):
+            tasks.check_approvals(self.root, {feature: self.archive(feature, checks=checks)})
 
     def test_frozen_inputs_and_published_files(self):
         key = "M3-2j"
@@ -332,10 +405,13 @@ class GovernanceTests(unittest.TestCase):
             with self.subTest(item=item), self.assertRaisesRegex(ValueError, "inputs"):
                 tasks.check_approvals(self.root, {key: self.archive(
                     key, inputs=dict.fromkeys(tasks.CHALLENGE_INPUTS - {item}, "f"*64))})
-        b, c = "M5-2b", "M5-2c"
-        before = self.archive(b)
-        tasks.check_approvals(self.root, {b: before, c: self.archive(c)})
+        c = "M5-2c"
+        chain = self.candidate_chain({}, [])
+        tasks.check_approvals(self.root, chain)
+        digest = tasks.coverage_digest(chain, [], c)
+        with self.assertRaisesRegex(ValueError, "missing prior"):
+            tasks.check_approvals(self.root, {c: self.archive(c)})
         for change in (dict(revision="c"*40), dict(artifact_sha256="a"*64), dict(packages={}),
                        dict(packages=dict.fromkeys(tasks.RELEASE_FILES, "e"*64) | {"linux-x64-appimage": "a"*64})):
             with self.subTest(fields=change), self.assertRaises(ValueError):
-                tasks.check_approvals(self.root, {b: before, c: self.archive(c, **change)})
+                tasks.check_approvals(self.root, chain | {c: self.archive(c, coverage_sha256=digest, **change)})

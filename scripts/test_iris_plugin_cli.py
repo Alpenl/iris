@@ -339,6 +339,64 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertIn("empty cache", reason)
         self.assertIn("--prepare", reason)
 
+    def test_external_wasm_build_always_uses_cargo_lock_and_offline_toolchain(self):
+        plugin = self.root / "member"
+        plugin.mkdir()
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["member"]\n')
+        (plugin / "Cargo.toml").write_text('[package]\nname = "sample"\nversion = "0.0.1"\n')
+        (plugin / "src").mkdir()
+        (plugin / "src/lib.rs").touch()
+        tree = ["cargo", "tree", "--offline", "--locked", "--manifest-path", plugin / "Cargo.toml"]
+        env = dict(os.environ, RUSTUP_AUTO_INSTALL="0")
+        self.assertNotEqual(subprocess.run(tree, cwd=REPO, capture_output=True, env=env).returncode, 0)
+        with patch.dict(os.environ, RUSTUP_AUTO_INSTALL="1"):
+            os.environ.pop("CARGO_TARGET_DIR", None)
+            failed = subprocess.CalledProcessError(101, "cargo")
+            with patch.object(iris_plugin.subprocess, "run", side_effect=failed) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    iris_plugin._build_or_find_wasm(plugin, release=True, no_build=False)
+            run.assert_called_once()
+            self.assertFalse((plugin / "Cargo.lock").exists())
+            self.assertIn("--locked", run.call_args.args[0])
+            self.assertIn("--offline", run.call_args.args[0])
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
+
+            (self.root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "sample"\nversion = "0.0.1"\n')
+            subprocess.run(tree, cwd=REPO, capture_output=True, check=True, env=env)
+
+            def build(cmd, *, cwd, check, env):
+                self.assertEqual(cwd, plugin)
+                self.assertTrue(check)
+                self.assertIn("--locked", cmd)
+                self.assertIn("--offline", cmd)
+                self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+                target = Path(cmd[cmd.index("--target-dir") + 1])
+                output = target / "wasm32-unknown-unknown/release/sample.wasm"
+                output.parent.mkdir(parents=True)
+                output.write_bytes(DUMMY_WASM)
+
+            with patch.object(iris_plugin.subprocess, "run", side_effect=build):
+                self.assertEqual(iris_plugin._build_or_find_wasm(plugin, release=True, no_build=False), DUMMY_WASM)
+
+    def test_author_publication_rejects_branch_before_checkout_and_keeps_tag_push_read_only(self):
+        workflow = iris_plugin._render_release_workflow("vendor.demo", wasm=False)
+        package, publish = workflow.split("\n  publish:\n")
+        manual = "github.event_name == 'workflow_dispatch' && inputs.publish_release"
+        self.assertIn(f"    if: {manual} && github.ref_type == 'tag'\n", publish)
+        guard = package.split("actions/checkout@", 1)[0]
+        self.assertIn(f"        if: {manual}\n", guard)
+        script = guard.split("        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("GITHUB_REF_TYPE", script)
+        self.assertIn("exit 1", script)
+        if bash := shutil.which("bash"):
+            for kind, ref, expected in (("branch", "main", 1), ("branch", "v0.0.1", 1),
+                                        ("tag", "v0.0.01", 1), ("tag", "v0.0.1", 0)):
+                with self.subTest(kind=kind, ref=ref):
+                    result = subprocess.run([bash, "-c", script], capture_output=True,
+                                            env=dict(os.environ, GITHUB_REF_TYPE=kind, GITHUB_REF_NAME=ref))
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_author_workflow_verifies_before_upload_and_separates_publishing(self):
         for template in iris_plugin.TEMPLATES:
             project = self.root / template

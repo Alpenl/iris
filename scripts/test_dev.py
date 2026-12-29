@@ -89,6 +89,8 @@ class Commands(unittest.TestCase):
         git("add", ".")
         git("commit", "-qm", "documentation")
         docs = preview("--base", "HEAD^")
+        self.assertIn("CI selection", docs)
+        self.assertIn("Local checks (offline)", docs)
         self.assertNotIn("cargo test", docs)
         self.assertIn("check-project.py", docs)
         (root / "scripts/test_sample.py").touch()
@@ -108,6 +110,8 @@ class Commands(unittest.TestCase):
             self.assertEqual(dev.main(["check"]), 13)
             self.assertEqual(run.call_count, 2)
             self.assertIn("scripts/check-project.py", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
 
     def test_no_cargo_on_space_preflight_failure_and_previews_are_read_only(self):
         self.space.side_effect = ValueError("low disk")

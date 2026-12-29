@@ -129,6 +129,7 @@ def _platform_checks(scope: list[str]) -> bool:
     selection = subprocess.run(
         cmd, cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8", errors="replace"
     )
+    print("CI selection (local commands follow)")
     print(selection.stdout, end="")
     flags = re.findall(r"^(docs_only|scripts_only|official_plugins_changed)=(true|false)$", selection.stdout, re.M)
     if len(flags) != 3 or len(dict(flags)) != 3 or sum(value == "true" for _, value in flags) > 1:
@@ -155,10 +156,12 @@ def check(base: str | None, dry_run: bool) -> int:
             ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--features", "iris/devtools",
              "--", "-D", "warnings"],
         ])
+    print("Local checks (offline)")
+    env = configure_mpv_env(dict(os.environ, CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0"))
     for command in commands:
         _show(command)
         if not dry_run:
-            subprocess.run(command, cwd=ROOT, env=configure_mpv_env(os.environ.copy()), check=True)
+            subprocess.run(command, cwd=ROOT, env=env, check=True)
     return 0
 
 
@@ -243,6 +246,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
     dev_disk.register(commands)
+    evidence = commands.add_parser("evidence", help="Audit history or prepare offline registration drafts")
+    operations = evidence.add_subparsers(dest="operation", required=True)
+    operations.add_parser("audit", help="Validate effective approvals against full Git history")
+    prepare = operations.add_parser("prepare", help="Generate proposed table changes and receipts outside Git")
+    prepare.add_argument("batch", type=Path)
+    prepare.add_argument("--out", type=Path, required=True)
     task = commands.add_parser("task", allow_abbrev=False, help="Read Iris Next task/feature context as JSON")
     task.add_argument("id", help="Task (M3-2c), feature (F40), or ready for unblocked work")
     modes = task.add_mutually_exclusive_group()
@@ -294,6 +303,9 @@ def main(argv=None) -> int:
     try:
         if args.action in ("disk", "clean"):
             return dev_disk.execute(args, ROOT)
+        if args.action == "evidence":
+            from iris_evidence import execute
+            return execute(ROOT, args, source_state(ROOT))
         if args.action == "task":
             from iris_tasks import print_task
             return print_task(ROOT, args, source_state(ROOT))

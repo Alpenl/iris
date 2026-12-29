@@ -35,7 +35,7 @@ python3 -B scripts/dev.py task M3-2c --base "$BASE_SHA" --verify "$SUMMARY_JSON"
 | `base`、`revision`、`dirty` | 分别为事先选定的完整基准提交号、实测候选提交号和布尔值 `false`。本机也须为该候选的干净检出。 |
 | `checks` | 非空数组。每项有唯一的 `id`、`status`、实际命中的整数 `matched` 和脱敏证据文件的小写十六进制 `sha256`。仅接受 `passed` 且命中大于零的记录。 |
 
-查询结果的 `required_checks` 由验收范围派生，不写入提交的摘要。最低包含 `local` 和 `ci`。旧端增加两端，桌面增加 Windows、macOS 和两种 Linux 会话，发行再加 `release`。包、联机各增加 `package`、`service`。M0-6d 还须命中 `required_any_platform` 中至少一个真实风险环境。M3-2h 同时要求包与全部桌面环境。分项详情按验收表的环境、版本和目标逐一展开。
+查询结果的 `required_checks` 由验收范围派生，不写入提交的摘要。最低包含 `local` 和 `ci`。旧端增加两端，桌面增加 Windows、macOS 和两种 Linux 会话，发行再加 `release`。包、联机各增加 `package`、`service`。M0-6d 还须命中 `required_any_platform` 中至少一个真实风险环境。M3-2d 增加 Windows，M3-2h 同时要求包与全部桌面环境，M4-1b 在联机之外增加全部桌面环境。M3-2m 的 `webview-resolution` 必须逐项对照早期限制，给出阻碍已解决或实测无阻碍的证据。分项详情按验收表的环境、版本和目标逐一展开。
 
 以下为通用任务的最小结构示意。尖括号表示待替换的真实记录，示意值不能通过验证。
 
@@ -55,12 +55,37 @@ python3 -B scripts/dev.py task M3-2c --base "$BASE_SHA" --verify "$SUMMARY_JSON"
 
 结果 `summary_valid` 仅表示摘要结构及所列范围通过检查。工具不访问摘要中的外部材料，不能证明哈希所指文件、实际命令、运行身份、权限和结果为真。前置未完成时可复核单项实验，签收仍被依赖表阻断。复核人对照[单次验收记录](ACCEPTANCE.md#单次验收记录模板)重算摘要并核实来源、每个平台、测试命中和人工结果。缺少必需证据、检查失败和不适用须分别保留，不拼接多次运行。
 
-正式回执另用下面两个入口。第一条在干净的 C 上检查公开字段、日期、异人标识、实物摘要和本地基准对象。第二条在干净的登记提交 D 上检查已归档回执、基准对象、C 的祖先关系及逐字差异。可连续登记同一 C 的多项结果。历史不完整时补齐后重试。两者仍需人工复核，不能代签。
+正式回执另用下面两个入口。第一条在干净的候选 C 或其纯登记后继上预检未通过的任务。检查公开字段、日期、异人标识、实物摘要格式、前置与同一候选的一致性。基准 B 必须等于 C 或是其祖先。缺前置时不能得到 `receipt_valid`。第二条在干净的登记提交 D 上检查已归档回执、基准对象、C 的祖先关系及逐字差异。可连续登记同一 C 的多项结果。历史不完整时补齐后重试。两者仍需人工复核，不能代签。
 
 ```sh
 python3 -B scripts/dev.py task M0-4a --base "$BASE_SHA" --verify-receipt "$PUBLIC_JSON"
 python3 -B scripts/dev.py task M0-4a --registration
 ```
+
+### 一次演练，逐项登记
+
+在干净完整检出上使用[登记工具](../scripts/iris_evidence.py)。普通开发、单项实验和未产生结论的测试不生成回执。合并采集的前提是同一运行、实物清单、独立复核人与复核批次，每个任务仍须有自己的成功摘要。下面以已复核的两个结果演示批次结构。文件路径相对批次文件，示意值不能作为结果。
+
+```json
+{
+  "artifact": "manifest.json",
+  "run_id": "<运行编号>",
+  "performed_by": "<执行人编号>",
+  "review_id": "<复核编号>",
+  "reviewed_by": "<独立复核人编号>",
+  "reviewed_on": "<YYYY-MM-DD>",
+  "results": [{"summary": "M0-4a.json"}, {"summary": "M0-4e.json"}]
+}
+```
+
+```sh
+python3 -B scripts/dev.py evidence prepare "$BATCH_JSON" --out "$NEW_DIR_OUTSIDE_REPO"
+python3 -B scripts/dev.py evidence audit
+```
+
+`summary` 指向本节上方的单项摘要，按需包含 `inputs` 或 `packages`。在相应的 `results` 条目另填 `baseline_sha256`、`pptx` 或 `enabled` 与 `support_sha256`。工具从清单文件计算实物摘要，按表填范围，计算覆盖摘要，核对同批次及已生效前置。不会自动填成功状态、命中数或审批人。任一不满足都不生成可登记批次。
+
+`prepare` 只向新建的仓外目录写入两份拟议表格及新增的 `docs/records` 文件。人工复核逐项差异和受控原件，确认基准未移动后，在单独的登记提交应用这些文件。M5 四个候选阶段依次单独登记。用 `--registration` 检查这次登记，`audit` 在干净完整历史上复核全部生效登记。两者均不提交、不发布。
 
 ## 签收与重开
 
@@ -70,20 +95,22 @@ python3 -B scripts/dev.py task M0-4a --registration
 - `checks` 的基本 ID 为 `local`、`ci`，另外按查询的 `required_checks` 填齐。单目标确实不适用时在原始记录注明理由、审批人、失效条件和替代路径。仍须实测该目标的能力探测、降级与恢复，以实际命中的通过用例计数。缺设备、跳过、未运行、作者失联不能代替。
 - `local` 与 `ci` 各记实际运行的检查。人工和实机项目可由 CI 核对清单、输入和反例，不能把清单检查算作实机操作。每份 `artifact_sha256` 指向受控实物清单原始字节的 SHA-256。清单逐项关联文件及摘要、系统和 CPU 架构、安装形式、会话、场景、执行环境与原始证据引用。macOS 两架构和 Linux 两会话分列。包按来源、版本与宿主展开。服务按实际收发、撤销与到期展开。
 - M0-1a/b/d 另含同一 `baseline_sha256`，指向旧版源码、实物与重放环境清单。M0-6e 另含负责人确认的 `pptx`，只能为 `included` 或 `deferred`。纳入时 M3-2h 要求 M3-2f 通过。改变决定须保留依据、重开并重新核对交付。M3-2j 另含 `inputs`，键为 `host`、`sdk`、`webdav`、`author_tools`、`public_reference`，值均为 SHA-256。
-- M5-1e 及 M5-2a/b/c 共用同一组候选字段。四份回执分别记录实测和复核，候选身份必须一致。M5-1e 可提前演练，正式回执必须覆盖所有 M0–M4 桌面结果和实际启用的独立项。M5-2a 仍汇合全部前 89 项桌面工作。未交付、未开放的独立项保留待验，检查关闭边界，不得据签收记录自动打开功能。
+- M5-1e 及 M5-2a/b/c 共用同一组候选字段。四份回执分别记录实测和复核，候选身份必须一致。M5-1e 可提前演练，正式回执必须覆盖所有 M0–M4 桌面结果和实际启用的独立项。M5-2a 汇合前 88 项桌面工作。每一步按所需前置单独计算覆盖摘要。未交付、未开放的独立项保留待验，检查关闭边界，不得据签收记录自动打开功能。
 
 | 候选字段 | 核对方法 |
 | --- | --- |
 | `revision` 和 `artifact_sha256` | 实测修订和同一份候选实物清单。新字节、变更范围或无法判断影响时重验，不要求早期任务都来自这个修订。 |
 | `packages` | 七个 SHA-256，键为 `windows-x64-installer`、`windows-x64-zip`、`macos-arm64-dmg`、`macos-arm64-zip`、`macos-x64-dmg`、`macos-x64-zip`、`linux-x64-appimage`。公开入口重取后比较。 |
 | `support_sha256` | 支持清单快照原始字节摘要。包含真实官方包、社区包的版本、来源和文件摘要，另列发现快照及实际开放状态。 |
-| `enabled` | 按编号字典序排列的独立任务数组，无重复，未启用时写 `[]`。须已通过并包含所需独立前置。对照真实交付和后端开关，核对 PPTX 决定与附件开关。 |
-| `coverage_sha256` | 对 M0–M4 桌面及 `enabled` 各项的「任务号 → 首链相对路径」对象按键排序、无空格或换行的 UTF-8 JSON 求 SHA-256。用 [coverage_digest](../scripts/iris_tasks.py) 复算。重开、换回执或改变启用项会使旧结果失效。 |
+| `enabled` | 按编号字典序排列的独立任务数组，无重复，未启用时写 `[]`。须已通过并包含所需独立前置。M0-6d 是调查证据，不可列为开关，启用 M3-2m 时自动计入调查。对照真实交付和后端开关，核对 PPTX 决定与附件开关。 |
+| `coverage_sha256` | M5-1e 取 M0–M4 桌面 77 项。M5-2a 另取此前 88 项桌面结果，含 M5-1 全部 11 项。M5-2b 在这 88 项上加入 2a，2c 再加入 2b。每阶段均加 `enabled` 与所需调查，排除自身。对「任务号 → 首链相对路径」对象按键排序、无空格或换行的 UTF-8 JSON 求 SHA-256。用 [coverage_digest](../scripts/iris_tasks.py) 复算。重开、换回执或改变启用项会使旧结果失效。 |
 
 
 - 签收回填产生后继提交 D。核实 C 是 D 的祖先，逐行复核 `git diff C D`。只有同号勾选、结果和对应回执变化且构建、发布及验收输入均未改变时，才可沿用 C 的结论。D 不能冒充 C。提交号、版本或代码参与重建时，新文件按实际提交重新取证。登记与发行资格分开核对。
 - 发生反证先运行 `python3 -B scripts/dev.py task M2-1f` 等同号查询。`requires` 表示签收前置，`recheck_targets` 列出额外的直接复验对象。`affected_tasks` 合并两者的传递影响和候选复核，`affected_scenarios` 给出后继涉及的场景，再合并本项 `scenarios` 与实际依赖者。重开前置时在同一提交撤掉已完成后继的勾选，保留失败或待验状态与旧链接，记录原因、复验责任和恢复条件。复核有效性后按依赖序重新签收。依赖图无法表达的共享数据、实际开放项和跨仓消费者由人补查。
-- 已归档回执损坏、丢失或与候选不符时，普通查询继续返回任务关系，`evidence` 为 `invalid`，就绪列表为空。预检、登记核对、签收和交付停止。历史回执仍核对同号路径、Git 跟踪与字节。浅检出只能核对可见历史，正式登记和交付须从完整历史复核。按[事故恢复](RECOVERY.md)保留原始线索。任务图本身解析失败时先对照有效历史恢复结构。
+- 已归档回执损坏、丢失或与候选不符时，普通查询继续返回任务关系，`evidence` 为 `invalid`，就绪列表为空。预检、登记核对、签收和交付停止。历史回执仍核对同号路径、Git 跟踪与字节。普通查询只核对当前引用、字节和跟踪状态，`history` 标记 `local`、`shallow` 或 `unavailable`，`history_audited` 为假。正式登记和交付须在完整历史上通过 `evidence audit`。按[事故恢复](RECOVERY.md)保留原始线索。任务图本身解析失败时先对照有效历史恢复结构。
+- 历史专检沿可达历史按拓扑顺序核对通过行的首链，包括合入前的分支登记，按生效时的提交重放 C 到登记提交的差异。整合时保留候选和纯登记提交的祖先关系，压缩或改写历史导致不可验证时先重新取证。后续普通改动不要求重做旧登记。曾经通过后重开的链接仍须保留，不可再次用作首链。误加且从未签收的孤立文件应撤销。
+- 原件丢失先从受控归档和 Git 按摘要恢复。确实无法恢复时先独立审批撤回，重开本项与受影响结论，在本项历史位置用 `[事故](records/任务号/摘要.json)` 链接按同一目录和字节规则保存的事故 JSON。只含 `schema`（整数 1）、`task`、旧摘要 `lost_sha256`、`incident_id`、`review_id`、`reported_by`、`reviewed_by` 和 `reviewed_on`。编号与日期规则同回执，报告与复核须异人。旧摘要必须曾生效且已缺失，事故记录不能代替通过回执，后续须保留并重新实测。
 - [最低覆盖清单](../scripts/fixtures/iris-next-acceptance.json)独立约束范围、首次与复验、关键前置和场景。不能从当前表自动刷新。脚本只验证结构、回执字节、引用与必要关系。真实身份、授权、归档可取性、运行顺序、例外合理性、C 到 D 的语义影响及整合树仍由复核人检查。
 
 ## 仓库 Skills
@@ -105,6 +132,6 @@ python3 -B scripts/dev.py task M0-4a --registration
 
 ## M0 目标与演练
 
-主仓保留 Python 标准库入口 `python3 -B scripts/dev.py`。现有 doctor、task、check、test 逐步完善，evidence 和 handoff 是目标能力。先复用查询、选测、证据与交接记录，工具落地前按上述步骤执行。外部作者使用独立 Rust CLI。四个 Skill 只路由到同一套工具，未形成重复流程前不增加入口。
+主仓保留 Python 标准库入口 `python3 -B scripts/dev.py`。现有 doctor、task、check、test 和 evidence 共用同一入口，handoff 是目标能力。先复用查询、选测、证据与交接记录，工具落地前按上述步骤执行。外部作者使用独立 Rust CLI。四个 Skill 只路由到同一套工具，未形成重复流程前不增加入口。
 
 可共用一次演练的夹具、受控记录与失败现场。[M0-4e](ACCEPTANCE.md#m0-4e) 验证缺工具、零命中、空报告、基准或候选变化和缺平台。[M0-4f](ACCEPTANCE.md#m0-4f) 比较新克隆中有无 Agent 的执行结果。[M0-4g](ACCEPTANCE.md#m0-4g) 让无先前对话的会话接管中断长测，复核已有补丁、集成冲突、自批与替换金样。远端认领和合并权限仍由 M0-5 独立验收。 [M0-4i](ACCEPTANCE.md#m0-4i) 用同一现场模拟回填、回执失效和重开。每项独立复核。

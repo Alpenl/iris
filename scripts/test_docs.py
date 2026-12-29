@@ -150,6 +150,7 @@ class DocumentationTests(unittest.TestCase):
         cls.registers = tuple(cls.pages[f"docs/{key}.md"] for key in ("FEATURES", "TASKS", "ACCEPTANCE"))
         # Simulations must still work after the real project starts signing off rows.
         features, tasks, acceptance = cls.registers
+        cls.task_keys = set(re.findall(r'<a id="[^"]+"></a>\*\*(' + TASK + r")\*\*", tasks))
         cls.blank = (features, tasks.replace("- [x] <a ", "- [ ] <a "), re.sub(
             r'(?m)^(\| <a id="m.*\|) [^|]* \|$', r"\1 待验 |", acceptance))
 
@@ -188,7 +189,9 @@ class DocumentationTests(unittest.TestCase):
             if workflow != "release-policy":
                 self.assertRegex(triggers, r"  push:\n    branches: \[.*codex/iris-next.*\]")
             if workflow == "documentation":
-                for suite in ("test_docs", "test_iris_tasks", "test_iris_governance", "test_user_docs"):
+                self.assertRegex(text, r"(?m)^ +fetch-depth: 0$")
+                self.assertIn("run: python3 -B scripts/dev.py evidence audit", text)
+                for suite in ("test_docs", "test_iris_tasks", "test_iris_governance", "test_iris_evidence", "test_user_docs"):
                     self.assertIn(f"--python-unit-suite scripts/{suite}.py", text)
 
     def test_registers(self):
@@ -197,7 +200,7 @@ class DocumentationTests(unittest.TestCase):
     def test_architecture_scenarios(self):
         page = self.pages["docs/ARCHITECTURE-ACCEPTANCE.md"]
         tasks = self.registers[1]
-        keys = set(re.findall(r'<a id="[^"]+"></a>\*\*(' + TASK + r")\*\*", tasks))
+        keys = self.task_keys
         _, independent = dependency_graph(tasks, keys)
         desktop = keys - independent
         check_scenarios(page, desktop)
@@ -260,6 +263,9 @@ class DocumentationTests(unittest.TestCase):
     def test_dependency_errors(self):
         features, tasks, rows = self.blank
         for before, after, error in [
+            ("| M0-3 | — |", "| M0-3 | M0-1a |", "waits for legacy install"),
+            ("| M0-6 | — |", "| M0-6 | M0-2b |", "waits for legacy install"),
+            ("| M1-1 | M0-3a", "| M1-1 | M0-1d M0-3a", "waits for legacy install"),
             ("| M1-1 | M0-3a", "| M1-1 | M9-9z", "unknown dependency"),
             ("| M1-1 | M0-3a", "| M1-1 | M1-1a", "cycle"),
             ("| M1-1 | M0-3a", "| M1-1 | M1-2b", "cycle"),
@@ -277,15 +283,35 @@ class DocumentationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmet prerequisites"):
             check_registers(*self.with_evidence({"M1-1a"}))
 
+    def test_native_work_without_legacy_artifacts(self):
+        keys = self.task_keys
+        early = {k for k in keys if k.startswith(("M0-3", "M0-6", "M1-1"))} - {"M0-6d"}
+        check_registers(*self.with_evidence(early | {"M0-2c"}))
+        for task in ("M0-1b", "M0-1d", "M0-2a", "M0-2b", "M1-2a"):
+            with self.subTest(task=task), self.assertRaisesRegex(ValueError, "unmet prerequisites"):
+                check_registers(*self.with_evidence(early | {task}))
+
+    def test_actual_consumers_must_run_before_signoff(self):
+        keys = self.task_keys
+        base = {k for k in keys if k.startswith(("M0-", "M1-"))}
+        data = {k for k in keys if k.startswith("M2-1")}
+        check_registers(*self.with_evidence(base | (data - {"M2-1a", "M2-1f", "M2-1j"})))
+        for missing, added in (({"M2-1a", "M2-1f"}, set()), (set(), {"M2-2g"}), (set(), {"M2-2i"})):
+            with self.subTest(missing=missing, added=added), self.assertRaisesRegex(ValueError, "unmet prerequisites"):
+                check_registers(*self.with_evidence(base | (data - missing) | added))
+
     def test_launch_scope_and_feature_rollup(self):
         features, tasks, rows = self.blank
-        keys = set(re.findall(r'<a id="[^"]+"></a>\*\*(' + TASK + r")\*\*", tasks))
+        keys = self.task_keys
         graph, independent = dependency_graph(tasks, keys)
-        self.assertTrue({"M0-5f", "M2-1i", "M3-2i", "M3-3e", "M4-1d", "M4-2c"} <= independent)
+        self.assertTrue({"M0-5f", "M0-6d", "M2-1i", "M3-2i", "M3-3e", "M4-1d", "M4-2c"} <= independent)
         self.assertTrue({"M0-1c", "M0-3e", "M0-6e", "M3-2h", "M4-2b", "M5-1e"} <= graph["M5-2a"])
         self.assertNotIn("M0-1c", graph["M0-3c"])
         desktop = keys - independent
         pending = check_registers(*self.with_evidence(desktop))
+        with self.assertRaisesRegex(ValueError, "unmet prerequisites"):
+            check_registers(*self.with_evidence(desktop | {"M3-2m"}))
+        check_registers(*self.with_evidence(desktop | {"M0-6d", "M3-2m"}))
         self.assertEqual(pending["F42"], {"M4-1b", "M4-1c", "M4-1d", "M4-1e"})
         self.assertEqual(pending["F43"], {"M4-2c", "M4-2d", "M4-2e", "M4-2f"})
         self.assertEqual({f for f, missing in pending.items() if missing}, {"F28", "F42", "F43"})
