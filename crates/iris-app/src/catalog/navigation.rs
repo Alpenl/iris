@@ -663,10 +663,6 @@ impl CatalogController {
         at
     }
 
-    pub fn move_queue_slot(&mut self, from: usize, to: usize) -> bool {
-        self.queue.move_slot(from, to)
-    }
-
     pub(crate) fn invalidate_playlist_rows(&mut self) {
         self.queue.invalidate_rows();
     }

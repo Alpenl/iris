@@ -6,7 +6,7 @@ use std::path::Path;
 
 use iris_api::v2::ErrorCode;
 use iris_core::bookmarks::LocationStore;
-use iris_core::catalog::{PlayQueue, QueueItem};
+use iris_core::catalog::{PlayQueue, QueueItem, QueueOrder};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::portable_import::{
@@ -292,6 +292,22 @@ impl CatalogController {
         self.reset_queue_context();
         self.schedule_queue_rows(0, count);
         Ok(count)
+    }
+
+    /// A move within a shuffle round changes row identities but leaves the
+    /// saved base order and playback mode intact. Only carry a successful
+    /// sync forward when it covers the exact state before this move.
+    pub fn move_queue_slot(&mut self, from: usize, to: usize) -> bool {
+        let previous = self.queue.revision();
+        if !self.queue.move_slot(from, to) {
+            return false;
+        }
+        if self.queue.order() == QueueOrder::Shuffle
+            && self.jobs.flush.queue_sync == Some(Ok(previous))
+        {
+            self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
+        }
+        true
     }
 
     /// Keep unsaved edits visible until a successful save or a return to the saved queue.

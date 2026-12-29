@@ -9,6 +9,57 @@ use super::CatalogRig;
 use crate::catalog::BookmarkAction;
 use crate::plugins::PlayerProgress;
 
+#[test]
+fn shuffle_moves_keep_pending_saves_and_never_persist_the_round_order() {
+    use iris_core::catalog::{QueueItem, QueueOrder};
+    use iris_core::library::Kind;
+    use iris_core::store::QueueStore;
+
+    let (_dir, data, _, mut app) = CatalogRig::new_app_model("shuffle-move-sync");
+    let path = data.join("queue.json");
+    let row = |n| {
+        QueueItem::new(
+            MediaUri::Local(data.join(format!("{n}.mp4"))),
+            format!("Item {n}"),
+            Kind::Video,
+        )
+    };
+    let catalog = &mut app.catalog;
+    catalog.insert_queue_items(vec![row(0), row(1)], None, false);
+    catalog.set_queue_order(QueueOrder::Shuffle);
+    let lock = path.with_extension("lock");
+    std::fs::create_dir(&lock).unwrap();
+    let io = iris_core::store::QueueStoreError::Io;
+    assert_eq!(catalog.save_queue(), Err(io));
+    assert!(catalog.move_queue_slot(0, 1));
+    assert_eq!(catalog.queue_save_error(), Some(io));
+    std::fs::remove_dir(lock).unwrap();
+    assert!(catalog.save_queue().unwrap());
+    let original = std::fs::read(&path).unwrap();
+    let revision = catalog.queue().revision();
+    assert!(catalog.move_queue_slot(1, 0));
+    assert_ne!(catalog.queue().revision(), revision);
+    assert!(!catalog.save_queue().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    catalog.insert_queue_items(vec![row(2)], None, false);
+    assert!(catalog.move_queue_slot(1, 0));
+    assert!(catalog.save_queue().unwrap());
+    let persisted = QueueStore::load_from(&path);
+    assert_eq!(persisted.order(), QueueOrder::Shuffle);
+    assert_eq!(persisted.items(), [row(0), row(1), row(2)]);
+
+    catalog.set_queue_order(QueueOrder::Sequential);
+    assert!(catalog.save_queue().unwrap());
+    assert!(catalog.move_queue_slot(1, 0));
+    assert!(catalog.save_queue().unwrap());
+    assert_eq!(
+        QueueStore::load_from(&path).items(),
+        [row(1), row(0), row(2)]
+    );
+    app.shutdown_plugins();
+}
+
 fn hex_ascii(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }

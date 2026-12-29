@@ -421,8 +421,8 @@ pub fn build_shuffle_round(
     plan
 }
 
-/// A committed permutation. Build the inverse only on the first reverse
-/// lookup in a round. Every edit releases it before exposing the vector.
+/// A committed permutation. The inverse is built on first lookup. Slot moves
+/// update the affected range, while unrestricted edits discard the inverse.
 #[derive(Clone, Debug, Default)]
 pub struct ShuffleOrder {
     indices: Vec<usize>,
@@ -453,6 +453,21 @@ impl ShuffleOrder {
             slots
         });
         Some(slots[index])
+    }
+
+    fn move_slot(&mut self, from: usize, to: usize) {
+        let start = from.min(to);
+        let moved = &mut self.indices[start..=from.max(to)];
+        if from < to {
+            moved.rotate_left(1);
+        } else {
+            moved.rotate_right(1);
+        }
+        if let Some(slots) = self.slots.get_mut() {
+            for (offset, &index) in moved.iter().enumerate() {
+                slots[index] = start + offset;
+            }
+        }
     }
 
     fn edit(&mut self) -> &mut Vec<usize> {
@@ -1000,8 +1015,7 @@ impl PlayQueue {
             return false;
         }
         self.invalidate_rows();
-        let index = self.shuffle_plan.edit().remove(from);
-        self.shuffle_plan.edit().insert(to, index);
+        self.shuffle_plan.move_slot(from, to);
         self.removed_shuffle.shift_for_move(from, to);
         true
     }
@@ -1896,6 +1910,38 @@ mod tests {
                 assert!(q.select_prepared(&audio_item(55).uri));
                 assert!(expected.select_prepared(&audio_item(55).uri));
                 assert_eq!(q, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn shuffle_moves_preserve_inverse_and_base_order_for_every_pair_of_slots() {
+        let mut q = PlayQueue::new();
+        q.extend((0..10).map(audio_item));
+        q.set_order_with_seed(QueueOrder::Shuffle, 17);
+        let base = q.items().to_vec();
+        let mut order = q.shuffle_order().unwrap().to_vec();
+        for warm in [false, true] {
+            for from in 0..=q.len() {
+                for to in 0..=q.len() {
+                    if !warm {
+                        q.shuffle_plan.slots.take();
+                    }
+                    let previous = q.revision();
+                    let valid = from < q.len() && to < q.len() && from != to;
+                    assert_eq!(q.move_slot(from, to), valid);
+                    assert_eq!(q.revision() != previous, valid);
+                    assert_eq!(q.shuffle_plan.slots.get().is_some(), warm);
+                    if valid {
+                        let row = order.remove(from);
+                        order.insert(to, row);
+                    }
+                    assert_eq!(q.items(), base);
+                    assert_eq!(q.shuffle_order().unwrap(), order);
+                    for (slot, &index) in order.iter().enumerate() {
+                        assert_eq!(q.slot_of(index), Some(slot));
+                    }
+                }
             }
         }
     }
