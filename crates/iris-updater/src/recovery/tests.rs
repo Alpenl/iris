@@ -373,6 +373,12 @@ impl Launcher for Lab {
         if self.crash {
             std::process::exit(restarts::INTERRUPTED);
         }
+        if self.failure == Some(Failure::BadProfile) {
+            // The candidate still passes its own probe, but the protected
+            // source is no longer readable as the recorded generation.
+            assert_eq!(pair, self.upgraded());
+            fs::write(self.root.join("d7/format"), b"unknown")?;
+        }
         Ok(Health {
             main_window: self.failure != Some(Failure::Unhealthy),
             data_read_write: content == expected,

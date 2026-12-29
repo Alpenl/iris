@@ -136,36 +136,40 @@ impl Journal {
         }
     }
 
-    fn locked(root: &Path, target: Target) -> Result<Self> {
-        checked_root(root)?;
-        Ok(Self::new(
-            root,
-            target,
-            fs_util::lock_file(&root.join(LOCK))?,
-        ))
-    }
-
     pub fn create(root: &Path, target: Target, active: Pair) -> Result<Self> {
-        let mut journal = Self::locked(root, target)?;
+        checked_root(root)?;
+        FileStamp::verify(&root.join(SELECTOR), None)?;
+        let mut journal = Self::new(root, target, fs_util::lock_file(&root.join(LOCK))?);
         journal.highest.0 = active.program.sequence;
         journal.publish(State::initial(active))?;
         Ok(journal)
     }
 
     pub fn open(root: &Path, target: Target) -> Result<Self> {
-        Self::locked(root, target)?.load()
+        Self::existing(root, target, false)
     }
 
     /// Never create a control directory, lock or selector on a diagnostic read.
     /// Do not return the journal itself: only the writer can publish changes.
     pub(super) fn inspect(root: &Path, target: Target) -> Result<State> {
+        Self::existing(root, target, true)?.state()
+    }
+
+    // A previous owner may still hold the original lock. Creating another
+    // lock after a partial restore would give two owners different leases.
+    fn existing(root: &Path, target: Target, shared: bool) -> Result<Self> {
         checked_root(root)?;
         let lock = fs_util::open_regular_file(&root.join(LOCK))?.ok_or(Failure::InvalidRecord)?;
-        lock.try_lock_shared().map_err(|e| match e {
+        let acquired = if shared {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        };
+        acquired.map_err(|e| match e {
             fs::TryLockError::WouldBlock => Failure::NotReady,
             fs::TryLockError::Error(error) => Failure::from(error),
         })?;
-        Self::new(root, target, lock).load()?.state()
+        Self::new(root, target, lock).load()
     }
 
     fn load(mut self) -> Result<Self> {

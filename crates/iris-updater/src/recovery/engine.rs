@@ -391,6 +391,11 @@ impl State {
         if !(health.main_window && health.data_read_write && health.native_backend) {
             return Err(Failure::Unhealthy);
         }
+        // A healthy candidate cannot vouch for the rollback pair after a
+        // migration and trial. Never reopen a withdrawn program for repair.
+        if source == Source::Current {
+            self.active.validate(host)?;
+        }
         candidate.validate(host)?;
         // A platform or tree check may take long enough for either grant
         // to change. Consult both live authorities immediately before commit.

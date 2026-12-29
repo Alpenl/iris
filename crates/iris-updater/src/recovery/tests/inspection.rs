@@ -21,9 +21,17 @@ fn inspection_never_initializes_a_missing_control_or_recreates_its_lock() {
     let root = lab.control();
     assert!(inspect(&root.join("missing")).is_err());
     assert_eq!(inspect(&root), Err(Failure::InvalidRecord));
+    assert!(matches!(
+        Coordinator::open(&root, target(), Mode::Offline),
+        Err(Failure::InvalidRecord)
+    ));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     let writer = lab.initialize();
     assert_eq!(inspect(&root), Err(Failure::NotReady));
+    assert!(matches!(
+        Coordinator::open(&root, target(), Mode::Offline),
+        Err(Failure::NotReady)
+    ));
     drop(writer);
     let lock = root.join("update-pair.lock");
     let record = root.join("update-pair.json");
@@ -34,6 +42,11 @@ fn inspection_never_initializes_a_missing_control_or_recreates_its_lock() {
     assert_eq!(FileStamp::read(&lock).unwrap(), original_lock);
     fs::remove_file(&lock).unwrap();
     assert_eq!(inspect(&root), Err(Failure::InvalidRecord));
+    assert!(matches!(
+        Coordinator::open(&root, target(), Mode::Offline),
+        Err(Failure::InvalidRecord)
+    ));
+    assert!(Coordinator::initialize(&root, target(), Mode::Offline, lab.old(), &mut lab).is_err());
     assert!(!lock.exists());
     assert_eq!(FileStamp::read(&record).unwrap(), before);
 }

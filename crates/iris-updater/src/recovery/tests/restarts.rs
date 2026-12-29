@@ -97,11 +97,14 @@ fn write_until_interruption(root: &Path, role: &str) -> ! {
     lab.crash = role == "trial";
     if role == "failed-trial" {
         lab.failure = Some(Failure::Unhealthy);
+    } else if role == "damaged-source" {
+        lab.failure = Some(Failure::BadProfile);
     }
     let installed = c.install(stage, READY, &mut lab);
     match role {
         "committed" => assert_eq!(installed.unwrap().program.sequence, 8),
         "failed-trial" => assert_eq!(installed, Err(Failure::Unhealthy)),
+        "damaged-source" => assert_eq!(installed, Err(Failure::BadProfile)),
         _ => panic!("unexpected return from {role}"),
     }
     // Deliberately bypass Drop while both the control lock and the selector
@@ -113,13 +116,25 @@ fn reopen(lab: &Lab) -> Coordinator {
     Coordinator::open(&lab.control(), target(), Mode::Offline).unwrap()
 }
 
-fn edit_then_exit(root: &Path) -> ! {
+fn edit_then_exit(root: &Path, after_interruption: bool) -> ! {
     let mut lab = Lab::existing(root);
     let mut c = reopen(&lab);
+    assert_eq!(
+        c.journal.state().unwrap().pending.is_some(),
+        after_interruption
+    );
     let Startup::Active(pair) = c.resume(&mut lab).unwrap() else {
         panic!("no active pair")
     };
-    assert_eq!(pair, lab.upgraded());
+    assert_eq!(
+        pair,
+        if after_interruption {
+            lab.old()
+        } else {
+            lab.upgraded()
+        }
+    );
+    assert_eq!(c.journal.baseline().unwrap(), pair);
     let data = root.join(format!("d{}", pair.data.generation));
     fs::write(data.join("work"), EDITED).unwrap();
     fs::write(data.join("new-work"), NEW).unwrap();
@@ -127,13 +142,17 @@ fn edit_then_exit(root: &Path) -> ! {
     process::exit(INTERRUPTED)
 }
 
-fn check_edits(root: &Path) {
-    assert_eq!(fs::read(root.join("d9/work")).unwrap(), EDITED);
-    assert_eq!(fs::read(root.join("d9/new-work")).unwrap(), NEW);
+fn check_work(data: &Path) {
+    assert_eq!(fs::read(data.join("work")).unwrap(), EDITED);
+    assert_eq!(fs::read(data.join("new-work")).unwrap(), NEW);
     assert_eq!(
-        fs::read(root.join("d9/attachment")).unwrap(),
+        fs::read(data.join("attachment")).unwrap(),
         [0, 0xff, 0x17, 0x44]
     );
+}
+
+fn check_edits(root: &Path) {
+    check_work(&root.join("d9"));
     assert_eq!(fs::read(root.join("d7/work")).unwrap(), b"existing work");
     assert_eq!(fs::read(root.join("d7/media")).unwrap(), b"original");
     for excluded in ["media", "cache", "model", "grants"] {
@@ -295,10 +314,10 @@ fn worker(role: &str) -> ! {
     assert!(name.to_string_lossy().starts_with(PREFIX));
     assert_eq!(name, std::env::var_os("IRIS_RECOVERY_TEST_DIR").unwrap());
     match role {
-        "no-space" | "prepared" | "trial" | "failed-trial" | "committed" => {
+        "no-space" | "prepared" | "trial" | "failed-trial" | "damaged-source" | "committed" => {
             write_until_interruption(&root, role)
         }
-        "edit" => edit_then_exit(&root),
+        "edit" | "edit-on-recovery" => edit_then_exit(&root, role == "edit-on-recovery"),
         "recover" => recover(&root),
         "unconfirmed" | "bad-source" | "repair-trial" | "repair" => repair(&root, role),
         _ => panic!("unknown recovery worker"),
@@ -362,6 +381,60 @@ fn cross_process_recovery() {
             assert_eq!(fs::read(root.join("p8/program")).unwrap(), FULL);
             assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
         }
+    }
+}
+
+#[test]
+fn a_healthy_trial_does_not_commit_over_a_damaged_source() {
+    let temp = sandbox();
+    let root = temp.path();
+    run(root, "damaged-source", INTERRUPTED);
+    let control = root.canonicalize().unwrap().join("control");
+    let state = inspection::inspect(&control).unwrap();
+    assert_eq!((state.sequence, state.data_format), (4, 1));
+    assert_eq!(state.phase, status::Phase::Trial(8));
+    run(root, "recover", BAD_DATA);
+    assert_eq!(inspection::inspect(&control).unwrap(), state);
+    assert_eq!(fs::read(root.join("d7/format")).unwrap(), b"unknown");
+    assert_eq!(fs::read(root.join("d7/work")).unwrap(), b"existing work");
+    assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
+}
+
+#[test]
+fn first_write_after_interruption_belongs_only_to_the_recovered_pair() {
+    for writer in ["prepared", "trial", "failed-trial"] {
+        let temp = sandbox();
+        let root = temp.path();
+        run(root, writer, INTERRUPTED);
+        // The first real resume both retires the pending selector and edits
+        // the selected work. Crash again without a graceful shutdown.
+        run(root, "edit-on-recovery", INTERRUPTED);
+        let control = root.canonicalize().unwrap().join("control");
+        let selector = control.join("update-pair.json");
+        let selected = fs::read(&selector).unwrap();
+        let check = || {
+            check_work(&root.join("d7"));
+            assert_eq!(fs::read(root.join("d7/media")).unwrap(), b"original");
+            assert_eq!(fs::read(root.join("d9/work")).unwrap(), b"existing work");
+            assert!(!root.join("d9/new-work").try_exists().unwrap());
+            assert!(!root.join("d9/attachment").try_exists().unwrap());
+            assert_eq!(fs::read(&selector).unwrap(), selected);
+        };
+        check();
+        let lock = control.join("update-pair.lock");
+        let saved = root.join("saved-lock");
+        fs::rename(&lock, &saved).unwrap();
+        assert_eq!(inspection::inspect(&control), Err(Failure::InvalidRecord));
+        run(root, "recover", INVALID_RECORD);
+        assert!(!lock.try_exists().unwrap());
+        check();
+        fs::rename(saved, lock).unwrap();
+        run(root, "recover", UNCHANGED);
+        check();
+        // Even a complete trial copy now predates the user's edits.
+        fs::write(root.join("d7/format"), b"unknown").unwrap();
+        run(root, "recover", BAD_DATA);
+        check();
     }
 }
 

@@ -34,6 +34,7 @@ struct Site {
     revoke_after_probe: bool,
     revoke_during_copy: bool,
     revoke_during_final_validation: bool,
+    original_failure_after_probe: Option<Failure>,
     probed: bool,
     withdraw_approval_after_probe: bool,
     generation: Option<u64>,
@@ -54,6 +55,12 @@ impl Authorization for Site {
 impl Launcher for Site {
     fn validate(&mut self, pair: Pair) -> Result<()> {
         assert_ne!(Some(pair.program), self.withdrawn);
+        if self.probed
+            && pair == FIRST
+            && let Some(e) = self.original_failure_after_probe
+        {
+            return Err(e);
+        }
         if self.probed && self.revoke_during_final_validation {
             self.revoked = Some(FIRST.program);
         }
@@ -109,6 +116,33 @@ fn withdrawn_source_during_copy_cannot_silently_enter_trial() {
     });
     assert_eq!(result, Err(Failure::Trust));
     assert!(publications.is_empty());
+}
+
+#[test]
+fn a_successful_trial_cannot_retire_a_damaged_source_pair() {
+    for (format, reason) in [(1, Failure::Trust), (2, Failure::BadProfile)] {
+        let mut site = Site {
+            original_failure_after_probe: Some(reason),
+            ..Site::default()
+        };
+        let mut state = State::initial(FIRST);
+        let result = state.install(SECOND, format, Source::Current, READY, &mut site, |slot| {
+            state = slot;
+            Ok(())
+        });
+        assert_eq!(result, Err(reason));
+        assert!(matches!(state.pending, Some(Pending::Trial(_))));
+        assert_eq!(
+            state.resume(&mut site),
+            Startup::Repair {
+                protected: FIRST,
+                retained: None,
+                reason
+            }
+        );
+        site.original_failure_after_probe = None;
+        assert_eq!(state.resume(&mut site), Startup::Active(FIRST));
+    }
 }
 
 #[test]
