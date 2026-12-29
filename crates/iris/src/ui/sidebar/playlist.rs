@@ -17,7 +17,7 @@ use iris_app::sidebar_pages::{
     NUMBER_GRID_COLUMNS, PlaylistEdit, PlaylistExpansion, PlaylistRowKey, PlaylistSection,
     PlaylistTarget, PlaylistView, PlaylistVirtualRow, plugin_action_buttons,
 };
-use iris_core::catalog::SidebarMode;
+use iris_core::catalog::{QueueItem, SidebarMode};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::settings::OnEof;
@@ -106,6 +106,14 @@ impl PlaylistSelection {
             PlaylistVirtualRow::Queue { queue_index } => Some(queue_index),
             _ => None,
         }
+    }
+
+    fn preview<'a>(&self, view: &PlaylistView<'a>, active: bool) -> Option<(usize, &'a QueueItem)> {
+        let index = self.queue_focus()?;
+        if !active || !view.matches_row(self.focus()?) {
+            return None;
+        }
+        Some((index, view.queue_item_by_index(index)?))
     }
 
     pub(in crate::ui) fn reset(&mut self, key: Option<PlaylistRowKey>) {
@@ -529,20 +537,24 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn playlist_preview<'a>(
+        &self,
+        view: &PlaylistView<'a>,
+    ) -> Option<(usize, &'a QueueItem)> {
+        self.catalog_ui.playlist_selection.preview(
+            view,
+            self.catalog().sidebar_mode() == SidebarMode::Playlist && self.sidebar_kb_nav_active(),
+        )
+    }
+
     pub(in crate::ui) fn request_playlist_preview_for_focus(&mut self, cx: &mut Context<Self>) {
-        let local = {
-            let view = self.app.playlist_view();
-            match self.focused_playlist_target(&view) {
-                Some(PlaylistFocusTarget::Queue(qix)) => {
-                    view.queue_item_by_index(qix).and_then(|item| {
-                        let path = item.uri.as_local_path()?;
-                        (!iris_core::library::is_slow_network_path(path))
-                            .then(|| (item.kind, path.to_owned()))
-                    })
-                }
-                _ => None,
-            }
-        };
+        let local = self
+            .playlist_preview(&self.app.playlist_view())
+            .and_then(|(_, item)| {
+                let path = item.uri.as_local_path()?;
+                (!iris_core::library::is_slow_network_path(path))
+                    .then(|| (item.kind, path.to_owned()))
+            });
         self.request_playlist_first_frame(local, cx);
     }
 
@@ -1860,13 +1872,7 @@ fn render_selected_queue_preview(
     compact_header: bool,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
-    if !m.catalog_ui.sidebar_kb_active {
-        return None;
-    }
-    let PlaylistFocusTarget::Queue(qix) = m.focused_playlist_target(view)? else {
-        return None;
-    };
-    let item = view.queue_item_by_index(qix)?;
+    let (qix, item) = m.playlist_preview(view)?;
     let selected_key = view.row_key(PlaylistVirtualRow::Queue { queue_index: qix })?;
     let loc = m.ui_locale();
     let playing = view.current_queue_index() == Some(qix);
@@ -2134,7 +2140,6 @@ fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: Theme
 #[cfg(test)]
 pub(in crate::ui) mod tests {
     use super::*;
-    use iris_core::catalog::QueueItem;
 
     pub(in crate::ui) struct TestPlaylistRig {
         dir: std::path::PathBuf,
@@ -2225,6 +2230,24 @@ pub(in crate::ui) mod tests {
         pub(in crate::ui) fn view(&self, current: Option<&MediaUri>) -> PlaylistView<'_> {
             PlaylistView::new(&self.catalog, &self.plugins, current)
         }
+    }
+
+    #[test]
+    fn preview_requires_active_focus_and_the_same_queue_occurrence() {
+        let (mut rig, _) = TestPlaylistRig::new("preview-focus", &[], None, &["a"]);
+        let mut selection = PlaylistSelection::default();
+        let view = rig.view(None);
+        selection.reset(view.queue_key_at_slot(0));
+        assert!(selection.preview(&view, true).is_some());
+        assert!(selection.preview(&view, false).is_none());
+        let item = rig.catalog.remove_queue_at(0).unwrap();
+        assert!(rig.catalog.push_queue_item(item));
+        let view = rig.view(None);
+        assert!(selection.preview(&view, true).is_none());
+        selection.reset(view.queue_key_at_slot(0));
+        assert!(selection.preview(&view, true).is_some());
+        selection.reset(None);
+        assert!(selection.preview(&view, true).is_none());
     }
 
     fn virtual_rows(

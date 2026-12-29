@@ -877,21 +877,12 @@ impl WindowShell {
         let (playlist_selected_slot, playlist_preview_ready, playlist_upcoming_expanded) = {
             let view = self.app.playlist_view();
             let upcoming = self.playlist_expansion(&view).upcoming;
-            let selected = if self.catalog_ui.sidebar_kb_active {
-                match self.focused_playlist_target(&view) {
-                    Some(super::sidebar::playlist::PlaylistFocusTarget::Queue(qix)) => {
-                        let slot = view.queue_slot(qix);
-                        let ready = view.queue_item_by_index(qix).is_some_and(|item| {
-                            item.uri.is_local() && self.cached_playlist_first_frame(item).is_some()
-                        });
-                        (slot, ready)
-                    }
-                    _ => (None, false),
-                }
-            } else {
-                (None, false)
-            };
-            (selected.0, selected.1, upcoming)
+            let selected = self.playlist_preview(&view);
+            let slot = selected.and_then(|(qix, _)| view.queue_slot(qix));
+            let ready = selected.is_some_and(|(_, item)| {
+                item.uri.is_local() && self.cached_playlist_first_frame(item).is_some()
+            });
+            (slot, ready, upcoming)
         };
         let playlist_selected_slot =
             playlist_selected_slot.map_or_else(|| "null".to_owned(), |slot| slot.to_string());

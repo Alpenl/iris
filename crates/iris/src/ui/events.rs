@@ -16,7 +16,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::player::{self, SessionUpdate, SubtitleSlot};
 
 use super::WindowShell;
-use super::native_photo::{LaunchDecode, backing_version};
+use super::native_photo::{LaunchDecode, decode_thumbnail};
 use super::views::should_repaint_playback;
 use super::window_manager::{LaunchPaths, LocalOpen, WindowManager};
 use crate::platform;
@@ -933,20 +933,38 @@ impl WindowShell {
     }
 
     pub(super) fn pump_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
+        self.reconcile_playlist_preview();
+        self.dispatch_thumbnail_batch(cx);
+    }
+
+    // A selection can expire while all workers are busy. Check the same
+    // visible row as the card before publishing a result or assigning a slot.
+    fn reconcile_playlist_preview(&mut self) {
+        if let Some(uri) = self.catalog_ui.thumbs.playlist_photo()
+            && self
+                .playlist_preview(&self.app.playlist_view())
+                .is_none_or(|(_, item)| item.kind != Kind::Photo || &item.uri != uri)
+        {
+            self.catalog_ui.thumbs.focus_playlist(None);
+        }
+    }
+
+    fn dispatch_thumbnail_batch(&mut self, cx: &mut Context<Self>) {
         for (job_id, uri) in self.catalog_ui.thumbs.pop_next_batch() {
             let edge = self.catalog_ui.thumbs.decode_edge(&uri);
             let task = cx.background_executor().spawn(async move {
-                let version = backing_version(&uri);
-                let decoded = platform::decode_thumbnail_uri(&uri, edge, version.as_ref())
-                    .filter(|_| version.is_none() || backing_version(&uri) == version);
+                let (version, decoded) = decode_thumbnail(&uri, |version| {
+                    platform::decode_thumbnail_uri(&uri, edge, version)
+                });
                 (uri, version, decoded)
             });
             cx.spawn(async move |this, cx| {
                 let (uri, version, decoded) = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let playlist = this.catalog_ui.thumbs.is_playlist_photo(&uri);
+                    this.reconcile_playlist_preview();
+                    let playlist = this.catalog_ui.thumbs.playlist_photo() == Some(&uri);
                     let changed = this.catalog_ui.thumbs.finish(job_id, uri, version, decoded);
-                    this.pump_thumbnail_queue(cx);
+                    this.dispatch_thumbnail_batch(cx);
                     if changed
                         && (playlist
                             || this.gallery_open()

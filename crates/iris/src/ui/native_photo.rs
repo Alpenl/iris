@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use futures::lock::Mutex;
+use futures::lock::{Mutex, OwnedMutexGuard};
 use gpui::Context;
 use iris_app::catalog::{CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchRole};
 use iris_core::geometry::{ImageView, OrientationTransform, PhotoViewportTransform, RectF64};
@@ -26,12 +26,30 @@ use iris_core::photo::{FileVersion, is_preview_format};
 
 const PREVIEW: u32 = 1024;
 
-pub(super) fn backing_version(uri: &MediaUri) -> Option<FileVersion> {
+fn backing_version(uri: &MediaUri) -> Option<FileVersion> {
     match uri {
         MediaUri::Local(path) => FileVersion::read(path),
         MediaUri::Archive { archive, .. } => FileVersion::read_archive(archive),
         MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => None,
     }
+}
+
+// A replacement during decode is not a failure of the new file. Retry its
+// version once, keeping the worker slot bounded even during continuous edits.
+pub(super) fn decode_thumbnail(
+    uri: &MediaUri,
+    mut decode: impl FnMut(Option<&FileVersion>) -> Option<Arc<gpui::RenderImage>>,
+) -> (Option<FileVersion>, Option<Arc<gpui::RenderImage>>) {
+    let mut version = backing_version(uri);
+    for _ in 0..2 {
+        let image = decode(version.as_ref());
+        let current = backing_version(uri);
+        if current == version {
+            return (version, image);
+        }
+        version = current;
+    }
+    (version, None)
 }
 
 fn uri_is_preview_format(uri: &MediaUri) -> bool {
@@ -124,7 +142,30 @@ impl DecodeScope {
             return None;
         }
         let version = backing_version(&uri);
-        if !self.live() || expected.is_some_and(|v| version.as_ref() != Some(v)) {
+        if expected.is_some_and(|v| version.as_ref() != Some(v)) {
+            return None;
+        }
+        self.decode_pixels(uri, edge, version, source)
+    }
+
+    // Only a versioned surface can be reused by PhotoRequest. In particular,
+    // never start an uncacheable SMB archive read while holding the codec lock.
+    fn prefetch_locked(&self, uri: MediaUri, _permit: OwnedMutexGuard<()>) -> Option<Frame> {
+        if !self.live() {
+            return None;
+        }
+        let version = backing_version(&uri)?;
+        self.decode_pixels(uri, PREVIEW, Some(version), None)
+    }
+
+    fn decode_pixels(
+        &self,
+        uri: MediaUri,
+        edge: u32,
+        version: Option<FileVersion>,
+        source: Option<(u32, u32)>,
+    ) -> Option<Frame> {
+        if !self.live() {
             return None;
         }
         let pixels = match &uri {
@@ -1062,6 +1103,15 @@ impl WindowShell {
         .detach();
     }
 
+    fn can_prefetch_photos(&self) -> bool {
+        !self.settings().privacy_mode
+            && self.photos.is_reusable()
+            && self
+                .photos
+                .current_frame()
+                .is_some_and(|f| !f.animated && f.pixels.bytes < DEFAULT_PHOTO_CACHE_BYTES)
+    }
+
     pub(super) fn trim_photo_cache(&mut self) -> Vec<MediaUri> {
         let plan = self.catalog().photo_prefetch_plan(
             self.photos.current_frame().map(|f| &f.uri),
@@ -1075,15 +1125,6 @@ impl WindowShell {
             !plan.evict.contains(&f.uri) && plan.targets.iter().any(|slot| slot.uri == f.uri)
         });
         self.photos.cache.evicted += (old_len - self.photos.cache.frames.len()) as u64;
-        if self.settings().privacy_mode
-            || !self.photos.is_reusable()
-            || self
-                .photos
-                .current_frame()
-                .is_none_or(|f| f.animated || f.pixels.bytes >= DEFAULT_PHOTO_CACHE_BYTES)
-        {
-            return vec![];
-        }
         plan.targets
             .into_iter()
             .filter(|slot| {
@@ -1101,7 +1142,10 @@ impl WindowShell {
     }
 
     pub(super) fn prefetch_photos(&mut self, cx: &mut Context<Self>) {
-        if self.trim_photo_cache().is_empty() {
+        if !self.photos.cache.frames.is_empty() {
+            self.trim_photo_cache();
+        }
+        if !self.can_prefetch_photos() {
             return;
         }
         let generation = self.playback().load_generation();
@@ -1116,12 +1160,13 @@ impl WindowShell {
                 scope.live()
                     && generation == window.playback().load_generation()
                     && directory == window.catalog().dir_generation()
-                    && !window.settings().privacy_mode
+                    && window.can_prefetch_photos()
             };
-            // Search, ratings and queue edits need not change the directory.
-            // Choose each neighbor after the delay and again after the first decode.
+            // Queue edits and searches can change the target during the timer
+            // or while a foreground upgrade holds the codec lock.
             let mut previous = None;
             for _ in 0..2 {
+                let permit = scope.lock.clone().lock_owned().await;
                 let Ok(Some(uri)) = this.update(cx, |window, _| {
                     if !active(window) {
                         return None;
@@ -1137,7 +1182,7 @@ impl WindowShell {
                 let worker = scope.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { worker.decode_uri(uri, PREVIEW, None, None).await })
+                    .spawn(async move { worker.prefetch_locked(uri, permit) })
                     .await;
                 if let Some(frame) = result {
                     let _ = this.update(cx, |window, _| {

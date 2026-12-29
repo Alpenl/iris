@@ -1239,7 +1239,7 @@ impl<K> LiveImageSet for BoundedImageCache<K, Arc<RenderImage>> {
 /// Bounded LRU thumbnail cache with priority decode queue and concurrency cap.
 #[derive(Default)]
 pub(in crate::ui) struct ThumbCache {
-    cache: BoundedImageCache<MediaUri, (Arc<RenderImage>, Option<FileVersion>)>,
+    cache: BoundedImageCache<MediaUri, Thumbnail>,
     /// Keep one visible window pinned as playlist focus moves. Missing entries
     /// are indices into this window, including those already decoding.
     window: Vec<MediaUri>,
@@ -1249,6 +1249,13 @@ pub(in crate::ui) struct ThumbCache {
     failed_previews: HashSet<MediaUri>,
     inflight: HashMap<MediaUri, ThumbDecode>,
     next_job: u64,
+}
+
+struct Thumbnail {
+    image: Arc<RenderImage>,
+    version: Option<FileVersion>,
+    /// Requested quality, even when the original is smaller than either edge.
+    playlist: bool,
 }
 
 struct ThumbDecode {
@@ -1274,7 +1281,7 @@ impl ThumbCache {
     }
 
     pub(super) fn get(&self, uri: &MediaUri) -> Option<Arc<RenderImage>> {
-        self.cache.get(uri).map(|(image, _)| image.clone())
+        self.cache.get(uri).map(|thumb| thumb.image.clone())
     }
 
     pub(super) fn focus_playlist(&mut self, uri: Option<MediaUri>) {
@@ -1290,16 +1297,17 @@ impl ThumbCache {
             self.cache.touch(uri);
         }
         self.playlist = uri;
+        self.cache.trim_to(self.capacity());
     }
 
-    pub(super) fn is_playlist_photo(&self, uri: &MediaUri) -> bool {
-        self.playlist.as_ref() == Some(uri)
+    pub(super) fn playlist_photo(&self) -> Option<&MediaUri> {
+        self.playlist.as_ref()
     }
 
     pub(super) fn playlist_loading(&self, uri: &MediaUri) -> bool {
-        self.is_playlist_photo(uri)
+        self.playlist_photo() == Some(uri)
             && !self.failed_previews.contains(uri)
-            && !self.cache.contains_key(uri)
+            && self.cache.get(uri).is_none_or(|thumb| !thumb.playlist)
     }
 
     pub(super) fn decode_edge(&self, uri: &MediaUri) -> u32 {
@@ -1328,7 +1336,7 @@ impl ThumbCache {
         let stale: Vec<_> = self
             .cache
             .iter()
-            .filter(|(key, (_, v))| v.as_ref() != Some(version) && same_file(key))
+            .filter(|(key, thumb)| thumb.version.as_ref() != Some(version) && same_file(key))
             .map(|(key, _)| key.clone())
             .collect();
         for key in stale {
@@ -1375,7 +1383,9 @@ impl ThumbCache {
     pub(super) fn evict(&mut self, uri: &MediaUri) {
         self.cache.remove(uri, true);
         self.failed_previews.remove(uri);
-        self.playlist.take_if(|target| target == uri);
+        if self.playlist_photo() == Some(uri) {
+            self.focus_playlist(None);
+        }
         self.needed.retain(|&i| self.window[i] != *uri);
         if let Some(job) = self.inflight.get_mut(uri) {
             job.invalidated = true;
@@ -1424,34 +1434,47 @@ impl ThumbCache {
         let Some(job) = self.inflight.get(&uri).filter(|job| job.id == job_id) else {
             return false;
         };
-        let playlist = self.playlist_loading(&uri);
-        // A focused row cannot finish with a smaller decode started by the strip.
-        // The next pump starts the full preview once this worker frees its slot.
-        let invalidated = job.invalidated
-            || job.expected.is_some() && job.expected != version
-            || (playlist && !job.playlist);
+        let preview = job.playlist;
+        let invalidated = job.invalidated || job.expected.is_some() && job.expected != version;
         self.inflight.remove(&uri);
         if invalidated {
             return false;
         }
+        let playlist = self.playlist_loading(&uri);
         if let Some(index) = self.needed.iter().position(|&i| self.window[i] == uri) {
             self.needed.remove(index);
         } else if !playlist {
             return false;
         }
-        let Some(img) = decoded else {
-            if playlist {
-                if self.failed_previews.len() >= 64 {
-                    self.failed_previews.clear();
-                }
-                self.failed_previews.insert(uri);
+        let Some(image) = decoded else {
+            if !preview || !playlist {
+                return false;
             }
-            return playlist;
+            if self
+                .cache
+                .get(&uri)
+                .is_some_and(|thumb| thumb.version != version)
+            {
+                self.cache.remove(&uri, true);
+            }
+            if self.failed_previews.len() >= 64 {
+                self.failed_previews.clear();
+            }
+            self.failed_previews.insert(uri);
+            return true;
         };
+        // A strip decode can paint immediately while the focus requests a
+        // larger preview. Replacing it must not evict another visible cell.
         self.failed_previews.remove(&uri);
-        let capacity = self.capacity();
-        self.cache.trim_to(capacity - 1);
-        self.cache.insert_bounded(uri, (img, version), capacity);
+        self.cache.insert_bounded(
+            uri,
+            Thumbnail {
+                image,
+                version,
+                playlist: preview,
+            },
+            self.capacity(),
+        );
         true
     }
 }
@@ -1462,8 +1485,8 @@ impl LiveImageSet for ThumbCache {
     }
 
     fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
-        for (image, _) in self.cache.values() {
-            f(image);
+        for thumb in self.cache.values() {
+            f(&thumb.image);
         }
     }
 }
@@ -2990,6 +3013,57 @@ mod tests {
     }
 
     #[test]
+    fn closing_playlist_focus_drops_queued_and_inflight_previews_but_keeps_strip_work() {
+        let mut cache = ThumbCache::default();
+        let uri = super::MediaUri::Local("preview.jpg".into());
+        let image = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]);
+        cache.enqueue_window(photo_uris(&["a", "b", "c", "d"]));
+        let mut batch = cache.pop_next_batch();
+        assert_eq!(batch.len(), MAX_THUMB_CONCURRENT);
+        cache.focus_playlist(Some(uri.clone()));
+        assert!(cache.pop_next_batch().is_empty());
+        cache.focus_playlist(None);
+        let (id, cell) = batch.pop().unwrap();
+        assert!(cache.finish(id, cell, None, image()));
+        let remaining = cache.pop_next_batch();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].1, super::MediaUri::Local("d".into()));
+
+        let (id, cell) = batch.pop().unwrap();
+        assert!(cache.finish(id, cell, None, image()));
+        cache.focus_playlist(Some(uri.clone()));
+        let (pending, _) = cache.pop_next_batch().pop().unwrap();
+        cache.focus_playlist(None);
+        assert!(!cache.finish(pending, uri.clone(), None, image()));
+        assert!(cache.get(&uri).is_none());
+        assert!(cache.pop_next_batch().is_empty());
+    }
+
+    #[test]
+    fn cached_strip_upgrades_once_and_keeps_the_small_image_on_failure() {
+        let image = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
+        for success in [false, true] {
+            let mut cache = ThumbCache::default();
+            let uri = super::MediaUri::Local("cached.jpg".into());
+            cache.enqueue_window(vec![uri.clone()]);
+            let (strip, _) = cache.pop_next_batch().pop().unwrap();
+            let small = image();
+            assert!(cache.finish(strip, uri.clone(), None, Some(small.clone())));
+            cache.focus_playlist(Some(uri.clone()));
+            let (upgrade, _) = cache.pop_next_batch().pop().unwrap();
+            assert_eq!(cache.decode_edge(&uri), 240);
+            assert_eq!(cache.get(&uri).unwrap().id, small.id);
+            let larger = success.then(image);
+            assert!(cache.finish(upgrade, uri.clone(), None, larger.clone()));
+            assert_eq!(cache.get(&uri).unwrap().id, larger.unwrap_or(small).id);
+            cache.focus_playlist(None);
+            cache.focus_playlist(Some(uri.clone()));
+            cache.enqueue_window(vec![uri]);
+            assert!(cache.pop_next_batch().is_empty());
+        }
+    }
+
+    #[test]
     fn playlist_photo_and_filmstrip_reject_replaced_pixels_together() {
         let path =
             std::env::temp_dir().join(format!("iris-playlist-version-{}.jpg", std::process::id()));
@@ -3010,7 +3084,8 @@ mod tests {
         let (small, _) = cache.pop_next_batch().pop().unwrap();
         assert_eq!(cache.decode_edge(&uri), 160);
         cache.focus_playlist(Some(uri.clone()));
-        assert!(!cache.finish(small, uri.clone(), Some(first.clone()), image()));
+        assert!(cache.finish(small, uri.clone(), Some(first.clone()), image()));
+        assert!(cache.get(&uri).is_some());
         let (preview, _) = cache.pop_next_batch().pop().unwrap();
         assert_eq!(cache.decode_edge(&uri), 240);
         assert!(cache.finish(preview, uri.clone(), Some(first.clone()), image()));

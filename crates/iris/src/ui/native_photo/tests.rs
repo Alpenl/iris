@@ -102,6 +102,38 @@ fn a_replaced_or_removed_photo_never_promotes_the_old_pixels() {
 }
 
 #[test]
+fn thumbnail_retries_a_replacement_once_without_publishing_changed_pixels() {
+    let album = Album::new("thumbnail-version");
+    let path = album.add("photo.png", 1);
+    let uri = MediaUri::Local(path.clone());
+    for edits in 0..=2 {
+        let mut attempts = 0;
+        let (version, decoded) = decode_thumbnail(&uri, |current| {
+            assert_eq!(current, backing_version(&uri).as_ref());
+            let image = platform::decode_thumbnail_uri(&uri, 240, current);
+            attempts += 1;
+            if attempts <= edits {
+                album.replace(&path);
+            }
+            image
+        });
+        assert_eq!(attempts, if edits == 0 { 1 } else { 2 });
+        assert_eq!(version, backing_version(&uri));
+        assert_eq!(decoded.is_some(), edits < 2);
+    }
+    let mut failures = 0;
+    assert!(
+        decode_thumbnail(&uri, |_| {
+            failures += 1;
+            None
+        })
+        .1
+        .is_none()
+    );
+    assert_eq!(failures, 1);
+}
+
+#[test]
 fn privacy_preserves_only_visible_pixels_and_never_reinserts_them_as_a_neighbour() {
     let album = Album::new("private");
     let a = album.add("a.png", 10);
@@ -238,6 +270,29 @@ fn animated_queue_never_reuses_a_frame_and_stills_decode_natively() {
     let prepared = iris_core::player::prepare(&still, None).unwrap();
     let still_decoded = block_on(photos.request(&still_uri).decode_open(&prepared)).unwrap();
     assert!(!still_decoded.frame.animated);
+}
+
+#[test]
+fn prefetch_only_decodes_reusable_archive_pages() {
+    let album = Album::new("prefetch-version");
+    let png = fs::read(album.add("page.png", 7)).unwrap();
+    // A ZIP stream outside the versioned archive formats exercises the same
+    // missing-version path as a remote mount without reading any network file.
+    let unversioned = album.0.join("pages.dat");
+    write_stored_zip(&unversioned, &[("01.png", &png)]);
+    let scope = DecodeScope::default();
+    let page = MediaUri::archive(&unversioned, "01.png");
+    assert!(backing_version(&page).is_none());
+    let prefetch = |uri| scope.prefetch_locked(uri, scope.lock.try_lock_owned().unwrap());
+    assert!(prefetch(page.clone()).is_none());
+    // A foreground request can still explicitly decode the same bytes.
+    assert!(block_on(scope.decode_uri(page, PREVIEW, None, None)).is_some());
+    let versioned = album.0.join("pages.cbz");
+    fs::rename(unversioned, &versioned).unwrap();
+    let uri = MediaUri::archive(&versioned, "01.png");
+    let frame = prefetch(uri.clone()).unwrap();
+    assert_eq!(frame.version, backing_version(&uri));
+    assert_eq!(frame.pixels.source, (2, 1));
 }
 
 #[test]
