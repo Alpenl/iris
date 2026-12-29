@@ -107,6 +107,32 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
                 && frame_at(u, 1400, 75)
         });
     }
+    // At non-unit speed mpv can withhold audio-pts until playback resumes.
+    // Play through the gap beyond the clock deadline without a rejection.
+    send(Action::SpeedPercent(125));
+    wait(&player, &rx, |u| u.state.speed_percent == 125);
+    expected = 3 - expected;
+    send(Action::CycleAudio);
+    seek(100);
+    wait(&player, &rx, |u| {
+        u.state.paused
+            && u.state.audio.is_some_and(|a| a.ordinal == expected)
+            && frame_at(u, 100, 30)
+    });
+    send(Action::Toggle);
+    for millis in [1000, 3200, 5250] {
+        wait(&player, &rx, |u| {
+            !u.state.paused
+                && !u.state.ended
+                && u.state.speed_percent == 125
+                && u.state.audio.is_some_and(|a| a.ordinal == expected)
+                && u.state.position >= Duration::from_millis(millis)
+        });
+    }
+    send(Action::Toggle);
+    wait(&player, &rx, |u| u.state.paused);
+    send(Action::SpeedPercent(100));
+    wait(&player, &rx, |u| u.state.speed_percent == 100);
     seek(5400);
     wait(&player, &rx, |u| frame_at(u, 5400, 232));
     send(Action::Toggle);

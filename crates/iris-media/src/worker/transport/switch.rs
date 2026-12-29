@@ -58,14 +58,97 @@ pub(super) enum Progress {
     Send(Request),
     Wait,
     Done,
+    CheckOnResume(u32),
     Reject,
+}
+
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn valid_clock(name: &str, error: i32, value: &Value) -> bool {
+    error == 0 && name == "audio-pts" && matches!(value, Value::Double(v) if v.is_finite())
+}
+
+/// A paused switch can finish without a clock. Verify the selected route
+/// once it runs, without blocking normal controls or polling while paused.
+pub(super) struct ResumeClock {
+    target: u32,
+    deadline: Option<Instant>,
+    retry_at: Instant,
+    reading: Option<u64>,
+    confirmed: bool,
+}
+
+impl ResumeClock {
+    pub(super) fn new(target: u32, now: Instant) -> Self {
+        Self {
+            target,
+            deadline: None,
+            retry_at: now,
+            reading: None,
+            confirmed: false,
+        }
+    }
+
+    pub(super) fn observe(&mut self, event: &Event, now: Instant) {
+        match event {
+            Event::Seek => *self = Self::new(self.target, now),
+            Event::AudioReconfig => {
+                self.reading = None;
+                self.confirmed = false;
+            }
+            Event::GetPropertyReply {
+                id,
+                name,
+                error,
+                value,
+            } if self.reading == Some(*id) => {
+                self.reading = None;
+                self.confirmed = valid_clock(name, *error, value);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        current: &Observed,
+        now: Instant,
+        serial: Option<u64>,
+    ) -> Progress {
+        if current.aid != Some(self.target) {
+            return Progress::Done;
+        }
+        if current.state.paused || current.state.ended || current.seeking {
+            *self = Self::new(self.target, now);
+            return Progress::Wait;
+        }
+        let configured = current.audio_samples && current.audio_output;
+        if configured && self.confirmed {
+            return Progress::Done;
+        }
+        if now >= *self.deadline.get_or_insert(now + CLOCK_TIMEOUT) {
+            return Progress::Reject;
+        }
+        if !configured {
+            self.confirmed = false;
+            self.reading = None;
+        } else if let Some(serial) = serial
+            && self.reading.is_none()
+            && now >= self.retry_at
+        {
+            self.reading = Some(serial);
+            self.retry_at = now + Duration::from_millis(50);
+            return Progress::Send(Request::Clock);
+        }
+        Progress::Wait
+    }
 }
 
 impl Switch {
     pub(super) fn new(target: u32, now: Instant) -> Self {
         Self {
             target,
-            deadline: now + Duration::from_secs(3),
+            deadline: now + CLOCK_TIMEOUT,
             configured: false,
             step: Step::Send(Request::Select(target)),
             retry_at: now,
@@ -156,10 +239,7 @@ impl Switch {
                         // The sample rate above must still be from this route.
                         Step::ReadingClock
                             if current.audio_samples
-                                && (unavailable
-                                    || (*error == 0
-                                        && name == "audio-pts"
-                                        && matches!(value,Value::Double(v) if v.is_finite()))) =>
+                                && (unavailable || valid_clock(name, *error, value)) =>
                         {
                             self.step = Step::Confirmed {
                                 paused_only: unavailable,
@@ -191,7 +271,11 @@ impl Switch {
                     && current.audio_samples
                     && (!paused_only || current.state.paused)
                 {
-                    return Progress::Done;
+                    return if paused_only {
+                        Progress::CheckOnResume(self.target)
+                    } else {
+                        Progress::Done
+                    };
                 }
                 self.step = Step::Send(Request::SampleRate);
             }

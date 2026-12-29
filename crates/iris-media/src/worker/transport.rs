@@ -7,7 +7,7 @@ use std::{
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
-use switch::{Progress, Request, Switch};
+use switch::{Progress, Request, ResumeClock, Switch};
 
 // One outstanding transport command per session. The client can deliver
 // its receipt after newer observations. Never use a receipt as a clock.
@@ -16,6 +16,7 @@ pub(super) struct Receipts {
     last: u64,
     pending: Option<Action>,
     switching: Option<Switch>,
+    resume_clock: Option<ResumeClock>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -60,6 +61,9 @@ impl Receipts {
         if let Some(change) = self.switching.as_mut() {
             change.observe(self.last, event, current, now);
         }
+        if let Some(clock) = self.resume_clock.as_mut() {
+            clock.observe(event, now);
+        }
     }
 
     pub(super) fn dispatch(
@@ -68,7 +72,7 @@ impl Receipts {
         current: &Observed,
         commands: &Receiver<Command>,
     ) -> Result<Option<Action>, Error> {
-        if self.switching.is_some() {
+        if self.switching.is_some() || self.resume_clock.is_some() {
             let restoring = self.restoring();
             if let Some(failed) = self.poll_switch(current, Instant::now(), |serial, request| {
                 request.send(client, serial).is_ok()
@@ -99,15 +103,30 @@ impl Receipts {
         now: Instant,
         issue: impl FnOnce(u64, Request) -> bool,
     ) -> Option<Action> {
-        let change = self.switching.as_mut()?;
-        match change.poll(current, self.pending.is_some(), now) {
+        let serial = self.next_id();
+        let progress = if let Some(change) = self.switching.as_mut() {
+            change.poll(current, self.pending.is_some(), now)
+        } else {
+            // A resumed clock query has its own receipt. Never displace a
+            // control awaiting its command reply from the same player.
+            self.resume_clock
+                .as_mut()?
+                .poll(current, now, self.pending.is_none().then_some(serial))
+        };
+        match progress {
             Progress::Wait => return None,
             Progress::Done => {
                 self.switching = None;
+                self.resume_clock = None;
+                return None;
+            }
+            Progress::CheckOnResume(target) => {
+                self.switching = None;
+                self.resume_clock = Some(ResumeClock::new(target, now));
                 return None;
             }
             Progress::Send(request) => {
-                self.last = self.next_id();
+                self.last = serial;
                 if issue(self.last, request) {
                     if !matches!(request, Request::SampleRate | Request::Clock) {
                         self.pending = Some(Action::CycleAudio);
@@ -117,7 +136,10 @@ impl Receipts {
             }
             Progress::Reject => {}
         }
-        self.pending = None;
+        if self.switching.is_some() {
+            self.pending = None;
+        }
+        self.resume_clock = None;
         self.switching = None;
         Some(Action::CycleAudio)
     }
@@ -176,6 +198,7 @@ impl Receipts {
                     return Some(action);
                 };
                 let now = Instant::now();
+                self.resume_clock = None;
                 self.switching = Some(Switch::new(target, now));
                 return self.poll_switch(observed, now, |serial, request| {
                     request.send(client, serial).is_ok()
@@ -370,6 +393,93 @@ mod tests {
         assert_eq!(r.reply(stale, 0), Reply::Stale);
         assert_eq!(r.reply(active, 0), Reply::Done);
         assert!(r.ready());
+    }
+
+    fn paused_without_clock(now: Instant) -> (Receipts, Observed) {
+        let (mut r, mut c) = change_at(now);
+        c.property("aid", Value::Str("17".into()));
+        c.property("pause", Value::Flag(true));
+        c.property("speed", Value::Double(1.5));
+        c.has_frame = true;
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        assert_eq!(r.reply(r.last, 0), Reply::Done);
+        let rate = request(&mut r, &c, now, Request::SampleRate);
+        r.audio_event(&answer(rate, RATE, Value::Int(16000)), &mut c, now);
+        let clock = request(&mut r, &c, now, Request::Clock);
+        r.audio_event(&answer(clock, "", Value::None), &mut c, now);
+        assert_eq!(r.poll_switch(&c, now, |_, _| panic!()), None);
+        assert!(r.ready(), "a paused track must still accept commands");
+        (r, c)
+    }
+
+    #[test]
+    fn paused_switch_needs_a_clock_after_a_later_resume() {
+        let now = Instant::now();
+        let (mut r, mut c) = paused_without_clock(now);
+        let later = now + Duration::from_secs(60);
+        assert_eq!(r.poll_switch(&c, later, |_, _| panic!()), None);
+        c.property("pause", Value::Flag(false));
+        let clock = request(&mut r, &c, later, Request::Clock);
+        r.audio_event(&answer(clock, "", Value::None), &mut c, later);
+        assert_eq!(
+            r.poll_switch(&c, later + Duration::from_secs(4), |_, _| panic!()),
+            Some(Action::CycleAudio),
+            "a moving video clock cannot confirm the selected audio"
+        );
+        assert!(r.ready());
+    }
+
+    #[test]
+    fn resumed_clock_rechecks_after_a_seek_and_keeps_control_receipts() {
+        let now = Instant::now();
+        let (mut r, mut c) = paused_without_clock(now);
+        c.property("pause", Value::Flag(false));
+        let stale = request(&mut r, &c, now, Request::Clock);
+        r.audio_event(&Event::Seek, &mut c, now);
+        c.property("seeking", Value::Flag(true));
+        let later = now + Duration::from_secs(6);
+        assert_eq!(r.poll_switch(&c, later, |_, _| panic!()), None);
+        c.property("seeking", Value::Flag(false));
+        let second = request(&mut r, &c, later, Request::Clock);
+        let valid = |id| answer(id, PTS, Value::Double(1.4));
+        r.audio_event(&valid(second), &mut c, later);
+        r.audio_event(&Event::AudioReconfig, &mut c, later);
+        let retry = later + Duration::from_millis(100);
+        let third = request(&mut r, &c, retry, Request::Clock);
+        let speed = started(&mut r, Action::SpeedPercent(100));
+        r.audio_event(&valid(stale), &mut c, retry);
+        r.audio_event(&answer(third, PTS, Value::Double(f64::NAN)), &mut c, retry);
+        assert_eq!(r.poll_switch(&c, retry, |_, _| panic!()), None);
+        assert_eq!(r.reply(speed, 0), Reply::Done);
+        let retry = retry + Duration::from_millis(100);
+        let fresh = request(&mut r, &c, retry, Request::Clock);
+        r.audio_event(&valid(fresh), &mut c, retry);
+        assert_eq!(r.poll_switch(&c, retry, |_, _| panic!()), None);
+        assert_eq!(
+            r.poll_switch(&c, retry + Duration::from_secs(6), |_, _| panic!()),
+            None
+        );
+    }
+
+    #[test]
+    fn resumed_clock_does_not_penalize_pausing_eof_or_removed_tracks() {
+        let now = Instant::now();
+        for (name, value) in [
+            ("pause", Value::Flag(true)),
+            ("eof-reached", Value::Flag(true)),
+            ("aid", Value::Str("no".into())),
+            ("aid", Value::Str("3".into())),
+        ] {
+            let (mut r, mut c) = paused_without_clock(now);
+            c.property("pause", Value::Flag(false));
+            let _ = request(&mut r, &c, now, Request::Clock);
+            c.property(name, value);
+            assert_eq!(
+                r.poll_switch(&c, now + Duration::from_secs(8), |_, _| panic!()),
+                None
+            );
+            assert!(r.ready());
+        }
     }
 
     #[test]
