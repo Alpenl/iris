@@ -1461,7 +1461,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 self.assertEqual(graph["iris-updater.exe"], ["VCRUNTIME140.dll"])
 
     def test_windows_display_profile_and_accessibility_use_system_imports(self):
-        for dll in ("Mscms.DLL", "UIAutomationCore.DLL"):
+        for dll in ("Mscms.DLL", "UIAutomationCore.DLL", "ComBase.DLL"):
             with self.subTest(dll=dll), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
