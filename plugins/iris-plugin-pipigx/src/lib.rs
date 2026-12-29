@@ -94,9 +94,20 @@ impl Plugin {
                         Self::begin_resolve(host, state, request_id, url)
                     }
                     HostEvent::SourceBrowse {
-                        request_id, source_id, folder_id, query, ..
+                        request_id, source_id, folder_id, query, page, ..
                     } => {
-                        if source_id != SOURCE_ID {
+                        if source_id == feed::SOURCE_ID {
+                            if folder_id.is_some() {
+                                return Ok(vec![source_error(
+                                    request_id,
+                                    "推荐内容没有子目录",
+                                    SourceErrorKind::Config,
+                                    None,
+                                )]);
+                            }
+                            let direction = if page.as_deref() == Some("down") { "down" } else { "up" };
+                            Self::begin_feed_browse(host, state, request_id, direction)
+                        } else if source_id != SOURCE_ID {
                             Ok(vec![source_error(
                                 request_id,
                                 "未知的皮皮搞笑播放源",
@@ -116,9 +127,6 @@ impl Plugin {
                         {
                             Self::begin_share_browse(host, state, request_id, share_url)
                         } else {
-                            // Iris performs an initial browse before the user submits a
-                            // remote-search query. An empty query is the normal landing
-                            // state, not a connection/configuration failure.
                             Ok(vec![HostCommand::ProvideSourcePage {
                                 request_id,
                                 page: Box::new(build_prompt_page()),
@@ -126,38 +134,67 @@ impl Plugin {
                         }
                     }
                     HostEvent::SourceResolve { request_id, entry_id, .. } => {
-                        let Some(rest) = entry_id.strip_prefix("asset:") else {
-                            return Ok(vec![source_error(
-                                request_id,
-                                "不支持的皮皮搞笑媒体条目",
-                                SourceErrorKind::Config,
-                                None,
-                            )]);
-                        };
-                        let parts: Vec<_> = rest.split(':').collect();
-                        if parts.len() < 4
-                            || parts[0].is_empty()
-                            || !parts[0].bytes().all(|b| b.is_ascii_digit())
-                            || !parts[2].bytes().all(|b| b.is_ascii_digit())
-                        {
-                            Ok(vec![source_error(
-                                request_id,
-                                "媒体条目 ID 无效",
-                                SourceErrorKind::Config,
-                                None,
-                            )])
+                        if let Some(media) = state.feed_media.get(&entry_id).cloned() {
+                            let kind = match media.kind {
+                                parser::MediaKind::Video => SourceEntryKind::Video,
+                                parser::MediaKind::Image => SourceEntryKind::Photo,
+                            };
+                            let resource = RemoteResource {
+                                url: media.url.clone(),
+                                headers: vec![
+                                    ("User-Agent".into(), USER_AGENT.into()),
+                                    ("Referer".into(), media.referer.clone()),
+                                ],
+                                origin_grant: None,
+                            };
+                            let cover = media.cover.as_ref().map(|url| RemoteResource {
+                                url: url.clone(),
+                                headers: vec![("Referer".into(), media.referer.clone())],
+                                origin_grant: None,
+                            });
+                            Ok(vec![StreamBuilder::direct_http(resource)
+                                .title(media.title)
+                                .kind(kind)
+                                .details(MediaDetails {
+                                    creator: media.author,
+                                    cover,
+                                    ..MediaDetails::default()
+                                })
+                                .into_command(request_id)])
                         } else {
-                            let post_id = parts[0];
-                            let mid = parts[1];
-                            let media_id = parts[2];
-                            let referer = canonical_referer(post_id, mid);
-                            Self::begin_resolve_selected(
-                                host,
-                                state,
-                                request_id,
-                                referer,
-                                Some(media_id.to_owned()),
-                            )
+                            let Some(rest) = entry_id.strip_prefix("asset:") else {
+                                return Ok(vec![source_error(
+                                    request_id,
+                                    "不支持的皮皮搞笑媒体条目",
+                                    SourceErrorKind::Config,
+                                    None,
+                                )]);
+                            };
+                            let parts: Vec<_> = rest.split(':').collect();
+                            if parts.len() < 4
+                                || parts[0].is_empty()
+                                || !parts[0].bytes().all(|b| b.is_ascii_digit())
+                                || !parts[2].bytes().all(|b| b.is_ascii_digit())
+                            {
+                                Ok(vec![source_error(
+                                    request_id,
+                                    "媒体条目 ID 无效",
+                                    SourceErrorKind::Config,
+                                    None,
+                                )])
+                            } else {
+                                let post_id = parts[0];
+                                let mid = parts[1];
+                                let media_id = parts[2];
+                                let referer = canonical_referer(post_id, mid);
+                                Self::begin_resolve_selected(
+                                    host,
+                                    state,
+                                    request_id,
+                                    referer,
+                                    Some(media_id.to_owned()),
+                                )
+                            }
                         }
                     }
                     HostEvent::Completed { operation_id, result, .. } => {
