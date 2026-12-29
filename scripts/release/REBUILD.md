@@ -36,6 +36,6 @@ SDK 目录包含 `prefix/` 及 `compliance/`。传入独立保存的 `compliance
 
 复建不生成原生缩略图组件、安装器、Linux AppImage 或正式插件包。另验插件所需的 Rust 提交、Wasm 目标和容器摘要见 `scripts/build-official-plugins.py`，Inno Setup 版本、地址及摘要见 `scripts/release/install-inno.ps1`。许可复核另需 cargo-deny 0.22.0、`deny.toml` 和受信的公告库快照。工具安装脚本可能联网，勿在离线复建时运行。
 
-从解包后的 `source/` 目录运行 `python3 -E -S -B scripts/test_next_install.py`，可用临时样本核对独立装配、目录和模板。使用另行核实的同修订 CLI 运行 `iris-cli check --sdk-reference tests/fixtures/sdk`，可回放两个 API 版本的 JSON 样例。生成页面和工程文档不在这组样本中，`tools/cli/sdk_reference.py` 的完整文档比对需在原修订的全仓检出中执行。
+从解包后的 `source/` 目录运行 `python3 -E -S -B scripts/test_next_install.py`，可用临时样本核对独立装配、目录和模板。使用另行核实的同修订 CLI 运行 `iris-cli check --sdk-reference tests/fixtures/sdk`，可回放 0.0.3、0.0.9 和 0.0.10 的 JSON 样例。生成页面和工程文档不在这组样本中，`tools/cli/sdk_reference.py` 的完整文档比对需在原修订的全仓检出中执行。
 
 只有在专用测试系统上才能运行原有 `scripts/check-windows-installer.py` 的安装、重装和卸载检查。macOS 磁盘映像、平台签名、公证、真实媒体播放及 Next 的独立安装身份须分别验证。缺少外部工具、样片、来源、版本、摘要或实际复测记录时，保留缺项，不得宣称完整离线复测、逐字节复现或正式验收通过。

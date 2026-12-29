@@ -79,7 +79,12 @@ class PathPolicyTests(unittest.TestCase):
         for path in ("scripts/probe_video.py", "scripts/probe_native_window.py", "scripts/probe_plugin_ui.py",
                      "scripts/playback_probes.py", "scripts/probe_photo_window.py", "scripts/probe_windows_uia.py",
                      "scripts/probe_profile_restart.py", "scripts/probe_profile_uia.py", "scripts/probe_gallery_uia.py",
+                     "scripts/probe_library_uia.py",
+                     "scripts/probe_animation_uia.py", "scripts/probe_slideshow_uia.py",
                      "scripts/probe_feedback_uia.py", "scripts/probe_forward_uia.py", "scripts/probe_ui_gallery.py",
+                     "scripts/probe_folder_skip_uia.py",
+                     "scripts/probe_workspace_uia.py",
+                     "scripts/probe_update_preference.py",
                      "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                      "tests/probes/plugin_ui/plugin.json", "tests/probes/media/generate.py",
                      "tests/probes/media/timeline.mkv"):
@@ -133,8 +138,7 @@ class PathPolicyTests(unittest.TestCase):
                        "scripts/release/package.py", "scripts/release/verify_payload.py")),
             (PLATFORMS, ("apps/desktop/src/ui/windows/session.rs", "scripts/probe_profile_maintenance.py",
                          "scripts/probe_profile_restart.py", "scripts/probe_linux_atspi.py",
-                         "scripts/probe_linux_session.py", "scripts/release/next_install.py",
-                         "scripts/release/next_install_layout.py", "scripts/release/fixtures/audio-switch.m4a",
+                         "scripts/probe_linux_session.py", "scripts/release/fixtures/audio-switch.m4a",
                          "scripts/release/plugin_sdk.py", ".github/workflows/plugin-sdk-publish.yml",
                          "scripts/release/fetch-media-sdk.py", "scripts/release/verify-media.py",
                          "scripts/release/media-sdk-prebuilt.lock.json", "scripts/release/sources.lock.json")),
@@ -144,6 +148,7 @@ class PathPolicyTests(unittest.TestCase):
                        "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/0.0.9/bindings.d.ts",
                        "tests/fixtures/sdk/0.0.9/en.md", "tools/cli/sdk_reference.py",
                        "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock",
+                       "scripts/release/next_install.py", "scripts/release/next_install_layout.py",
                        "tests/probes/unknown/fixture.rs", "scripts/release/plugin_runtime.py")),
         ):
             for path in paths:
@@ -160,6 +165,7 @@ class PathPolicyTests(unittest.TestCase):
             "Resources/Plugins/index.json", "Resources/Plugins/README.md",
             "crates/iris-api/README.md", "crates/iris-plugin-sdk/README.md",
             "scripts/build-official-plugins.py", "scripts/official_source.py", "Resources/OfficialSource/0.0.9/inputs.json",
+            "scripts/release/next_install.py", "scripts/release/next_install_layout.py",
             "scripts/run-plugin-v2-ci.py", "scripts/rust_tests.py",
             "scripts/release/plugin_runtime.py", "scripts/ci-changes.py", ".github/workflows/check.yml",
         ]
@@ -317,7 +323,9 @@ class GitChangesTests(unittest.TestCase):
             ("docs/PLUGIN_PLAYBACK.md", SCRIPTS),
             ("scripts/probe_profile_maintenance.py", PLATFORMS),
             ("tests/probes/media/timeline.mkv", PLATFORMS),
-            ("scripts/release/next_install_layout.py", PLATFORMS),
+            ("scripts/release/next_install_layout.py", REBUILD),
+            ("scripts/release/next_install.py", REBUILD),
+            ("tests/probes/webdav_viewer/source.rs", REBUILD),
             ("tests/fixtures/sdk/0.0.9/en.md", REBUILD),
         )
         for index, (path, expected) in enumerate(cases):

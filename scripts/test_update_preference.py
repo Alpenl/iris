@@ -1,0 +1,202 @@
+"""Offline checks of the probe's verifier. No installed player or profile is used."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import probe_update_preference as probe
+else:
+    import probe_update_preference as probe
+
+
+TOKEN = b"83ac" * 16
+OTHER = b"91de" * 16
+PREVIEW = (b"iris-next: preview action=update-policy offline preference-only user-policy=notify "
+           b"policy-source=default update-source=unavailable automatic-check=stopped check-now=stopped "
+           b"download=stopped install=blocked scope=current-player reason=no-next-installation-record "
+           b"selected-policy=disabled confirm=" + TOKEN + b"\n")
+SAVED = (b"iris-next: offline saved action=update-policy user-policy=disabled policy-source=profile "
+         b"update-source=unavailable automatic-check=stopped check-now=stopped download=stopped "
+         b"install=blocked scope=current-player reason=no-next-installation-record\n")
+CANCELLED = b"iris-next: cancelled action=update-policy\n"
+REPLY = b"iris-next-dev: profile maintenance confirmation rejected; preview again\n"
+CHANGED = b"iris-next-dev: profile or update preference changed, review again\n"
+BUSY = b"iris-next-dev: profile in use, close the other instance and try again\n"
+TTY = (b"Save this local preference only. No update source is enabled. "
+       b"Nothing will be sent, downloaded or installed.\nEnter 'confirm " + TOKEN
+       + b"' to save or 'cancel' to keep the current setting.\n")
+
+
+class PreferenceTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = probe.restart.environment("windows" if os.name == "nt" else "profile", root, os.environ)
+        self.player = probe.Preference(Path(sys.executable), root, env)
+        self.player.profile.mkdir(mode=0o700)
+        self.policy = self.player.profile / "update-policy"
+
+    def test_only_the_exact_current_choice_target_and_offline_scope_can_be_confirmed(self):
+        self.assertEqual(probe.preview(PREVIEW, None, "disabled"), TOKEN)
+        for old, new in [
+            (b"notify", b"disabled"), (b"default", b"profile"), (b"disabled", b"pre-download"),
+            (b"offline ", b""), (b"preference-only ", b""), (b"unavailable", b"enabled"),
+            (b"download=stopped", b"download=stage"), (b"install=blocked", b"install=allowed"),
+            (b"check-now=stopped", b"check-now=notify"), (b"automatic-check=stopped", b""),
+            (b"scope=current-player", b"scope=selector-only"),
+            (b"reason=no-next-installation-record", b"reason=manual-installation"),
+            (b"confirm=", b"file=private confirm="), (b"confirm=", b"confirm=" + TOKEN + b" confirm="),
+            (TOKEN, TOKEN.upper()), (TOKEN, TOKEN[:-1]), (b"\n", b""), (b"\n", b"\n" + SAVED),
+        ]:
+            with self.subTest(field=old), self.assertRaises(RuntimeError) as failure:
+                probe.preview(PREVIEW.replace(old, new), None, "disabled")
+            self.assertNotIn(TOKEN.decode(), str(failure.exception))
+            self.assertNotIn("private", str(failure.exception))
+        with self.assertRaises(RuntimeError):
+            probe.preview(PREVIEW, "notify", "disabled")
+
+    def test_failure_requires_the_exact_diagnostic_exit_and_no_stdout(self):
+        probe.outcome(1, b"", BUSY, error="busy")
+        for code, out, err in [(0, b"", BUSY), (2, b"", BUSY), (1, SAVED, BUSY), (1, b"", REPLY),
+                               (1, b"", BUSY + TOKEN), (1, b"", BUSY * 2), (1, b"", b"")]:
+            with self.assertRaises(RuntimeError):
+                probe.outcome(code, out, err, error="busy")
+        for code, out, err in [(1, SAVED, b""), (0, SAVED, b"private"), (0, SAVED * 2, b"")]:
+            with self.assertRaises(RuntimeError):
+                probe.outcome(code, out, err, expected=SAVED)
+
+    def test_slot_check_rejects_a_missing_write_and_side_effects_even_with_correct_bytes(self):
+        case = self.player.case
+        work = self.player.profile / "personal-note"
+        work.write_bytes(b"prior")
+        before = probe.snapshot(case)
+        def check():
+            probe.only_publication(case, before, self.policy, b"disabled")
+
+        with self.assertRaises(RuntimeError):
+            check()
+        self.policy.write_bytes(b"notify")
+        with self.assertRaises(RuntimeError):
+            check()
+        self.policy.write_bytes(b"disabled")
+        check()
+        work.rename(self.player.root / "held")
+        work.write_bytes(b"prior")
+        with self.assertRaises(RuntimeError):
+            check()
+        before = probe.snapshot(case)
+        (self.player.profile / "settings.toml").write_bytes(b"unrelated")
+        with self.assertRaises(RuntimeError):
+            check()
+
+    def exchange(self, decision, reply, out, *, err=b"", code=0, first="", last="",
+                 between=None, terminal=False, prompt=PREVIEW, guidance=TTY):
+        # One private pipe peer verifies the harness itself, never a player substitute.
+        script = (
+            "import os,sys,pathlib\n"
+            f"path=pathlib.Path({str(self.policy.relative_to(self.player.root))!r})\n"
+            f"{first}\n"
+            f"os.write(1, {prompt!r})\n"
+            f"if os.isatty(0) != {terminal!r}: sys.exit(7)\n"
+            f"if os.isatty(0): os.write(2, {guidance!r})\n"
+            "reply=sys.stdin.buffer.readline() if os.isatty(0) else sys.stdin.buffer.read()\n"
+            f"if reply != {reply!r}: sys.exit(8)\n"
+            f"{last}\n"
+            f"os.write(1, {out!r})\n"
+            f"os.write(2, {err!r})\n"
+            f"sys.exit({code})\n"
+        )
+        return probe.dialogue(self.player, ["-I", "-B", "-c", script], None, "disabled",
+                              decision, between=between, terminal=terminal)
+
+    def test_confirmation_needs_fresh_code_and_publication(self):
+        confirm = b"confirm " + TOKEN + b"\n"
+        with self.assertRaises(RuntimeError):
+            self.exchange("save", confirm, SAVED)
+        with self.assertRaises(RuntimeError):
+            self.exchange("cancel", b"cancel\n", CANCELLED)
+        self.player.used.clear()
+        self.assertEqual(self.exchange("save", confirm, SAVED, last="path.write_bytes(b'disabled')"), TOKEN)
+        self.assertEqual(self.policy.read_bytes(), b"disabled")
+
+    def test_cancel_eof_blank_replay_and_truncated_confirmation(self):
+        for decision, reply in [("cancel", b"cancel\n"), ("eof", b""), ("blank", b"\n")]:
+            self.player.used.clear()
+            self.exchange(decision, reply, CANCELLED)
+        self.player.used = {OTHER}
+        self.exchange(OTHER, b"confirm " + OTHER + b"\n", b"", err=REPLY, code=1)
+        self.player.used.clear()
+        self.exchange("truncated", b"confirm " + TOKEN, b"", err=REPLY, code=1)
+        self.player.used = {OTHER}
+        with self.assertRaises(RuntimeError):
+            self.exchange(OTHER, b"confirm " + OTHER + b"\n", SAVED)
+        self.assertFalse(self.policy.exists())
+
+    def test_early_write_cancel_side_effect_or_false_success_is_not_a_pass(self):
+        for action in ("first", "last"):
+            self.player.used.clear()
+            with self.assertRaises(RuntimeError):
+                self.exchange("cancel", b"cancel\n", CANCELLED, **{action: "path.touch()"})
+            self.policy.unlink()
+        self.player.used.clear()
+        with self.assertRaises(RuntimeError):
+            self.exchange("cancel", b"cancel\n", SAVED)
+
+    def test_stale_confirmation_must_preserve_the_intervening_change(self):
+        def intervening():
+            self.policy.write_bytes(b"pre-download")
+
+        confirm = b"confirm " + TOKEN + b"\n"
+        self.exchange("stale", confirm, b"", err=CHANGED, code=1, between=intervening)
+        self.assertEqual(self.policy.read_bytes(), b"pre-download")
+        self.policy.unlink()
+        self.player.used.clear()
+        with self.assertRaises(RuntimeError):
+            self.exchange("stale", confirm, b"", err=CHANGED, code=1, between=intervening,
+                          last="path.write_bytes(b'disabled')")
+
+    def test_unexpected_write_while_checking_contention_must_not_become_the_baseline(self):
+        with self.assertRaisesRegex(RuntimeError, "before a decision"):
+            self.exchange("cancel", b"cancel\n", CANCELLED,
+                          between=lambda: self.policy.write_bytes(b"pre-download"))
+
+    def test_only_the_explicitly_selected_binary_can_count(self):
+        binary = self.player.root / "candidate"
+        binary.write_bytes(b"first")
+
+        def changed(player):
+            self.assertEqual(player.binary, binary)
+            binary.write_bytes(b"second")
+
+        with patch.object(probe.Preference, "verify", changed), self.assertRaisesRegex(RuntimeError, "changed"):
+            probe.run(binary)
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "no local pseudoterminal")
+    def test_terminal_guidance_must_reference_the_same_confirmation_and_cancel(self):
+        self.exchange("cancel", b"cancel\n", CANCELLED, terminal=True)
+        self.player.used.clear()
+        with self.assertRaises(RuntimeError):
+            self.exchange("cancel", b"cancel\n", CANCELLED, terminal=True, guidance=TTY.replace(TOKEN, OTHER))
+
+    def test_isolated_inputs_cleanup_and_no_legacy_environment_on_failure(self):
+        roots = []
+
+        def stop(player):
+            roots.append(player.root)
+            for name in ("HOME", "USERPROFILE", "XDG_DATA_HOME", "TMP", "TEMP", "TMPDIR", "APPDATA"):
+                self.assertEqual(Path(player.env[name]), player.root)
+            self.assertFalse(any(k.startswith("IRIS_") for k in player.env))
+            self.assertTrue(player.parent.is_relative_to(player.root))
+            self.assertFalse(player.profile.exists())
+            raise RuntimeError("simulated stop")
+
+        with patch.dict(os.environ, IRIS_SETTINGS="old", IRIS_DATA_DIR="old-data"), \
+                patch.object(probe.Preference, "verify", stop), self.assertRaisesRegex(RuntimeError, "simulated stop"):
+            probe.run(Path(sys.executable))
+        self.assertFalse(roots[0].exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

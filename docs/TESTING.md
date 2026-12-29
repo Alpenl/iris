@@ -198,6 +198,7 @@ python3 -B scripts/dev.py test playback --session linux-wayland --weston --bin "
 python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordinary" --portable-copy
 python3 -B scripts/probe_profile_maintenance.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_forward_uia.py --ordinary-bin "$ordinary"
+python3 -B scripts/probe_workspace_uia.py --ordinary-bin "$ordinary"
 python3 -B scripts/probe_windows_uia.py --bin "$dev" --local-accessibility
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-x11
 python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-wayland
@@ -212,6 +213,10 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 
 - 每个宿主仅运行对应会话。macOS 核对硬件与软件路径、故障注入、照片及双窗。Windows 核对媒体键盘导航、命令与插件面板、隐私隔离、自动续播、图集失效控件和跨窗反馈。Linux 在两次独立的 Xvfb 与 D-Bus 会话中分别直连 X11 和启动 Weston。在真实 Wayland 会话中去掉 `--weston`。分别记录退出、后端、输入及焦点，自动化不能替代真人读屏。
 - Windows 普通构建在可见交互桌面运行 `probe_forward_uia.py`。用临时资料与三段合成片检查第二进程转发一次、原窗与新窗的播放进度、隐私窗独立及退出后的资料锁释放。检查无文件和验证命令不能转发。仅核对界面与时钟，不证明实际合成输出、物理媒体键或系统文件关联。
+- Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设，另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、旧控件失效和播放进度。来源和参考窗只检查入口，跳过系统文件选择器。
+- Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
+- Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。
+- **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
 - Windows 的 `--local-accessibility` 使用自建窗口核对隐私隔离、离线安装入口、本机诊断和反馈返回，并复用草稿重启演练。Linux 普通程序先跑两次 AT-SPI 和两次 MPRIS，再切换开发构建。每次创建单独的 D-Bus 和 Xvfb 会话，Wayland 还需要 Weston。验证系统树控件、焦点、滑块数值和旧控件失效。截图探针分别核对原生与软件输出，Windows 使用软件输出。
 - 资料探针仅用隔离临时目录验证导入、竞争打开、重启和原件保留。`--portable-copy` 在临时目录中另复制普通程序，避免触碰原程序旁的资料。还要检查普通程序拒绝开发入口。维护探针在同一临时范围内复验旧偏好、附帧笔记、取消与过期确认、备份、补件、恢复和再次打开。检查数据库与原件，保留测试前身份和旧资料。未覆盖真实安装包切换及用户资料。
 - 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
@@ -231,6 +236,26 @@ cargo test --locked -p iris --bin iris -- ui::gallery:: ui::skip:: ui::study:: u
 2. 混合静图与视频，标记选区并检查随机单轮不重复、失焦停止及停止后旧控件退役。另试切图时的延迟评分和笔记冲突，核对原图未改、另一窗口的修订仍在，冲突副本沿用原附件。
 3. 隔离回环服务按区间返回数据，先暂停再复用相同授权。复核接管者读回的整包摘要。加入旧窗口丢弃、目标抢占、相同长度内容替换、过期、错误区间和拒绝重用等反例，逐一核对文件和断点归属。临时资料仅试会话内继续。
 4. 在“离线反馈”暂停和恢复本机诊断，用第二个窗口确认互不影响。检查清空后已附加的预览失效，两个外发开关仍不可用，隐私窗口不记本机诊断且不能附加会话记录。读屏、实窗和远端服务分别记录证据。
+
+### Linux 最小窗首样
+
+在 Linux x86_64 开发环境使用上文的 `$dev`。每次采集独立启动 Xvfb 和 D-Bus，Wayland 另启动嵌套 Weston。对每个后端保留两份新文件，已有文件不会被替换。
+
+```sh
+samples="$(mktemp -d /tmp/iris-visual.XXXXXXXX)" || exit 2
+status=0
+for session in linux-x11 linux-wayland; do
+    for take in first replay; do
+        python3 -B tests/probes/linux_baseline/run.py capture --session "$session" \
+            --bin "$dev" --output "$samples/$session-$take.json" || { status=2; continue 2; }
+    done
+    python3 -B tests/probes/linux_baseline/run.py compare \
+        "$samples/$session-first.json" "$samples/$session-replay.json" || { code=$?; [ "$status" -ge "$code" ] || status=$code; }
+done
+exit "$status"
+```
+
+首窗记录 GPUI 视口、倍率、后端和解码色点。另开同一程序，用 AT-SPI 核对跳转焦点、窗内控件和图片范围，并用合成视频与两张反色图片验证实际大小、放大和反向切换。仅保留局部色点计数与色带宽度，Wayland 不填全局窗位。比较返回 0 表示记录项一致，1 表示有变化，2 表示采集失败、记录不全或不可比。两次一致仍须人工审定，不能补作旧版基准、整屏截图或真实读屏证据。范围见 [M0-2a](ACCEPTANCE.md#m0-2a) 与 [M1-2a](ACCEPTANCE.md#m1-2a)。
 
 ### 离线签名与撤销
 
@@ -290,6 +315,8 @@ cargo test --locked --offline -p iris --features devtools --bin iris -- --ignore
 在已核实提交的干净工作树执行 `python3 -B tests/probes/platform/run.py --plan`，按实际平台用 `--target` 采集，报告放在仓库外。开发机配置不能证明最低支持版本和最老机型。
 
 Windows 普通构建运行 `python -B scripts/probe_animation_uia.py --bin target/debug/iris.exe`。用合成动图同时核对可访问的控件和前台窗口内的实际颜色，覆盖暂停、继续、换片和旧节点退役。另用开发构建运行 `python -B scripts/probe_windows_uia.py --bin target/debug/iris.exe --local-accessibility`，核对游客诊断、离线审核与返回焦点。UIA 结果不替代实际读屏。
+
+在空闲、可见的 Windows 桌面，从仓库根目录对普通构建运行 `python -B scripts/probe_slideshow_uia.py --bin target/debug/iris.exe`。使用同一桌面时不要切换窗口或遮挡画面。探针在临时资料中生成四张纯色图片和一段无声视频。标记第 1 至第 4 项，核对自动跳过视频、暂停后更改间隔、继续、手动回绕后重新计时和停止后的普通翻页。每次取色只读取自启前台窗口内已核验的一个点，画面被遮挡、焦点丢失或权限失效时中止。
 
 ### 选择检查范围
 
@@ -395,9 +422,12 @@ M0 用隔离的主线与重写工作树分别取证。Windows 和 macOS 固定�
 
 使用普通桌面的独立测试会话和开发版程序。对每个可用平台替换下例会话名，Windows 可执行文件带 `.exe`。控件检查支持 `windows`、`macos`、`linux-x11` 与 `linux-wayland`。测量命令仅用于 Windows 和 Linux 的单窗原生探针。保持样本和输出目录相互隔离。
 
+Windows 开发版的控件和延迟测试都选 `--session windows`。在 PowerShell 中先将 `$fresh` 设为新建的空目录。Linux 控件测试自建会话，延迟采集需在对应的 X11 或 Wayland 会话中运行，不能追加 `--weston`。`capture` 和 `verify` 仅在检出注入的延迟时返回 0。
+
 ```sh
 cargo build --locked -p iris --features devtools --bin iris --example ui_gallery
 python3 -B tests/probes/gallery_faults/run.py --session linux-x11 --bin target/debug/examples/ui_gallery
+fresh="$(mktemp -d)" || exit 2
 python3 -B scripts/bench_video_interaction.py capture --session linux-x11 --bin target/debug/iris --pairs 2 --delay-ms 250 --output "$fresh/seek.json"
 python3 -B scripts/bench_video_interaction.py verify "$fresh/seek.json"
 ```

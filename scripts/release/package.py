@@ -312,7 +312,7 @@ def _application_input_paths():
             "tests/fixtures/sdk/0.0.10/viewer_display.json",
             "tests/fixtures/sdk/0.0.10/bindings.rs",
             "tests/fixtures/sdk/0.0.10/bindings.d.ts",
-            "tests/probes/feed/player.rs",
+            "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs",
             "tests/probes/media/timeline.mkv",
             "tests/probes/media/generate.py",
             "tests/probes/plugin_ui/command.js",

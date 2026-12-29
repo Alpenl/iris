@@ -1,5 +1,7 @@
 """The Windows UIA probe must fail closed, even on hosts with no desktop."""
+import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -183,7 +185,15 @@ def local_observations(private):
     rows += ["plugins-refresh ControlType.Button 刷新插件状态 focus=True", close,
              "dialog ControlType.Window 插件中心 background=hidden"]
     if not private:
-        rows += ["plugins-offline-open ControlType.Button 选择离线插件包，核验独立签名审批后再确认安装或更新 focus=True"]
+        inspect = "plugins-bundle-inspect ControlType.Button 核验随附包，查看来源和权限状态，不安装或运行插件 focus=True"
+        rows += [
+            "plugins-offline-open ControlType.Button 选择离线插件包，核验独立签名审批后再确认安装或更新 focus=True",
+            inspect, "dialog ControlType.Window 随附包核验 background=hidden",
+            "bundle iris.guides 0.0.7 ControlType.Group focus=True approval=missing install=denied grants=none running=no",
+            "bundle iris.webdav 0.0.13 ControlType.Group focus=True approval=missing install=denied grants=none running=no",
+            "plugins-refresh ControlType.Button 返回插件列表 focus=True",
+            "dialog ControlType.Window 插件中心 background=hidden", inspect, "retired bundle-list rejected",
+        ]
     rows += ["local private inventory" if private else "local offline inventory", launcher, play, "nodes removed"]
     return "".join(f"42 {row}\n" for row in rows)
 
@@ -210,9 +220,33 @@ class WindowsUIATests(unittest.TestCase):
             ("恢复本窗口的错误计数", "暂停本窗口的错误计数"),
             ("retired pause-recording rejected", "retired pause-recording accepted"),
             ("plugins-offline-open", "plugins-install-review"),
+            ("plugins-bundle-inspect", "plugins-offline-open"),
+            ("iris.guides 0.0.7", "iris.guides 0.0.8"),
+            ("iris.webdav 0.0.13", "iris.guides 0.0.7"),
+            ("ControlType.Group", "ControlType.Button"),
+            ("approval=missing", "approval=valid"),
+            ("install=denied", "install=available"),
+            ("grants=none", "grants=all"),
+            ("running=no", "running=yes"),
+            ("retired bundle-list rejected", "retired bundle-list accepted"),
         ):
             with self.subTest(before=before), self.assertRaises(RuntimeError):
                 probe.validate_local(42, local_observations(False).replace(before, after), private=False)
+
+    def test_recording_remount_is_read_only_and_owner_bound(self):
+        script = probe.local_helper(private=False)
+        start = script.index("function Read-LocalRecording")
+        read = script[start:script.index("function Invoke-LocalButton", start)]
+        for part in ("Assert-IrisOwner $window", "$nodes.Count -gt 1", "$null -eq $owner",
+                     "$owner -ne $player.Id", "ElementNotAvailableException", "Assert-IrisOwner $button",
+                     "$info.AutomationId -cne $id", "$info.Name -cne $label", "$types::Button",
+                     "!$info.IsKeyboardFocusable", "!$info.HasKeyboardFocus", "!$info.IsEnabled"):
+            self.assertIn(part, read)
+        self.assertIn("$script:focused = $button", read)
+        self.assertNotRegex(read, r"\.Invoke\(|SetFocus|Send-IrisKey|Invoke-IrisButton")
+        for button, label in (("old", "start"), ("resume", "stop")):
+            self.assertEqual(script.count(f"Invoke-LocalButton ${button}"), 1)
+            self.assertEqual(script.count(f"Read-LocalRecording ${label}"), 1)
 
     def test_local_helper_only_acts_on_the_owned_account_and_launcher(self):
         for private in (False, True):
@@ -235,6 +269,55 @@ class WindowsUIATests(unittest.TestCase):
         with patch.object(feedback.profile, "PROFILE", "    function Get-ProfileDialog"):
             with self.assertRaises(RuntimeError):
                 probe.local_helper(private=False)
+
+    def test_bundle_check_uses_only_two_read_only_actions_and_real_focus(self):
+        script = probe.local_helper(private=False)
+        allow = script.split("function Invoke-BundleButton", 1)[1].split("function Read-LocalBundle", 1)[0]
+        self.assertIn("Assert-IrisOwner $button", allow)
+        self.assertIn("$privateMode -or !$info.HasKeyboardFocus", allow)
+        self.assertIn("$info.AutomationId -ceq 'plugins-bundle-inspect'", allow)
+        self.assertIn("$info.AutomationId -ceq 'plugins-refresh' -and $info.Name -ceq '返回插件列表'", allow)
+        self.assertNotRegex(allow, r"plugins-(offline|install|browse|examples|close)")
+        read = script.split("function Read-LocalBundle", 1)[1].split("function Test-LocalBundles", 1)[0]
+        for check in ("Assert-IrisOwner $list", "HasKeyboardFocusProperty", "Assert-IrisOwner $row",
+                      "$types::Group", "IsKeyboardFocusable", "TryGetCurrentPattern($invoke",
+                      "缺少匹配的官方签名审批，拒绝安装", "未安装此包，未授权，未运行", "-cne $expected"):
+            self.assertIn(check, read)
+        self.assertNotIn("Write-IrisNode", read)
+        flow = script.split("function Test-LocalBundles", 1)[1].split("$valuePattern =", 1)[0]
+        self.assertNotRegex(flow, r"SetFocus|Send-IrisKey (?!9\b)|Invoke-IrisButton|\.Invoke\(")
+        order = [
+            "Get-IrisTab 'plugins-bundle-inspect'", "Invoke-BundleButton $button",
+            "Get-ProfileDialog '随附包核验'", "Test-LocalButtons $page 'plugins-refresh plugins-close'",
+            "Read-LocalBundle $list 'iris.guides' '0.0.7'", "Send-IrisKey 9",
+            "Read-LocalBundle $list 'iris.webdav' '0.0.13'", "Get-IrisTab 'plugins-refresh' '返回插件列表'",
+            "Invoke-BundleButton $back", "Get-ProfileDialog '插件中心'",
+            "Get-IrisFocus 'plugins-bundle-inspect' $bundleLabel $false", "Test-IrisRetired 'bundle-list'",
+        ]
+        offsets = [flow.index(item) for item in order]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertNotIn("bundle iris.", local_observations(True))
+        self.assertNotRegex(script, r"Invoke-\w+ .*plugins-offline-open|Send-IrisKey 13\b")
+
+    def test_bundle_expectations_cover_both_original_index_digests(self):
+        package_index = Path(__file__).resolve().parents[1] / "Resources/Plugins/index.json"
+        original = json.loads(package_index.read_bytes())["packages"]
+        rows = re.findall(r"Read-LocalBundle \$list '([^']+)' '([^']+)' '[^']+' '([^']+)' '([^']+)'",
+                          probe.local_helper(private=False))
+        self.assertEqual(len(rows), 2)
+        for record, (identity, version, archive, content) in zip(original, rows, strict=True):
+            self.assertEqual((identity, version), (record["id"], record["version"]))
+            for text, field in ((archive, "sha256"), (content, "content_sha256")):
+                self.assertRegex(text, r"^[a-f0-9]{16}( [a-f0-9]{16}){3}$")
+                self.assertEqual(text.replace(" ", ""), record[field])
+        normal = local_observations(False).splitlines()
+        first = next(i for i, line in enumerate(normal) if "bundle iris.guides" in line)
+        normal[first], normal[first + 1] = normal[first + 1], normal[first]
+        with self.assertRaises(RuntimeError):
+            probe.validate_local(42, "\n".join(normal), private=False)
+        private = local_observations(True).replace("42 local private inventory", normal[first])
+        with self.assertRaises(RuntimeError):
+            probe.validate_local(42, private, private=True)
 
     def test_local_windows_are_disposable_and_fail_before_starting_a_later_scenario(self):
         for fault in (None, "timeout", "foreground", "cross-window", "leaked", "restart"):

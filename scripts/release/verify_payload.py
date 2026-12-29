@@ -151,7 +151,7 @@ def required_inputs(manifest: dict) -> set[str]:
         "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
         "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/plugin.json",
         "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
-        "tests/probes/feed/player.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
+        "tests/probes/feed/player.rs", "tests/probes/webdav_viewer/source.rs", "tests/fixtures/sdk/replay.rs", "tests/fixtures/sdk/reviewed.sha256",
         "tests/fixtures/sdk/0.0.3/plugin.json",
         "crates/iris-plugin-sdk/examples/viewer/Cargo.toml", "crates/iris-plugin-sdk/examples/viewer/Cargo.lock",
         "crates/iris-plugin-sdk/examples/viewer/src/lib.rs", "crates/iris-plugin-sdk/examples/viewer/plugin.json",

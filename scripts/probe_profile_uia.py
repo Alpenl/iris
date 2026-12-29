@@ -104,7 +104,8 @@ PROFILE = r"""
 
     function Get-ProfileReturn() {
         $launcher = Get-IrisFocus 'open-palette' '命令面板' $false
-        foreach ($id in 'palette-search', 'palette-back', 'plugins-close', 'plugins-refresh', 'plugins-browse') {
+        foreach ($id in 'palette-search', 'palette-back', 'plugins-close', 'plugins-refresh', 'plugins-browse',
+                 'plugins-bundle-inspect', 'plugins-bundle-list') {
             if (Find-IrisNode $id) { throw 'retained dialog control' }
         }
         return $launcher
@@ -179,7 +180,9 @@ PROFILE = r"""
             if (Find-IrisNode $id) { throw 'unexpected plugin control' }
         }
         if ($privateMode) {
-            if ((Find-IrisNode 'plugins-browse') -or (Find-IrisNode 'plugins-examples')) {
+            if ((Find-IrisNode 'plugins-browse') -or (Find-IrisNode 'plugins-examples') -or
+                (Find-IrisNode 'plugins-offline-open') -or (Find-IrisNode 'plugins-bundle-inspect') -or
+                (Find-IrisNode 'plugins-bundle-list')) {
                 throw 'private directory access'
             }
             if ($old) { return Get-IrisFocus 'plugins-refresh' '刷新插件状态' $false }

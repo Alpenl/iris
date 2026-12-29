@@ -43,7 +43,8 @@ class OfficialSource(unittest.TestCase):
         return root
 
     def reject(self, root):
-        with patch.object(source.subprocess, "run") as runner:
+        error = AssertionError("unverified input reached the builder")
+        with patch.object(source.subprocess, "run", side_effect=error) as runner:
             with self.assertRaises((ValueError, OSError)):
                 source.run(options(output=root / "Resources/Plugins"), root=root)
             runner.assert_not_called()
@@ -95,6 +96,9 @@ class OfficialSource(unittest.TestCase):
         for path in (snap / "Cargo.lock", snap / "Cargo.toml", snap / "tools/cli/Cargo.toml",
                      snap / "crates/iris-api/src/lib.rs", root / "rust-toolchain.toml",
                      root / "crates/iris-plugin-sdk/src/json.rs", root / "crates/iris-plugin-guides/plugin.json",
+                     root / "crates/iris-plugin-webdav/plugin.json",
+                     *(snap / f"crates/iris-plugin-{name}" / file
+                       for name in ("guides", "webdav") for file in ("plugin.json", "src/tests.rs")),
                      root / "crates/iris-plugin-webdav/src/lib.rs", snap / "apps/desktop/build.rs",
                      snap / "apps/desktop/app.ico", snap / "apps/desktop/app.manifest",
                      root / "Resources/Plugins/iris.guides.irisplugin", root / "Resources/Plugins/index.json"):
@@ -105,6 +109,35 @@ class OfficialSource(unittest.TestCase):
                 path.unlink()
                 self.reject(root)
                 path.write_bytes(data)
+
+    def test_active_guest_tests_may_evolve_but_must_be_regular_files(self):
+        root = self.copy()
+        for name in ("guides", "webdav"):
+            relative = Path(f"crates/iris-plugin-{name}/src/tests.rs")
+            path = root / relative
+            path.write_bytes(path.read_bytes() + b"\n// current SDK test\n")
+            with source.workspace(root) as frozen:
+                self.assertEqual((frozen / relative).read_bytes(), (root / source.SNAPSHOT / relative).read_bytes())
+                self.assertNotEqual(path.read_bytes(), (frozen / relative).read_bytes())
+
+            original = root / f"{name}.rs"
+            path.rename(original)
+            with self.subTest(guest=name, kind="missing"):
+                self.reject(root)
+            path.mkdir()
+            with self.subTest(guest=name, kind="directory"):
+                self.reject(root)
+            path.rmdir()
+            path.hardlink_to(original)
+            with self.subTest(guest=name, kind="hardlink"):
+                self.reject(root)
+            path.unlink()
+            if sys.platform != "win32":
+                path.symlink_to(original)
+                with self.subTest(guest=name, kind="symlink"):
+                    self.reject(root)
+                path.unlink()
+            original.rename(path)
 
     def test_extra_files_links_empty_directories_and_unlisted_guests_stop_before_launch(self):
         root = self.copy()

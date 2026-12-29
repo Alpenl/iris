@@ -490,6 +490,43 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
 
 
 LOCAL = r"""
+    # A toggle replaces the palette tree. Only observe the new button.
+    function Read-LocalRecording($label) {
+        if ($privateMode) { throw 'unexpected private toggle' }
+        $id = 'palette-local-recording'
+        $match = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, $id)
+        $button = Wait-Iris 'recording-remount' {
+            $script:stage = 'recording-root'
+            Assert-IrisOwner $window
+            $nodes = $window.FindAll($scope, $match)
+            if ($nodes.Count -gt 1) { throw 'ambiguous toggle' }
+            if (!$nodes.Count) { $script:stage = 'recording-missing'; return }
+            $script:stage = 'recording-owner'
+            try {
+                $node = $nodes[0]
+                $owner = $node.Current.ProcessId
+                if ($null -eq $owner) { $script:stage = 'recording-stale'; return }
+                if ($owner -ne $player.Id) { throw 'wrong owner' }
+                $script:stage = 'recording-label'
+                if ($node.Current.Name -cne $label) { return }
+                $script:stage = 'recording-focus'
+                if (!$node.Current.HasKeyboardFocus) { return }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                $script:stage = 'recording-stale'
+                return
+            }
+            $node
+        }
+        $script:stage = 'recording-bound'
+        Assert-IrisOwner $button
+        $info = $button.Current
+        if ($info.AutomationId -cne $id -or $info.ControlType -ne $types::Button -or
+            $info.Name -cne $label -or !$info.IsKeyboardFocusable -or !$info.IsEnabled -or
+            !$info.HasKeyboardFocus) { throw 'wrong recording control' }
+        $script:focused = $button
+        Write-IrisNode $button 'focus=True'
+    }
+
     function Invoke-LocalButton($button) {
         Assert-IrisOwner $button
         $id = $button.Current.AutomationId
@@ -564,6 +601,68 @@ LOCAL = r"""
         if (($ids -join ' ') -cne $expected) { throw 'unexpected actions' }
     }
 
+    function Invoke-BundleButton($button) {
+        Assert-IrisOwner $button
+        $info = $button.Current
+        if ($privateMode -or !$info.HasKeyboardFocus -or
+            !(($info.AutomationId -ceq 'plugins-bundle-inspect' -and $info.Name -ceq $bundleLabel) -or
+              ($info.AutomationId -ceq 'plugins-refresh' -and $info.Name -ceq '返回插件列表'))) {
+            throw 'unexpected inspection action'
+        }
+        Invoke-IrisButton $button
+    }
+
+    function Read-LocalBundle($list, $id, $version, $permissions, $archive, $content) {
+        $focusedId = [System.Windows.Automation.PropertyCondition]::new($element::HasKeyboardFocusProperty, $true)
+        $row = Wait-Iris 'bundle-focus' {
+            Assert-IrisOwner $list
+            $items = $list.FindAll($scope, $focusedId)
+            if ($items.Count -gt 1) { throw 'ambiguous bundle focus' }
+            if ($items.Count -eq 1) {
+                Assert-IrisOwner $items[0]
+                $info = $items[0].Current
+                if (!$info.IsOffscreen -and $info.Name.StartsWith($id + ' ', [StringComparison]::Ordinal)) {
+                    $items[0]
+                }
+            }
+        }
+        Assert-IrisOwner $row
+        $info = $row.Current
+        $expected = "$id · 版本 $version · API 0.0.9 播放器随附 · 包和内容摘要均与索引一致 " +
+            '发行核验 · 缺少匹配的官方签名审批，拒绝安装 仅查本机记录，未联网查询最新撤销状态。 ' +
+            "本资料 · 未安装此包，未授权，未运行 声明权限 · $permissions 包 SHA-256 · $archive 内容 SHA-256 · $content"
+        $action = $null
+        if ($info.ControlType -ne $types::Group -or !$info.HasKeyboardFocus -or !$info.IsKeyboardFocusable -or
+            !$info.IsEnabled -or $row.TryGetCurrentPattern($invoke, [ref]$action) -or
+            ($info.Name -creplace '\s+', ' ') -cne $expected) { throw 'unexpected bundle details' }
+        $script:focused = $row
+        # Emit only the fixed public identity after verifying the entire label.
+        [Console]::WriteLine(('{0} bundle {1} {2} {3} focus={4} approval=missing install=denied grants=none running=no' -f
+            $info.ProcessId, $id, $version, $info.ControlType.ProgrammaticName, $info.HasKeyboardFocus))
+    }
+
+    function Test-LocalBundles($inventory) {
+        $bundleLabel = '核验随附包，查看来源和权限状态，不安装或运行插件'
+        $actions = 'plugins-browse plugins-examples plugins-refresh plugins-close plugins-offline-open plugins-bundle-inspect'
+        Test-LocalButtons $inventory $actions
+        $button = Get-IrisTab 'plugins-bundle-inspect' $bundleLabel
+        Invoke-BundleButton $button
+        $page = Get-ProfileDialog '随附包核验'
+        Test-LocalButtons $page 'plugins-refresh plugins-close'
+        $list = Wait-Iris 'bundle-list' { Find-IrisNode 'plugins-bundle-list' $page }
+        if ($list.Current.ControlType -ne $types::Group) { throw 'wrong bundle list' }
+        Read-LocalBundle $list 'iris.guides' '0.0.7' '叠加画面、显示状态项、显示侧栏、发送通知' '130781f47abda859 0c5661e030d3a5bf b66bb3dcb86412d1 4175a6e98a2b78aa' 'f34bc9daf9a762fa 2f37ddac02cd62c8 717d3bb106b1e6c3 618b668d8260e058'
+        Send-IrisKey 9
+        Read-LocalBundle $list 'iris.webdav' '0.0.13' '提供媒体来源、发送 HTTP 请求、使用凭据存储、显示对话框、发送通知' '3934fadbc5e397c2 60788dce5ae7eaea c2ae5deb12b12c6d 34024ce77ab77249' '0e12c4de5631b4ae 30857c183b6c74f2 1a42723a4473ce4a 8941c34fcd1099b6'
+        $back = Get-IrisTab 'plugins-refresh' '返回插件列表'
+        Invoke-BundleButton $back
+        $page = Get-ProfileDialog '插件中心'
+        Test-LocalButtons $page $actions
+        $null = Get-IrisFocus 'plugins-bundle-inspect' $bundleLabel $false $page
+        if (Find-IrisNode 'plugins-bundle-list') { throw 'retained bundle result' }
+        Test-IrisRetired 'bundle-list' { $null = $list.GetCurrentPropertyValue($element::NameProperty) }
+    }
+
     $valuePattern = [System.Windows.Automation.ValuePattern]::Pattern
     $pause = Pause-IrisTrack
     if ($privateMode) { Test-IrisStatus 'launch-mode' '隐私窗口（实验）' }
@@ -580,7 +679,7 @@ LOCAL = r"""
         Test-LocalNotice $page 'recording'
         $old = Get-ProfileResult $page '本机诊断' 'palette-local-recording' $stop
         Invoke-LocalButton $old
-        $null = Get-IrisFocus 'palette-local-recording' $start $false
+        Read-LocalRecording $start
         $page = Get-ProfileDialog '账号与同步'
         Test-LocalNotice $page 'paused' $true
         $launcher = Close-LocalAccount
@@ -588,7 +687,7 @@ LOCAL = r"""
         Test-LocalNotice $page 'paused'
         $resume = Get-ProfileResult $page '本机诊断' 'palette-local-recording' $start
         Invoke-LocalButton $resume
-        $null = Get-IrisFocus 'palette-local-recording' $stop $false
+        Read-LocalRecording $stop
         $page = Get-ProfileDialog '账号与同步'
         Test-LocalNotice $page 'recording' $true
         Test-IrisRetired 'pause-recording' { $null = $old.GetCurrentPropertyValue($element::NameProperty) }
@@ -641,7 +740,7 @@ LOCAL = r"""
         [Console]::WriteLine(('{0} local private inventory' -f $player.Id))
     } else {
         $null = Get-IrisTab 'plugins-offline-open' '选择离线插件包，核验独立签名审批后再确认安装或更新'
-        Test-LocalButtons $inventory 'plugins-browse plugins-examples plugins-refresh plugins-close plugins-offline-open'
+        Test-LocalBundles $inventory
         [Console]::WriteLine(('{0} local offline inventory' -f $player.Id))
     }
     Send-IrisKey 27
@@ -790,8 +889,15 @@ def validate_local(pid, output, *, private):
     if private:
         expected += ["local private inventory"]
     else:
-        expected += [focus("plugins-offline-open", "选择离线插件包，核验独立签名审批后再确认安装或更新"),
-                     "local offline inventory"]
+        inspect = focus("plugins-bundle-inspect", "核验随附包，查看来源和权限状态，不安装或运行插件")
+        denied = "ControlType.Group focus=True approval=missing install=denied grants=none running=no"
+        expected += [
+            focus("plugins-offline-open", "选择离线插件包，核验独立签名审批后再确认安装或更新"),
+            inspect, dialog("随附包核验"),
+            f"bundle iris.guides 0.0.7 {denied}", f"bundle iris.webdav 0.0.13 {denied}",
+            focus("plugins-refresh", "返回插件列表"), dialog("插件中心"), inspect,
+            "retired bundle-list rejected", "local offline inventory",
+        ]
     _compare(pid, output, [*expected, launcher, play, "nodes removed"])
 
 

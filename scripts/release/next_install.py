@@ -20,11 +20,13 @@ Never point the scratch argument at an installation or profile.
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import hashlib
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import runpy
+import shutil
 import stat
 import struct
 import sys
@@ -393,6 +395,28 @@ def _assemble(folder, build, additions, extras, source):
     return result
 
 
+def _publish(source, target):
+    """Move an entry out of private staging without replacing a late file."""
+    if os.path.lexists(target):
+        raise FileExistsError("destination already in use")
+    if os.name == "nt" or source.is_dir():
+        # Windows rename never replaces. A POSIX directory rename cannot
+        # replace a file, link or populated directory.
+        source.rename(target)
+        return
+    # POSIX rename would overwrite an intervening file. Link from the same
+    # filesystem, or copy exclusively on volumes without hard link support.
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        with source.open("rb") as data, target.open("xb") as sink:
+            shutil.copyfileobj(data, sink)
+            os.fchmod(sink.fileno(), stat.S_IMODE(os.fstat(data.fileno()).st_mode))
+    source.unlink()
+
+
 @contextmanager
 def _prepare(output, marker):
     """Assemble beside the requested output. Leave existing directories untouched."""
@@ -404,8 +428,10 @@ def _prepare(output, marker):
         yield scratch
         # A failed handoff without the final index remains unverifiable.
         output.mkdir(mode=0o700)
+        owner = _directory_id(_directory(output))
         for child in sorted(scratch.iterdir(), key=lambda p: p.name == marker):
-            child.rename(output / child.name)
+            require(_directory_id(_directory(output)) == owner, "replaced output directory")
+            _publish(child, output / child.name)
 
 
 def stage(payload, build_path, digest, output):
@@ -469,8 +495,10 @@ def _materialize(output, index, destination, files):
         _stream(raw, expected)
         raw.seek(0)
         with zipfile.ZipFile(raw) as archive:
-            require(archive.namelist() == [f"{source.name}/{n}" for n in sorted(files)],
-                    "unexpected ZIP member list")
+            # Recovery may need a subset, but must still verify the whole
+            # pinned archive and its original member list.
+            members = sorted(key.removeprefix("payload/") for key in index["files"] if key.startswith("payload/"))
+            require(archive.namelist() == members, "unexpected ZIP member list")
             _copy_files(source, destination, files, archive)
 
 
@@ -524,27 +552,51 @@ class _Copy:
         if self.entry:
             self.entry.probe()
 
-    def remove(self):
+    def _recover(self, source, index, removed, emptied):
+        if removed:
+            # Re-read the exact pinned generation, never the upgrade. Check
+            # every missing byte in private staging before republishing any.
+            self._check_directory(_directory(self.base))
+            names = {(self.base / name).relative_to(self.folder).as_posix(): name for name in removed}
+            files = {relative: self.records[name] for relative, name in names.items()}
+            with TemporaryDirectory(prefix="", dir=self.base.parent) as work:
+                recovery = Path(work)
+                _windows_tree(recovery, files)
+                _materialize(source, index, recovery, files)
+                _inventory(recovery, files)
+                for path in reversed(emptied):
+                    self._check_directory(_directory(path.parent))
+                    path.mkdir(mode=0o700)
+                    self.directories[path] = _directory_id(path)
+                for relative, name in names.items():
+                    target = self.base / name
+                    self._check_directory(_directory(target.parent))
+                    _publish(recovery / relative, target)
+                    self.stamps[name] = _stamp(target.lstat())
+        self._check_program()
+        if self.entry:
+            self.entry.restore()
+
+    def remove(self, source, index):
         root = self.base
         if self.entry:
             self.entry.probe()
             self.entry.path.unlink()
-        for number, (name, stamp) in enumerate(self.stamps.items()):
-            path = root / name
-            self._check_directory(_directory(path.parent))
-            require(_stamp(path.lstat()) == stamp, "replaced rehearsal file")
-            try:
+        removed, emptied = [], []
+        try:
+            for name, stamp in self.stamps.items():
+                path = root / name
+                self._check_directory(_directory(path.parent))
+                require(_stamp(path.lstat()) == stamp, "replaced rehearsal file")
                 path.unlink()
-            except OSError:
-                # Keep the original launch path if a lock prevented removal
-                # from starting. Never publish a link to a partial copy.
-                if number == 0 and self.entry:
-                    self._check_program()
-                    self.entry.restore()
-                raise
-        for path in sorted(self.directories, key=lambda p: len(p.parts), reverse=True):
-            self._check_directory(_directory(path))
-            path.rmdir()
+                removed.append(name)
+            for path in sorted(self.directories, key=lambda p: len(p.parts), reverse=True):
+                self._check_directory(_directory(path))
+                path.rmdir()
+                emptied.append(path)
+        except (OSError, ValueError):
+            self._recover(source, index, removed, emptied)
+            raise
 
 
 def _create_locations(scratch, paths):
@@ -667,14 +719,16 @@ class _Rehearsal:
     def _retire(self, retiring):
         # If even one replacement is damaged, leave every previous copy intact.
         self.probe()
+        sources = {base: (source, index) for source, index, base, _, _ in self.sources}
         for copy in retiring:
-            copy.remove()
+            copy.remove(*sources[copy.base])
             self.copies.remove(copy)
 
     def retire_previous(self):
-        require(len(self.copies) == len(self.sources), "incomplete rehearsal")
-        newest = {copy.channel: copy for copy in self.copies}
-        self._retire([copy for copy in self.copies if newest[copy.channel] is not copy])
+        # A prior attempt may have retired other channels successfully.
+        newest = {index["identity"]["channel"]: base for _, index, base, _, _ in self.sources}
+        require({copy.channel: copy.base for copy in self.copies} == newest, "incomplete rehearsal")
+        self._retire([copy for copy in self.copies if newest[copy.channel] != copy.base])
         self.probe()
 
     def clear(self):

@@ -147,6 +147,18 @@ class ProfileUIATests(unittest.TestCase):
         offsets = [dialog.index(line) for line in checks]
         self.assertEqual(offsets, sorted(offsets))
 
+    def test_private_window_and_closed_dialog_hide_bundled_packages(self):
+        script = probe.helper()
+        check = script.split("function Test-ProfilePluginPage", 1)[1].split("function Test-ProfilePlugins", 1)[0]
+        private = check.split("if ($privateMode)", 1)[1].split("throw 'private directory access'", 1)[0]
+        closed = script.split("function Get-ProfileReturn", 1)[1].split("function Test-ProfileSettings", 1)[0]
+        self.assertIn("Find-IrisNode 'plugins-offline-open'", private)
+        for node in ("plugins-bundle-inspect", "plugins-bundle-list"):
+            self.assertIn(f"Find-IrisNode '{node}'", private)
+            self.assertIn(node, closed)
+        self.assertNotIn("Invoke-BundleButton", script)
+        self.assertNotIn("Get-IrisTab 'plugins-bundle-inspect'", script)
+
     def test_refresh_rechecks_identity_after_a_retired_inventory_button(self):
         body = probe.helper().split("function Test-ProfilePluginPage", 1)[1]
         query = body.split("Wait-Iris 'plugin-inventory'", 1)[1].split("$null = Get-ProfileDialog", 1)[0]

@@ -15,6 +15,9 @@ REBUILD_FILES = {
     "rust-toolchain.toml",
     PLUGIN_BUILDER,
     "scripts/official_source.py",
+    # The official source verifier imports its file and directory checks here.
+    "scripts/release/next_install.py",
+    "scripts/release/next_install_layout.py",
     "scripts/run-plugin-v2-ci.py",
     "scripts/run_evidence.py",
     "scripts/release/plugin_runtime.py",

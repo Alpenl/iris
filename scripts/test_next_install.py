@@ -1,5 +1,6 @@
 """Never launch, install, register or sign the fixture executables."""
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 from hashlib import sha256
 import io
 import json
@@ -536,6 +537,30 @@ class NextInstallTests(_Fixture):
             self.stage(manifest)
         self.assertFalse(self.out.exists())
 
+    def test_late_arriving_file_is_not_replaced_during_stage_handoff(self):
+        original = self.source()
+        claimed = self.out / "next-build.json"
+        mkdir = Path.mkdir
+
+        def claim(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if path == self.out:
+                claimed.write_bytes(b"another owner's file")
+
+        with patch.object(Path, "mkdir", claim), self.assertRaises(FileExistsError):
+            self.stage(original)
+        self.assertEqual(claimed.read_bytes(), b"another owner's file")
+        self.assertFalse((self.out / "assembly.json").exists())
+
+    def test_fresh_install_on_a_volume_without_hard_links(self):
+        manifest = self.source(form="windows-zip")
+        unsupported = errno.EPERM if os.name == "nt" else errno.ENOTSUP
+        with patch.object(os, "link", side_effect=OSError(unsupported, "no hard links")):
+            _, digest = self.stage(manifest)
+            report = install.rehearse([(self.out, digest)], self.root / "z")
+        self.assertEqual(report["removed_files"], 3)
+        install.verify(self.out, digest)
+
     @unittest.skipIf(os.name == "nt", "ordinary Windows accounts may lack symlink privilege")
     def test_input_and_output_links_cannot_escape(self):
         manifest = self.source()
@@ -910,6 +935,133 @@ class NextRehearsalTests(_Fixture):
             trial.clear()
         self.assertEqual(path.read_bytes(), b"other application")
         self.assertTrue((copy.folder / "AppRun").is_file())
+
+    def test_late_locked_file_during_upgrade_restores_old_program_and_can_retry(self):
+        for case, (target, form) in enumerate([
+            ("windows-x86_64", "windows-zip"), ("windows-x86_64", "windows-setup"),
+            ("macos-arm64", "macos-app"), ("linux-x86_64", "linux-extracted"),
+        ]):
+            with self.subTest(form=form):
+                offers = ["png"] if target.startswith("linux") and os.name != "nt" else []
+                old = self.candidate("dev", 7, target, form, open_with=offers)
+                new = self.candidate("dev", 8, target, form)
+                trial = install._Rehearsal([old, new], self.root / str(case))
+                trial.populate()
+                previous, replacement = trial.copies
+                originals = {previous.base / name: (previous.base / name).read_bytes()
+                             for name in previous.stamps}
+                if previous.entry:
+                    originals[previous.entry.path] = previous.entry.data
+                unlink = Path.unlink
+                removed = []
+
+                def block_second(path, *args, **kwargs):
+                    if path.is_relative_to(previous.base):
+                        if removed:
+                            raise PermissionError("file busy")
+                        removed.append(path)
+                    return unlink(path, *args, **kwargs)
+
+                with patch.object(Path, "unlink", block_second), self.assertRaises(PermissionError):
+                    trial.retire_previous()
+                self.assertEqual(len(removed), 1)
+                self.assertTrue(all(path.is_file() for path in originals))
+                for path, data in originals.items():
+                    self.assertEqual(path.read_bytes(), data)
+                trial.probe()
+                trial.retire_previous()
+                self.assertEqual(trial.copies, [replacement])
+                trial.clear()
+
+    def test_uninstall_stops_at_locked_directory_and_restores_the_verified_tree(self):
+        inputs = [self.candidate("stable", number) for number in (7, 8)]
+        trial = install._Rehearsal(inputs, self.root / "l")
+        trial.populate()
+        trial.retire_previous()
+        current, = trial.copies
+        rmdir = Path.rmdir
+
+        def locked(path):
+            if path == current.base:
+                raise PermissionError("locked generation")
+            return rmdir(path)
+
+        with patch.object(Path, "rmdir", locked), self.assertRaises(PermissionError):
+            trial.clear()
+        self.assertTrue((current.folder / "iris.exe").is_file())
+        trial.probe()
+        trial.clear()
+
+    def test_retry_only_retires_outdated_channels_that_are_still_present(self):
+        candidates = [self.candidate(channel, number) for number in (7, 8)
+                      for channel in ("stable", "preview")]
+        trial = install._Rehearsal(candidates, self.root / "r")
+        trial.populate()
+        first, second, *current = trial.copies
+        unlink = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path.is_relative_to(second.base):
+                raise PermissionError("other channel busy")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", locked), self.assertRaises(PermissionError):
+            trial.retire_previous()
+        self.assertFalse(first.base.exists())
+        trial.probe()
+        trial.retire_previous()
+        self.assertEqual(trial.copies, current)
+        trial.clear()
+
+    def test_late_file_takeover_during_recovery_is_preserved(self):
+        candidate = self.candidate("dev")
+        trial = install._Rehearsal([candidate], self.root / "f")
+        trial.populate()
+        copy, = trial.copies
+        unlink = Path.unlink
+        removed = []
+
+        def conflict(path, *args, **kwargs):
+            if path.is_relative_to(copy.base):
+                if removed:
+                    removed[0].write_bytes(b"new user file")
+                    raise PermissionError("busy")
+                removed.append(path)
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", conflict), self.assertRaises(FileExistsError):
+            trial.clear()
+        self.assertEqual(removed[0].read_bytes(), b"new user file")
+        with self.assertRaises(ValueError):
+            trial.clear()
+        self.assertEqual(removed[0].read_bytes(), b"new user file")
+        self.assertFalse((trial.scratch / "rehearsal.json").exists())
+        install.verify(*candidate)
+
+    def test_recovery_never_stages_inside_a_replaced_install_directory(self):
+        trial = install._Rehearsal([self.candidate("stable")], self.root / "a")
+        trial.populate()
+        copy, = trial.copies
+        parent = copy.base.parent
+        unlink = Path.unlink
+        removed = []
+
+        def replace_parent(path, *args, **kwargs):
+            if path.is_relative_to(copy.base):
+                if removed:
+                    parent.rename(self.root / "moved")
+                    copy.base.mkdir(parents=True)
+                    (copy.base / "new.txt").write_bytes(b"keep")
+                    raise PermissionError("changed owner")
+                removed.append(path)
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", replace_parent), \
+                patch.object(install, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as work, \
+                self.assertRaisesRegex(ValueError, "replaced rehearsal directory"):
+            trial.clear()
+        work.assert_not_called()
+        self.assertEqual((copy.base / "new.txt").read_bytes(), b"keep")
 
     def test_desktop_entries_target_the_latest_generation_and_cleanup_is_exclusive(self):
         inputs = [self.candidate(channel, build, "linux-x86_64", "linux-extracted", open_with=["mp4"])

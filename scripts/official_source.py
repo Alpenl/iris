@@ -92,6 +92,9 @@ def _inputs(root, spec):
         # both copies so a change in either checkout is still rejected.
         manifest = base + "plugin.json"
         _pinned(root / manifest, spec["files"][manifest])
+        # The active SDK tests can evolve. Their paths must still be regular
+        # files in the source archive, even though the replay uses old tests.
+        _small(root / base / "src/tests.rs")
     files = {}
     for name, expected in spec["files"].items():
         source = root / SNAPSHOT if name in spec["overlay"] else root

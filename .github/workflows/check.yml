@@ -603,6 +603,9 @@ jobs:
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
+      - name: Check macOS gallery linkage without opening a window
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo run --locked -p iris --features devtools --example ui_gallery -- --help
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
