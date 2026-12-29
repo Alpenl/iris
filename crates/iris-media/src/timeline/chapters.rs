@@ -173,7 +173,18 @@ fn consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof() {
     stage(&player, &rx, "clear A–B", |u| {
         u.state.ab_loop == AbLoop::Off
     });
-    stage(&player, &rx, "normal EOF after clear", |u| u.state.ended);
+    // Cross B on the normal playback clock before waiting for the end.
+    // This distinguishes a loop surviving clear from a stall on the last
+    // stretch. Keep each transition under the same frame deadline as a lap.
+    stage(&player, &rx, "past former B after clear", |u| {
+        assert_eq!(u.state.ab_loop, AbLoop::Off);
+        assert!(!u.state.ended && !u.state.paused);
+        u.state.position >= ms(2200)
+    });
+    stage(&player, &rx, "normal EOF after clear", |u| {
+        assert_eq!(u.state.ab_loop, AbLoop::Off);
+        u.state.ended
+    });
     // Leave this load with a new, active interval. Closing must not rely on
     // the earlier successful clear to isolate the next playback.
     send(Action::Seek(ms(1000)));
