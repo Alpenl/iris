@@ -3,6 +3,7 @@
 mod access;
 mod actions;
 mod capture;
+mod color;
 mod export;
 mod photo;
 mod report;
@@ -36,6 +37,7 @@ const READ_ONLY: &str = "当前模式仅可查看，复制和导出已停用。"
 pub(super) struct Details {
     owner: Option<LoadId>,
     pixels: Option<(u32, u32)>,
+    source_color: Option<Arc<iris_media::SourceColor>>,
     pending: Option<PathBuf>,
     photo: Option<Photo>,
     stats: stats::Received,
@@ -92,7 +94,12 @@ impl Details {
             self.photo = self
                 .pending
                 .take()
-                .filter(|_| update.state.still_image && self.pixels.is_some())
+                .filter(|_| {
+                    update.state.still_image
+                        && !update.state.animated_image
+                        && !update.state.animation_failed
+                        && self.pixels.is_some()
+                })
                 .and_then(|path| Photo::decoded(&path, update.still_revision?));
         }
     }
@@ -137,6 +144,9 @@ impl Desktop {
             self.video.layout(),
             self.details.captions,
         );
+        if let Some(source) = self.details.source_color.as_deref() {
+            color::append(&mut body, source);
+        }
         let access = Access::new(owner, self.mode);
         let normal = access.normal;
         let photo = self.current_photo();

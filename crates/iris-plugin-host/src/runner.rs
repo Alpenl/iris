@@ -1,9 +1,10 @@
-//! Lazy, bounded notification previews for locally reviewed, signed releases.
+//! Lazy, bounded commands for locally reviewed, signed releases.
 //! The in-process interpreter is never an entry point for arbitrary packages,
 //! network or local media access. A command keeps the existing UI session.
 mod lane;
 #[cfg(test)]
 mod tests;
+pub use crate::runtime::PHOTO_COMPARE;
 use crate::{
     Capability,
     catalog::LocalTrust,
@@ -30,6 +31,16 @@ pub type Installation = (InstallStore, SelectedRelease, LocalTrust);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     PreviewNotifications,
+    ComparePhotos { source: u64, revision: u64 },
+}
+
+impl Mode {
+    pub fn comparison(folder: crate::culling::Folder) -> Self {
+        Self::ComparePhotos {
+            source: folder.source,
+            revision: folder.revision,
+        }
+    }
 }
 
 pub struct Command<'a> {
@@ -63,9 +74,16 @@ pub struct Runner {
 
 impl Runner {
     pub fn supports(mode: Mode, access: Access) -> bool {
-        matches!(mode, Mode::PreviewNotifications)
-            && access.requester == Requester::User
-            && access.capability == Capability::Notifications
+        access.requester == Requester::User
+            && match mode {
+                Mode::PreviewNotifications => access.capability == Capability::Notifications,
+                Mode::ComparePhotos { source, revision } => {
+                    source != 0
+                        && revision != 0
+                        && access
+                            == Access::local(Capability::UiModal, Requester::User, source, revision)
+                }
+            }
     }
 
     pub fn submit(
@@ -86,6 +104,10 @@ impl Runner {
         } = request;
         session.expire();
         if !Self::supports(mode, access)
+            || (matches!(mode, Mode::ComparePhotos { .. })
+                && (id != PHOTO_COMPARE
+                    || !matches!(scope, Scope::Normal {profile, window, view, media}
+                    if profile != 0 && window != 0 && view != 0 && media != 0)))
             || !session.is_enabled(owner)
             || !session.holds(index, access, binding)
             || !matches!(scope, Scope::Normal { .. })

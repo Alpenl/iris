@@ -261,6 +261,7 @@ impl Clock {
             Mode::PreviewNotifications => {
                 engine.preview_notifications(&package, &trust, invocation)
             }
+            Mode::ComparePhotos { .. } => engine.compare_photos(&package, &trust, invocation),
         };
         self.lock().active = None;
         if let Some(error) = completion.transport_error() {

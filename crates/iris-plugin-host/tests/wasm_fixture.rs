@@ -119,8 +119,17 @@ fn export(selected: &Path) -> io::Result<LocalApproval> {
     let manifest = inspect_archive(&bytes).unwrap();
     assert_eq!(manifest.id, ID);
     assert_eq!(manifest.permissions, [Capability::Notifications]);
-    let sha256: [u8; 32] = digest(&SHA256, &bytes).as_ref().try_into().unwrap();
-    let name = format!("{ID}-v{VERSION}.irisplugin");
+    export_release(&root, &bytes, ID, REPOSITORY)
+}
+
+fn export_release(
+    root: &Path,
+    bytes: &[u8],
+    id: &str,
+    repository: &str,
+) -> io::Result<LocalApproval> {
+    let sha256: [u8; 32] = digest(&SHA256, bytes).as_ref().try_into().unwrap();
+    let name = format!("{id}-v{VERSION}.irisplugin");
     let sums = format!("{}  {name}\n", hex_encode(&sha256));
     let (public_key, signature) = sign(sums.as_bytes());
     let now = SystemTime::now()
@@ -129,8 +138,8 @@ fn export(selected: &Path) -> io::Result<LocalApproval> {
         .as_secs();
     let scope = LocalApproval {
         public_key,
-        repository: REPOSITORY.into(),
-        plugin_id: ID.into(),
+        repository: repository.into(),
+        plugin_id: id.into(),
         version: VERSION.into(),
         sha256,
         host_version: env!("CARGO_PKG_VERSION").into(),
@@ -150,7 +159,7 @@ fn export(selected: &Path) -> io::Result<LocalApproval> {
     let trust = root.join("trust");
     private_dir(&release)?;
     private_dir(&trust)?;
-    publish(&release.join(name), &bytes)?;
+    publish(&release.join(name), bytes)?;
     publish(&release.join("SHA256SUMS"), sums.as_bytes())?;
     publish(&release.join("SHA256SUMS.sig"), &signature)?;
     publish(
@@ -165,6 +174,40 @@ fn export(selected: &Path) -> io::Result<LocalApproval> {
 fn install_wasm_fixture() {
     let path = env::var_os("IRIS_WASM_FIXTURE_DIR").expect("set IRIS_WASM_FIXTURE_DIR explicitly");
     export(Path::new(&path)).expect("expected an empty private directory under the temp root");
+}
+
+/// Only the explicitly selected example archive may use this exercise.
+/// Sign its exact reviewed bytes. Never rebuild or modify its Wasm payload.
+#[test]
+#[ignore = "requires the SDK culling package, expected digest and an empty private temporary directory"]
+fn install_culling_fixture() {
+    let input =
+        PathBuf::from(env::var_os("IRIS_CULLING_PACKAGE").expect("set IRIS_CULLING_PACKAGE"));
+    let expected = env::var("IRIS_CULLING_SHA256").expect("set IRIS_CULLING_SHA256");
+    let output = env::var_os("IRIS_CULLING_FIXTURE_DIR").expect("set IRIS_CULLING_FIXTURE_DIR");
+    let root = output_dir(Path::new(&output)).expect("empty private directory under temp");
+    let (bytes, stamp) =
+        iris_base::fs_util::read_stamped_file_bounded(&input, iris_api::PACKAGE_LIMIT)
+            .unwrap()
+            .expect("existing SDK example");
+    assert_eq!(
+        hex_encode(digest(&SHA256, &bytes).as_ref()),
+        expected.to_ascii_lowercase()
+    );
+    let manifest = inspect_archive(&bytes).unwrap();
+    assert_eq!(manifest.id, "example.culling");
+    assert_eq!(manifest.version, VERSION);
+    assert_eq!(manifest.entry.as_deref(), Some("plugin.wasm"));
+    assert_eq!(
+        manifest.permissions,
+        [Capability::UiModal, Capability::Annotations]
+    );
+    assert!(manifest.dependencies.is_empty());
+    assert!(
+        matches!(manifest.commands.as_slice(), [c] if c.id == iris_plugin_host::runner::PHOTO_COMPARE)
+    );
+    iris_base::fs_util::FileStamp::verify(&input, Some(&stamp)).unwrap();
+    export_release(&root, &bytes, &manifest.id, "offline/culling-fixture").unwrap();
 }
 
 // Only test-owned scratch directories are removed. The manual export never

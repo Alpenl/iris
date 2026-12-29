@@ -312,6 +312,7 @@ jobs:
           export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
           echo "PULSE_SERVER=$PULSE_SERVER" >> "$GITHUB_ENV"
           test "$(pactl get-default-sink)" = iris_ci
+          echo "IRIS_TEST_SYSTEM_AUDIO=1" >> "$GITHUB_ENV"
       - name: Link desktop, inspect the loader and verify offline playback
         shell: bash
         run: |

@@ -2758,6 +2758,7 @@ dependencies = [
  "iris-core",
  "tempfile",
  "url",
+ "zip",
 ]
 
 [[package]]
@@ -2830,6 +2831,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-example-culling"
+version = "0.0.1"
+dependencies = [
+ "iris-plugin-sdk",
+]
+
+[[package]]
 name = "iris-example-minutes"
 version = "0.0.1"
 dependencies = [
@@ -2896,6 +2904,7 @@ dependencies = [
 name = "iris-media"
 version = "0.0.67"
 dependencies = [
+ "gif",
  "image-webp",
  "iris-base",
  "iris-core",

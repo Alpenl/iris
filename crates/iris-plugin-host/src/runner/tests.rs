@@ -16,6 +16,8 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+mod comparison;
+
 const ID: &str = "demo.notifications";
 const WINDOW: Scope = Scope::normal(1, 2, 3, 4);
 const SIBLING: Scope = Scope::normal(1, 8, 3, 4);
@@ -39,6 +41,10 @@ struct Fixture {
 
 impl Fixture {
     fn install(module: Vec<u8>) -> Self {
+        Self::with_manifest(module, META)
+    }
+
+    fn with_manifest(module: Vec<u8>, manifest: &[u8]) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let root = std::env::temp_dir().join(format!(
             "iris-runner-{}-{}",
@@ -50,7 +56,10 @@ impl Fixture {
         fs::create_dir(root.join("store")).unwrap();
         let store = InstallStore::open(&root.join("store"), ProfileMode::Normal).unwrap();
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, data) in [("plugin.json", META), ("plugin.wasm", module.as_slice())] {
+        for (name, data) in [
+            ("plugin.json", manifest),
+            ("plugin.wasm", module.as_slice()),
+        ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(data).unwrap();
         }

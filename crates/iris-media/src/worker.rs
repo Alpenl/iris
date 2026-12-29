@@ -10,6 +10,7 @@ use std::{
 };
 
 mod audio_output;
+pub(crate) mod color;
 mod decoder;
 mod levels;
 #[cfg(all(test, target_os = "macos"))]
@@ -19,7 +20,12 @@ pub(crate) mod subtitles;
 mod transport;
 use transport::Receipts;
 
+#[cfg(test)]
 fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
+    open_with_sink::<true>(levels)
+}
+
+fn open_with_sink<const TIMED_NULL: bool>(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
     let mut client = super::local::local_client()?;
     client.set_option("ab-loop-count", "inf")?;
     client.set_option("audio-pitch-correction", "yes")?;
@@ -30,10 +36,9 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
     )?;
     client.set_option("volume", &levels::mpv_volume(levels.volume).to_string())?;
     audio_output::configure(&mut client)?;
-    // Unit tests must advance audio without requiring a sound device or
-    // selecting the developer's speakers. Integration builds retain system AO.
-    #[cfg(test)]
-    {
+    // Media unit tests and explicitly silent desktop exercises only.
+    #[cfg(any(test, feature = "test-audio-clock"))]
+    if cfg!(test) || TIMED_NULL {
         client.set_option("ao", "null")?;
         // With gapless playback mpv can seek back to A while B is still
         // buffered. Keep the timed null sink small enough to observe the
@@ -83,6 +88,7 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
 struct Observed {
     state: State,
     decoder: decoder::Settings,
+    color: color::Observation,
     timeline: super::landmarks::Observed,
     subtitles: subtitles::Subtitles,
     output: OutputSnapshot,
@@ -178,6 +184,7 @@ impl Observed {
             .refresh_song(audio, !self.no_video && self.has_frame);
         if !song_changed
             && !self.timeline.changed()
+            && !self.color.changed()
             && !self.output_changed
             && frame.is_none()
             && finished.is_empty()
@@ -191,6 +198,7 @@ impl Observed {
             state: self.state,
             still_revision: None,
             timeline: self.timeline.snapshot(),
+            source_color: self.color.snapshot(self.state.can_step_frames),
             output: self.output.clone(),
             subtitles: self.subtitles.snapshot(self.state.position),
             video,
@@ -461,7 +469,7 @@ impl Observed {
     }
 }
 
-pub(super) fn run(
+pub(super) fn run<const TIMED_NULL: bool>(
     id: LoadId,
     file: &Path,
     levels: AudioLevels,
@@ -473,8 +481,7 @@ pub(super) fn run(
         return Ok(());
     }
     if let Some(image) = still::load(file, &shared.stop)? {
-        drop(commands);
-        return image.present(id, file, levels, shared, notify);
+        return image.present(id, file, levels, shared, commands, notify);
     }
     if shared.stop.is_cancelled() {
         return Ok(());
@@ -483,7 +490,7 @@ pub(super) fn run(
     if let Some(grant) = super::preview::Grant::capture(file) {
         let _ = shared.preview_source.set(grant);
     }
-    let client = Arc::new(open(levels).map_err(|_| Error::Decoder)?);
+    let client = Arc::new(open_with_sink::<TIMED_NULL>(levels).map_err(|_| Error::Decoder)?);
     pump(id, path, levels, shared, commands, |_| notify(), client)
 }
 
@@ -529,6 +536,7 @@ fn pump(
             }
             let failure = receipts.observe(&client, &mut current, &event)?;
             receipts.settle(failure);
+            current.color.observe(&client, &event);
             current.event(event)?;
         }
         let failure = receipts.dispatch(&client, &mut current, &commands)?;
@@ -547,6 +555,9 @@ fn pump(
             .and_then(|frame| current.prepare_video(frame, &mut receipts.finished));
         current.has_frame |= frame.is_some();
         current.state.can_step_frames = current.can_step_frames();
+        if frame.is_some() && current.state.can_step_frames {
+            current.color.frame(&client);
+        }
         current
             .decoder
             .publish(&mut current.state, receipts.decoder_action());
@@ -888,6 +899,7 @@ mod tests {
                 id,
                 still_revision: None,
                 timeline: None,
+                source_color: None,
                 state: State {
                     position: Duration::from_secs(time),
                     ..State::default()

@@ -320,3 +320,150 @@ fn offline_signed_install_preview_and_revoke() {
     assert!(blocked.offers.is_empty());
     center.take_runner().shutdown().unwrap();
 }
+
+// The SDK exercise uses a private copy and the same profile worker, scanner,
+// reviewed installation, Wasm runner and authorization as the desktop.
+impl PluginCenter {
+    pub(in crate::ui) async fn signed_culling(
+        client: crate::profile::ProfileClient,
+        root: PathBuf,
+        folder: iris_plugin_host::culling::Folder,
+    ) -> (
+        iris_plugin_host::culling::Permit,
+        iris_plugin_host::culling::Permit,
+        impl FnOnce(),
+    ) {
+        use iris_plugin_host::{
+            HostSupport,
+            culling::{Contribution, Use},
+            runner::{Mode, PHOTO_COMPARE, Runner},
+        };
+        let input = PathBuf::from(
+            std::env::var_os("IRIS_CULLING_FIXTURE_DIR")
+                .expect("run install_culling_fixture first"),
+        );
+        for name in ["trust", "release"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        for (name, limit) in [
+            ("trust/approval.json", APPROVAL_LIMIT),
+            ("release/SHA256SUMS", SUMS_LIMIT),
+            ("release/SHA256SUMS.sig", 64),
+            ("release/example.culling-v0.0.1.irisplugin", 32 << 20),
+        ] {
+            let (bytes, _) = read(&input.join(name), limit).unwrap();
+            fs::write(root.join(name), bytes).unwrap();
+        }
+        let key = (client.profile_id(), client.session_id());
+        let trust = LocalTrust::default();
+        let authority = trust.clone();
+        let fixture = client
+            .submit(move |db| source(db.profile(), &authority))
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .unwrap();
+        let review = fixture.review(&CancelToken::new()).unwrap();
+        assert_eq!(review.proof.approval.plugin_id, "example.culling");
+        assert_eq!(
+            hex_encode(&review.proof.approval.sha256),
+            std::env::var("IRIS_CULLING_SHA256")
+                .unwrap()
+                .to_ascii_lowercase()
+        );
+        assert!(review.summary().contains("offline/culling-fixture"));
+        assert!(trust.verify("example.culling", "0.0.1").is_err());
+        client
+            .submit(move |db| review.install(db.profile(), &CancelToken::new()))
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut center = Self::with_trust(ProfileMode::Normal, trust);
+        let request = center.scan_request(key).unwrap();
+        let scan = client
+            .submit(move |db| request.open(db.profile().root()?))
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .unwrap();
+        center.reconcile(scan.read(&CancelToken::new()).unwrap());
+        let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+        let item = list.current().unwrap();
+        assert!(item.status == Status::Disabled);
+        assert!(
+            item.permissions
+                .iter()
+                .all(|(_, grant)| *grant == Grant::None)
+        );
+        assert_eq!(list.offers.len(), 1);
+        let offer = &list.offers[0];
+        assert!(offer.purpose == Purpose::Compare);
+        assert_eq!(offer.command, PHOTO_COMPARE);
+        assert_eq!(offer.required, [Capability::UiModal]);
+        assert_eq!(offer.optional, [Capability::Annotations]);
+        let owner = item.owner.registration().unwrap();
+        let view = center.next_activation(&list, key, offer).unwrap();
+        assert!(folder.scope == CallScope::normal(key.0, 5, view, 9));
+        let display = folder.access(Use::Compare);
+        let support = HostSupport {
+            wasm: Runner::supports(Mode::comparison(folder), display),
+            capabilities: &[Capability::UiModal, Capability::Annotations],
+        };
+        assert!(offer.supported(support, &[Capability::Annotations]));
+        let (lease, mut session) = center
+            .inspect(|index, _| {
+                Lease::issue(
+                    index,
+                    owner,
+                    folder.scope,
+                    Instant::now() + Duration::from_secs(120),
+                    [display, folder.access(Use::Marks)],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let entry = center
+            .inspect(|index, _| {
+                Contribution::bind(index, &session, support, owner, &offer.command, folder)
+            })
+            .unwrap()
+            .unwrap();
+        let installation = center.installation(key, owner).unwrap();
+        let pending = center
+            .submit_comparison(&lease, &mut session, installation, &entry)
+            .unwrap();
+        center.publish_activation(view, &lease, session).unwrap();
+        let ready = pending.recv().await.unwrap();
+        center
+            .finish_comparison(key, &lease, folder, ready)
+            .unwrap();
+        let approval = crate::ui::culling::Approval {
+            folder,
+            command: offer.command.clone(),
+            marks: true,
+        };
+        let (display, marks) = center
+            .edit(|index, sessions| {
+                assert!(
+                    sessions
+                        .iter()
+                        .any(|s| lease.matches(index, s) && approval.matches(&entry, index, s))
+                );
+                let display = entry.start(index, sessions, folder, Use::Compare).unwrap();
+                let marks = entry.start(index, sessions, folder, Use::Marks).unwrap();
+                (display, marks)
+            })
+            .unwrap();
+        (display, marks, move || {
+            let current = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+            assert!(center.revoke_fixture(key, &current));
+            assert!(center.installation(key, &lease.owner).is_none());
+            center.take_runner().shutdown().unwrap();
+        })
+    }
+}

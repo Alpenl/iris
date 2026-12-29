@@ -5,7 +5,7 @@ use std::time::Duration;
 const PLUGIN: &[u8] = br#"{
     "id":"test.windows","name":"Window controls","version":"0.0.1","api_version":"0.0.9",
     "protocol":2,"abi":2,"entry":"plugin.wasm",
-    "commands":[{"id":"next_highlight","title":"Next"},{"id":"compare","title":"Compare"}],
+    "commands":[{"id":"next_highlight","title":"Next"},{"id":"compare","title":"Compare"},{"id":"photo_compare","title":"Compare photos"}],
     "permissions":["read_state","control_playback","read_media_audio","notifications","ui_modal","annotations"]
 }"#;
 
@@ -24,8 +24,15 @@ fn declarations_do_not_start_a_module_or_register_loose_metadata_as_installed() 
         .unwrap();
     let modal = declarations
         .iter()
-        .find(|c| c.purpose == Purpose::Compare && c.command == "compare")
+        .find(|c| c.purpose == Purpose::Compare && c.command == "photo_compare")
         .unwrap();
+    assert_eq!(
+        declarations
+            .iter()
+            .filter(|c| c.purpose == Purpose::Compare)
+            .count(),
+        1
+    );
     let notices = HostSupport {
         wasm: true,
         capabilities: &[Capability::Notifications],

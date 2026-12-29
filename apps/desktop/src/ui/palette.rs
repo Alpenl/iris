@@ -189,6 +189,7 @@ impl Desktop {
             appearance: self.appearance,
             playback: self.playback_choices(cx),
             normal: self.mode == crate::startup::Mode::Normal,
+            reference: self.reference.map(|_| self.reference_mode()),
             profile: self.profile.is_some(),
             local_recording: super::account::local_status(self.mode, &self.diagnostics)
                 .map(|local| local.recording),
@@ -371,6 +372,16 @@ impl Desktop {
             Item::Playback(edit) => {
                 self.dismiss_palette(window, cx);
                 self.save_playback_choice(edit, window, cx);
+            }
+            Item::Reference(mode) => {
+                self.dismiss_palette(window, cx);
+                if !self.new_reference(mode, window, cx) {
+                    self.message = Some(
+                        self.appearance
+                            .label("当前无法新建参考窗", "A reference window is unavailable."),
+                    );
+                    cx.notify();
+                }
             }
             Item::Sources => {
                 self.dismiss_palette(window, cx);

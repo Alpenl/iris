@@ -4,19 +4,20 @@ use super::*;
 use crate::{
     library,
     profile::{ProfileClient, ProfileWorker},
+    ui::culling::{directory_album, selected_directory},
 };
 use futures::executor::block_on;
-use iris_app::resume::MediaKey;
+use iris_app::{playlist::SourceBrowser, resume::MediaKey};
 use iris_base::rt::CancelToken;
 use iris_data::{ProfileMode, annotations::MarkHistory};
 use iris_plugin_host::{
     Capability, HostSupport,
     culling::{
-        Album, ColorLabel, Contribution, Folder, Mark, PhotoColorFilter, PhotoFilter,
-        PhotoRatingFilter,
+        ColorLabel, Contribution, Folder, Mark, PhotoColorFilter, PhotoFilter, PhotoRatingFilter,
     },
     grants::{Requester, Scope},
     manifest::ManifestIndex,
+    runner::{Mode, PHOTO_COMPARE, Runner},
     session::Session,
 };
 use std::{
@@ -32,20 +33,17 @@ const IMAGE: &[u8] = include_bytes!(concat!(
 const COMMAND: &[u8] = br#"{
     "id":"test.compare","name":"Compare","version":"0.0.1","api_version":"0.0.9",
     "protocol":2,"abi":2,"entry":"plugin.wasm","permissions":["ui_modal","annotations"],
-    "commands":[{"id":"compare","title":"Compare"}]
+    "commands":[{"id":"photo_compare","title":"Compare"}]
 }"#;
 
-fn authorized(media: MediaKey) -> (ManifestIndex, Session, Job) {
-    let folder = Folder {
-        scope: Scope::normal(media.profile.0, 1, 1, 19),
-        source: 7,
-        revision: 1,
-        left: media,
-    };
+fn authorized_for(folder: Folder, annotate: bool) -> (ManifestIndex, Session, Job) {
     let mut index = ManifestIndex::default();
     let owner = index.register(COMMAND).unwrap();
     let mut session = Session::enabled(owner.clone(), folder.scope);
     for purpose in [Use::Compare, Use::Marks] {
+        if purpose == Use::Marks && !annotate {
+            continue;
+        }
         session
             .grant(
                 &index,
@@ -56,14 +54,16 @@ fn authorized(media: MediaKey) -> (ManifestIndex, Session, Job) {
             .unwrap();
     }
     let support = HostSupport {
-        wasm: true,
+        wasm: Runner::supports(Mode::comparison(folder), folder.access(Use::Compare)),
         capabilities: &[Capability::UiModal, Capability::Annotations],
     };
-    let entry = Contribution::bind(&index, &session, support, &owner, "compare", folder).unwrap();
+    let entry =
+        Contribution::bind(&index, &session, support, &owner, PHOTO_COMPARE, folder).unwrap();
     let active = std::slice::from_mut(&mut session);
     let view = entry.start(&index, active, folder, Use::Compare).unwrap();
-    let marks = entry.start(&index, active, folder, Use::Marks).unwrap();
-    let job = Job::new(Arc::new(view), Some(Arc::new(marks))).unwrap();
+    let marks = entry.start(&index, active, folder, Use::Marks).ok();
+    assert_eq!(marks.is_some(), annotate);
+    let job = Job::new(Arc::new(view), marks.map(Arc::new)).unwrap();
     (index, session, job)
 }
 
@@ -83,6 +83,29 @@ async fn recolor(client: &ProfileClient, key: MediaKey, color: ColorLabel) {
 
 #[test]
 fn compare_rate_filter_confirm_and_reopen_after_disabling() {
+    exercise(|_, _, folder| async move {
+        let (_index, mut session, job) = authorized_for(folder, true);
+        (job, move || session.disable())
+    });
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "requires the isolated SDK example from install_culling_fixture"]
+fn offline_signed_culling() {
+    exercise(|client, root, folder| async move {
+        let (display, marks, revoke) =
+            crate::ui::plugins::PluginCenter::signed_culling(client, root, folder).await;
+        let job = Job::new(Arc::new(display), Some(Arc::new(marks))).unwrap();
+        (job, revoke)
+    });
+}
+
+fn exercise<F, R>(activate: impl FnOnce(ProfileClient, std::path::PathBuf, Folder) -> F)
+where
+    F: Future<Output = (Job, R)>,
+    R: FnOnce(),
+{
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let source = root.join("source");
@@ -101,19 +124,37 @@ fn compare_rate_filter_confirm_and_reopen_after_disabling() {
         let prepared = library::prepare(&client, source.clone(), CancelToken::new())
             .await
             .unwrap();
-        let (batch, keys) = prepared.publish(&client).await.unwrap();
+        let (mut batch, keys) = prepared.publish(&client).await.unwrap();
         let left = keys[1].unwrap();
         let right = keys[2].unwrap();
-        let rows = batch
-            .items()
-            .iter()
-            .zip(&keys)
-            .skip(1)
-            .map(|(item, key)| (key.unwrap(), item.path().unwrap().to_owned()));
-        let mut album = Album::new(&source, left, rows).unwrap();
-        let (_index, mut session, job) = authorized(left);
+        let rows = || keys.iter().skip(1).map(|key| key.unwrap());
+        let browser = SourceBrowser::new(left.profile, rows()).unwrap();
+        let scope = Scope::normal(left.profile.0, 5, 1, 9);
+        assert!(selected_directory(&batch, &browser, scope, left).is_none());
+        batch.select_media(1).unwrap();
+        let folder = selected_directory(&batch, &browser, scope, left).unwrap();
+        assert!(selected_directory(&batch, &browser, scope, right).is_none());
+        let another = SourceBrowser::new(left.profile, rows()).unwrap();
+        assert!(directory_album(&batch, &another, folder).is_none());
+        let mut album = directory_album(&batch, &browser, folder).unwrap();
+        let (job, revoke) = activate(client.clone(), root.clone(), folder).await;
         let row = album.right();
         assert_eq!(row.media(), right);
+        let (_readonly_index, readonly, read) = authorized_for(folder, false);
+        let comparison = reference::load(client.clone(), row.clone(), read.clone())
+            .await
+            .unwrap();
+        assert!(comparison.marks.is_none());
+        assert!(
+            copy::Review::selected(
+                client.clone(),
+                album.photos(),
+                PhotoFilter::default(),
+                read.clone()
+            )
+            .await
+            .is_err()
+        );
         recolor(&client, right, ColorLabel::Green).await;
         let ready = reference::load(client.clone(), row.clone(), job.clone())
             .await
@@ -121,6 +162,37 @@ fn compare_rate_filter_confirm_and_reopen_after_disabling() {
         assert_eq!((ready.image.width, ready.image.height), (8, 16));
         let seen = ready.marks.unwrap();
         let history = Arc::new(Mutex::new(MarkHistory::default()));
+        // Even a previously obtained snapshot cannot authorize a write.
+        assert!(
+            reference::rate(
+                client.clone(),
+                history.clone(),
+                row.clone(),
+                comparison.image.revision,
+                seen,
+                3,
+                read,
+            )
+            .await
+            .is_err()
+        );
+        drop(readonly);
+        let interrupted = Job::new(job.display.clone(), job.marks.clone()).unwrap();
+        interrupted.stop.cancel();
+        assert!(
+            reference::rate(
+                client.clone(),
+                history.clone(),
+                row.clone(),
+                ready.image.revision,
+                seen,
+                2,
+                interrupted,
+            )
+            .await
+            .is_err()
+        );
+        assert!(job.check().is_ok());
         let saved = reference::rate(
             client.clone(),
             history.clone(),
@@ -183,7 +255,7 @@ fn compare_rate_filter_confirm_and_reopen_after_disabling() {
             .await
             .unwrap();
         let plan = review.prepare(output.clone(), job.clone()).unwrap();
-        session.disable();
+        revoke();
         assert!(job.check().is_err());
         assert!(
             plan.publish(client.clone(), photos.clone(), filter, job)
@@ -194,7 +266,7 @@ fn compare_rate_filter_confirm_and_reopen_after_disabling() {
 
         // A byte-for-byte replacement must not inherit a selection from
         // the previously indexed object, even with a newly authorized session.
-        let (_next_index, _next_session, next_job) = authorized(left);
+        let (_next_index, _next_session, next_job) = authorized_for(folder, true);
         let review = copy::Review::selected(client, photos, filter, next_job.clone())
             .await
             .unwrap();

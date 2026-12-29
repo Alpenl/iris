@@ -68,7 +68,11 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode != Mode::Normal || self.player.state().still_image {
+        if self.mode != Mode::Normal
+            || self.player.state().still_image
+            || self.reference_mode().preview()
+            || (self.reference.is_some() && !self.holds_transport(id, cx))
+        {
             return;
         }
         let Some(session) = self.profile.as_ref().map(|client| client.session_id()) else {
@@ -94,7 +98,10 @@ impl Desktop {
                 return;
             };
             let owner = owner.read(cx);
-            if !owner.player.is_current(id) || owner.player.phase() != Phase::Playing {
+            if !owner.player.is_current(id)
+                || owner.player.phase() != Phase::Playing
+                || (owner.reference.is_some() && !owner.holds_transport(id, cx))
+            {
                 return;
             }
             let peers: Vec<_> = windows
@@ -106,6 +113,7 @@ impl Desktop {
             for peer in peers {
                 peer.update(cx, |view, cx| {
                     if view.mode == Mode::Normal
+                        && !view.reference_mode().preview()
                         && view
                             .profile
                             .as_ref()

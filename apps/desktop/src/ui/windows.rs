@@ -25,12 +25,14 @@ mod playback;
 mod preferences;
 #[cfg(feature = "devtools")]
 mod probe;
+mod reference;
 #[cfg(feature = "devtools")]
 mod restart;
 mod session;
 use playback::Playback;
 pub(super) use playback::configured_action;
 pub(super) use preferences::Edit as PlaybackEdit;
+pub(super) use reference::{Reference, ReferenceMode};
 
 #[derive(Default)]
 struct Windows {
@@ -287,7 +289,9 @@ impl Windows {
             .filter_map(|handle| handle.downcast::<Desktop>())
             .find(|handle| {
                 handle.read(cx).is_ok_and(|view| {
-                    view.mode.accepts_associations() && view.player.phase() != Phase::Closed
+                    view.mode.accepts_associations()
+                        && view.reference.is_none()
+                        && view.player.phase() != Phase::Closed
                 })
             });
         if let Some(target) = target {
@@ -398,7 +402,7 @@ impl Desktop {
     }
 
     pub(super) fn new_window(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.open_peer(self.mode, window, cx);
+        self.open_peer(self.mode, window, cx, |_, _, _| {});
     }
 
     pub(super) fn can_open_private(&self) -> bool {
@@ -408,7 +412,7 @@ impl Desktop {
     }
 
     pub(super) fn new_private_window(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        self.can_open_private() && self.open_peer(startup::Mode::Private, window, cx)
+        self.can_open_private() && self.open_peer(startup::Mode::Private, window, cx, |_, _, _| {})
     }
 
     fn open_peer(
@@ -416,6 +420,7 @@ impl Desktop {
         destination: startup::Mode,
         window: &Window,
         cx: &mut Context<Self>,
+        initialize: impl FnOnce(&Entity<Desktop>, &mut Window, &mut App) + 'static,
     ) -> bool {
         if !self.mode.allows_peer(destination)
             || self.player.phase() == Phase::Closed
@@ -444,7 +449,7 @@ impl Desktop {
         self.cancel_speed(cx);
         self.cancel_preview(cx);
         let origin = cx.weak_entity();
-        Windows::open(cx, options, destination, Some(origin), |_, _, _| {});
+        Windows::open(cx, options, destination, Some(origin), initialize);
         true
     }
 

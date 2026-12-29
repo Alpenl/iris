@@ -1,19 +1,20 @@
-//! Decode one local still on the existing media worker. A recognized image
+//! Decode one local picture on the existing media worker. A recognized image
 //! that fails validation must not be retried through an unbounded decoder.
 use crate::{Error, Frame, Shared, Update};
 use iris_base::{
     fs_util::{FileStamp, read_file_bounded},
     rt::CancelToken,
 };
-use iris_core::{AudioLevels, LoadId, State};
+use iris_core::{AudioLevels, Command, LoadId, Receipt, State};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek},
     path::Path,
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, mpsc::Receiver},
     thread,
 };
 
+mod animation;
 mod orientation;
 #[path = "../thumbnail.rs"]
 pub mod thumbnail;
@@ -26,8 +27,56 @@ const MAX_EDGE: u32 = 8192;
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 
 pub(super) struct Still {
-    frame: Frame,
+    image: Image,
     revision: FileStamp,
+}
+
+enum Image {
+    Single(Frame),
+    Sequence(animation::Plan, Vec<u8>),
+}
+
+struct Viewer<'a> {
+    id: LoadId,
+    revision: FileStamp,
+    shared: &'a Shared,
+    notify: &'a dyn Fn(),
+    state: State,
+}
+
+impl Viewer<'_> {
+    fn first_frame(&self, path: &Path, frame: Frame) -> Result<(), Error> {
+        while !self.shared.stop.is_cancelled() && !self.shared.visible.load(Ordering::Relaxed) {
+            thread::park();
+        }
+        if self.shared.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        if FileStamp::follow(path).ok() != Some(self.revision) {
+            return Err(Error::Open);
+        }
+        self.publish(Some(frame), Vec::new());
+        Ok(())
+    }
+
+    fn publish(&self, frame: Option<Frame>, receipts: Vec<Receipt>) {
+        if self.shared.stop.is_cancelled() {
+            return;
+        }
+        self.shared.publish(Ok(Update {
+            still_revision: Some(self.revision),
+            timeline: None,
+            source_color: None,
+            output: Default::default(),
+            subtitles: Default::default(),
+            id: self.id,
+            state: self.state,
+            video: None,
+            frame,
+            receipts,
+        }));
+        (self.notify)();
+    }
 }
 
 impl Still {
@@ -37,23 +86,14 @@ impl Still {
         path: &Path,
         levels: AudioLevels,
         shared: &Shared,
+        commands: Receiver<Command>,
         notify: &impl Fn(),
     ) -> Result<(), Error> {
-        while !shared.stop.is_cancelled() && !shared.visible.load(Ordering::Relaxed) {
-            thread::park();
-        }
-        if shared.stop.is_cancelled() {
-            return Ok(());
-        }
-        if FileStamp::follow(path).ok() != Some(self.revision) {
-            return Err(Error::Open);
-        }
-        shared.publish(Ok(Update {
-            still_revision: Some(self.revision),
-            timeline: None,
-            output: Default::default(),
-            subtitles: Default::default(),
+        let mut viewer = Viewer {
             id,
+            revision: self.revision,
+            shared,
+            notify,
             state: State {
                 still_image: true,
                 paused: true,
@@ -62,13 +102,20 @@ impl Still {
                 volume_boost: levels.volume_boost,
                 ..State::default()
             },
-            video: None,
-            frame: Some(self.frame),
-            receipts: Vec::new(),
-        }));
-        notify();
-        // The window owns the only copy. Keep its notifier connected for
-        // the life of this session, without a clock or periodic wakeups.
+        };
+        let result = match self.image {
+            Image::Single(frame) => {
+                drop(commands);
+                viewer.first_frame(path, frame)
+            }
+            Image::Sequence(plan, bytes) => plan.present(&bytes, &mut viewer, path, commands),
+        };
+        if shared.stop.is_cancelled() {
+            return Ok(());
+        }
+        result?;
+        // A single frame or interrupted sequence needs no further timer,
+        // decoded canvas, compressed source, or command channel.
         while !shared.stop.is_cancelled() {
             thread::park();
         }
@@ -80,7 +127,7 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     // A bare MJPEG stream also begins with SOI. Leave movie containers and
     // explicit motion formats with the existing clocked backend.
     if let Some(ext) = path.extension()
-        && !["png", "jpg", "jpeg", "jpe", "jfif", "webp"]
+        && !["png", "apng", "gif", "jpg", "jpeg", "jpe", "jfif", "webp"]
             .iter()
             .any(|kind| ext.eq_ignore_ascii_case(kind))
     {
@@ -90,22 +137,41 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     let mut file = File::open(path).map_err(|_| Error::Open)?;
     let meta = file.metadata().map_err(|_| Error::Open)?;
     let revision = FileStamp::from_file(&file, &meta).map_err(|_| Error::Open)?;
-    let mut header = [0; 12];
+    let mut header = [0; 30];
     let count = revision.len().min(header.len() as u64) as usize;
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
-    let Some(decode) = thumbnail::decoder(&header) else {
+    let header = &header[..count];
+    let decode = thumbnail::decoder(header);
+    let animation = animation::probe(header, &mut file, revision.len(), stop)?;
+    if animation.is_none() && decode.is_none() {
         return Ok(None);
+    }
+    // Read at most the stamped length reserved for this snapshot.
+    // A file that grows while opening cannot bypass the animation budget.
+    let limit = if animation.is_some() {
+        revision.len() as usize
+    } else {
+        MAX_INPUT
     };
     file.rewind().map_err(|_| Error::Open)?;
-    let bytes = read_file_bounded(&file, MAX_INPUT).map_err(|e| match e.kind() {
+    let bytes = read_file_bounded(&file, limit).map_err(|e| match e.kind() {
         std::io::ErrorKind::InvalidData | std::io::ErrorKind::OutOfMemory => Error::ImageLimit,
         _ => Error::Open,
     })?;
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
-    let Some(pixels) = decode(&bytes)? else {
+    if let Some(plan) = animation {
+        if bytes.len() as u64 != revision.len() || !bytes.starts_with(header) {
+            return Err(Error::Open);
+        }
+        return Ok(Some(Still {
+            image: Image::Sequence(plan, bytes),
+            revision,
+        }));
+    }
+    let Some(pixels) = decode.ok_or(Error::Open)?(&bytes)? else {
         return Ok(None);
     };
     drop(bytes);
@@ -113,7 +179,10 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
         return Err(Error::Closed);
     }
     let frame = pixels.into_frame(stop)?;
-    Ok(Some(Still { frame, revision }))
+    Ok(Some(Still {
+        image: Image::Single(frame),
+        revision,
+    }))
 }
 
 struct Pixels {

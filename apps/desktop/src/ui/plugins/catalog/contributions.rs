@@ -5,8 +5,10 @@ use super::{
 };
 use iris_plugin_host::{
     HostSupport,
+    culling::{Contribution, Folder, Use},
     grants::{Access, Binding, Requester, Scope},
     highlights::COMMANDS,
+    runner::{self, PHOTO_COMPARE},
     session::SessionId,
 };
 use std::time::Instant;
@@ -34,6 +36,7 @@ pub(in crate::ui::plugins) struct Offer {
 impl Offer {
     pub fn supported(&self, host: HostSupport<'_>, additional: &[Capability]) -> bool {
         (!matches!(self.purpose, Purpose::Notifications | Purpose::Compare) || host.wasm)
+            && (self.purpose != Purpose::Compare || self.command == PHOTO_COMPARE)
             && self
                 .required
                 .iter()
@@ -84,7 +87,12 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
             };
             add(&item.id, Purpose::Highlights, &[primary], extra);
         }
-        add(&item.id, Purpose::Compare, &[UiModal], &[Annotations]);
+        if item.id == PHOTO_COMPARE
+            && manifest.entry.as_deref() == Some("plugin.wasm")
+            && manifest.settings_command_id.as_deref() != Some(PHOTO_COMPARE)
+        {
+            add(&item.id, Purpose::Compare, &[UiModal], &[Annotations]);
+        }
     }
     for panel in &manifest.dock_panels {
         // Never confirm an editor and then enter a different mode.
@@ -182,6 +190,20 @@ impl Lease {
         (*access == Access::local(Capability::Notifications, Requester::User, view, 0))
             .then_some((*access, binding))
     }
+
+    fn comparison(&self, folder: Folder) -> Option<(Access, &Binding)> {
+        if self.scope != folder.scope {
+            return None;
+        }
+        let (display, remaining) = self.grants.split_first()?;
+        if display.0 != folder.access(Use::Compare)
+            || !(remaining.is_empty()
+                || matches!(remaining, [(access, _)] if *access == folder.access(Use::Marks)))
+        {
+            return None;
+        }
+        Some((display.0, &display.1))
+    }
 }
 
 impl PluginCenter {
@@ -254,6 +276,82 @@ impl PluginCenter {
 }
 
 impl PluginCenter {
+    pub(in crate::ui::plugins) fn submit_comparison(
+        &mut self,
+        lease: &Lease,
+        session: &mut Session,
+        installation: runner::Installation,
+        entry: &Contribution,
+    ) -> Result<runner::Pending, &'static str> {
+        const DENIED: &str = "未能核实本次照片比较授权。";
+        let folder = entry.folder();
+        let (access, binding) = lease.comparison(folder).ok_or(DENIED)?;
+        if entry.command() != PHOTO_COMPARE
+            || entry.owner() != &lease.owner
+            || !lease.matches(&self.index, session)
+            || !entry.available(
+                &self.index,
+                std::slice::from_ref(session),
+                folder,
+                Use::Compare,
+            )
+        {
+            return Err(DENIED);
+        }
+        self.runner
+            .submit(
+                &self.index,
+                session,
+                installation,
+                runner::Command {
+                    owner: &lease.owner,
+                    id: entry.command(),
+                    binding,
+                    scope: lease.scope,
+                    access,
+                    deadline: lease.expires,
+                    mode: runner::Mode::comparison(folder),
+                },
+            )
+            .map_err(|_| "未能启动照片比较，请检查安装记录和授权。")
+    }
+
+    pub(in crate::ui::plugins) fn finish_comparison(
+        &mut self,
+        profile: (u64, u64),
+        lease: &Lease,
+        folder: Folder,
+        ready: runner::Ready,
+    ) -> Result<(), &'static str> {
+        const REJECTED: &str = "照片比较请求已取消、未获批准或已失效。";
+        let (_, current, _) = self.installation(profile, &lease.owner).ok_or(REJECTED)?;
+        let (access, _) = lease.comparison(folder).ok_or(REJECTED)?;
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| lease.matches(&self.index, s))
+            .ok_or(REJECTED)?;
+        ready
+            .finish(
+                &self.index,
+                session,
+                &current,
+                lease.scope,
+                access,
+                |commands| {
+                    // Guest UI and titles are never rendered. Only a request for
+                    // the host-owned panel can finish this action.
+                    match commands {
+                        [runner::HostCommand::OpenModal { modal }] if modal.id == PHOTO_COMPARE => {
+                            Ok(())
+                        }
+                        _ => Err(REJECTED),
+                    }
+                },
+            )
+            .map_err(|_| REJECTED)?
+    }
+
     pub(in crate::ui::plugins) fn submit_preview(
         &mut self,
         lease: &Lease,

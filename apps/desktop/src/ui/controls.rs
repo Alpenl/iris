@@ -133,6 +133,14 @@ impl Desktop {
                 NEW_WINDOW,
                 &self.new_window_focus,
             ),
+            Button::Toggle if self.player.state().can_toggle_animation() => {
+                let (label, icon) = if self.player.state().paused {
+                    (a.label("播放动图", "Play animation"), PLAY)
+                } else {
+                    (a.label("暂停动图", "Pause animation"), PAUSE)
+                };
+                ("photo-animation", label, icon, &self.toggle_focus)
+            }
             Button::Toggle => match self.player.phase() {
                 Phase::Playing => (
                     "transport",
@@ -385,7 +393,22 @@ impl Desktop {
     ) -> bool {
         let stroke = &event.keystroke;
         let mods = stroke.modifiers;
-        if mods.control || mods.platform || mods.alt || self.player.queue_target().is_none() {
+        if mods.control || mods.platform || mods.alt {
+            return false;
+        }
+        // This is the resolved PhotoAdvance control, including remapped
+        // bindings. The animation clock also works for a single loose file.
+        if !mods.shift
+            && stroke.key == "space"
+            && focus == Focus::Content
+            && self.player.state().can_toggle_animation()
+        {
+            if !event.is_held {
+                self.perform(Action::Toggle, cx);
+            }
+            return true;
+        }
+        if self.player.queue_target().is_none() {
             return false;
         }
         let photo = self.player.state().still_image || self.player.phase() == Phase::Failed;
@@ -451,6 +474,10 @@ impl Desktop {
             return;
         }
         if !closing {
+            if self.viewer_picker.is_some() {
+                self.viewer_picker_key(key, window, cx);
+                return;
+            }
             if self.document.is_some() {
                 self.document_key(key, window, cx);
                 return;
@@ -639,7 +666,10 @@ impl Render for Desktop {
         let p = a.colors();
         let width = f32::from(window.viewport_size().width);
         let narrow = kit::compact(width, a);
-        let indicator = self.mode.indicator();
+        let indicator = self
+            .mode
+            .indicator()
+            .or_else(|| self.reference.map(|role| role.indicator(a)));
         let header = div()
             .flex_none()
             .h(px(TITLE_HEIGHT))
@@ -663,7 +693,9 @@ impl Render for Desktop {
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
                     .when(!narrow || indicator.is_none(), |v| v.child("IRIS"))
                     .when_some(indicator, |v, label| {
-                        let (full, short) = if self.mode == crate::startup::Mode::Safe {
+                        let (full, short) = if self.reference.is_some() {
+                            (label, label)
+                        } else if self.mode == crate::startup::Mode::Safe {
                             (
                                 a.label(label, "Safe mode (playback only)"),
                                 a.label("安全模式", "Safe mode"),
@@ -946,11 +978,13 @@ impl Render for Desktop {
                         v.child(timeline).child(footer)
                     })
                     .when(still, |v| {
-                        v.child(self.photo_toolbar(window, cx).child(self.button(
-                            Button::Screen,
-                            window,
-                            cx,
-                        )))
+                        v.child(
+                            self.photo_toolbar(window, cx)
+                                .when(state.can_toggle_animation(), |toolbar| {
+                                    toolbar.child(self.button(Button::Toggle, window, cx))
+                                })
+                                .child(self.button(Button::Screen, window, cx)),
+                        )
                     })
                     .when_some(self.workspace_bar(window, cx, time_label), |v, bar| {
                         v.child(bar)
@@ -967,6 +1001,9 @@ impl Render for Desktop {
             .when_some(self.details_overlay(cx), |v, overlay| v.child(overlay))
             .when_some(self.sources_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.document_overlay(window, cx), |v, panel| v.child(panel))
+            .when_some(self.viewer_picker_overlay(window, cx), |v, panel| {
+                v.child(panel)
+            })
             .when_some(self.jump.as_ref(), |v, jump| {
                 v.child(self.jump_overlay(jump, cx))
             })

@@ -74,6 +74,9 @@ impl Target {
             }
             Quit => Operation::Quit,
             OpenPrev | PhotoPrev if queued => Operation::Select(QueueStep::Previous),
+            PhotoAdvance if self.owner.is_some() && state.can_toggle_animation() => {
+                Perform(Action::Toggle)
+            }
             OpenNext | PhotoNext | PhotoAdvance if queued => Operation::Select(QueueStep::Next),
             _ if !matches!(
                 player.phase(),
@@ -286,6 +289,29 @@ mod tests {
         assert!(photo.plan(TakeScreenshot, &player, 1).is_none());
         assert!(photo.plan(AddTimeMarker, &player, 1).is_none());
         assert!(photo.plan(TogglePause, &player, 1).is_none());
+        assert!(matches!(
+            photo.plan(PhotoAdvance, &player, 1),
+            Some(Operation::Select(QueueStep::Next))
+        ));
+        for paused in [false, true] {
+            assert!(player.observe(
+                id,
+                State {
+                    still_image: true,
+                    animated_image: true,
+                    paused,
+                    ..State::default()
+                }
+            ));
+            assert!(matches!(
+                photo.plan(PhotoAdvance, &player, 1),
+                Some(Operation::Perform(Action::Toggle))
+            ));
+            assert!(matches!(
+                photo.plan(PhotoNext, &player, 1),
+                Some(Operation::Select(QueueStep::Next))
+            ));
+        }
         assert!(photo.plan(CycleAspect, &player, 1).is_none());
         assert_eq!(player.queue_target(), Some(0));
         assert!(player.is_current(id));

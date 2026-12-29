@@ -7,6 +7,7 @@ mod learning;
 mod loading;
 mod offline;
 mod presentation;
+pub(super) mod viewers;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, kit::command_button};
 use crate::startup::Mode;

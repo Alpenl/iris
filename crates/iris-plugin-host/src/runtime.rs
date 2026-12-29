@@ -17,6 +17,30 @@ use iris_api::v2::{
 use iris_base::{bounded_json, rt::CancelToken, text::has_control_or_bidi};
 use std::{collections::BTreeSet, time::Instant};
 
+/// A request to open the host's local comparison, using the existing v2
+/// command and modal. The guest receives neither file names nor pixels.
+pub const PHOTO_COMPARE: &str = "photo_compare";
+
+pub(crate) fn comparison_requested(commands: &[HostCommand]) -> bool {
+    let [HostCommand::OpenModal { modal }] = commands else {
+        return false;
+    };
+    modal.id == PHOTO_COMPARE
+        && !modal.title.trim().is_empty()
+        && modal.title.chars().count() <= 80
+        && !has_control_or_bidi(&modal.title)
+        && modal.subtitle.is_none()
+        && modal.widgets.is_empty()
+        && modal.submit_label.is_none()
+        && modal.cancel_label.is_none()
+        && modal.secondary_actions.is_empty()
+        && modal.status.is_none()
+        && modal.timer.is_none()
+        && modal.width.is_none()
+        && modal.max_height.is_none()
+        && !modal.hide_footer
+}
+
 /// This scope and registration never come from a worker. Session remains the
 /// sole authority for grants, generations, pending calls and worker liveness.
 pub struct Runtime {
@@ -107,6 +131,11 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Invocation, ErrorCode> {
         self.expire(index);
+        // Modal requests require the installed runner's release check. A
+        // caller-supplied transport must never synthesize this activation.
+        if actual.capability == Capability::UiModal {
+            return Err(ErrorCode::Denied);
+        }
         Invocation::begin(
             &mut self.session,
             index,
@@ -166,15 +195,15 @@ impl Invocation {
         actual: Access,
         deadline: Instant,
     ) -> Result<Self, ErrorCode> {
-        if actual.requester != Requester::User
-            || !matches!(
-                actual.capability,
-                Capability::ReadState | Capability::Notifications | Capability::MediaEnhance
-            )
-        {
+        let (registration, id) = command;
+        if actual.requester != Requester::User {
             return Err(ErrorCode::Denied);
         }
-        let (registration, id) = command;
+        match actual.capability {
+            Capability::ReadState | Capability::Notifications | Capability::MediaEnhance => {}
+            Capability::UiModal if id == PHOTO_COMPARE => {}
+            _ => return Err(ErrorCode::Denied),
+        }
         let manifest = index.get(registration).ok_or(ErrorCode::StaleHandle)?;
         if !session.is_enabled(registration) {
             return Err(ErrorCode::Denied);
@@ -341,6 +370,12 @@ fn decode(bytes: &[u8], capability: Capability) -> Result<Vec<HostCommand>, Erro
         return Err(ErrorCode::QuotaExceeded);
     }
     let grants = BTreeSet::from([capability]);
+    if capability == Capability::UiModal {
+        if !comparison_requested(&ok) || !ok.iter().all(|command| command.authorized(&grants)) {
+            return Err(ErrorCode::Denied);
+        }
+        return Ok(ok);
+    }
     for command in &ok {
         // Control completion is not a general-purpose command dispatcher.
         // Delivery, networking, writes and service calls need separate grants.

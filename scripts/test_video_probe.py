@@ -278,7 +278,8 @@ class NativeWindowTests(unittest.TestCase):
         # Audio-only WebDAV playback needs a clocked AO even in a headless job.
         before, after = linux.split("cargo test --locked -p iris -p iris-media -p iris-mpv")
         for token in ("pulseaudio-utils", "PULSE_RUNTIME_PATH=", "module-native-protocol-unix",
-                      "module-null-sink sink_name=iris_ci", "pactl get-default-sink", "PULSE_SERVER="):
+                      "module-null-sink sink_name=iris_ci", "pactl get-default-sink",
+                      "IRIS_TEST_SYSTEM_AUDIO=1", "PULSE_SERVER="):
             self.assertIn(token, before)
         self.assertIn("pactl exit", after)
         self.assertNotIn("--skip", linux)

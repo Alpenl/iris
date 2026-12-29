@@ -353,8 +353,8 @@ fn run_review(
             "仅在本窗运行一次已安装的命令，最多 10 秒。只显示插件原有通知，不提供媒体内容，不保存结果或更改画面。",
         ),
         Purpose::Compare => (
-            "挑片入口",
-            "仅比较本次选择的同一目录内的照片。评分需单独授权，复制目标始终另行确认。",
+            "挑片 · Compare photos",
+            "在本机运行一次比较命令，最多 10 秒。插件不接收照片或路径。仅比较所选目录内的照片。评分与筛选复制需另授标注权限，复制前确认目标。\nRun the command once, up to 10 seconds. No photos or paths are sent to the plugin. Ratings and filtered copies require annotations permission. Confirm the destination before copying.",
         ),
         Purpose::Highlights => (
             "本地高能片段",
@@ -506,7 +506,9 @@ impl Desktop {
         } else {
             "本地目录"
         };
-        let title = if live && page.notification.is_some() {
+        let title = if live && page.notification.is_some() && self.waiting_for_comparison() {
+            "照片比较 · Compare photos"
+        } else if live && page.notification.is_some() {
             "插件通知预览"
         } else if live && page.run.is_some() {
             "本窗功能和权限"

@@ -16,7 +16,7 @@ pub(super) fn register(client: &Mpv) {
     }
 }
 
-fn track(value: &Value) -> Option<u32> {
+pub(super) fn track(value: &Value) -> Option<u32> {
     let Value::Str(id) = value else { return None };
     id.parse().ok().filter(|&id| id > 0)
 }

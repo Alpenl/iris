@@ -27,6 +27,7 @@ mod worker;
 pub use geometry::{VideoAspect, VideoLayout};
 pub use landmarks::TimelineInfo;
 pub use preview::Thumbnail;
+pub use worker::color::SourceColor;
 pub use worker::still::thumbnail;
 pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
 
@@ -61,6 +62,8 @@ pub struct Update {
     pub still_revision: Option<iris_base::fs_util::FileStamp>,
     /// Latest snapshot for this load. Never merged across clocks or loads.
     pub timeline: Option<Arc<TimelineInfo>>,
+    /// Observed decoder input for the current track, independent of frame coalescing.
+    pub source_color: Option<Arc<SourceColor>>,
     pub output: iris_core::audio_output::OutputSnapshot,
     pub subtitles: SubtitleSnapshot,
     pub frame: Option<Frame>,
@@ -203,6 +206,27 @@ impl Playback {
         output: VideoOutput,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
+        Self::start_inner::<false>(id, path, levels, output, notify)
+    }
+
+    /// Exercise real demux, decoding and time on builders without a device.
+    /// This constructor is never selected automatically on output failure.
+    #[cfg(feature = "test-audio-clock")]
+    pub fn start_with_test_clock(
+        id: LoadId,
+        path: PathBuf,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self, Error> {
+        Self::start_inner::<true>(id, path, 0.into(), VideoOutput::Software, notify)
+    }
+
+    fn start_inner<const TIMED_NULL: bool>(
+        id: LoadId,
+        path: PathBuf,
+        levels: AudioLevels,
+        output: VideoOutput,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self, Error> {
         if !path.is_absolute() || path.to_str().is_none() {
             return Err(Error::Open);
         }
@@ -210,7 +234,8 @@ impl Playback {
         let inner = Arc::clone(&shared);
         let (commands, incoming) = sync_channel(COMMAND_LIMIT);
         let thread = spawn_thread(ThreadRole::MpvEventPump, move || {
-            let result = worker::run(id, &path, levels.bounded(), &inner, incoming, &notify);
+            let result =
+                worker::run::<TIMED_NULL>(id, &path, levels.bounded(), &inner, incoming, &notify);
             if let Err(failure) = result
                 && !inner.stop.is_cancelled()
             {
@@ -314,6 +339,7 @@ mod receipt_tests {
                 state: State::default(),
                 still_revision: None,
                 timeline: None,
+                source_color: None,
                 output: Default::default(),
                 subtitles: Default::default(),
                 frame: None,

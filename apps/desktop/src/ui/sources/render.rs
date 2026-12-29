@@ -1,5 +1,5 @@
 //! Render only the current page. Never start a network request from render.
-use super::{Action, Desktop, PAGE, Panel, Target, media};
+use super::{Action, Desktop, PAGE, Panel, Target, archive, media};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
 use gpui::{Context, Div, Role, div, prelude::*, px, relative, rgb, rgba};
 use std::rc::Rc;
@@ -23,7 +23,9 @@ fn address(mut value: &str) -> Div {
 
 impl Panel {
     fn heading(&self) -> &'static str {
-        if self.playing.is_some() {
+        if let Some(browser) = &self.archive {
+            browser.heading()
+        } else if self.playing.is_some() {
             "WebDAV 点播"
         } else if self.reading.is_some() {
             "正在准备点播"
@@ -39,6 +41,9 @@ impl Panel {
     }
 
     fn contents(&self) -> Div {
+        if let Some(browser) = &self.archive {
+            return browser.contents(address);
+        }
         let body = div().flex().flex_col().flex_none().gap(px(6.));
         if self.playing.is_some() {
             return body.child("当前窗口持有单个文件的临时点播授权。")
@@ -57,7 +62,7 @@ impl Panel {
                 .child(self.field.clone())
                 .child(hint("仅支持匿名访问。请勿输入账号、密码或带密钥的链接。"))
                 .child(hint(
-                    "公网使用 HTTPS。内网请填写 IP 地址和端口。检查地址时不会连接。",
+                    "公网使用 HTTPS。内网请填写 IP 地址和端口。检查地址时不会连接。也可单独选择本地 ZIP / CBZ。",
                 ));
         };
         if let Some(item) = self.selected.and_then(|index| session.rows().get(index))
@@ -123,10 +128,12 @@ impl Panel {
 
     fn label(&self, action: Action) -> String {
         match action {
+            Action::Archive(command) => return command.label(self.archive.as_ref()),
             Action::Check => "检查地址",
             Action::Approve => "同意只读浏览",
             Action::Back => "返回",
             Action::Open => "允许并以 PDF 打开",
+            Action::Viewers => "核对查看器（不读取内容）",
             Action::Play => "允许临时读取并播放",
             Action::CancelPlay => "取消点播",
             Action::Stop => "停止点播并断开",
@@ -169,7 +176,7 @@ impl Desktop {
         &self,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        if self.document.is_some() {
+        if self.document.is_some() || self.viewer_picker.is_some() {
             return None;
         }
         let panel = self.sources.as_ref()?;
@@ -202,10 +209,14 @@ impl Desktop {
             let action = *action;
             let label = panel.label(action);
             let controls = panel.controls.clone();
-            let row = matches!(action, Action::Row(_));
+            let row = matches!(
+                action,
+                Action::Row(_) | Action::Archive(archive::Action::Row(_))
+            );
             let primary = matches!(
                 action,
                 Action::Open
+                    | Action::Archive(archive::Action::Approve | archive::Action::Preview)
                     | Action::Play
                     | Action::Approve
                     | Action::Check

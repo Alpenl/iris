@@ -44,6 +44,8 @@ impl Desktop {
             Item::Feedback => "palette-feedback".into(),
             Item::LocalRecording(_) => "palette-local-recording".into(),
             Item::Playback(edit) => edit.id().into(),
+            Item::Reference(mode) if mode.preview() => "palette-silent-preview".into(),
+            Item::Reference(_) => "palette-reference".into(),
             Item::Notes => "palette-notes".into(),
             Item::Plugins => "palette-plugins".into(),
             Item::Sources => "palette-sources".into(),

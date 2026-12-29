@@ -3,6 +3,7 @@
 mod release;
 mod revocations;
 mod trust;
+pub mod viewers;
 
 use crate::install::{
     InstallError, InstallReview, InstallStore, InstalledPackage, ReleaseVerifier, SelectedRelease,

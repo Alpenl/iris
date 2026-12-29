@@ -57,6 +57,7 @@ pub(crate) type Probe = fn(&Entity<Desktop>, &mut Window, &mut gpui::App, PathBu
 type Shutdown = Shared<Task<Result<(), Error>>>;
 
 pub(crate) struct Desktop {
+    reference: Option<windows::Reference>,
     mode: startup::Mode,
     appearance: kit::Appearance,
     workspace: workspaces::Workspace,
@@ -92,6 +93,7 @@ pub(crate) struct Desktop {
     #[cfg(feature = "devtools")]
     plugin_examples: Option<Entity<plugins::PluginCenter>>,
     plugins: Option<plugins::Panel>,
+    viewer_picker: Option<plugins::viewers::Picker>,
     palette: Option<palette::Palette>,
     palette_focus: FocusHandle,
     keymap: iris_app::shortcuts::Keymap,
@@ -166,6 +168,7 @@ impl Desktop {
         let placement = window_placement::Placement::new(mode, window, cx);
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
+            reference: None,
             mode,
             appearance,
             workspace: workspaces::Workspace::new(cx),
@@ -201,6 +204,7 @@ impl Desktop {
             #[cfg(feature = "devtools")]
             plugin_examples: None,
             plugins: None,
+            viewer_picker: None,
             palette: None,
             palette_focus: tab(24),
             keymap: Default::default(),
@@ -237,6 +241,7 @@ impl Desktop {
             || self.feed.is_some()
             || self.palette.is_some()
             || self.plugins.is_some()
+            || self.viewer_picker.is_some()
             || self.subtitles.is_open()
             || self.speed.menu.is_some()
             || self.audio_controls.is_open()
@@ -290,12 +295,14 @@ impl Desktop {
         self.inputs.stop();
         self.close_feed(cx);
         self.transport_detach(cx);
+        self.close_references(cx);
         self.gallery.cancel_previews();
         self.document = None;
         self.sources = None;
         self.palette = None;
         self.release_workspace(cx);
         self.plugins = None;
+        self.viewer_picker = None;
         #[cfg(feature = "devtools")]
         {
             self.plugin_examples = None;
@@ -394,8 +401,12 @@ impl Desktop {
         self.lyrics = lyrics::Lyrics::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
         self.jump = None;
-        // A retained accessibility action from the old file must not open
-        // the next session's speed menu.
+        // UIA actions belong to this load. Reopening the same file must
+        // not let an old play button or speed menu control the new player.
+        self.toggle_focus = cx
+            .focus_handle()
+            .tab_index(self.toggle_focus.tab_index)
+            .tab_stop(true);
         self.speed_focus = cx
             .focus_handle()
             .tab_index(self.speed_focus.tab_index)
@@ -447,10 +458,12 @@ impl Desktop {
             return;
         }
         let (notify, wake) = async_channel::bounded(1);
+        let mut levels = request.levels();
+        levels.muted |= self.reference_mode().preview();
         match Playback::start_with_output(
             id,
             request.path().to_owned(),
-            request.levels(),
+            levels,
             self.video.output(),
             move || {
                 let _ = notify.try_send(());
@@ -544,15 +557,16 @@ impl Desktop {
             self.diagnostics
                 .record_usage(iris_app::diagnostics::Metric::Open);
         }
-        if previous_phase != Phase::Playing
+        let promoted = self.confirm_reference(id, &update.receipts);
+        self.observe_progress(&update.receipts, cx);
+        self.transport_observed(id, &update.receipts, cx);
+        if (previous_phase != Phase::Playing || promoted)
             && self.player.phase() == Phase::Playing
             && !update.state.still_image
         {
             self.started_playing(id, window, cx);
         }
-        self.observe_progress(&update.receipts, cx);
-        self.transport_observed(id, &update.receipts, cx);
-        self.details.observe(&update);
+        self.observe_details(&update, window, cx);
         self.observe_lyrics(&update);
         self.observe_output(id, &update.output, &update.receipts, window, cx);
         self.observe_decoding(id, &update.receipts, window, cx);
@@ -606,6 +620,15 @@ impl Desktop {
         }
         if update.state.still_image {
             self.photo.mount(id, update.frame.as_ref(), cx);
+            if update.state.animation_failed {
+                self.message = Some(self.appearance.label(
+                    "动图已停止，保留最后一帧",
+                    "Animation stopped. Keeping the last frame.",
+                ));
+                if self.toggle_focus.is_focused(window) {
+                    window.focus(&self.focus, cx);
+                }
+            }
         }
         if let Some(frame) = update.frame {
             match self.video.present(frame, update.video, window) {
@@ -637,7 +660,10 @@ impl Desktop {
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
         let action = windows::configured_action(self.mode, action, self.player.state(), cx);
-        if self.player.phase() == Phase::Closed || self.player.state().still_image {
+        let state = self.player.state();
+        if self.player.phase() == Phase::Closed
+            || (state.still_image && !(state.can_toggle_animation() && action == Action::Toggle))
+        {
             return;
         }
         if self.modal_open() || self.choosing {
@@ -694,7 +720,7 @@ impl Desktop {
                 self.audio_output.submitted(command);
                 self.decoding.submitted(command);
                 self.submitted_progress(command, action);
-                if action != Action::Replay {
+                if action != Action::Replay && self.reference_mode().claims(command.action()) {
                     self.transport_submitted(command, cx);
                 }
             }

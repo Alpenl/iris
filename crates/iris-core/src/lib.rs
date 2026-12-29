@@ -50,8 +50,12 @@ pub enum Phase {
 /// Only the media clock can confirm progress, pause and end-of-file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
-    /// Confirmed static pixels without a playback clock.
+    /// The picture viewer owns presentation, including animated pictures.
     pub still_image: bool,
+    /// A multi-frame picture with its own clock, independent of video EOF.
+    pub animated_image: bool,
+    /// The current picture is retained after a frame failed to decode.
+    pub animation_failed: bool,
     pub position: Duration,
     pub duration: Option<Duration>,
     pub paused: bool,
@@ -78,6 +82,28 @@ pub struct State {
 }
 
 impl State {
+    pub fn can_toggle_animation(&self) -> bool {
+        self.still_image && self.animated_image && !self.animation_failed && !self.ended
+    }
+
+    fn normalize_picture(&mut self) {
+        if !self.still_image {
+            self.animated_image = false;
+            self.animation_failed = false;
+            return;
+        }
+        self.can_step_frames = false;
+        self.duration = None;
+        self.position = Duration::ZERO;
+        self.ended = false;
+        if self.animation_failed {
+            self.animated_image = false;
+        }
+        if !self.animated_image {
+            self.paused = true;
+        }
+    }
+
     /// A confirmed end fills the seek bar even if the last PTS falls short
     /// of the declared duration. Relative seeks always use `position`.
     pub fn timeline_position(&self) -> Duration {
@@ -106,6 +132,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             still_image: false,
+            animated_image: false,
+            animation_failed: false,
             position: Duration::ZERO,
             duration: None,
             paused: false,
@@ -273,6 +301,7 @@ impl Session {
         if !self.is_current(id) {
             return false;
         }
+        state.normalize_picture();
         state.duration = state.duration.filter(|d| !d.is_zero());
         state.chapter = state
             .chapter
@@ -297,7 +326,10 @@ impl Session {
 
     pub fn command(&self, action: Action) -> Option<Command> {
         let id = self.active?;
-        if self.phase == Phase::Opening || self.state.still_image {
+        if self.phase == Phase::Opening
+            || (self.state.still_image
+                && !(self.state.can_toggle_animation() && action == Action::Toggle))
+        {
             return None;
         }
         let action = match action {
@@ -481,6 +513,66 @@ mod tests {
         let next = session.begin().unwrap();
         assert!(session.observe(next, State::default()));
         assert!(session.command(action(auto)).is_none());
+    }
+
+    #[test]
+    fn only_an_active_picture_clock_accepts_toggle_and_never_drives_video_eof() {
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let image = State {
+            still_image: true,
+            animated_image: true,
+            duration: Some(Duration::from_secs(2)),
+            ended: true,
+            can_step_frames: true,
+            ..State::default()
+        };
+        assert!(session.observe(id, image));
+        assert_eq!(session.phase(), Phase::Playing);
+        assert_eq!(session.state().duration, None);
+        assert!(!session.state().can_step_frames);
+        assert_eq!(
+            session.command(Action::Toggle).unwrap().action(),
+            Action::Toggle
+        );
+        for action in [
+            Action::FrameForward,
+            Action::Replay,
+            Action::Volume(20),
+            Action::SeekBy(1),
+        ] {
+            assert!(session.command(action).is_none());
+        }
+        assert!(session.observe(
+            id,
+            State {
+                paused: true,
+                ..image
+            }
+        ));
+        assert_eq!(session.phase(), Phase::Paused);
+        assert!(session.command(Action::Toggle).is_some());
+        assert!(session.observe(
+            id,
+            State {
+                animation_failed: true,
+                ..image
+            }
+        ));
+        assert_eq!(session.phase(), Phase::Paused);
+        assert!(session.command(Action::Toggle).is_none());
+        assert!(!session.state().animated_image);
+        let next = session.begin().unwrap();
+        assert!(!session.observe(id, image));
+        assert!(session.observe(
+            next,
+            State {
+                still_image: false,
+                ..image
+            }
+        ));
+        assert!(!session.state().animated_image);
+        assert!(!session.state().animation_failed);
     }
 
     #[test]

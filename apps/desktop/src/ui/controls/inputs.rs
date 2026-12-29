@@ -278,6 +278,14 @@ impl Desktop {
         }
         let rows = &self.inputs.navigation;
         if let Some(item) = rows.batch.items().get(rows.row)
+            && item.intent() == OpenIntent::Unknown
+            && self.can_review_viewers(cx)
+            && let Some(path) = item.path()
+        {
+            self.local_viewers(path.to_owned(), self.inputs.revision, window, cx);
+            return;
+        }
+        if let Some(item) = rows.batch.items().get(rows.row)
             && item.intent() == OpenIntent::Document
             && let Some(path) = item.path()
         {
@@ -499,13 +507,16 @@ impl Desktop {
         let items = rows.batch.items();
         let item = items.get(row)?;
         let document = item.intent() == OpenIntent::Document;
-        let can_select = document || rows.can_select(&self.player);
+        let viewers = item.intent() == OpenIntent::Unknown && self.can_review_viewers(cx);
+        let can_select = viewers || document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
         if self.inputs.bar_height() == 0. && !retry {
             return None;
         }
         let title = item.path().map(startup::file_title).unwrap_or_default();
-        let status = if retry {
+        let status = if viewers {
+            a.label("未知格式", "Unknown format").to_owned()
+        } else if retry {
             a.label("打开失败", "Open failed").to_owned()
         } else if item.intent() == OpenIntent::Play && self.player.phase() == Phase::Opening {
             a.label("正在打开", "Opening").to_owned()
@@ -543,7 +554,9 @@ impl Desktop {
                 InputAction::Next => ("input-next", a.label("下一项", "Next"), &self.inputs.next),
                 InputAction::Play => (
                     "input-play",
-                    if document {
+                    if viewers {
+                        a.label("核对查看器", "Review viewers")
+                    } else if document {
                         a.label("查看文档", "View document")
                     } else if retry {
                         a.label("重试", "Retry")

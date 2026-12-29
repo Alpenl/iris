@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Only the desktop test target opts in. Normal loads always use system audio.
+test-audio-clock = []
+
 [dependencies]
 serde_json.workspace = true
+gif = "0.14"
 image-webp = "0.2"
 png = "0.18"
 zune-jpeg = "0.5"

@@ -24,7 +24,7 @@ use std::{
 mod tests;
 
 pub(super) const UNAVAILABLE: &str = "无法访问测试资料，请检查独立审批和离线测试包。";
-pub(super) const INSTALLED: &str = "已安装测试包，未启用或授权。选择“功能…”可核对本窗的单次预览。";
+pub(super) const INSTALLED: &str = "已安装测试包，未启用或授权。选择“功能…”核对本窗的命令和权限。";
 
 pub(super) fn problem(error: InstallError) -> &'static str {
     match error {
@@ -34,7 +34,7 @@ pub(super) fn problem(error: InstallError) -> &'static str {
         InstallError::Untrusted | InstallError::SourceChanged => {
             "测试公钥、来源、版本、签名或包摘要无法核验。"
         }
-        InstallError::ReadOnly => "此测试入口仅支持无依赖、只声明通知权限的 Wasm 命令包。",
+        InstallError::ReadOnly => "开发测试入口只接收无依赖的通知或挑片命令包。",
         InstallError::Pinned => "已固定此版本，未更新测试包。",
         InstallError::Conflict => "版本已安装或与保留的安装记录冲突，请使用独立的新测试资料。",
         _ => UNAVAILABLE,
@@ -159,13 +159,27 @@ impl Source {
         let archive_stamp = FileStamp::read(&archive)?.ok_or(InstallError::Stale)?;
         let package = self.store.review(&archive, &preview)?;
         let manifest = package.manifest();
+        // This route exists only in the isolated development profile.
+        // Keep the previous notification exercise and allow a single
+        // comparison command, without accepting other modal packages.
+        let comparison = manifest.entry.as_deref() == Some("plugin.wasm")
+            && matches!(manifest.commands.as_slice(),
+                [c] if c.id == iris_plugin_host::runner::PHOTO_COMPARE)
+            && manifest.permissions == [Capability::UiModal, Capability::Annotations]
+            && manifest.settings_command_id.is_none()
+            && manifest.local_files.is_empty()
+            && manifest.sources.is_empty()
+            && manifest.source_provider.is_none()
+            && manifest.dock_panels.is_empty()
+            && manifest.preset.is_none()
+            && manifest.theme.is_none()
+            && manifest.workbench.is_none()
+            && manifest.subscribe_events.is_empty();
         if manifest.entry.is_none()
             || manifest.commands.is_empty()
-            || manifest.permissions != [Capability::Notifications]
+            || (!comparison && manifest.permissions != [Capability::Notifications])
             || !manifest.dependencies.is_empty()
         {
-            // This experiment has only a notification route. It cannot be
-            // used to install undeclared dependencies or enable another UI.
             return Err(InstallError::ReadOnly);
         }
         let proof = Proof {
@@ -274,13 +288,18 @@ impl Review {
         } else {
             "安装离线测试包"
         };
+        let permissions = if manifest.permissions == [Capability::Notifications] {
+            "声明权限仅限发送通知。请另行确认本窗的单次通知预览。"
+        } else {
+            "声明照片比较对话框和标注权限。另行确认比较，评分与筛选复制需单独授权。\nCompare photos. Ratings and filtered copies require separate permission."
+        };
         format!(
             "{operation} · {} {} · {} 字节\n来源 · {} · 仅限当前开发资料\n\
              公钥 SHA-256 · {}\n包 SHA-256 · {}\n\
              宿主 {} · 审批有效期（Unix 秒）{} 至 {}\n\
              本地签名已核验，未联网查询撤销状态。\n\
-             {} 条命令 · 无依赖 · 声明权限仅限发送通知。\n\
-             安装不会授权或执行。请另行确认本窗的单次通知预览，退出程序后测试信任失效。",
+             {} 条命令 · 无依赖 · {permissions}\n\
+             安装不会授权或执行。退出程序后测试信任失效。",
             manifest.id,
             manifest.version,
             package.size(),

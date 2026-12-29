@@ -42,6 +42,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_community_plugins.py",
     "scripts/test_windows_uia.py",
     "scripts/test_gallery_uia.py",
+    "scripts/test_animation_uia.py",
     "scripts/test_dev.py",
     "scripts/test_playback_probes.py",
     "scripts/test_profile_uia.py",
@@ -54,6 +55,8 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_community_topics.py",
     "scripts/test_profile_maintenance.py",
     "scripts/test_probe_drivers.py",
+    "scripts/test_redelivery.py",
+    "scripts/test_site_preview.py",
     "scripts/test_next_install.py",
     "scripts/test_verify_payload.py",
     "scripts/test_timeline_probe.py",
@@ -1042,6 +1045,8 @@ def check_default_devtools(pkgs: dict):
             break
     for name, enabled in active.items():
         _require("devtools" not in enabled, f"{name} enables devtools by default")
+        if name == "iris-media":
+            _require("test-audio-clock" not in enabled, "iris-media enables test-audio-clock by default")
 
 
 # Protect the channel wherever a module moves, including future service adapters.
@@ -1721,6 +1726,7 @@ def main():
             "iris-example-minutes",
             "iris-example-content-reader",
             "iris-example-video-discussion",
+            "iris-example-culling",
             "iris-example-notebook",
         )
         _require(
@@ -1764,6 +1770,7 @@ def main():
             "iris-example-minutes",
             "iris-example-content-reader",
             "iris-example-video-discussion",
+            "iris-example-culling",
             "iris-example-notebook",
         ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"

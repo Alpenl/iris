@@ -10,6 +10,7 @@ license.workspace = true
 anyhow.workspace = true
 iris-base = { path = "../iris-base" }
 url.workspace = true
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 iris-core = { path = "../iris-core" }
 
 [dev-dependencies]

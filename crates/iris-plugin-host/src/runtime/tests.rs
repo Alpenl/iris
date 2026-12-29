@@ -19,6 +19,49 @@ const GEN: Generation = Generation {
 const EMPTY: &[u8] = br#"{"ok":[]}"#;
 const TOAST: &[u8] = br#"{"ok":[{"command":"show_toast","message":"Done"}]}"#;
 
+#[test]
+fn only_one_empty_comparison_modal_is_a_request_and_only_for_ui_modal() {
+    let open = r#"{"command":"open_modal","modal":{"id":"photo_compare","title":"Photos"}}"#;
+    let reply = |items: &str| format!(r#"{{"ok":[{items}]}}"#).into_bytes();
+    let granted = Capability::UiModal;
+    assert!(decode(&reply(open), granted).is_ok());
+    assert!(decode(&reply(open), Capability::Notifications).is_err());
+    assert!(decode(&reply(open), Capability::Annotations).is_err());
+    for denied in [
+        String::new(),
+        format!("{open},{open}"),
+        format!(r#"{open},{{"command":"show_toast","message":"no"}}"#),
+        open.replace(PHOTO_COMPARE, "settings"),
+        open.replace("Photos", "  "),
+        open.replace("Photos", &"x".repeat(81)),
+        open.replace("Photos", "x\\u202ey"),
+        open.replace(r#""title":"#, r#""hide_footer":true,"title":"#),
+        open.replace(r#""title":"#, r#""submit_label":"yes","title":"#),
+    ] {
+        assert!(decode(&reply(&denied), granted).is_err(), "{denied}");
+    }
+    assert!(decode(TOAST, granted).is_err());
+}
+
+#[test]
+fn a_generic_control_transport_cannot_supply_a_comparison_reply() {
+    let declaration = META
+        .replace("notifications", "ui_modal")
+        .replace("probe.show", PHOTO_COMPARE);
+    let mut index = ManifestIndex::default();
+    let owner = index.register(declaration.as_bytes()).unwrap();
+    let mut control = Runtime::enabled(owner, VIEW);
+    let access = user(Capability::UiModal);
+    let grant = control
+        .grant(&index, Requester::User, access, later())
+        .unwrap();
+    assert!(matches!(
+        control.command(&index, PHOTO_COMPARE, &grant, VIEW, access, later()),
+        Err(ErrorCode::Denied)
+    ));
+    assert!(!control.session().is_active());
+}
+
 fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }

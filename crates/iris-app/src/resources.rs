@@ -1,5 +1,6 @@
 //! Host-owned, synchronous read capabilities. Only the application keeps the source.
 //! Dispatch reads on a managed I/O worker. Neither URLs nor credentials go to viewers.
+pub mod archive;
 mod http;
 
 use std::{
@@ -12,12 +13,13 @@ use std::{
 };
 
 pub use http::{HttpDestination, HttpSelection, http_scope, strong_http_revision};
-use iris_base::rt::CancelToken;
+use iris_base::{fs_util::selected_file::SelectedFile, rt::CancelToken};
 use iris_core::resource::ReadScope;
 pub use iris_core::resource::{MAX_READ_BYTES, ReadError, ReadPurpose, ResourceId};
 
 enum Data {
     Bytes(Arc<[u8]>),
+    File(SelectedFile),
     Http(Box<http::Remote>),
 }
 
@@ -38,7 +40,7 @@ impl Selected {
         }
         match &self.data {
             Data::Http(remote) => remote.resume_binding(&self.id),
-            Data::Bytes(_) => None,
+            Data::Bytes(_) | Data::File(..) => None,
         }
     }
 }
@@ -56,6 +58,22 @@ impl ReadSource {
             Data::Bytes(bytes),
             CancelToken::new(),
         )
+    }
+
+    /// Accept an already authorized open file, never a path or a directory.
+    /// The host keeps responsibility for the permission and its lifetime.
+    pub fn from_file(id: ResourceId, file: SelectedFile) -> Result<Self, ReadError> {
+        file.verify().map_err(file_error)?;
+        Ok(Self::new(
+            id,
+            file.stamp().len(),
+            Data::File(file),
+            CancelToken::new(),
+        ))
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.size
     }
 
     /// Pin the host-selected transport and strong revision. Performs no I/O.
@@ -95,6 +113,11 @@ impl ReadSource {
     /// Check the host's selected profile before involving a durable writer.
     pub fn profile_id(&self) -> u64 {
         self.0.id.profile
+    }
+
+    /// Compare a host selection with the expected resource before granting access.
+    pub fn identity(&self) -> &ResourceId {
+        &self.0.id
     }
 
     pub(crate) fn resume_candidate(&self) -> Option<([u8; 32], u64)> {
@@ -265,6 +288,20 @@ impl ReadHandle {
         Ok(())
     }
 
+    /// Check the original descriptor. A different version invalidates all
+    /// readers of this selection, even if its byte count is unchanged.
+    fn check_revision(&self) -> Result<(), ReadError> {
+        self.check()?;
+        if let Data::File(file) = &self.source.data {
+            if let Err(error) = file.verify() {
+                self.source.cancel.cancel();
+                return Err(file_error(error));
+            }
+            self.check()?;
+        }
+        Ok(())
+    }
+
     /// Absolute offsets, exact positive length. No implicit full fetch on a failed range.
     pub fn read_at(&self, offset: u64, length: usize) -> Result<Vec<u8>, ReadError> {
         self.check()?;
@@ -273,6 +310,12 @@ impl ReadHandle {
             Data::Bytes(bytes) => {
                 // The scope is bounded by this immutable allocation's usize length.
                 Ok(bytes[requested.start as usize..requested.end as usize].to_vec())
+            }
+            Data::File(file) => {
+                let mut bytes = vec![0; length];
+                file.read_exact_at(requested.start, &mut bytes)
+                    .map(|()| bytes)
+                    .map_err(file_error)
             }
             Data::Http(remote) => remote.read(requested, self),
         };
@@ -289,6 +332,15 @@ impl ReadHandle {
         // The authority may have changed between request and delivery.
         self.check()?;
         result
+    }
+}
+
+fn file_error(error: std::io::Error) -> ReadError {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::UnexpectedEof | ErrorKind::InvalidData => ReadError::Changed,
+        ErrorKind::PermissionDenied => ReadError::Denied,
+        _ => ReadError::Transport,
     }
 }
 

@@ -83,9 +83,17 @@ fn webdav_pcm_advances_the_real_player_and_revocation_stops_delivery_before_clea
     let request = player.open(path.clone()).unwrap();
     let id = request.id();
     let (notify, events) = mpsc::sync_channel(1);
-    let media = iris_media::Playback::start(id, request.path().to_owned(), 0, move || {
+    let wake = move || {
         let _ = notify.try_send(());
-    })
+    };
+    // Exercise the platform AO explicitly on provisioned machines. Never
+    // retry a real-device failure against the timed sink.
+    let input_path = request.path().to_owned();
+    let media = if std::env::var_os("IRIS_TEST_SYSTEM_AUDIO").is_some() {
+        iris_media::Playback::start(id, input_path, 0, wake)
+    } else {
+        iris_media::Playback::start_with_test_clock(id, input_path, wake)
+    }
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while player.state().position < Duration::from_millis(50) {

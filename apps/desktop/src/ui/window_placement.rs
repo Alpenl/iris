@@ -266,6 +266,7 @@ impl Desktop {
         };
         record(&mut self.placement.saved, sample);
         if self.mode == startup::Mode::Normal
+            && self.reference.is_none()
             && let Some(saved) = self.placement.saved
         {
             let id = window.window_handle().window_id();

@@ -1,5 +1,7 @@
 //! The plugin center owns approval. The native panels receive only the
 //! selected, scoped contribution. A notification preview has no media grant.
+mod comparison;
+
 use super::{
     Action, Desktop, Page, PluginCenter,
     catalog::{Lease, Offer, Purpose, Snapshot},
@@ -67,7 +69,7 @@ pub(super) struct Review {
 }
 
 enum Bound {
-    Comparison(culling::Contribution),
+    Comparison(culling::Contribution, runner::Pending),
     Learning(study::Contribution),
     Preview(runner::Pending),
 }
@@ -89,9 +91,16 @@ impl Review {
                 wasm: Runner::supports(runner::Mode::PreviewNotifications, self.notification()),
                 capabilities: &[Notifications],
             },
-            // A popup permission does not mean that a Wasm command supplies
-            // a native comparison. No interpreter route for this action yet.
-            Purpose::Compare => HostSupport::default(),
+            Purpose::Compare => HostSupport {
+                wasm: self.offer.command == runner::PHOTO_COMPARE
+                    && self.folder.is_some_and(|folder| {
+                        Runner::supports(
+                            runner::Mode::comparison(folder),
+                            folder.access(culling::Use::Compare),
+                        )
+                    }),
+                capabilities: &[UiModal, Annotations],
+            },
             Purpose::Highlights | Purpose::Study | Purpose::Minutes => HostSupport {
                 wasm: false,
                 capabilities: &[
@@ -194,7 +203,9 @@ impl Desktop {
             view,
             folder,
         };
-        review.blocked = if !review.offer.supported(review.support(), &[]) {
+        review.blocked = if comparison && folder.is_none() {
+            Some("请先从已授权的资料库目录打开照片。")
+        } else if !review.offer.supported(review.support(), &[]) {
             Some(if comparison {
                 "照片比较缺少执行器。不会授予权限。"
             } else {
@@ -204,8 +215,9 @@ impl Desktop {
             None
         } else if comparison {
             folder
+                .and_then(|folder| self.comparison_album(folder))
                 .is_none()
-                .then_some("请先从已授权的资料库目录打开照片。")
+                .then_some("请从同一目录中选择至少两张照片。")
         } else if context.target.is_none()
             || context.target.map(|t| t.load) != context.load
             || self.player.state().still_image
@@ -326,6 +338,10 @@ impl Desktop {
         let Some(active) = self.current_contribution(cx) else {
             return false;
         };
+        if active.cancel.is_some() {
+            // The guest has not yet returned an approved modal request.
+            return false;
+        }
         let Some(review) = &active.comparison else {
             return false;
         };
@@ -397,7 +413,7 @@ impl Desktop {
             unreachable!()
         };
         let cancel = match &bound {
-            Bound::Preview(pending) => Some(pending.cancel_token()),
+            Bound::Preview(pending) | Bound::Comparison(_, pending) => Some(pending.cancel_token()),
             _ => None,
         };
         let watch = cx.observe_in(&self.plugin_center, window, |view, _, window, cx| {
@@ -427,10 +443,8 @@ impl Desktop {
                 self.wait_preview(page, pending, window, cx);
                 true
             }
-            Bound::Comparison(entry) => {
-                self.plugin_action(page, Action::Close, window, cx);
-                self.message = None;
-                self.bind_culling(entry, cx) && self.begin_culling(window, cx)
+            Bound::Comparison(entry, pending) => {
+                return self.wait_comparison(page, entry, pending, window, cx);
             }
             Bound::Learning(entry) => {
                 self.plugin_action(page, Action::Close, window, cx);
@@ -551,12 +565,11 @@ impl PluginCenter {
             .ok_or(CHANGED)?;
         let selected = self.installation(profile, owner).ok_or(CHANGED)?;
         let decisions = review.decisions()?;
-        let ttl = if review.offer.purpose == Purpose::Notifications {
-            10
-        } else {
-            3600
+        let expires = match review.offer.purpose {
+            Purpose::Notifications => Instant::now() + Duration::from_secs(10),
+            Purpose::Compare => comparison::lease_deadline(&selected)?,
+            _ => Instant::now() + Duration::from_secs(3600),
         };
-        let expires = Instant::now() + Duration::from_secs(ttl);
         let (lease, mut session) = self
             .inspect(|index, _| Lease::issue(index, owner, review.scope, expires, decisions))
             .ok_or(CHANGED)??;
@@ -566,20 +579,23 @@ impl PluginCenter {
                 Bound::Preview(self.submit_preview(&lease, &mut session, selected, command)?)
             }
 
-            Purpose::Compare => Bound::Comparison(
-                self.inspect(|index, _| {
-                    culling::Contribution::bind(
-                        index,
-                        &session,
-                        review.support(),
-                        owner,
-                        command,
-                        review.folder.ok_or(CHANGED)?,
-                    )
-                    .map_err(|_| NO_ROUTE)
-                })
-                .ok_or(CHANGED)??,
-            ),
+            Purpose::Compare => {
+                let entry = self
+                    .inspect(|index, _| {
+                        culling::Contribution::bind(
+                            index,
+                            &session,
+                            review.support(),
+                            owner,
+                            command,
+                            review.folder.ok_or(CHANGED)?,
+                        )
+                        .map_err(|_| NO_ROUTE)
+                    })
+                    .ok_or(CHANGED)??;
+                let pending = self.submit_comparison(&lease, &mut session, selected, &entry)?;
+                Bound::Comparison(entry, pending)
+            }
             _ => Bound::Learning(
                 self.inspect(|index, _| {
                     study::Contribution::bind(

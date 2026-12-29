@@ -12,8 +12,9 @@ use crate::startup::Mode;
 use copy::Plan;
 use gpui::{Context, KeyDownEvent, RenderImage, Subscription, Task, WeakFocusHandle, Window};
 use iris_app::{
-    OpenIntent, file_intent,
-    resume::Target,
+    LocalBatch, OpenIntent, file_intent,
+    playlist::SourceBrowser,
+    resume::{MediaKey, Target},
     shortcuts::{
         Chord, Command, Content, Focus,
         extension::{Availability, ExtensionBindings, Review, Status},
@@ -95,7 +96,8 @@ impl Approval {
         session: &Session,
     ) -> bool {
         let purpose = if self.marks { Use::Marks } else { Use::Compare };
-        self.command == entry.command()
+        self.command == iris_plugin_host::runner::PHOTO_COMPARE
+            && self.command == entry.command()
             && self.marks == entry.marks_expiry().is_some()
             && entry.available(index, std::slice::from_ref(session), self.folder, purpose)
     }
@@ -144,63 +146,111 @@ impl Drop for Panel {
     }
 }
 
+fn selected_directory(
+    batch: &LocalBatch,
+    source: &SourceBrowser,
+    scope: Scope,
+    left: MediaKey,
+) -> Option<Folder> {
+    let slot = batch.start_row()?;
+    let item = batch.items().get(slot)?;
+    if source.profile() != left.profile
+        || source.row(slot.checked_sub(1)?)?.media() != left
+        || source.len() + 1 != batch.items().len()
+        || file_intent(item.path()?) != OpenIntent::Image
+        || !matches!(scope, Scope::Normal {profile, window, view, media}
+            if profile != 0 && profile == left.profile.0
+                && window != 0 && view != 0 && media != 0)
+        || source.scope() == 0
+        || source.revision() == 0
+        || left.content.0 == 0
+        || left.revision.0 == 0
+        || !matches!(
+            batch.items().first()?.intent(),
+            OpenIntent::Directory { truncated: false }
+        )
+    {
+        return None;
+    }
+    Some(Folder {
+        scope,
+        source: source.scope(),
+        revision: source.revision(),
+        left,
+    })
+}
+
+fn directory_album(batch: &LocalBatch, source: &SourceBrowser, folder: Folder) -> Option<Album> {
+    if selected_directory(batch, source, folder.scope, folder.left) != Some(folder) {
+        return None;
+    }
+    let (directory, files) = batch.items().split_first()?;
+    let rows = files.iter().enumerate().filter_map(|(i, file)| {
+        let path = file.path()?;
+        if file_intent(path) != OpenIntent::Image {
+            return None;
+        }
+        Some((source.row(i)?.media(), path.to_owned()))
+    });
+    Album::new(directory.path()?, folder.left, rows)
+}
+
 impl Desktop {
+    /// Losing focus cancels the original queued command permanently. A
+    /// subsequent focus event must not revive its approval or a pending write.
+    pub(super) fn watch_culling_job(
+        stop: &CancelToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        let blur = stop.clone();
+        let hide = stop.clone();
+        [
+            cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    blur.cancel();
+                }
+            }),
+            cx.observe_window_visibility(window, move |_, visibility, _, _| {
+                if !visibility.is_visible() {
+                    hide.cancel();
+                }
+            }),
+        ]
+    }
+
     /// Only the current selected row of an explicit directory grant can
     /// supply siblings. Browsing a different folder must not follow playback.
     pub(super) fn culling_folder(&self, scope: Scope) -> Option<Folder> {
         let target = self.current_progress()?;
         let profile = self.profile.as_ref()?;
-        let source = self.inputs.gallery_source()?;
-        let batch = self.inputs.gallery_batch();
-        let slot = batch.start_row()?;
-        let item = batch.items().get(slot)?;
         if self.mode != Mode::Normal
             || target.mode != ProfileMode::Normal
             || profile.session_id() != target.session
             || profile.profile_id() != target.media.profile.0
-            || source.profile() != target.media.profile
             || self.command_owner() != Some(target.load)
             || self.shortcut_content() != Content::Image
             || self.video.bitmap().is_none()
-            || source.row(slot.checked_sub(1)?)?.media() != target.media
-            || source.len() + 1 != batch.items().len()
-            || file_intent(item.path()?) != OpenIntent::Image
-            || !matches!(scope, Scope::Normal {profile, window, view, media}
-                if profile != 0 && profile == target.media.profile.0
-                    && window != 0 && view != 0 && media != 0)
-            || source.scope() == 0
-            || source.revision() == 0
-            || target.media.content.0 == 0
-            || target.media.revision.0 == 0
-            || !matches!(
-                batch.items().first()?.intent(),
-                OpenIntent::Directory { truncated: false }
-            )
         {
             return None;
         }
-        Some(Folder {
+        selected_directory(
+            self.inputs.gallery_batch(),
+            self.inputs.gallery_source()?,
             scope,
-            source: source.scope(),
-            revision: source.revision(),
-            left: target.media,
-        })
+            target.media,
+        )
     }
 
-    fn comparison_album(&self, folder: Folder) -> Option<Album> {
+    pub(super) fn comparison_album(&self, folder: Folder) -> Option<Album> {
         if self.culling_folder(folder.scope) != Some(folder) {
             return None;
         }
-        let source = self.inputs.gallery_source()?;
-        let (directory, files) = self.inputs.gallery_batch().items().split_first()?;
-        let rows = files.iter().enumerate().filter_map(|(i, file)| {
-            let path = file.path()?;
-            if file_intent(path) != OpenIntent::Image {
-                return None;
-            }
-            Some((source.row(i)?.media(), path.to_owned()))
-        });
-        Album::new(directory.path()?, folder.left, rows)
+        directory_album(
+            self.inputs.gallery_batch(),
+            self.inputs.gallery_source()?,
+            folder,
+        )
     }
 
     /// Attach only the host contribution created by the current approval.

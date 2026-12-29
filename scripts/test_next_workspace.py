@@ -137,6 +137,20 @@ class LayerBoundaryTests(unittest.TestCase):
                     self.assertFalse(selection.docs_only or selection.scripts_only)
                     self.assertTrue(selection.official_plugins_changed)
 
+    def test_audio_clock_must_be_scoped_to_desktop_tests(self):
+        desktop = self.packages["iris"]
+        clock = dict(name="iris-media", features=["test-audio-clock"], kind="dev")
+        desktop["dependencies"].append(clock)
+        checks.check_default_devtools(self.packages)
+        for kind in (None, "build"):
+            clock["kind"] = kind
+            with self.subTest(kind=kind), self.assertRaisesRegex(AssertionError, "test-audio-clock"):
+                checks.check_default_devtools(self.packages)
+        clock.update(kind="dev")
+        self.packages["iris-media"]["features"] = {"default": ["silent"], "silent": ["test-audio-clock"]}
+        with self.assertRaisesRegex(AssertionError, "test-audio-clock"):
+            checks.check_default_devtools(self.packages)
+
     def test_default_features_and_release_profiles_cannot_open_control_paths(self):
         checks.check_devtools_gates(self.packages, ROOT)
         with tempfile.TemporaryDirectory() as tmp:

@@ -9,7 +9,7 @@ use crate::{
     grants::{Binding, Scope},
     install::{InstalledPackage, ReleaseVerifier, VerifiedSource},
     manifest::Registration,
-    runtime::{Completion, Invocation},
+    runtime::{Completion, Invocation, PHOTO_COMPARE, comparison_requested},
 };
 use guest::{Gate, Guest, State};
 use iris_api::{
@@ -50,6 +50,7 @@ impl Ticker {
 enum Mode {
     Control,
     PreviewNotifications,
+    ComparePhotos,
 }
 
 /// At most one compiled image and control store. A preview never borrows
@@ -124,6 +125,17 @@ impl Executor {
         invocation: Invocation,
     ) -> Completion {
         self.dispatch(package, trust, invocation, Mode::PreviewNotifications)
+    }
+
+    /// A fresh instance receives one Window/Command, with no media snapshot.
+    /// A successful response requests a host panel, never guest controls.
+    pub(crate) fn compare_photos(
+        &mut self,
+        package: &InstalledPackage,
+        trust: &impl ReleaseVerifier,
+        invocation: Invocation,
+    ) -> Completion {
+        self.dispatch(package, trust, invocation, Mode::ComparePhotos)
     }
 
     fn dispatch(
@@ -243,6 +255,9 @@ fn request(
     }
     if !manifest.permissions.contains(&job.capability())
         || (mode == Mode::PreviewNotifications && job.capability() != Capability::Notifications)
+        || (mode == Mode::ComparePhotos
+            && (job.capability() != Capability::UiModal
+                || !matches!(&event, HostEvent::Command {id, snapshot: None} if id == PHOTO_COMPARE)))
     {
         return Err(ErrorCode::Denied);
     }
@@ -313,6 +328,15 @@ fn response(
         return Err(ErrorCode::QuotaExceeded);
     }
     let declared: BTreeSet<_> = package.manifest().permissions.iter().copied().collect();
+    if mode == Mode::ComparePhotos {
+        if authority != Capability::UiModal
+            || !declared.contains(&authority)
+            || !comparison_requested(&commands)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        return Ok((bytes, false));
+    }
     let mut notices = Vec::new();
     for command in commands {
         if !command.authorized(&declared) {

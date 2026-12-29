@@ -15,6 +15,7 @@ members = [
     "crates/iris-plugin-host",
     "tools/cli",
     "apps/desktop",
+    "examples/plugins/culling",
     "examples/plugins/watch-stats",
     "examples/plugins/virtual-audio",
     "examples/plugins/amber-dial-marks",
@@ -74,6 +75,26 @@ disallowed_types = "deny"
 
 [profile.dev]
 debug = 0
+
+# Keep cold Wasm compilation within the same deadline as a warm invocation.
+# Application code, guest limits and the release profile remain unchanged.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
+
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
+
+[profile.dev.package.pulley-interpreter]
+opt-level = 2
+
+[profile.dev.package.wasmtime]
+opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"

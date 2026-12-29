@@ -1,6 +1,7 @@
 //! Per-window, one-session source browser. A directory permission permits
 //! listing one level at a time. Opening an individual file needs a second
 //! decision and the viewer sees only its bounded, revocable byte reader.
+mod archive;
 mod media;
 pub(super) use media::{Playing, SourceRoot};
 mod render;
@@ -31,6 +32,7 @@ pub(super) struct Panel {
     save: Option<save::Save>,
     reading: Option<Rc<ReadSource>>,
     playing: Option<LoadId>,
+    archive: Option<archive::Browser>,
     notice: Option<&'static str>,
     controls: Rc<Vec<(Action, FocusHandle)>>,
     loading: Option<Task<()>>,
@@ -39,10 +41,12 @@ pub(super) struct Panel {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
+    Archive(archive::Action),
     Check,
     Approve,
     Back,
     Open,
+    Viewers,
     Play,
     CancelPlay,
     Stop,
@@ -76,11 +80,15 @@ fn message(error: Error) -> &'static str {
 
 impl Panel {
     fn editing(&self) -> bool {
-        self.playing.is_none() && self.session.is_none() && self.review.is_none()
+        self.archive.is_none()
+            && self.playing.is_none()
+            && self.session.is_none()
+            && self.review.is_none()
     }
 
     fn disconnect(&mut self) {
         self.cancel_reading();
+        self.archive = None;
         self.save = None;
         self.session = None;
         self.deadline = None;
@@ -93,7 +101,12 @@ impl Panel {
     fn rebuild(&mut self, cx: &Context<Desktop>) -> FocusHandle {
         let mut controls = Vec::new();
         let mut add = |action| controls.push((action, cx.focus_handle()));
-        if self.playing.is_some() {
+        if let Some(browser) = &self.archive {
+            browser.controls(|command| add(Action::Archive(command)));
+            if self.session.is_some() {
+                add(Action::Disconnect);
+            }
+        } else if self.playing.is_some() {
             add(Action::Stop);
         } else if let Some(session) = &self.session {
             if self.reading.is_some() {
@@ -104,6 +117,7 @@ impl Panel {
                 } else if let Some(index) = self.selected {
                     add(Action::Back);
                     add(Action::Open);
+                    add(Action::Viewers);
                     if session.rows().get(index).is_some_and(|item| {
                         matches!(
                             item.target,
@@ -115,6 +129,7 @@ impl Panel {
                     }) {
                         add(Action::Play);
                     }
+                    add(Action::Archive(archive::Action::Browse));
                     add(Action::SaveAs);
                 } else {
                     let len = session.rows().len();
@@ -139,6 +154,7 @@ impl Panel {
             add(Action::Approve);
         } else {
             add(Action::Check);
+            add(Action::Archive(archive::Action::Pick));
         }
         add(Action::Close);
         let focus = if self.editing() {
@@ -203,6 +219,7 @@ impl Desktop {
             offset: 0,
             selected: None,
             save: None,
+            archive: None,
             reading: None,
             playing: self.source_playback.as_ref().map(|active| active.id),
             notice: None,
@@ -215,7 +232,7 @@ impl Desktop {
     }
 
     fn source_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.document.is_some() {
+        if self.document.is_some() || self.viewer_picker.is_some() {
             return;
         }
         let profile = self.source_profile();
@@ -242,6 +259,10 @@ impl Desktop {
         match action {
             Action::Close => return,
             Action::Disconnect => panel.disconnect(),
+            Action::Archive(command) => {
+                panel.archive_action(command, window, cx);
+                return;
+            }
             Action::Play => {
                 self.begin_source_media(window, cx);
                 return;
@@ -284,10 +305,10 @@ impl Desktop {
                                 {
                                     panel.disconnect();
                                     panel.notice = Some(message(Error::Cancelled));
-                                    if host.document.is_none() {
+                                    if host.document.is_none() && host.viewer_picker.is_none() {
                                         panel.mount(window, cx);
                                     } else {
-                                        // The PDF has a matching expiry and owns focus until closed.
+                                        // The foreground review owns focus until closed.
                                         let _ = panel.rebuild(cx);
                                         cx.notify();
                                     }
@@ -336,6 +357,18 @@ impl Desktop {
             | Action::CancelSave => {
                 panel.save_action(action, self.profile.clone(), window, cx);
                 return;
+            }
+            Action::Viewers => {
+                let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
+                    return;
+                };
+                match session.open(index) {
+                    Ok(file) => {
+                        self.authorized_viewers(file.source, file.expires, window, cx);
+                        return;
+                    }
+                    Err(error) => panel.notice = Some(message(error)),
+                }
             }
             Action::Open => {
                 let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
@@ -469,7 +502,9 @@ impl Desktop {
                 window.focus(&focus, cx);
             }
             "escape" if !event.is_held => {
-                let action = if panel.reading.is_some() {
+                let action = if let Some(browser) = &panel.archive {
+                    Action::Archive(browser.escape())
+                } else if panel.reading.is_some() {
                     Action::CancelPlay
                 } else if panel.save.is_some() {
                     Action::CancelSave

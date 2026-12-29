@@ -75,6 +75,10 @@ impl Desktop {
         panel.pending = Some(job.stop.clone());
         let history = self.culling.history.clone();
         self.mount_culling(window, cx);
+        // A native directory picker can take focus during selection. Only
+        // an actual write is bound to the uninterrupted foreground action.
+        let watching = matches!(action, Action::Rate(_) | Action::Commit)
+            .then(|| Self::watch_culling_job(&job.stop, window, cx));
         cx.spawn_in(window, async move |view, cx| {
             let worker = job.clone();
             let candidate = row.clone();
@@ -106,6 +110,7 @@ impl Desktop {
                     }
                 })
                 .await;
+            drop(watching);
             let _ = view.update_in(cx, |view, window, cx| {
                 view.finish_culling(job, row, result, window, cx);
             });
@@ -129,12 +134,25 @@ impl Desktop {
         }) {
             return;
         }
-        if !self.culling_live(cx) || job.check().is_err() {
+        if !self.culling_live(cx) {
             self.revoke_culling(window, cx);
             return;
         }
         let panel = self.culling.panel.as_mut().expect("current reference");
+        if job.check().is_err() {
+            // A file or a rating may have committed just before cancellation.
+            // Require a new snapshot before another edit.
+            panel.pending = None;
+            panel.stamp = None;
+            panel.marks = None;
+            panel.status = "操作已停止。请核对已完成的副本并重新读取评分。".into();
+            self.mount_culling(window, cx);
+            return;
+        }
         match result {
+            Ok(Reply::Selected(_)) if !window.is_window_active() || !window.is_visible() => {
+                panel.status = "窗口已切换。请重新选择复制目标。".into();
+            }
             Ok(Reply::Selected(review)) => {
                 panel.status = "请选择复制目标，下一步确认文件列表。".into();
                 let picker = cx.prompt_for_paths(PathPromptOptions {

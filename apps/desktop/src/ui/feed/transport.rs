@@ -197,6 +197,7 @@ impl Desktop {
         if !self.mode.reports_selection() {
             return;
         }
+        let explicit = explicit && !self.reference_mode().preview();
         let view = cx.entity_id();
         let handle = cx.weak_entity();
         let state = cx.default_global::<MediaTargets>();
@@ -228,6 +229,13 @@ impl Desktop {
             return;
         }
         self.claim_transport(id, false, cx);
+    }
+
+    pub(in crate::ui) fn holds_transport(&self, id: LoadId, cx: &App) -> bool {
+        self.player.is_current(id)
+            && cx
+                .try_global::<MediaTargets>()
+                .is_some_and(|state| !state.stops && state.targets.target() == Some(id))
     }
 
     pub(in crate::ui) fn transport_retired(&self, id: LoadId, cx: &mut Context<Self>) {

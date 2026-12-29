@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::rt::Deadline;
 
 pub mod new_file;
+pub mod selected_file;
 mod stamp;
 pub use stamp::FileStamp;
 #[cfg(windows)]

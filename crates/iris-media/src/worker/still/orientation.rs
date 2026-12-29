@@ -47,6 +47,10 @@ fn ifd0(data: &[u8]) -> Option<u8> {
 
 impl Pixels {
     pub(super) fn into_frame(self, stop: &CancelToken) -> Result<Frame, Error> {
+        self.frame(stop)
+    }
+
+    pub(super) fn frame(&self, stop: &CancelToken) -> Result<Frame, Error> {
         let count = pixel_count(self.size)?;
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let (width, height) = if self.orientation >= 5 {

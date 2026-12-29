@@ -1,0 +1,19 @@
+{
+  "id": "example.culling",
+  "name": "挑片示例",
+  "version": "0.0.1",
+  "api_version": "0.0.9",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_modal",
+    "annotations"
+  ],
+  "commands": [
+    {
+      "id": "photo_compare",
+      "title": "比较照片"
+    }
+  ]
+}

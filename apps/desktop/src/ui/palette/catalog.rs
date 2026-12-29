@@ -1,7 +1,7 @@
 //! The same typed command and keymap supply labels, search and activation.
 use crate::ui::kit::{Appearance, Change};
 use crate::ui::video::DecodeChoice;
-use crate::ui::windows::PlaybackEdit;
+use crate::ui::windows::{PlaybackEdit, ReferenceMode};
 use iris_app::shortcuts::{Command, Content, Keymap, Scheme};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +27,7 @@ pub(super) enum Item {
     Feedback,
     LocalRecording(bool),
     Playback(PlaybackEdit),
+    Reference(ReferenceMode),
     Notes,
     Plugins,
     Sources,
@@ -44,6 +45,7 @@ pub(super) enum Item {
 pub(super) struct Menu {
     pub appearance: Appearance,
     pub normal: bool,
+    pub reference: Option<ReferenceMode>,
     pub profile: bool,
     pub local_recording: Option<bool>,
     pub playback: Option<[PlaybackEdit; 2]>,
@@ -52,7 +54,11 @@ pub(super) struct Menu {
 impl Menu {
     pub fn permits(self, item: Item) -> bool {
         match item {
-            Item::Feed | Item::Notes => self.normal && self.profile,
+            Item::Reference(_) => self.normal && self.reference.is_none(),
+            Item::Feed => {
+                self.normal && self.profile && self.reference != Some(ReferenceMode::Preview)
+            }
+            Item::Notes => self.normal && self.profile,
             Item::Sources => self.normal,
             Item::LocalRecording(enabled) => self.local_recording == Some(!enabled),
             Item::Playback(_) => self.normal && self.profile && self.playback.is_some(),
@@ -171,6 +177,13 @@ impl Item {
             Self::Speed => ("播放速度设置".into(), "playback speed pitch 倍速 音调"),
             Self::Decode(choice) => (choice.name(Appearance::default()).into(), choice.keywords()),
             Self::Playback(edit) => (edit.label(false), edit.keywords()),
+            Self::Reference(ReferenceMode::Play) => {
+                ("新建参考窗…".into(), "new reference window compare 对比")
+            }
+            Self::Reference(ReferenceMode::Preview) => (
+                "新建静音预览窗…".into(),
+                "new silent preview window muted reference 参考窗",
+            ),
             Self::LocalRecording(false) => (
                 "暂停本窗口的错误计数".into(),
                 "pause local error counts diagnostics 本机诊断",
@@ -212,6 +225,8 @@ impl Item {
             Self::Speed => "Playback speed".into(),
             Self::Decode(choice) => choice.name(a).into(),
             Self::Playback(edit) => edit.label(true),
+            Self::Reference(ReferenceMode::Play) => "New reference window…".into(),
+            Self::Reference(ReferenceMode::Preview) => "New silent preview window…".into(),
             Self::LocalRecording(false) => "Pause error counts in this window".into(),
             Self::LocalRecording(true) => "Resume error counts in this window".into(),
             Self::Feedback => "Offline feedback".into(),
@@ -286,6 +301,15 @@ fn candidate(
         (_, Item::Page(_)) => "›".into(),
         (_, Item::Adjust(setting)) => a.value(setting).into(),
         (_, Item::Playback(_)) => a.label("保存到资料", "Save to profile").into(),
+        (_, Item::Reference(ReferenceMode::Play)) => a
+            .label(
+                "队列独立，随主窗关闭",
+                "Separate queue, closes with this window",
+            )
+            .into(),
+        (_, Item::Reference(ReferenceMode::Preview)) => a
+            .label("取消静音后转为参考播放", "Unmute for reference playback")
+            .into(),
         _ => String::new(),
     };
     let text = format!("{name} {zh} {aliases} {hint} {recorded}").to_ascii_lowercase();
@@ -379,7 +403,13 @@ pub(super) fn results(
                     items.push(Item::Run(cmd));
                 }
             }
-            items.extend([Item::Notes, Item::Sources, Item::Feed]);
+            items.extend([
+                Item::Reference(ReferenceMode::Play),
+                Item::Reference(ReferenceMode::Preview),
+                Item::Notes,
+                Item::Sources,
+                Item::Feed,
+            ]);
             settings(&mut items);
             items.extend(
                 Command::ALL
@@ -451,6 +481,44 @@ pub(super) fn results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_commands_require_a_normal_primary_window_and_recheck_old_rows() {
+        let main = Menu {
+            normal: true,
+            profile: true,
+            ..Menu::default()
+        };
+        let preview = Menu {
+            reference: Some(ReferenceMode::Preview),
+            ..main
+        };
+        for (mode, query) in [
+            (ReferenceMode::Play, "参考窗 compare"),
+            (ReferenceMode::Preview, "静音预览 silent"),
+        ] {
+            let rows = results(
+                main,
+                Page::Commands,
+                Content::Idle,
+                &Keymap::default(),
+                query,
+                |_| false,
+            );
+            let item = Item::Reference(mode);
+            assert_eq!(rows.iter().map(|r| r.item).collect::<Vec<_>>(), [item]);
+            assert!(!Menu::default().permits(item));
+            assert!(!preview.permits(item));
+            assert!(
+                !Menu {
+                    reference: Some(ReferenceMode::Play),
+                    ..main
+                }
+                .permits(item)
+            );
+        }
+        assert!(!preview.permits(Item::Feed));
+    }
 
     #[test]
     fn privacy_command_opens_a_new_window_and_respects_the_live_route() {

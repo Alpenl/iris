@@ -96,10 +96,26 @@ fn no_still_cover_for_animated_inputs_or_disguised_movies() {
         2
     );
     let dir = tempfile::tempdir().unwrap();
+    assert!(png(&apng).unwrap().is_none());
+    assert!(super::webp(&webp).unwrap().is_none());
+    for (name, bytes) in [("animated.png", apng.as_slice()), ("animated.webp", &webp)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            load(&path, &CancelToken::new()),
+            Ok(Some(Still {
+                image: Image::Sequence(..),
+                ..
+            }))
+        ));
+    }
+    let truncated = dir.path().join("animated.gif");
+    std::fs::write(&truncated, b"GIF89a").unwrap();
+    assert!(matches!(
+        load(&truncated, &CancelToken::new()),
+        Err(Error::Open)
+    ));
     for (name, payload) in [
-        ("animated.png", apng.as_slice()),
-        ("animated.webp", &webp),
-        ("animated.gif", b"GIF89a"),
         ("movie.mjpeg", JPEG),
         ("sequence.jpg", &[JPEG, JPEG].concat()),
         ("film.png", b"YUV4MPEG2 W80 H48 F15:1 Ip A1:1 C420jpeg\n"),
@@ -125,14 +141,28 @@ fn cancelled_or_replaced_file_cannot_publish_a_late_frame() {
     std::fs::write(&file, JPEG).unwrap();
     let unexpected = || panic!("stale notification");
     assert_eq!(
-        image.present(id, &file, 0u8.into(), &shared, &unexpected),
+        image.present(
+            id,
+            &file,
+            0u8.into(),
+            &shared,
+            std::sync::mpsc::sync_channel(1).1,
+            &unexpected
+        ),
         Err(Error::Open)
     );
     let image = load(&file, &shared.stop).unwrap().unwrap();
     shared.visible.store(false, Ordering::Relaxed);
     shared.stop.cancel();
     image
-        .present(id, &file, 0u8.into(), &shared, &unexpected)
+        .present(
+            id,
+            &file,
+            0u8.into(),
+            &shared,
+            std::sync::mpsc::sync_channel(1).1,
+            &unexpected,
+        )
         .unwrap();
     assert!(shared.latest.lock().unwrap().is_none());
 }
