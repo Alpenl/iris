@@ -876,8 +876,7 @@ def check_preset_guard(binary, package, log):
             b = new_player(session)
             open_source(second)
             focus_window(session, a)
-            pending(1)
-            key(session, "enter")
+            # The open guard must reflect the other window before the user acts.
             pending(2)
             check(reply(session, "key-repeat enter") == "true", "held confirmation key missing")
             pending(2)

@@ -718,7 +718,12 @@ def exercise_page(s, movie, output):
     drawn("no")
     key("i")
     info = wait(lambda: s.query_ui_json()["bounds"]["info"], lambda b: b and b["h"] > 200, "details card")
-    assert 0 <= info["x"] < 300 and info["x"] + info["w"] <= 1020 and info["y"] + info["h"] < 760
+    # The picture and subtitles now occupy the right column. The details card
+    # stays within the editor, above the dock, even with the notes list open.
+    picture = wait(lambda: driver["video_rect"](s), lambda b: b and b[0] > 0, "picture column")
+    dock = wait(lambda: s.query_ui_json()["bounds"]["dock"], bool, "notebook dock")
+    assert 0 <= info["x"] and info["x"] + info["w"] <= picture[0], (info, picture)
+    assert 0 <= info["y"] and info["y"] + info["h"] <= dock["y"], (info, dock)
     snap("page-info")
     key("i")
     key("f")

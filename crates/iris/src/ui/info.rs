@@ -733,8 +733,12 @@ fn info_panel_viewport_metrics(
     } else {
         crate::theme::SPACE_MD
     };
-    let sidebar_w = m.docked_sidebar_width(f32::from(vp.width));
-    let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
+    let window_w = f32::from(vp.width);
+    let video_w = if m.page_open() {
+        super::page::note_width(window_w, m.page_column().is_some())
+    } else {
+        (window_w - m.docked_sidebar_width(window_w)).max(0.)
+    };
     let docked_tb_h = if pres.titlebar == super::chrome::TitlebarState::Docked {
         f32::from(t.titlebar_h)
     } else {
@@ -800,7 +804,7 @@ fn compute_info_panel_geometry(
 ) -> InfoPanelGeometry {
     let vp = info_panel_viewport_metrics(m, fullscreen, window, t);
     if m.page_open() && m.overlays.info_pos.is_none() {
-        // Above the control bar button that opened it, over the note and not the picture.
+        // Keep the card in the lower corner of the editor while watching a video.
         let max_h = (vp.video_h - vp.side_margin - PAGE_GAP).max(80.);
         let panel_h = vp.measured_h.min(max_h);
         return InfoPanelGeometry {
@@ -1649,7 +1653,11 @@ pub(super) fn render_stats_hud_overlay(
         vstack(3.)
             .absolute()
             .map(|d| match geom.bottom {
-                Some(bottom) => d.bottom(px(bottom)).right(px(PAGE_MARGIN)),
+                Some(bottom) => {
+                    let width = f32::from(window.viewport_size().width);
+                    let right = width - super::page::note_width(width, m.page_column().is_some());
+                    d.bottom(px(bottom)).right(px(right + PAGE_MARGIN))
+                }
                 None => d.top(px(geom.default_top)).left(px(geom.side_margin)),
             })
             .max_w(px(geom.hud_max_w))

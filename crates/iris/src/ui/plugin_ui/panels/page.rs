@@ -7,7 +7,6 @@ use iris_core::{library::Kind, player::TrackKind};
 /// Reading width plus the content padding on both sides.
 const BODY_W: f32 = 664.;
 const NOTES_W: f32 = 232.;
-const NARROW: f32 = 720.;
 
 #[derive(Default)]
 pub(super) struct Page {
@@ -85,7 +84,10 @@ impl WindowShell {
         if self.panels.mounts[&mount].plugin.is_some() {
             return None;
         }
-        Some(!self.panels.page.sidebar_hidden && self.chrome.last_viewport_w >= NARROW)
+        Some(
+            !self.panels.page.sidebar_hidden
+                && self.chrome.last_viewport_w >= crate::ui::page::NARROW_W,
+        )
     }
     /// Whether the area behind the sidebar button is open, and what pressing it does.
     pub(in crate::ui) fn sidebar_toggle(&self) -> (bool, &'static str) {
@@ -174,7 +176,7 @@ impl WindowShell {
         if let Some(open) = self.page_sidebar_open()
             && let Some(id) = self.page_mount()
         {
-            if self.chrome.last_viewport_w < NARROW {
+            if self.chrome.last_viewport_w < crate::ui::page::NARROW_W {
                 let next = self
                     .panels
                     .docs

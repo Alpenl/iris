@@ -11,10 +11,19 @@ use super::{
 use crate::{assets::Icon, theme::ThemeTokens};
 
 const COLUMN_W: f32 = 260.;
-const NARROW_W: f32 = 720.;
+pub(super) const NARROW_W: f32 = 720.;
 const NARROW_PICTURE: (f32, f32) = (284., 160.);
 const PAD: f32 = 14.;
 const CAPTION_LINE: f32 = 21.;
+
+/// The editor and its overlays share the area left after placing the media column.
+pub(super) fn note_width(window_width: f32, has_media_column: bool) -> f32 {
+    if has_media_column && window_width >= NARROW_W {
+        window_width - COLUMN_W
+    } else {
+        window_width
+    }
+}
 
 /// The page with its media column, or `None` when no panel is expanded.
 pub(in crate::ui) fn render(
@@ -45,11 +54,7 @@ pub(in crate::ui) fn render(
     });
     let has_picture = picture.is_some();
     let media = column.map(|column| media_column(model, column, picture, narrow, t, cx));
-    let page_w = if narrow || media.is_none() {
-        win_w
-    } else {
-        win_w - COLUMN_W
-    };
+    let page_w = note_width(win_w, media.is_some());
     let shell = model.read(cx);
     let media_ready = shell.playback_view().kind().is_some()
         && !(shell.photo_open_failed() && !shell.media_load_pending());

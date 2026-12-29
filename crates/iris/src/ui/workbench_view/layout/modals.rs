@@ -412,7 +412,6 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
     let vp = window.viewport_size();
     let scrim_top_px = m.modal_scrim_top(ThemeTokens::of(cx));
     let scrim_top = f32::from(scrim_top_px);
-    let builtin_fonts = ThemeFonts::builtin();
     let chrome = ModalChrome {
         owner: m.workbench_input()?,
         loc: m.ui_locale(),
