@@ -1,13 +1,13 @@
 //! Creation, snapshots and upgrade all publish verified SQLite data. Never
 //! open an existing file with CREATE or copy a live database with fs::copy.
 use super::{Database, DbError, FILE, Profile, schema};
+use crate::profile::ProfileLock;
 use iris_base::fs_util::{self, FileStamp};
 use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
 };
 use std::{
-    fs::File,
     io::Read,
     path::{Path, PathBuf},
     time::Duration,
@@ -18,14 +18,14 @@ const LOCK: &str = "library.writer";
 
 pub(super) struct Lease<'p> {
     pub(super) profile: &'p Profile,
-    _lock: File,
+    _lock: ProfileLock,
     lock_stamp: FileStamp,
 }
 
 impl<'p> Lease<'p> {
     fn acquire(profile: &'p Profile) -> Result<Self, DbError> {
-        let lock = fs_util::lock_file(&profile.checked_file(LOCK)?)?;
-        let lock_stamp = FileStamp::from_file(&lock, &lock.metadata()?)?;
+        let lock = ProfileLock(fs_util::lock_file(&profile.checked_file(LOCK)?)?);
+        let lock_stamp = FileStamp::from_file(&lock.0, &lock.0.metadata()?)?;
         Ok(Self {
             profile,
             _lock: lock,
@@ -293,4 +293,26 @@ pub(super) fn open<'p>(
         stamp: Some(stamp),
         read_only: false,
     })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inherited_descriptor_does_not_extend_a_database_lease() {
+    let room = tempfile::tempdir().unwrap();
+    let parent = room.path().canonicalize().unwrap();
+    let profile = Profile::create(&parent, crate::ProfileMode::Normal, false).unwrap();
+    let lease = Lease::acquire(&profile).unwrap();
+    let inherited = lease._lock.0.try_clone().unwrap();
+    let writer = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(profile.checked_file(LOCK).unwrap())
+        .unwrap();
+    assert!(matches!(
+        writer.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(lease);
+    writer.try_lock().unwrap();
+    drop(inherited);
 }

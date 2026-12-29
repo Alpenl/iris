@@ -2,7 +2,7 @@
 //! restore/save. Share existing locks only while reading or publishing.
 //! Creating a missing lock would itself change the selected profile.
 use super::ImportError::{self, Busy, InvalidSource, SourceChanged, Unavailable, Unfinished};
-use crate::profile::{LEGACY_JOURNALS, LEGACY_LOCKS, LEGACY_SETTINGS, single_file};
+use crate::profile::{LEGACY_JOURNALS, LEGACY_LOCKS, LEGACY_SETTINGS, ProfileLock, single_file};
 use iris_base::fs_util::{self, FileStamp};
 use std::{
     fs::{File, TryLockError},
@@ -29,8 +29,8 @@ pub(super) struct Version {
 pub(super) struct Snapshot {
     pub version: Version,
     pub bytes: Vec<u8>,
-    _locks: [File; 2],
-    _store: Option<File>,
+    _locks: [ProfileLock; 2],
+    _store: Option<ProfileLock>,
 }
 
 pub(super) fn directory(selected: &Path) -> Result<PathBuf, ImportError> {
@@ -64,7 +64,7 @@ fn open(path: &Path) -> Result<(File, FileStamp), ImportError> {
         .ok_or(Unavailable)
 }
 
-pub(super) fn share(path: &Path) -> Result<(File, FileStamp), ImportError> {
+pub(super) fn share(path: &Path) -> Result<(ProfileLock, FileStamp), ImportError> {
     let (file, stamp) = open(path)?;
     if !stamp.is_empty() {
         return Err(Unavailable);
@@ -73,11 +73,14 @@ pub(super) fn share(path: &Path) -> Result<(File, FileStamp), ImportError> {
         TryLockError::WouldBlock => Busy,
         TryLockError::Error(_) => Unavailable,
     })?;
-    Ok((file, stamp))
+    Ok((ProfileLock(file), stamp))
 }
 
 impl Identity {
-    pub fn acquire(selected: &Path, target: &Path) -> Result<(Self, [File; 2]), ImportError> {
+    pub fn acquire(
+        selected: &Path,
+        target: &Path,
+    ) -> Result<(Self, [ProfileLock; 2]), ImportError> {
         let root = directory(selected)?;
         if root.starts_with(target) || target.starts_with(&root) {
             return Err(Unavailable);
@@ -177,6 +180,25 @@ impl Snapshot {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_an_import_reader() {
+        let room = tempfile::tempdir().unwrap();
+        let path = room.path().join("records.lock");
+        fs::write(&path, []).unwrap();
+        let (first, _) = share(&path).unwrap();
+        let (second, _) = share(&path).unwrap();
+        // A fork before exec duplicates the first reader's file description.
+        let inherited = first.0.try_clone().unwrap();
+        let writer = File::options().read(true).write(true).open(&path).unwrap();
+        drop(first);
+        assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(second);
+        writer.try_lock().unwrap();
+        drop(inherited);
+        assert_eq!(share(&path).err(), Some(Busy));
+    }
 
     #[test]
     fn verification_holds_both_locks_and_detects_a_writer_that_ignores_them() {

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     annotations::{Draft, FRAME_BUDGET, FrameIssue, IMAGE_LIMIT, NoteId, sha, verify_jpeg},
     db::{Database, DbError},
-    profile::{next_session, single_file},
+    profile::{ProfileLock, next_session, single_file},
 };
 use iris_base::fs_util::{self, FileStamp};
 use iris_core::{
@@ -21,7 +21,6 @@ use iris_core::{
 };
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -85,7 +84,7 @@ fn read(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, FileStamp)>> {
 struct Snapshot {
     version: Version,
     markdown: String,
-    _locks: Vec<File>,
+    _locks: Vec<ProfileLock>,
 }
 
 impl Snapshot {

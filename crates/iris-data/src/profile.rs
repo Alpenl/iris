@@ -41,10 +41,10 @@ pub struct Profile {
     publishing: Mutex<()>,
 }
 
-/// Protect an acquired lock even if validation fails before Profile is built.
+/// Own an acquired profile, import or database lock through validation and use.
 /// On Unix a concurrent fork can hold a duplicate until exec. Closing our file
-/// alone would leave that duplicate owning the lock after the session ends.
-struct ProfileLock(File);
+/// alone would leave that duplicate owning the lock after the guard drops.
+pub(crate) struct ProfileLock(pub(crate) File);
 
 impl Drop for ProfileLock {
     fn drop(&mut self) {
