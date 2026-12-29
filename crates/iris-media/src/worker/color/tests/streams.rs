@@ -23,7 +23,10 @@ fn movie() -> Vec<u8> {
     let mut tracks = vec![];
     let mut frames = vec![];
     for (id, vui) in [(1, [0x9a, 0x80, 0x80, 0x80]), (2, [0x9b, 0x84, 0x88, 0x04])] {
-        let [sps, pps, a, b] = fixture::units(vui);
+        // A frame from the previous track cannot pass even if both output
+        // paths expand the signal to the same RGB levels.
+        let luma = if id == 1 { [16, 235] } else { [235, 16] };
+        let [sps, pps, a, b] = fixture::units(vui, luma);
         // AVCDecoderConfigurationRecord with 4-byte NAL lengths.
         let mut config = vec![1, 66, 192, 10, 0xff, 0xe1];
         config.extend(u16::try_from(sps.len()).unwrap().to_be_bytes());
@@ -95,8 +98,12 @@ fn switching_equal_sized_tracks_and_stopping_revoke_the_previous_source() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut selected = false;
         let mut pixels = None;
+        let mut last_render = None;
         let current = loop {
-            assert!(Instant::now() < deadline, "missing video track {track}");
+            assert!(
+                Instant::now() < deadline,
+                "missing video track {track}: selected={selected} frame={pixels:?} last={last_render:?}"
+            );
             while let Some(event) = client.wait_event(0.) {
                 colors.observe(&client, &event);
                 if let Event::PropertyChange {
@@ -113,13 +120,19 @@ fn switching_equal_sized_tracks_and_stopping_revoke_the_previous_source() {
                 }
             }
             if rx.recv_timeout(Duration::from_millis(8)).is_ok() && renderer.update() {
+                let timed = renderer.next_is_video().unwrap();
                 let image = renderer.render(32, 16).unwrap();
                 renderer.report_swap();
-                if selected {
-                    let left = image[4 * (8 * 32 + 8) + 1];
-                    let right = image[4 * (8 * 32 + 24) + 1];
+                let left = image[4 * (8 * 32 + 8) + 1];
+                let right = image[4 * (8 * 32 + 24) + 1];
+                last_render = Some((timed, left, right));
+                if timed && pixels.is_none() {
                     pixels = Some((left, right));
                 }
+            }
+            // The vid event and the only paused frame arrive on different
+            // channels. Neither an empty redraw nor a repeat selects a decoder.
+            if selected && pixels.is_some() {
                 colors.frame(&client);
             }
             if selected
@@ -132,13 +145,19 @@ fn switching_equal_sized_tracks_and_stopping_revoke_the_previous_source() {
         if let Some(old) = previous {
             assert!(!old.same_track(&current));
         }
-        let (primaries, transfer, range, black, white) = if track == "1" {
-            ("bt.709", "bt.1886", "limited", 0, 255)
-        } else {
-            ("bt.2020", "pq", "full", 16, 235)
-        };
         let (left, right) = pixels.unwrap();
-        assert!(left.abs_diff(black) < 8 && right.abs_diff(white) < 8);
+        let (primaries, transfer, matrix, range, dark, light) = if track == "1" {
+            ("bt.709", "bt.1886", "bt.709", "limited", left, right)
+        } else {
+            ("bt.2020", "pq", "bt.2020-ncl", "full", right, left)
+        };
+        // Decode identity comes from the spatial pattern. Source range is
+        // asserted separately below, not inferred from renderer RGB output.
+        assert!(
+            dark < 70 && light > 170,
+            "track={track} left={left} right={right}"
+        );
+        assert_eq!(current.matrix, Some(matrix));
         assert_eq!(current.primaries, Some(primaries));
         assert_eq!(current.transfer, Some(transfer));
         assert_eq!(current.range, Some(range));

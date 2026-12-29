@@ -11,7 +11,7 @@ use std::{
 };
 
 fn avc(vui: [u8; 4]) -> Vec<u8> {
-    let [sps, pps, a, b] = fixture::units(vui);
+    let [sps, pps, a, b] = fixture::units(vui, [16, 235]);
     let mut data = vec![];
     for unit in [&sps, &pps]
         .into_iter()

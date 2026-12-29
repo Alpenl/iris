@@ -3542,6 +3542,7 @@ def _openssl_with_ed25519_rawin():
     candidates = [
         os.environ.get("IRIS_TEST_OPENSSL"), shutil.which("openssl"),
         "/opt/homebrew/opt/openssl/bin/openssl", "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl",
     ]
     for candidate in candidates:
         if not candidate or not Path(candidate).is_file():

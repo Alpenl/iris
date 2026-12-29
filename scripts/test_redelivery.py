@@ -4,6 +4,7 @@ import contextlib
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,10 +15,12 @@ import zipfile
 
 if __package__:
     from . import iris_tasks as tasks
+    from .test_package import _openssl_with_ed25519_rawin
     from .release import publish_release
     from .release import redelivery as tool
 else:
     import iris_tasks as tasks
+    from test_package import _openssl_with_ed25519_rawin
     from release import publish_release
     from release import redelivery as tool
 
@@ -42,16 +45,27 @@ class Redelivery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Use a disposable test key and the real verifier. Never load a signing environment variable.
-        pem = subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519"],
+        # The system executable on macOS can create the key yet lack -rawin.
+        # Use the same capable installation for all signing and readback steps.
+        binary = _openssl_with_ed25519_rawin()
+        if binary is None:
+            raise RuntimeError("Redelivery tests require OpenSSL with Ed25519 and pkeyutl -rawin")
+        selected = Path(binary).resolve()
+        env = patch.dict(os.environ, PATH=str(Path(binary).absolute().parent) + os.pathsep + os.environ.get("PATH", ""))
+        env.start()
+        cls.addClassCleanup(env.stop)
+        if Path(tool.shutil.which("openssl") or "").resolve() != selected:
+            raise RuntimeError("OpenSSL on the test PATH differs from the selected signer")
+        pem = subprocess.run([binary, "genpkey", "-algorithm", "ed25519"],
                              capture_output=True, check=True).stdout
-        public = subprocess.run(["openssl", "pkey", "-pubout", "-outform", "DER"], input=pem,
+        public = subprocess.run([binary, "pkey", "-pubout", "-outform", "DER"], input=pem,
                                 capture_output=True, check=True).stdout[-32:]
         cls.keys = base64.b64encode(public) + b"\n"
         cls.manifest = b"opaque fixture for the approved decoder\n"
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "feed"
             path.write_bytes(cls.manifest)
-            cls.signature = publish_release.sign.sign_manifest(path, pem.decode(), [public])
+            cls.signature = publish_release.sign.sign_manifest(path, pem.decode(), [public], binary)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
