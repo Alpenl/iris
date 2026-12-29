@@ -15,6 +15,12 @@ impl Action {
             Discard => ("notes-discard", "放弃本次输入", "Discard input"),
             Previous => ("notes-previous", "上一份", "Previous"),
             Next => ("notes-next", "下一份", "Next"),
+            Originals => ("notes-originals", "找回原文…", "Recover original…"),
+            RestoreOriginal => (
+                "notes-restore-original",
+                "确认另存为新草稿",
+                "Confirm new draft",
+            ),
             History => ("notes-history", "全部历史与草稿", "History and drafts"),
             Search => ("notes-search", "搜索笔记", "Search notes"),
             Find => ("notes-find", "搜索已保存笔记", "Search saved notes"),
@@ -57,6 +63,10 @@ impl Notes {
         }
         match self.page {
             Page::Browse => a.label("本机笔记与导出", "Local notes and export"),
+            Page::Originals => a.label(
+                "检查未收录的原文和旧修订",
+                "Review detached originals and earlier revisions",
+            ),
             Page::Interrupted => a.label("已保留本次输入", "Retained note input"),
             Page::Search => a.label("搜索已保存笔记的正文", "Search saved note text"),
             Page::Picking(_) | Page::Confirm(_) => a.label("导出所选笔记", "Export selected note"),
@@ -127,7 +137,28 @@ impl Notes {
             .text_color(rgb(p.text))
             .text_size(px(a.metrics().text))
             .child(div().text_size(px(a.metrics().text + 4.)).child(title));
-        if self.page == Page::Issues {
+        if self.page == Page::Originals {
+            if self.preview()
+                && let Some(view) = &self.originals
+            {
+                let label = format!(
+                    "{}  {} / {}",
+                    a.label("原文", "Original"),
+                    view.at + 1,
+                    view.count
+                );
+                let body = match &view.selected {
+                    None => a.label("（无法读取）", "(Unreadable)"),
+                    Some(entry) if entry.markdown().is_empty() => a.label("（空白）", "(Empty)"),
+                    Some(entry) => entry.markdown(),
+                };
+                card = card.child(label.clone()).child(self.body(
+                    "notes-original",
+                    label,
+                    body.to_owned(),
+                ));
+            }
+        } else if self.page == Page::Issues {
             card = card.child(self.body("notes-export-issues", title.into(), self.issues.clone()));
         } else if self.page == Page::Frame
             && let (Some(doc), Some(at), Some(frame)) =

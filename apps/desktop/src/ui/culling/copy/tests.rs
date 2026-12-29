@@ -274,3 +274,42 @@ fn storage_retry_does_not_revive_cancelled_changed_or_unrelated_failures() {
     assert!(batch.retry_status(full, || true).is_none());
     assert_eq!(batch.folder.read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn result_is_a_snapshot_of_the_verified_prefix_without_a_new_folder_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut batch = planned_batch(&root);
+    fs::write(batch.folder.join("b.jpg"), b"occupied").unwrap();
+    assert!(batch.publish(|| true).is_err());
+    let partial = batch.receipt();
+    assert_eq!(
+        partial.names(false).collect::<Vec<_>>(),
+        ["已复制 · a.jpg", "在此停止 · b.jpg", "未开始 · c.jpg",]
+    );
+    assert!(partial.summary(false).contains("1 / 3"));
+    assert!(
+        partial
+            .summary(false)
+            .contains(batch.folder.to_str().unwrap())
+    );
+
+    let mut retry = batch.replan(|| true).unwrap();
+    retry.publish(|| true).unwrap();
+    let done = retry.receipt();
+    let folder = retry.folder.clone();
+    drop(retry);
+    fs::rename(&folder, root.join("moved")).unwrap();
+    assert_eq!(
+        done.names(true).collect::<Vec<_>>(),
+        [
+            "Copied · a.jpg",
+            "Copied · b.jpg → b (2).jpg",
+            "Copied · c.jpg",
+        ]
+    );
+    assert!(done.summary(true).contains("3 / 3"));
+    assert_eq!(partial.names(true).nth(1).unwrap(), "Stopped here · b.jpg");
+    assert!(!folder.exists());
+    assert_eq!(fs::read(root.join("moved/b.jpg")).unwrap(), b"occupied");
+}

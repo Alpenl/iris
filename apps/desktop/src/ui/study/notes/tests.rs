@@ -5,6 +5,7 @@ use std::{fs, io::Cursor};
 
 mod export;
 mod frames;
+mod originals;
 mod references;
 
 fn call(db: &mut Database<'_>, request: Request) -> Result<Reply, DbError> {

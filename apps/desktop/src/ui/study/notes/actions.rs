@@ -98,6 +98,7 @@ impl Desktop {
                         d.show("", window, cx);
                         return;
                     }
+                    d.leave_originals();
                     if d.page == Page::Issues {
                         d.issues.clear();
                         d.document = cx.focus_handle();
@@ -117,6 +118,12 @@ impl Desktop {
                 d.show("", window, cx);
                 return;
             }
+            Originals => Some(Request::Originals(0)),
+            RestoreOriginal => d.originals.as_ref().and_then(|view| view.confirm()),
+            Previous | Next if d.page == Page::Originals => d
+                .originals
+                .as_ref()
+                .and_then(|view| view.adjacent(action == Next)),
             Previous | Next => d.history.adjacent(action == Next),
             History => {
                 d.media = current;
@@ -365,6 +372,7 @@ impl Desktop {
             "left" | "right" if d.preview() && d.document.is_focused(window) => {
                 let next = key.key == "right";
                 match d.page {
+                    Page::Originals => Some(if next { Action::Next } else { Action::Previous }),
                     Page::Browse if d.history.rows.len() > 1 => {
                         Some(if next { Action::Next } else { Action::Previous })
                     }

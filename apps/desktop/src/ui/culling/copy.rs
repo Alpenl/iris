@@ -94,6 +94,47 @@ pub(super) struct Plan {
 pub(super) struct Publication {
     pub(super) status: String,
     pub(super) retry: Option<Retry>,
+    pub(super) receipt: Receipt,
+}
+
+/// Keep only display text for the current granted panel. This snapshot
+/// cannot re-open the directory or authorize a retry, even after a rename.
+pub(super) struct Receipt {
+    folder: String,
+    names: Vec<String>,
+    copied: usize,
+}
+
+impl Receipt {
+    pub(super) fn count(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(super) fn summary(&self, english: bool) -> String {
+        let label = if english { "Copied" } else { "已复制" };
+        format!(
+            "{label} {} / {} · {}",
+            self.copied,
+            self.names.len(),
+            self.folder
+        )
+    }
+
+    pub(super) fn names(&self, english: bool) -> impl ExactSizeIterator<Item = String> + '_ {
+        let [done, stopped, pending] = if english {
+            ["Copied", "Stopped here", "Not started"]
+        } else {
+            ["已复制", "在此停止", "未开始"]
+        };
+        self.names.iter().enumerate().map(move |(index, name)| {
+            let status = match index.cmp(&self.copied) {
+                std::cmp::Ordering::Less => done,
+                std::cmp::Ordering::Equal => stopped,
+                std::cmp::Ordering::Greater => pending,
+            };
+            format!("{status} · {name}")
+        })
+    }
 }
 
 /// Retain the original directory handle and exact reviewed selection. This
@@ -244,6 +285,15 @@ impl Review {
 }
 
 impl Output {
+    fn mapping(&self) -> String {
+        let source = startup::file_title(&self.source);
+        if source == self.name {
+            source
+        } else {
+            format!("{source} → {}", self.name)
+        }
+    }
+
     fn current(&self) -> bool {
         startup::resolve_local(&self.source).as_ref() == Some(&self.source)
             && FileStamp::verify(&self.source, Some(&self.stamp)).is_ok()
@@ -251,6 +301,14 @@ impl Output {
 }
 
 impl Batch {
+    fn receipt(&self) -> Receipt {
+        Receipt {
+            folder: self.folder.display().to_string(),
+            names: self.files.iter().map(Output::mapping).collect(),
+            copied: self.completed,
+        }
+    }
+
     fn pending(&self) -> &[Output] {
         &self.files[self.completed..]
     }
@@ -356,14 +414,7 @@ impl Plan {
     }
 
     pub(super) fn names(&self) -> impl ExactSizeIterator<Item = String> {
-        self.batch.pending().iter().map(|file| {
-            let source = startup::file_title(&file.source);
-            if source == file.name {
-                source
-            } else {
-                format!("{source} → {}", file.name)
-            }
-        })
+        self.batch.pending().iter().map(Output::mapping)
     }
 
     async fn check(
@@ -392,6 +443,7 @@ impl Plan {
         self.check(&profile, photos, filter, &job).await?;
         let result = self.batch.publish(|| job.check().is_ok());
         let done = self.batch.completed;
+        let receipt = self.batch.receipt();
         if let Err(error) = result {
             if let Some(status) = self
                 .batch
@@ -399,11 +451,13 @@ impl Plan {
             {
                 return Ok(Publication {
                     status,
+                    receipt,
                     retry: Some(Retry(self)),
                 });
             }
             let stopped = &self.batch.files[done].name;
             return Ok(Publication {
+                receipt,
                 status: format!(
                     "已复制 {done} 张。在「{stopped}」处停止，请核对原件和目标文件夹后重新确认。"
                 ),
@@ -411,6 +465,7 @@ impl Plan {
             });
         }
         Ok(Publication {
+            receipt,
             status: format!("已复制 {done} 张照片，原图保持不变。"),
             retry: None,
         })

@@ -31,6 +31,8 @@ enum Action {
     Previous,
     Next,
     History,
+    Originals,
+    RestoreOriginal,
     Search,
     Find,
     New,
@@ -62,6 +64,7 @@ enum Action {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Browse,
+    Originals,
     Interrupted,
     Search,
     Lines(usize),
@@ -81,6 +84,7 @@ pub(super) struct Notes {
     dialog: FocusHandle,
     _window: [Subscription; 2],
     history: History,
+    originals: Option<source::Originals>,
     frame_at: Option<frames::Location>,
     frame_from: frames::Origin,
     frame: Option<frames::Preview>,
@@ -116,7 +120,8 @@ impl Notes {
         if self.excerpt.is_some() {
             return self.field() && matches!(self.page, Page::Edit(Edit::New(None)));
         }
-        (self.history.document.is_some() || self.page == Page::Interrupted)
+        (self.history.document.is_some()
+            || matches!(self.page, Page::Interrupted | Page::Originals))
             && self.pending.is_none()
             && !self.discard
             && !matches!(self.page, Page::Search | Page::Edit(Edit::New(_)))
@@ -149,6 +154,22 @@ impl Notes {
             return vec![Keep, Discard];
         }
         match self.page {
+            Page::Originals => {
+                let mut actions = vec![Back];
+                if let Some(view) = &self.originals {
+                    if view.count > 1 {
+                        actions.extend([Previous, Next]);
+                    }
+                    if view
+                        .selected
+                        .as_ref()
+                        .is_some_and(|entry| entry.available())
+                    {
+                        actions.push(RestoreOriginal);
+                    }
+                }
+                actions
+            }
             Page::Interrupted => vec![Back, Copy],
             Page::Search => vec![Back, Find],
             Page::Edit(_) if self.conflict => vec![Back, SaveCopy, Copy, Save],
@@ -242,6 +263,7 @@ impl Notes {
                         Recover
                     });
                 }
+                actions.push(Originals);
                 actions
             }
         }
@@ -262,6 +284,7 @@ impl Notes {
             && matches!(
                 self.page,
                 Page::Browse
+                    | Page::Originals
                     | Page::Interrupted
                     | Page::Issues
                     | Page::Lines(_)
@@ -298,11 +321,20 @@ impl Notes {
         };
     }
 
+    fn leave_originals(&mut self) {
+        if self.page == Page::Originals {
+            self.originals = None;
+            self.scroll = ScrollHandle::new();
+            self.page = Page::Browse;
+        }
+    }
+
     fn stop(&mut self) {
         if let Some(token) = self.pending.take() {
             token.cancel();
         }
         self.leave_frame();
+        self.leave_originals();
         if matches!(self.page, Page::Picking(_) | Page::Confirm(_) | Page::Undo) {
             self.page = Page::Browse;
         }
@@ -317,7 +349,7 @@ impl Notes {
         }
         if self.pending.is_some()
             || self.destination.is_some()
-            || matches!(self.page, Page::Undo | Page::Frame)
+            || matches!(self.page, Page::Undo | Page::Frame | Page::Originals)
         {
             self.stop();
             self.status = self
@@ -432,6 +464,32 @@ impl Notes {
                     )
                 }
             }
+            Ok(Reply::Originals(view)) => {
+                self.leave_originals();
+                if view.count == 0 {
+                    a.label("没有可找回的原文。", "No detached originals found.")
+                } else {
+                    let status = match view.selected.as_ref() {
+                        None => a.label("此原文无法读取，已保留原件。", "Cannot read this original. The file is unchanged."),
+                        Some(entry) if !entry.available() => a.label("已有找回记录，请核对历史与草稿。", "Recovery already recorded. Check History and drafts."),
+                        Some(_) => a.label("请核对原文。确认后仅将文字另存为通用草稿，原件保留。", "Review the original. Confirm to copy only the text into a new general draft. The original stays intact."),
+                    };
+                    self.originals = Some(view);
+                    next_page = Page::Originals;
+                    status
+                }
+            }
+            Ok(Reply::Restored(doc)) => {
+                self.leave_originals();
+                self.history.undo = None;
+                self.history.at = self.history.rows.len();
+                self.history.rows.push(doc.selection.key);
+                self.history.document = Some(doc);
+                a.label(
+                    "已找回到新草稿，原件保留。",
+                    "Recovered to a new draft. The original is unchanged.",
+                )
+            }
             Ok(Reply::Selected(at, doc)) => {
                 self.history.undo = None;
                 self.history.at = at;
@@ -545,6 +603,8 @@ impl Notes {
             }
             Err(e) => {
                 self.leave_frame();
+                let recovering = self.page == Page::Originals;
+                self.leave_originals();
                 let exporting = matches!(self.page, Page::Confirm(_));
                 if exporting {
                     self.page = Page::Browse;
@@ -553,6 +613,10 @@ impl Notes {
                     self.page = Page::Browse;
                 }
                 let error = match e {
+                    DbError::Stale | DbError::Conflict | DbError::Invalid if recovering => a.label(
+                        "原文已改变或已有找回记录，请核对历史后重新选择。",
+                        "The original changed or was already recovered. Check History and select again.",
+                    ),
                     DbError::Stale | DbError::Conflict | DbError::Invalid if exporting => export::failure(a, e),
                     DbError::Stale if matches!(self.page, Page::Links(_) | Page::Edit(Edit::Quote(_))) => a.label(
                         "时间超出范围，或媒体与链接不匹配。请核对原件。",
@@ -690,6 +754,7 @@ impl Desktop {
             dialog: cx.focus_handle(),
             _window: Self::watch_study_window(window, cx),
             history: History::default(),
+            originals: None,
             frame_at: None,
             frame_from: frames::Origin::Browse,
             frame: None,

@@ -228,7 +228,7 @@ cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 - [视频与大图组合试跑](../tests/probes/media_pressure/run.py)只在空闲、无遮挡的 Windows 交互桌面运行。普通程序在独立临时资料中播放 90 秒红蓝交替无声片，三次转发打开 4096×3072 图片。每轮连续缩放 16 次，核对原窗时钟、比例读数和 100%、200% 时同一取样点的实际颜色。关闭图片窗后，系统仍可能短暂合成已关闭图片的红色或蓝色中心条带。先在原窗横向 35%、50%、65% 三点确认同为红色或同为蓝色，才开始连续复查颜色切换、进度和进程资源。其间出现混色立即失败。`sample_ms[17] - sample_ms[16]` 保留最后一次缩放读回至原窗三点确认及状态采样的完整耗时。最后验证资料锁释放。只读取已核实前台目标窗口内未被遮挡的合成色点，期间不要切换窗口。
 - JSON 中 `zoom_ack_ms` 记录发出动作到 UIA 报告比例的时间。`observed_peak` 是各轮缩放采样最大值，`idle` 是至少 1.6 秒恢复观察后的线程、句柄、工作集和私有内存。`rising_after_idle` 指连续三轮递增的项目，需按[性能判定](PERFORMANCE.md)复测。此命令无法证明声音、丢帧、内部积压、任务取消、调度优先级和纹理释放。离线反例用 `python3 -B tests/probes/media_pressure/test_run.py`。
 - Windows 普通构建在空闲可见桌面运行 `probe_workspace_uia.py`。用临时普通资料和两段合成片，从命令面板唤起浏览工作区，暂停后切换逐帧对照，恢复播放并编辑个人预设。用 Tab 聚焦主题，分别用回车和辅助功能从跟随本窗切到石墨、OLED。另开同资料窗口检查相互独立，最后恢复原窗默认控件。核对位置、焦点、名称、旧控件失效和播放进度。配色及恢复后的画面另做目视复核。来源和参考窗只检查入口，跳过系统文件选择器。
-- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。只用自启进程的目录选择器将两张合成静图加入临时普通资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。未覆盖旧笔记导入和附件导出。
+- Windows 普通构建在空闲可见桌面运行 `probe_photo_marks_uia.py`。只用自启进程的目录选择器将两张合成静图加入临时普通资料库。核对评分、清分保留色标、撤销和重做淘汰、换图后旧控件失效、重启后两图标记独立且原件不变。再让两个窗口追加同一笔记，首窗遇到冲突后另存副本，重启核对两份正文和修订号。用“找回原文…”只读预览追加前的初稿，返回后核对旧确认控件失效。重新打开预览并确认另存新草稿。再重启应只有两份已保存作品和一份原文草稿，修订号和正文不变，原文仍可预览且不再提供重复恢复。程序退出释放资料后比较三份 Markdown 原件的身份、时间和内容摘要。未覆盖旧笔记导入、附件导出或写入时强制中断。
 - Windows、macOS 和 Linux 的普通版在打包前运行 `python3 -B scripts/probe_update_preference.py --ordinary-bin "$ordinary"`（Windows 可用 `python`）。Linux 需指定 libmpv 时追加 `--mpv-lib-dir "$MPV_LIB_DIR"`。用两份临时资料核对更新偏好的预览、取消、并发占用和保存后重启读回。下载与安装另测。
 - Windows 普通版在空闲可见桌面运行 `python -B scripts/probe_folder_skip_uia.py --ordinary-bin "$ordinary"`。用五段合成视频检查同目录下一集自动跳过片头 15 秒和片尾 12 秒、同名子目录不受影响，以及清除和撤销。以播放时钟为准，画面另验。
 - **Windows 资料库重联。** 在空闲可见桌面使用默认中文界面和本地临时目录，运行 `python -B scripts/probe_library_uia.py --ordinary-bin "$ordinary"`。普通版三次打开同一份临时资料，核对收藏、列表重复项的顺序、目录失联和用系统选择器重新授权原目录后打开图片。异地重联另测。
@@ -439,6 +439,8 @@ python3 -B tests/probes/learning/replay.py \
 ```
 
 [回放驱动](../tests/probes/learning/replay.py)先核对两包身份和四个摘要，再逐包在独立临时目录运行 `install_learning_fixture` 和 `offline_signed_learning_panel`。每次必须恰好通过指定用例，合计四次。交接归档被替换、用例零匹配或重复都应失败。将最后一行的两个选项及其值换成 `--inputs-only` 仅核对输入，结果应为 `runtime_executed=false` 和 `tests_passed=0`。
+
+在空闲且解锁的 Windows 测试桌面，使用同一源码构建带 `devtools` 的 Iris。先运行 `python -B tests/probes/learning/windows.py --bin "$player"`，确认缺包时拒绝调用，重开后没有新增笔记。再加上上文的 `--host-test` 和三个 `--notebook-*` 参数，使用独立核验的开发样包检查选择本地 SRT、授权摘录、定位和重开回查。任一输入缺失都不能把拒绝路径记作成功摘录。测试只用临时资料，本地 SRT 由探针生成，不验证语音识别。
 
 临时材料不进入普通版信任源。真实来源、普通版安装与授权、三端实窗操作、跨插件追加和卸载后作品恢复仍按验收表另测。
 

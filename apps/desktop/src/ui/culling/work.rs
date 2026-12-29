@@ -78,6 +78,9 @@ impl Desktop {
                 "正在核对剩余照片和目标文件夹…"
             }
             Action::Commit if panel.plan.is_some() => {
+                // A cancelled or revoked write must never display a previous
+                // batch as the outcome of the current confirmation.
+                panel.receipt = None;
                 plan = panel.plan.take();
                 "正在复制。关闭将停止剩余操作，已完成的副本会保留。"
             }
@@ -270,6 +273,7 @@ impl Desktop {
             }
             Ok(Reply::Copied(result)) => {
                 panel.status = result.status;
+                panel.receipt = Some(result.receipt);
                 panel.retry = result.retry;
             }
             Err(error) => {

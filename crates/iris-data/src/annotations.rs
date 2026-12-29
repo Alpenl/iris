@@ -1,5 +1,6 @@
 //! One profile writer for marks and drafts. Committed Markdown and original
 //! JPEGs are immutable files. Their SQLite entries can never replace the files.
+mod recovery;
 use crate::db::{Change, Collection, Database, DbError, Record};
 use iris_base::{
     bounded_json, fs_util,
@@ -13,6 +14,7 @@ use iris_core::{
     history::valid_digest,
     library::{ContentId, ContentRevision, MediaKey, ProfileId},
 };
+pub use recovery::Original;
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -711,13 +713,23 @@ impl Draft {
             id = NoteId::fresh()?;
             expected = None;
         }
+        self.write_checkpoint(db, id, expected, || Ok(()))
+    }
+
+    fn write_checkpoint(
+        &mut self,
+        db: &mut Database<'_>,
+        id: NoteId,
+        expected: Option<u64>,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let bytes = encode(&Checkpoint::Open {
             id,
             card: self.card.clone(),
             base: self.base,
             text: self.markdown.clone(),
         })?;
-        let revision = db.commit(
+        let revision = db.commit_checked(
             self.session,
             &[Change {
                 collection: Collection::NoteDrafts,
@@ -725,6 +737,7 @@ impl Draft {
                 expected,
                 value: &bytes,
             }],
+            preflight,
         )?;
         self.checkpoint = id;
         self.checkpoint_revision = Some(revision);
@@ -914,6 +927,12 @@ impl Database<'_> {
     /// Includes older revisions, interrupted publications and external edits.
     /// Recovery is explicit. An unfamiliar file is never rebound by its name.
     pub fn recoverable_originals(&self) -> Result<Vec<PathBuf>> {
+        // Looking for a missing original must not create a works directory.
+        match fs::symlink_metadata(self.profile().root()?.join("works")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
         let root = works(self)?;
         let mut indexed = BTreeSet::new();
         for (key, row) in self.list(Collection::Notes, "")? {
@@ -949,6 +968,7 @@ impl Database<'_> {
         {
             return Err(DbError::Invalid);
         }
+        crate::profile::single_file(path)?.ok_or(DbError::Stale)?;
         let markdown =
             fs_util::read_regular_utf8_bounded(path, NOTE_BYTES)?.ok_or(DbError::Stale)?;
         Ok(Draft {

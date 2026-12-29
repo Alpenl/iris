@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import replay
+from test_windows import ObservationTests, SessionTests
 
 
 HOST = "install_learning_fixture"

@@ -8,7 +8,7 @@ use iris_base::{
     text::{has_control_or_bidi, has_disallowed_multiline_char},
 };
 use iris_data::{
-    annotations::{Draft, FrameIssue, Note, NoteId},
+    annotations::{Draft, FrameIssue, Note, NoteId, Original},
     db::{Database, DbError},
 };
 use std::{sync::Arc, time::Duration};
@@ -139,21 +139,62 @@ impl Document {
     fn read(db: &Database<'_>, key: Key) -> Result<Self> {
         match key {
             Key::Saved(id) => Ok(Self::saved(db.note(id)?)),
-            Key::Draft(to) => {
-                let draft = checkpoint(db, to)?;
-                Ok(Self {
-                    selection: Selection {
-                        key,
-                        revision: to.revision,
-                    },
-                    target: draft.target(),
-                    copy: false,
-                    links: References::timed_lines(&draft.markdown),
-                    frames: Vec::new(),
-                    body: Body::Draft(draft.markdown),
-                })
-            }
+            Key::Draft(to) => Ok(Self::draft(to, checkpoint(db, to)?)),
         }
+    }
+
+    fn draft(to: AppendTarget, draft: Draft) -> Self {
+        Self {
+            selection: Selection {
+                key: Key::Draft(to),
+                revision: to.revision,
+            },
+            target: draft.target(),
+            copy: false,
+            links: References::timed_lines(&draft.markdown),
+            frames: Vec::new(),
+            body: Body::Draft(draft.markdown),
+        }
+    }
+}
+
+pub(super) struct Originals {
+    pub at: usize,
+    pub count: usize,
+    pub selected: Option<Arc<Original>>,
+}
+
+impl Originals {
+    fn read(db: &Database<'_>, at: usize, stop: &CancelToken) -> Result<Self> {
+        let mut entries = db.preview_originals()?;
+        check(stop)?;
+        let count = entries.len();
+        if count != 0 && at >= count {
+            return Err(DbError::Stale);
+        }
+        // Keep a broken item's position so it can be skipped explicitly.
+        let selected = entries.nth(at).and_then(Result::ok).map(Arc::new);
+        Ok(Self {
+            at,
+            count,
+            selected,
+        })
+    }
+
+    pub fn adjacent(&self, forward: bool) -> Option<Request> {
+        if self.count < 2 {
+            return None;
+        }
+        let next = (self.at + if forward { 1 } else { self.count - 1 }) % self.count;
+        Some(Request::Originals(next))
+    }
+
+    pub fn confirm(&self) -> Option<Request> {
+        self.selected
+            .as_ref()
+            .filter(|entry| entry.available())
+            .cloned()
+            .map(Request::RestoreOriginal)
     }
 }
 
@@ -279,6 +320,8 @@ pub(super) enum Edit {
 
 pub(super) enum Request {
     List(String),
+    Originals(usize),
+    RestoreOriginal(Arc<Original>),
     Return(Citation),
     Seek(Citation),
     Frame(frames::Location),
@@ -292,6 +335,8 @@ pub(super) enum Request {
 
 pub(super) enum Reply {
     Loaded(History),
+    Originals(Originals),
+    Restored(Document),
     Returned(History, Option<usize>),
     Seek(Citation, Duration),
     Frame(frames::Location, frames::Decoded),
@@ -478,6 +523,12 @@ pub(super) fn run(
     check(stop)?;
     match request {
         Request::List(query) => History::load(db, query.trim(), stop).map(Reply::Loaded),
+        Request::Originals(at) => Originals::read(db, at, stop).map(Reply::Originals),
+        Request::RestoreOriginal(original) => {
+            let draft = original.restore(db, || !stop.is_cancelled())?;
+            let to = draft.append_target(db)?;
+            Ok(Reply::Restored(Document::draft(to, draft)))
+        }
         Request::Return(link) => {
             let mut history = History::load(db, "", stop)?;
             if let Some(at) = history

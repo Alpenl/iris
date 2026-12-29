@@ -1,10 +1,11 @@
-"""Verify ordinary Windows photo marks and two-window note conflict recovery.
+"""Verify ordinary Windows photo marks, conflicts and detached note recovery.
 
 Run on an idle, visible desktop. Only the existing library probe's guarded
 folder picker may select the generated two-image album. All inputs, windows
 and the ordinary profile are disposable. No devtools or direct database edits.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -43,7 +44,7 @@ def helper(stage):
             raise RuntimeError("unrecognized library setup")
         scene = next(scene for scene in scenes if scene in source)
         return source.replace(scene, INDEX)
-    if stage not in ("edit", "reopen", "start", "peer", "conflict", "history"):
+    if stage not in ("edit", "reopen", "start", "peer", "conflict", "history", "restored"):
         raise RuntimeError("unknown photo marks scenario")
     base = profile.base.UIA
     if stage == "peer":
@@ -106,7 +107,9 @@ COMMON = r"""
         if ($id -cnotin 'open-palette', 'palette-photo-marks', 'palette-notes', 'marks-close',
             'marks-rate-5', 'marks-rate-2', 'marks-color-blue', 'marks-color-green',
             'marks-unrate', 'marks-reject', 'marks-undo', 'marks-redo', 'notes-new',
-            'notes-append', 'notes-save', 'notes-save-copy', 'notes-next', 'notes-close' -or
+            'notes-append', 'notes-save', 'notes-save-copy', 'notes-next', 'notes-close',
+            'notes-originals', 'notes-back', 'notes-restore-original' -or
+            ($id -ceq 'notes-restore-original' -and $scenario -cne 'history') -or
             $button.Current.AutomationId -cne $id -or !$button.Current.HasKeyboardFocus -or
             !$button.Equals((Find-IrisNode $id))) { throw 'unsafe control' }
         Invoke-IrisButton $button
@@ -270,6 +273,27 @@ NOTES = r"""
         Press-Reviewed $id
     }
 
+    function Test-Original($recorded) {
+        Choose-Note 'notes-originals' '找回原文…'
+        $dialog = Get-ProfileDialog '检查未收录的原文和旧修订'
+        if ($dialog.Current.AutomationId -cne 'notes-dialog') { throw 'wrong preview' }
+        if ($recorded) {
+            Test-Notice '已有找回记录，请核对历史与草稿。' 'already-recovered'
+        } else {
+            Test-Notice '请核对原文。确认后仅将文字另存为通用草稿，原件保留。' 'preview'
+        }
+        $doc = Read-Ready 'notes-original' '原文  1 / 1' $types::Document 'original'
+        $null = Wait-Iris 'original-focus' { Assert-IrisOwner $doc; $doc.Current.HasKeyboardFocus }
+        $body = $doc.GetCurrentPattern($value).Current
+        if (!$body.IsReadOnly -or ![string]::Equals($body.Value, $seed, [StringComparison]::Ordinal) -or
+            (Find-IrisNode 'notes-document') -or (Find-IrisNode 'notes-stop')) { throw 'wrong original' }
+        Write-IrisNode $doc ('seed readonly focus=' + $doc.Current.HasKeyboardFocus)
+        if ($recorded) {
+            if (Find-IrisNode 'notes-restore-original') { throw 'duplicate recovery offered' }
+            [Console]::WriteLine(('{0} repeat recovery unavailable' -f $player.Id))
+        }
+    }
+
     function Read-Draft($expected, $populate) {
         $field = Read-Ready 'notes-edit-field' '笔记文字' $types::Edit 'notes-field'
         $null = Wait-Iris 'notes-caret' { $field.Current.HasKeyboardFocus }
@@ -318,11 +342,34 @@ NOTES = r"""
         Test-Document '冲突副本' '1 / 2' $copy 'copy'
         Choose-Note 'notes-next' '下一份'
         Test-Document '通用笔记' '2 / 2' $original 'original'
-    } else {
+    } elseif ($scenario -ceq 'history') {
         Test-Notice $history 'history'
         Test-Document '冲突副本' '1 / 2' $copy 'copy'
         Choose-Note 'notes-next' '下一份'
         Test-Document '通用笔记' '2 / 2' $original 'original'
+        # The peer's append detached the first immutable revision. Cancel
+        # before confirming it so a preview-only write cannot pass unnoticed.
+        Test-Original $false
+        $old = Read-Ready 'notes-restore-original' '确认另存为新草稿' $types::Button 'review'
+        Choose-Note 'notes-back' '返回'
+        Test-Document '通用笔记' '2 / 2' $original 'original'
+        Test-IrisRetired 'preview-confirm' { $null = $old.GetCurrentPropertyValue($element::NameProperty) }
+        Test-Original $false
+        Choose-Note 'notes-restore-original' '确认另存为新草稿'
+        Test-Notice '已找回到新草稿，原件保留。' 'recovered'
+        Test-Document '草稿' '3 / 3' $seed 'recovered'
+    } elseif ($scenario -ceq 'restored') {
+        Test-Notice $history 'history'
+        Test-Document '冲突副本' '1 / 3' $copy 'copy'
+        Choose-Note 'notes-next' '下一份'
+        Test-Document '通用笔记' '2 / 3' $original 'original'
+        Choose-Note 'notes-next' '下一份'
+        Test-Document '草稿' '3 / 3' $seed 'recovered'
+        $save = Read-Ready 'notes-recover' '保存此草稿为作品' $types::Button 'restored-draft'
+        Write-IrisNode $save 'available'
+        Test-Original $true
+        Choose-Note 'notes-back' '返回'
+        Test-Document '草稿' '3 / 3' $seed 'recovered'
     }
     if ($scenario -cne 'start') { Close-Page 'notes-close' 'notes-dialog' }
 """
@@ -413,10 +460,11 @@ def validate_marks(pid, stage, output):
 
 
 def validate_notes(pid, stage, output, previous):
-    """Require the exact two revision chains and the correct live owner."""
+    """Verify the revision chains, a single new checkpoint and the live owner."""
     rows = output.splitlines()
     phases = {"start": (), "peer": ("live", "seed"), "conflict": ("live", "seed", "peer", "original"),
-              "history": ("live", "seed", "peer", "original", "copy")}
+              "history": ("live", "seed", "peer", "original", "copy"),
+              "restored": ("live", "seed", "peer", "original", "copy", "recovered")}
     if (type(pid) is not int or pid <= 0 or stage not in phases or not rows
             or set(previous) != set(phases[stage])):
         raise RuntimeError("invalid note stage")
@@ -440,6 +488,12 @@ def validate_notes(pid, stage, output, previous):
         if state.setdefault(name, revision) != revision:
             raise RuntimeError("unexpected note revision")
         wanted.append(f"{prefix}{revision}")
+
+    def preview(recorded):
+        wanted.append(button("notes-originals", "找回原文…"))
+        wanted.append("dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden")
+        notice("已有找回记录，请核对历史与草稿。" if recorded else "请核对原文。确认后仅将文字另存为通用草稿，原件保留。")
+        wanted.append("notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True")
 
     saved = "已保存。选择历史可查看全部笔记。"
     history = "已保存笔记按最新修订排列，草稿在最后。"
@@ -476,11 +530,32 @@ def validate_notes(pid, stage, output, previous):
         document("original", "2 / 2")
         if state["copy"] <= state["original"]:
             raise RuntimeError("missing independent conflict copy")
-    else:
+    elif stage == "history":
         notice(history)
         document("copy", "1 / 2")
         wanted.append(button("notes-next", "下一份"))
         document("original", "2 / 2")
+        preview(False)
+        wanted.append(button("notes-back", "返回"))
+        document("original", "2 / 2")
+        wanted.append("retired preview-confirm rejected")
+        preview(False)
+        wanted.append(button("notes-restore-original", "确认另存为新草稿"))
+        notice("已找回到新草稿，原件保留。")
+        document("recovered", "3 / 3")
+        if state["recovered"] <= state["copy"]:
+            raise RuntimeError("recovery did not create a fresh checkpoint")
+    else:
+        notice(history)
+        document("copy", "1 / 3")
+        wanted.append(button("notes-next", "下一份"))
+        document("original", "2 / 3")
+        wanted.append(button("notes-next", "下一份"))
+        document("recovered", "3 / 3")
+        wanted.append("notes-recover ControlType.Button 保存此草稿为作品 available")
+        preview(True)
+        wanted.extend(["repeat recovery unavailable", button("notes-back", "返回")])
+        document("recovered", "3 / 3")
     if stage != "start":
         wanted.append(button("notes-close", "关闭"))
     profile.base._compare(pid, output, wanted)
@@ -522,9 +597,11 @@ class Trial(library.forward.Trial):
         def check_release():
             if self.run(*selector, "--verify-profile") != b"iris-next: profile verified\n":
                 raise RuntimeError("profile lease was not released")
-            if (restart.snapshot(anchor.parent) != before or restart.snapshot(selected).get(Path("profile.id")) != marker
+            files = restart.snapshot(selected)
+            if (restart.snapshot(anchor.parent) != before or files.get(Path("profile.id")) != marker
                     or any(self.root.glob("iris-next-dev-*"))):
                 raise RuntimeError("unexpected change to original media, profile identity or ownership")
+            return {p: info for p, info in files.items() if p.parent == Path("works") and p.suffix == ".md"}
 
         with self.window(*selector, "--", anchor) as player:
             validate_index(player.pid, self.read(player, "index"))
@@ -543,11 +620,20 @@ class Trial(library.forward.Trial):
             self.close(player, {0: (original,), 1: (peer,)}, 1)
             state, _ = validate_notes(player.pid, "conflict", self.read(player, "conflict", original), state)
             self.close(player, {0: (original,)}, 0)
-        check_release()
-        with self.window(*selector, "--", anchor) as player:
-            _, final = validate_notes(player.pid, "history", self.read(player, "history"), state)
-            self.close(player, {0: (final,)}, 0)
-        check_release()
+        # Compare immutable work files only while the player has released
+        # the temporary profile. Recovery should add just a draft checkpoint.
+        works = check_release()
+        texts = ("共同原文", "共同原文\n\n首窗追加", "共同原文\n\n次窗追加")
+        if len(works) != len(texts) or {info[-1] for info in works.values()} != {
+            hashlib.sha256(text.encode()).digest() for text in texts
+        }:
+            raise RuntimeError("expected the detached original and both saved revisions")
+        for stage in ("history", "restored"):
+            with self.window(*selector, "--", anchor) as player:
+                state, final = validate_notes(player.pid, stage, self.read(player, stage), state)
+                self.close(player, {0: (final,)}, 0)
+            if check_release() != works:
+                raise RuntimeError("draft recovery changed immutable works")
 
 
 def run(binary):
@@ -562,7 +648,7 @@ def run(binary):
         if not env.get("SYSTEMROOT") or not re.fullmatch("[a-zA-Z]:", root.drive):
             raise RuntimeError("a local Windows temporary folder and system directory are required")
         Trial(binary, root, env).exercise()
-    print("Verified ordinary photo marks, stale controls, separate note revisions, conflict copy and restarts")
+    print("Verified ordinary photo marks, conflict copy and one recovered draft across restarts")
 
 
 if __name__ == "__main__":

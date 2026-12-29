@@ -30,6 +30,8 @@ pub(super) enum Action {
     Pick,
     Commit,
     Retry,
+    Results,
+    Back,
     Cancel,
     Page(bool),
     Restore,
@@ -40,6 +42,7 @@ impl Action {
     fn resume_focus(self, side: Option<Side>, zoom: f32) -> Option<Self> {
         use Action::*;
         match self {
+            Back => Some(Results),
             Fit => Some(Zoom(true)),
             Pan(_) if zoom == 1. => Some(Zoom(true)),
             SwitchPane if side.is_none() => Some(Link),
@@ -73,6 +76,8 @@ impl Action {
             Self::Pick => "copy-select",
             Self::Commit => "copy-confirm",
             Self::Retry => "copy-remaining",
+            Self::Results => "copy-results",
+            Self::Back => "copy-results-back",
             Self::Cancel => "copy-cancel",
             Self::Page(false) => "copy-previous",
             Self::Page(true) => "copy-next",
@@ -145,6 +150,10 @@ fn next_color(filter: PhotoColorFilter) -> PhotoColorFilter {
 }
 
 impl Panel {
+    fn visible_receipt(&self) -> Option<&super::copy::Receipt> {
+        self.receipt.as_ref().filter(|_| self.reading_receipt)
+    }
+
     fn caption(&self, action: Action, a: Appearance) -> String {
         match action {
             Action::Close => a.label("关闭", "Close"),
@@ -219,6 +228,8 @@ impl Panel {
             Action::Pick => a.label("复制筛选结果…", "Copy matches…"),
             Action::Commit => a.label("确认新建副本", "Confirm new copies"),
             Action::Retry => a.label("核对剩余照片… R", "Review remaining… R"),
+            Action::Results => a.label("查看上次复制结果", "View last copy results"),
+            Action::Back => a.label("返回挑片", "Back to comparison"),
             Action::Cancel => a.label("取消复制", "Cancel copy"),
             Action::Page(false) => a.label("上一页", "Previous page"),
             Action::Page(true) => a.label("下一页", "Next page"),
@@ -320,6 +331,58 @@ impl Panel {
     }
 }
 
+fn pages(actions: &mut Vec<Action>, page: usize, count: usize) {
+    if page > 0 {
+        actions.push(Action::Page(false));
+    }
+    if (page + 1) * PAGE < count {
+        actions.push(Action::Page(true));
+    }
+}
+
+fn result_controls(page: usize, count: usize) -> Vec<Action> {
+    let mut actions = vec![Action::Back, Action::Close];
+    pages(&mut actions, page, count);
+    actions
+}
+
+fn files(
+    dialog: gpui::Stateful<Div>,
+    page: usize,
+    title: &'static str,
+    kind: &'static str,
+    names: impl ExactSizeIterator<Item = String>,
+) -> gpui::Stateful<Div> {
+    let count = names.len().div_ceil(PAGE);
+    let heading = format!("{title} · {} / {count}", page + 1);
+    dialog
+        .child(
+            div()
+                .id("copy-page")
+                .role(Role::Status)
+                .accessibility_id("photo-compare-copy-page")
+                .a11y_synthetic_children(|tree| {
+                    tree.parent_node().set_live(accesskit::Live::Polite)
+                })
+                .aria_label(heading.clone())
+                .child(heading),
+        )
+        .children(
+            names
+                .skip(page * PAGE)
+                .take(PAGE)
+                .enumerate()
+                .map(|(index, name)| {
+                    div()
+                        .id(("copy-file", index))
+                        .role(Role::Document)
+                        .accessibility_id(format!("photo-compare-{kind}-{}", page * PAGE + index))
+                        .aria_label(name.clone())
+                        .child(name)
+                }),
+        )
+}
+
 impl Desktop {
     pub(super) fn mount_culling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use Action::*;
@@ -328,14 +391,11 @@ impl Desktop {
             return;
         };
         let mut actions = vec![Close];
-        if let Some(plan) = &panel.plan {
+        if let Some(receipt) = panel.visible_receipt() {
+            actions = result_controls(panel.page, receipt.count());
+        } else if let Some(plan) = &panel.plan {
             actions.insert(0, Cancel);
-            if panel.page > 0 {
-                actions.push(Page(false));
-            }
-            if (panel.page + 1) * PAGE < plan.names().len() {
-                actions.push(Page(true));
-            }
+            pages(&mut actions, panel.page, plan.names().len());
             actions.push(Commit);
         } else if panel.retry.is_some() {
             // A conflict never focuses a write or reuses the previous
@@ -378,6 +438,14 @@ impl Desktop {
             if restored {
                 actions.push(Unbind);
             }
+        }
+        if panel.receipt.is_some()
+            && !panel.reading_receipt
+            && panel.plan.is_none()
+            && panel.pending.is_none()
+        {
+            // One Tab from Close (or Cancel after a partial copy).
+            actions.insert(1, Results);
         }
         let prior = panel
             .controls
@@ -469,6 +537,10 @@ impl Desktop {
             }
             Color => panel.filter.color = next_color(panel.filter.color),
             Rejects => panel.filter.hide_rejected = !panel.filter.hide_rejected,
+            Results | Back => {
+                panel.reading_receipt = action == Results;
+                panel.page = 0;
+            }
             Cancel => {
                 panel.plan = None;
                 panel.retry = None;
@@ -537,14 +609,16 @@ impl Desktop {
         match key.key.as_str() {
             "tab" | "f6" => controls.focus(mods.shift, window, cx),
             "escape" if !event.is_held => {
-                let action = if panel.plan.is_some() || panel.retry.is_some() {
+                let action = if panel.reading_receipt {
+                    Action::Back
+                } else if panel.plan.is_some() || panel.retry.is_some() {
                     Action::Cancel
                 } else {
                     Action::Close
                 };
                 self.culling_action(&controls, action, window, cx);
             }
-            "r" if panel.retry.is_some() && !mods.shift && !event.is_held => {
+            "r" if controls.contains(Action::Retry) && !mods.shift && !event.is_held => {
                 self.culling_action(&controls, Action::Retry, window, cx);
             }
             "home" if !mods.shift && !event.is_held => {
@@ -561,7 +635,7 @@ impl Desktop {
             }
             "left" | "right" if !event.is_held && !mods.shift => {
                 let next = key.key == "right";
-                let action = if panel.plan.is_some() {
+                let action = if panel.plan.is_some() || panel.reading_receipt {
                     Action::Page(next)
                 } else {
                     Action::Step(next)
@@ -607,28 +681,23 @@ impl Desktop {
             .text_size(px(a.metrics().text));
         if !live {
             dialog = dialog.child(a.label("照片或授权已更改。", "Photo or permissions changed."));
+        } else if let Some(receipt) = panel.visible_receipt() {
+            let title = a.label("上次复制结果", "Last copy results");
+            dialog = files(
+                dialog.aria_label(title),
+                panel.page,
+                title,
+                "result",
+                receipt.names(a.english()),
+            );
         } else if let Some(plan) = &panel.plan {
-            let names = plan.names();
-            let count = names.len().div_ceil(PAGE);
-            dialog = dialog
-                .child(format!(
-                    "{} · {} / {count}",
-                    a.label("复制前确认", "Review copies"),
-                    panel.page + 1
-                ))
-                .children(names.skip(panel.page * PAGE).take(PAGE).enumerate().map(
-                    |(index, name)| {
-                        div()
-                            .id(("copy-file", index))
-                            .role(Role::Document)
-                            .accessibility_id(format!(
-                                "photo-compare-output-{}",
-                                panel.page * PAGE + index
-                            ))
-                            .aria_label(name.clone())
-                            .child(name)
-                    },
-                ));
+            dialog = files(
+                dialog,
+                panel.page,
+                a.label("复制前确认", "Review copies"),
+                "output",
+                plan.names(),
+            );
         } else {
             let keys = self.keymap.recorded(COMPARE, Content::Image).join("、");
             let state = match self.culling_status(cx) {
@@ -691,14 +760,18 @@ impl Desktop {
                 .child(panel.images(a));
         }
         if live {
+            let status = panel.visible_receipt().map_or_else(
+                || panel.status.clone(),
+                |receipt| receipt.summary(a.english()),
+            );
             dialog = dialog.child(
                 div()
                     .id("comparison-status")
                     .role(Role::Status)
                     .accessibility_id("photo-compare-status")
-                    .aria_label(panel.status.clone())
+                    .aria_label(status.clone())
                     .text_color(rgb(colors.muted))
-                    .child(panel.status.clone()),
+                    .child(status),
             );
         }
         let mut buttons = div()
@@ -770,7 +843,20 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action::*, Direction, Side};
+    use super::{Action::*, Direction, PAGE, Side, result_controls};
+
+    #[test]
+    fn copy_results_offer_only_read_only_navigation_even_with_a_retry_waiting() {
+        assert_eq!(result_controls(0, PAGE), [Back, Close]);
+        assert_eq!(result_controls(0, PAGE + 1), [Back, Close, Page(true)]);
+        assert_eq!(result_controls(1, 2 * PAGE), [Back, Close, Page(false)]);
+        assert_eq!(
+            result_controls(1, 2 * PAGE + 1),
+            [Back, Close, Page(false), Page(true)]
+        );
+        assert_eq!(Back.resume_focus(None, 1.), Some(Results));
+        assert_eq!(Results.resume_focus(None, 1.), None);
+    }
 
     #[test]
     fn focus_after_fit_or_relink_stays_on_navigation_and_never_on_a_write() {

@@ -73,6 +73,35 @@ notes-close ControlType.Button 关闭 focus=True""",
 document copy 1 / 2 19
 notes-next ControlType.Button 下一份 focus=True
 document original 2 / 2 12
+notes-originals ControlType.Button 找回原文… focus=True
+dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden
+notes-status ControlType.StatusBar 请核对原文。确认后仅将文字另存为通用草稿，原件保留。 observed
+notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True
+notes-back ControlType.Button 返回 focus=True
+document original 2 / 2 12
+retired preview-confirm rejected
+notes-originals ControlType.Button 找回原文… focus=True
+dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden
+notes-status ControlType.StatusBar 请核对原文。确认后仅将文字另存为通用草稿，原件保留。 observed
+notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True
+notes-restore-original ControlType.Button 确认另存为新草稿 focus=True
+notes-status ControlType.StatusBar 已找回到新草稿，原件保留。 observed
+document recovered 3 / 3 24
+notes-close ControlType.Button 关闭 focus=True""",
+    "restored": "live 404\n" + NOTE_ENTRY + """notes-status ControlType.StatusBar 已保存笔记按最新修订排列，草稿在最后。 observed
+document copy 1 / 3 19
+notes-next ControlType.Button 下一份 focus=True
+document original 2 / 3 12
+notes-next ControlType.Button 下一份 focus=True
+document recovered 3 / 3 24
+notes-recover ControlType.Button 保存此草稿为作品 available
+notes-originals ControlType.Button 找回原文… focus=True
+dialog ControlType.Window 检查未收录的原文和旧修订 background=hidden
+notes-status ControlType.StatusBar 已有找回记录，请核对历史与草稿。 observed
+notes-original ControlType.Document 原文  1 / 1 seed readonly focus=True
+repeat recovery unavailable
+notes-back ControlType.Button 返回 focus=True
+document recovered 3 / 3 24
 notes-close ControlType.Button 关闭 focus=True""",
 }
 
@@ -151,7 +180,7 @@ class PhotoMarks(unittest.TestCase):
         with patch.object(probe.library, "helper", return_value=original + probe.library.RECOVER):
             with self.assertRaisesRegex(RuntimeError, "unrecognized"):
                 probe.helper("index")
-        for stage in ("index", "edit", "reopen", "start", "peer", "conflict", "history"):
+        for stage in ("index", "edit", "reopen", "start", "peer", "conflict", "history", "restored"):
             script = probe.helper(stage)
             self.assertLess(len(subprocess.list2cmdline(["powershell.exe", "-Command", script]).encode("utf-16-le")),
                             62000)
@@ -182,8 +211,8 @@ class PhotoMarks(unittest.TestCase):
                     with self.subTest(stage=stage, row=row), self.assertRaises(RuntimeError):
                         probe.validate_notes(77, stage, text.replace(row, change, 1), state)
             state, hwnd = probe.validate_notes(77, stage, text, state)
-            self.assertEqual(hwnd, dict(start=101, peer=202, conflict=101, history=303)[stage])
-        self.assertEqual(state, dict(live=101, seed=8, peer=202, original=12, copy=19))
+            self.assertEqual(hwnd, dict(start=101, peer=202, conflict=101, history=303, restored=404)[stage])
+        self.assertEqual(state, dict(live=101, seed=8, peer=202, original=12, copy=19, recovered=24))
         for stage, old, new in (
             ("start", "text 首窗追加", "text 次窗追加"),
             ("peer", "live 202", "live 101"),
@@ -198,6 +227,18 @@ class PhotoMarks(unittest.TestCase):
             ("history", "copy 1 / 2 19", "copy 1 / 2 20"),
             ("history", "original 2 / 2 12", "original 2 / 2 8"),
             ("history", "original 2 / 2 12", "copy 1 / 2 19"),
+            ("history", "旧修订 background=hidden", "旧修订 background=visible"),
+            ("history", "seed readonly", "original editable"),
+            ("history", "retired preview-confirm rejected", "retired preview-confirm accepted"),
+            ("history", "notes-restore-original", "notes-save"),
+            ("history", "recovered 3 / 3 24", "recovered 3 / 3 19"),
+            ("restored", "copy 1 / 3 19", "copy 1 / 3 24"),
+            ("restored", "original 2 / 3 12", "original 2 / 3 8"),
+            ("restored", "recovered 3 / 3 24", "recovered 3 / 3 25"),
+            ("restored", "recovered 3 / 3 24", "recovered 3 / 4 24"),
+            ("restored", "保存此草稿为作品 available", "保存此草稿为作品 disabled"),
+            ("restored", "repeat recovery unavailable", "notes-restore-original ControlType.Button"),
+            ("restored", "原文  1 / 1", "原文  1 / 2"),
         ):
             with self.subTest(stage=stage, wrong=new), self.assertRaises(RuntimeError):
                 state = {}
@@ -214,7 +255,7 @@ class PhotoMarks(unittest.TestCase):
         photos = [media / "album" / name for name in ("A.png", "B.png")]
         env = probe.restart.environment("windows", root, {"SYSTEMROOT": "windows", "IRIS_DATA_DIR": "other"})
         self.started, self.closed, self.stages, self.opens = [], [], [], []
-        ids = (41, 45, 51, 77, 98)
+        ids = (41, 45, 51, 77, 98, 129)
         self.checks = 0
 
         def spawn(argv, **kw):
@@ -270,7 +311,7 @@ class PhotoMarks(unittest.TestCase):
                 count = int(local["IRIS_UIA_COUNT"])
                 self.closed.append((pid, count, target))
                 return f"{pid} {target} closed\n"
-            stage = ["index", "edit", "reopen", "start", "peer", "conflict", "history"][len(self.stages)]
+            stage = ["index", "edit", "reopen", *NOTES][len(self.stages)]
             self.stages.append(stage)
             self.assertEqual(argv[-1], probe.helper(stage))
             self.assertEqual(local["IRIS_UIA_PRIOR"], "101" if stage in ("peer", "conflict") else "0")
@@ -293,10 +334,26 @@ class PhotoMarks(unittest.TestCase):
                     self.started[-1].returncode = 1
                 if fault == "timeout":
                     raise RuntimeError("UIA timeout")
-            if stage == "conflict" and fault == "vanished":
-                return result.replace("draft retained", "draft lost")
+            if stage == "conflict":
+                if fault == "vanished":
+                    return result.replace("draft retained", "draft lost")
+                works = selector[1] / "iris-next" / "works"
+                works.mkdir()
+                for i, body in enumerate(("共同原文", "共同原文\n\n首窗追加", "共同原文\n\n次窗追加")):
+                    if fault == "wrong seed" and i == 0:
+                        body = "另一份原文"
+                    (works / f"{i}.md").write_bytes(body.encode())
             if stage == "history" and fault == "wrong copy":
                 return result.replace("1 / 2 19", "1 / 2 12")
+            if stage == "history" and fault == "rewritten":
+                (selector[1] / "iris-next/works/0.md").write_bytes(b"replaced")
+            if stage == "history" and fault == "renamed":
+                work = selector[1] / "iris-next/works/0.md"
+                work.rename(work.with_name("moved.md"))
+            if stage == "restored" and fault == "duplicate":
+                return result.replace("repeat recovery unavailable", "repeat recovery offered")
+            if stage == "restored" and fault == "new work":
+                (selector[1] / "iris-next/works/extra.md").write_bytes("共同原文".encode())
             return result
 
         with (
@@ -310,22 +367,36 @@ class PhotoMarks(unittest.TestCase):
     def test_releases_each_lease_and_closes_only_the_intended_owned_window(self):
         with tempfile.TemporaryDirectory() as temp:
             self._exercise(Path(temp).resolve())
-        self.assertEqual(self.checks, 5)
+        self.assertEqual(self.checks, 6)
         self.assertEqual(len(self.opens), 1)
-        self.assertEqual(self.closed, [(77, 2, 202), (77, 1, 101), (98, 1, 303)])
+        self.assertEqual(self.closed, [(77, 2, 202), (77, 1, 101), (98, 1, 303), (129, 1, 404)])
         for player in self.started:
             player.kill.assert_not_called()
 
+    def test_wrong_detached_revision_or_renamed_original_stops_before_next_launch(self):
+        for fault, stop in (("wrong seed", "conflict"), ("renamed", "history")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                with self.assertRaisesRegex(RuntimeError, "detached original|immutable works"):
+                    self._exercise(Path(temp).resolve(), fault)
+                self.assertEqual(self.stages[-1], stop)
+                self.assertEqual(self.checks, len(self.started))
+                for player in self.started:
+                    player.kill.assert_not_called()
+
     def test_failures_do_not_retry_or_touch_another_window(self):
         for fault in ("devtools", "wrong roots", "picker leaked", "media", "same window",
-                      "exited", "timeout", "vanished", "wrong copy"):
+                      "exited", "timeout", "vanished", "wrong copy", "rewritten", "duplicate", "new work"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 with self.assertRaises(RuntimeError):
                     self._exercise(Path(temp).resolve(), fault)
                 self.assertLessEqual(len(self.opens), 1)
                 self.assertEqual(self.stages.count("index"), int(fault != "devtools"))
-                if fault not in ("vanished", "wrong copy"):
+                if fault not in ("vanished", "wrong copy", "rewritten", "duplicate", "new work"):
                     self.assertFalse(self.closed)
+                if fault == "rewritten":
+                    self.assertNotIn("restored", self.stages)
+                for stage in ("history", "restored"):
+                    self.assertLessEqual(self.stages.count(stage), 1)
                 if fault == "exited":
                     self.started[-1].kill.assert_not_called()
                 if fault == "devtools":

@@ -278,6 +278,14 @@ where
             .await
             .unwrap();
         assert!(interruption.status.contains("b (2).jpg"));
+        assert_eq!(
+            interruption.receipt.names(false).collect::<Vec<_>>(),
+            [
+                "已复制 · a.jpg",
+                "在此停止 · b.jpg → b (2).jpg",
+                "未开始 · c.jpg"
+            ]
+        );
         assert_eq!(fs::read(bulk.join("a.jpg")).unwrap(), IMAGE);
         assert_eq!(fs::read(bulk.join("b.jpg")).unwrap(), b"existing");
         assert_eq!(fs::read(bulk.join("b (2).jpg")).unwrap(), b"late");
@@ -339,6 +347,14 @@ where
             .await
             .unwrap();
         assert!(result.retry.is_none());
+        assert_eq!(
+            result.receipt.names(true).collect::<Vec<_>>(),
+            [
+                "Copied · a.jpg",
+                "Copied · b.jpg → b (2).jpg",
+                "Copied · c.jpg",
+            ]
+        );
         assert_eq!(retry_folder.read_dir().unwrap().count(), 4);
         assert_eq!(fs::read(retry_folder.join("b.jpg")).unwrap(), b"late");
         for leaf in ["a.jpg", "b (2).jpg", "c.jpg"] {
@@ -473,6 +489,10 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
             .publish(client.clone(), photos.clone(), full, job.clone())
             .await
             .unwrap();
+        assert_eq!(
+            conflict.receipt.names(true).collect::<Vec<_>>(),
+            ["Stopped here · a.jpg", "Not started · b.jpg",]
+        );
         assert!(
             conflict
                 .retry
