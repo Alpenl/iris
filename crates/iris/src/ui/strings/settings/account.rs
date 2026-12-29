@@ -19,6 +19,12 @@ pub(in crate::ui) fn error_label(loc: UiLocale, error: AccountError) -> &'static
 
 l10n! {
     pub(in crate::ui), {
+        enable_telemetry_hint => ("请在常规中开启遥测和错误摘要", "Enable telemetry and error summaries in General");
+    }
+}
+
+l10n! {
+    pub(in crate::ui), {
         checking => ("正在读取登录状态…", "Checking your session…");
         signing_out => ("正在退出…", "Signing out…");
         discovering => ("正在检查已授权仓库的最新版本…", "Checking the latest releases in selected repositories…");

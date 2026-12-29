@@ -233,7 +233,7 @@ pub(super) fn settings_playback(
     );
     let rates = s_media::hold_speed_boost_rate_options();
     let options = [
-        (loc.pick("关", "Off"), None),
+        (s_media::off_label(loc), None),
         (rates[0].0, Some(rates[0].1)),
         (rates[1].0, Some(rates[1].1)),
         (rates[2].0, Some(rates[2].1)),
@@ -424,7 +424,7 @@ pub(super) fn settings_playback(
             |this, next| this.app.workbench_mut().set_screenshot_copy_clipboard(next),
         ),
     );
-    rows.section(loc.pick("鼠标与手势", "Mouse & Gestures"), t);
+    rows.section(s_media::mouse_section(loc), t);
     let mouse_opts = s_media::mouse_action_options(loc);
     rows.push(
         Setting::Wheel,
@@ -510,7 +510,7 @@ pub(super) fn settings_playback(
             |this, next| this.app.workbench_mut().set_plugin_gestures(next),
         ),
     );
-    rows.section(loc.pick("照片", "Photos"), t);
+    rows.section(s_media::photos_section(loc), t);
     let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
     rows.push(
         Setting::Photo,

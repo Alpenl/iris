@@ -36,6 +36,16 @@ pub(in crate::ui) fn hold_right_speed_boost_copy(loc: UiLocale, keys: &str) -> (
 
 l10n! {
     pub(in crate::ui), {
+        off_label => ("关", "Off");
+        mouse_section => ("鼠标与手势", "Mouse & Gestures");
+        photos_section => ("照片", "Photos");
+        panel_controls_hint => ("播放时，在字幕和音轨面板调整字号、位置、第二字幕、声道和输出设备。", "During playback, use Subtitles and Audio for size, position, second subtitles, channels and output devices.");
+        downmix_section => ("多声道转立体声", "Downmix to Stereo");
+    }
+}
+
+l10n! {
+    pub(in crate::ui), {
         video_playback_section => ("播放行为", "Playback");
     }
 }

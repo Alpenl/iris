@@ -784,8 +784,10 @@ mod tests {
 
         let played_bgra = [200, 150, 100, 128];
         let rest_bgra = [40, 50, 60, 153];
+        // The first quadratic ends halfway between samples 1 and 2. Three
+        // zeros give it a truly silent plateau across all four subpixel taps.
         let sprites =
-            rasterize_curve_sprites(&[0., 0., 1., 1.], 16, 20, played_bgra, rest_bgra).unwrap();
+            rasterize_curve_sprites(&[0., 0., 0., 1., 1.], 16, 20, played_bgra, rest_bgra).unwrap();
         let bytes = sprites.played.as_bytes(0).unwrap();
         // Every pixel must carry constant RGB (even where alpha is 0) to prevent dark fringes.
         for chunk in bytes.as_chunks::<4>().0 {
@@ -795,6 +797,13 @@ mod tests {
         let alpha = |x: usize, y: usize| bytes[(y * 16 + x) * 4 + 3];
         assert_eq!((alpha(0, 0), alpha(0, 19)), (0, 0));
         assert_eq!((alpha(15, 1), alpha(15, 19)), (128, 128));
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| (1..128).contains(&pixel[3]))
+        );
         assert_eq!(curve_level(&[0., 1.], 0.), 0.);
         assert_eq!(curve_level(&[0., 1.], 1.), 1.);
     }

@@ -29,12 +29,26 @@ pub(in crate::ui) fn plugins_summary(
 
 l10n! {
     pub(in crate::ui), {
+        memory_usage => ("内存与字节用量", "Memory and byte usage");
+        retry => ("重试", "Retry");
+        always_run_here => ("在这个窗口一直运行", "Keep running in this window");
+        add_plugins => ("添加插件", "Add Plugins");
+        enable_next_launch => ("下次启动时启用", "Enable on next launch");
+        details_label => ("详情", "Details");
+        folder_unavailable => ("插件目录不可用", "Plugin folder unavailable");
+        no_permission_users => ("没有插件使用这些权限", "No plugins use these permissions");
+        keyboard_scheme => ("按键方案", "Keyboard Scheme");
+    }
+}
+
+l10n! {
+    pub(in crate::ui), {
         dependency_title => ("可选功能", "Optional features");
         dependency_update => ("更新", "Update");
         dependency_enable => ("启用", "Enable");
         dependency_view => ("查看插件", "View plugin");
         plugins_empty_title => ("还没有安装插件", "No plugins installed yet");
-        plugins_empty_hint => ("在「发现」中浏览社区主题与数据源插件，或从 GitHub 仓库安装。", "Browse community themes and source plugins in Discover, or install from a GitHub repository.");
+        plugins_empty_hint => ("浏览社区目录，也可以从 GitHub 或本地安装插件。", "Browse the community directory or install from GitHub or a local package.");
         plugins_dir_label => ("插件目录", "Plugins Folder");
     }
 }

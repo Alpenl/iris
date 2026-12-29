@@ -625,9 +625,12 @@ def exercise_media_notes(s, movie):
     assert note.doc()["conflict"] and path.read_bytes() == b"external edit"
     click("close")
     wait(note.state, lambda a: a["confirm"] and a["panels"], "warn before losing unsaved draft")
+    paints = note.doc()["paints"]
     keys("escape")
     wait(note.state, lambda a: not a["confirm"] and a["panels"], "keep editing")
-    assert conflict["revision"] == pending["revision"] and conflict["bytes"] == 3
+    restored = until(lambda d: d["focused"] and d["paints"] > paints and "reopen" in d["controls"],
+                     "conflict actions repainted after dismissing confirmation")
+    assert restored["revision"] == pending["revision"] and restored["bytes"] == 3
     click("reopen")
     loaded = until(lambda d: not d["failed"] and d["revision"] == d["accepted"]
                    and d["bytes"] == len(b"external edit") and "reopen" not in d["controls"],

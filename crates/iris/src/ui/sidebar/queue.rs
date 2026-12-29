@@ -174,7 +174,7 @@ fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
     match err {
         PlaylistError::HlsManifestNotSupported => loc.pick(
             "HLS 播放列表请用「打开网址」打开",
-            "This file is an HLS manifest; use Open Network Stream to play it",
+            "Use Open URL to play this HLS playlist",
         ),
         PlaylistError::TooLarge { .. } => loc.pick(
             "播放列表文件超过 8 MiB 上限",

@@ -197,7 +197,7 @@ pub(super) fn render_list(
     }
     let footer_el = collection
         .visit()
-        .and_then(|v| render_visit_footer(ctx, v, collection.shell()));
+        .and_then(|v| render_visit_footer(ctx, v, collection.shell(), false));
     let pinned_row_h = fixed_item_height(item_tpl, ctx.allocated_w, t)
         .filter(|_| total > LIST_VIRTUALIZE_THRESHOLD);
     let (range, top_spacer_h, bottom_spacer_h) = if let Some(row_h) = pinned_row_h {
@@ -380,7 +380,7 @@ pub(super) fn render_grid(
                 || v.loading()
                 || v.should_show_load_more_prompt()
         })
-        .and_then(|v| render_visit_footer(ctx, v, collection.shell()));
+        .and_then(|v| render_visit_footer(ctx, v, collection.shell(), false));
     let visible_items = collection.items(start_idx..end_idx);
     let top_spacer_h = spacer_height(start_idx / columns, row_stride, safe_gap);
     let bottom_spacer_h = spacer_height(
@@ -552,7 +552,10 @@ fn empty_sources(ctx: &LayoutNodeCtx<'_>, shell: &WindowShell) -> AnyElement {
 enum Footer<'a> {
     Loading,
     Fetch(&'a str),
-    Retry(Option<&'a str>),
+    Manual {
+        cursor: Option<&'a str>,
+        retry: bool,
+    },
     Empty,
 }
 
@@ -572,10 +575,14 @@ fn footer(
         // The host exhausted its bounded stale-cursor recovery. A deliberate retry
         // continues at that cursor, never automatically starts another recovery.
         VisitPaginationState::Paging { next_cursor }
-        | VisitPaginationState::PromptLoadMore { next_cursor, .. } => {
-            Some(Footer::Retry(Some(next_cursor)))
-        }
-        VisitPaginationState::Failed(_) => Some(Footer::Retry(None)),
+        | VisitPaginationState::PromptLoadMore { next_cursor, .. } => Some(Footer::Manual {
+            cursor: Some(next_cursor),
+            retry: true,
+        }),
+        VisitPaginationState::Failed(_) => Some(Footer::Manual {
+            cursor: None,
+            retry: true,
+        }),
         VisitPaginationState::Exhausted => empty.then_some(Footer::Empty),
         VisitPaginationState::Idle | VisitPaginationState::StaleRequery { .. } => {
             Some(Footer::Loading)
@@ -587,6 +594,7 @@ pub(super) fn render_visit_footer(
     ctx: &LayoutNodeCtx<'_>,
     visit: &CatalogVisit,
     shell: &WindowShell,
+    episodes: bool,
 ) -> Option<AnyElement> {
     let loc = shell.ui_locale();
     let progress = (visit.page_generation(), visit.entries.len());
@@ -600,6 +608,17 @@ pub(super) fn render_visit_footer(
     let t = ctx.rctx.tokens;
     let pages = ctx.rctx.pages.clone();
     let vid = visit.visit_id;
+    // The visit limits automatic indexing of episode directories by both
+    // cursor count and entry count. Further pages require an explicit click.
+    let state = match state {
+        Footer::Fetch(cursor) if episodes && visit.episode_page_cursor().is_none() => {
+            Footer::Manual {
+                cursor: Some(cursor),
+                retry: false,
+            }
+        }
+        other => other,
+    };
     let generation = visit.page_generation();
     let wrap = hstack(8.)
         .w_full()
@@ -618,18 +637,24 @@ pub(super) fn render_visit_footer(
             None => loc.pick("这一页没有内容", "This page is empty").to_owned(),
         }),
         Footer::Loading => wrap.child(loading),
-        Footer::Retry(cursor) => {
+        Footer::Manual { cursor, retry } => {
             let cursor = cursor.map(str::to_owned);
-            wrap.child(text_label(
-                loc.pick("没加载出来", "Couldn’t load"),
-                t.text_sm,
-                t.danger,
-            ))
+            wrap.when(retry, |wrap| {
+                wrap.child(text_label(
+                    loc.pick("没加载出来", "Couldn’t load"),
+                    t.text_sm,
+                    t.danger,
+                ))
+            })
             .child(host_button(
                 model,
                 t,
                 stable_element_id("wb-visit-retry", (vid, generation, &cursor)),
-                loc.pick("重试", "Retry"),
+                if retry {
+                    loc.pick("重试", "Retry")
+                } else {
+                    loc.pick("加载更多", "Load more")
+                },
                 true,
                 move |shell, window, cx| {
                     if shell.has_blocking_overlay() {
@@ -832,7 +857,10 @@ mod tests {
         assert_eq!(footer(&page, true, false, false), Some(Footer::Loading));
         assert_eq!(
             footer(&page, false, false, true),
-            Some(Footer::Retry(Some(" page ")))
+            Some(Footer::Manual {
+                cursor: Some(" page "),
+                retry: true
+            })
         );
         assert_eq!(footer(&page, true, true, true), Some(Footer::Loading));
         let paused = VisitPaginationState::PromptLoadMore {
@@ -841,13 +869,19 @@ mod tests {
         };
         assert_eq!(
             footer(&paused, false, false, false),
-            Some(Footer::Retry(Some("resume")))
+            Some(Footer::Manual {
+                cursor: Some("resume"),
+                retry: true
+            })
         );
         let failed =
             VisitPaginationState::Failed(CatalogPaginationError::SourceFailed("private".into()));
         assert_eq!(
             footer(&failed, false, true, false),
-            Some(Footer::Retry(None))
+            Some(Footer::Manual {
+                cursor: None,
+                retry: true
+            })
         );
         assert_eq!(
             footer(&VisitPaginationState::Exhausted, false, true, false),

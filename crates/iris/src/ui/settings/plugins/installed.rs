@@ -347,7 +347,7 @@ fn render_safe_mode_plugin_row(
             hstack(6.)
                 .flex_none()
                 .child(text_label(
-                    loc.pick("下次启动时启用", "Enable on next launch"),
+                    s_ws::enable_next_launch(loc),
                     t.text_xs,
                     t.text_dim,
                 ))
@@ -420,7 +420,7 @@ pub(super) fn render_installed(
                 .child(
                     Button::text(
                         "plugins-add",
-                        loc.pick("添加插件", "Add Plugins"),
+                        s_ws::add_plugins(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Sm,
                         t,
@@ -464,7 +464,7 @@ fn render_installed_empty(
         .child(
             Button::text(
                 "plugins-empty-browse",
-                loc.pick("添加插件", "Add Plugins"),
+                s_ws::add_plugins(loc),
                 ButtonVariant::Primary,
                 ButtonSize::Sm,
                 t,
@@ -533,10 +533,11 @@ fn render_plugin_row(
     let actions = hstack(6.)
         .flex_wrap()
         .child(
-            chip_button("plugin-row-details", loc.pick("详情", "Details"), false, t)
-                .on_click_in_row(model_listener(model, move |this, _, w, cx| {
+            chip_button("plugin-row-details", s_ws::details_label(loc), false, t).on_click_in_row(
+                model_listener(model, move |this, _, w, cx| {
                     this.open_plugin_detail(&details, w, cx);
-                })),
+                }),
+            ),
         )
         .when(f.removable(), |d| {
             d.child(

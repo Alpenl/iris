@@ -7,6 +7,12 @@ use iris_core::portable_import::{PortableImportError, PortableImportReport, Port
 
 l10n! {
     pub(in crate::ui), {
+        restore_button => ("还原", "Restore");
+    }
+}
+
+l10n! {
+    pub(in crate::ui), {
         backup_section_title => ("备份哪些内容", "Sections");
         backup_section_hint => ("选择要导出或还原的项目。备份不含凭据、插件密钥和观看历史。", "Choose what to export or restore. Backups exclude credentials, plugin secrets and watch history.");
         settings_label => ("设置", "Settings");

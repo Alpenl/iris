@@ -192,12 +192,8 @@ pub(super) fn settings_plugins(
             rows.push(
                 Setting::PluginDir,
                 render_plugins_dir_row(loc, t, cx).unwrap_or_else(|| {
-                    text_label(
-                        loc.pick("插件目录不可用", "Plugin folder unavailable"),
-                        t.text_sm,
-                        t.text_muted,
-                    )
-                    .into_any_element()
+                    text_label(s_ws::folder_unavailable(loc), t.text_sm, t.text_muted)
+                        .into_any_element()
                 }),
             );
             rows.push(

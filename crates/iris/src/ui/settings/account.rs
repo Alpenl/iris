@@ -161,7 +161,8 @@ fn account_panel(
             panel = panel.child(text_label(copy::no_packages(loc), t.text_sm, t.text_muted));
         }
         let busy = model.read(cx).plugins().is_github_installing().is_some();
-        for plugin in plugins.iter().cloned() {
+        for plugin in plugins {
+            let selected = plugin.clone();
             let title = format!("{}/{} · {}", plugin.owner(), plugin.repo(), plugin.tag());
             panel = panel.child(setting_row(
                 title,
@@ -185,7 +186,7 @@ fn account_panel(
                     if this.plugins().is_github_installing().is_some() {
                         return;
                     }
-                    match account.install(&mut this.app, &plugin) {
+                    match account.install(&mut this.app, &selected) {
                         Ok(out) => {
                             let wid = this.window_id;
                             this.apply_plugin_outcome(out, Some(window), cx);
@@ -329,10 +330,7 @@ pub(super) fn report(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> A
         } else if WindowManager::telemetry(cx).is_none() {
             copy::unconfigured(loc)
         } else {
-            loc.pick(
-                "请在常规中开启遥测和错误摘要",
-                "Enable telemetry and error summaries in General",
-            )
+            copy::enable_telemetry_hint(loc)
         };
         page = page.child(setting_row(copy::report_title(loc), hint, div(), t));
     }

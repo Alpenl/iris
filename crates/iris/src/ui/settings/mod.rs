@@ -153,11 +153,8 @@ impl Rows {
         let open = shell.settings_target() == advanced;
         let total = changed.len();
         let modified = changed.iter().filter(|&&v| v).count();
-        let title = loc.pick("高级", "Advanced");
-        let count = match loc {
-            UiLocale::En => format!("{total} options"),
-            UiLocale::ZhHans => format!("{total} 项"),
-        };
+        let title = s_str::advanced_title(loc);
+        let count = s_str::advanced_count(loc, total);
         self.plain(
             hstack(10.)
                 .id("settings-advanced")
@@ -179,10 +176,7 @@ impl Rows {
                 .child(text_label(count, t.text_sm, t.text_dim))
                 .when(modified > 0, |row| {
                     row.child(text_label(
-                        match loc {
-                            UiLocale::ZhHans => format!("已改 {modified} 项"),
-                            UiLocale::En => format!("{modified} changed"),
-                        },
+                        s_str::advanced_changed(loc, modified),
                         t.text_sm,
                         t.accent,
                     ))
@@ -252,7 +246,7 @@ impl gpui::RenderOnce for MoreActions {
             .when(open, |d| d.child(actions))
             .child(
                 chip_button(id, "···", open, t)
-                    .tooltip(super::kit::tip_in(t, loc.pick("更多", "More"), None))
+                    .tooltip(super::kit::tip_in(t, s_str::more_options_label(loc), None))
                     .on_click_in_row(move |_, _, cx| {
                         let _ = weak.update(cx, |open, cx| {
                             *open = !*open;
@@ -611,7 +605,8 @@ fn settings_hits(query: &str, safe_mode: bool) -> Vec<Hit> {
             hit.title(UiLocale::En),
             action.id,
             super::strings::actions::action_search_keywords(action.id),
-            "快捷键 shortcuts",
+            s_str::tab_label(UiLocale::ZhHans, SettingsTab::Shortcuts),
+            s_str::tab_label(UiLocale::En, SettingsTab::Shortcuts),
         ]) {
             hits.push(hit);
         }
@@ -746,10 +741,7 @@ fn render_global_search_results(
     let selected = ListCursor::clamp(m.overlays.settings_search_index, hits.len()).unwrap_or(0);
     let mut items = vec![header.into_any_element()];
     if hits.is_empty() {
-        let empty = match loc {
-            UiLocale::ZhHans => format!("没有找到“{query}”"),
-            UiLocale::En => format!("No results for “{query}”"),
-        };
+        let empty = s_str::no_search_results(loc, query);
         items.push(text_label(empty, t.text_md, t.text_muted).into_any_element());
     }
     items.extend(hits.into_iter().enumerate().map(|(ix, hit)| {

@@ -52,11 +52,8 @@ def exercise(binary, package, locale, width, output, advance, season=None):
                     time.sleep(.15)
                     check(session.snap(output / f"{locale}-{width}-{name}.png"), f"capture {name}")
 
-            def point(x, y):
-                reply(session, f"click {x:.1f} {y:.1f}")
-
-            def type_field(x, y, text):
-                point(x, y)
+            def type_field(bounds, text):
+                ui["click"](session, bounds)
                 wait(interaction, lambda s: s["form_focus"] and s["focused_form"], "editable field", timeout=12)
                 for key in text:
                     ui["key"](session, key)
@@ -71,22 +68,22 @@ def exercise(binary, package, locale, width, output, advance, season=None):
             ui["key"](session, "enter")
             home = button("home", "poster")
             check(not any(b["id"] == "resume" for b in state()["buttons"]), "empty history")
+            # The installation toast temporarily covers the middle of the search field.
+            wait(lambda: reply(session, "ui"), lambda s: "toast=None" in s,
+                 "installation notification dismissed")
             capture("home")
-            # The search field is above the title of the fixed grid.
-            type_field(home["x"] + 42, home["y"] - 54, str(season or (7 if advance else 1)))
+            type_field(button("home", "catalog-search"), str(season or (7 if advance else 1)))
             poster = button("catalog", "poster")
             capture("search")
             ui["click"](session, poster)
-            back = button("series", "back")
+            button("series", "back")
             selected = season or (7 if advance else 1)
             count, siblings = SERIES[selected]
             loaded(count - int(selected == 1), siblings)  # First season omits episode 57.
-            picker = siblings > 1
             capture("details")
-            left, top = back["x"] + 32, back["y"]
             if season is not None:
                 if count > 100:
-                    type_field(left, top + (207 if picker else 171), str(count))
+                    type_field(button("series", "catalog-jump"), str(count))
                     check(not interaction()["media_ready"], "jump autoplayed")
                     capture("position")
                     if season == 20:
@@ -96,10 +93,10 @@ def exercise(binary, package, locale, width, output, advance, season=None):
                         loaded(count, 3)
                         check(catalog()["jump"] == count, "late seasons reset the selected episode")
                         capture("related")
-                        point(left, top + 207)
+                        ui["click"](session, button("series", "catalog-jump"))
                     ui["key"](session, "enter")
                 else:
-                    point(left, top + (177 if picker else 151))
+                    ui["click"](session, button("series", "catalog-entry-0"))
                 button("player", "back")
                 wait(interaction, lambda s: s["media_ready"], "selected episode")
                 session.pause_playback()
@@ -119,7 +116,7 @@ def exercise(binary, package, locale, width, output, advance, season=None):
             if advance:
                 # Season 7 spans both the sidebar and workbench segment boundaries.
                 number = 30 if advance == "sidebar" else 100
-                type_field(left, top + 207, str(number))
+                type_field(button("series", "catalog-jump"), str(number))
                 check(state()["page"] == "series" and not interaction()["media_ready"], "jump played")
                 ui["key"](session, "enter")
                 player_back = button("player", "back")
@@ -144,7 +141,7 @@ def exercise(binary, package, locale, width, output, advance, season=None):
                 check(catalog()["playing"] == number + 1, "wrong successor")
                 capture("after-eof")
                 return {"locale": locale, "window": size, "auto_advance": [number, number + 1]}
-            type_field(left, top + 207, "57")
+            type_field(button("series", "catalog-jump"), "57")
             check(state()["page"] == "series" and not interaction()["media_ready"], "missing episode")
             capture("missing")
             ui["key"](session, ui["MOD"] + "-a")
@@ -160,17 +157,17 @@ def exercise(binary, package, locale, width, output, advance, season=None):
             session.pause_playback()
             capture("playing")
             ui["click"](session, player_back)
-            back = button("series", "back")
-            point(left, back["y"] + 138)
+            button("series", "back")
+            ui["click"](session, button("series", "catalog-siblings"))
             time.sleep(.3)
             capture("picker")
-            point(left, back["y"] + 194)
+            ui["click"](session, button("series", "catalog-sibling-1"))
             loaded(1000, 16)
             capture("season")
             current = interaction()
             check(current["media_ready"] and current["committed_generation"] == first["committed_generation"],
                   "browsing changed playback")
-            type_field(left, back["y"] + 207, "1000")
+            type_field(button("series", "catalog-jump"), "1000")
             check(state()["page"] == "series", "season jump autoplayed")
             check(catalog()["jump"] == 1000, "wrong target in season two")
             capture("thousand")

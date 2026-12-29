@@ -4,45 +4,7 @@ use super::*;
 use crate::ui::state::DirectoryPopup;
 use iris_core::catalog::SidebarMode::{Browse, Playlist};
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
-type RectProbe = Rc<std::cell::Cell<[f32; 4]>>;
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
-#[derive(Default)]
-pub(super) struct NativeBounds {
-    pub(super) header: RectProbe,
-    pub(super) tab: RectProbe,
-    pub(super) more: RectProbe,
-    pub(super) detach: RectProbe,
-}
-
-#[cfg(any(debug_assertions, feature = "devtools"))]
-pub(super) fn measure(element: gpui::Div, probe: &RectProbe) -> gpui::Div {
-    let probe = probe.clone();
-    element.relative().child(
-        gpui::canvas(
-            move |b, _, _| {
-                probe.set([
-                    b.origin.x.into(),
-                    b.origin.y.into(),
-                    b.size.width.into(),
-                    b.size.height.into(),
-                ])
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
-        .size_full(),
-    )
-}
-
 impl PanelWorkspace {
-    #[cfg(any(debug_assertions, feature = "devtools"))]
-    pub(super) fn bounds(&self, mode: SidebarMode) -> &NativeBounds {
-        &self.native_bounds[usize::from(mode == Playlist)]
-    }
-
     pub(in crate::ui) fn resize_cursor(&self) -> Option<gpui::CursorStyle> {
         let drag = self.drag.as_ref().filter(|d| d.kind == DragKind::Resize)?;
         Some(if matches!(drag.initial.edge, Left | Right) {
@@ -65,17 +27,17 @@ impl WindowShell {
         let deck = self.visible_deck();
         let mut panels = Vec::new();
         for (key, layout) in &deck.entries {
-            let Native(mode) = key else { continue };
+            let Native(_) = key else { continue };
             let placement = match layout.mode {
                 Placement::Docked => "dock",
                 Placement::Floating { .. } => "float",
                 Placement::Detached => "window",
             };
-            let bounds = self.panels.bounds(*mode);
+            let bounds = self.panels.bounds(*key);
             panels.push(format!(
                 r#"{{"panel":"{}","mode":"{placement}","edge":"{}","width":{},"height":{},"collapsed":{},"active":{},"header":{:?},"tab":{:?},"more":{:?},"detach":{:?}}}"#,
                 key.token(), edge_key(layout.edge), layout.width, layout.height,
-                layout.collapsed, deck.active(*key), bounds.header.get(), bounds.tab.get(), bounds.more.get(), bounds.detach.get()
+                layout.collapsed, deck.active(*key), bounds.get("header"), bounds.get("tab"), bounds.get("more"), bounds.get("detach")
             ));
         }
         panels.join(",")

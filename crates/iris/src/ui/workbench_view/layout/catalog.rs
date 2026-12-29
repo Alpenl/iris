@@ -15,6 +15,23 @@ use iris_app::sidebar_pages::episode_number;
 use iris_core::locale::UiLocale;
 use std::rc::Rc;
 
+// Expose the painted host controls to the same input harness as plugin
+// buttons. Never record provider labels, search terms or entry identifiers.
+macro_rules! catalog_control {
+    ($ctx:expr, $shell:expr, $id:expr, $disabled:expr, $element:expr $(,)?) => {{
+        let element = $element;
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let element = element.relative().child($shell.workbench_ui.probes.button(
+            &$ctx.rctx.plugin_id,
+            $id.into(),
+            "catalog",
+            $ctx.rctx.in_slot(),
+            $disabled,
+        ));
+        element
+    }};
+}
+
 pub(super) fn ensure_fixed(
     ctx: &LayoutNodeCtx<'_>,
     src: &CatalogSource,
@@ -139,7 +156,7 @@ pub(super) fn render(
                     );
                 },
             );
-            render_text_field(
+            let search = render_text_field(
                 model,
                 TextFieldSpec::form(
                     field,
@@ -150,7 +167,17 @@ pub(super) fn render(
                 ),
                 Some(window),
                 cx,
+            );
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let search = catalog_control!(
+                ctx,
+                shell,
+                "catalog-search",
+                false,
+                div().w_full().min_w_0().flex_none().child(search)
             )
+            .into_any_element();
+            search
         }
         ViewNode::SourceFilters { .. } => {
             let mut list = vstack(4.).w_full();
@@ -286,7 +313,7 @@ fn picker(
             Picker::Segments(index) => u64::from(index.groups[i]),
         };
         let choose = choose.clone();
-        host_button(
+        let option = host_button(
             model,
             t,
             stable_element_id("wb-choice", (&key, target)),
@@ -303,7 +330,17 @@ fn picker(
         .bg(t.window_bg)
         .border_0()
         .border_b_2()
-        .border_color(if active == i { t.accent } else { t.window_bg })
+        .border_color(if active == i { t.accent } else { t.window_bg });
+        catalog_control!(
+            ctx,
+            shell,
+            match items {
+                Picker::Siblings(_) => format!("catalog-sibling-{i}"),
+                Picker::Segments(_) => format!("catalog-segment-{i}"),
+            },
+            i == active,
+            option
+        )
     };
     let open = shell.workbench_ui.catalog_picker.as_ref() == Some(&key);
     let mut root = vstack(4.).flex_none().w_full().min_w_0();
@@ -337,7 +374,16 @@ fn picker(
                         .child(loc.pick("分段", "Range")),
                 )
             })
-            .child(header);
+            .child(catalog_control!(
+                ctx,
+                shell,
+                match items {
+                    Picker::Siblings(_) => "catalog-siblings",
+                    Picker::Segments(_) => "catalog-segments",
+                },
+                false,
+                header
+            ));
         root = root.child(head);
         if !open {
             return root.into_any_element();
@@ -469,7 +515,7 @@ fn episodes(
     let loc = shell.ui_locale();
     let v = shell.plugins().live_catalog_visit(id).unwrap();
     let generation = v.page_generation();
-    let footer = super::grid::render_visit_footer(ctx, v, shell);
+    let footer = super::grid::render_visit_footer(ctx, v, shell, true);
     let current = shell.app.playing_visit_entry_index(v);
     // Only a pinned catalog can be collected again without mixing episodes from
     // different snapshots. Other sources supply their playlist when resolving.
@@ -622,24 +668,23 @@ fn episodes(
                 shell.notify_ui(cx);
             },
         );
-        header = header.child(
-            div()
-                .flex_none()
-                .w(px(100.))
-                .max_w_full()
-                .child(render_text_field(
-                    model,
-                    TextFieldSpec::form(
-                        field,
-                        None,
-                        loc.pick("第几集", "Episode"),
-                        false,
-                        Some(enter),
-                    ),
-                    Some(window),
-                    cx,
-                )),
-        );
+        let jump = div()
+            .flex_none()
+            .w(px(100.))
+            .max_w_full()
+            .child(render_text_field(
+                model,
+                TextFieldSpec::form(
+                    field,
+                    None,
+                    loc.pick("第几集", "Episode"),
+                    false,
+                    Some(enter),
+                ),
+                Some(window),
+                cx,
+            ));
+        header = header.child(catalog_control!(ctx, shell, "catalog-jump", false, jump));
     }
     if index.groups.len() > 1 || (index.numbers.is_some() && total_entries > 0) {
         result = result.child(header);
@@ -667,13 +712,14 @@ fn episodes(
         let pages = pages.clone();
         let target = target.clone();
         let item = catalog_item(v, entry);
-        cells = cells.child(
+        let enabled = v.can_use_entries() && entry.entry.is_playable();
+        let episode =
             host_button(
                 model,
                 t,
                 stable_element_id("episode", (generation, &entry.key)),
                 label,
-                v.can_use_entries() && entry.entry.is_playable(),
+                enabled,
                 move |shell, w, cx| {
                     if !pages.request(
                         shell,
@@ -734,19 +780,19 @@ fn episodes(
                             .bg(t.accent),
                     )
                 })
-            }),
-        );
+            });
+        cells = cells.child(catalog_control!(
+            ctx,
+            shell,
+            format!("catalog-entry-{i}"),
+            !enabled,
+            episode
+        ));
     }
-    // A continuation belongs to the last visible segment. Keep failures
-    // actionable even when the user has since switched back to an earlier one.
-    if active + 1 >= index.groups.len()
-        || v.error().is_some()
-        || v.should_show_load_more_prompt()
-        || v.loading()
-    {
-        cells = cells.children(footer);
-    }
-    result.child(cells).into_any_element()
+    // Episodes share one visit. Its next page can already belong to a different
+    // segment (e.g. a missing episode in the first hundred). Keep the load
+    // control visible for the whole visit, independent of the selected segment.
+    result.child(cells).children(footer).into_any_element()
 }
 
 fn episode_missing(loc: UiLocale, n: u32, last: u32, exhausted: bool) -> String {

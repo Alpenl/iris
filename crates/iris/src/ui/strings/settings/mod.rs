@@ -24,6 +24,24 @@ pub(in crate::ui) const LANGUAGE_ROW_TITLE: &str = "语言 / Language";
 
 l10n! {
     pub(in crate::ui), {
+        plugin_api_label => ("插件接口", "Plugin API");
+        window_section => ("窗口", "Window");
+        controls_section => ("控制栏与提示", "Controls & Notifications");
+        remove_registration => ("清理注册", "Remove registration");
+        advanced_title => ("高级", "Advanced");
+        more_options_label => ("更多", "More");
+        restart_and_update => ("重启并更新", "Restart and update");
+    }
+}
+
+l10n_fmt! {
+    advanced_count(total: usize) => ("{total} 项", "{total} options"),
+    advanced_changed(modified: usize) => ("已改 {modified} 项", "{modified} changed"),
+    no_search_results(query: &str) => ("没有找到“{query}”", "No results for “{query}”"),
+}
+
+l10n! {
+    pub(in crate::ui), {
         modal_title => ("设置", "Settings");
         search_placeholder => ("搜索设置…", "Search settings…");
     }
@@ -53,7 +71,7 @@ pub(in crate::ui) fn sub_view_label(loc: UiLocale, target: SettingsTarget) -> Op
             loc.pick("备份与还原", "Backup & Restore")
         }
         Appearance(AppearanceView::Presets) => loc.pick("工作区预设", "Workspace Presets"),
-        Plugins(PluginsView::Discover) => loc.pick("添加插件", "Add Plugins"),
+        Plugins(PluginsView::Discover) => workspace::add_plugins(loc),
         Plugins(PluginsView::Permissions) => loc.pick("权限总览", "Permissions"),
         _ => return None,
     })
@@ -63,7 +81,7 @@ pub(in crate::ui) fn search_target_badge(loc: UiLocale, target: SettingsTarget) 
     let mut parts = vec![tab_label(loc, target.tab())];
     parts.extend(sub_view_label(loc, target));
     if target.collapsed().is_some() {
-        parts.push(loc.pick("高级", "Advanced"));
+        parts.push(advanced_title(loc));
     }
     parts.join(" › ")
 }

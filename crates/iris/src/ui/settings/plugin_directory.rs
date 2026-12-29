@@ -51,16 +51,12 @@ fn render_directory_header(
         })
         .when(!loading && retry, |d| {
             d.child(
-                chip_button(
-                    "refresh-plugin-directory",
-                    loc.pick("重试", "Retry"),
-                    false,
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, _, cx| {
-                    this.refresh_directory_on_open(cx);
-                    this.notify_ui(cx);
-                })),
+                chip_button("refresh-plugin-directory", s_ws::retry(loc), false, t).on_click(
+                    model_listener(model, |this, _, _, cx| {
+                        this.refresh_directory_on_open(cx);
+                        this.notify_ui(cx);
+                    }),
+                ),
             )
         })
 }

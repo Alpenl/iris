@@ -822,6 +822,15 @@ impl WidgetCx<'_> {
                 }))
             }
             PluginButtonPlacement::Group { .. } => {
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                if let Some((mount, _)) = self.target.panel() {
+                    let bounds = self
+                        .model
+                        .read(self.cx)
+                        .panels
+                        .bounds(super::panels::PanelKey::Mounted(mount));
+                    button = bounds.measure(format!("action-{action_id}"), button);
+                }
                 button.on_click(model_listener(self.model, move |this, _, w, cx| {
                     if !disabled {
                         pid_owned.button(this, &action_id, w, cx);

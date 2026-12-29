@@ -145,10 +145,7 @@ pub(super) fn settings_tracks(
                 cx,
             )),
     );
-    let panel_hint=loc.pick(
-        "播放时，在字幕和音轨面板调整字号、位置、第二字幕、声道和输出设备。",
-        "During playback, use Subtitles and Audio for size, position, second subtitles, channels and output devices.",
-    );
+    let panel_hint = s_media::panel_controls_hint(loc);
     rows.plain(text_label(panel_hint, t.text_sm, t.text_muted));
     if !rows.disclosure(
         model,
@@ -335,7 +332,7 @@ pub(super) fn settings_tracks(
             |this| this.app.reset_audio_gain_db(),
         ),
     );
-    rows.section(loc.pick("多声道转立体声", "Downmix to Stereo"), t);
+    rows.section(s_media::downmix_section(loc), t);
     rows.push(
         Setting::Normalize,
         pb_toggle_row(

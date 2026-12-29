@@ -32,6 +32,7 @@ pub(super) fn scaled(value: f32, t: ThemeTokens) -> gpui::Pixels {
     px((value * t.ui_scale.max(1.)).round())
 }
 
+type ResetFn = fn(&mut WindowShell, &mut Context<WindowShell>);
 type BlockFn = Rc<dyn Fn(&Entity<WindowShell>, ThemeTokens, &App) -> AnyElement>;
 type RowFn = Rc<dyn Fn(RowState, &Entity<WindowShell>, ThemeTokens, &App) -> AnyElement>;
 
@@ -241,10 +242,7 @@ impl MenuNode {
         title: &'static str,
         options: Vec<(&'static str, T)>,
         current: T,
-        reset: Option<(
-            &'static str,
-            fn(&mut WindowShell, &mut Context<WindowShell>),
-        )>,
+        reset: Option<(&'static str, ResetFn)>,
         apply: impl Fn(&mut WindowShell, T, &mut Context<WindowShell>) + Copy + 'static,
     ) -> Self {
         Self::block(move |model, t, _| {

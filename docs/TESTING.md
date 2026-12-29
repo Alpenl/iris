@@ -1,5 +1,40 @@
 # 测试与实测记录
 
+## 2026-12-29 界面精简（[#501](https://github.com/Alpenl/iris/issues/501)）
+
+在 Apple 芯片 Mac 上以 `cargo build --locked -p iris --features devtools` 构建，使用独立配置、合成媒体和本地测试服务。按场景分组检查实际窗口。设计稿取自 `design/ui-simplify` 的 `0b2f70f7`，不随应用打包。
+
+| 范围 | 操作与结果 |
+| --- | --- |
+| 主窗、菜单和设置 | 检查空闲、打开失败、播放、窄窗收纳及字幕和音轨的「更多选项」。外观、播放、字幕与音频默认显示 7、10、2 项。检查设置搜索、右键菜单、命令面板、双窗隐私设置及播放列表操作。 |
+| 媒体与面板 | 在图库中右键选片并操作快捷键，查看照片和视频信息。用四页 PDF 检查翻页、越界提示、跳页和定时翻页。文件、播放列表和插件面板分别检查拆窗、回停靠及布局更改。 |
+| 笔记 | 检查正文与转写、宽窄布局、格式与选区、时间跳转、截图裁剪和撤销、冲突重开与保存。转写使用本机固定响应，未测外部服务的识别质量。 |
+| 对话框与授权 | 检查中英文启动恢复、WebDAV 草稿保留和双窗预设确认。字幕选择器默认收起，安装多个译者时不预选。取消、换片和退出工作台未触发传输。选择本机译者后保留原轨并挂载独立译轨。 |
+| 工作台 | 中文 1280 和英文 560 宽窗均定位并播放第 398、1000 集，返回首页后续播。824 宽窗验证迟到的分季数据、原生侧栏分段和第 100 集到第 101 集自动连播。 |
+
+复查工作台时先用 `python3 -B scripts/build-example-plugins.py` 构建当前示例。以实际输出路径替换下列示例目录。目录用例等待安装通知消失后再点击搜索框。字幕用例点击真实的译者和语言列表，关闭列表后检查提交状态。
+
+```sh
+bin=target/debug/iris
+examples=target/plugin-v2/examples
+audio="$examples/example.virtual-audio.irisplugin"
+python3 -B scripts/test-window-interactions.py --bin "$bin" --workbench-subtitle "$examples"
+python3 -B scripts/test-window-interactions.py --bin "$bin" --catalog-navigation "$audio"
+python3 -B scripts/test-window-interactions.py --bin "$bin" --preset-guard "$audio"
+python3 -B scripts/test-workbench-catalog.py --bin "$bin" --package "$audio" --screenshots --output target/catalog-zh --locale zh-hans --width 1280
+python3 -B scripts/test-workbench-catalog.py --bin "$bin" --package "$audio" --screenshots --output target/catalog-en --locale en --width 560
+python3 -B scripts/test-workbench-catalog.py --bin "$bin" --package "$audio" --screenshots --output target/catalog-seasons --locale zh-hans --width 824 --season 20 --season 5
+python3 -B scripts/test-workbench-catalog.py --bin "$bin" --package "$audio" --screenshots --output target/catalog-auto --locale zh-hans --width 824 --advance workbench
+```
+
+全仓测试首轮失败的两个目标已修复并单独复跑通过。严格 Clippy、格式、项目检查、官方插件确定性校验和 7 项真实官方 Wasm 集成测试通过。Windows x64 在 macOS 上使用 Clang、Zig 头文件与归档工具、资源编译器和 Windows 版 `mpv.lib` 交叉检查。下列命令通过，未在 Windows 上链接或运行。
+
+```sh
+cargo clippy --locked --target x86_64-pc-windows-msvc -p iris -p iris-core -p iris-app -p iris-plugin-host --all-targets --features blake3/pure,iris/devtools --no-deps -- -D warnings
+```
+
+待补 Windows CI 和实机记录、双屏投屏、真实账号登录及远端 WebDAV 连接。截图对照使用测试文件，覆盖上述操作，未做全量逐像素比较。
+
 ## 2026-12-27 键位、确认和窗口归属（#473 第三、四阶段）
 
 [动作目录](../crates/iris-core/src/keymap/catalog.rs) 有 100 项。[逐项预期](../crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。

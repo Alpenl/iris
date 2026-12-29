@@ -918,9 +918,9 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     // Track picks announce immediately (re-picking the active track still gets
     // feedback) and never latch the deferred cycle flags.
     let sub = ctrl.select_subtitle(3);
-    assert_eq!(sub.osd.as_deref(), Some("字幕 · CHS · zh · ASS [外挂]"));
+    assert_eq!(sub.osd.as_deref(), Some("字幕 · CHS · zh"));
     let audio = ctrl.select_audio(2);
-    assert_eq!(audio.osd.as_deref(), Some("音轨 · Commentary · eng · AAC"));
+    assert_eq!(audio.osd.as_deref(), Some("音轨 · Commentary · eng"));
     assert!(!ctrl.deferred_osd.sub && !ctrl.deferred_osd.audio);
     // Unknown id (track list raced away): command still goes out, OSD stays quiet.
     assert!(ctrl.select_audio(9).osd.is_none());
@@ -1385,11 +1385,7 @@ fn fixed_playback_event_sequence_produces_exact_domain_changes_osd_and_sleep_tar
     assert!(r_tracks.changes.affects_transport_popover());
     assert_eq!(
         r_tracks.osd_messages,
-        vec![
-            "音轨 · Commentary · eng · AAC",
-            "字幕 · CHS · zh · ASS [外挂]",
-            "音量 · 85%",
-        ]
+        vec!["音轨 · Commentary · eng", "字幕 · CHS · zh", "音量 · 85%",]
     );
 
     // Expired volume announcement (> 1s) must not emit stale OSD.
@@ -1785,7 +1781,7 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
     let mut ctrl = PlaybackOrchestrator::new(session, t0);
 
     let sec = ctrl.select_secondary_subtitle(Some(2));
-    assert_eq!(sec.osd.as_deref(), Some("副字幕 · ENG · SRT [外挂]"));
+    assert_eq!(sec.osd.as_deref(), Some("副字幕 · ENG"));
     assert_eq!(ctrl.session().state().secondary_sub, "2");
 
     let toggle = ctrl.toggle_secondary_subtitles();

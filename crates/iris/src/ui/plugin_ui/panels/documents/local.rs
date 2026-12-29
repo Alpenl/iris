@@ -357,6 +357,8 @@ impl WindowShell {
         self.panels.mounts.insert(
             id,
             PanelMount {
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                bounds: Default::default(),
                 mount_id: id,
                 plugin: None,
                 revision: WireU64(1),

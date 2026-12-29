@@ -16,7 +16,7 @@ cargo build --locked -p iris --features devtools
 python3 -B scripts/test-panel-windows.py
 ```
 
-最后一步需要图形桌面和带 libx264 的 ffmpeg。脚本启动临时配置的真实播放器，生成测试片段，用开发控制通道操作两个窗口。也可以启动刚构建的 Iris，从「设置 → 插件 → 发现 → 本地安装包」安装 `target/plugin-v2/examples/` 下的包，在原生播放器用 ⌘P 或 Ctrl+P 搜索面板。
+最后一步需要图形桌面和带 libx264 的 ffmpeg。脚本启动临时配置的真实播放器，生成测试片段，用开发控制通道操作两个窗口。也可以启动刚构建的 Iris，从「设置 → 插件 → 添加插件 → 本地安装包」安装 `target/plugin-v2/examples/` 下的包，在原生播放器用 ⌘P 或 Ctrl+P 搜索面板。
 
 | 包 | 验证方式 |
 |---|---|

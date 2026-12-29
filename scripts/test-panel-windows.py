@@ -298,6 +298,22 @@ def exercise(s, examples, movie):
     def note():
         return next((d for d in state()["docs"] if d["mount"] == mount), None)
 
+    def target(key, panel=None):
+        owner = mount if panel is None else panel
+
+        def bounds():
+            return next((p["controls"].get(key) for p in state()["panels"] if p["id"] == owner), None)
+
+        return wait(bounds, bool, f"panel {owner} painted {key}")
+
+    def hit(key, panel=None):
+        x, y, w, h = target(key, panel)
+        click(x + w / 2, y + h / 2)
+
+    def move_panel(tx, ty, handle="header"):
+        x, y, w, h = target(handle)
+        drag(x + min(w / 2, 25), y + h / 2, tx, ty)
+
     def click(x, y):
         assert "failed" not in reply(s, f"click {x} {y}")
         time.sleep(0.16)
@@ -338,15 +354,12 @@ def exercise(s, examples, movie):
         key(k)
     wait(note, lambda d: d["bytes"] == 5 and d["accepted"] == d["revision"], "stored submission")
     assert s.get_prop("pause") == "yes", "editor leaked a playback shortcut"
-    click(x + 42, y + h + 23)
+    hit("action-divider")
     wait(note, lambda d: d["bytes"] == 22, "gesture-bound divider insertion")
 
     def detach_notes():
-        # Native toolbar positions are relative to the painted editor, in logical pixels.
-        x, y, w, _ = note()["bounds"]
-        click(x + w - 70, y - 63)
-        wait(note, lambda d: d["bounds"][1] > y + 20, "layout menu")
-        click(x + 204, y - 31)
+        hit("more")
+        hit("detach")
         wait(state, lambda a: any(p["id"] == mount and p["mode"] == "window" for p in a["panels"]),
              "detached window")
         return wait(note, lambda d: d["bounds"][0] < 40, "detached editor painted")
@@ -357,35 +370,35 @@ def exercise(s, examples, movie):
         result = reply(s, f"panel-window {mount} {command}")
         assert result.endswith("true"), (command, result)
         time.sleep(0.18)
-    child_event("click 55 103")
+    x, y, _, _ = note()["bounds"]
+    child_event(f"click {x + 12} {y + 8}")
     child_event("key d")
     wait(note, lambda d: d["bytes"] == 23, "detached input")
     child_event(f"key {mod}-enter")
     wait(note, lambda d: d["accepted"] == d["revision"], "detached submission")
 
     def reattach_notes():
-        child_width = next(p["width"] for p in state()["panels"] if p["id"] == mount)
-        child_event(f"click {max(380, child_width) - 60} 17")
+        x, y, w, h = target("attach")
+        child_event(f"click {x + w / 2} {y + h / 2}")
         return wait(note, lambda d: d["bounds"][0] > 100, "reattachment")
 
     reattach_notes()
     for edge, tx, ty in [("left", 12, 300), ("top", 510, 13),
                          ("bottom", 510, height - 12), ("right", width - 12, 300)]:
-        x, y, w, h = note()["bounds"]
-        drag(x + 28, y - 63, tx, ty)
+        move_panel(tx, ty)
         wait(state, lambda a: a["panels"][0]["edge"] == edge, edge)
         assert note()["session"] == session
     x, y, w, h = note()["bounds"]
-    drag(x - 18, y + 25, x - 90, y + 25)
+    left = target("header")[0]
+    drag(left + 2, y + 25, left - 70, y + 25)
     wait(note, lambda d: d["bounds"][2] > w + 40, "resize splitter")
-    x, y, w, h = note()["bounds"]
-    drag(x + 30, y - 63, 480, 300)
+    move_panel(480, 300)
     wait(state, lambda a: a["panels"][0]["mode"] == "float", "floating")
     s.resize(550, 405)
     wait(note, lambda d: d["bounds"][0] + d["bounds"][2] <= 550, "responsive clamp")
     s.resize(width, height)
-    x, y, w, h = note()["bounds"]
-    drag(x + 30, y - 63, width - 8, 340)
+    wait(s.query_ui_json, lambda u: u["window"]["w"] == width, "wide again")
+    move_panel(width - 8, 340)
     wait(note, lambda d: d["bounds"][0] > 650, "dock again")
     s.send("mpv seek 2 absolute+exact")
     s.send("panel-open example.text-preview text-preview")
@@ -394,36 +407,30 @@ def exercise(s, examples, movie):
         return next((d for d in state()["docs"] if d["mount"] not in (mount, 0)), None)
     other = wait(output, lambda d: d and d["revision"] == 1 and d["bounds"][2] > 0, "output")
     assert any(d["mount"] == 0 for d in state()["docs"]), "missing sidebar session"
-    ox, oy, _, _ = other["bounds"]
-    click(ox + 15, oy - 58)
+    hit("action-append", other["mount"])
     wait(output, lambda d: d["revision"] == 2 and d["bytes"] > other["bytes"], "append")
-    click(ox + 75, oy - 58)
+    hit("action-revise", other["mount"])
     wait(output, lambda d: d["revision"] == 3, "splice")
     assert note()["session"] == session and note()["bytes"] == 23
-    x, y, w, h = note()["bounds"]
     # The same mount must survive collapse and becoming an inactive tab.
-    click(x + w - 32, y - 63)
+    hit("more")
+    hit("collapse")
     wait(state, lambda a: any(p["id"] == mount and p["collapsed"] for p in a["panels"]), "collapse")
     s.send("panel-open example.notes notes")
     wait(state, lambda a: not any(p["collapsed"] for p in a["panels"]), "expand")
-    # The model may have expanded before the next native frame is painted.
-    time.sleep(0.25)
-    drag(x + 30, y - 63, 500, height - 8)
+    move_panel(500, height - 8)
     wait(state, lambda a: all(p["edge"] == "bottom" for p in a["panels"]), "tab group")
-    tabbed = wait(note, lambda d: d["bounds"][1] > height / 2, "tab contents")
-    tx, ty, _, _ = tabbed["bounds"]
-    # Tabs replace the title and keep mount order: the notes tab, then the output tab.
-    click(tx + 85, ty - 63)
+    wait(note, lambda d: d["bounds"][1] > height / 2, "tab contents")
+    hit("tab", other["mount"])
     wait(state, lambda a: a["panels"][-1]["id"] == other["mount"], "switch tab")
     assert output()["revision"] == 3
-    click(tx + 18, ty - 63)
+    hit("tab")
     wait(state, lambda a: a["panels"][-1]["id"] == mount, "return to editor")
-    time.sleep(0.18)
-    drag(tx + 18, ty - 63, width - 8, 300)
+    move_panel(width - 8, 300, "tab")
     wait(note, lambda d: d["bounds"][0] > 650, "leave group")
     assert note()["session"] == session and note()["bytes"] == 23
     x, y, w, h = note()["bounds"]
-    click(x + w + 1, y - 63)
+    hit("close")
     wait(state, lambda a: len(a["panels"]) == 1, "close editor")
     mount = open_notes()
     restored = wait(note, lambda d: d and d["bytes"] == 23 and d["bounds"][2] > 0, "reload saved note")
@@ -431,7 +438,8 @@ def exercise(s, examples, movie):
     # The output is still visible in the player. Tab in the one-field child
     # must keep its own input mounted in the child's dispatch tree.
     detach_notes()
-    child_event("click 55 103")
+    x, y, _, _ = note()["bounds"]
+    child_event(f"click {x + 12} {y + 8}")
     child_event("key tab")
     assert note()["focused"], "Tab left the detached editor for the player"
     child_event("key shift-tab")
@@ -442,7 +450,7 @@ def exercise(s, examples, movie):
     click(x + 20, y + 12)
     key("f")
     wait(note, lambda d: d["bytes"] == 25, "input after reattachment")
-    click(x + w + 1, y - 63)
+    hit("close")
     wait(state, lambda a: a["confirm"], "dirty close guard")
     assert note()["bytes"] == 25
     key("escape")
@@ -453,7 +461,7 @@ def exercise(s, examples, movie):
     assert s.get_prop("pause") == "yes", "Space escaped the close confirmation"
     key(f"{mod}-enter")
     wait(note, lambda d: d["accepted"] == d["revision"], "save after cancellation")
-    click(x + w + 1, y - 63)
+    hit("close")
     wait(state, lambda a: not a["confirm"] and len(a["panels"]) == 1, "close saved draft")
     mount = open_notes()
     wait(note, lambda d: d and d["bytes"] == 26, "saved draft on reopen")

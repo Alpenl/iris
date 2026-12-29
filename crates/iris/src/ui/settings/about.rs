@@ -72,7 +72,7 @@ pub(super) fn settings_about(
     rows.plain(text_label(
         format!(
             "{} {}",
-            loc.pick("插件接口", "Plugin API"),
+            s_str::plugin_api_label(loc),
             iris_api::PLUGIN_API_VERSION
         ),
         t.text_sm,

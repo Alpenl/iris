@@ -401,8 +401,7 @@ fn scheme_header(
             actions,
         }
         .into_any_element(),
-        super::setting_row(loc.pick("按键方案", "Keyboard Scheme"), "", switcher, t)
-            .into_any_element(),
+        super::setting_row(s_ws::keyboard_scheme(loc), "", switcher, t).into_any_element(),
     )
 }
 

@@ -31,10 +31,14 @@ use iris_core::{catalog::SidebarMode, settings::Side};
 mod native;
 pub(in crate::ui) mod page;
 mod preferences;
+#[cfg(any(debug_assertions, feature = "devtools"))]
+mod probes;
 use PanelKey::{Mounted, Native};
 /// A rendered panel can belong to the player or to a Wasm instance.
 /// Host bindings and event capabilities stay in the plugin host.
 pub(super) struct PanelMount {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    bounds: probes::Controls,
     pub mount_id: Id,
     pub spec: iris_api::DockPanelSpec,
     pub revision: WireU64,
@@ -52,6 +56,8 @@ impl PanelMount {
 impl From<iris_plugin_host::PanelMount> for PanelMount {
     fn from(m: iris_plugin_host::PanelMount) -> Self {
         Self {
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            bounds: Default::default(),
             plugin: Some(m.plugin().to_owned()),
             mount_id: m.mount_id,
             spec: m.spec,
@@ -98,7 +104,7 @@ pub(in crate::ui) struct PanelWorkspace {
     docs: BTreeMap<Id, documents::Document>,
     pub(in crate::ui) drag: Option<Drag>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    native_bounds: [native::NativeBounds; 2],
+    native_bounds: [probes::Controls; 2],
     pub(in crate::ui) files_confirm: Option<Rc<sidebar::FileConfirmation>>,
     pub(in crate::ui) menu: Option<Menu>,
     pub(in crate::ui) menu_height: f32,
@@ -843,19 +849,10 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
     };
     let t = ThemeTokens::of(cx);
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    for mode in [SidebarMode::Browse, SidebarMode::Playlist] {
-        let bounds = shell.panels.bounds(mode);
-        if !shell
-            .panels
-            .deck
-            .get(Native(mode))
-            .is_some_and(|p| p.mode == Placement::Detached)
-        {
-            bounds.header.set([0.; 4]);
-            bounds.tab.set([0.; 4]);
+    for (key, layout) in &shell.panels.deck.entries {
+        if layout.mode != Placement::Detached {
+            shell.panels.bounds(*key).clear();
         }
-        bounds.more.set([0.; 4]);
-        bounds.detach.set([0.; 4]);
     }
     let (_, rects) = shell.panel_geometry(window, cx);
     for rect in rects {
@@ -1071,33 +1068,33 @@ fn placement_options(
             s.detach_panel(id, cx)
         }));
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let detach = match id {
-            Native(mode) => native::measure(
-                div().flex_none().child(detach),
-                &shell.panels.bounds(mode).detach,
-            )
-            .into_any_element(),
-            Mounted(_) => detach,
-        };
-        options = options.child(detach).child(
-            menu::item(
-                id.element("collapse"),
-                loc.pick("折叠到边上", "Collapse to Edge"),
-                t,
-            )
-            .on_click(model_listener(model, move |s, _, _, cx| {
-                s.place_panel(
-                    id,
-                    PanelLayout {
-                        mode: Placement::Docked,
-                        collapsed: true,
-                        ..p
-                    },
-                    PanelChange::Session,
-                    cx,
-                );
-            })),
-        );
+        let detach = shell
+            .panels
+            .bounds(id)
+            .measure("detach", div().flex_none().child(detach));
+        let collapse = menu::item(
+            id.element("collapse"),
+            loc.pick("折叠到边上", "Collapse to Edge"),
+            t,
+        )
+        .on_click(model_listener(model, move |s, _, _, cx| {
+            s.place_panel(
+                id,
+                PanelLayout {
+                    mode: Placement::Docked,
+                    collapsed: true,
+                    ..p
+                },
+                PanelChange::Session,
+                cx,
+            );
+        }));
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let collapse = shell
+            .panels
+            .bounds(id)
+            .measure("collapse", div().flex_none().child(collapse));
+        options = options.child(detach).child(collapse);
     }
     options
 }
@@ -1238,10 +1235,7 @@ fn panel_body(
                     })),
                 );
             #[cfg(any(debug_assertions, feature = "devtools"))]
-            let tab = match k {
-                Native(mode) => native::measure(tab, &shell.panels.bounds(mode).tab),
-                Mounted(_) => tab,
-            };
+            let tab = shell.panels.bounds(k).measure("tab", tab);
             let tab = tab.id(k.element("tab"));
             tabs = tabs.child(if k == Native(SidebarMode::Playlist) {
                 sidebar::queue_drop_zone(tab, model, t)
@@ -1273,8 +1267,12 @@ fn panel_body(
             }),
         ));
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    if let Native(mode) = id {
-        header = native::measure(header, &shell.panels.bounds(mode).header);
+    {
+        let bounds = shell.panels.bounds(id);
+        if detached {
+            bounds.clear();
+        }
+        header = bounds.measure("header", header);
     }
     if let Some(doc) = document {
         header = documents::document_actions(header, model, doc, cx);
@@ -1316,29 +1314,28 @@ fn panel_body(
             },
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let more = match id {
-            Native(mode) => native::measure(more, &shell.panels.bounds(mode).more),
-            Mounted(_) => more,
-        };
+        let more = shell.panels.bounds(id).measure("more", more);
         header = header.child(more);
     }
-    header = if detached {
-        header.child(
-            Button::compact_icon(id.element("attach"), Icon::PanelRight, t)
-                .tooltip(tip(loc.pick("放回侧栏", "Return to Sidebar"), None))
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.reattach_panel(id, cx)
-                })),
+    let (action, icon, label) = if detached {
+        (
+            "attach",
+            Icon::PanelRight,
+            loc.pick("放回侧栏", "Return to Sidebar"),
         )
     } else {
-        header.child(
-            Button::compact_icon(id.element("close"), Icon::Close, t)
-                .tooltip(tip(loc.pick("关闭", "Close"), None))
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.close_panel_key(id, cx)
-                })),
-        )
+        ("close", Icon::Close, loc.pick("关闭", "Close"))
     };
+    let end = Button::compact_icon(id.element(action), icon, t).tooltip(tip(label, None));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let end = shell.panels.bounds(id).measure(action, end);
+    let header = header.child(end.on_click(model_listener(model, move |s, _, _, cx| {
+        if detached {
+            s.reattach_panel(id, cx)
+        } else {
+            s.close_panel_key(id, cx)
+        }
+    })));
     let controls =
         vstack(0.)
             .flex_none()

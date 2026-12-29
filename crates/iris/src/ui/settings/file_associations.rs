@@ -273,7 +273,7 @@ fn render_thumbnails(
             Action::Disable if status == Status::Inactive => row.child(
                 Button::text(
                     "remove-stale-thumbnails",
-                    loc.pick("清理注册", "Remove registration"),
+                    s_str::remove_registration(loc),
                     ButtonVariant::Secondary,
                     ButtonSize::Sm,
                     t,

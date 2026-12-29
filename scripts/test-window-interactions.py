@@ -2831,6 +2831,23 @@ def check_workbench_subtitle(session, examples, movie):
                 return btn
         return None
 
+    def open_picker(node_id):
+        def picker():
+            snap = state()
+            if snap["modal_scene"] and snap["modal"] is not None:
+                return find_button(snap, plugin_id="", node_id=node_id, in_slot=False)
+        click(session, wait(picker, bool, node_id)["bounds"])
+
+    def select_language(code):
+        open_picker("language-picker")
+
+        def language():
+            modal = state()["modal"]
+            if modal is not None:
+                return next((lang["bounds"] for lang in modal["languages"]
+                             if lang["code"] == code), None)
+        click(session, wait(language, bool, f"language option {code}"))
+
     def zero_wasm(counters):
         return (counters["compiles"] == 0 and counters["instances"] == 0
                 and counters["calls"] == 0 and counters["active"] == 0
@@ -2953,7 +2970,7 @@ def check_workbench_subtitle(session, examples, movie):
         and s["modal"]["theme_window_bg"] is not None
         and s["modal"]["cancel_bounds"] is not None
         and s["modal"]["submit_bounds"] is not None
-        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+        and find_button(s, plugin_id="", node_id="language-picker", in_slot=False)
     ), "host-trusted subtitle transfer modal")
     modal = modal_snap["modal"]
     check((modal["theme_window_bg"], modal["theme_panel"]) == graphite_colors,
@@ -2971,6 +2988,7 @@ def check_workbench_subtitle(session, examples, movie):
           f"unexpected HostMediated route disclosure: {route0}")
     check(modal["target_lang"] is None and not modal["can_submit"],
           "modal must require explicit target language before submit")
+    check(not modal["languages"] and not route0["bounds"], "subtitle pickers must start collapsed")
 
     # Pressing Enter before picking a target language must NOT submit or close the modal.
     key(session, "enter")
@@ -2981,8 +2999,7 @@ def check_workbench_subtitle(session, examples, movie):
     check(dormant_wasm(counters), f"Enter without target_lang woke translator: {counters}")
 
     # Select target language, then cancel with Escape -> 0 transfers, 0 Wasm calls.
-    zh_chip = next(lang for lang in modal["languages"] if lang["code"] == "zh-Hans")
-    click(session, zh_chip["bounds"])
+    select_language("zh-Hans")
     wait(state, lambda s: (
         s["modal"] is not None and s["modal"]["target_lang"] == "zh-Hans" and s["modal"]["can_submit"]
     ), "target_lang zh-Hans selected")
@@ -3007,11 +3024,7 @@ def check_workbench_subtitle(session, examples, movie):
 
     slot_btn = find_button(state(), plugin_id=slot_id, node_id="slot-translate", in_slot=True)
     click(session, slot_btn["bounds"])
-    modal_slot = wait(state, lambda s: (
-        s["modal"] is not None and s["modal_scene"]
-        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
-    ), "subtitle modal opened via component slot")["modal"]
-    click(session, next(lang["bounds"] for lang in modal_slot["languages"] if lang["code"] == "zh-Hans"))
+    select_language("zh-Hans")
     wait(state, lambda s: s["modal"] is not None and s["modal"]["can_submit"], "slot modal armed")
     session.open_and_wait(other_video)
     check(session.pause_playback(), "pause other clip")
@@ -3033,11 +3046,7 @@ def check_workbench_subtitle(session, examples, movie):
         and not tb["disabled"]
     ), "translate button ready for workbench exit guard")
     click(session, find_button(ready2, plugin_id=cinema_id, node_id="translate", in_slot=False)["bounds"])
-    modal_wb = wait(state, lambda s: (
-        s["modal"] is not None and s["modal_scene"]
-        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
-    ), "subtitle modal before workbench exit")["modal"]
-    click(session, next(lang["bounds"] for lang in modal_wb["languages"] if lang["code"] == "zh-Hans"))
+    select_language("zh-Hans")
     wait(state, lambda s: s["modal"] is not None and s["modal"]["can_submit"], "modal armed before exit")
     reply(session, "workbench exit")
     wait(state, lambda s: s["active_workbench"] is None and s["modal"] is None and not s["modal_scene"],
@@ -3068,11 +3077,12 @@ def check_workbench_subtitle(session, examples, movie):
     before_tracks = list(two_route_ready["subtitle_tracks"])
     before_ids = {t["id"] for t in before_tracks}
     click(session, find_button(two_route_ready, plugin_id=cinema_id, node_id="translate", in_slot=False)["bounds"])
+    open_picker("translator-picker")
     multi_modal = wait(state, lambda s: (
         s["modal"] is not None
         and len(s["modal"]["routes"]) == 2
         and all(r["bounds"] for r in s["modal"]["routes"])
-        and any(lang["code"] == "ja" and lang["bounds"] for lang in s["modal"]["languages"])
+        and not s["modal"]["languages"]
         and s["modal"]["submit_bounds"] is not None
     ), "multi-route subtitle modal")["modal"]
     # Security invariant: when 2+ routes exist, host NEVER pre-selects a translator!
@@ -3084,21 +3094,23 @@ def check_workbench_subtitle(session, examples, movie):
           and local_route["disclosure"] == local_disclosure,
           f"unexpected LocalOnly route metadata: {local_route}")
 
-    # Pick LocalOnly route (wait for painted reflow with summary card; still cannot submit).
+    # Selection closes the picker. Reopen it to check the painted selection.
     click(session, local_route["bounds"])
+    wait(state, lambda s: s["modal"] is not None and all(
+        not r["bounds"] for r in s["modal"]["routes"]
+    ), "translator picker collapsed")
+    open_picker("translator-picker")
     after_route = wait(state, lambda s: (
         s["modal"] is not None
         and s["modal"]["selected"] == local_route["index"]
         and any(r["index"] == local_route["index"] and r["painted_selected"]
                 for r in s["modal"]["routes"])
-        and any(lang["code"] == "ja" and lang["bounds"] for lang in s["modal"]["languages"])
     ), "LocalOnly route painted selected")["modal"]
     check(not after_route["can_submit"] and not after_route["submit_painted_enabled"],
           "submit enabled before choosing target_lang")
 
     # Pick target language "ja", wait for painted enabled Submit button, then click Submit.
-    ja_chip = next(lang for lang in after_route["languages"] if lang["code"] == "ja")
-    click(session, ja_chip["bounds"])
+    select_language("ja")
     armed = wait(state, lambda s: (
         s["modal"] is not None
         and s["modal"]["selected"] == local_route["index"]
@@ -3142,6 +3154,7 @@ def check_workbench_subtitle(session, examples, movie):
         "media_switch_dismissed_stale_modal": True,
         "workbench_exit_dismissed_stale_modal": True,
         "multi_route_unselected_by_default": True,
+        "collapsed_pickers_verified": True,
         "local_only_submit_attached_track": {
             "id": new_tracks[0]["id"],
             "lang": new_tracks[0]["lang"],

@@ -202,7 +202,7 @@ pub(in crate::ui::plugin_ui) struct Document {
     caption_target: Option<(selection::SelectionTarget, f32)>,
     pub(super) menu: Option<Menu>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    controls: probes::Controls,
+    controls: super::probes::Controls,
     focus_mode: bool,
     preview: markdown::Preview,
     notebook: notebook::Notebook,
@@ -380,12 +380,20 @@ impl WindowShell {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn debug_panels(&self) {
         let native = self.debug_native_panels();
-        let panels=self.panels.deck.entries.iter().filter_map(|(key,p)|{
- let Mounted(id)=key else {return None;};
- let m=&self.panels.mounts[id];
- let mode=match p.mode{Placement::Docked=>"dock",Placement::Floating{..}=>"float",Placement::Detached=>"window"};
- Some(format!(r#"{{"id":{},"panel":"{}","mode":"{}","edge":"{}","width":{},"height":{},"collapsed":{},"revision":{}}}"#,id.0,m.spec.id,mode,edge_key(p.edge),p.width,p.height,p.collapsed,m.revision.0))
- }).collect::<Vec<_>>().join(",");
+        let panels = self.panels.deck.entries.iter().filter_map(|(key, p)| {
+            let Mounted(id) = key else { return None; };
+            let m = &self.panels.mounts[id];
+            let mode = match p.mode {
+                Placement::Docked => "dock",
+                Placement::Floating { .. } => "float",
+                Placement::Detached => "window",
+            };
+            Some(format!(
+                r#"{{"id":{},"panel":{},"mode":"{mode}","edge":"{}","width":{},"height":{},"collapsed":{},"revision":{},"controls":{}}}"#,
+                id.0, iris_app::debug_json_string(&m.spec.id), edge_key(p.edge), p.width,
+                p.height, p.collapsed, m.revision.0, m.bounds.json()
+            ))
+        }).collect::<Vec<_>>().join(",");
         let docs=self.panels.docs.values().map(|d|{
  let f=&self.text_inputs.form_fields[&d.key];let a=f.area.as_ref().unwrap();
  let rect=a.scroll.image_rect.get().map(|r|[f32::from(r.origin.x),r.origin.y.into(),r.size.width.into(),r.size.height.into()]).unwrap_or_default();

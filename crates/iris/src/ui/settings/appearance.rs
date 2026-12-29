@@ -466,7 +466,7 @@ fn advanced_rows(
     cx: &App,
 ) {
     let s = model.read(cx).settings();
-    rows.section(loc.pick("窗口", "Window"), t);
+    rows.section(s_str::window_section(loc), t);
     rows.push(
         Setting::Top,
         wb_segmented_row(
@@ -507,7 +507,7 @@ fn advanced_rows(
             },
         ),
     );
-    rows.section(loc.pick("控制栏与提示", "Controls & Notifications"), t);
+    rows.section(s_str::controls_section(loc), t);
     rows.push(
         Setting::Precision,
         wb_toggle_row(

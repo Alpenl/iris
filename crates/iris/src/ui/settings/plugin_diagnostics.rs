@@ -351,11 +351,7 @@ pub(super) fn render_plugin_diagnostics_panel(
             d.child(
                 vstack(SPACE_XS)
                     .w_full()
-                    .child(text_label(
-                        loc.pick("内存与字节用量", "Memory and byte usage"),
-                        t.text_xs,
-                        t.text_faint,
-                    ))
+                    .child(text_label(s_ws::memory_usage(loc), t.text_xs, t.text_faint))
                     .child(
                         div()
                             .w_full()

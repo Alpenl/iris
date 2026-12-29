@@ -143,7 +143,7 @@ pub(super) fn render_update_section(
                     s_str::update_ready_restart_desc(loc, &info.version, staged.used_delta),
                     Button::text(
                         "upd-restart-btn",
-                        loc.pick("重启并更新", "Restart and update"),
+                        s_str::restart_and_update(loc),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,

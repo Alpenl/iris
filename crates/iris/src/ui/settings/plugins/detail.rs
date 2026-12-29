@@ -255,7 +255,7 @@ fn detail_header_actions(
         let active = m.plugins().window().component_native(&pid);
         buttons.push(
             crate::ui::kit::form::setting_row(
-                loc.pick("在这个窗口一直运行", "Keep running in this window"),
+                s_ws::always_run_here(loc),
                 "",
                 toggle(
                     "plugin-component-native",
@@ -955,7 +955,7 @@ fn optional_features(
         } else if target.is_some() {
             s_ws::dependency_view(loc)
         } else {
-            loc.pick("添加插件", "Add Plugins")
+            s_ws::add_plugins(loc)
         };
         rows = rows.child(
             hbetween(6.)

@@ -1,6 +1,6 @@
 # 社区插件与主题目录规范（`registry.json`）
 
-Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主题目录（**Community Directory**），用于发现纯声明式主题皮肤包和基于 `iris-plugin-sdk` 的社区 Wasm 插件，同时保持零新增下载信任边界。
+Iris 在 **设置 → 插件 → 添加插件** 内提供只读的社区插件与主题目录（**Community Directory**），用于发现纯声明式主题皮肤包和基于 `iris-plugin-sdk` 的社区 Wasm 插件，同时保持零新增下载信任边界。
 
 ---
 
@@ -9,7 +9,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 1. **零新增信任边界与组织收口**：
    - `registry.json` 仅作为**只读发现索引**，绝不直接提供可执行二进制字节或跳过审核。
    - **收口在目录审核，不在仓库归属**：`github_spec` 可以指向任意 GitHub owner 的仓库，作者保留自己的仓库。能否进入目录由 `iris-plugins/.github` 仓库 `registry.json` 的 PR 审核决定，该仓库 CI 按本节规则校验条目。卡片显示 `github_spec`，`author` 只是自述署名，不作身份依据。
-   - 用户点击目录条目的「安装…」后，宿主首先验证 `min_iris_version` 与 `api_version`（遵循 `check_api_compatibility(PLUGIN_API_VERSION)` 语义），随后 **100% 委托给既有 `install_plugin_from_github(&entry.github_spec)` 流程**：经可信 GitHub 域名白名单解析 `SHA256SUMS` / `latest.json`（回退 GitHub Releases API）、流式校验 `.irisplugin` 的 `SHA-256`、执行包前检与 Wasm 预编译，并弹出**宿主原生高对比度权限审核弹窗**，未经用户显式批准绝不执行任何 Guest 代码。
+   - 用户点击目录条目的「安装」后，宿主首先验证 `min_iris_version` 与 `api_version`（遵循 `check_api_compatibility(PLUGIN_API_VERSION)` 语义），随后 **100% 委托给既有 `install_plugin_from_github(&entry.github_spec)` 流程**：经可信 GitHub 域名白名单解析 `SHA256SUMS` / `latest.json`（回退 GitHub Releases API）、流式校验 `.irisplugin` 的 `SHA-256`、执行包前检与 Wasm 预编译，并弹出**宿主原生高对比度权限审核弹窗**，未经用户显式批准绝不执行任何 Guest 代码。
 2. **传输与重定向约束**：
    - 复用现有 `PluginUpdaterHandle` 的 `ThreadRole::PluginUpdater` 后台线程（**零新增 OS 线程**）。
    - 仅允许 **HTTPS**（测试模式除外），且初始 URL 与**每一跳 HTTP 重定向**均须通过受信任域名白名单：`github.com`、`api.github.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`，拒绝包含 `userinfo` 凭据的 URL。
@@ -88,7 +88,7 @@ Iris 在 **设置 → 插件 → 发现** 内提供只读的社区插件与主�
 
 ## 3. 已安装插件权限审计总览
 
-**设置 → 插件 → 权限** 子页提供 **权限审计总览（Capability Audit Summary）** 视图，按 5 个高敏感能力桶聚合当前所有已安装插件（读取 `Installed.grants` 与 `NetworkDeclaration.net_public`），点击任意插件标签即可进入其详情页：
+**设置 → 插件 → 高级 → 权限总览** 子页提供 **权限审计总览（Capability Audit Summary）** 视图，按 5 个高敏感能力桶聚合当前所有已安装插件（读取 `Installed.grants` 与 `NetworkDeclaration.net_public`），点击任意插件标签即可进入其详情页：
 
 1. **网络访问（Network）**：`net_http`、`net_ws`、`net_tcp` 或 `net_public = true`
 2. **播放控制（Playback Control）**：`control_playback`

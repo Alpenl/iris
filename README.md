@@ -55,7 +55,7 @@ On macOS, check the release notes for the signing method. When you first switch 
 - **[Subtitles and audio](https://iris-plugins.github.io/iris-website/en/guide/subtitles-audio/)**: two subtitles at once, custom subtitle styles, jumping line by line, delay adjustment, sound presets and output device switching.
 - **[Photos](https://iris-plugins.github.io/iris-website/en/guide/photos/)**: browse a contact sheet, compare and mark shots, copy a selection to a folder, or loop an animation. Remote photos load only what they need.
 - **[Library](https://iris-plugins.github.io/iris-website/en/guide/sidebar/)**: a queue across folders and remote sources, M3U import and export, favorites, bookmarks, and built-in WebDAV for a NAS.
-- **System video thumbnails** are off by default. Enable them in Settings → General → Basic for Finder or Windows Explorer without changing your default player. Windows requires the Setup installer.
+- **System video thumbnails** are off by default. Enable them in Settings → General → File Associations & Thumbnails for Finder or Windows Explorer without changing your default player. Windows requires the Setup installer.
 - **[Your own setup](https://iris-plugins.github.io/iris-website/en/guide/appearance/)**: six built-in themes, four interface sizes, workspace presets, and shortcut schemes for [Iris, mpv, PotPlayer and IINA](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/).
 - **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or a public GitHub repository. You review the permissions first.
 - **[Privacy](https://iris-plugins.github.io/iris-website/en/guide/privacy/)**: Iris never modifies your media. Privacy mode stops recording history, passwords stay in the system keychain, and settings can be backed up to a file.
@@ -64,9 +64,9 @@ The interface is available in English and Simplified Chinese.
 
 ## Accounts and diagnostics
 
-Playback and public plugins work without signing in. Under **Settings → General → Account & diagnostics**, sign in with Google or GitHub in your browser. You can link the other account and use either one next time. Install plugins from stable releases in private repositories you own or in organizations you belong to. Only repositories authorized for the GitHub App are included.
+Playback and public plugins work without signing in. Under **Settings → General → Account & Private Plugins**, sign in with Google or GitHub in your browser. You can link the other account and use either one next time. Install plugins from stable releases in private repositories you own or in organizations you belong to. Only repositories authorized for the GitHub App are included.
 
-Builds configured with the online service enable telemetry by default. Turn it off on the same page or disable error reporting separately. Privacy mode and Safe Mode pause reporting.
+Builds configured with the online service enable telemetry by default. In **Settings → General**, turn off telemetry or disable error summaries separately. Privacy mode and Safe Mode pause reporting.
 
 - A random installation ID helps count active installations separately from accounts. Reports include app version, OS and CPU architecture. Iris waits at least 60 seconds before sending. Statistics are retained for 30 days.
 - Automatic error summaries contain only known event types, codes and counts. To help diagnose a specific issue, you can send the last 32 sanitized errors from this session and share the report ID with a maintainer. Reports expire after seven days. Neither option uploads raw logs, media paths, URLs or credentials.
@@ -86,7 +86,7 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 | `Page Up` `Page Down` | Previous or next item, including videos |
 | `0` | Fit a photo to the window |
 | `1`–`5` / `X` | Rate a photo / clear its rating. The filmstrip shows stars and color labels. |
-| `G` / `P` / `I` | Toggle the filmstrip, slideshow or photo details |
+| `G` / `P` / `I` | Toggle the filmstrip, slideshow or Media Info |
 | `Shift+G` | Open the gallery for the current local selection. Press Enter or double-click to view a photo. Esc returns to the same position. |
 | `Shift+X` | Toggle the reject mark without deleting the photo |
 | `Shift+P` | Toggle shuffle for the slideshow |
@@ -98,15 +98,17 @@ Drop a file or folder onto the window, or press `⌘O` / `Ctrl+O`. These keys co
 | `⌘P` / `Ctrl+P` | Command palette |
 | `⌘,` / `Ctrl+,` | Settings |
 
-Drop media on the Playlist tab or empty list space to append it. Drop on a queue row to insert before it. You can also drag a file from Browse to the Playlist tab. The playing item stays highlighted at its numbered position. Automatic source playback appears separately.
+Drop media on the Playlist tab or empty list space to append it. Drop on a queue row to insert before it. You can also drag a file from Files to the Playlist tab. The playing item stays highlighted at its numbered position. Automatic source playback appears separately. You have eight seconds to undo clearing or replacing the queue.
 
-Video sizes use physical pixels within the available desktop and minimum window size. While Fit Window to Video is active, `-` and `=` resize the window along with the picture. Press `I` to copy the displayed media details or save them as a UTF-8 `.txt` file. Private mode hides both actions.
+Choose what happens after playback in the Playlist header. During playback, select a subtitle or audio track, then expand **More options** for adjustments. Controls that no longer fit move into **More**. Settings opens with common options visible. Expand **Advanced** or search for a setting to reveal the rest.
+
+Video sizes use physical pixels within the available desktop and minimum window size. While Fit Window to Video is active, `-` and `=` resize the window along with the picture. Press `I` to open **Media Info**. Use **Copy all information** or **Save as text file** to export the details. The text file uses UTF-8. Private mode hides both actions.
 
 In the mpv Classic scheme, use `⌘1`–`⌘5` on Mac or `Ctrl+1`–`Ctrl+5` on Windows to rate photos. `1` keeps its actual-size shortcut. Iris keeps marks in your profile and leaves the originals untouched. Privacy mode hides marks and disables editing, photo copying and batch export.
 
-Press `I` to filter by rating or color, hide rejected photos or enable **Advance after rating**. Choose **Date taken** in the sidebar to sort a local folder. Undated files stay at the end and the playback queue keeps its order.
+Press `Shift+G` to open the gallery. Choose **Filter** to filter by rating or color or hide rejected photos. Sort by capture time in the gallery to put undated files last without changing the playback queue. Press `I` to turn on **Advance after rating** in Media Info.
 
-Right-click a local photo to copy the image for pasting into an app or copy the file for pasting into a folder. **Copy Filtered Photos to Folder…** copies the original files from the current results. With no filter this includes all local photos in the list. Iris gives conflicting copies new names and leaves existing files intact.
+Right-click a local photo to copy the image for pasting into an app or copy the file for pasting into a folder. The gallery filter panel shows how many originals you can copy to a folder. Iris gives conflicting copies new names and leaves existing files intact.
 
 Compare keeps the left photo fixed. Use the arrows to change the right photo. Zoom and pan affect both sides, and edits apply to the right photo. Comparison requires two supported photos from the same local folder with privacy mode off.
 

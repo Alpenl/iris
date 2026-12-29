@@ -377,7 +377,7 @@ pub(super) fn clipboard_actions(
     );
     let restore = chip_button(
         "backup-import-clipboard",
-        loc.pick("还原", "Restore"),
+        s_bk::restore_button(loc),
         false,
         t,
     )

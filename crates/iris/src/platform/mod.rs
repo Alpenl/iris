@@ -453,13 +453,10 @@ fn interactive_startup_env(
 }
 
 pub(crate) fn interactive_startup() -> bool {
-    if !interactive_startup_env(cfg!(test), std::env::var_os) {
-        return false;
-    }
+    let interactive = interactive_startup_env(cfg!(test), std::env::var_os);
     #[cfg(target_os = "windows")]
-    return windows::has_desktop();
-    #[cfg(not(target_os = "windows"))]
-    true
+    let interactive = interactive && windows::has_desktop();
+    interactive
 }
 
 /// Returns `true` when the Shift modifier key is currently held during an interactive launch.

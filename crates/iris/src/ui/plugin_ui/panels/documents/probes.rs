@@ -1,32 +1,12 @@
 //! Read-only, per-document hit targets for the disposable panel-state harness.
 //! Never export note text, filenames, attachment IDs or speech endpoints.
+use super::super::probes::{Controls, rect};
 use super::*;
 use crate::ui::kit::text_buffer::markdown::{Align, Projection};
-use gpui::Bounds;
-use std::cell::RefCell;
-
-fn rect(b: Bounds<Pixels>) -> [f32; 4] {
-    [
-        b.origin.x.into(),
-        b.origin.y.into(),
-        b.size.width.into(),
-        b.size.height.into(),
-    ]
-}
-
-#[derive(Clone, Default)]
-pub(super) struct Controls(Rc<RefCell<BTreeMap<String, [f32; 4]>>>);
 
 impl Controls {
-    pub(super) fn record(&self, key: impl Into<String>, bounds: Bounds<Pixels>, window: &Window) {
-        let visible = bounds.intersect(&window.content_mask().bounds);
-        if visible.size.width > px(0.) && visible.size.height > px(0.) {
-            self.0.borrow_mut().insert(key.into(), rect(visible));
-        }
-    }
-
     pub(super) fn header(&self, row: gpui::Div, detached: bool) -> gpui::Div {
-        self.0.borrow_mut().clear();
+        self.clear();
         let controls = self.clone();
         // Both the dock and page append Close after the document actions.
         // The detached header ends with Reattach instead.
@@ -53,21 +33,11 @@ impl Document {
         if self.info.local.is_none() {
             return element;
         }
-        let controls = self.controls.clone();
-        let key = key.into();
-        element.relative().child(
-            gpui::canvas(
-                move |b, window, _| controls.record(key, b, window),
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        )
+        self.controls.measure(key, element)
     }
 
     pub(super) fn probe_state(&self, shell: &WindowShell, field: &TextInputState) -> String {
-        let mut controls = self.controls.0.borrow().clone();
+        let mut controls = self.controls.snapshot();
         let mut timestamp_bytes = 0;
         let mut frame_hit = [0_f32; 2];
         let active = shell.text_inputs.active_layout.borrow();

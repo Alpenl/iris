@@ -112,12 +112,8 @@ pub(super) fn render_permissions_audit(
     });
     let rows: Vec<_> = core.chain(extended).collect();
     if rows.is_empty() {
-        return text_label(
-            loc.pick("没有插件使用这些权限", "No plugins use these permissions"),
-            t.text_sm,
-            t.text_dim,
-        )
-        .into_any_element();
+        return text_label(s_ws::no_permission_users(loc), t.text_sm, t.text_dim)
+            .into_any_element();
     }
     vstack(8.)
         .w_full()
