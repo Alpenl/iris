@@ -4,8 +4,8 @@ use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT};
 use crate::platform::{TITLE_HEIGHT, TITLE_INSET};
 use command_button::command_button;
 use gpui::{
-    AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, ObjectFit, Orientation, Pixels,
-    Role, Window, div, img, prelude::*, px, relative, rgb, rgba, svg,
+    AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, Orientation, Pixels, Role,
+    Window, div, prelude::*, px, relative, rgb, rgba, svg,
 };
 use iris_app::{Action, Phase};
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -358,21 +358,10 @@ impl Render for Desktop {
             .justify_center()
             .gap(px(12.))
             .overflow_hidden()
-            .bg(rgb(0x000000))
-            .when_some(self.frame.clone(), |v, image| {
-                v.child(img(image).size_full().object_fit(ObjectFit::Contain))
-            });
-        #[cfg(target_os = "macos")]
-        let stage = stage.when_some(
-            self.surface.as_ref().and_then(|s| s.visible()),
-            |v, native| {
-                // This is presentation only. Keep clicks, scrolling and keyboard
-                // focus in GPUI, including when the time editor covers the video.
-                v.child(native.clone())
-                    .child(div().absolute().size_full().occlude())
-            },
-        );
-        let stage = stage
+            .bg(rgb(0x000000));
+        let stage = self
+            .video
+            .compose(stage)
             .when(phase == Phase::Opening, |v| v.child("正在打开…"))
             .when_some(self.message, |v, message| {
                 v.child(

@@ -75,6 +75,15 @@ class PathPolicyTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
 
+    def test_window_drivers_and_fixtures_need_platform_builds(self):
+        for path in ("scripts/probe_video.py", "scripts/probe_native_window.py", "scripts/probe_plugin_ui.py",
+                     "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
+                     "tests/probes/plugin_ui/plugin.json", "tests/probes/media/generate.py",
+                     "tests/probes/media/timeline.mkv"):
+            with self.subTest(path=path):
+                self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
+        self.assertEqual(changes.classify(["tests/probes/other/source.rs"], self.crates)[:3], REBUILD)
+
     def test_next_and_unknown_production_inputs_require_rebuild(self):
         for path in (
             "contracts/public.json", "sdk/api/src/lib.rs", "sdk/typescript/index.ts",

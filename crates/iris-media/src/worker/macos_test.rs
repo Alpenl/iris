@@ -1,5 +1,6 @@
 //! Exercise the worker's own renderer and load options. The normal test only
 //! needs a Y4M fixture. Explicit hardware validation also needs ffmpeg/libx264.
+#![cfg(test)]
 use super::*;
 use crate::{Frame, VideoOutput};
 use std::collections::HashSet;

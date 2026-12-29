@@ -2,12 +2,10 @@
 //! each observation. No platform, media or file work is started by render().
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
-use gpui::{
-    App, AppContext, Context, FocusHandle, PathPromptOptions, QuitMode, RenderImage, Task, Window,
-};
+use gpui::{App, AppContext, Context, FocusHandle, PathPromptOptions, QuitMode, Task, Window};
 use iris_app::{Action, LoadId, OpenRequest, Player};
-use iris_media::{Error, Frame, Playback, VideoOutput};
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
+use iris_media::{Error, Playback};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 mod controls;
 mod jump;
@@ -38,9 +36,9 @@ pub fn launch(
                     #[cfg(feature = "devtools")]
                     let trial = probe.map(|start| (start, file.clone()));
                     root.update(cx, |view, cx| {
-                        #[cfg(all(feature = "devtools", target_os = "macos"))]
-                        if trial.is_some() && crate::probe::simulate("software") {
-                            view.surface = None;
+                        #[cfg(feature = "devtools")]
+                        if trial.is_some() && platform::simulate("software") {
+                            view.video.disable_surface(window);
                         }
                         view.open(file, window, cx)
                     });
@@ -99,9 +97,7 @@ pub(crate) struct Desktop {
     #[cfg(feature = "devtools")]
     pub(crate) toggles: u32,
     pub(crate) retiring: Option<Shared<Task<Result<(), Error>>>>,
-    pub(crate) frame: Option<Arc<RenderImage>>,
-    #[cfg(target_os = "macos")]
-    surface: Option<platform::macos_surface::VideoSurface>,
+    pub(crate) video: platform::Video,
     title: String,
     message: Option<&'static str>,
     choosing: bool,
@@ -132,8 +128,7 @@ impl Desktop {
             }
         })
         .detach();
-        #[cfg(target_os = "macos")]
-        let surface = platform::macos_surface::VideoSurface::attach(window, cx);
+        let video = platform::Video::attach(window, cx);
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
             player: Player::default(),
@@ -141,9 +136,7 @@ impl Desktop {
             #[cfg(feature = "devtools")]
             toggles: 0,
             retiring: None,
-            frame: None,
-            #[cfg(target_os = "macos")]
-            surface,
+            video,
             title: String::new(),
             message: None,
             choosing: false,
@@ -241,7 +234,7 @@ impl Desktop {
         let id = request.id();
         self.retire(cx);
         self.jump = None;
-        self.replace_image(None, window);
+        self.video.clear(window);
         self.message = None;
         self.title = startup::file_title(request.path());
         window.focus(&self.focus, cx);
@@ -269,24 +262,17 @@ impl Desktop {
     fn attach(&mut self, request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         let id = request.id();
         let (notify, wake) = async_channel::bounded(1);
-        #[cfg(target_os = "macos")]
-        let output = if self.surface.is_some() {
-            VideoOutput::PreferSurface
-        } else {
-            VideoOutput::Software
-        };
-        #[cfg(not(target_os = "macos"))]
-        let output = VideoOutput::Software;
         match Playback::start_with_output(
             id,
             request.path().to_owned(),
             request.volume(),
-            output,
+            self.video.output(),
             move || {
                 let _ = notify.try_send(());
             },
         ) {
             Ok(media) => {
+                media.set_visible(window.is_visible());
                 self.media = Some(media);
                 cx.spawn_in(window, async move |view, cx| {
                     while wake.recv().await.is_ok() {
@@ -309,7 +295,7 @@ impl Desktop {
         if self.player.failed(id) {
             self.retire(cx);
             self.jump = None;
-            self.replace_image(None, window);
+            self.video.clear(window);
             self.message = Some("无法播放此文件，请检查文件是否完整或选择其他文件");
             window.focus(&self.open_focus, cx);
             cx.notify();
@@ -327,7 +313,6 @@ impl Desktop {
         };
         let update = match delivery {
             Ok(update) => update,
-            #[cfg(target_os = "macos")]
             Err(Error::Surface) => return self.surface_lost(window, cx),
             Err(_) => return self.failed(id, window, cx),
         };
@@ -338,34 +323,16 @@ impl Desktop {
             self.player.rejected(id, action);
             self.message = Some("未能执行此操作，可继续播放");
         }
-        match update.frame {
-            Some(Frame::Bgra {
-                width,
-                height,
-                bgra,
-            }) => {
-                // GPUI expects BGRA bytes in its RGBA container.
-                let Some(buffer) = image::RgbaImage::from_raw(width, height, bgra) else {
-                    return self.failed(id, window, cx);
-                };
-                self.replace_image(
-                    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)]))),
-                    window,
-                );
+        if let Some(frame) = update.frame {
+            match self.video.present(frame, window) {
+                Ok(()) => {}
+                Err(Error::Surface) => return self.surface_lost(window, cx),
+                Err(_) => return self.failed(id, window, cx),
             }
-            #[cfg(target_os = "macos")]
-            Some(Frame::Surface(frame)) => {
-                let Some(surface) = self.surface.as_mut() else {
-                    return self.failed(id, window, cx);
-                };
-                surface.set(Some(frame));
-            }
-            None => {}
         }
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn surface_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.media.as_ref().map(Playback::id) else {
             return;
@@ -376,24 +343,8 @@ impl Desktop {
         self.failed(id, window, cx);
         // Never silently restart a file at a different position. The next
         // explicit open in this window will use software output.
-        self.surface = None;
+        self.video.disable_surface(window);
         self.message = Some("原生视频输出已中断，请重新打开文件以使用软件输出");
-    }
-
-    #[cfg(all(target_os = "macos", feature = "devtools"))]
-    pub(crate) fn has_frame(&self) -> bool {
-        self.frame.is_some() || self.surface.as_ref().and_then(|s| s.visible()).is_some()
-    }
-
-    fn replace_image(&mut self, frame: Option<Arc<RenderImage>>, window: &mut Window) {
-        #[cfg(target_os = "macos")]
-        if let Some(surface) = &mut self.surface {
-            surface.set(None);
-        }
-        if let Some(old) = std::mem::replace(&mut self.frame, frame) {
-            // GPUI evicts the atlas entry after the scenes stop referencing it.
-            let _ = window.drop_image(old);
-        }
     }
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {

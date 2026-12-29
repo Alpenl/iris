@@ -54,7 +54,6 @@ pub enum Error {
     Open,
     Decoder,
     Render,
-    #[cfg(target_os = "macos")]
     Surface,
     Busy,
     Closed,

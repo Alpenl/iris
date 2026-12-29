@@ -47,7 +47,6 @@ SCRIPT_INPUTS = {
     "scripts/check-project.py",
     "scripts/docs_baseline.py",
     "scripts/legacy_snapshot.py",
-    "scripts/probe_video.py",
     "scripts/fixtures/iris-legacy-release.json",
     "scripts/fixtures/iris-next-resources.json",
     "tests/probes/component/worker.rs",
@@ -118,6 +117,14 @@ def official_crates(source: bytes) -> tuple[str, ...]:
     raise ValueError("missing official source list")
 
 
+# These fixtures affect native programs, but never enter an official bundle.
+WINDOW_FIXTURES = frozenset({
+    "tests/probes/media/generate.py", "tests/probes/media/timeline.mkv",
+    "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
+    "tests/probes/plugin_ui/plugin.json",
+})
+
+
 def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
     if not paths:
         return full_rebuild("No changed files detected.")
@@ -132,7 +139,8 @@ def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
             script = script or path
         elif path.isprintable() and re.fullmatch(r"(?:docs/.*|[^/]+)\.md", path):
             continue
-        elif (path.startswith(("scripts/", ".agents/", ".github/", "docs/", "examples/plugins/"))
+        elif (path in WINDOW_FIXTURES
+              or path.startswith(("scripts/", ".agents/", ".github/", "docs/", "examples/plugins/"))
               or (path.startswith("apps/desktop/src/ui/") and path.endswith(".rs"))):
             other = other or path
         else:

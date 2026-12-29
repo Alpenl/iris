@@ -100,8 +100,17 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, f"iris-media.*{name}"):
                 checks.check_no_transitive_gpui(f"iris-media v1\n|-- helper v1\n|   `-- {name} v1", "iris-media")
 
+    def test_desktop_panel_probe_requires_devtools(self):
+        for key, value in (("required-features", []), ("required-features", ["other"]), ("kind", ["bin"])):
+            bad = deepcopy(self.packages)
+            probe = next(t for t in bad["iris"]["targets"] if t["name"] == "plugin_ui_probe")
+            probe[key] = value
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(AssertionError, "plugin_ui_probe"):
+                checks.check_workspace_edges(bad)
+
     def test_release_switches_cannot_move_to_another_module(self):
         for source in ('let key = "IRIS_CONTROL";', 'std::env::var_os(r#"IRIS_TEST_VAULT"#);',
+                       'std::env::var_os("IRIS_PROBE_OUTPUT");', 'let k = "IRIS_TEST_REQUIRE_SURFACE";',
                        'const OPTION: &str = "--probe-video";', "fn debug_command() {}", "mod debug_cmd;"):
             with self.subTest(source=source):
                 checks.check_control_gate("tools/dev/src/lib.rs", '#[cfg(feature = "devtools")]\n' + source)

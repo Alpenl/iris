@@ -1,7 +1,7 @@
 //! Explicit macOS development probe. The external driver supplies synthetic media
 //! and treats missing or repeated events, diagnostics and a stalled exit as failure.
 use crate::{
-    platform::{macos_input, macos_probe, macos_sample},
+    platform::{macos_input, macos_probe, macos_sample, simulate},
     ui::Desktop,
 };
 use futures::FutureExt;
@@ -16,14 +16,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub(crate) fn simulate(mode: &str) -> bool {
-    std::env::var_os("IRIS_PROBE_OUTPUT").as_deref() == Some(std::ffi::OsStr::new(mode))
-}
-
 fn record_output(view: &Desktop) {
     println!(
         "iris-probe: output {}",
-        if view.frame.is_some() {
+        if view.video.image().is_some() {
             "software"
         } else {
             "iosurface"
@@ -131,7 +127,7 @@ impl Probe {
                 "iris-probe: tick {} {phase:?} {} {} visible={} ax={}",
                 self.tick,
                 state.position.as_millis(),
-                view.has_frame(),
+                view.video.has_frame(),
                 window.is_visible(),
                 window.is_a11y_active()
             );
@@ -145,7 +141,7 @@ impl Probe {
         match self.stage {
             Stage::Red
                 if phase == Phase::Playing
-                    && view.has_frame()
+                    && view.video.has_frame()
                     && state.position >= Duration::from_millis(100) =>
             {
                 if let Some([r, g, b]) = self.color(window)? {
@@ -311,7 +307,7 @@ impl Probe {
                         .update(cx, |view, cx| view.surface_lost(window, cx));
                     let failed = self.root.read(cx);
                     if failed.player.phase() != Phase::Failed
-                        || failed.has_frame()
+                        || failed.video.has_frame()
                         || !failed.open_focus.is_focused(window)
                     {
                         return Err("lost surface did not retire playback and return focus");
@@ -321,14 +317,14 @@ impl Probe {
                 self.root
                     .update(cx, |view, cx| view.open(self.file.clone(), window, cx));
                 let next = self.root.read(cx);
-                if next.player.phase() != Phase::Opening || next.has_frame() {
+                if next.player.phase() != Phase::Opening || next.video.has_frame() {
                     return Err("new load retained a stale frame");
                 }
                 self.stage = Stage::Restarted;
             }
             Stage::Restarted
                 if phase == Phase::Playing
-                    && view.has_frame()
+                    && view.video.has_frame()
                     && state.position > Duration::from_millis(120) =>
             {
                 if state.volume != 37 || state.position >= Duration::from_secs(5) {

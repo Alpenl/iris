@@ -158,7 +158,7 @@ impl Trial {
 }
 
 fn rgb(view: &Desktop) -> Option<[u8; 3]> {
-    let image = view.frame.as_ref()?;
+    let image = view.video.image()?;
     let size = image.size(0);
     let width = usize::try_from(size.width.0).ok()?;
     let height = usize::try_from(size.height.0).ok()?;

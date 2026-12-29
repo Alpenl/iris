@@ -37,6 +37,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_legacy_snapshot.py",
     "scripts/test_component_probe.py",
     "scripts/test_video_probe.py",
+    "scripts/test_plugin_ui_probe.py",
     "scripts/test_webdav_probe.py",
     "scripts/test_fetch_media_sdk.py",
 }
@@ -871,6 +872,11 @@ def check_workspace_edges(pkgs: dict):
         _require(not illegal, f"{name} forbidden workspace dependencies: {sorted(illegal)}")
         required = {d["name"] for d in deps if not d.get("kind") and not d.get("target") and not d.get("optional")}
         _require(permitted <= required, f"{name} missing required production edges: {sorted(permitted - required)}")
+        if name == "iris":
+            probes = [t for t in pkg["targets"] if t["name"] == "plugin_ui_probe"]
+            _require(len(probes) == 1 and probes[0]["kind"] == ["example"]
+                     and "devtools" in probes[0].get("required-features", []),
+                     "plugin_ui_probe must be a devtools-only example")
         if name == "iris-core":
             _require(not deps, "iris-core must remain dependency-free")
         if name in {"iris-app", "iris-base", "iris-updater", "iris-media", "iris-mpv"}:
@@ -944,7 +950,8 @@ def check_default_devtools(pkgs: dict):
 
 # Protect the channel wherever a module moves, including future service adapters.
 CONTROL_SYMBOLS = re.compile(
-    r"\b(?:IRIS_CONTROL|IRIS_TEST_VAULT|control_channel|ControlPipe|handle_debug_control_line|"
+    r"\b(?:IRIS_CONTROL|IRIS_TEST_VAULT|IRIS_PROBE_OUTPUT|IRIS_TEST_REQUIRE_SURFACE|"
+    r"control_channel|ControlPipe|handle_debug_control_line|"
     r"debug_cmd|debug_(?:mpv_)?(?:property|command))\b|--probe-video\b"
 )
 
@@ -958,7 +965,10 @@ _DISABLED_CFG = re.compile(
 
 
 def check_control_gate(rel: str, src: str):
-    code = _strip_rust(src, blank_literals=True, keep=frozenset(("devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT", "--probe-video")))
+    code = _strip_rust(src, blank_literals=True, keep=frozenset((
+        "devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT", "--probe-video", "IRIS_PROBE_OUTPUT",
+        "IRIS_TEST_REQUIRE_SURFACE",
+    )))
     # A file-level inner cfg applies to the entire module.
     if code.lstrip().startswith("#!") and _DISABLED_CFG.match(code.lstrip().replace("#!", "#", 1)):
         return

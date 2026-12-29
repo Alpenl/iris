@@ -7,7 +7,14 @@ pub(crate) mod macos_probe;
 pub(crate) mod macos_sample;
 
 #[cfg(target_os = "macos")]
-pub(crate) mod macos_surface;
+mod macos_surface;
+mod video;
+pub(crate) use video::Video;
+
+#[cfg(feature = "devtools")]
+pub(crate) fn simulate(mode: &str) -> bool {
+    std::env::var_os("IRIS_PROBE_OUTPUT").as_deref() == Some(std::ffi::OsStr::new(mode))
+}
 
 use gpui::{Application, TitlebarOptions, WindowOptions, point, px, size};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
