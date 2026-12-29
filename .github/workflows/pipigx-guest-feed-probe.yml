@@ -18,7 +18,7 @@ jobs:
         with:
           name: pipigx-apk-inspection
           repository: ${{ github.repository }}
-          run-id: 52248963445
+          run-id: 52501021014
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract native library
         shell: bash
