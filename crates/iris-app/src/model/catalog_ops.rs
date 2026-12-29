@@ -54,9 +54,29 @@ impl<S: SessionPort> AppModel<S> {
             || self.plugins.has_pending_media_load()
     }
 
+    // A failed queue click still owns the selected occurrence (or its removal
+    // gap), but has no load in flight. A prior directory failure can instead
+    // sit underneath a new preparation, even one for the same URI.
+    fn failed_queue_photo_selected(&self) -> bool {
+        self.playback.pending_uri().is_none()
+            && self
+                .playback
+                .failed_photo_uri()
+                .is_some_and(|uri| self.catalog.preparing_manual_queue() == Some(uri))
+    }
+
+    fn prepare_local_selection(&mut self, uri: Option<&MediaUri>, manual: bool) {
+        // Replacing the occurrence also retires its failed preview. Cancelling
+        // the next request cannot restore a bare URI without that occurrence.
+        if self.failed_queue_photo_selected() {
+            self.playback.dismiss_failed_photo();
+        }
+        self.catalog.prepare_native_queue_item(uri, manual);
+    }
+
     /// Cancels any in-flight plugin `resolve` request, remote probe, or local prepare generation.
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
-        self.catalog.clear_native_preparation();
+        self.prepare_local_selection(None, false);
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
         self.playback
@@ -66,7 +86,7 @@ impl<S: SessionPort> AppModel<S> {
     /// Clearing local previews invalidates their decode without cancelling an
     /// unrelated HTTP probe or plugin resolve.
     pub fn clear_local_preview_load(&mut self) {
-        if self.playback.cancel_in_flight_load(false) {
+        if self.playback.cancel_in_flight_load(false) || self.failed_queue_photo_selected() {
             self.catalog.clear_native_preparation();
         }
         self.playback.dismiss_failed_photo();
@@ -241,15 +261,13 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn begin_local_open(&mut self, first: Option<PathBuf>) -> u64 {
         self.plugins.clear_active_stream_meta();
-        self.catalog
-            .prepare_native_queue_item(first.as_deref().map(MediaUri::from).as_ref(), false);
+        self.prepare_local_selection(first.as_deref().map(MediaUri::from).as_ref(), false);
         self.playback.begin_local_load(first)
     }
 
     pub fn begin_local_uri_open(&mut self, uri: MediaUri, intent: MediaOpenIntent) -> u64 {
         self.plugins.clear_active_stream_meta();
-        self.catalog
-            .prepare_native_queue_item(Some(&uri), intent == MediaOpenIntent::ManualQueue);
+        self.prepare_local_selection(Some(&uri), intent == MediaOpenIntent::ManualQueue);
         self.playback.begin_uri_load(Some(uri), intent)
     }
 
@@ -1111,7 +1129,6 @@ impl AppModel<Session> {
         batch: bool,
         now: Instant,
     ) -> MediaOpenCommit {
-        self.catalog.clear_native_preparation();
         let now_playing = self.playback.on_media_open_failed(now);
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
@@ -1142,6 +1159,9 @@ impl AppModel<Session> {
                     .to_owned(),
             },
         };
+        if !self.failed_queue_photo_selected() {
+            self.catalog.clear_native_preparation();
+        }
         self.rebuild_directory_rows();
         MediaOpenCommit::Failed {
             message,
