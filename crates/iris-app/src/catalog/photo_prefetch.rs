@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use iris_core::media_uri::MediaUri;
 
-use super::CatalogController;
+use super::{CatalogController, StepAction};
 
 /// Default decoded photo surface cache budget (`150 MiB`).
 pub const DEFAULT_PHOTO_CACHE_BYTES: u64 = 150 * 1024 * 1024;
@@ -34,7 +34,7 @@ pub struct CachedPhotoEntry {
     pub last_used_seq: u64,
 }
 
-/// Pure, allocation-bounded prefetch and LRU eviction plan for the active photo folder or archive.
+/// Pure, allocation-bounded prefetch and LRU eviction plan for the active photo selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhotoPrefetchPlan {
     pub generation: u64,
@@ -45,26 +45,7 @@ pub struct PhotoPrefetchPlan {
 /// Computes a bounded direction-aware 3-slot prefetch plan and LRU eviction list.
 pub fn compute_photo_prefetch_plan(
     generation: u64,
-    photo_uris: &[MediaUri],
-    filmstrip_index: usize,
-    direction: isize,
-    budget_bytes: u64,
-    cached: &[CachedPhotoEntry],
-) -> PhotoPrefetchPlan {
-    prefetch_plan(
-        generation,
-        |start| photo_uris.iter().skip(start),
-        filmstrip_index,
-        direction,
-        budget_bytes,
-        cached,
-    )
-}
-
-fn prefetch_plan<'a, I: ExactSizeIterator<Item = &'a MediaUri>>(
-    generation: u64,
-    photos_from: impl Fn(usize) -> I,
-    filmstrip_index: usize,
+    [current, next, prev]: [Option<&MediaUri>; 3],
     direction: isize,
     budget_bytes: u64,
     cached: &[CachedPhotoEntry],
@@ -77,12 +58,9 @@ fn prefetch_plan<'a, I: ExactSizeIterator<Item = &'a MediaUri>>(
         }
     }
 
-    let current = filmstrip_index.min(photos_from(0).len().saturating_sub(1));
-    let mut photos = photos_from(current.saturating_sub(1));
-    let prev = if current > 0 { photos.next() } else { None };
     let mut candidates = [
-        (photos.next(), PhotoPrefetchRole::Current),
-        (photos.next(), PhotoPrefetchRole::Next),
+        (current, PhotoPrefetchRole::Current),
+        (next, PhotoPrefetchRole::Next),
         (prev, PhotoPrefetchRole::Prev),
     ];
     if direction < 0 {
@@ -146,18 +124,32 @@ fn prefetch_plan<'a, I: ExactSizeIterator<Item = &'a MediaUri>>(
 }
 
 impl CatalogController {
-    /// Returns the direction-aware 3-slot prefetch and LRU eviction plan
-    /// fenced by [`Self::dir_generation`].
+    /// Protect the displayed frame even when filtering hides it. A failed
+    /// selection still anchors navigation, but must not itself be retried.
     pub fn photo_prefetch_plan(
         &self,
+        visible: Option<&MediaUri>,
+        selection: Option<&MediaUri>,
         direction: isize,
         budget_bytes: u64,
         cached: &[CachedPhotoEntry],
     ) -> PhotoPrefetchPlan {
-        prefetch_plan(
+        let neighbor = |delta| {
+            let uri = selection.filter(|u| u.is_local() || u.is_archive())?;
+            match self.photo_step_target(uri, delta)? {
+                StepAction::OpenMediaUri { uri, .. } if uri.is_local() || uri.is_archive() => {
+                    Some(uri)
+                }
+                _ => None,
+            }
+        };
+        compute_photo_prefetch_plan(
             self.dir_generation(),
-            |start| self.photos_from(start),
-            self.filmstrip_index(),
+            [
+                visible.or(selection),
+                neighbor(1).as_ref(),
+                neighbor(-1).as_ref(),
+            ],
             direction,
             budget_bytes,
             cached,
@@ -183,20 +175,30 @@ mod tests {
     fn prioritizes_current_next_prev_and_handles_edges() {
         assert_eq!(DEFAULT_PHOTO_CACHE_BYTES, 150 * 1024 * 1024);
 
-        let empty = compute_photo_prefetch_plan(7, &[], 0, 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        let empty = compute_photo_prefetch_plan(7, [None; 3], 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
         assert_eq!(empty.generation, 7);
         assert!(empty.targets.is_empty());
         assert!(empty.evict.is_empty());
 
-        let single =
-            compute_photo_prefetch_plan(8, &[p("a")], 99, 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        let single = compute_photo_prefetch_plan(
+            8,
+            [Some(&p("a")), None, None],
+            1,
+            DEFAULT_PHOTO_CACHE_BYTES,
+            &[],
+        );
         assert_eq!(single.targets.len(), 1);
         assert_eq!(single.targets[0].role, PhotoPrefetchRole::Current);
         assert_eq!(single.targets[0].uri, p("a"));
 
-        let folder = vec![p("0"), p("1"), p("2"), p("3")];
-        let at_start =
-            compute_photo_prefetch_plan(9, &folder, 0, 1, DEFAULT_PHOTO_CACHE_BYTES, &[]);
+        let folder = [p("0"), p("1"), p("2"), p("3")];
+        let at_start = compute_photo_prefetch_plan(
+            9,
+            [Some(&folder[0]), Some(&folder[1]), None],
+            1,
+            DEFAULT_PHOTO_CACHE_BYTES,
+            &[],
+        );
         assert_eq!(
             at_start
                 .targets
@@ -211,8 +213,7 @@ mod tests {
 
         let mid = compute_photo_prefetch_plan(
             10,
-            &folder,
-            2,
+            [2, 3, 1].map(|i| Some(&folder[i])),
             1,
             DEFAULT_PHOTO_CACHE_BYTES,
             &[CachedPhotoEntry {
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn reverse_changes_both_request_and_shedding_order() {
-        let paths = vec![p("a"), p("b"), p("c")];
+        let paths = [p("a"), p("b"), p("c")];
         let cached = paths
             .iter()
             .map(|uri| CachedPhotoEntry {
@@ -245,20 +246,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         for (direction, keep, shed) in [(1, 2, 0), (-1, 0, 2)] {
-            let plan = compute_photo_prefetch_plan(9, &paths, 1, direction, 8, &cached);
+            let plan = compute_photo_prefetch_plan(
+                9,
+                [1, 2, 0].map(|i| Some(&paths[i])),
+                direction,
+                8,
+                &cached,
+            );
             assert_eq!(plan.targets[0].uri, paths[1]);
             assert_eq!(plan.targets[1].uri, paths[keep]);
             assert_eq!(plan.evict, [paths[shed].clone()]);
             assert!(!plan.targets[2].already_cached);
         }
-        let none = compute_photo_prefetch_plan(10, &paths, 1, -1, 0, &cached);
+        let none =
+            compute_photo_prefetch_plan(10, [1, 2, 0].map(|i| Some(&paths[i])), -1, 0, &cached);
         assert_eq!(none.evict.len(), 3);
         assert!(none.targets.iter().all(|slot| !slot.already_cached));
     }
 
     #[test]
     fn evicts_non_window_entries_in_lru_order_and_protects_current() {
-        let folder = vec![p("0"), p("1"), p("2"), p("3"), p("4")];
+        let folder = [p("0"), p("1"), p("2"), p("3"), p("4")];
         let mb = 1024 * 1024;
         let cached = vec![
             CachedPhotoEntry {
@@ -285,8 +293,13 @@ mod tests {
         // Total = 220 MiB > 150 MiB budget; index=2 window is {2 (Current), 3 (Next), 1 (Prev)}.
         // Non-window cached entries are p("4") (seq=2) and p("0") (seq=10).
         // Evicting p("4") (60 MiB) -> 160 MiB; evicting p("0") (60 MiB) -> 100 MiB <= 150 MiB.
-        let plan =
-            compute_photo_prefetch_plan(42, &folder, 2, 1, DEFAULT_PHOTO_CACHE_BYTES, &cached);
+        let plan = compute_photo_prefetch_plan(
+            42,
+            [2, 3, 1].map(|i| Some(&folder[i])),
+            1,
+            DEFAULT_PHOTO_CACHE_BYTES,
+            &cached,
+        );
         assert_eq!(plan.evict, vec![p("4"), p("0")]);
         assert!(
             plan.targets
@@ -304,7 +317,13 @@ mod tests {
         );
 
         // Tight 80 MiB budget sheds Prev (`p("1")`) while keeping Current (`p("2")`).
-        let tight = compute_photo_prefetch_plan(43, &folder, 2, 1, 80 * mb, &cached);
+        let tight = compute_photo_prefetch_plan(
+            43,
+            [2, 3, 1].map(|i| Some(&folder[i])),
+            1,
+            80 * mb,
+            &cached,
+        );
         assert_eq!(tight.evict, vec![p("4"), p("0"), p("1")]);
         assert!(
             tight

@@ -141,9 +141,16 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     let filmstrip = app.prioritized_filmstrip_window();
     assert_eq!(filmstrip.len(), 4);
     assert!(filmstrip.iter().all(MediaUri::is_archive));
-    let plan = app
-        .catalog()
-        .photo_prefetch_plan(1, crate::catalog::DEFAULT_PHOTO_CACHE_BYTES, &[]);
+    let selection = app.playback().photo_selection_uri();
+    let plan = app.catalog().photo_prefetch_plan(
+        None,
+        selection.as_ref(),
+        1,
+        crate::catalog::DEFAULT_PHOTO_CACHE_BYTES,
+        &[],
+    );
+    assert_eq!(plan.targets[1].uri, page1_uri);
+    assert_eq!(plan.targets[2].uri, page10_uri);
     assert!(plan.targets.iter().all(|slot| slot.uri.is_archive()));
 
     // 5. Stepping to page_1.png via begin_local_uri_open + cached ArchiveDirectory works seamlessly.

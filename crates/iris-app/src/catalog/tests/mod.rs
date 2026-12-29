@@ -402,10 +402,18 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
             .prioritized_filmstrip_window(Some(0), false)
             .is_empty()
     );
-    let plan = rig.catalog.photo_prefetch_plan(1, 0, &[]);
-    assert_eq!(plan.targets.len(), 2);
+    let plan = rig
+        .catalog
+        .photo_prefetch_plan(Some(&a), Some(&a), 1, 0, &[]);
+    assert_eq!(plan.targets.len(), 3);
+    assert_eq!(plan.targets[2].uri, e);
     assert_eq!(plan.targets[0].uri, a);
     assert_eq!(plan.targets[1].uri, c);
+    // C failed to open. A remains visible, and the next key will go to E.
+    let failed = rig
+        .catalog
+        .photo_prefetch_plan(Some(&a), Some(&c), 1, 0, &[]);
+    assert!(failed.targets.iter().map(|s| &s.uri).eq([&a, &e]));
     assert!(rig.catalog.cache.visible().photo_uris.get().is_none());
     assert_eq!(rig.catalog.queue(), &queued);
     assert!(rig.catalog.queue_return_anchor().is_none());
@@ -420,6 +428,21 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
     rig.catalog.set_search_query("trip", Some(&a));
     assert_eq!(target(&rig.catalog, &a, -1), Some(e.clone()));
     assert_eq!(target(&rig.catalog, &c, 1), None);
+    // A search hid the current photo, so it must not be charged as evictable.
+    let entries = [(&e, 64), (&c, 121)].map(|(uri, bytes)| super::CachedPhotoEntry {
+        uri: uri.clone(),
+        bytes: bytes * 1024 * 1024,
+        last_used_seq: 0,
+    });
+    let hidden = rig.catalog.photo_prefetch_plan(
+        Some(&c),
+        Some(&c),
+        1,
+        super::DEFAULT_PHOTO_CACHE_BYTES,
+        &entries,
+    );
+    assert_eq!(hidden.targets[0].uri, c);
+    assert_eq!(hidden.evict, std::slice::from_ref(&e));
     rig.catalog.set_search_query("a_trip", Some(&a));
     assert_eq!(target(&rig.catalog, &a, 1), None);
 
@@ -437,6 +460,11 @@ fn photo_navigation_follows_filtered_order_and_leaves_queue_cut_ins_alone() {
     let before = rig.catalog.queue().clone();
     assert_eq!(target(&rig.catalog, &a, -1), Some(c.clone()));
     assert_eq!(target(&rig.catalog, &c, 1), Some(a.clone()));
+    let queued = rig
+        .catalog
+        .photo_prefetch_plan(Some(&a), Some(&a), -1, 0, &[]);
+    assert!(queued.targets.iter().map(|s| &s.uri).eq([&a, &c]));
+    assert_eq!(queued.targets[1].role, super::PhotoPrefetchRole::Prev);
     assert_eq!(rig.catalog.queue(), &before);
     rig.catalog.sync_queue_privacy(true);
     rig.catalog

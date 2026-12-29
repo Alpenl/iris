@@ -1064,6 +1064,8 @@ impl WindowShell {
 
     pub(super) fn trim_photo_cache(&mut self) -> Vec<MediaUri> {
         let plan = self.catalog().photo_prefetch_plan(
+            self.photos.current_frame().map(|f| &f.uri),
+            self.playback().photo_selection_uri().as_ref(),
             self.photos.direction,
             DEFAULT_PHOTO_CACHE_BYTES,
             &self.photos.cached_entries(),
@@ -1075,7 +1077,6 @@ impl WindowShell {
         self.photos.cache.evicted += (old_len - self.photos.cache.frames.len()) as u64;
         if self.settings().privacy_mode
             || !self.photos.is_reusable()
-            || self.app.selected_photo_index().is_none()
             || self
                 .photos
                 .current_frame()
@@ -1100,8 +1101,7 @@ impl WindowShell {
     }
 
     pub(super) fn prefetch_photos(&mut self, cx: &mut Context<Self>) {
-        let uris = self.trim_photo_cache();
-        if uris.is_empty() {
+        if self.trim_photo_cache().is_empty() {
             return;
         }
         let generation = self.playback().load_generation();
@@ -1112,32 +1112,43 @@ impl WindowShell {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
-            for uri in uris {
-                if !scope.live() {
+            let active = |window: &Self| {
+                scope.live()
+                    && generation == window.playback().load_generation()
+                    && directory == window.catalog().dir_generation()
+                    && !window.settings().privacy_mode
+            };
+            // Search, ratings and queue edits need not change the directory.
+            // Choose each neighbor after the delay and again after the first decode.
+            let mut previous = None;
+            for _ in 0..2 {
+                let Ok(Some(uri)) = this.update(cx, |window, _| {
+                    if !active(window) {
+                        return None;
+                    }
+                    window
+                        .trim_photo_cache()
+                        .into_iter()
+                        .find(|uri| Some(uri) != previous.as_ref())
+                }) else {
                     break;
-                }
+                };
+                previous = Some(uri.clone());
                 let worker = scope.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move { worker.decode_uri(uri, PREVIEW, None, None).await })
                     .await;
-                let Ok(true) = this.update(cx, |this, _| {
-                    if !scope.live()
-                        || generation != this.playback().load_generation()
-                        || directory != this.catalog().dir_generation()
-                        || this.settings().privacy_mode
-                    {
-                        this.photos.cache.discarded += 1;
-                        return false;
-                    }
-                    if let Some(frame) = result {
-                        this.photos.cache_prefetched(frame);
-                        this.trim_photo_cache();
-                    }
-                    true
-                }) else {
-                    break;
-                };
+                if let Some(frame) = result {
+                    let _ = this.update(cx, |window, _| {
+                        if active(window) && window.trim_photo_cache().contains(&frame.uri) {
+                            window.photos.cache_prefetched(frame);
+                            window.trim_photo_cache();
+                        } else {
+                            window.photos.cache.discarded += 1;
+                        }
+                    });
+                }
             }
         })
         .detach();
