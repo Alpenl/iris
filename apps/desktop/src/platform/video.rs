@@ -66,6 +66,20 @@ impl Video {
         self.image.clone()
     }
 
+    /// Count of active stage GPU textures or native video surfaces held by this window.
+    pub(crate) fn texture_count(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if self
+            .surface
+            .as_ref()
+            .and_then(|surface| surface.visible())
+            .is_some()
+        {
+            return usize::from(self.image.is_some()) + 1;
+        }
+        usize::from(self.image.is_some())
+    }
+
     pub(crate) fn present(
         &mut self,
         frame: Frame,

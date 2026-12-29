@@ -145,6 +145,23 @@ impl Inputs {
         self.navigation.source()
     }
 
+    pub(in crate::ui) fn recovery_source(
+        &self,
+        session: u64,
+        profile: ProfileId,
+    ) -> Option<&SourceBrowser> {
+        self.navigation.recovery_source(session, profile)
+    }
+
+    pub(in crate::ui) fn source_path(
+        &self,
+        session: u64,
+        profile: ProfileId,
+        source_row: usize,
+    ) -> Option<&std::path::Path> {
+        self.navigation.source_path(session, profile, source_row)
+    }
+
     /// Vertical space occupied while presenting content. A failed single
     /// item can also offer a retry when no photo is mounted.
     pub(in crate::ui) fn bar_height(&self) -> f32 {

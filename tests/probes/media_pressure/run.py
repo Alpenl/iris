@@ -83,6 +83,25 @@ def helper():
     active = section(base, "public static bool Active(", "public static bool PostKey(")
     probes = r"""
 [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+[StructLayout(LayoutKind.Sequential)] struct AnimInfo { public uint Size; public int MinAnimate; }
+[DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint a, uint p, ref int v, uint f);
+[DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint a, uint p, ref AnimInfo v, uint f);
+public static string Animations() {
+    int c = 0; bool okC = SystemParametersInfoW(0x1042, 0, ref c, 0);
+    AnimInfo a = new AnimInfo { Size = 8 }; bool okA = SystemParametersInfoW(0x0048, 8, ref a, 0);
+    return (okC ? (c != 0 ? "1" : "0") : "na") + " " + (okA ? (a.MinAnimate != 0 ? "1" : "0") : "na");
+}
+public static string ProjectCenter(IntPtr live, int pid, double pL, double pT, double pW, double pH) {
+    Rect outer;
+    if (pW <= 0 || pH <= 0 || !Ready(live, pid) || !GetWindowRect(live, out outer)) return "unknown";
+    int cx = outer.Left + (int)((outer.Right - outer.Left) * 0.5);
+    int cy = outer.Top + (int)((outer.Bottom - outer.Top) * 0.5);
+    if (cx < pL || cx >= pL + pW || cy < pT || cy >= pT + pH) return "outside";
+    double dx = Math.Abs(cx - (pL + pW * 0.5));
+    if (dx <= 68.0) return "inner";
+    if (dx < 76.0) return "edge";
+    return "outer";
+}
 public static bool Gone(IntPtr hwnd) {
     int owner;
     return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out owner) == 0;
@@ -99,10 +118,11 @@ private static string Contrast = "other";
     Unknown = (r == 0 && g == 0 && b == 0) ? "black"
         : (r <= 24 && g <= 24 && b <= 24) ? "dark"
         : (r > 55 && g <= 55 && b > 55) ? "mix"
+        : (r > 55 && g > 55 && b <= 55) ? "rg"
+        : (g > 55 && b > 55 && r <= 55) ? "gb"
         : (Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b)) <= 12) ? "gray"
         : "other";
-    Contrast = (r > 55 && g > 55 && b <= 55) ? "rg"
-        : (g > 55 && b > 55 && r <= 55) ? "gb" : Unknown;
+    Contrast = Unknown;
 """ + unknown) + r"""
 // Diagnostic only. The center has already failed. Visit three distinct
 // nearby positions once each. Only return coarse classes and time offsets.
@@ -157,6 +177,12 @@ PRESSURE = r"""
     # workspace.ERRORS accepts a fixed, redacted phase prefix. A generic
     # point failure alone loses the call site when the helper is unwound.
     $script:editPhase = 'r' + $round
+    [Console]::WriteLine(('anim {0} {1} {2}' -f $player.Id, $live.ToInt64(), [IrisForward.Frame]::Animations()))
+
+    function Write-Trace($ev, $detail) {
+        [Console]::WriteLine(('trace {0} {1} {2} {3} {4} {5}' -f
+            $player.Id, $live.ToInt64(), $round, $ev, $watch.ElapsedMilliseconds, $detail))
+    }
 
     function Read-Playback {
         $sample = Read-Frame $live
@@ -306,21 +332,32 @@ PRESSURE = r"""
         $frames = @(Get-Frames)
         if ($frames.Count -ne 2 -or $peer -notin $frames -or $live -notin $frames) { throw 'wrong owner' }
         Assert-Photo $image
+        $rect100 = $image.Current.BoundingRectangle
+        $proj = [IrisForward.Frame]::ProjectCenter($live, $player.Id, $rect100.Left, $rect100.Top, $rect100.Width, $rect100.Height)
         $pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+        Write-Trace 'close_start' $proj
         Assert-Photo $image
         $pattern.Close()
+        Write-Trace 'close_end' '-'
         $null = Wait-Iris 'peer-release' {
             $frames = @(Get-Frames)
             $frames.Count -eq 1 -and $live -in $frames -and [IrisForward.Frame]::Gone($peer)
         }
+        Write-Trace 'first_gone' '-'
         $step++
     }
 
     $videoPhase = if ($round -eq 0) { 'base' } else { 'recover' }
     $script:editPhase = 'r' + $round + '-' + $videoPhase
+    $readyLogged = 0
     $readyColor = Wait-Iris 'visible-video' {
         if ([IrisForward.Frame]::Active($live, $player.Id)) {
             $observedReady = Read-Point $live 0.5 0.5 ($videoPhase + '-ready')
+            if ($readyLogged -lt 64) {
+                $rc = if ($observedReady -ceq '?') { [IrisForward.Frame]::Unknown } else { $observedReady }
+                Write-Trace 'ready' $rc
+                $readyLogged++
+            }
             # A closed photo can still be composited over the live HWND.
             # At 100% its stripe may itself be red or blue. Require the two
             # flanks and the center to agree on a solid video frame.
@@ -334,6 +371,7 @@ PRESSURE = r"""
         }
     }
     Write-Sample $step 0 '-' 0
+    if ($round -gt 0) { Write-Trace 'step17' $readyColor }
     $sourcePhase = $videoPhase
     foreach ($pass in 1..$idleCount) {
         $videoPhase = $sourcePhase + '-i' + $pass
@@ -346,10 +384,15 @@ PRESSURE = r"""
         do {
             $point = Read-Point $live 0.5 0.5 ($videoPhase + '-s' + $index)
             $tick = $idle.ElapsedMilliseconds
+            if ($index -eq 0) {
+                $sc = if ($point -ceq '?') { [IrisForward.Frame]::Unknown } else { $point }
+                Write-Trace ('s0-i' + $pass) $sc
+            }
             if ($point -cnotin 'R','B') {
                 # This exact point already failed. Never resample it, wait for
                 # another color or turn a moving clock into a passing frame.
                 $kind = if ($point -ceq 'G') { 'green' } else { [IrisForward.Frame]::Unknown }
+                Write-Trace 'fail' $kind
                 $gap = if ($index -eq 0) { 'na' } else { $tick - $lastTick }
                 $after = 'na'
                 try {
@@ -392,6 +435,81 @@ RESOURCES = ("threads", "handles", "working_set_bytes", "private_bytes")
 ROW = re.compile(r"([1-9]\d{0,9}) ([1-9]\d{0,18}) (\d{1,19}) ([0-8]) (\d{1,2}) (\d{1,6}) "
                  r"(\d{1,3}\.\d{3}/(?:90|180)\.000) (\d{1,3}) ([-RGB]{1,8}) (\d{1,5})"
                  + r" ([1-9]\d{0,18})" * 4, re.ASCII)
+ANIM_ROW = re.compile(r"anim ([1-9]\d{0,9}) ([1-9]\d{0,18}) (0|1|na) (0|1|na)", re.ASCII)
+TRACE_ROW = re.compile(
+    r"trace ([1-9]\d{0,9}) ([1-9]\d{0,18}) ([0-8]) "
+    r"(close_start|close_end|first_gone|ready|step17|s0-i[1-3]|fail) (\d{1,6}) "
+    r"(inner|outer|edge|outside|unknown|-|R|G|B|M|green|black|dark|mix|rg|gb|gray|other)",
+    re.ASCII,
+)
+STATS_ROW = re.compile(
+    r"stats ([1-9]\d{0,9}) ([1-9]\d{0,18}) (\d{1,12}) (-|\d{1,12}) (-|\d{1,12}) "
+    r"(active|inactive|none) (\d{1,6}) (\d{1,6}) (\d{1,6}) (\d{1,6}) (\d{1,6})",
+    re.ASCII,
+)
+_PROJ_CLASSES = frozenset(("inner", "outer", "edge", "outside", "unknown"))
+_COLOR_CLASSES = frozenset(("R", "G", "B", "M", "black", "dark", "mix", "rg", "gb", "gray", "other"))
+_FAIL_CLASSES = frozenset(("green", "black", "dark", "mix", "rg", "gb", "gray", "other"))
+
+
+def _anim_flag(token):
+    return None if token == "na" else (token == "1")
+
+
+def _parse_diagnostic_lines(lines, pid, live, number):
+    """Separate validated anim/trace lines from sample rows without passing raw text."""
+    rows, trace = [], []
+    animations = None
+    last_ms = -1
+    ready_count = 0
+    projected = None
+    for line in lines:
+        if m := ANIM_ROW.fullmatch(line):
+            owner, primary, client_anim, min_anim = m.groups()
+            if (int(owner), int(primary)) != (pid, live) or animations is not None:
+                raise RuntimeError("malformed animation state")
+            animations = {
+                "client_area_animation": _anim_flag(client_anim),
+                "min_animate": _anim_flag(min_anim),
+            }
+            continue
+        if m := TRACE_ROW.fullmatch(line):
+            owner, primary, epoch, event, ms_str, detail = m.groups()
+            ms = int(ms_str)
+            if (int(owner), int(primary), int(epoch)) != (pid, live, number) or ms < last_ms:
+                raise RuntimeError("malformed pressure trace")
+            if event == "close_start":
+                if detail not in _PROJ_CLASSES or projected is not None:
+                    raise RuntimeError("invalid close projection")
+                projected = detail
+            elif event in ("close_end", "first_gone"):
+                if detail != "-":
+                    raise RuntimeError("invalid close trace")
+            elif event == "ready":
+                if detail not in _COLOR_CLASSES or ready_count >= 64:
+                    raise RuntimeError("invalid ready trace")
+                ready_count += 1
+            elif event == "step17":
+                if detail not in ("R", "B"):
+                    raise RuntimeError("invalid step17 trace")
+            elif event.startswith("s0-i"):
+                if detail not in _COLOR_CLASSES:
+                    raise RuntimeError("invalid s0 trace")
+            elif event == "fail":
+                if detail not in _FAIL_CLASSES:
+                    raise RuntimeError("invalid fail trace")
+            last_ms = ms
+            trace.append({"event": event, "ms": ms, "detail": detail})
+            continue
+        rows.append(line)
+    diag = {}
+    if animations is not None:
+        diag["windows_animations"] = animations
+    if projected is not None:
+        diag["projected_center"] = projected
+    if trace:
+        diag["trace"] = trace
+    return rows, diag
 
 
 def phase(number, step, rest):
@@ -405,11 +523,14 @@ def timing(elapsed, delta):
     return f"elapsed_ms={elapsed} clock_delta_ms={round(1000 * delta)}"
 
 
-def validate(pid, live, number, previous, output, count=3, samples=None):
+def validate(pid, live, number, previous, output, count=3, samples=None, diagnostics=None):
     total = duration(count)
     idle_count = 1 if count == 3 else 3
     scales = [100] + [119, 141, 168, 200, 168, 141, 119, 100] * 2 if number else []
-    lines = output.splitlines()
+    raw_lines = output.splitlines()
+    lines, diag = _parse_diagnostic_lines(raw_lines, pid, live, number)
+    if diagnostics is not None:
+        diagnostics.update(diag)
     rest = len(scales)
     if number not in range(count + 1):
         raise RuntimeError("invalid pressure round")
@@ -473,6 +594,10 @@ def validate(pid, live, number, previous, output, count=3, samples=None):
         raise RuntimeError("incomplete pressure observations")
     result = dict(sample_ms=timestamps, clock_s=clocks, recovery_colors=recovery[0],
                   before_idle=observations[rest], idle=observations[rest + 1])
+    if "projected_center" in diag:
+        result["projected_center"] = diag["projected_center"]
+    if "trace" in diag:
+        result["trace"] = diag["trace"]
     if idle_count > 1:
         result["idle_samples"] = [
             dict(observations[i], elapsed_ms=timestamps[i] - timestamps[rest], clock_s=clocks[i],
@@ -517,15 +642,269 @@ def pressure_command(command, root, env, timeout):
     return result.stdout
 
 
+def stats_helper():
+    """Read and redact real media-statistics UIA telemetry without global input."""
+    section = workspace.section
+    base = profile.base.UIA
+    prefix = section(forward.UIA, end="\n    if ($close -ne [IntPtr]::Zero) {")
+    wait = section(base, "\n    function Wait-Iris(", "\n    $handle = Wait-Iris 'window'")
+    return prefix + wait + STATS_SCRIPT + workspace.ERRORS
+
+
+STATS_SCRIPT = r"""
+    $live = [IntPtr]::new([long]$env:IRIS_UIA_LIVE)
+    $stage = 'stats-owner'
+    if (![IrisForward.Frame]::Ready($live, $player.Id)) { throw 'wrong owner' }
+    $owner = $element::FromHandle($live)
+
+    function Toggle-StatsHud($expectOpen) {
+        $script:stage = if ($expectOpen) { 'stats-open' } else { 'stats-close' }
+        $btn = Wait-Iris 'open-palette' { Get-Node $live $owner 'open-palette' }
+        Assert-Owner $live $btn
+        $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $row = Wait-Iris 'palette-toggle_stats_hud' { Get-Node $live $owner 'palette-toggle_stats_hud' }
+        Assert-Owner $live $row
+        $row.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        if ($expectOpen) {
+            return Wait-Iris 'media-statistics' { Get-Node $live $owner 'media-statistics' }
+        }
+        $null = Wait-Iris 'media-statistics-closed' { !(Get-Node $live $owner 'media-statistics') }
+    }
+
+    $node = Toggle-StatsHud $true
+    Assert-Owner $live $node
+    $val = $node.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    Toggle-StatsHud $false
+    $received = $null; $vo = '-'; $dec = '-'; $audio = 'none'
+    $qa = $null; $qp = $null; $tt = $null; $ts = $null; $tk = $null
+    foreach ($line in ($val -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -cmatch '^(?:窗口接收 ([0-9]+) 帧|Window received ([0-9]+) frames)$') {
+            $received = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        } elseif ($t -cmatch '^(?:丢帧 VO ([0-9]+|-) / 解码 ([0-9]+|-)|Dropped VO ([0-9]+|-) / decoder ([0-9]+|-))$') {
+            $vo = if ($Matches[1]) { $Matches[1] } else { $Matches[3] }
+            $dec = if ($Matches[2]) { $Matches[2] } else { $Matches[4] }
+        } elseif ($t -cmatch '^(?:音频输出 (活跃|未激活|无音轨)|Audio output (active|inactive|none))$') {
+            $raw = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+            $audio = switch ($raw) { '活跃' { 'active' } '未激活' { 'inactive' } '无音轨' { 'none' } default { $raw } }
+        } elseif ($t -cmatch '^(?:预览队列 活跃 ([0-9]+) / 待处理 ([0-9]+)|Preview queue active ([0-9]+) / pending ([0-9]+))$') {
+            $qa = if ($Matches[1]) { $Matches[1] } else { $Matches[3] }
+            $qp = if ($Matches[2]) { $Matches[2] } else { $Matches[4] }
+        } elseif ($t -cmatch '^(?:活动纹理 ([0-9]+)（画面 ([0-9]+) / 缩略图 ([0-9]+)）|Active textures ([0-9]+) \(stage ([0-9]+) / tiles ([0-9]+)\))$') {
+            $tt = if ($Matches[1]) { $Matches[1] } else { $Matches[4] }
+            $ts = if ($Matches[2]) { $Matches[2] } else { $Matches[5] }
+            $tk = if ($Matches[3]) { $Matches[3] } else { $Matches[6] }
+        }
+    }
+    if ($null -eq $received -or $null -eq $qa -or $null -eq $tt) { throw 'incomplete media statistics' }
+    [Console]::WriteLine(('stats {0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10}' -f
+        $player.Id, $live.ToInt64(), $received, $vo, $dec, $audio, $qa, $qp, $tt, $ts, $tk))
+"""
+
+
+def stats_command(command, root, env, timeout):
+    return profile._command(command, root, env, timeout)
+
+
+def parse_stats_line(pid, live, output):
+    lines = [line for line in output.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise RuntimeError("malformed media statistics output")
+    m = STATS_ROW.fullmatch(lines[0])
+    if not m:
+        raise RuntimeError("malformed media statistics row")
+    owner, primary, received, vo, dec, audio, qa, qp, tt, ts, tk = m.groups()
+    if (int(owner), int(primary)) != (pid, live):
+        raise RuntimeError("wrong media statistics owner")
+    total, stage, tiles = int(tt), int(ts), int(tk)
+    if total != stage + tiles:
+        raise RuntimeError("inconsistent texture counts")
+    return {
+        "received_frames": int(received),
+        "dropped_frames": {
+            "vo": None if vo == "-" else int(vo),
+            "decoder": None if dec == "-" else int(dec),
+        },
+        "audio_output": audio,
+        "worker_backlog": {"active": int(qa), "pending": int(qp)},
+        "textures": {"total": total, "stage": stage, "tiles": tiles},
+    }
+
+
+def diagnose_helper():
+    """Isolated diagnostic probe separating video-only R<->B transitions from photo-close in stable Blue."""
+    full = helper()
+    split_at = full.index("\n    $live = [IntPtr]::new([long]$env:IRIS_UIA_LIVE)")
+    return full[:split_at] + DIAGNOSE_SCRIPT + workspace.ERRORS
+
+
+DIAGNOSE_SCRIPT = r"""
+    $live = [IntPtr]::new([long]$env:IRIS_UIA_LIVE)
+    $mode = $env:IRIS_UIA_DIAG_MODE
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $stage = 'diag-owner'
+    if ($mode -cnotin 'video-only','photo-blue' -or ![IrisForward.Frame]::Ready($live, $player.Id)) {
+        throw 'wrong owner'
+    }
+    [Console]::WriteLine(('anim {0} {1} {2}' -f $player.Id, $live.ToInt64(), [IrisForward.Frame]::Animations()))
+
+    function Read-DiagPoint($frame, $x, $y) {
+        if ($player.HasExited -or ![IrisForward.Frame]::Active($frame, $player.Id)) { throw 'foreground changed' }
+        $v = [IrisForward.Frame]::PictureColor($frame, $player.Id, $x, $y)
+        if ($v -cnotin 'R','G','B','?') { throw ('point-' + $v) }
+        if ($v -ceq '?') { return [IrisForward.Frame]::Unknown }
+        return $v
+    }
+
+    if ($mode -ceq 'video-only') {
+        $owner = $element::FromHandle($live)
+        $btn = Get-Node $live $owner 'transport'
+        Assert-Owner $live $btn
+        $btn.SetFocus()
+        $null = Wait-Iris 'diag-focus' { $btn.Current.HasKeyboardFocus -and [IrisForward.Frame]::Active($live, $player.Id) }
+        $end = $watch.ElapsedMilliseconds + 4500
+        while ($watch.ElapsedMilliseconds -lt $end) {
+            $s = Read-Frame $live
+            $c = Read-DiagPoint $live 0.5 0.5
+            [Console]::WriteLine(([string]::Format([cultureinfo]::InvariantCulture,
+                'dv {0} {1} {2} {3:F3} {4}', $player.Id, $live.ToInt64(), $watch.ElapsedMilliseconds, $s.Value, $c)))
+            Start-Sleep -Milliseconds 25
+        }
+    } else {
+        $peer = Wait-Iris 'diag-peer' {
+            $frames = @(Get-Frames)
+            if ($frames.Count -eq 2 -and $live -in $frames) { $frames | Where-Object { $_ -ne $live } }
+        }
+        $window = $element::FromHandle($peer)
+        $image = Wait-Iris 'diag-image' {
+            $p = Get-Node $peer $window 'photo-image'
+            if ($p -and $p.Current.Name -ceq '图片，4096 × 3072 像素') { return $p }
+        }
+        $actual = Get-Node $peer $window 'photo-actual'
+        Assert-Owner $peer $actual
+        $actual.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        $null = Wait-Iris 'diag-actual' {
+            $s = Get-Node $peer $window 'photo-scale'
+            $s -and $s.Current.Name -ceq '缩放比例 100%'
+        }
+        $rect = $image.Current.BoundingRectangle
+        $proj = [IrisForward.Frame]::ProjectCenter($live, $player.Id, $rect.Left, $rect.Top, $rect.Width, $rect.Height)
+        # Wait for +0.25s inside a stable Blue odd-second interval (floor(t) % 2 == 1).
+        $closeClock = Wait-Iris 'diag-blue-slot' {
+            $s = Read-Frame $live
+            $sec = [int][math]::Floor($s.Value)
+            $frac = $s.Value - $sec
+            if (($sec % 2) -eq 1 -and $frac -ge 0.20 -and $frac -le 0.30) { return $s.Value }
+        }
+        $pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+        $t0 = $watch.ElapsedMilliseconds
+        $pattern.Close()
+        $t1 = $watch.ElapsedMilliseconds
+        $null = Wait-Iris 'diag-gone' { [IrisForward.Frame]::Gone($peer) -and [IrisForward.Frame]::Active($live, $player.Id) }
+        $t2 = $watch.ElapsedMilliseconds
+        [Console]::WriteLine(([string]::Format([cultureinfo]::InvariantCulture,
+            'dp_meta {0} {1} {2} {3:F3} {4} {5} {6}',
+            $player.Id, $live.ToInt64(), $proj, $closeClock, $t0, $t1, $t2)))
+        $until = $watch.ElapsedMilliseconds + 500
+        while ($watch.ElapsedMilliseconds -lt $until) {
+            $c = Read-DiagPoint $live 0.5 0.5
+            [Console]::WriteLine(('dp {0} {1} {2} {3}' -f $player.Id, $live.ToInt64(), $watch.ElapsedMilliseconds, $c))
+            Start-Sleep -Milliseconds 20
+        }
+    }
+"""
+
+_DIAG_V = re.compile(
+    r"dv ([1-9]\d{0,9}) ([1-9]\d{0,18}) (\d{1,6}) (\d{1,3}\.\d{3}) "
+    r"(R|G|B|M|black|dark|mix|rg|gb|gray|other)",
+    re.ASCII,
+)
+_DIAG_P_META = re.compile(
+    r"dp_meta ([1-9]\d{0,9}) ([1-9]\d{0,18}) (inner|outer|edge|outside|unknown) "
+    r"(\d{1,3}\.\d{3}) (\d{1,6}) (\d{1,6}) (\d{1,6})",
+    re.ASCII,
+)
+_DIAG_P = re.compile(
+    r"dp ([1-9]\d{0,9}) ([1-9]\d{0,18}) (\d{1,6}) "
+    r"(R|G|B|M|black|dark|mix|rg|gb|gray|other)",
+    re.ASCII,
+)
+
+
+def parse_diagnose_video(pid, live, output):
+    animations = None
+    samples = []
+    for line in output.splitlines():
+        if m := ANIM_ROW.fullmatch(line):
+            if (int(m[1]), int(m[2])) != (pid, live) or animations is not None:
+                raise RuntimeError("malformed diagnose animation state")
+            animations = {"client_area_animation": _anim_flag(m[3]), "min_animate": _anim_flag(m[4])}
+            continue
+        m = _DIAG_V.fullmatch(line)
+        if not m or (int(m[1]), int(m[2])) != (pid, live):
+            raise RuntimeError("malformed video-only diagnose sample")
+        samples.append({"ms": int(m[3]), "clock_s": float(m[4]), "class": m[5]})
+    if not samples:
+        raise RuntimeError("empty video-only diagnose output")
+    non_rb = [s for s in samples if s["class"] not in ("R", "B")]
+    return animations, {
+        "sample_count": len(samples),
+        "classes": sorted({s["class"] for s in samples}),
+        "non_rb_count": len(non_rb),
+        "non_rb_samples": non_rb[:32],
+    }
+
+
+def parse_diagnose_photo(pid, live, photo_name, output):
+    animations = None
+    meta = None
+    samples = []
+    for line in output.splitlines():
+        if m := ANIM_ROW.fullmatch(line):
+            if (int(m[1]), int(m[2])) != (pid, live) or animations is not None:
+                raise RuntimeError("malformed diagnose animation state")
+            animations = {"client_area_animation": _anim_flag(m[3]), "min_animate": _anim_flag(m[4])}
+            continue
+        if m := _DIAG_P_META.fullmatch(line):
+            if (int(m[1]), int(m[2])) != (pid, live) or meta is not None:
+                raise RuntimeError("malformed photo diagnose meta")
+            meta = {
+                "photo": photo_name,
+                "projected_center": m[3],
+                "close_clock_s": float(m[4]),
+                "close_start_ms": int(m[5]),
+                "close_end_ms": int(m[6]),
+                "first_gone_ms": int(m[7]),
+            }
+            continue
+        m = _DIAG_P.fullmatch(line)
+        if not m or (int(m[1]), int(m[2])) != (pid, live):
+            raise RuntimeError("malformed photo diagnose sample")
+        samples.append({"ms": int(m[3]), "class": m[4]})
+    if meta is None or not samples:
+        raise RuntimeError("incomplete photo diagnose output")
+    non_blue = [s for s in samples if s["class"] != "B"]
+    meta["sample_count"] = len(samples)
+    meta["classes"] = sorted({s["class"] for s in samples})
+    meta["non_blue_count"] = len(non_blue)
+    meta["non_blue_samples"] = non_blue[:32]
+    return animations, meta
+
+
 def failure_points(error, pid, live, number, samples):
     """Bind the optional diagnostic to this process, failed interval and last verified clock."""
     match = re.fullmatch(
-        rf"UIA r{number}-recover-i([1-3])-s([0-9]{{1,2}})-(green|black|dark|mix|gray|other)"
+        rf"UIA r{number}-recover-i([1-3])-s([0-9]{{1,2}})-(green|black|dark|mix|rg|gb|gray|other)"
         r"-t[0-9]+-g(?:na|[0-9]+)-v([0-9]+)-[0-9]+-failed line [0-9]+ RuntimeException",
         str(error), re.ASCII,
     )
-    lines = error.raw.splitlines()
-    if not number or not match or len(lines) != len(samples) + 1:
+    if not number or not match:
+        return
+    try:
+        lines, _ = _parse_diagnostic_lines(error.raw.splitlines(), pid, live, number)
+    except RuntimeError:
+        return
+    if len(lines) != len(samples) + 1:
         return
     interval, index, failed, clock = match.groups()
     if len(samples) != 17 + int(interval) or abs(round(samples[-1]["clock_s"] * 1000) - int(clock)) > 1:
@@ -579,6 +958,16 @@ class Trial(forward.Trial):
                     raise RuntimeError("long video stalled")
         return hwnd, clock
 
+    def read_stats(self, player, live):
+        if player.poll() is not None:
+            raise RuntimeError("pressure owner exited before telemetry read")
+        shell = Path(self.env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        env = dict(self.env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_LIVE=str(live),
+                   IRIS_UIA_COUNT="1", IRIS_UIA_CLOSE="0")
+        raw = stats_command([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta",
+                             "-Command", stats_helper()], self.root, env, 20)
+        return parse_stats_line(player.pid, live, raw)
+
     def pressure(self, player, live, number, previous, count, forward_ms=None):
         if player.poll() is not None:
             raise RuntimeError("pressure owner exited early")
@@ -587,6 +976,7 @@ class Trial(forward.Trial):
                    IRIS_UIA_COUNT="2" if number else "1", IRIS_UIA_CLOSE="0", IRIS_UIA_ROUND=str(number),
                    IRIS_UIA_ROUNDS=str(count))
         samples = []
+        diagnostics = {}
         self.history["partial_round"] = dict(number=number, samples=samples)
         if forward_ms is not None:
             self.history["partial_round"]["forward_ms"] = forward_ms
@@ -595,18 +985,71 @@ class Trial(forward.Trial):
                                     "-Command", helper()], self.root, env, 30)
         except PressureFailed as exc:
             try:
-                validate(player.pid, live, number, previous, exc.raw, count, samples)
+                validate(player.pid, live, number, previous, exc.raw, count, samples, diagnostics)
             except RuntimeError:
                 pass  # The original watchdog failure always remains fatal.
+            if "windows_animations" in diagnostics:
+                self.history["windows_animations"] = diagnostics["windows_animations"]
+            if "projected_center" in diagnostics:
+                self.history["partial_round"]["projected_center"] = diagnostics["projected_center"]
+            if "trace" in diagnostics:
+                self.history["partial_round"]["trace"] = diagnostics["trace"]
             points = failure_points(exc, player.pid, live, number, samples)
             if points is not None:
                 self.history["partial_round"]["failure_points"] = points
             raise
-        report = validate(player.pid, live, number, previous, raw, count, samples)
+        report = validate(player.pid, live, number, previous, raw, count, samples, diagnostics)
+        if "windows_animations" in diagnostics:
+            self.history["windows_animations"] = diagnostics["windows_animations"]
         if player.poll() is not None:
             raise RuntimeError("pressure owner exited during observation")
         del self.history["partial_round"]
         return report
+
+    def diagnose_transition(self):
+        self.history = {}
+        restart = forward.restart
+        if b"usage: iris " not in self.run("--probe-video", rejected=True):
+            raise RuntimeError("an ordinary build without devtools is required")
+        video, images = make_inputs(self.root, 3)
+        parent = self.root / "profile"
+        parent.mkdir()
+        selector = ("--profile-dir", parent)
+        if self.run(*selector, "--init-profile") != b"iris-next: profile initialized\n":
+            raise RuntimeError("profile initialization not confirmed")
+        shell = Path(self.env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = diagnose_helper()
+        animations = None
+        photo_results = []
+        with self.window(*selector, "--", video) as player:
+            live, previous = self.video(player, 90)
+            env_base = dict(self.env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_LIVE=str(live),
+                            IRIS_UIA_COUNT="1", IRIS_UIA_CLOSE="0")
+            raw_v = pressure_command([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta",
+                                      "-Command", script], self.root,
+                                     dict(env_base, IRIS_UIA_DIAG_MODE="video-only"), 25)
+            animations, video_only = parse_diagnose_video(player.pid, live, raw_v)
+            for path in images:
+                if self.run(*selector, "--", path):
+                    raise RuntimeError("unexpected forwarding response")
+                raw_p = pressure_command([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta",
+                                          "-Command", script], self.root,
+                                         dict(env_base, IRIS_UIA_COUNT="2", IRIS_UIA_DIAG_MODE="photo-blue"), 25)
+                p_anim, meta = parse_diagnose_photo(player.pid, live, path.name, raw_p)
+                if animations is None:
+                    animations = p_anim
+                photo_results.append(meta)
+            survivor = self.video(player, 90, {90: (live, previous)})
+            self.close(player, {90: survivor}, 90)
+        if self.run(*selector, "--verify-profile") != b"iris-next: profile verified\n":
+            raise RuntimeError("profile lease was not released")
+        return {
+            "schema": "iris.media-pressure-diagnose/1",
+            "windows_animations": animations,
+            "video_only_transitions": video_only,
+            "photo_close_in_blue": photo_results,
+            "profile_released": True,
+        }
 
     def exercise(self, count=3, history=None):
         total = duration(count)
@@ -627,10 +1070,13 @@ class Trial(forward.Trial):
         rounds = []
         inputs = [media[p.relative_to(video.parent)][-1].hex() for p in (video, *images)]
         self.history.update(rounds=rounds, requested_rounds=count, input_sha256=inputs)
+        telemetry = {}
         with self.window(*selector, "--", video) as player:
             live, previous = self.video(player, total)
             baseline = self.pressure(player, live, 0, previous, count)
             self.history["baseline"] = baseline
+            telemetry["baseline"] = self.read_stats(player, live)
+            self.history["telemetry"] = telemetry
             previous = baseline["clock_s"][-1]
             for number in range(1, count + 1):
                 path = images[(number - 1) % 3]
@@ -641,6 +1087,7 @@ class Trial(forward.Trial):
                 report = self.pressure(player, live, number, previous, count, forwarded)
                 previous = report["clock_s"][-1]
                 rounds.append(dict(report, forward_ms=forwarded))
+            telemetry["final"] = self.read_stats(player, live)
             survivor = self.video(player, total, {total: (live, previous)})
             self.close(player, {total: survivor}, total)
 
@@ -649,10 +1096,12 @@ class Trial(forward.Trial):
         if (any(self.root.glob("iris-next-dev-*")) or restart.snapshot(video.parent) != media
                 or restart.snapshot(selected).get(Path("profile.id")) != marker):
             raise RuntimeError("unexpected fixture, profile identity or session change")
-        result = dict(baseline=baseline, rounds=rounds, final_position_s=survivor[1],
-                      input_sha256=inputs,
+        result = dict(baseline=baseline, rounds=rounds, telemetry=telemetry,
+                      final_position_s=survivor[1], input_sha256=inputs,
                       rising_after_idle=[k for k in RESOURCES if all(a["idle"][k] < b["idle"][k]
                                          for a, b in zip(rounds, rounds[1:]))])
+        if "windows_animations" in self.history:
+            result["windows_animations"] = self.history["windows_animations"]
         if count > 3:
             # Signed differences for re-opening the same file three rounds later.
             result["same_picture_private_delta_bytes"] = [
@@ -670,7 +1119,20 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run(binary, count=3, history=None):
+def _unmeasured(telemetry):
+    missing = ["scheduler_priority"]
+    if not telemetry or "final" not in telemetry:
+        return ["audio", "dropped_frames", "worker_backlog", "textures", *missing]
+    final = telemetry["final"]
+    if final.get("audio_output") == "none":
+        # The synthetic Y4M pressure clip is video-only; audio_output status is
+        # actively read from media-statistics, while live audio playback under
+        # load remains unmeasured until an audio-bearing clip is exercised.
+        missing.insert(0, "audio")
+    return missing
+
+
+def run(binary, count=3, history=None, diagnose_transition=False):
     if sys.platform != "win32":
         raise RuntimeError("media pressure requires an idle visible Windows desktop")
     binary = binary.resolve(strict=True)
@@ -684,12 +1146,17 @@ def run(binary, count=3, history=None):
         env = forward.restart.environment("windows", root, os.environ)
         if not env.get("SYSTEMROOT"):
             raise RuntimeError("Windows system directory unavailable")
-        result = Trial(binary, root, env).exercise(count, history)
+        trial = Trial(binary, root, env)
+        if diagnose_transition:
+            result = trial.diagnose_transition()
+            if identity != digest(binary):
+                raise RuntimeError("application changed during trial")
+            return dict(result, binary_sha256=identity)
+        result = trial.exercise(count, history)
     if identity != digest(binary):
         raise RuntimeError("application changed during trial")
     return dict(result, schema="iris.media-pressure/1", binary_sha256=identity, profile_released=True,
-                performance="pending-review",
-                unmeasured=["audio", "dropped_frames", "worker_backlog", "textures", "scheduler_priority"])
+                performance="pending-review", unmeasured=_unmeasured(result.get("telemetry")))
 
 
 def main(argv=None):
@@ -697,10 +1164,13 @@ def main(argv=None):
     parser.add_argument("--ordinary-bin", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3, choices=ROUNDS,
                         help="6 to 8 rounds repeat the album and measure three 1.6 s recovery intervals")
+    parser.add_argument("--diagnose-transition", action="store_true",
+                        help="isolate video-only R<->B transitions vs RG/GB/BR photo close in stable Blue")
     args = parser.parse_args(argv)
     history = {}
     try:
-        report = run(args.ordinary_bin, args.rounds, history)
+        report = run(args.ordinary_bin, args.rounds, history,
+                     diagnose_transition=args.diagnose_transition)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         error = str(exc) if isinstance(exc, RuntimeError) else f"Media pressure failure ({type(exc).__name__})"
         if "baseline" in history or "partial_round" in history:

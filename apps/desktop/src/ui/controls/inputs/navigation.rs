@@ -4,7 +4,10 @@ use iris_app::{
     playlist::{PlaylistRequest, SourceBrowser, SourceRow},
     resume::{MediaKey, ProfileId},
 };
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 /// The index may confirm a grant. It cannot supply a path on its own.
 struct Directory {
@@ -88,6 +91,32 @@ impl Navigation {
 
     pub fn source(&self) -> Option<&SourceBrowser> {
         Some(&self.directory.as_ref()?.browser)
+    }
+
+    pub fn recovery_source(&self, session: u64, profile: ProfileId) -> Option<&SourceBrowser> {
+        let directory = self.directory.as_ref()?;
+        let active = self.active.as_ref()?;
+        (Rc::ptr_eq(directory, active)
+            && directory.session == session
+            && directory.browser.profile() == profile)
+            .then_some(&directory.browser)
+    }
+
+    pub fn source_path(
+        &self,
+        session: u64,
+        profile: ProfileId,
+        source_row: usize,
+    ) -> Option<&Path> {
+        let directory = self.directory.as_ref()?;
+        let active = self.active.as_ref()?;
+        if !Rc::ptr_eq(directory, active)
+            || directory.session != session
+            || directory.browser.profile() != profile
+        {
+            return None;
+        }
+        directory.paths.get(source_row).map(PathBuf::as_path)
     }
 
     pub fn select_source(

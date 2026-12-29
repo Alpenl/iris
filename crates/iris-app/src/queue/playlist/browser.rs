@@ -1,7 +1,8 @@
 use super::{MediaKey, Origin, Player, PlaylistError, PlaylistRequest, ProfileId, RowId};
-use crate::Phase;
+use crate::{OpenRequest, Phase, file_intent};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -143,5 +144,27 @@ impl Player {
             selected.id,
             None,
         )
+    }
+
+    /// Recover an interrupted local video opened from a scanned library source
+    /// without replacing the active queue, shuffle permutation, or pending
+    /// play-next inserts. Callers must supply a verified local file path bound
+    /// to this exact source occurrence.
+    pub fn recover_source(
+        &mut self,
+        browser: &SourceBrowser,
+        row: usize,
+        path: PathBuf,
+    ) -> Option<OpenRequest> {
+        if self.phase() != Phase::Failed
+            || self.queue.playback.waiting()
+            || self.source_target(browser) != Some(row)
+            || self.queue_row() != Some(row)
+            || !path.is_absolute()
+            || !file_intent(&path).can_play()
+        {
+            return None;
+        }
+        self.begin(path)
     }
 }

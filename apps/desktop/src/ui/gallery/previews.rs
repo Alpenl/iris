@@ -177,6 +177,15 @@ impl Gallery {
         // Release the remaining CPU images immediately in that path.
         self.previews.tiles = Cache::default();
     }
+
+    /// Real preview worker backlog and GPU tile texture count: `(active, pending, tiles)`.
+    pub(in crate::ui) fn preview_metrics(&self) -> (usize, usize, usize) {
+        (
+            self.previews.queue.active_count(),
+            self.previews.queue.pending_count(),
+            self.previews.tiles.len(),
+        )
+    }
 }
 
 /// Called from a list decoration or the filmstrip's laid-out canvas. The

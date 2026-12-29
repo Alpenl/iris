@@ -11,6 +11,10 @@ impl<V> Default for Cache<V> {
 }
 
 impl<V> Cache<V> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn get(&self, id: u64) -> Option<&V> {
         self.0
             .iter()

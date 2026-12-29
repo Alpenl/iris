@@ -176,3 +176,107 @@ fn extended_webp_cannot_hide_an_oversized_lossy_frame() {
         Err(Error::ImageLimit)
     ));
 }
+
+#[test]
+fn unsupported_image_formats_and_non_preview_dng_fail_closed_without_mpv_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancelToken::new();
+    for (name, bytes) in [
+        ("photo.jxl", b"\xff\x0a\x00\x00".as_slice()),
+        (
+            "container.jxl",
+            b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a\x00\x00".as_slice(),
+        ),
+        ("extensionless_jxl", b"\xff\x0a\x10\x20".as_slice()),
+        ("raw.cr2", b"II*\0\x10\0\0\0CR\x02\0".as_slice()),
+        ("raw.nef", b"MM\0*\0\0\0\x08".as_slice()),
+        ("raw.arw", b"II*\0\x08\0\0\0".as_slice()),
+        ("photo.avif", b"\0\0\0\x1cftypavif".as_slice()),
+        ("photo.heic", b"\0\0\0\x18ftypheic".as_slice()),
+        ("photo.heif", b"\0\0\0\x18ftypmif1".as_slice()),
+        ("photo.bmp", b"BM\x36\0\0\0\0\0\0\0".as_slice()),
+        ("big.tiff", b"II+\0\x08\0\0\0".as_slice()),
+        ("nopreview.dng", b"II*\0\x08\0\0\0\x01\0".as_slice()),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            load(&path, &stop).err(),
+            Some(Error::ImageUnsupported),
+            "{name} must return ImageUnsupported instead of falling through to libmpv"
+        );
+    }
+    let missing = dir.path().join("missing.jxl");
+    assert_eq!(load(&missing, &stop).err(), Some(Error::Open));
+}
+
+#[test]
+fn animated_apng_gif_and_webp_reject_stale_cancelled_or_replaced_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut apng = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut apng, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255])
+            .unwrap();
+        writer
+            .write_image_data(&[0, 0, 255, 255, 255, 255, 0, 255])
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let mut gif = Vec::new();
+    {
+        let mut encoder = ::gif::Encoder::new(&mut gif, 1, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+        encoder.set_repeat(::gif::Repeat::Infinite).unwrap();
+        for color in [0u8, 1u8] {
+            let mut frame = ::gif::Frame::from_indexed_pixels(1, 1, vec![color], None);
+            frame.delay = 5;
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    let webp = animated_webp();
+    for (name, bytes) in [
+        ("anim.apng", apng.as_slice()),
+        ("anim.gif", gif.as_slice()),
+        ("anim.webp", webp.as_slice()),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = Session::default().begin().unwrap();
+        let shared = Shared::new(VideoOutput::Software);
+        let still = load(&path, &shared.stop).unwrap().unwrap();
+        // Replace on disk before first frame publishes -> stale stamp rejected.
+        std::fs::rename(&path, dir.path().join(format!("old-{name}"))).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let unexpected = || panic!("stale animated frame published for {name}");
+        assert_eq!(
+            still.present(
+                id,
+                &path,
+                0u8.into(),
+                &shared,
+                std::sync::mpsc::sync_channel(1).1,
+                &unexpected,
+            ),
+            Err(Error::Open),
+            "{name} replaced file must be rejected"
+        );
+        // Cancel before presenting -> zero late frames published.
+        let still = load(&path, &shared.stop).unwrap().unwrap();
+        shared.stop.cancel();
+        still
+            .present(
+                id,
+                &path,
+                0u8.into(),
+                &shared,
+                std::sync::mpsc::sync_channel(1).1,
+                &unexpected,
+            )
+            .unwrap();
+        assert!(shared.latest.lock().unwrap().is_none(), "{name}");
+    }
+}

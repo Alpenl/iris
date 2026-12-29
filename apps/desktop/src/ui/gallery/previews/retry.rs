@@ -118,6 +118,10 @@ impl Desktop {
                 "图片超过预览上限。更换文件后请重新扫描目录。",
                 "Image exceeds the preview limit. Rescan the folder after replacing the file.",
             ),
+            Error::ImageUnsupported if self.gallery.source.is_some() => a.label(
+                "此图片格式暂不支持缩略图预览。可继续浏览其他项目。",
+                "This image format is not supported for thumbnail preview. You can continue browsing other items.",
+            ),
             _ if self.gallery.source.is_some() => a.label(
                 "按 R 重试原文件。如文件已更改，请重新扫描目录。",
                 "Press R to retry the original file. Rescan the folder if it changed.",
@@ -129,6 +133,10 @@ impl Desktop {
             Error::ImageLimit => a.label(
                 "图片超过预览上限。更换文件后按 R 重试。",
                 "Image exceeds the preview limit. Replace the file and press R to retry.",
+            ),
+            Error::ImageUnsupported => a.label(
+                "此图片格式暂不支持缩略图预览。可继续浏览其他项目。",
+                "This image format is not supported for thumbnail preview. You can continue browsing other items.",
             ),
             _ => a.label(
                 "按 R 再次读取所选图片的缩略图。当前播放保持不变。",

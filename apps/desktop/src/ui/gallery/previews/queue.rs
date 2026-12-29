@@ -137,6 +137,20 @@ impl<F> Queue<F> {
     pub fn visible(&self, id: u64) -> bool {
         self.visible.iter().any(|(_, row)| row.id == id)
     }
+
+    pub fn active_count(&self) -> usize {
+        self.working.len()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.visible
+            .iter()
+            .filter(|(_, row)| {
+                !self.complete.contains_key(&row.id)
+                    && !self.working.iter().any(|active| active.row.id == row.id)
+            })
+            .count()
+    }
 }
 
 impl<F> Drop for Queue<F> {
@@ -352,5 +366,22 @@ mod tests {
         assert!(!jobs.finish(&jobs_in_hand[1], || Ok(())));
         assert!(jobs.finish(&jobs_in_hand[2], || Ok(())));
         assert_eq!(jobs.claim().unwrap().row.slot, 42);
+    }
+
+    #[test]
+    fn active_and_pending_counts_reflect_real_worker_backlog() {
+        let mut jobs = Queue::<u64>::default();
+        assert_eq!((jobs.active_count(), jobs.pending_count()), (0, 0));
+        jobs.show((0..10).map(indexed)); // 5 photo rows: 0, 2, 4, 6, 8
+        assert_eq!((jobs.active_count(), jobs.pending_count()), (0, 5));
+        let a = jobs.claim().unwrap();
+        let b = jobs.claim().unwrap();
+        assert_eq!((jobs.active_count(), jobs.pending_count()), (2, 3));
+        assert!(jobs.finish(&a, || Ok(())));
+        assert_eq!((jobs.active_count(), jobs.pending_count()), (1, 3));
+        jobs.cancel();
+        assert_eq!((jobs.active_count(), jobs.pending_count()), (1, 0));
+        assert!(!jobs.finish(&b, || Ok(())));
+        assert_eq!((jobs.active_count(), jobs.pending_count()), (0, 0));
     }
 }

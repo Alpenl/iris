@@ -53,6 +53,14 @@ pub enum Frame {
     Surface(SurfaceFrame),
 }
 
+/// Real media-backend counters observed directly from libmpv properties.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaybackStats {
+    pub vo_dropped_frames: Option<u64>,
+    pub decoder_dropped_frames: Option<u64>,
+    pub audio_active: bool,
+}
+
 #[derive(Debug)]
 pub struct Update {
     pub id: LoadId,
@@ -68,6 +76,8 @@ pub struct Update {
     pub source_color: Option<Arc<SourceColor>>,
     pub output: iris_core::audio_output::OutputSnapshot,
     pub subtitles: SubtitleSnapshot,
+    /// Real playback counters observed from the active media backend.
+    pub stats: PlaybackStats,
     pub frame: Option<Frame>,
     /// Geometry belongs to this frame. Stills and cover art have none.
     pub video: Option<VideoLayout>,
@@ -80,6 +90,7 @@ pub enum Error {
     Open,
     ImageLimit,
     ImageProfile,
+    ImageUnsupported,
     Decoder,
     Audio,
     Render,
@@ -352,6 +363,7 @@ mod receipt_tests {
                 source_color: None,
                 output: Default::default(),
                 subtitles: Default::default(),
+                stats: PlaybackStats::default(),
                 frame: None,
                 video: None,
                 receipts,

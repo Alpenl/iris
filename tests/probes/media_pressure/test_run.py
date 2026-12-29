@@ -10,6 +10,7 @@ import unittest
 import unittest.mock
 import zlib
 
+import linux
 import run
 
 
@@ -410,12 +411,17 @@ class PressureTests(unittest.TestCase):
                     "17 101 normal 0 0 110.400/180.000\n17 101 normal 1 1600 112.000/180.000",
                 ])
                 trial.close = unittest.mock.Mock()
+                stats_replies = [
+                    "stats 17 101 12 0 0 none 0 0 1 1 0\n",
+                    "stats 17 101 940 0 1 none 0 0 1 1 0\n",
+                ]
                 with unittest.mock.patch.object(run.forward.restart, "check_initialized"), \
-                        unittest.mock.patch.object(run, "pressure_command", side_effect=inspect):
+                        unittest.mock.patch.object(run, "pressure_command", side_effect=inspect), \
+                        unittest.mock.patch.object(run, "stats_command", side_effect=stats_replies):
                     if fault == "late":
                         stdout, stderr = io.StringIO(), io.StringIO()
 
-                        def local_run(binary, count, history):
+                        def local_run(binary, count, history, diagnose_transition=False):
                             return trial.exercise(count, history)
 
                         with unittest.mock.patch.object(run, "run", side_effect=local_run), \
@@ -441,6 +447,10 @@ class PressureTests(unittest.TestCase):
                             trial.close.assert_not_called()
                         continue
                     result = trial.exercise(count)
+                    self.assertEqual(result["telemetry"]["baseline"]["dropped_frames"], {"vo": 0, "decoder": 0})
+                    self.assertEqual(result["telemetry"]["final"]["dropped_frames"], {"vo": 0, "decoder": 1})
+                    self.assertEqual(result["telemetry"]["final"]["textures"], {"total": 1, "stage": 1, "tiles": 0})
+                    self.assertEqual(run._unmeasured(result["telemetry"]), ["audio", "scheduler_priority"])
                     if count == 8:
                         self.assertEqual(seen, list(range(9)))
                         self.assertEqual(forwarded, (["RG.png", "GB.png", "BR.png"] * 3)[:8])
@@ -459,6 +469,145 @@ class PressureTests(unittest.TestCase):
                     self.assertEqual(result["final_position_s"], 42)
                     self.assertEqual(trial.observe.call_args.args[2], {90: (101, 40.12)})
                     trial.close.assert_called_once_with(player, {90: (101, 42)}, 90)
+
+    def test_attribution_trace_animations_projection_and_rg_gb_classification(self):
+        ps = run.helper()
+        for token in ("SystemParametersInfoW", "0x1042", "0x0048", "ProjectCenter(",
+                      '"rg"', '"gb"', "Write-Trace 'close_start'", "Write-Trace 'close_end'",
+                      "Write-Trace 'first_gone'", "Write-Trace 'ready'", "Write-Trace 'step17'",
+                      "Write-Trace 'fail'"):
+            self.assertIn(token, ps)
+        # Verify anim + monotonic trace + projection parse cleanly alongside pressure rows.
+        diag_prefix = "\n".join([
+            "anim 17 101 1 0",
+            "trace 17 101 1 close_start 3400 inner",
+            "trace 17 101 1 close_end 3404 -",
+            "trace 17 101 1 first_gone 3412 -",
+            "trace 17 101 1 ready 3420 rg",
+            "trace 17 101 1 ready 3435 B",
+            "trace 17 101 1 step17 3450 B",
+            "trace 17 101 1 s0-i1 3452 B",
+        ])
+        diag = {}
+        report = run.validate(17, 101, 1, 4.2, diag_prefix + "\n" + trace(1), 3, diagnostics=diag)
+        self.assertEqual(diag["windows_animations"],
+                         {"client_area_animation": True, "min_animate": False})
+        self.assertEqual(report["projected_center"], "inner")
+        self.assertEqual([e["event"] for e in report["trace"]],
+                         ["close_start", "close_end", "first_gone", "ready", "ready", "step17", "s0-i1"])
+        # Non-monotonic trace timestamps or wrong owner must be rejected.
+        bad_trace = diag_prefix.replace("3404", "3399") + "\n" + trace(1)
+        with self.assertRaises(RuntimeError):
+            run.validate(17, 101, 1, 4.2, bad_trace, 3)
+        # rg and gb center failures are accepted by failure_points alongside mix.
+        base = "\n".join(long_trace(8, 86.68).splitlines()[:18]) + "\n"
+        for code in ("rg", "gb", "mix"):
+            msg = f"UIA r8-recover-i1-s0-{code}-t17-gna-v90200-90300-failed line 410 RuntimeException"
+            raw = ("anim 17 101 1 1\ntrace 17 101 8 close_start 3400 outer\n"
+                   + base + "trace 17 101 8 fail 3480 " + code + "\n"
+                   + "contrast 17 101 8 1 0 B rg 20 mix 40 gb 60\n")
+            samples = []
+            try:
+                run.validate(17, 101, 8, 86, raw, 8, samples)
+            except RuntimeError:
+                pass
+            fp = run.failure_points(run.PressureFailed(msg, raw), 17, 101, 8, samples)
+            self.assertEqual(fp["failed"], code)
+            self.assertEqual(fp["status"], "observed")
+
+    def test_stats_and_diagnose_helpers_stay_bounded_and_parse_strictly(self):
+        for script in (run.stats_helper(), run.diagnose_helper()):
+            self.assertLess(len(script.encode("utf-16-le")) // 2 + 512, 32767)
+            for forbidden in ("SendInput", "SetForegroundWindow", "PostMessage", "SendKeys",
+                              "Stop-Process", "GetDesktopWindow", "GetWindowDC", "CopyFromScreen",
+                              "MainWindowHandle"):
+                self.assertNotIn(forbidden, script)
+        parsed = run.parse_stats_line(17, 101, "stats 17 101 120 2 1 active 1 3 5 1 4\n")
+        self.assertEqual(parsed, {
+            "received_frames": 120,
+            "dropped_frames": {"vo": 2, "decoder": 1},
+            "audio_output": "active",
+            "worker_backlog": {"active": 1, "pending": 3},
+            "textures": {"total": 5, "stage": 1, "tiles": 4},
+        })
+        self.assertEqual(run._unmeasured({"final": parsed}), ["scheduler_priority"])
+        for bad in (
+            "stats 18 101 120 0 0 none 0 0 1 1 0\n",
+            "stats 17 101 120 0 0 none 0 0 3 1 1\n",
+            "stats 17 101 120 0 0 unknown 0 0 1 1 0\n",
+        ):
+            with self.assertRaises(RuntimeError):
+                run.parse_stats_line(17, 101, bad)
+        anim, v_out = run.parse_diagnose_video(
+            17, 101,
+            "anim 17 101 1 0\ndv 17 101 100 1.980 R\ndv 17 101 125 2.005 mix\ndv 17 101 150 2.030 B\n",
+        )
+        self.assertEqual(anim, {"client_area_animation": True, "min_animate": False})
+        self.assertEqual(v_out["non_rb_count"], 1)
+        self.assertEqual(v_out["non_rb_samples"][0]["class"], "mix")
+        _, p_out = run.parse_diagnose_photo(
+            17, 101, "RG.png",
+            "anim 17 101 1 0\ndp_meta 17 101 outer 11.240 200 204 212\n"
+            "dp 17 101 215 mix\ndp 17 101 240 B\n",
+        )
+        self.assertEqual(p_out["photo"], "RG.png")
+        self.assertEqual(p_out["projected_center"], "outer")
+        self.assertEqual(p_out["non_blue_count"], 1)
+        self.assertEqual(p_out["non_blue_samples"][0]["class"], "mix")
+
+
+class LinuxPressureTests(unittest.TestCase):
+    def test_parses_bilingual_media_statistics_and_proc_status(self):
+        zh = ("1280 × 720 px\n4.50 秒   1.00×\n窗口接收 45 帧\n每秒接收 10.0 帧\n"
+              "丢帧 VO 1 / 解码 0\n音频输出 活跃\n预览队列 活跃 0 / 待处理 2\n"
+              "活动纹理 4（画面 1 / 缩略图 3）")
+        en = ("1280 × 720 px\n4.50 s   1.00×\nWindow received 45 frames\nReceived 10.0 fps\n"
+              "Dropped VO 1 / decoder 0\nAudio output active\nPreview queue active 0 / pending 2\n"
+              "Active textures 4 (stage 1 / tiles 3)")
+        expected = {
+            "received_frames": 45,
+            "dropped_frames": {"vo": 1, "decoder": 0},
+            "audio_output": "active",
+            "worker_backlog": {"active": 0, "pending": 2},
+            "textures": {"total": 4, "stage": 1, "tiles": 3},
+        }
+        self.assertEqual(linux.parse_stats_text(zh), expected)
+        self.assertEqual(linux.parse_stats_text(en), expected)
+        with self.assertRaises(linux.InvalidMeasurement):
+            linux.parse_stats_text(en.replace("Active textures 4", "Active textures 9"))
+        proc = linux.parse_proc_status("Name:\tiris\nVmRSS:\t   65536 kB\nThreads:\t12\n", 42)
+        self.assertEqual(proc, {"rss_bytes": 65536 * 1024, "threads": 12, "fds": 42})
+
+    def test_verifies_x11_and_wayland_receipts_and_rejects_tampering(self):
+        for session in ("linux-x11", "linux-wayland"):
+            env = dict(system="linux", architecture="x86_64", session_hint=session,
+                       distribution="ubuntu", os_version="24.04", glibc="2.39",
+                       mpv_files="found-load-untested")
+            env.update({"pkg_config_" + key: "1.2" for key in linux.platform["packages"](session)})
+            inv = linux.platform["record"](session, env, "0" * 40, False, "2026-01-01T00:00:00Z")
+            tel = {
+                "received_frames": 20,
+                "dropped_frames": {"vo": 0, "decoder": 0},
+                "audio_output": "none",
+                "worker_backlog": {"active": 0, "pending": 0},
+                "textures": {"total": 1, "stage": 1, "tiles": 0},
+            }
+            res = {"rss_bytes": 50_000_000, "threads": 10, "fds": 30}
+            sample = linux.record(
+                inv, "a" * 64, ["1" * 64, "2" * 64, "3" * 64, "4" * 64],
+                {"clock_s": 1.5, "telemetry": tel, "resources": res},
+                [{"round": 1, "seek_ms": 40, "photo_switch_ms": 80, "zoom_ack_ms": 30,
+                  "recovery_clock_s": 1.5, "resources": res}],
+                tel, res, True, created_at="2026-01-01T00:00:01Z",
+            )
+            self.assertEqual(linux.verify(sample)["session"], session)
+            self.assertEqual(sample["unmeasured"], ["scheduler_priority", "audio"])
+            tampered = dict(sample, profile_released=False)
+            with self.assertRaises(linux.InvalidMeasurement):
+                linux.verify(tampered)
+        with unittest.mock.patch.object(linux.sys, "platform", "darwin"):
+            with self.assertRaises(linux.InvalidMeasurement):
+                linux.capture(Path("iris"), "linux-wayland")
 
 
 if __name__ == "__main__":

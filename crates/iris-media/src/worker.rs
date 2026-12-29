@@ -1,4 +1,7 @@
-use super::{Error, Frame, Shared, Update, VideoLayout, geometry::Transform, renderer::Renderer};
+use super::{
+    Error, Frame, PlaybackStats, Shared, Update, VideoLayout, geometry::Transform,
+    renderer::Renderer,
+};
 use iris_core::audio_output::{OutputSnapshot, OutputStatus};
 use iris_core::{Action, AudioLevels, AudioTrack, Chapter, Command, LoadId, Receipt, State};
 use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value};
@@ -78,6 +81,8 @@ fn open_with_sink<const TIMED_NULL: bool>(
         ("seeking", Format::Flag),
         ("current-ao", Format::Str),
         ("audio-params/samplerate", Format::Int),
+        ("frame-drop-count", Format::Int),
+        ("decoder-frame-drop-count", Format::Int),
         ("chapter-list/count", Format::Int),
         ("chapter", Format::Int),
     ]
@@ -121,6 +126,9 @@ struct Observed {
     chapter_ordinal: Option<usize>,
     audio_output: bool,
     audio_samples: bool,
+    vo_dropped_frames: Option<u64>,
+    decoder_dropped_frames: Option<u64>,
+    published_stats: PlaybackStats,
     seeking: bool,
     #[cfg(test)]
     probe: tests::Signals,
@@ -175,6 +183,14 @@ impl Observed {
                 ))
     }
 
+    fn stats(&self) -> PlaybackStats {
+        PlaybackStats {
+            vo_dropped_frames: self.vo_dropped_frames,
+            decoder_dropped_frames: self.decoder_dropped_frames,
+            audio_active: self.aid.is_some() && self.audio_output && self.audio_samples,
+        }
+    }
+
     fn update(
         &mut self,
         id: LoadId,
@@ -192,10 +208,13 @@ impl Observed {
         let song_changed = self
             .subtitles
             .refresh_song(audio, !self.no_video && self.has_frame);
+        let stats = self.stats();
+        let stats_changed = stats != self.published_stats;
         if !song_changed
             && !self.timeline.changed()
             && !self.color.changed()
             && !self.output_changed
+            && !stats_changed
             && frame.is_none()
             && finished.is_empty()
             && before == (true, self.state)
@@ -203,6 +222,7 @@ impl Observed {
             return None;
         }
         self.output_changed = false;
+        self.published_stats = stats;
         Some(Update {
             id,
             state: self.state,
@@ -212,6 +232,7 @@ impl Observed {
             source_color: self.color.snapshot(self.state.can_step_frames),
             output: self.output.clone(),
             subtitles: self.subtitles.snapshot(self.state.position),
+            stats,
             video,
             frame,
             receipts: std::mem::take(finished),
@@ -342,6 +363,14 @@ impl Observed {
             ("audio-params/samplerate", value) => {
                 self.audio_samples = matches!(value, Value::Int(v) if v>0)
             }
+            ("frame-drop-count", Value::Int(v)) => {
+                self.vo_dropped_frames = u64::try_from(v).ok();
+            }
+            ("frame-drop-count", Value::None) => self.vo_dropped_frames = None,
+            ("decoder-frame-drop-count", Value::Int(v)) => {
+                self.decoder_dropped_frames = u64::try_from(v).ok();
+            }
+            ("decoder-frame-drop-count", Value::None) => self.decoder_dropped_frames = None,
             ("seeking", value) => self.seeking = !matches!(value, Value::Flag(false)),
             ("chapter-list/count", value) => {
                 self.chapter_count = match value {
@@ -957,6 +986,7 @@ mod tests {
                 },
                 output: Default::default(),
                 subtitles: Default::default(),
+                stats: PlaybackStats::default(),
                 frame,
                 video,
                 receipts: Vec::new(),
@@ -1217,5 +1247,59 @@ mod tests {
         observed.property("vid", Value::Str("1".into()));
         observed.has_frame = true;
         assert!(observed.ready(), "a silent video needs no audio device");
+    }
+
+    #[test]
+    fn dropped_frame_and_audio_active_stats_track_real_properties() {
+        let mut session = iris_core::Session::default();
+        let id = session.begin().unwrap();
+        let mut observed = Observed {
+            loaded: true,
+            has_frame: true,
+            ..Observed::default()
+        };
+        assert_eq!(observed.stats(), PlaybackStats::default());
+        observed.property("frame-drop-count", Value::Int(-3));
+        observed.property("decoder-frame-drop-count", Value::Int(-1));
+        assert_eq!(observed.stats().vo_dropped_frames, None);
+        assert_eq!(observed.stats().decoder_dropped_frames, None);
+        observed.property("frame-drop-count", Value::Int(2));
+        observed.property("decoder-frame-drop-count", Value::Int(5));
+        assert_eq!(observed.stats().vo_dropped_frames, Some(2));
+        assert_eq!(observed.stats().decoder_dropped_frames, Some(5));
+        assert!(!observed.stats().audio_active);
+        observed.property("aid", Value::Str("1".into()));
+        observed.property("current-ao", Value::Str("coreaudio".into()));
+        assert!(!observed.stats().audio_active);
+        observed.property("audio-params/samplerate", Value::Int(48_000));
+        assert!(observed.stats().audio_active);
+        let mut finished = Vec::new();
+        let before = (true, observed.state);
+        let update = observed
+            .update(id, before, None, None, &mut finished)
+            .expect("stats change must emit update");
+        assert_eq!(
+            update.stats,
+            PlaybackStats {
+                vo_dropped_frames: Some(2),
+                decoder_dropped_frames: Some(5),
+                audio_active: true,
+            }
+        );
+        assert!(
+            observed
+                .update(id, before, None, None, &mut finished)
+                .is_none()
+        );
+        observed.property("frame-drop-count", Value::Int(3));
+        let next = observed
+            .update(id, before, None, None, &mut finished)
+            .expect("incremented drop count must emit update");
+        assert_eq!(next.stats.vo_dropped_frames, Some(3));
+        observed.property("current-ao", Value::None);
+        let silent = observed
+            .update(id, before, None, None, &mut finished)
+            .expect("lost audio output must emit update");
+        assert!(!silent.stats.audio_active);
     }
 }

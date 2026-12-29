@@ -28,7 +28,7 @@ pub struct Thumbnail {
 type Decoder = fn(&[u8], &CancelToken) -> Result<Option<Pixels>, Error>;
 
 pub(super) fn supported_extension(ext: &OsStr) -> bool {
-    ["png", "jpg", "jpeg", "jpe", "jfif", "webp"]
+    ["png", "jpg", "jpeg", "jpe", "jfif", "webp", "tif", "tiff"]
         .iter()
         .any(|kind| ext.eq_ignore_ascii_case(kind))
 }
@@ -88,6 +88,8 @@ pub(super) fn read_pixels(
         .map_err(|_| Error::Open)?;
     let decoder = if grant.is_some_and(super::dng::accepts) {
         super::dng::signature(&header[..count]).then_some(super::dng::tile as Decoder)
+    } else if grant.is_some_and(super::tiff::accepts) {
+        super::tiff::signature(&header[..count]).then_some(super::tiff::decode as Decoder)
     } else {
         decoder(&header[..count])
     };
@@ -146,9 +148,13 @@ fn read(
     reduce: bool,
 ) -> Result<Option<Thumbnail>, Error> {
     checkpoint(stop)?;
-    if !path.is_absolute()
-        || !(path.extension().is_some_and(supported_extension)
-            || (reduce && super::dng::accepts(path)))
+    if !path.is_absolute() {
+        return Err(Error::Open);
+    }
+    if super::is_unsupported_image_extension(path) {
+        return Err(Error::ImageUnsupported);
+    }
+    if !(path.extension().is_some_and(supported_extension) || (reduce && super::dng::accepts(path)))
     {
         return Err(Error::Open);
     }

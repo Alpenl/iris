@@ -602,7 +602,18 @@ impl Desktop {
             }
             Err(Error::ImageLimit) => {
                 self.failed(id, window, cx);
-                self.message = Some("图片超出预览限制，请选择较小的图片");
+                self.message = Some(self.appearance.label(
+                    "图片超出预览限制，请选择较小的图片",
+                    "Image exceeds the preview size limit. Choose a smaller image.",
+                ));
+                return;
+            }
+            Err(Error::ImageUnsupported) => {
+                self.failed(id, window, cx);
+                self.message = Some(self.appearance.label(
+                    "暂不支持预览此图片格式（支持 PNG/JPEG/WebP/GIF/APNG/TIFF 与含内嵌预览的 DNG），可继续浏览其他文件",
+                    "This image format is not supported for bounded preview (supported: PNG, JPEG, WebP, GIF, APNG, TIFF, and DNG with embedded preview). You can continue browsing other items.",
+                ));
                 return;
             }
             Err(Error::Audio) => {

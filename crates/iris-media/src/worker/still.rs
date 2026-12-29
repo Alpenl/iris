@@ -20,6 +20,24 @@ mod icc;
 mod orientation;
 #[path = "../thumbnail.rs"]
 pub mod thumbnail;
+mod tiff;
+
+// Recognized still formats whose bounded local decoder is intentionally not
+// shipped. Fail closed instead of falling through to unbounded libmpv.
+const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] =
+    &["jxl", "cr2", "nef", "arw", "avif", "heic", "heif", "bmp"];
+
+pub(super) fn is_unsupported_image_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        UNSUPPORTED_IMAGE_EXTENSIONS
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
+fn is_jxl_signature(header: &[u8]) -> bool {
+    header.starts_with(b"\xff\x0a") || header.starts_with(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+}
 
 // Independent bounds on the file snapshot, decoded pixels and each GPU tile.
 // Image codecs can also own scratch space. These are not a process RSS limit.
@@ -74,6 +92,7 @@ impl Viewer<'_> {
             source_color: None,
             output: Default::default(),
             subtitles: Default::default(),
+            stats: Default::default(),
             id: self.id,
             state: self.state,
             video: None,
@@ -130,10 +149,17 @@ impl Still {
 }
 
 pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Error> {
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
     // A bare MJPEG stream also begins with SOI. Leave movie containers and
     // explicit motion formats with the existing clocked backend.
     let is_dng = dng::accepts(path);
+    let is_tiff = tiff::accepts(path);
+    let is_unsupported_ext = is_unsupported_image_extension(path);
     if !is_dng
+        && !is_tiff
+        && !is_unsupported_ext
         && let Some(ext) = path.extension()
         && !["png", "apng", "gif", "jpg", "jpeg", "jpe", "jfif", "webp"]
             .iter()
@@ -150,12 +176,36 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
     let header = &header[..count];
-    if is_dng && (!dng::signature(header) || revision.len() > MAX_INPUT as u64) {
-        return Ok(None);
+    if is_unsupported_ext || is_jxl_signature(header) {
+        return Err(Error::ImageUnsupported);
+    }
+    if is_dng {
+        if revision.len() > MAX_INPUT as u64 {
+            return Err(Error::ImageLimit);
+        }
+        if !dng::signature(header) {
+            return Err(Error::ImageUnsupported);
+        }
+    }
+    if is_tiff {
+        if revision.len() > MAX_INPUT as u64 {
+            return Err(Error::ImageLimit);
+        }
+        if !tiff::signature(header) {
+            return Err(if tiff::is_bigtiff(header) {
+                Error::ImageUnsupported
+            } else {
+                Error::Open
+            });
+        }
     }
     let decode = thumbnail::decoder(header);
-    let animation = animation::probe(header, &mut file, revision.len(), stop)?;
-    if !is_dng && animation.is_none() && decode.is_none() {
+    let animation = if is_dng || is_tiff {
+        None
+    } else {
+        animation::probe(header, &mut file, revision.len(), stop)?
+    };
+    if !is_dng && !is_tiff && animation.is_none() && decode.is_none() {
         return Ok(None);
     }
     // Read at most the stamped length reserved for this snapshot.
@@ -184,10 +234,11 @@ pub(super) fn load(path: &Path, stop: &CancelToken) -> Result<Option<Still>, Err
         }));
     }
     let (pixels, embedded_sensor) = if is_dng {
-        let Some(image) = dng::decode(&bytes, stop)? else {
-            return Ok(None);
-        };
+        let image = dng::decode(&bytes, stop)?.ok_or(Error::ImageUnsupported)?;
         (image.pixels, Some(image.sensor))
+    } else if is_tiff {
+        let pixels = tiff::decode(&bytes, stop)?.ok_or(Error::ImageUnsupported)?;
+        (pixels, None)
     } else {
         let Some(pixels) = decode.ok_or(Error::Open)?(&bytes, stop)? else {
             return Ok(None);

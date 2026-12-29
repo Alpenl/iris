@@ -42,6 +42,7 @@ pub(super) struct Details {
     pending: Option<PathBuf>,
     photo: Option<Photo>,
     stats: stats::Received,
+    media_stats: iris_media::PlaybackStats,
     show_stats: bool,
     capture: capture::Options,
     captions: Captions,
@@ -73,6 +74,7 @@ impl Details {
             self.clear();
             self.owner = Some(update.id);
         }
+        self.media_stats = update.stats;
         let subtitles = &update.subtitles;
         self.captions =
             Captions::observed(&subtitles.tracks, subtitles.selected, subtitles.delay_ms);

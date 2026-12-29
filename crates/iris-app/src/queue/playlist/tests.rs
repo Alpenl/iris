@@ -453,3 +453,52 @@ fn retiring_a_list_revokes_only_the_matching_request_and_keeps_the_active_load()
     assert!(p.playlist_checkpoint().is_none());
     assert!(p.step_queue(QueueStep::Next).is_none());
 }
+
+#[test]
+fn recover_source_restores_confirmed_library_row_without_resetting_queue_or_inserts() {
+    let mut player = Player::default();
+    let mut source = SourceBrowser::new(PROFILE, [key(1), key(2), key(3)]).unwrap();
+    let selected = source.row(1).unwrap();
+    let request = player.play_source(&source, &selected).unwrap();
+    let first = resolve(&mut player, request, 2);
+    for _ in 0..3 {
+        player.cycle_playback_mode();
+    }
+    assert_eq!(player.playback_mode(), PlaybackMode::Shuffle);
+    let order = player.queue_order().collect::<Vec<_>>();
+    player.play_next(first, PROFILE, &[key(3)]).unwrap();
+    // Still playing -> cannot recover yet.
+    assert!(player.recover_source(&source, 1, path(2)).is_none());
+    assert!(player.failed(first));
+    // Wrong row, relative path, or unrelated browser rejected.
+    let other = SourceBrowser::new(PROFILE, [key(1), key(2), key(3)]).unwrap();
+    assert!(player.recover_source(&source, 0, path(2)).is_none());
+    assert!(player.recover_source(&other, 1, path(2)).is_none());
+    assert!(
+        player
+            .recover_source(&source, 1, PathBuf::from("relative.mp4"))
+            .is_none()
+    );
+    let resumed = player.recover_source(&source, 1, path(2)).unwrap();
+    assert_ne!(resumed.id(), first);
+    assert_eq!(resumed.path(), path(2));
+    assert_eq!(player.source_target(&source), Some(1));
+    assert_eq!(player.queue_order().collect::<Vec<_>>(), order);
+    assert_eq!(player.playback_mode(), PlaybackMode::Shuffle);
+    // Once opened, cannot recover twice.
+    assert!(player.recover_source(&source, 1, path(2)).is_none());
+    assert!(player.observe(
+        resumed.id(),
+        State {
+            ended: true,
+            ..State::default()
+        }
+    ));
+    // Pending play-next insert survives recovery intact.
+    assert!(
+        matches!(player.advance_on_eof(resumed.id()), Some(QueueAction::Resolve(grant)) if grant.media() == key(3))
+    );
+    // Reordering invalidates the old source snapshot.
+    source.reorder(&[RowId(2), RowId(1), RowId(3)]).unwrap();
+    assert!(player.recover_source(&source, 1, path(2)).is_none());
+}

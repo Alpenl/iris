@@ -193,11 +193,7 @@ impl Desktop {
                 }
             };
         let [w, h] = frame.source;
-        let label = if let Some((sensor_w, sensor_h)) = self.details.embedded_sensor {
-            format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素")
-        } else {
-            format!("图片，{w} × {h} 像素")
-        };
+        let label = photo_aria_label(self.appearance, [w, h], self.details.embedded_sensor);
         let help = super::shortcuts::photo_help(
             &self.keymap,
             self.details.embedded_sensor.is_some(),
@@ -330,40 +326,47 @@ impl Desktop {
         };
         let id = frame.id;
         let view = self.photo.view;
+        let a = self.appearance;
         let buttons = [
             (
                 "photo-out",
                 "−",
-                "缩小",
+                a.label("缩小", "Zoom out"),
                 Some(Command::ZoomOut),
                 Zoom(-0.25, None),
             ),
             (
                 "photo-in",
                 "+",
-                "放大",
+                a.label("放大", "Zoom in"),
                 Some(Command::ZoomIn),
                 Zoom(0.25, None),
             ),
             (
                 "photo-fit",
-                "适窗",
-                "适应窗口",
+                a.label("适窗", "Fit"),
+                a.label("适应窗口", "Fit to window"),
                 Some(Command::FitImage),
                 Fit,
             ),
             (
                 "photo-actual",
                 "1:1",
-                "切换实际大小",
+                a.label("切换实际大小", "Toggle actual size"),
                 Some(Command::ToggleImageSize),
                 Actual(None),
             ),
-            ("photo-width", "适宽", "适应宽度，从顶部阅读", None, Width),
+            (
+                "photo-width",
+                a.label("适宽", "Width"),
+                a.label("适应宽度，从顶部阅读", "Fit width from top"),
+                None,
+                Width,
+            ),
             (
                 "photo-keep",
-                "保持视图",
-                "翻页保持缩放和位置",
+                a.label("保持视图", "Keep view"),
+                a.label("翻页保持缩放和位置", "Keep zoom and pan across photos"),
                 Some(Command::PhotoKeepView),
                 Keep,
             ),
@@ -401,7 +404,7 @@ impl Desktop {
             .when(enabled, |v| v.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
             .when(!enabled, |v| {
                 v.text_color(rgb(SECONDARY))
-                    .aria_description("已达到缩放边界")
+                    .aria_description(a.label("已达到缩放边界", "Zoom limit reached"))
                     .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
             })
             .focus_visible(|s| s.border_color(rgb(ACCENT)))
@@ -414,7 +417,7 @@ impl Desktop {
                         .id("photo-scale")
                         .accessibility_id("photo-scale")
                         .role(Role::Status)
-                        .aria_label(format!("缩放比例 {zoom}"))
+                        .aria_label(zoom_status_label(a, &zoom))
                         .text_color(rgb(TEXT))
                         .min_w(px(48.))
                         .flex()
@@ -425,18 +428,104 @@ impl Desktop {
             }
         }
         if self.details.embedded_sensor.is_some() {
-            let [w, h] = frame.source;
+            let (aria, badge) = embedded_preview_labels(a, frame.source);
             return toolbar.child(
                 div()
                     .id("photo-embedded")
                     .role(Role::Status)
                     .accessibility_id("photo-embedded")
-                    .aria_label(format!("DNG 内嵌预览 {w} × {h} 像素"))
+                    .aria_label(aria)
                     .text_color(rgb(SECONDARY))
                     .text_size(px(12.))
-                    .child(format!("内嵌预览 {w} × {h}")),
+                    .child(badge),
             );
         }
         toolbar.child(div().flex_1())
+    }
+}
+
+fn photo_aria_label(
+    a: super::kit::Appearance,
+    [w, h]: [u32; 2],
+    sensor: Option<(u32, u32)>,
+) -> String {
+    if let Some((sensor_w, sensor_h)) = sensor {
+        if a.english() {
+            format!("DNG embedded preview, {w} × {h} px, sensor {sensor_w} × {sensor_h} px")
+        } else {
+            format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素")
+        }
+    } else if a.english() {
+        format!("Image, {w} × {h} px")
+    } else {
+        format!("图片，{w} × {h} 像素")
+    }
+}
+
+fn zoom_status_label(a: super::kit::Appearance, zoom: &str) -> String {
+    if a.english() {
+        format!("Zoom {zoom}")
+    } else {
+        format!("缩放比例 {zoom}")
+    }
+}
+
+fn embedded_preview_labels(a: super::kit::Appearance, [w, h]: [u32; 2]) -> (String, String) {
+    if a.english() {
+        (
+            format!("DNG embedded preview {w} × {h} px"),
+            format!("Embedded preview {w} × {h}"),
+        )
+    } else {
+        (
+            format!("DNG 内嵌预览 {w} × {h} 像素"),
+            format!("内嵌预览 {w} × {h}"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kit::{Appearance, Change};
+
+    #[test]
+    fn photo_labels_preserve_default_chinese_and_provide_english() {
+        let zh = Appearance::default();
+        let mut en = Appearance::default();
+        en.apply(Change::Language);
+
+        assert_eq!(
+            photo_aria_label(zh, [4096, 3072], None),
+            "图片，4096 × 3072 像素"
+        );
+        assert_eq!(
+            photo_aria_label(en, [4096, 3072], None),
+            "Image, 4096 × 3072 px"
+        );
+        assert_eq!(
+            photo_aria_label(zh, [128, 192], Some((256, 384))),
+            "DNG 内嵌预览，128 × 192 像素，传感器 256 × 384 像素"
+        );
+        assert_eq!(
+            photo_aria_label(en, [128, 192], Some((256, 384))),
+            "DNG embedded preview, 128 × 192 px, sensor 256 × 384 px"
+        );
+        assert_eq!(zoom_status_label(zh, "100%"), "缩放比例 100%");
+        assert_eq!(zoom_status_label(en, "100%"), "Zoom 100%");
+        assert_eq!(
+            embedded_preview_labels(zh, [128, 192]),
+            (
+                "DNG 内嵌预览 128 × 192 像素".into(),
+                "内嵌预览 128 × 192".into()
+            )
+        );
+        assert_eq!(
+            embedded_preview_labels(en, [128, 192]),
+            (
+                "DNG embedded preview 128 × 192 px".into(),
+                "Embedded preview 128 × 192".into()
+            )
+        );
     }
 }
