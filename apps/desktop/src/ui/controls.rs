@@ -507,9 +507,22 @@ impl Render for Desktop {
             .text_color(rgb(TEXT))
             .bg(rgb(0x151619))
             .on_key_down(cx.listener(Self::key))
-            .child(header)
-            .child(stage)
-            .when(active, |v| v.child(timeline).child(footer))
+            .child(
+                div()
+                    .id("playback-content")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .when(self.jump.is_some(), |body| {
+                        // The scrim occludes pointer input. Exclude the same
+                        // subtree from assistive navigation until focus returns.
+                        body.role(Role::Group)
+                            .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
+                    })
+                    .child(header)
+                    .child(stage)
+                    .when(active, |v| v.child(timeline).child(footer)),
+            )
             .when_some(self.jump.as_ref(), |v, jump| {
                 v.child(self.jump_overlay(jump, cx))
             })

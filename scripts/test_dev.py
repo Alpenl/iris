@@ -164,7 +164,10 @@ class Commands(unittest.TestCase):
                    "worker::transport::tests::paused_video_resyncs_once_and_waits_for_restore_before_seeking",
                    "worker::transport::tests::in_flight_seek_precedes_selection_and_failed_restore_retires_the_client",
                    "worker::transport::tests::reconfiguration_must_match_the_track_clock_and_current_request",
-                   "worker::transport::tests::missing_paused_pts_requires_new_format_and_timeout_revokes_the_read"]
+                   "worker::transport::tests::missing_paused_pts_requires_new_format_and_timeout_revokes_the_read",
+                   "worker::transport::tests::paused_switch_needs_a_clock_after_a_later_resume",
+                   "worker::transport::tests::resumed_clock_rechecks_after_a_seek_and_keeps_control_receipts",
+                   "worker::transport::tests::resumed_clock_does_not_penalize_pausing_eof_or_removed_tracks"]
         timeline = libtest("timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock", *control)
         media = libtest("pixels_and_transport_are_observed_on_the_real_backend",
                         "bad_input_and_immediate_close_release_the_worker",

@@ -19,7 +19,7 @@ class VideoProbeTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         marker = "orientation 2 253 0 253 244 0"
         rows = ["created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once", "AX volume 37", "AX position 3 to 1.5",
-                "audio 2/2 speed 120 volume 37 seek +5", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
+                "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
                 marker, "speed reset", "keyboard resumed once", "cancel restored focus",
                 "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
                 "output iosurface", "delayed release", "shutdown finished"]

@@ -420,7 +420,8 @@ mod native {
                     return Ok(None);
                 }
                 Late if view.activating => Late,
-                Late if view.mounted.is_some() && view.bookmarks == 0 => {
+                Late if view.bookmarks != 0 => return Err("late reply changed the live view"),
+                Late if view.mounted.is_some() => {
                     match (view.sample.delay, view.granted, view.denied, view.expired) {
                         (Some(Delay::Revoke), false, 1, 0) => {
                             println!("plugin-ui: reply denied");

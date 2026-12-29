@@ -158,6 +158,7 @@ impl Desktop {
                 div()
                     .id("jump")
                     .role(Role::Dialog)
+                    .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
                     .aria_label("跳转到指定时间")
                     .w(px(340.))
                     .flex()

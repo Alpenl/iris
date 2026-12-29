@@ -359,6 +359,12 @@ impl Probe {
                     if r > 100 || g > 100 || b > 100 || r.max(g).max(b) < 8 {
                         return Ok(false);
                     }
+                    if macos_probe::inspect(window, "transport", None)?
+                        || macos_probe::named(window, "volume", "AXSlider", Some("音量"))?
+                    {
+                        return Err("background controls still exposed behind the jump dialog");
+                    }
+                    println!("iris-probe: AX modal");
                     println!("iris-probe: overlay {r} {g} {b}");
                     self.stage = Stage::Input(0);
                 }
