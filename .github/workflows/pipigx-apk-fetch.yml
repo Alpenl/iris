@@ -30,4 +30,4 @@ jobs:
         with:
           name: pipigx-apk-inspection
           path: pipigx.apk
-          retention-days: 1
+          retention-days: 3
