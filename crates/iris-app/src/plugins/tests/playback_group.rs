@@ -1539,6 +1539,7 @@ fn queue_model(rig: &mut AppRig) -> crate::model::AppModel<super::support::FakeP
 fn start_queued_plugin_row(
     app: &mut crate::model::AppModel<super::support::FakePlayer>,
     row: crate::sidebar_pages::PlaylistVirtualRow,
+    manual: bool,
 ) {
     use crate::sidebar_pages::PlaylistVirtualRow;
 
@@ -1565,6 +1566,7 @@ fn start_queued_plugin_row(
                 source_id,
                 entry_id,
                 Some(item.title),
+                manual,
                 Instant::now(),
             );
         }
@@ -1595,7 +1597,7 @@ fn play_queued_plugin_row(
     app: &mut crate::model::AppModel<super::support::FakePlayer>,
     row: crate::sidebar_pages::PlaylistVirtualRow,
 ) {
-    start_queued_plugin_row(app, row);
+    start_queued_plugin_row(app, row, false);
     wait_for_queued_open(app);
     confirm_queued_open(app);
 }
@@ -1615,12 +1617,13 @@ fn native_queue_open(
 fn start_http_probe(
     app: &mut crate::model::AppModel<super::support::FakePlayer>,
     uri: &iris_core::media_uri::MediaUri,
+    manual: bool,
 ) {
     let _ = app.prepare_direct_remote_entry();
     app.cancel_in_flight_media_loads();
     app.save_current_progress_sync();
     assert!(app.advance_plugin_media().0);
-    let _probe = app.begin_remote_stream_open(uri);
+    let _probe = app.begin_remote_stream_open(uri, manual);
 }
 
 #[test]
@@ -1640,7 +1643,7 @@ fn native_cut_in_can_only_consume_an_item_after_it_loaded() {
     app.playback.session_mut().uri = Some(a.clone());
     app.finish_media_open();
     assert_eq!(native_queue_open(&mut app, 1), (b.clone(), None));
-    start_http_probe(&mut app, &b);
+    start_http_probe(&mut app, &b, false);
     let path = rig.dir.0.join("queue.json");
     let saved = std::fs::read(&path).unwrap();
     assert_eq!(app.playback.session_mut().uri, Some(a));
@@ -1770,7 +1773,7 @@ fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
         let (uri, replay) = native_queue_open(&mut app, -1);
         assert_eq!(uri, a);
         assert!(replay.is_some());
-        start_http_probe(&mut app, &a);
+        start_http_probe(&mut app, &a, false);
         assert!(app.cancel_in_flight_media_loads());
         assert_eq!(app.playlist_view().current_queue_index(), Some(0));
         assert_eq!(app.catalog.queue_played()[0].item.uri, a);
@@ -1789,13 +1792,13 @@ fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
                 Kind::Audio
             ))),
             CancelNextProbe => {
-                start_http_probe(&mut app, &a);
+                start_http_probe(&mut app, &a, false);
                 assert!(app.cancel_in_flight_media_loads());
             }
             Supersede => {
                 // Reopening the same URI replaces the session, whereas merely
                 // probing and cancelling a second request leaves it intact.
-                start_http_probe(&mut app, &a);
+                start_http_probe(&mut app, &a, false);
                 app.catalog.cancel_remote_load();
                 app.playback.commit_media_open_generation();
                 app.finish_media_open();
@@ -1855,7 +1858,7 @@ fn native_queue_only_highlights_the_confirmed_occurrence() {
             };
             Some(target)
         } else {
-            app.select_manual_queue();
+            app.catalog.prepare_native_queue_item(Some(&a), true);
             None
         };
         app.playback.session_mut().uri = Some(a.clone());
@@ -1893,6 +1896,57 @@ fn native_queue_only_highlights_the_confirmed_occurrence() {
 }
 
 #[test]
+fn failed_manual_plugin_click_keeps_the_cut_in_after_the_target_was_removed() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri, player::SessionEvent};
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+    let next = MediaUri::Local("C.mp3".into());
+    assert!(app.push_queue_item(QueueItem::new(next.clone(), "C", Kind::Audio)));
+    start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 1 }, true);
+    wait_for_queued_open(&mut app);
+    assert_eq!(app.remove_queue_at(1).unwrap().title, "B");
+    app.process_session_updates(vec![SessionEvent::Error(-13)], false, Instant::now());
+    assert_eq!(native_queue_open(&mut app, 1), (next, None));
+    assert_eq!(app.catalog.queue_played().len(), 1);
+    assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+    assert_eq!(app.catalog.queue().get(0).unwrap().title, "C");
+    app.shutdown_plugins();
+}
+
+#[test]
+fn manual_plugin_click_only_ends_a_cut_in_on_confirmation() {
+    use crate::sidebar_pages::PlaylistVirtualRow;
+    use iris_core::media_uri::MediaUri;
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let mut app = queue_model(&mut rig);
+    let source = MediaUri::Local("source.mp3".into());
+    app.playback.session_mut().uri = Some(source.clone());
+    app.queue_visit_entry(visit, &first, false);
+    app.step_media(1, true, Instant::now());
+    play_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    let item = app.catalog.queue().get(0).unwrap().clone();
+    for cancel in [true, false] {
+        start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 }, true);
+        if cancel {
+            assert!(app.cancel_in_flight_media_loads());
+            assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        } else {
+            wait_for_queued_open(&mut app);
+            assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+            confirm_queued_open(&mut app);
+        }
+    }
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+    assert_eq!(app.catalog.queue().items(), [item]);
+    app.shutdown_plugins();
+}
+
+#[test]
 fn manual_open_cannot_select_a_reinserted_alias_or_displace_a_playing_row_on_cancel() {
     use crate::sidebar_pages::PlaylistVirtualRow;
     for cancel in [false, true] {
@@ -1905,15 +1959,13 @@ fn manual_open_cannot_select_a_reinserted_alias_or_displace_a_playing_row_on_can
             app.queue_visit_entry(visit, key, false);
         }
         let a = PlaylistVirtualRow::Queue { queue_index: 0 };
-        app.select_manual_queue();
         if cancel {
             play_queued_plugin_row(&mut app, a);
-            app.select_manual_queue();
-            start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 1 });
+            start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 1 }, true);
             assert!(app.cancel_in_flight_media_loads());
             assert_eq!(app.playlist_view().current_queue_index(), Some(0));
         } else {
-            start_queued_plugin_row(&mut app, a);
+            start_queued_plugin_row(&mut app, a, true);
             wait_for_queued_open(&mut app);
             assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
             app.queue_visit_entry(visit, &alias, true);
@@ -1941,8 +1993,9 @@ fn manual_and_history_queue_selection_never_report_an_unconfirmed_alias() {
         }
         let live = PlaylistVirtualRow::Queue { queue_index: 0 };
         if manual {
-            app.select_manual_queue();
-            play_queued_plugin_row(&mut app, live);
+            start_queued_plugin_row(&mut app, live, true);
+            wait_for_queued_open(&mut app);
+            confirm_queued_open(&mut app);
             assert_eq!(app.playlist_view().current_queue_index(), Some(0));
             assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
         } else {
@@ -1962,6 +2015,7 @@ fn manual_and_history_queue_selection_never_report_an_unconfirmed_alias() {
             start_queued_plugin_row(
                 &mut app,
                 PlaylistVirtualRow::PlayedQueue { played_index: 0 },
+                false,
             );
             wait_for_queued_open(&mut app);
         }
@@ -2260,6 +2314,7 @@ fn queue_replay_commits_only_a_current_successful_load_and_preserves_the_file_on
             start_queued_plugin_row(
                 &mut app,
                 PlaylistVirtualRow::PlayedQueue { played_index: 0 },
+                false,
             );
         }
         assert_eq!(read(), saved);
@@ -2358,7 +2413,11 @@ fn previous_keeps_cut_in_history_while_the_scoped_player_is_idle() {
     for _ in 0..16 {
         app.remove_queue_at(2).unwrap();
     }
-    start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+    start_queued_plugin_row(
+        &mut app,
+        PlaylistVirtualRow::Queue { queue_index: 0 },
+        false,
+    );
     assert!(app.plugins.scoped_released());
     // Session::release_scoped stops A before B resolves.
     app.playback.session_mut().uri = None;
@@ -2424,7 +2483,11 @@ fn cut_in_next_does_not_consume_a_resolving_or_failed_successor() {
         assert!(matches!(app.step_media(1, true, Instant::now()),
             StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
         app.playback.session_mut().fail_open_scoped = matches!(case, Rejected);
-        start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+        start_queued_plugin_row(
+            &mut app,
+            PlaylistVirtualRow::Queue { queue_index: 0 },
+            false,
+        );
         match case {
             Resolving => {}
             Rejected => wait_until("B rejected", || {
@@ -2563,7 +2626,11 @@ fn removing_a_resolving_or_loading_cut_in_keeps_its_predecessor() {
             app.step_media(1, true, Instant::now()),
             StepAction::OpenMediaUri { .. }
         ));
-        start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+        start_queued_plugin_row(
+            &mut app,
+            PlaylistVirtualRow::Queue { queue_index: 0 },
+            false,
+        );
         if !during_resolve {
             wait_for_queued_open(&mut app);
         }
@@ -3077,8 +3144,7 @@ fn manual_http_probe_keeps_the_selected_occurrence_across_queue_edits() {
             "B",
             Kind::Audio,
         ));
-        app.select_manual_queue();
-        start_http_probe(&mut app, &a);
+        start_http_probe(&mut app, &a, true);
         assert!(app.move_queue_slot(0, 1));
         if removed {
             assert_eq!(app.remove_queue_at(1).unwrap().title, "A2");
@@ -3192,13 +3258,16 @@ fn loaded_uses_admission_privacy_for_plugin_and_http_history_and_progress() {
                     Kind::Audio,
                 ));
             }
-            app.select_manual_queue();
             let uri = app.catalog.queue().get(0).unwrap().uri.clone();
             if plugin {
-                start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 });
+                start_queued_plugin_row(
+                    &mut app,
+                    PlaylistVirtualRow::Queue { queue_index: 0 },
+                    true,
+                );
                 wait_for_queued_open(&mut app);
             } else {
-                start_http_probe(&mut app, &uri);
+                start_http_probe(&mut app, &uri, true);
                 app.catalog.cancel_remote_load();
                 app.playback.commit_media_open_generation();
                 app.playback.session_mut().uri = Some(uri.clone());

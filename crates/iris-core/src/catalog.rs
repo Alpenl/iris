@@ -503,12 +503,17 @@ pub fn step_index(len: usize, slot: usize, delta: isize, wrap: bool) -> Option<u
         })
 }
 
-/// Positions are in either base or shuffle order. A native open can target
-/// a different occurrence of the cursor URI. Only admission promotes its gap.
+// A decoder may still finish while a newer request is being prepared.
+// Each can target a different occurrence of the playing URI.
+type PendingSelections<T> = [Option<T>; 2];
+const PREPARING: usize = 0;
+const ADMITTED: usize = 1;
+
+/// Positions are in either base or shuffle order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RemovalGaps {
     recent: Vec<(MediaUri, usize)>,
-    preparing: Option<usize>,
+    pending: PendingSelections<usize>,
 }
 
 impl RemovalGaps {
@@ -525,7 +530,7 @@ impl RemovalGaps {
         self.recent
             .iter_mut()
             .map(|(_, slot)| slot)
-            .chain(&mut self.preparing)
+            .chain(self.pending.iter_mut().flatten())
     }
 
     fn shift_for_removal(&mut self, index: usize) {
@@ -622,7 +627,7 @@ pub struct PlayQueue {
     #[serde(skip)]
     cursor: Option<MediaUri>,
     #[serde(skip)]
-    preparing: Option<MediaUri>,
+    pending: PendingSelections<MediaUri>,
     /// Insertion points left by recent removals, preserving the active item's anchor across consecutive deletes.
     #[serde(skip)]
     removed: RemovalGaps,
@@ -682,14 +687,16 @@ impl PlayQueue {
     /// Replace all runtime queue state while preserving the window's revision lineage.
     pub fn replace(&mut self, mut queue: Self) {
         queue.revision = self.revision.wrapping_add(1);
-        queue.preparing = self.preparing.take();
-        let detached = queue
-            .preparing
-            .as_ref()
-            .is_some_and(|uri| !queue.contains(uri));
-        queue.removed.preparing = detached.then_some(0);
-        queue.removed_shuffle.preparing =
-            (detached && queue.order == QueueOrder::Shuffle).then_some(0);
+        queue.pending = std::mem::take(&mut self.pending);
+        for (stage, selection) in queue.pending.iter().enumerate() {
+            // A replacement can keep a live selection, but a previously deleted
+            // occurrence cannot be revived by inserting the same URI again.
+            let detached = self.removed.pending[stage].is_some()
+                || selection.as_ref().is_some_and(|uri| !queue.contains(uri));
+            queue.removed.pending[stage] = detached.then_some(0);
+            queue.removed_shuffle.pending[stage] =
+                (detached && queue.order == QueueOrder::Shuffle).then_some(0);
+        }
         *self = queue;
     }
 
@@ -795,16 +802,31 @@ impl PlayQueue {
     /// Remember the selected row during asynchronous preparation without
     /// changing which item is currently playing. Cancellation drops the request.
     pub fn prepare_selection(&mut self, uri: Option<&MediaUri>) {
-        self.preparing = uri.filter(|uri| self.contains(uri)).cloned();
-        self.removed.preparing = None;
-        self.removed_shuffle.preparing = None;
+        self.pending[PREPARING] = uri.filter(|uri| self.contains(uri)).cloned();
+        self.removed.pending[PREPARING] = None;
+        self.removed_shuffle.pending[PREPARING] = None;
     }
 
-    /// Session admission selects either the surviving row or the gap it left.
+    /// Reserve the prepared occurrence until the decoder confirms or fails.
+    /// The current cursor and its removal gap remain in effect meanwhile.
+    pub fn admit_selection(&mut self) {
+        self.pending[ADMITTED] = self.pending[PREPARING].take();
+        self.removed.pending[ADMITTED] = self.removed.pending[PREPARING].take();
+        self.removed_shuffle.pending[ADMITTED] = self.removed_shuffle.pending[PREPARING].take();
+    }
+
+    /// Immediately select the prepared row for opens that reserve the cursor at admission.
     pub fn select_prepared(&mut self, uri: &MediaUri) -> bool {
-        let selected = self.preparing.take();
-        let base = self.removed.preparing.take();
-        let shuffle = self.removed_shuffle.preparing.take();
+        self.admit_selection();
+        self.finish_admission(Some(uri))
+    }
+
+    /// Select the surviving row or the gap it left. Failure releases only this request.
+    pub fn finish_admission(&mut self, loaded: Option<&MediaUri>) -> bool {
+        let selected = self.pending[ADMITTED].take();
+        let base = self.removed.pending[ADMITTED].take();
+        let shuffle = self.removed_shuffle.pending[ADMITTED].take();
+        let Some(uri) = loaded else { return false };
         if selected.as_ref() == Some(uri)
             && let Some(position) = base
         {
@@ -1026,7 +1048,7 @@ impl PlayQueue {
         let Some(index) = self.position_of(&item.uri) else {
             return false;
         };
-        self.detach_preparing_row(&item.uri, index);
+        self.detach_pending_rows(index, index, None);
         self.items[index] = item.clone();
         self.invalidate_rows();
         true
@@ -1119,10 +1141,15 @@ impl PlayQueue {
             .is_some()
     }
 
-    fn detach_preparing_row(&mut self, uri: &MediaUri, index: usize) {
-        if self.preparing.as_ref() == Some(uri) && self.removed.preparing.is_none() {
-            self.removed.preparing = Some(index);
-            self.removed_shuffle.preparing = self.shuffle_plan.iter().position(|&ix| ix == index);
+    fn detach_pending_rows(&mut self, index: usize, base: usize, shuffle: Option<usize>) {
+        for (stage, selection) in self.pending.iter().enumerate() {
+            if selection.as_ref() == Some(&self.items[index].uri)
+                && self.removed.pending[stage].is_none()
+            {
+                self.removed.pending[stage] = Some(base);
+                self.removed_shuffle.pending[stage] =
+                    shuffle.or_else(|| self.shuffle_plan.slot(index));
+            }
         }
     }
 
@@ -1156,7 +1183,7 @@ impl PlayQueue {
         self.uri_index.retain(|_, i| remap(i));
         let mut slots = Vec::new();
         if self.order == QueueOrder::Shuffle {
-            // There are at most LIMIT recent gaps and one pending selection.
+            // There are at most LIMIT recent gaps and two pending selections.
             for gap in self.removed_shuffle.positions_mut() {
                 *gap = self.shuffle_plan[..*gap]
                     .iter()
@@ -1175,11 +1202,8 @@ impl PlayQueue {
         // Descending deletions retain the lowest LIMIT rows plus the pinned
         // cursor. Pending playback has its own gap, independent of that limit.
         for (rank, &i) in indices.iter().enumerate().rev() {
+            self.detach_pending_rows(i, before[i], slots.get(i).copied());
             let uri = &self.items[i].uri;
-            if self.preparing.as_ref() == Some(uri) && self.removed.preparing.is_none() {
-                self.removed.preparing = Some(before[i]);
-                self.removed_shuffle.preparing = slots.get(i).copied();
-            }
             if rank < RemovalGaps::LIMIT || self.cursor.as_ref() == Some(uri) {
                 self.removed.remember(uri, before[i], self.cursor.as_ref());
                 if let Some(&slot) = slots.get(i) {
@@ -1205,7 +1229,7 @@ impl PlayQueue {
         self.uri_index.clear();
         self.cursor = None;
         self.removed.recent.clear();
-        self.removed.preparing = self.preparing.as_ref().map(|_| 0);
+        self.removed.pending = self.pending.each_ref().map(|row| row.as_ref().map(|_| 0));
         self.shuffle_plan.edit().clear();
         self.removed_shuffle = RemovalGaps::default();
     }
@@ -2007,6 +2031,41 @@ mod tests {
     }
 
     #[test]
+    fn playing_admitted_and_preparing_occurrences_of_one_uri_have_independent_gaps() {
+        for order in [QueueOrder::Sequential, QueueOrder::Shuffle] {
+            let mut queue = PlayQueue::new();
+            queue.set_order_with_seed(order, 17);
+            let [a, b, c, d] = [0, 1, 2, 3].map(audio_item);
+            queue.push(a.clone());
+            queue.select(Some(a.uri.clone()));
+            assert!(queue.remove(&a.uri));
+            queue.push(b.clone());
+            queue.push(a.clone());
+            queue.prepare_selection(Some(&a.uri));
+            queue.admit_selection();
+            assert!(queue.remove(&a.uri));
+            queue.push(c.clone());
+            queue.push(a.clone());
+            queue.prepare_selection(Some(&a.uri));
+            assert!(queue.remove(&a.uri));
+            queue.push(d.clone());
+            queue.push(a.clone());
+            // B follows the playing occurrence, C the decoder's, D the new request's.
+            let mut failed = queue.clone();
+            assert!(!failed.finish_admission(None));
+            assert_eq!(failed.step_with_order(&a.uri, 1, false), Some(&b));
+            assert!(failed.select_prepared(&a.uri));
+            assert_eq!(failed.step_with_order(&a.uri, 1, false), Some(&d));
+
+            queue.prepare_selection(None);
+            assert_eq!(queue.step_with_order(&a.uri, 1, false), Some(&b));
+            assert!(queue.finish_admission(Some(&a.uri)));
+            assert_eq!(queue.current_position(&a.uri), None);
+            assert_eq!(queue.step_with_order(&a.uri, 1, false), Some(&c));
+        }
+    }
+
+    #[test]
     fn preparing_a_row_preserves_both_the_playing_and_pending_gaps() {
         for order in [QueueOrder::Sequential, QueueOrder::Shuffle] {
             let mut queue = PlayQueue::new();
@@ -2352,7 +2411,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_preserves_live_preparing_item_and_detaches_only_when_absent() {
+    fn replace_keeps_live_selections_and_never_revives_a_removed_occurrence() {
         let mk = |n: usize| {
             QueueItem::new(
                 MediaUri::Local(PathBuf::from(format!("/q/{n}.mp4"))),
@@ -2374,7 +2433,23 @@ mod tests {
         assert_eq!(q.current_position(&u2), Some(1));
         assert_eq!(q.step(&u2, 1, false).map(|i| &i.uri), Some(&mk(3).uri));
 
-        // 2. Preparing item absent from replacement queue detaches to gap 0 so Next plays head.
+        // The admitted occurrence was removed, then a fresh request selected its
+        // replacement. A whole-list swap must keep the two choices distinct.
+        q.prepare_selection(Some(&u2));
+        q.admit_selection();
+        assert!(q.remove(&u2));
+        q.push(mk(2));
+        q.prepare_selection(Some(&u2));
+        let mut fresh = PlayQueue::new();
+        fresh.extend([mk(5), mk(2)]);
+        q.replace(fresh);
+        assert!(q.finish_admission(Some(&u2)));
+        assert_eq!(q.current_position(&u2), None);
+        assert_eq!(q.step(&u2, 1, false).map(|i| &i.uri), Some(&mk(5).uri));
+        assert!(q.select_prepared(&u2));
+        assert_eq!(q.current_position(&u2), Some(1));
+
+        // A missing item detaches to gap 0 so Next plays the head.
         let mut q_detached = PlayQueue::new();
         q_detached.extend([mk(1), mk(2)]);
         q_detached.prepare_selection(Some(&u2));

@@ -972,8 +972,10 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     app.begin_local_open(Some(dir.join("B.jpg")));
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.cancel_in_flight_media_loads();
-    let _remote =
-        app.begin_remote_stream_open(&MediaUri::HttpUrl("https://example.org/probe".into()));
+    let _remote = app.begin_remote_stream_open(
+        &MediaUri::HttpUrl("https://example.org/probe".into()),
+        false,
+    );
     assert!(app.playback.pending_path().is_none());
     assert!(app.begin_host_annotation(rate).is_err());
     assert!(
@@ -2286,7 +2288,9 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
         StepAction::OpenMediaUri { .. }
     ));
     assert!(app.catalog.queue_return_anchor().is_some());
-    app.select_manual_queue();
+    app.playback.session_mut().local_path = Some(t1.clone());
+    app.catalog.prepare_native_queue_item(Some(&u1), true);
+    app.finish_media_open();
     assert!(app.catalog.queue_return_anchor().is_none());
 
     // Default setting is `OnEof::Pause`, yet playing inside a non-empty PlayQueue must
@@ -3815,8 +3819,13 @@ fn a_deferred_history_refresh_updates_favorite_titles_on_the_first_successful_sa
 }
 
 // Use the real directory scan and model commit, controlling only the decoder's reply.
-fn admit_local_video(app: &mut AppModel<MockAppSession>, path: &Path, loaded: bool) {
-    let job = app.begin_local_open(Some(path.to_owned()));
+fn admit_local_video(
+    app: &mut AppModel<MockAppSession>,
+    path: &Path,
+    loaded: bool,
+    intent: crate::LocalOpenIntent,
+) {
+    let job = app.begin_local_uri_open(MediaUri::from(path), intent);
     let prepared = iris_core::player::prepare(path, None).unwrap();
     assert!(app.playback.accept_prepared_local_load(job).is_some());
     let session = app.playback.session_mut();
@@ -3831,7 +3840,7 @@ fn admit_local_video(app: &mut AppModel<MockAppSession>, path: &Path, loaded: bo
 fn native_admission_shows_the_new_folder_even_if_decoding_fails() {
     let dir = TempAppDir::new("admit-folder");
     let (mut app, _, store, old) = build_test_app_model(&dir);
-    admit_local_video(&mut app, &old, true);
+    admit_local_video(&mut app, &old, true, crate::LocalOpenIntent::Select);
     let old = MediaUri::Local(old);
     let source = app.catalog.play_source_revision();
     let folder = dir.join("other");
@@ -3841,7 +3850,7 @@ fn native_admission_shows_the_new_folder_even_if_decoding_fails() {
         std::fs::write(&file, b"stub").unwrap();
         file
     });
-    admit_local_video(&mut app, &bad, false);
+    admit_local_video(&mut app, &bad, false, crate::LocalOpenIntent::Select);
     let now = Instant::now();
     let failure = app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
     assert_eq!(failure.error_code, Some(-13));
@@ -3861,7 +3870,7 @@ fn native_admission_shows_the_new_folder_even_if_decoding_fails() {
         std::slice::from_ref(&old)
     );
 
-    admit_local_video(&mut app, &good, false);
+    admit_local_video(&mut app, &good, false, crate::LocalOpenIntent::Select);
     let loaded = app.process_session_updates(vec![SessionEvent::Loaded], false, now);
     assert!(loaded.media_open_confirmed);
     assert_eq!(app.catalog.current_playable_number(), Some(2));
@@ -3877,7 +3886,7 @@ fn native_admission_refreshes_a_peer_once_when_the_item_is_confirmed() {
     let (mut app, _, store, media) = build_test_app_model(&dir);
     let (mut peer, ..) = build_test_app_model(&dir);
     let now = Instant::now();
-    admit_local_video(&mut app, &media, false);
+    admit_local_video(&mut app, &media, false, crate::LocalOpenIntent::Select);
     assert!(Store::load_from_dir(&store).recent().is_empty());
     let mut published = 0;
     for event in [
@@ -3934,8 +3943,12 @@ fn directory_turns_use_the_selected_order_through_preparation_admission_and_conf
                 assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Same", Kind::Video)));
             }
             app.set_queue_order(order);
-            app.select_manual_queue();
-            admit_local_video(&mut app, selected.as_local_path().unwrap(), true);
+            admit_local_video(
+                &mut app,
+                selected.as_local_path().unwrap(),
+                true,
+                crate::LocalOpenIntent::ManualQueue,
+            );
             assert_eq!(&app.catalog.play_source_shuffle().order()[..], &[0, 2, 1]);
             let saved = std::fs::read(store.join("queue.json")).unwrap();
             let job = app.begin_local_uri_open(selected.clone(), crate::LocalOpenIntent::Select);
@@ -3966,8 +3979,12 @@ fn directory_turns_use_the_selected_order_through_preparation_admission_and_conf
                 &target(app.step_media_with_mode(delta, true, source != OnEof::Shuffle, now)),
                 opposite
             );
-            app.select_manual_queue();
-            admit_local_video(&mut app, selected.as_local_path().unwrap(), true);
+            admit_local_video(
+                &mut app,
+                selected.as_local_path().unwrap(),
+                true,
+                crate::LocalOpenIntent::ManualQueue,
+            );
             assert_eq!(app.effective_playback_mode(), manual);
             assert!(matches!(app.step_media(delta, true, now),
                 StepAction::OpenMediaUri { uri, .. } if uri == other));
@@ -3992,7 +4009,7 @@ fn photo_directory_selection_allows_a_turn_before_and_after_admission() {
     app.playback.session_mut().local_path = prepared.target().map(Path::to_owned);
     app.playback.session_mut().kind = Some(Kind::Photo);
     assert!(app.push_queue_item(QueueItem::new(b.clone(), "B", Kind::Photo)));
-    app.select_manual_queue();
+    app.catalog.prepare_native_queue_item(Some(&b), true);
     app.finish_media_open();
     assert!(app.is_queue_active_for_current());
     assert!(!app.can_step_photo(-1));
@@ -4203,7 +4220,7 @@ fn missing_source_suggests_install_without_interrupting_playback() {
     let pid = "example.uninstalled";
     let action = app.plugins().source_setup_action(pid).unwrap();
     assert!(matches!(action, "安装插件" | "Install plugin"));
-    let out = app.resolve_plugin_uri(pid, "videos", "a", None, Instant::now());
+    let out = app.resolve_plugin_uri(pid, "videos", "a", None, false, Instant::now());
     assert!(out.effects.iter().any(|effect| matches!(effect,
         crate::plugins::PluginSideEffect::ShowToast { message, is_error: true } if message.contains(action) && message.contains(pid)
     )));
@@ -4343,8 +4360,7 @@ fn bulk_removal_detaches_an_already_playing_file_beyond_the_recent_gaps() {
         StepAction::OpenMediaUri { uri, .. } if uri == next.uri));
 
     // Manually opening the newly added occurrence reattaches the row.
-    app.select_manual_queue();
-    let job = app.begin_local_open(Some(media));
+    let job = app.begin_local_uri_open(MediaUri::Local(media), crate::LocalOpenIntent::ManualQueue);
     assert!(app.playback.accept_prepared_local_load(job).is_some());
     app.finish_media_open();
     assert_eq!(app.playlist_view().current_queue_index(), Some(1));
@@ -5234,13 +5250,13 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     // 3. Slow remote load on Window 1 yielded while probing stays paused on completion.
     w1.playback.session_mut().commands.clear();
     let url = MediaUri::HttpUrl("https://example.org/probe".into());
-    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open(&url);
+    let (remote_gen, _cancel, _slot) = w1.begin_remote_stream_open(&url, false);
     assert!(w1.has_media_load_pending());
     assert!(w1.yield_playback_to_sibling());
     assert!(w1.playback.accept_prepared_load(remote_gen));
     w1.cancel_in_flight_media_loads();
     // Simulate `open_remote` resetting the session to `Opening` unpaused before `finish_media_open`.
-    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open(&url);
+    let (remote_gen2, _cancel2, _slot2) = w1.begin_remote_stream_open(&url, false);
     assert!(w1.yield_playback_to_sibling());
     assert!(w1.playback.accept_prepared_load(remote_gen2));
     w1.catalog.cancel_remote_load();

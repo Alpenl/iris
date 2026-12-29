@@ -754,15 +754,26 @@ impl CatalogController {
         self.queue.prepare_selection(None);
     }
 
-    pub(crate) fn prepare_native_queue_item(&mut self, uri: Option<&MediaUri>) {
-        self.jobs.native_preparation = uri.map(|_| NativePreparation::Automatic);
+    /// Bind the choice to this preparation or HTTP probe, never to a later request.
+    pub(crate) fn prepare_native_queue_item(&mut self, uri: Option<&MediaUri>, manual: bool) {
+        self.jobs.native_preparation = uri.map(|uri| {
+            if manual {
+                NativePreparation::ManualQueue(uri.clone())
+            } else {
+                NativePreparation::Automatic
+            }
+        });
         // A batch edit may retire the cut-in before preparation finishes.
         self.queue.prepare_selection(uri);
     }
 
+    pub(crate) fn clear_native_preparation(&mut self) {
+        self.prepare_native_queue_item(None, false);
+    }
+
     pub(crate) fn clear_native_open(&mut self) {
-        self.prepare_native_queue_item(None);
-        self.jobs.opening_native = None;
+        self.clear_native_preparation();
+        self.discard_opening_native();
     }
 
     pub(crate) fn admit_native(&mut self, generation: u64, uri: MediaUri, item: NativeOpen) {
@@ -773,13 +784,43 @@ impl CatalogController {
         self.jobs.opening_native.as_ref()
     }
 
-    pub(crate) fn take_opening_native(&mut self) -> Option<(u64, MediaUri, NativeOpen)> {
-        self.jobs.opening_native.take()
+    pub(crate) fn take_opening_native(
+        &mut self,
+        generation: u64,
+        current: Option<&MediaUri>,
+    ) -> Option<(MediaUri, NativeOpen)> {
+        let (admitted, uri, item) = self.jobs.opening_native.take()?;
+        if admitted != generation || current != Some(&uri) {
+            self.queue.finish_admission(None);
+            return None;
+        }
+        Some((uri, item))
+    }
+
+    pub(crate) fn discard_opening_native(&mut self) {
+        if self.jobs.opening_native.take().is_some() {
+            self.queue.finish_admission(None);
+        }
+    }
+
+    pub(crate) fn confirm_manual_queue(&mut self, uri: &MediaUri) {
+        self.queue.finish_admission(Some(uri));
+        self.queue_return = None;
+        self.selected_source = None;
     }
 
     fn preparing_source(&self, uri: &MediaUri) -> bool {
         matches!(&self.jobs.native_preparation,
             Some(NativePreparation::Directory(target)) if target == uri)
+    }
+
+    pub(crate) fn opening_manual_queue(&self, uri: &MediaUri) -> bool {
+        match &self.jobs.native_preparation {
+            Some(NativePreparation::ManualQueue(target)) => target == uri,
+            Some(_) => false,
+            None => matches!(self.opening_native(),
+                Some((_, target, NativeOpen::ManualQueue)) if target == uri),
+        }
     }
 
     fn opening_source(&self, uri: &MediaUri) -> bool {
@@ -805,8 +846,13 @@ impl CatalogController {
         uri: &MediaUri,
         replay: Option<QueueReplay>,
     ) -> NativeOpen {
+        self.discard_opening_native();
         if replay.is_some() {
             return NativeOpen::Queue(replay);
+        }
+        if self.opening_manual_queue(uri) {
+            self.queue.admit_selection();
+            return NativeOpen::ManualQueue;
         }
         if self.preparing_source(uri) || self.explicitly_selected(uri) {
             return NativeOpen::Source(SourceOrigin::Catalog);
@@ -882,14 +928,19 @@ impl CatalogController {
                     origin,
                 });
             }
-            ConfirmedStreamItem::Queue { uri, replay, entry } => {
+            ConfirmedStreamItem::Queue {
+                uri,
+                replay,
+                entry,
+                interrupted,
+            } => {
                 if replay.is_some_and(|target| !self.queue_replay_matches(&uri, target)) {
                     // A late load may still play. It cannot claim a newly
                     // edited row with the same URI, or rewrite the queue.
                     self.select_playlist_source(uri);
                     return;
                 }
-                if !self.owns_interrupted_open(&uri, replay) {
+                if !interrupted || !self.owns_interrupted_open(&uri, replay) {
                     self.queue_return = None;
                 }
                 if let Some(target) = replay {
@@ -977,11 +1028,15 @@ impl CatalogController {
     }
 
     pub(crate) fn navigates_queue(&self, uri: &MediaUri) -> bool {
-        !self.opening_source(uri) && self.is_queue_active(Some(uri))
+        self.opening_manual_queue(uri)
+            || (!self.opening_source(uri) && self.is_queue_active(Some(uri)))
     }
 
     fn step_origin<'a>(&self, current: Option<&'a MediaUri>, delta: isize) -> StepOrigin<'a> {
         if let Some(uri) = current {
+            if self.opening_manual_queue(uri) {
+                return StepOrigin::Queue;
+            }
             if self.opening_source(uri) {
                 // A directory click may overlap the interrupted list or queue.
                 // A turn in a captured source can also point outside the visible directory.
@@ -1367,7 +1422,7 @@ impl CatalogController {
                 replay: Some(replay),
             });
         };
-        let (intent, folder) = self.queue_intent(plugins, &uri, Some(replay));
+        let (intent, folder) = self.queue_intent(plugins, &uri, Some(replay), false);
         let out = self.with_plugin_parts(|store, active_source| {
             let mut ctx = PluginContext {
                 player,
@@ -1584,17 +1639,6 @@ impl CatalogController {
             uri: first.uri,
             title: Some(first.title),
         }
-    }
-
-    pub fn select_manual_queue(&mut self) {
-        if self
-            .queue_return
-            .take()
-            .is_some_and(|ret| ret.awaiting_load)
-        {
-            self.queue.select(None);
-        }
-        self.selected_source = None;
     }
 
     fn play_source_position(&self, uri: &MediaUri) -> Option<usize> {

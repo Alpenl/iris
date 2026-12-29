@@ -162,10 +162,14 @@ impl PluginController {
             self.stream.active_stream_meta = None;
             self.stream.active_binding = None;
             if !preserve_source {
-                self.stream.clear_playlist();
+                self.clear_source_playlist();
             }
             self.stream.clear_resolved_timeline();
         }
+    }
+
+    pub(crate) fn clear_source_playlist(&mut self) {
+        self.stream.clear_playlist();
     }
 
     pub fn close_browse(&mut self, active_source: &mut ActiveSource) -> PluginBatchOutcome {

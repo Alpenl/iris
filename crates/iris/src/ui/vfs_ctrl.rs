@@ -221,10 +221,30 @@ impl WindowShell {
         fallback_title: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.open_media_selection(uri, fallback_title, false, cx);
+    }
+
+    pub(super) fn open_media_selection(
+        &mut self,
+        uri: &MediaUri,
+        fallback_title: Option<String>,
+        manual_queue: bool,
+        cx: &mut Context<Self>,
+    ) {
         match uri {
+            MediaUri::Local(_) | MediaUri::Archive { .. } if manual_queue => {
+                self.start_local_open(
+                    uri.clone(),
+                    iris_app::LocalOpenIntent::ManualQueue,
+                    None,
+                    cx,
+                );
+            }
             MediaUri::Local(path) => self.open_path(path, cx),
             MediaUri::Archive { archive, entry } => self.open_archive_entry(archive, entry, cx),
-            MediaUri::HttpUrl(url) => self.open_direct_stream_url(url, fallback_title, cx),
+            MediaUri::HttpUrl(url) => {
+                self.open_direct_stream(url, fallback_title, None, manual_queue, cx)
+            }
             MediaUri::Plugin {
                 plugin_id,
                 source_id,
@@ -237,6 +257,7 @@ impl WindowShell {
                     source_id,
                     entry_id,
                     fallback_title,
+                    manual_queue,
                     Instant::now(),
                 );
                 self.apply_plugin_outcome(out, None, cx);
@@ -435,7 +456,7 @@ impl WindowShell {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.open_direct_stream(raw_url, title, None, cx);
+        self.open_direct_stream(raw_url, title, None, false, cx);
     }
 
     fn open_direct_stream(
@@ -443,6 +464,7 @@ impl WindowShell {
         raw_url: &str,
         title: Option<String>,
         replay: Option<iris_app::QueueReplay>,
+        manual_queue: bool,
         cx: &mut Context<Self>,
     ) {
         let loc = self.ui_locale();
@@ -457,7 +479,7 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, None, cx);
                 self.overlays.close_variants_popover();
                 self.sync_favorite_scan_handle();
-                self.open_remote_media(*req, replay, cx);
+                self.open_remote_media(*req, replay, manual_queue, cx);
             }
         }
     }
@@ -466,6 +488,7 @@ impl WindowShell {
         &mut self,
         mut req: RemoteMediaRequest,
         replay: Option<iris_app::QueueReplay>,
+        manual_queue: bool,
         cx: &mut Context<Self>,
     ) {
         self.cancel_media_loads();
@@ -475,7 +498,8 @@ impl WindowShell {
             return;
         }
         self.overlays.close_menus();
-        let (generation, worker_cancel, slot) = self.app.begin_remote_stream_open(&req.uri);
+        let (generation, worker_cancel, slot) =
+            self.app.begin_remote_stream_open(&req.uri, manual_queue);
         self.notify_ui(cx);
 
         let sniff_kind = req.kind != Kind::Photo
@@ -558,7 +582,9 @@ impl WindowShell {
                 (MediaUri::Local(_) | MediaUri::Archive { .. }, Some(replay)) => {
                     self.start_local_open(uri, iris_app::LocalOpenIntent::Replay(replay), None, cx);
                 }
-                (MediaUri::HttpUrl(url), replay) => self.open_direct_stream(url, title, replay, cx),
+                (MediaUri::HttpUrl(url), replay) => {
+                    self.open_direct_stream(url, title, replay, false, cx)
+                }
                 _ => self.open_media_uri(&uri, title, cx),
             },
             StepAction::OpenCatalogItem(item) => {

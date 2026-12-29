@@ -1095,18 +1095,10 @@ impl PluginController {
         }
     }
 
-    pub(crate) fn opening_queue_replay(
-        &self,
-        uri: &MediaUri,
-    ) -> Option<crate::playback::QueueReplay> {
+    pub(crate) fn opening_origin(&self, uri: &MediaUri) -> Option<&super::PlaybackOrigin> {
         let opening = self.stream.opening.as_ref()?;
-        if &opening.uri != uri || !opening.is_current(self.window.generation()) {
-            return None;
-        }
-        match &opening.request.intent.origin {
-            super::PlaybackOrigin::Queue { replay, .. } => *replay,
-            _ => None,
-        }
+        (&opening.uri == uri && opening.is_current(self.window.generation()))
+            .then_some(&opening.request.intent.origin)
     }
 
     /// A loadfile acknowledgement only starts the operation. Commit the selected item after
@@ -1259,6 +1251,7 @@ impl PluginController {
                     uri: loaded,
                     replay,
                     entry,
+                    interrupted,
                 })
             }
             PlaybackOrigin::Occurrence {

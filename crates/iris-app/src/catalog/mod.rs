@@ -394,6 +394,7 @@ struct CatalogJobs {
 enum NativePreparation {
     Automatic,
     Directory(MediaUri),
+    ManualQueue(MediaUri),
 }
 
 /// A plain open identifies an activity but leaves queue membership free to
@@ -402,6 +403,7 @@ enum NativePreparation {
 pub(crate) enum NativeOpen {
     Source(SourceOrigin),
     Queue(Option<crate::QueueReplay>),
+    ManualQueue,
 }
 
 #[derive(Clone, Copy)]

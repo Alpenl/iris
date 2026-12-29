@@ -288,7 +288,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (Option<u64>, Option<Option<NowPlayingSnapshot>>) {
         match effect {
             PluginSideEffect::MediaResolveStarted => {
-                self.catalog.prepare_native_queue_item(None);
+                self.catalog.clear_native_preparation();
                 self.catalog.cancel_remote_load();
                 let generation = self.playback.begin_plugin_resolve();
                 let np = self.playback.poll_now_playing(true, now);
@@ -493,6 +493,7 @@ impl<S: SessionPort> AppModel<S> {
         source_id: &str,
         entry_id: &str,
         title: Option<String>,
+        manual_queue: bool,
         now: Instant,
     ) -> PluginBatchOutcome {
         let uri = iris_core::media_uri::MediaUri::Plugin {
@@ -507,10 +508,12 @@ impl<S: SessionPort> AppModel<S> {
             title,
             variant: None,
         };
-        if !self.catalog.is_queue_active(Some(&uri)) {
+        if !manual_queue && !self.catalog.is_queue_active(Some(&uri)) {
             return self.open_plugin_item(params, None, None, now);
         }
-        let (intent, folder) = self.catalog.queue_intent(&self.plugins, &uri, None);
+        let (intent, folder) = self
+            .catalog
+            .queue_intent(&self.plugins, &uri, None, manual_queue);
         self.run_plugin_outcome(|ctrl, mut ctx| {
             ctrl.resolve_in_folder_with_intent(&mut ctx, params, folder, intent, now)
         })

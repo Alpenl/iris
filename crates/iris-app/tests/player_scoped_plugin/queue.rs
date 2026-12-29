@@ -69,8 +69,7 @@ fn leaving_privacy_after_queue_admission_keeps_the_item_private() {
     let uri = MediaUri::from(a.clone());
     app.set_privacy_mode(true);
     assert!(app.push_queue_item(QueueItem::new(uri.clone(), "A", Kind::Audio)));
-    app.select_manual_queue();
-    let generation = app.begin_local_open(Some(a.clone()));
+    let generation = app.begin_local_uri_open(uri.clone(), iris_app::LocalOpenIntent::ManualQueue);
     assert!(matches!(
         commit(&mut app, generation, &a),
         MediaOpenCommit::Opened { .. }
@@ -95,8 +94,10 @@ fn local_preparation_cannot_claim_a_reinserted_alias() {
     let a = audio(&dir, "A.wav");
     let item = |title| QueueItem::new(MediaUri::from(a.clone()), title, Kind::Audio);
     assert!(app.push_queue_item(item("A2")));
-    app.select_manual_queue();
-    let generation = app.begin_local_open(Some(a.clone()));
+    let generation = app.begin_local_uri_open(
+        MediaUri::from(a.clone()),
+        iris_app::LocalOpenIntent::ManualQueue,
+    );
     assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
     assert!(app.push_queue_item(item("A1")));
     assert!(matches!(

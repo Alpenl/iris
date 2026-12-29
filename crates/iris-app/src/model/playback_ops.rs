@@ -1291,12 +1291,13 @@ impl<S: SessionPort> AppModel<S> {
             self.confirm_opened_item(item);
             report.media_open_confirmed = true;
         } else if report.error_code.is_some() {
-            self.catalog.take_opening_native();
+            self.catalog.discard_opening_native();
         } else if report.changes.loaded
             && self.playback.session().is_loaded()
-            && let Some((generation, uri, item)) = self.catalog.take_opening_native()
-            && generation == self.playback.committed_generation()
-            && self.playback.session().current_media_uri().as_ref() == Some(&uri)
+            && let Some((uri, item)) = self.catalog.take_opening_native(
+                self.playback.committed_generation(),
+                self.playback.session().current_media_uri().as_ref(),
+            )
         {
             self.confirm_native_open(uri, item);
             report.media_open_confirmed = true;

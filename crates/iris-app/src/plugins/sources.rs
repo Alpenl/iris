@@ -186,6 +186,7 @@ pub(crate) enum ConfirmedStreamItem {
     Source(SelectedSource),
     Queue {
         uri: MediaUri,
+        interrupted: bool,
         entry: Option<super::QueuedSourceEntry>,
         replay: Option<QueueReplay>,
     },

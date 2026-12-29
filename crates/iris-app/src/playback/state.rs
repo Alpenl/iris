@@ -431,6 +431,7 @@ pub struct QueueReplay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalOpenIntent {
     Select,
+    ManualQueue,
     Replay(QueueReplay),
     PhotoFallback,
 }
@@ -439,7 +440,7 @@ impl LocalOpenIntent {
     pub(crate) fn replay(self) -> Option<QueueReplay> {
         match self {
             Self::Replay(target) => Some(target),
-            Self::Select | Self::PhotoFallback => None,
+            Self::Select | Self::ManualQueue | Self::PhotoFallback => None,
         }
     }
 }

@@ -2069,7 +2069,6 @@ fn wasm_queue_indices_cannot_follow_a_reordered_row() {
     });
     app.playback_mut().session_mut().uri = Some(a.uri.clone());
     app.insert_queue_items(vec![a.clone(), b.clone(), c.clone()], None, false);
-    app.select_manual_queue();
     let _ = app.broadcast_plugin_queue_changed(Instant::now());
     let before = app.plugins().last_queue_event.unwrap();
 

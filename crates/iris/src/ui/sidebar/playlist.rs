@@ -686,8 +686,7 @@ impl WindowShell {
                 }
                 PlaylistEdit::Play => {
                     let item = view.queue_item_by_index(queue_index).unwrap().clone();
-                    self.app.select_manual_queue();
-                    self.open_media_uri(&item.uri, Some(item.title), cx);
+                    self.open_media_selection(&item.uri, Some(item.title), true, cx);
                 }
             },
             PlaylistVirtualRow::Source { .. } if edit == PlaylistEdit::Play => {

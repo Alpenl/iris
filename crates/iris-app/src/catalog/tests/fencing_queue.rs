@@ -39,6 +39,7 @@ fn confirmed_queue_step(rig: &mut CatalogRig, cur: &MediaUri, opts: StepOptions)
                 uri: uri.clone(),
                 entry: None,
                 replay: *replay,
+                interrupted: true,
             },
         );
         rig.catalog
@@ -454,7 +455,7 @@ fn photo_link_keeps_its_prefetch_key_and_queue_position_after_open() {
     let [a, b, c] = [a, b, c].map(MediaUri::from);
     let plan = catalog.photo_prefetch_plan(Some(&a), Some(&a), 1, 0, &[]);
     assert_eq!(plan.targets[1].uri, b);
-    catalog.prepare_native_queue_item(Some(&b));
+    catalog.prepare_native_queue_item(Some(&b), false);
     let prepared = iris_core::player::prepare(b.as_local_path().unwrap(), None).unwrap();
     let opened = prepared.target_uri().unwrap();
     assert_eq!(opened, plan.targets[1].uri);
@@ -1277,7 +1278,6 @@ fn restart_keeps_the_manual_list_but_only_current_arrangements_interrupt_the_sou
         rig.show_directory(folder, entries, Some(&anchor), anchor.as_local_path());
 
         // The very same URI can continue the saved queue or start the directory.
-        rig.catalog.select_manual_queue();
         assert!(matches!(rig.step(Some(&anchor), WRAP_NEXT),
             StepAction::OpenMediaUri { uri, .. } if uri == other));
         rig.catalog.select_playlist_source(anchor.clone());
@@ -1404,7 +1404,7 @@ fn ordinary_open_follows_the_manual_queue_regardless_of_when_the_current_row_was
             app.finish_media_open();
             assert!(matches!(app.step_media(1, false, now), StepAction::Noop));
             assert_eq!(app.catalog.queue().items(), saved);
-            app.select_manual_queue();
+            app.catalog.prepare_native_queue_item(Some(&current), true);
         }
         // A plain reopen and a restart both resume the matching list.
         for restart in [false, true] {
@@ -1436,8 +1436,7 @@ fn ordinary_open_follows_the_manual_queue_regardless_of_when_the_current_row_was
         assert_eq!(app.catalog.queue().items(), saved);
 
         // Selecting the manual row again wins even with an identical target.
-        app.select_manual_queue();
-        let generation = app.begin_local_uri_open(current, crate::LocalOpenIntent::Select);
+        let generation = app.begin_local_uri_open(current, crate::LocalOpenIntent::ManualQueue);
         assert!(
             app.playback
                 .accept_prepared_local_load(generation)
@@ -1456,10 +1455,11 @@ fn admit_local(
     app: &mut crate::AppModel<crate::test_support::FakePlayer>,
     generation: u64,
     uri: &MediaUri,
+    intent: crate::LocalOpenIntent,
 ) {
     assert_eq!(
         app.playback.accept_prepared_local_load(generation),
-        Some(crate::LocalOpenIntent::Select)
+        Some(intent)
     );
     let player = app.playback.session_mut();
     player.uri = Some(uri.clone());
@@ -1470,7 +1470,7 @@ fn admit_local(
 
 fn load_local(app: &mut crate::AppModel<crate::test_support::FakePlayer>, uri: &MediaUri) {
     let generation = app.begin_local_uri_open(uri.clone(), crate::LocalOpenIntent::Select);
-    admit_local(app, generation, uri);
+    admit_local(app, generation, uri, crate::LocalOpenIntent::Select);
     app.playback.session_mut().simulate_loaded();
     app.process_session_updates(
         vec![iris_core::player::SessionEvent::Loaded],
@@ -1553,15 +1553,25 @@ fn reinsert_saved_row_during_open(admitted: bool) {
         StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
     load_local(&mut app, &scheduled);
 
-    let generation = app.begin_local_uri_open(saved.clone(), crate::LocalOpenIntent::Select);
+    let generation = app.begin_local_uri_open(saved.clone(), crate::LocalOpenIntent::ManualQueue);
     if admitted {
-        admit_local(&mut app, generation, &saved);
+        admit_local(
+            &mut app,
+            generation,
+            &saved,
+            crate::LocalOpenIntent::ManualQueue,
+        );
     }
     assert_eq!(app.remove_queue_at(0), Some(old));
     assert!(app.push_queue_item(new.clone()));
     let before = std::fs::read(data.join("queue.json")).unwrap();
     if !admitted {
-        admit_local(&mut app, generation, &saved);
+        admit_local(
+            &mut app,
+            generation,
+            &saved,
+            crate::LocalOpenIntent::ManualQueue,
+        );
     }
     app.playback.session_mut().simulate_loaded();
     app.process_session_updates(vec![iris_core::player::SessionEvent::Loaded], false, now);
@@ -1607,7 +1617,7 @@ fn cancelling_a_manual_open_keeps_the_cut_in_and_play_next_can_assign_the_saved_
         StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
     load_local(&mut app, &scheduled);
     let before = std::fs::read(data.join("queue.json")).unwrap();
-    let pending = app.begin_local_uri_open(saved.clone(), crate::LocalOpenIntent::Select);
+    let pending = app.begin_local_uri_open(saved.clone(), crate::LocalOpenIntent::ManualQueue);
     assert!(app.can_step_media(1));
     assert!(matches!(app.step_media(1, true, now),
         StepAction::OpenMediaUri { uri, .. } if uri == scheduled));
@@ -1639,6 +1649,118 @@ fn cancelling_a_manual_open_keeps_the_cut_in_and_play_next_can_assign_the_saved_
 }
 
 #[test]
+fn manual_queue_click_on_the_current_cut_in_waits_for_loaded() {
+    use iris_core::player::SessionEvent;
+
+    let (_dir, data, _, mut app) = CatalogRig::new_app_model("queue-click-same-uri");
+    let now = Instant::now();
+    let [source, cut, tail] =
+        ["source.mp4", "a.mp4", "b.mp4"].map(|name| MediaUri::Local(data.join(name)));
+    load_local(&mut app, &source);
+    for uri in [&cut, &tail] {
+        assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Same", Kind::Video)));
+    }
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == cut));
+    load_local(&mut app, &cut);
+    let before = std::fs::read(data.join("queue.json")).unwrap();
+    for (target, succeeds) in [(&tail, false), (&cut, false), (&cut, true)] {
+        let generation =
+            app.begin_local_uri_open(target.clone(), crate::LocalOpenIntent::ManualQueue);
+        admit_local(
+            &mut app,
+            generation,
+            target,
+            crate::LocalOpenIntent::ManualQueue,
+        );
+        assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+        if succeeds {
+            // Cancelling a newer preparation cannot revoke the admitted click.
+            let pending = app.begin_local_uri_open(tail.clone(), crate::LocalOpenIntent::Select);
+            assert!(app.cancel_in_flight_media_loads());
+            assert_eq!(app.playback.accept_prepared_local_load(pending), None);
+            app.playback.session_mut().simulate_loaded();
+            app.process_session_updates(vec![SessionEvent::Loaded], false, now);
+        } else {
+            app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
+            assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+            assert_eq!(app.catalog.queue().cursor(), Some(&cut));
+        }
+    }
+    assert!(app.catalog.queue_return_anchor().is_none());
+    assert_eq!(app.playlist_view().current_queue_index(), Some(0));
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == tail));
+    assert!(app.catalog.queue_played().is_empty());
+    assert_eq!(std::fs::read(data.join("queue.json")).unwrap(), before);
+    app.shutdown_plugins();
+}
+
+fn fail_manual_click_after_queue_edit(reinsert_cut: bool, delta: isize) {
+    use iris_core::player::SessionEvent;
+
+    let (_dir, data, _, mut app) = CatalogRig::new_app_model("queue-click-delete");
+    let now = Instant::now();
+    let [source, cut, next, tail] =
+        ["source.mp4", "a.mp4", "b.mp4", "c.mp4"].map(|name| MediaUri::Local(data.join(name)));
+    let row = |uri: &MediaUri| QueueItem::new(uri.clone(), "Original", Kind::Video);
+    load_local(&mut app, &source);
+    for uri in [&cut, &next, &tail] {
+        assert!(app.push_queue_item(row(uri)));
+    }
+    assert!(matches!(app.step_media(1, true, now),
+        StepAction::OpenMediaUri { uri, .. } if uri == cut));
+    load_local(&mut app, &cut);
+    let target = if reinsert_cut {
+        // The playing A still owns the gap before B. Its replacement is between B and C.
+        assert_eq!(app.remove_queue_at(0), Some(row(&cut)));
+        assert!(app.push_queue_item(QueueItem::new(cut.clone(), "New", Kind::Video)));
+        assert!(app.move_queue_slot(2, 1));
+        &cut
+    } else {
+        &tail
+    };
+    let intent = crate::LocalOpenIntent::ManualQueue;
+    let generation = app.begin_local_uri_open(target.clone(), intent);
+    admit_local(&mut app, generation, target, intent);
+    if !reinsert_cut {
+        assert_eq!(app.remove_queue_at(2), Some(row(&tail)));
+    }
+    app.process_session_updates(vec![SessionEvent::Error(-13)], false, now);
+    assert_eq!(app.catalog.queue_return_anchor(), Some(&source));
+    if reinsert_cut {
+        assert_eq!(app.playlist_view().current_queue_index(), None);
+    }
+    let turn = app.step_media(delta, true, now);
+    if delta > 0 {
+        assert!(matches!(turn, StepAction::OpenMediaUri { uri, .. } if uri == next));
+        assert_eq!(app.catalog.queue_played().len(), 1);
+        assert_eq!(app.catalog.queue_played()[0].item, row(&cut));
+        assert_eq!(app.catalog.queue().contains(&cut), reinsert_cut);
+    } else {
+        assert!(matches!(turn, StepAction::OpenMediaUri { uri, .. } if uri == source));
+        assert!(app.catalog.queue_played().is_empty());
+        assert!(app.catalog.queue().contains(&cut));
+    }
+    assert_eq!(app.catalog.queue().contains(&tail), reinsert_cut);
+    app.shutdown_plugins();
+}
+
+#[test]
+fn failed_manual_click_does_not_consume_the_deleted_target() {
+    for delta in [1, -1] {
+        fail_manual_click_after_queue_edit(false, delta);
+    }
+}
+
+#[test]
+fn failed_manual_click_keeps_the_original_gap_across_reinsertion() {
+    for delta in [1, -1] {
+        fail_manual_click_after_queue_edit(true, delta);
+    }
+}
+
+#[test]
 fn pending_directory_selection_steps_in_the_directory_before_loaded() {
     let (dir, data, locations, mut app) = CatalogRig::new_app_model("queue-pending-source");
     let now = Instant::now();
@@ -1667,7 +1789,12 @@ fn pending_directory_selection_steps_in_the_directory_before_loaded() {
         let generation = app.begin_local_uri_open(middle.clone(), crate::LocalOpenIntent::Select);
         app.catalog.prepare_native_source(middle.clone());
         if admitted {
-            admit_local(&mut app, generation, &middle);
+            admit_local(
+                &mut app,
+                generation,
+                &middle,
+                crate::LocalOpenIntent::Select,
+            );
         }
         assert_eq!(app.catalog.confirmed_source_row(), Some((&first, &first)));
         assert_eq!(app.playlist_view().current_queue_index(), None);
@@ -1699,7 +1826,8 @@ fn pending_directory_selection_steps_in_the_directory_before_loaded() {
     app.playback.session_mut().simulate_loaded();
     app.process_session_updates(vec![iris_core::player::SessionEvent::Loaded], false, now);
     assert_eq!(app.catalog.confirmed_source_row(), Some((&middle, &middle)));
-    app.select_manual_queue();
+    app.catalog.prepare_native_queue_item(Some(&middle), true);
+    app.finish_media_open();
     assert!(matches!(app.step_media(-1, true, now),
         StepAction::OpenMediaUri { uri, .. } if uri == manual));
     assert_eq!(std::fs::read(&file).unwrap(), before);
@@ -1762,7 +1890,8 @@ fn native_source_admission_cannot_steal_an_interruption_until_loaded() {
     assert!(!app.can_step_media(1));
     assert!(matches!(app.step_media(1, false, now), StepAction::Noop));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    app.select_manual_queue();
+    app.catalog.prepare_native_queue_item(Some(&cut), true);
+    app.finish_media_open();
     assert!(matches!(app.step_media(1, false, now),
         StepAction::OpenMediaUri { uri, .. } if uri == tail));
     app.shutdown_plugins();
