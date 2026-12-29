@@ -1,10 +1,21 @@
 //! Visible playback views share the parent clock and at most one analysis tap.
 //! Scroll position and follow state live in the rendering window.
-use super::{WindowShell, WorkbenchRenderCtx, layout::host_button};
+use super::{WindowShell, WorkbenchRenderCtx};
+use crate::{
+    assets::Icon,
+    ui::{
+        kit::{
+            Button, ellipsis_text,
+            form::{StepAvailability, stepper_box, toggle},
+            hstack, tip_in, vstack,
+        },
+        views::model_listener,
+    },
+};
 use gpui::{
     AccessibleAction, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Role, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
-    UniformListScrollHandle, div, prelude::FluentBuilder, px, relative, uniform_list,
+    ListAlignment, ListOffset, ListState, ParentElement, Role, StatefulInteractiveElement, Styled,
+    Task, div, list, prelude::FluentBuilder, px, relative,
 };
 use iris_api::{ViewNode, v2::Id};
 use iris_core::player::{AudioAnalysisMode as Mode, AudioParameters, PlaybackState};
@@ -18,11 +29,11 @@ type MediaIdentity = (Id, Id, Option<u64>, u64);
 
 #[derive(Default)]
 struct Reader {
-    scroll: UniformListScrollHandle,
+    scroll: Option<ListState>,
     key: Option<u64>,
     anchor: Option<usize>,
-    expanded: Option<usize>,
-    manual: bool,
+    more: bool,
+    resume_at: Option<Instant>,
     hide_translation: bool,
     visible: bool,
     text: bool,
@@ -30,29 +41,59 @@ struct Reader {
     spectrum: bool,
 }
 
+const FOLLOW_DELAY: Duration = Duration::from_secs(3);
+
 impl Reader {
-    fn sync_text(&mut self, key: u64, current: Option<usize>) {
+    fn toggle_translation(&mut self, key: u64, was_visible: bool) -> bool {
+        if self.key != Some(key) || self.hide_translation == was_visible {
+            return false;
+        }
+        self.hide_translation = was_visible;
+        if let Some(scroll) = &self.scroll {
+            scroll.remeasure();
+        }
+        true
+    }
+
+    fn sync_text(
+        &mut self,
+        key: u64,
+        count: usize,
+        current: Option<usize>,
+        now: Instant,
+    ) -> ListState {
         if self.key != Some(key) {
             self.key = Some(key);
-            self.scroll = UniformListScrollHandle::new();
-            self.expanded = None;
+            self.scroll = None;
+            self.more = false;
             self.hide_translation = false;
-            self.manual = false;
+            self.resume_at = None;
             self.anchor = None;
         }
-        if !self.manual
+        let scroll = self
+            .scroll
+            .get_or_insert_with(|| ListState::new(count, ListAlignment::Top, px(128.)));
+        if scroll.item_count() != count {
+            scroll.reset(count);
+            self.anchor = None;
+        }
+        if self.resume_at.is_some_and(|deadline| deadline <= now) {
+            self.resume_at = None;
+            self.anchor = None;
+        }
+        if self.resume_at.is_none()
             && let Some(anchor) = current
             && self.anchor != Some(anchor)
         {
-            self.scroll
-                .scroll_to_item_strict(anchor, ScrollStrategy::Center);
+            // Anchor on the current row itself. The previous wrapped line
+            // may occupy the entire viewport in a narrow auxiliary window.
+            scroll.scroll_to(ListOffset {
+                item_ix: anchor,
+                offset_in_item: px(0.),
+            });
             self.anchor = Some(anchor);
         }
-    }
-
-    fn resume_follow(&mut self) {
-        self.manual = false;
-        self.anchor = None;
+        scroll.clone()
     }
 }
 
@@ -67,9 +108,7 @@ pub(super) struct Surfaces {
 
 impl Surfaces {
     fn text_visible(&self) -> bool {
-        self.views
-            .values()
-            .any(|v| v.visible && v.text && v.expanded.is_none())
+        self.views.values().any(|v| v.visible && v.text)
     }
 
     fn sync_identity(&mut self, identity: Option<MediaIdentity>) {
@@ -205,6 +244,15 @@ impl WindowShell {
         {
             wake = Some(wake.map_or(next, |old| old.min(next)));
         }
+        // Browsing ends even if playback was paused during the scroll.
+        for reader in state.views.values().filter(|r| r.visible && r.text) {
+            if let Some(next) = reader
+                .resume_at
+                .and_then(|at| at.checked_duration_since(now))
+            {
+                wake = Some(wake.map_or(next, |old| old.min(next)));
+            }
+        }
         state.running = view_mode;
         self.app.set_audio_analysis_mode(view_mode, timeline);
         let Some(delay) = wake else {
@@ -260,81 +308,79 @@ pub(super) fn render(
             return div()
                 .flex_1()
                 .text_color(theme.text_muted)
-                .child(loc.pick("暂无同步文本", "No timed text"))
+                .child(loc.pick("这首没有歌词", "No lyrics for this track"))
                 .into_any_element();
         };
         let key = frame.key;
         // GPUI also uses the element path for AccessKit. A queued action
         // for an old track must not be delivered to its replacement.
         let track_node = format!("{id}:{key}");
-        reader.sync_text(key, frame.anchor());
-        let manual = reader.manual;
-        let expanded = reader.expanded;
+        let scroll = reader.sync_text(key, frame.rows.len(), frame.anchor(), Instant::now());
+        let more = reader.more && !shell.has_blocking_overlay();
         let show_translation = frame.translated && !reader.hide_translation;
-        let scroll = reader.scroll.clone();
         drop(state);
         let pages = rctx.pages.clone();
-        let mut head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_wrap()
-            .text_color(theme.text_muted)
-            .text_size(theme.text_xs)
-            .child(format!("{}  {:+} ms", frame.name, frame.offset_ms));
         let read_only = surface.is_some();
-        if !read_only {
-            for (suffix, label, delta) in [
-                ("minus", "−100", Some(-100)),
-                ("plus", "+100", Some(100)),
-                ("tracks", loc.pick("换轨", "Track"), None),
-            ] {
-                if delta.is_none() && frame.track_count <= 1 {
-                    continue;
+        let mut head = hstack(4.)
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(theme.line)
+            .text_size(theme.text_sm)
+            .text_color(theme.text)
+            .child(ellipsis_text(frame.name.to_owned()).flex_1());
+        let menu_surface = surface.clone();
+        let mut options = vstack(4.)
+            .id(rctx.element_id("text-options", &track_node))
+            .w(px(254. * theme.ui_scale))
+            .max_h(px(210. * theme.ui_scale))
+            .overflow_y_scroll()
+            .occlude()
+            .border_1()
+            .border_color(theme.line)
+            .on_mouse_down_out(model_listener(model, move |shell, _, _, cx| {
+                if let Some(reader) = shell
+                    .workbench_ui
+                    .media
+                    .get_mut()
+                    .views
+                    .get_mut(&menu_surface)
+                    && reader.key == Some(key)
+                    && reader.more
+                {
+                    reader.more = false;
+                    shell.notify_ui(cx);
                 }
-                let guard = pages.clone();
-                head = head.child(host_button(
-                    model,
-                    theme,
-                    rctx.element_id(suffix, &track_node),
-                    label,
-                    true,
-                    move |shell, _, cx| {
-                        if !shell.has_active_modal()
-                            && shell
-                                .app
-                                .active_custom_workbench()
-                                .is_some_and(|wb| guard.read(wb, |_| ()).is_some())
-                            && shell.app.change_timed_text(key, delta)
-                        {
-                            shell.notify_ui(cx);
-                        }
-                    },
-                ));
-            }
-        }
+            }))
+            .flex_none()
+            .bg(theme.panel)
+            .p(px(6.))
+            .text_size(theme.text_sm)
+            .text_color(theme.text);
         if frame.translated {
+            let label = loc.pick("显示译文", "Show translation");
             let surface = surface.clone();
-            let button = host_button(
-                model,
-                theme,
+            let change = move |shell: &mut WindowShell,
+                               _: &gpui::ClickEvent,
+                               _: &mut gpui::Window,
+                               cx: &mut Context<WindowShell>| {
+                if shell.has_active_modal() || shell.settings().privacy_mode {
+                    return;
+                }
+                if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
+                    && reader.toggle_translation(key, show_translation)
+                {
+                    shell.notify_ui(cx);
+                }
+            };
+            let button = Button::compact_icon(
                 rctx.element_id("translation", &track_node),
-                if show_translation {
-                    loc.pick("隐藏译文", "Hide translation")
-                } else {
-                    loc.pick("显示译文", "Show translation")
-                },
-                true,
-                move |shell, _, cx| {
-                    if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
-                        && reader.key == Some(key)
-                    {
-                        reader.hide_translation = !reader.hide_translation;
-                        shell.notify_ui(cx);
-                    }
-                },
-            );
+                Icon::Globe,
+                theme,
+            )
+            .aria_label(label)
+            .tooltip(tip_in(theme, label, None))
+            .selected(show_translation);
             #[cfg(any(debug_assertions, feature = "devtools"))]
             let button = if !read_only {
                 button.relative().child(probe(
@@ -350,253 +396,245 @@ pub(super) fn render(
             } else {
                 button
             };
-            head = head.child(button);
-        }
-        if let Some(index) = expanded
-            && let Some(row) = frame.rows.get(index)
-        {
-            let back = host_button(
-                model,
-                theme,
-                rctx.element_id("segments-back", &track_node),
-                loc.pick("返回列表", "Back to list"),
-                true,
-                move |shell, _, cx| {
-                    if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
-                        && reader.key == Some(key)
-                    {
-                        reader.expanded = None;
-                        shell.notify_ui(cx);
-                    }
-                },
+            head = head.child(button.on_click(model_listener(model, change.clone())));
+            options = options.child(
+                Button::ghost(rctx.element_id("translation-option", &track_node), theme)
+                    .w_full()
+                    .justify_between()
+                    .px(px(6.))
+                    .child(label)
+                    .child(if show_translation { "✓" } else { "" })
+                    .on_click(model_listener(model, change)),
             );
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            let back = back
-                .relative()
-                .child(probe(shell, "segments-back".into(), "back"));
-            let mut text = row.text.clone();
-            if show_translation && let Some(translation) = &row.translation {
-                text.push_str("\n\n");
-                text.push_str(translation);
-            }
-            let segment_id = format!("{track_node}:{index}");
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(head.child(back))
-                .child(
-                    div()
-                        .id(rctx.element_id("segment-scroll", &segment_id))
-                        .flex_1()
-                        .min_h(px(0.))
-                        .w_full()
-                        .overflow_y_scroll()
-                        .child(crate::ui::plugin_ui::rich_text::plain_text(
-                            rctx.element_id("segment-text", &segment_id),
-                            text,
-                            theme,
-                            loc,
-                        )),
-                )
-                .into_any_element();
         }
-        if manual {
+        if !read_only || frame.translated {
             let surface = surface.clone();
-            head = head.child(host_button(
-                model,
-                theme,
-                rctx.element_id("follow", &track_node),
-                loc.pick("回到当前段", "Follow"),
-                true,
-                move |shell, _, cx| {
+            let label = loc.pick("更多", "More");
+            let button =
+                Button::compact_icon(rctx.element_id("text-more", &track_node), Icon::More, theme)
+                    .aria_label(label)
+                    .tooltip(tip_in(theme, label, None))
+                    .aria_expanded(more)
+                    .selected(more);
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let button = if !read_only {
+                button
+                    .relative()
+                    .child(probe(shell, id.to_owned(), "text_more"))
+            } else {
+                button
+            };
+            head = head.child(
+                button.on_click(model_listener(model, move |shell, _, _, cx| {
+                    if shell.has_active_modal() || shell.settings().privacy_mode {
+                        return;
+                    }
                     if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
                         && reader.key == Some(key)
                     {
-                        reader.resume_follow();
+                        reader.more = !more;
                         shell.notify_ui(cx);
                     }
-                },
+                })),
+            );
+        }
+        if more && !read_only {
+            let change = |delta| {
+                let guard = pages.clone();
+                model_listener(model, move |shell, _: &gpui::ClickEvent, _, cx| {
+                    if !shell.has_active_modal()
+                        && shell.media_identity() == Some(identity)
+                        && shell
+                            .app
+                            .active_custom_workbench()
+                            .is_some_and(|wb| guard.read(wb, |_| ()).is_some())
+                        && shell.app.change_timed_text(key, delta)
+                    {
+                        shell.notify_ui(cx);
+                    }
+                })
+            };
+            if frame.track_count > 1 {
+                options = options.child(
+                    Button::ghost(rctx.element_id("tracks", &track_node), theme)
+                        .w_full()
+                        .justify_start()
+                        .px(px(6.))
+                        .child(loc.pick("换一条字幕或歌词", "Switch subtitles or lyrics"))
+                        .on_click(change(None)),
+                );
+            }
+            options = options.child(
+                hstack(6.)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(loc.pick("对齐", "Sync"))
+                    .child(stepper_box(
+                        rctx.element_id("minus", &track_node),
+                        rctx.element_id("plus", &track_node),
+                        format!("{} {}", frame.offset_ms, loc.pick("毫秒", "ms")),
+                        StepAvailability::between(frame.offset_ms, -60_000, 60_000),
+                        theme.window_bg,
+                        theme,
+                        cx,
+                        change(Some(-100)),
+                        change(Some(100)),
+                    )),
+            );
+        }
+        if more {
+            head = head.child(gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopRight)
+                    .offset(gpui::point(px(0.), theme.control_h_sm))
+                    .snap_to_window()
+                    .child(options),
             ));
         }
-        let read_surface = surface.clone();
-        let rows = frame.rows.len();
         let weak = model.downgrade();
-        let list = uniform_list(
-            rctx.element_id("segments", &format!("{track_node}:{}", frame.offset_ms)),
-            rows,
-            move |range, _, cx| {
-                let Some(model) = weak.upgrade() else {
-                    return vec![];
-                };
-                let shell = model.read(cx);
-                let Some(frame) = shell
-                    .plugins()
-                    .window()
-                    .timed_text_frame(Instant::now())
-                    .filter(|f| f.key == key && !shell.settings().privacy_mode)
-                else {
-                    return vec![];
-                };
-                range
-                    .filter_map(|index| {
-                        let row = frame.rows.get(index)?;
-                        let on = frame.active.contains(&(index as u16));
-                        let mut container = div()
-                            .id(("segment", index))
-                            .h(px(56.))
-                            .px_2()
-                            .min_w(px(0.))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .overflow_hidden()
-                            .when(on, |d| d.bg(theme.hover))
-                            .text_color(if on { theme.accent } else { theme.text })
-                            .child(div().truncate().child(row.text.clone()))
-                            .when_some(
-                                row.translation
-                                    .as_ref()
-                                    .filter(|_| show_translation)
-                                    .cloned(),
-                                |d, line| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .text_color(theme.text_muted)
-                                            .text_size(theme.text_xs)
-                                            .child(line),
-                                    )
-                                },
-                            );
-                        if !read_only
-                            && shell.workbench_seekable()
-                            && frame.seek_target(index).is_some_and(|seconds| {
-                                seconds <= shell.playback_view().state().duration
-                            })
+        scroll.set_scroll_handler(move |_, _, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
+                    && reader.key == Some(key)
+                {
+                    reader.resume_at = Some(Instant::now() + FOLLOW_DELAY);
+                    shell.sync_media_views(cx);
+                }
+            });
+        });
+        let weak = model.downgrade();
+        let rows = list(scroll, move |index, _, cx| {
+            let Some(model) = weak.upgrade() else {
+                return div().into_any_element();
+            };
+            let shell = model.read(cx);
+            let Some(frame) = shell
+                .plugins()
+                .window()
+                .timed_text_frame(Instant::now())
+                .filter(|f| f.key == key && !shell.settings().privacy_mode)
+            else {
+                return div().into_any_element();
+            };
+            let Some(row) = frame.rows.get(index) else {
+                return div().into_any_element();
+            };
+            let on = frame.active.contains(&(index as u16));
+            let mut container = div()
+                .id(("segment", index))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .px(px(10.))
+                .py(px(8.))
+                .gap(px(3.))
+                .border_l_2()
+                .border_color(if on { theme.accent } else { theme.window_bg })
+                .text_color(if on { theme.text } else { theme.text_dim })
+                .text_size(theme.text_md);
+            // The host's selectable rich text consumes mouse presses. Keep
+            // it on non-seekable rows, and reserve the whole seekable row
+            // for the single-click transport action.
+            let translation = row.translation.as_deref().filter(|_| show_translation);
+            if read_only
+                || !shell.workbench_seekable()
+                || !frame
+                    .seek_target(index)
+                    .is_some_and(|seconds| seconds <= shell.playback_view().state().duration)
+            {
+                let text = translation
+                    .map_or_else(|| row.text.clone(), |line| format!("{}\n{line}", row.text));
+                return container
+                    .child(crate::ui::plugin_ui::rich_text::plain_text(
+                        ("segment-text", index),
+                        text,
+                        theme,
+                        loc,
+                    ))
+                    .into_any_element();
+            }
+            container = container
+                .child(div().w_full().child(row.text.clone()))
+                .when_some(translation.map(str::to_owned), |d, line| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_color(theme.text_muted)
+                            .text_size(theme.text_sm)
+                            .child(line),
+                    )
+                });
+            {
+                #[cfg(any(debug_assertions, feature = "devtools"))]
+                if index < 8 {
+                    container = container.relative().child(probe(
+                        shell,
+                        format!("segment-{index}"),
+                        "seek_absolute",
+                    ));
+                }
+                let guard = pages.clone();
+                let weak = model.downgrade();
+                let offset = frame.offset_ms;
+                let generation = shell.plugins().generation();
+                let seek = move |cx: &mut App| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        if shell.has_active_modal()
+                            || !shell.workbench_seekable()
+                            || shell.settings().privacy_mode
+                            || generation != shell.plugins().generation()
+                            || !shell
+                                .app
+                                .active_custom_workbench()
+                                .is_some_and(|wb| guard.read(wb, |_| ()).is_some())
                         {
-                            #[cfg(any(debug_assertions, feature = "devtools"))]
-                            if index < 8 {
-                                container = container.relative().child(probe(
-                                    shell,
-                                    format!("segment-{index}"),
-                                    "seek_absolute",
-                                ));
-                            }
-                            let guard = pages.clone();
-                            let weak = model.downgrade();
-                            let offset = frame.offset_ms;
-                            let generation = shell.plugins().generation();
-                            let seek = move |cx: &mut App| {
-                                let _ = weak.update(cx, |shell, cx| {
-                                    if shell.has_active_modal()
-                                        || !shell.workbench_seekable()
-                                        || shell.settings().privacy_mode
-                                        || generation != shell.plugins().generation()
-                                        || !shell
-                                            .app
-                                            .active_custom_workbench()
-                                            .is_some_and(|wb| guard.read(wb, |_| ()).is_some())
-                                    {
-                                        return;
-                                    }
-                                    if let Some(seconds) = shell
-                                        .plugins()
-                                        .window()
-                                        .timed_text_frame(Instant::now())
-                                        .filter(|f| f.key == key && f.offset_ms == offset)
-                                        .and_then(|f| f.seek_target(index))
-                                        && seconds <= shell.playback_view().state().duration
-                                    {
-                                        shell.commit_workbench_seek(seconds, cx);
-                                    }
-                                });
-                            };
-                            let click = seek.clone();
-                            container = container
-                                .cursor_pointer()
-                                .role(Role::Button)
-                                .aria_label(row.text.clone())
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.border_1().border_color(theme.accent))
-                                .key_context("WorkbenchButton")
-                                .on_click(move |_, _, cx| click(cx))
-                                .on_a11y_action(AccessibleAction::Click, move |_, _, cx| seek(cx));
+                            return;
                         }
-                        // Keep reading and seeking as sibling targets. Only the
-                        // expanded segment incurs the cost of a full text layout.
-                        let surface = read_surface.clone();
-                        let read = host_button(
-                            &model,
-                            theme,
-                            ("read-segment", index),
-                            loc.pick("全文", "Read"),
-                            true,
-                            move |shell, _, cx| {
-                                if let Some(reader) =
-                                    shell.workbench_ui.media.get_mut().views.get_mut(&surface)
-                                    && reader.key == Some(key)
-                                {
-                                    reader.expanded = Some(index);
-                                    shell.notify_ui(cx);
-                                }
-                            },
-                        );
-                        #[cfg(any(debug_assertions, feature = "devtools"))]
-                        let read = if index < 8 && !read_only {
-                            read.relative()
-                                .child(probe(shell, format!("read-{index}"), "read"))
-                        } else {
-                            read
-                        };
-                        Some(
-                            div()
-                                .h(px(56.))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .child(container)
-                                .child(read.flex_none()),
-                        )
-                    })
-                    .collect()
-            },
-        )
-        .track_scroll(&scroll)
+                        if let Some(seconds) = shell
+                            .plugins()
+                            .window()
+                            .timed_text_frame(Instant::now())
+                            .filter(|f| f.key == key && f.offset_ms == offset)
+                            .and_then(|f| f.seek_target(index))
+                            && seconds <= shell.playback_view().state().duration
+                        {
+                            shell.commit_workbench_seek(seconds, cx);
+                        }
+                    });
+                };
+                let click = seek.clone();
+                container = container
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(row.text.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.border_1().border_color(theme.accent))
+                    .key_context("WorkbenchButton")
+                    .on_click(move |_, _, cx| click(cx))
+                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| seek(cx));
+            }
+            container.into_any_element()
+        })
         .flex_1()
-        .w_full()
-        .min_h(px(0.));
-        let weak = model.downgrade();
-        return div()
-            .flex()
-            .flex_col()
+        .min_h_0()
+        .w_full();
+        return vstack(4.)
+            .id(rctx.element_id("segments", &track_node))
             .flex_1()
-            .min_h(px(0.))
-            .min_w(px(0.))
+            .min_h_0()
+            .min_w_0()
             .overflow_hidden()
             .child(head)
-            .child(list.on_scroll(move |_, _, cx| {
-                let _ = weak.update(cx, |shell, cx| {
-                    if let Some(reader) = shell.workbench_ui.media.get_mut().views.get_mut(&surface)
-                        && reader.key == Some(key)
-                        && !reader.manual
-                    {
-                        reader.manual = true;
-                        shell.notify_ui(cx);
-                    }
-                });
-            }))
+            .child(rows)
             .into_any_element();
     }
     let Some(track) = identity.2 else {
         return div()
             .text_color(theme.text_muted)
-            .child("—")
+            .child(loc.pick("这条音轨不能分析", "Analysis unavailable for this track"))
             .into_any_element();
     };
     let spectrum = matches!(node, ViewNode::AudioSpectrum { .. });
@@ -615,10 +653,7 @@ pub(super) fn render(
     {
         return div()
             .text_color(theme.text_muted)
-            .child(loc.pick(
-                "此音轨暂不支持该分析",
-                "Analysis unavailable for this track",
-            ))
+            .child(loc.pick("这条音轨不能分析", "Analysis unavailable for this track"))
             .into_any_element();
     }
     let authorized = state.authorized >= mode;
@@ -633,27 +668,29 @@ pub(super) fn render(
         .text_color(theme.text_muted)
         .text_size(theme.text_xs);
     {
-        let label = if authorized {
-            loc.pick("停止音频分析", "Stop audio analysis")
-        } else if spectrum {
-            loc.pick("允许当前音轨频谱分析", "Allow spectrum for this track")
+        let label = if spectrum {
+            loc.pick("频谱", "Spectrum")
         } else {
-            loc.pick("允许当前音轨电平分析", "Allow levels for this track")
+            loc.pick("电平", "Levels")
         };
         let pages = rctx.pages.clone();
-        let button = host_button(
-            model,
-            theme,
+        let button = toggle(
             rctx.element_id(
                 "analysis",
-                &format!("{id}:{}:{track}:{}:{authorized}", identity.1.0, identity.3),
+                &format!("{id}:{}:{track}:{}", identity.1.0, identity.3),
             ),
-            label,
-            true,
-            move |shell, _, cx| {
+            authorized,
+            theme,
+            None,
+            model_listener(model, move |shell, &next, _, cx| {
                 if shell.has_active_modal()
                     || shell.settings().privacy_mode
                     || shell.media_identity() != Some(identity)
+                    || !shell
+                        .playback_view()
+                        .state()
+                        .audio_parameters
+                        .supports_analysis(mode)
                     || !shell
                         .app
                         .active_custom_workbench()
@@ -662,13 +699,13 @@ pub(super) fn render(
                     return;
                 }
                 let state = shell.workbench_ui.media.get_mut();
-                if state.identity != Some(identity) || (state.authorized >= mode) != authorized {
+                if state.identity != Some(identity) || (state.authorized >= mode) == next {
                     return;
                 }
-                state.authorized = if authorized { Mode::Off } else { mode };
+                state.authorized = if next { mode } else { Mode::Off };
                 shell.sync_media_views(cx);
                 shell.notify_ui(cx);
-            },
+            }),
         );
         #[cfg(any(debug_assertions, feature = "devtools"))]
         let button = if surface.is_none() {
@@ -678,10 +715,18 @@ pub(super) fn render(
         } else {
             button
         };
-        view = view.child(button);
+        view = view.child(
+            hstack(8.)
+                .w_full()
+                .justify_between()
+                .text_size(theme.text_sm)
+                .text_color(theme.text)
+                .child(label)
+                .child(button),
+        );
     }
     if !authorized || !enabled {
-        return view.child("—").into_any_element();
+        return view.into_any_element();
     }
     let Some(frame) = shell.playback_view().audio_analysis_frame() else {
         return view
@@ -695,7 +740,7 @@ pub(super) fn render(
     };
     if values.is_empty() {
         return view
-            .child(loc.pick("此音轨不支持分析", "Analysis unavailable for this track"))
+            .child(loc.pick("这条音轨不能分析", "Analysis unavailable for this track"))
             .into_any_element();
     }
     let mut bars = div().flex().items_end().gap_1().w_full().h(px(64.));
@@ -800,25 +845,26 @@ mod tests {
     #[test]
     fn browsing_and_translation_are_local_to_each_reader() {
         let (mut main, mut notes) = (Reader::default(), Reader::default());
-        main.sync_text(9, Some(0));
-        notes.sync_text(9, Some(0));
-        notes.manual = true;
-        notes.expanded = Some(8);
-        notes.hide_translation = true;
-        main.sync_text(9, Some(27));
-        notes.sync_text(9, Some(27));
+        let now = Instant::now();
+        main.sync_text(9, 30, Some(0), now);
+        notes.sync_text(9, 30, Some(0), now);
+        notes.resume_at = Some(now + FOLLOW_DELAY);
+        notes.more = true;
+        assert!(!notes.toggle_translation(8, true));
+        assert!(notes.toggle_translation(9, true));
+        assert!(!notes.toggle_translation(9, true));
+        main.sync_text(9, 30, Some(27), now);
+        notes.sync_text(9, 30, Some(27), now);
         assert_eq!((main.anchor, notes.anchor), (Some(27), Some(0)));
-        assert!(!main.hide_translation);
-        assert_eq!((main.expanded, notes.expanded), (None, Some(8)));
-        notes.resume_follow();
-        notes.sync_text(9, None);
-        assert!(notes.anchor.is_none());
-        notes.sync_text(9, Some(15));
+        assert!(!main.hide_translation && !main.more);
+        notes.sync_text(9, 30, Some(15), now + FOLLOW_DELAY);
         assert_eq!(notes.anchor, Some(15));
-        assert!(notes.hide_translation);
-        notes.manual = true;
-        notes.sync_text(10, Some(1));
-        assert!(!notes.manual && !notes.hide_translation && notes.expanded.is_none());
+        assert!(notes.hide_translation && notes.resume_at.is_none());
+        assert!(notes.toggle_translation(9, false));
+        assert!(!notes.hide_translation);
+        notes.resume_at = Some(now + FOLLOW_DELAY);
+        notes.sync_text(10, 2, Some(1), now);
+        assert!(!notes.more && !notes.hide_translation && notes.resume_at.is_none());
         assert_eq!(notes.anchor, Some(1));
         assert_eq!(main.anchor, Some(27));
     }
@@ -864,6 +910,7 @@ mod tests {
     #[test]
     fn new_selection_revokes_grants_even_when_the_final_aid_is_unchanged() {
         let mut s = Surfaces::default();
+        let now = Instant::now();
         let identity = |revision| Some((Id(12), Id(3), Some(revision), 0));
         s.sync_identity(identity(1));
         s.authorized = Mode::Spectrum;
@@ -871,10 +918,10 @@ mod tests {
             let reader = s.views.entry(surface).or_default();
             reader.visible = true;
             reader.spectrum = true;
-            reader.sync_text(37, Some(10));
-            reader.manual = true;
+            reader.sync_text(37, 20, Some(10), now);
+            reader.resume_at = Some(now + FOLLOW_DELAY);
             reader.hide_translation = true;
-            reader.expanded = Some(19);
+            reader.more = true;
         }
         s.sync_identity(identity(1));
         assert_eq!(s.demand(true, &stereo()), Mode::Spectrum);
@@ -883,9 +930,9 @@ mod tests {
         assert_eq!(s.demand(true, &stereo()), Mode::Off);
         assert_eq!(s.views.len(), 2);
         for reader in s.views.values_mut() {
-            reader.sync_text(37, Some(12));
-            assert!(reader.manual && reader.hide_translation);
-            assert_eq!((reader.anchor, reader.expanded), (Some(10), Some(19)));
+            reader.sync_text(37, 20, Some(12), now);
+            assert!(reader.resume_at.is_some() && reader.hide_translation && reader.more);
+            assert_eq!(reader.anchor, Some(10));
         }
         s.sync_identity(Some((Id(12), Id(4), Some(3), 0)));
         assert!(s.views.is_empty());

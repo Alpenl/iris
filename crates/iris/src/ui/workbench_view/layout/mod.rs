@@ -25,6 +25,7 @@ use iris_app::WorkbenchPages;
 
 #[cfg(test)]
 pub(super) use self::flow::effective_flow_direction;
+pub(in crate::ui) use self::flow::render_workbench_header;
 use self::flow::{
     FlowButtonSpec, apply_flow_container_style, render_flow, render_flow_button, render_pages,
     render_resolved_text,
@@ -516,7 +517,7 @@ pub(super) fn render_empty_workbench_fallback(
         .gap(px(12.))
         .bg(t.window_bg)
         .child(text_label(
-            loc.pick("当前工作台页面为空", "This workbench page is empty"),
+            loc.pick("这一页没有内容", "This page is empty"),
             t.text_md,
             t.text_muted,
         ))
@@ -526,7 +527,7 @@ pub(super) fn render_empty_workbench_fallback(
                     model,
                     t,
                     "wb-fallback-open-file",
-                    loc.pick("打开本地文件", "Open Local File"),
+                    loc.pick("打开文件", "Open file"),
                     true,
                     WindowShell::trigger_workbench_open_local_file,
                 ))
@@ -534,7 +535,7 @@ pub(super) fn render_empty_workbench_fallback(
                     model,
                     t,
                     "wb-fallback-exit",
-                    loc.pick("退出工作台", "Exit Workbench"),
+                    loc.pick("换回 Iris 界面", "Back to Iris"),
                     true,
                     WindowShell::trigger_workbench_exit,
                 )),
@@ -547,6 +548,87 @@ pub(super) fn render_empty_workbench_fallback(
 fn cancel_unmounted_range(range: &mut iris_app::WorkbenchRangeState, generation: u64) -> bool {
     let scope = format!("mount-{generation}/");
     range.cancel_targets(|id| id.starts_with(&scope))
+}
+
+pub(super) fn now_playing(
+    model: &Entity<WindowShell>,
+    shell: &WindowShell,
+    t: ThemeTokens,
+    height: f32,
+    width: f32,
+) -> AnyElement {
+    use crate::assets::Icon;
+    use crate::ui::kit::{Button, ellipsis_text, tip_in};
+    use iris_core::player::format_time;
+    let loc = shell.ui_locale();
+    let view = shell.playback_view();
+    let state = view.state();
+    let title = view
+        .current_title()
+        .map(str::to_owned)
+        .or_else(|| {
+            view.current()?
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| loc.pick("正在播放", "Now playing").to_owned());
+    let (glyph, label) = if state.paused {
+        (Icon::Play, loc.pick("播放", "Play"))
+    } else {
+        (Icon::Pause, loc.pick("暂停", "Pause"))
+    };
+    let generation = shell.playback().load_generation();
+    let elapsed = format_time(state.time_pos);
+    let time = if state.duration > 0. {
+        format!("{elapsed} / {}", format_time(state.duration))
+    } else {
+        elapsed
+    };
+    hstack(10.)
+        .id("wb-now-playing")
+        .w_full()
+        .flex_none()
+        .h(px(height))
+        .px(px(12.))
+        .border_t_1()
+        .border_color(t.line)
+        .bg(t.panel)
+        .text_size(t.text_sm)
+        .text_color(t.text)
+        .when(width >= 500. && !shell.settings().privacy_mode, |row| {
+            row.child(media_cover(shell, 28, t))
+        })
+        .child(div().min_w_0().flex_1().child(ellipsis_text(title)))
+        .when(width >= 380., |row| {
+            row.child(text_label(time, t.text_sm, t.text_dim))
+        })
+        .child(
+            Button::compact_icon("wb-play-toggle", glyph, t)
+                .aria_label(label)
+                .tooltip(tip_in(t, label, None))
+                .disabled(!shell.workbench_media_ready())
+                .on_click(model_listener(model, move |shell, _, window, cx| {
+                    if !shell.has_blocking_overlay()
+                        && shell.hidden_playback_page().is_some()
+                        && shell.workbench_media_ready()
+                        && shell.playback().load_generation() == generation
+                    {
+                        shell.dispatch_action_id("toggle_pause", window, cx);
+                    }
+                })),
+        )
+        .child(
+            host_button(
+                model,
+                t,
+                "wb-host-now-playing",
+                loc.pick("回到画面", "Back to player"),
+                true,
+                WindowShell::show_workbench_playback,
+            )
+            .flex_none(),
+        )
+        .into_any_element()
 }
 
 fn media_cover(shell: &WindowShell, size: u16, t: ThemeTokens) -> AnyElement {

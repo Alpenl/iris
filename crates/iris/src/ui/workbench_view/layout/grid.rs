@@ -7,9 +7,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::{SourceEntryKind, ViewBinding, ViewNode};
-use iris_app::{
-    CatalogPaginationError, CatalogVisit, CatalogVisitEntry, WorkbenchNavigation as Nav,
-};
+use iris_app::{CatalogVisit, CatalogVisitEntry, VisitPaginationState, WorkbenchNavigation as Nav};
 use iris_core::locale::UiLocale;
 
 use super::super::super::kit::{hstack, stable_element_id, text_label, vstack};
@@ -54,20 +52,26 @@ pub(super) fn catalog_item(visit: &CatalogVisit, row: &CatalogVisitEntry) -> Ite
 
 enum Collection<'a> {
     Sources(&'a WindowShell, Vec<iris_app::PluginMediaSource<'a>>),
-    Entries(&'a CatalogVisit),
+    Entries(&'a WindowShell, &'a CatalogVisit),
 }
 
 impl Collection<'_> {
+    fn shell(&self) -> &WindowShell {
+        match self {
+            Self::Sources(shell, _) | Self::Entries(shell, _) => shell,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Sources(_, sources) => sources.len(),
-            Self::Entries(visit) => visit.entries.len(),
+            Self::Entries(_, visit) => visit.entries.len(),
         }
     }
 
     fn visit(&self) -> Option<&CatalogVisit> {
         match self {
-            Self::Entries(visit) => Some(visit),
+            Self::Entries(_, visit) => Some(visit),
             Self::Sources(..) => None,
         }
     }
@@ -80,7 +84,7 @@ impl Collection<'_> {
     fn items(self, range: Range<usize>) -> Vec<ItemBindContext> {
         match self {
             Self::Sources(shell, sources) => media_source_items(shell, &sources[range]),
-            Self::Entries(visit) => visit.entries[range]
+            Self::Entries(_, visit) => visit.entries[range]
                 .iter()
                 .map(|row| catalog_item(visit, row))
                 .collect(),
@@ -103,11 +107,14 @@ fn resolve_collection<'a>(
         ViewBinding::MediaSources => {
             Collection::Sources(shell, shell.plugins().browsable_media_sources())
         }
-        ViewBinding::SourceEntries => Collection::Entries(if source.is_some() {
-            shell.plugins().live_catalog_visit(fixed?)?
-        } else {
-            ctx.rctx.pages.visit(shell)?
-        }),
+        ViewBinding::SourceEntries => Collection::Entries(
+            shell,
+            if source.is_some() {
+                shell.plugins().live_catalog_visit(fixed?)?
+            } else {
+                ctx.rctx.pages.visit(shell)?
+            },
+        ),
         _ => return None,
     };
     let (scroll, reflow) = shell.workbench_ui.collection_scroll(
@@ -181,13 +188,16 @@ pub(super) fn render_list(
             .p(px(16.))
             .text_size(t.text_sm)
             .text_color(t.text_muted)
-            .child(loc.pick("暂无目录条目", "No catalog entries"))
+            .child(loc.pick("正在加载…", "Loading…"))
             .into_any_element();
     };
     let total = collection.len();
+    if total == 0 && matches!(&collection, Collection::Sources(..)) {
+        return empty_sources(ctx, collection.shell());
+    }
     let footer_el = collection
         .visit()
-        .and_then(|v| render_visit_footer(ctx, v, loc));
+        .and_then(|v| render_visit_footer(ctx, v, collection.shell()));
     let pinned_row_h = fixed_item_height(item_tpl, ctx.allocated_w, t)
         .filter(|_| total > LIST_VIRTUALIZE_THRESHOLD);
     let (range, top_spacer_h, bottom_spacer_h) = if let Some(row_h) = pinned_row_h {
@@ -238,53 +248,6 @@ pub(super) fn render_list(
         .gap(px(LIST_GAP))
         .role(Role::List)
         .aria_label(id.clone())
-        .when(total == 0, |d| {
-            if bind == ViewBinding::MediaSources {
-                let providers = model.read(cx).plugins().window().source_providers();
-                let prompt = if providers.is_empty() {
-                    loc.pick(
-                        "请先在设置中启用媒体源插件",
-                        "Enable a media source plugin in Settings",
-                    )
-                } else {
-                    loc.pick("还没有媒体源", "No media sources yet")
-                };
-                return d.child(
-                    vstack(10.)
-                        .p(px(12.))
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
-                        .child(prompt)
-                        .children(providers.into_iter().map(|(pid, provider)| {
-                            let label = super::super::super::sidebar::format_add_provider_label(
-                                loc,
-                                provider.display_short_name(),
-                            );
-                            let cmd = provider.add_command_id;
-                            host_button(
-                                model,
-                                t,
-                                stable_element_id(
-                                    "wb-provider-add",
-                                    (&pid, &cmd, model.read(cx).plugins().plugin_identity(&pid)),
-                                ),
-                                label,
-                                true,
-                                move |shell, window, cx| {
-                                    shell.invoke_plugin_command(&pid, &cmd, window, cx);
-                                },
-                            )
-                        })),
-                );
-            }
-            d.child(
-                div()
-                    .p(px(12.))
-                    .text_size(t.text_sm)
-                    .text_color(t.text_muted)
-                    .child(loc.pick("暂无内容", "No items")),
-            )
-        })
         .when_some(title.as_deref(), |d, title| d.child(title.to_owned()))
         .when(top_spacer_h > 0.5, |d| {
             d.child(div().w_full().flex_none().h(px(top_spacer_h)))
@@ -299,7 +262,7 @@ pub(super) fn render_list(
 
 /// Virtualized `ViewNode::Grid` backed by [`iris_app::CatalogVisitManager`] and
 /// [`iris_api::GridMetrics::compute`] (6 cols @ 1140px -> 3 cols @ 564px), stable visit and
-/// playback identities, bounded stale-cursor `"继续加载"` prompt, and AccessKit list semantics.
+/// playback identities, bounded stale-cursor recovery and AccessKit list semantics.
 pub(super) fn render_grid(
     ctx: &LayoutNodeCtx<'_>,
     node: &ViewNode,
@@ -348,14 +311,17 @@ pub(super) fn render_grid(
             .p(px(16.))
             .text_size(t.text_sm)
             .text_color(t.text_muted)
-            .child(loc.pick("正在加载目录或暂无条目…", "Loading catalog or no items…"))
+            .child(loc.pick("正在加载…", "Loading…"))
             .into_any_element();
     };
     let visit = collection.visit();
     let total_items = max_rows.map_or(collection.len(), |n| {
         collection.len().min(n as usize * columns)
     });
-    if total_items == 0 && max_rows.is_some() && visit.is_none_or(|v| v.error().is_none()) {
+    if total_items == 0 && visit.is_none() {
+        return empty_sources(ctx, collection.shell());
+    }
+    if total_items == 0 && max_rows.is_some() && visit.is_some_and(CatalogVisit::is_exhausted) {
         return div().into_any_element();
     }
     let total_rows = total_items.div_ceil(columns);
@@ -408,9 +374,13 @@ pub(super) fn render_grid(
     };
     let selected = collection.selected_index();
     let footer_el = visit
-        .filter(|v| max_rows.is_none() || v.error().is_some())
-        .and_then(|v| render_visit_footer(ctx, v, loc));
-    let empty_result = total_items == 0 && visit.is_some_and(|v| v.is_exhausted());
+        .filter(|v| {
+            max_rows.is_none()
+                || v.error().is_some()
+                || v.loading()
+                || v.should_show_load_more_prompt()
+        })
+        .and_then(|v| render_visit_footer(ctx, v, collection.shell()));
     let visible_items = collection.items(start_idx..end_idx);
     let top_spacer_h = spacer_height(start_idx / columns, row_stride, safe_gap);
     let bottom_spacer_h = spacer_height(
@@ -476,7 +446,6 @@ pub(super) fn render_grid(
         .when(top_spacer_h > 0.5, |d| {
             d.child(div().w_full().flex_none().h(px(top_spacer_h)))
         })
-        .when(empty_result, |d| d.child(loc.pick("无结果", "No results")))
         .children(row_elements)
         .when(bottom_spacer_h > 0.5, |d| {
             d.child(div().w_full().flex_none().h(px(bottom_spacer_h)))
@@ -497,88 +466,241 @@ pub(super) fn render_grid(
     }
 }
 
-fn render_visit_footer(
+fn empty_sources(ctx: &LayoutNodeCtx<'_>, shell: &WindowShell) -> AnyElement {
+    let model = ctx.model;
+    let loc = shell.ui_locale();
+    let t = ctx.rctx.tokens;
+    let pages = ctx.rctx.pages.clone();
+    let mut actions = hstack(8.).flex_wrap().justify_center();
+    let providers = shell.plugins().window().source_providers();
+    if providers.is_empty() {
+        actions = actions.child(host_button(
+            model,
+            t,
+            ctx.rctx.element_id("source-settings", ctx.path),
+            loc.pick("管理插件", "Manage plugins"),
+            true,
+            move |shell, window, cx| {
+                if !shell.has_active_modal()
+                    && shell
+                        .app
+                        .active_custom_workbench()
+                        .and_then(|wb| pages.read(wb, |_| ()))
+                        .is_some()
+                {
+                    shell.open_settings_tab(
+                        Some(crate::ui::state::SettingsTab::Plugins),
+                        Some(window),
+                        cx,
+                    );
+                }
+            },
+        ));
+    }
+    for (pid, provider) in providers {
+        let Some((owner, digest)) = shell.plugins().plugin_identity(&pid) else {
+            continue;
+        };
+        let owner = owner.to_owned();
+        let label = format!(
+            "{} {}",
+            loc.pick("连接", "Connect"),
+            provider.display_short_name()
+        );
+        let cmd = provider.add_command_id;
+        let pages = ctx.rctx.pages.clone();
+        actions = actions.child(host_button(
+            model,
+            t,
+            stable_element_id("wb-provider-add", (&pid, &cmd, &owner, digest)),
+            label,
+            true,
+            move |shell, window, cx| {
+                if !shell.has_active_modal()
+                    && shell
+                        .app
+                        .active_custom_workbench()
+                        .and_then(|wb| pages.read(wb, |_| ()))
+                        .is_some()
+                    && shell.plugins().plugin_identity(&pid) == Some((owner.as_str(), digest))
+                    && shell
+                        .plugins()
+                        .window()
+                        .source_providers()
+                        .iter()
+                        .any(|(p, spec)| p == &pid && spec.add_command_id == cmd)
+                {
+                    shell.invoke_plugin_command(&pid, &cmd, window, cx);
+                }
+            },
+        ));
+    }
+    vstack(10.)
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .items_center()
+        .justify_center()
+        .text_size(t.text_sm)
+        .text_color(t.text_muted)
+        .child(loc.pick("还没有片库", "No library yet"))
+        .child(actions)
+        .into_any_element()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Footer<'a> {
+    Loading,
+    Fetch(&'a str),
+    Retry(Option<&'a str>),
+    Empty,
+}
+
+fn footer(
+    state: &VisitPaginationState,
+    loading: bool,
+    empty: bool,
+    stalled: bool,
+) -> Option<Footer<'_>> {
+    if loading {
+        return Some(Footer::Loading);
+    }
+    match state {
+        VisitPaginationState::Paging { next_cursor } if !stalled => {
+            Some(Footer::Fetch(next_cursor))
+        }
+        // The host exhausted its bounded stale-cursor recovery. A deliberate retry
+        // continues at that cursor, never automatically starts another recovery.
+        VisitPaginationState::Paging { next_cursor }
+        | VisitPaginationState::PromptLoadMore { next_cursor, .. } => {
+            Some(Footer::Retry(Some(next_cursor)))
+        }
+        VisitPaginationState::Failed(_) => Some(Footer::Retry(None)),
+        VisitPaginationState::Exhausted => empty.then_some(Footer::Empty),
+        VisitPaginationState::Idle | VisitPaginationState::StaleRequery { .. } => {
+            Some(Footer::Loading)
+        }
+    }
+}
+
+pub(super) fn render_visit_footer(
     ctx: &LayoutNodeCtx<'_>,
     visit: &CatalogVisit,
-    loc: UiLocale,
+    shell: &WindowShell,
 ) -> Option<AnyElement> {
-    let error = visit.error();
-    let cursor = visit.next_cursor();
-    if error.is_none() && cursor.is_none() {
-        return None;
-    }
+    let loc = shell.ui_locale();
+    let progress = (visit.page_generation(), visit.entries.len());
+    let state = footer(
+        visit.pagination(),
+        visit.loading(),
+        visit.entries.is_empty(),
+        shell.workbench_ui.last_fetch.get(&visit.visit_id) == Some(&progress),
+    )?;
     let model = ctx.model;
     let t = ctx.rctx.tokens;
     let pages = ctx.rctx.pages.clone();
     let vid = visit.visit_id;
     let generation = visit.page_generation();
-    let mut wrap = hstack(8.).w_full().flex_none().py(px(10.)).justify_center();
-    if let Some(err) = error {
-        let msg = match err {
-            CatalogPaginationError::NonAdvancingCursor { .. } => loc.pick(
-                "分页游标未推进，已停止自动翻页",
-                "Pagination cursor did not advance; stopped auto-fetching",
-            ),
-            CatalogPaginationError::DuplicateCursor { .. } => loc.pick(
-                "检测到重复分页游标，已停止翻页",
-                "Duplicate pagination cursor detected; stopped paging",
-            ),
-            CatalogPaginationError::SourceFailed(detail) if !detail.trim().is_empty() => {
-                detail.as_str()
-            }
-            CatalogPaginationError::SourceFailed(_) => {
-                loc.pick("加载目录失败", "Failed to load catalog")
-            }
-        }
-        .to_owned();
-        wrap = wrap
-            .child(text_label(msg, t.text_xs, t.danger))
+    let wrap = hstack(8.)
+        .w_full()
+        .flex_none()
+        .py(px(10.))
+        .justify_center()
+        .text_size(t.text_sm)
+        .text_color(t.text_dim);
+    let loading = loc.pick("正在加载…", "Loading…");
+    let wrap = match state {
+        Footer::Empty => wrap.child(match visit.query.as_deref() {
+            Some(query) => match loc {
+                UiLocale::ZhHans => format!("没找到「{query}」"),
+                UiLocale::En => format!("No results for “{query}”"),
+            },
+            None => loc.pick("这一页没有内容", "This page is empty").to_owned(),
+        }),
+        Footer::Loading => wrap.child(loading),
+        Footer::Retry(cursor) => {
+            let cursor = cursor.map(str::to_owned);
+            wrap.child(text_label(
+                loc.pick("没加载出来", "Couldn’t load"),
+                t.text_sm,
+                t.danger,
+            ))
             .child(host_button(
                 model,
                 t,
-                stable_element_id("wb-visit-retry", (vid, generation)),
+                stable_element_id("wb-visit-retry", (vid, generation, &cursor)),
                 loc.pick("重试", "Retry"),
                 true,
                 move |shell, window, cx| {
-                    pages.request(
-                        shell,
-                        Nav::Retry {
+                    if shell.has_blocking_overlay() {
+                        return;
+                    }
+                    let request = match &cursor {
+                        Some(cursor) => Nav::More {
+                            visit: vid,
+                            generation,
+                            cursor,
+                        },
+                        None => Nav::Retry {
                             visit: vid,
                             generation,
                         },
-                        Some(window),
-                        cx,
-                    );
+                    };
+                    pages.request(shell, request, Some(window), cx);
                 },
-            ));
-    } else if let Some(cursor) = cursor {
-        let cursor = cursor.to_owned();
-        wrap = wrap.child(
-            host_button(
-                model,
-                t,
-                stable_element_id("wb-visit-load-more", (vid, generation, &cursor)),
-                loc.pick("继续加载", "Load More"),
-                true,
-                move |shell, window, cx| {
-                    pages.request(
-                        shell,
-                        Nav::More {
-                            visit: vid,
-                            generation,
-                            cursor: &cursor,
-                        },
-                        Some(window),
-                        cx,
-                    );
-                },
+            ))
+        }
+        Footer::Fetch(cursor) => {
+            let weak = model.downgrade();
+            let cursor = cursor.to_owned();
+            // A virtualized row can be mounted far outside the scroll mask.
+            // Only a visible footer may request the next page. The model fences
+            // concurrent mounts, superseded visits, generations and cursors.
+            wrap.relative().child(loading).child(
+                gpui::canvas(
+                    move |bounds, window, _| {
+                        window.is_visible()
+                            && !bounds.intersect(&window.content_mask().bounds).is_empty()
+                    },
+                    move |_, visible, _, cx| {
+                        if !visible {
+                            return;
+                        }
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |shell, cx| {
+                                if !shell.has_blocking_overlay()
+                                    && shell.plugins().live_catalog_visit(vid).is_some_and(|v| {
+                                        matches!(
+                                            v.pagination(),
+                                            VisitPaginationState::Paging { .. }
+                                        )
+                                    })
+                                    && pages.request(
+                                        shell,
+                                        Nav::More {
+                                            visit: vid,
+                                            generation,
+                                            cursor: &cursor,
+                                        },
+                                        None,
+                                        cx,
+                                    )
+                                {
+                                    let visits = shell.app.plugins().catalog_visits();
+                                    let fetched = &mut shell.workbench_ui.last_fetch;
+                                    fetched.retain(|id, _| visits.visit(*id).is_some());
+                                    fetched.insert(vid, progress);
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
             )
-            .px(px(14.))
-            .h(px(28.))
-            .border_color(t.line_strong)
-            .text_size(t.text_sm),
-        );
-    }
+        }
+    };
     Some(wrap.into_any_element())
 }
 
@@ -696,6 +818,46 @@ fn spacer_height(rows: usize, stride: f32, gap: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_is_automatic_only_for_idle_ordinary_pages() {
+        use iris_app::CatalogPaginationError;
+        let page = VisitPaginationState::Paging {
+            next_cursor: " page ".into(),
+        };
+        assert_eq!(
+            footer(&page, false, false, false),
+            Some(Footer::Fetch(" page "))
+        );
+        assert_eq!(footer(&page, true, false, false), Some(Footer::Loading));
+        assert_eq!(
+            footer(&page, false, false, true),
+            Some(Footer::Retry(Some(" page ")))
+        );
+        assert_eq!(footer(&page, true, true, true), Some(Footer::Loading));
+        let paused = VisitPaginationState::PromptLoadMore {
+            next_cursor: "resume".into(),
+            pages_used: 2,
+        };
+        assert_eq!(
+            footer(&paused, false, false, false),
+            Some(Footer::Retry(Some("resume")))
+        );
+        let failed =
+            VisitPaginationState::Failed(CatalogPaginationError::SourceFailed("private".into()));
+        assert_eq!(
+            footer(&failed, false, true, false),
+            Some(Footer::Retry(None))
+        );
+        assert_eq!(
+            footer(&VisitPaginationState::Exhausted, false, true, false),
+            Some(Footer::Empty)
+        );
+        assert_eq!(
+            footer(&VisitPaginationState::Exhausted, false, false, false),
+            None
+        );
+    }
 
     #[test]
     fn list_window_covers_tall_viewports_partial_rows_and_stale_offsets() {

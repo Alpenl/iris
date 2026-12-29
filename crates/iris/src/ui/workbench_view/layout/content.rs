@@ -2,7 +2,7 @@
 use super::super::ContentProvider;
 use super::{IrisWindow, LayoutNodeCtx, model_listener};
 use crate::ui::{
-    kit::{form::chip_button, stable_element_id},
+    kit::{Button, form::chip_button, hstack, stable_element_id, tip_in},
     plugin_ui::render_plugin_sidebar,
 };
 use gpui::{
@@ -32,47 +32,45 @@ pub(super) fn render(
         .text_color(t.text)
         .text_size(t.text_sm);
     let selected = shell.selected_content_provider();
-    let provider_button = |target: ContentProvider, label: String| {
-        let switching = selected.is_some();
-        let key = stable_element_id("workbench-content", (id, &target, switching));
-        chip_button(key, label, false, t).on_click(model_listener(
-            ctx.model,
-            move |shell, _, window, cx| {
-                // A release can arrive before the new owner or page is painted.
-                if shell.selected_content_provider() != switching.then_some(&target)
-                    || (!switching && !shell.content_provider_available(&target))
-                {
-                    return;
-                }
-                shell.workbench_ui.content_provider = (!switching).then(|| target.clone());
-                shell.sync_view_timer(cx);
-                if switching {
-                    shell.reconcile_input_focus(window, cx);
-                }
-                shell.notify_ui(cx);
-            },
-        ))
-    };
+    let picker_key = ctx.rctx.element_id("content-choices", id);
+    let mut body = surface;
     if let Some(target @ (_, pid, _)) = selected {
-        let switch = provider_button(
-            target.clone(),
-            format!("{} · {pid}", loc.pick("切换内容", "Change provider")),
-        );
+        let open = shell.workbench_ui.catalog_picker.as_ref() == Some(&picker_key);
+        let origin = target.clone();
+        let key = picker_key.clone();
+        let label = loc.pick("更多", "More");
+        let more = Button::compact_icon(
+            stable_element_id("wb-content-more", (id, target)),
+            crate::assets::Icon::More,
+            t,
+        )
+        .aria_label(label)
+        .aria_expanded(open)
+        .selected(open)
+        .tooltip(tip_in(t, label, None))
+        .on_click(model_listener(ctx.model, move |shell, _, _, cx| {
+            if !shell.has_blocking_overlay() && shell.selected_content_provider() == Some(&origin) {
+                shell.workbench_ui.catalog_picker = (!open).then(|| key.clone());
+                shell.notify_ui(cx);
+            }
+        }));
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let switch = {
+        let more = {
             let provider = pid.to_owned();
             div()
                 .relative()
-                .child(switch)
+                .child(more)
                 .child(crate::ui::plugin_ui::content::probe(shell, move |p, b| {
                     p.provider = Some(provider);
                     p.change_provider = Some(b);
                 }))
         };
-        return surface
-            .child(div().flex_none().p(px(6.)).child(switch))
-            .child(render_plugin_sidebar(ctx.model, pid, window, cx))
-            .into_any_element();
+        body = body.child(hstack(6.).flex_none().justify_end().px(px(6.)).child(more));
+        if !open {
+            return body
+                .child(render_plugin_sidebar(ctx.model, pid, window, cx))
+                .into_any_element();
+        }
     }
     let mut choices = shell
         .visible_sidebar_panels()
@@ -81,30 +79,64 @@ pub(super) fn render(
         })
         .peekable();
     let heading = if choices.peek().is_none() {
-        loc.pick("暂无可用内容面板", "No active content panels")
+        loc.pick("暂无可用内容", "No content available")
+    } else if selected.is_some() {
+        loc.pick("换一项内容", "Change content")
     } else {
-        loc.pick("选择内容来源", "Choose content provider")
+        loc.pick("这里放什么", "What goes here?")
     };
-    let mut picker = surface
-        .p(px(8.))
-        .gap(px(6.))
-        .overflow_y_scroll()
-        .child(heading);
+    let mut buttons = hstack(8.).w_full().flex_wrap().justify_center();
     for (pid, panel, owner) in choices {
+        let target: ContentProvider = (instance, pid.to_owned(), owner);
+        let origin = selected.cloned();
+        let key = picker_key.clone();
+        let button = chip_button(
+            stable_element_id("workbench-content", (id, &target, &origin)),
+            panel.title.clone(),
+            selected == Some(&target),
+            t,
+        )
+        .on_click(model_listener(ctx.model, move |shell, _, window, cx| {
+            if shell.has_blocking_overlay()
+                || shell.selected_content_provider() != origin.as_ref()
+                || (origin.is_some() && shell.workbench_ui.catalog_picker.as_ref() != Some(&key))
+                || !shell.content_provider_available(&target)
+            {
+                return;
+            }
+            shell.workbench_ui.catalog_picker = None;
+            shell.workbench_ui.content_provider = Some(target.clone());
+            shell.sync_view_timer(cx);
+            shell.reconcile_input_focus(window, cx);
+            shell.notify_ui(cx);
+        }));
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let key = pid.to_owned();
-        let button = provider_button(
-            (instance, pid.to_owned(), owner),
-            format!("{} · {pid}", panel.title),
-        );
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        let button = div()
-            .relative()
-            .child(button)
-            .child(crate::ui::plugin_ui::content::probe(shell, move |p, b| {
-                p.choices.insert(key, b);
-            }));
-        picker = picker.child(div().flex_none().child(button));
+        let button = {
+            let key = pid.to_owned();
+            div()
+                .relative()
+                .child(button)
+                .child(crate::ui::plugin_ui::content::probe(shell, move |p, b| {
+                    p.choices.insert(key, b);
+                }))
+        };
+        buttons = buttons.child(div().flex_none().child(button));
     }
-    picker.into_any_element()
+    body.child(
+        div()
+            .id(picker_key)
+            .p(px(8.))
+            .gap(px(10.))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(heading)
+            .child(buttons),
+    )
+    .children(selected.map(|(_, pid, _)| render_plugin_sidebar(ctx.model, pid, window, cx)))
+    .into_any_element()
 }

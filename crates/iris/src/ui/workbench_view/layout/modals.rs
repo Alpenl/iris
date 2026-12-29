@@ -17,17 +17,17 @@ use iris_app::{PresetSwitchPrompt, PresetSwitchRequest};
 use iris_core::locale::UiLocale;
 use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 
-use super::super::super::kit::form::chip_button;
 use super::super::super::kit::{
-    hstack,
+    Button,
     modal::{ModalCallback, ModalShellSpec, trusted_modal_shell},
-    section_label, stable_ui_hash, surface_card, text_label, vstack,
+    stable_ui_hash, surface_card, text_label, vstack,
 };
-use super::super::super::plugin_runtime::{format_digest_chunks, meta_field as meta_line};
+use super::super::super::plugin_runtime::meta_field as meta_line;
 use super::super::super::views::model_listener;
 use super::super::super::{WindowShell, WorkbenchInput, state::ActiveOverlayLayer};
-use super::super::{EntryMenu, SubtitleTransferPromptState};
+use super::super::{EntryPopup, SubtitlePicker, SubtitleTransferPromptState, TARGET_LANGUAGES};
 use crate::theme::{ThemeFonts, ThemeTokens};
+use gpui::{InteractiveElement, StatefulInteractiveElement, prelude::FluentBuilder};
 
 /// Priority rank of a host-trusted workbench modal.
 /// Ordering matches visual Z-order, `Esc`, and `Enter` in strict lockstep:
@@ -151,9 +151,14 @@ impl TrustedModalStack {
             ) => a != b,
             _ => entry.kind() != kind,
         });
-        self.last_session = self.last_session.wrapping_add(1);
-        self.entries.push((self.last_session, modal));
+        let session = self.next_session();
+        self.entries.push((session, modal));
         self.entries.sort_by_key(|(_, modal)| modal.kind());
+    }
+
+    pub(in crate::ui::workbench_view) fn next_session(&mut self) -> u64 {
+        self.last_session = self.last_session.wrapping_add(1);
+        self.last_session
     }
 
     pub(in crate::ui) fn remove_kind(&mut self, kind: TrustedModalKind) -> Option<TrustedModal> {
@@ -332,17 +337,10 @@ impl WindowShell {
         match self.top_overlay_layer()? {
             ActiveOverlayLayer::TrustedWorkbenchModal => self.trusted_modals.displayed(),
             ActiveOverlayLayer::WorkbenchEntryMenu => {
-                let menu = self.workbench_ui.entry_menu.as_ref()?;
-                let target = &menu.target;
+                let popup = self.workbench_ui.entry_menu.as_ref()?;
                 Some(WorkbenchInput::Entry {
-                    session: stable_ui_hash((
-                        menu.workbench_id,
-                        target.visit_id,
-                        target.page_generation,
-                        &target.key,
-                        menu.digest,
-                    )),
-                    selected: menu.selected,
+                    session: popup.session,
+                    selected: popup.menu.selected,
                 })
             }
             _ => None,
@@ -439,9 +437,99 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         Some(TrustedModal::PresetStreamGuard(prompt)) => {
             render_preset_stream_guard_modal(m, prompt, &chrome)
         }
-        None => render_entry_menu_modal(model, m.workbench_ui.entry_menu.as_ref()?, &chrome),
+        None => {
+            return Some(render_entry_menu(
+                model,
+                m.workbench_ui.entry_menu.as_ref()?,
+                &chrome,
+                window,
+                cx,
+            ));
+        }
     };
     Some(trusted_modal_shell(model, spec, chrome.tokens, cx))
+}
+
+fn preset_interruption(
+    prompt: &PresetSwitchPrompt,
+    current: u64,
+    loc: UiLocale,
+    display_name: impl Fn(&str) -> String,
+) -> (String, String) {
+    use PresetSwitchRequest as Request;
+    let name = &prompt.target_name;
+    let title = match (&prompt.request, loc) {
+        (Request::Delete(_), UiLocale::ZhHans) => format!("删除「{name}」"),
+        (Request::Delete(_), UiLocale::En) => format!("Delete “{name}”"),
+        (Request::Save { .. }, UiLocale::ZhHans) => format!("保存并换到「{name}」会停止播放"),
+        (Request::Save { .. }, UiLocale::En) => {
+            format!("Saving and switching to “{name}” will stop playback")
+        }
+        (Request::Duplicate { name, .. }, UiLocale::ZhHans) => {
+            format!("创建并换到副本「{name}」会停止播放")
+        }
+        (Request::Duplicate { name, .. }, UiLocale::En) => {
+            format!("Creating and switching to “{name}” will stop playback")
+        }
+        (_, UiLocale::ZhHans) => format!("换到「{name}」会停止播放"),
+        (_, UiLocale::En) => format!("Switching to “{name}” will stop playback"),
+    };
+    let mut providers = Vec::new();
+    let mut windows = std::collections::BTreeSet::new();
+    for (window, pid) in prompt.affected() {
+        windows.insert(*window);
+        if !providers.contains(&pid) {
+            providers.push(pid);
+        }
+    }
+    let mut names = providers
+        .iter()
+        .map(|id| display_name(id))
+        .collect::<Vec<_>>();
+    for (i, pid) in providers.iter().enumerate() {
+        if providers
+            .iter()
+            .any(|other| other != pid && display_name(other) == names[i])
+        {
+            names[i] = format!("{} ({pid})", names[i]);
+        }
+    }
+    let names = names.join(if names.len() == 2 {
+        loc.pick(" 和 ", " and ")
+    } else {
+        loc.pick("、", ", ")
+    });
+    let count = windows.len();
+    let where_playing = match (loc, count, windows.contains(&current)) {
+        (_, 1, true) => loc.pick("这个窗口", "this window").to_owned(),
+        (_, 1, false) => loc.pick("另一个窗口", "another window").to_owned(),
+        (UiLocale::ZhHans, _, _) => format!("{count} 个窗口"),
+        (UiLocale::En, _, _) => format!("{count} windows"),
+    };
+    let description = match (&prompt.request, loc) {
+        (Request::Delete(_), UiLocale::ZhHans) => {
+            format!("预设删掉后不能恢复。{names} 会跟着停用，{where_playing}正在放的会停下。")
+        }
+        (Request::Delete(_), UiLocale::En) => {
+            format!("You can’t undo this. Disabling {names} will stop playback in {where_playing}.")
+        }
+        (_, UiLocale::ZhHans) => format!("这个预设不开 {names}，{where_playing}正在放的会停下。"),
+        (_, UiLocale::En) => {
+            format!("This preset disables {names}, stopping playback in {where_playing}.")
+        }
+    };
+    let description = if prompt.changed {
+        format!(
+            "{}{description}",
+            loc.pick(
+                "播放情况变了，请再确认。",
+                "Playback changed. Please confirm again. "
+            )
+        )
+    } else {
+        description
+    };
+    (title, description)
 }
 
 fn render_preset_stream_guard_modal(
@@ -449,161 +537,100 @@ fn render_preset_stream_guard_modal(
     prompt: &PresetSwitchPrompt,
     chrome: &ModalChrome,
 ) -> ModalShellSpec<WindowShell> {
-    use super::super::super::strings::presets as p_str;
     let loc = chrome.loc;
     let t = chrome.tokens;
-    let count = prompt.affected().len();
-    let description = match &prompt.request {
-        PresetSwitchRequest::Save { .. } => {
-            p_str::stream_guard_save(loc, &prompt.target_name, count)
-        }
-        PresetSwitchRequest::Duplicate { name, .. } => {
-            p_str::stream_guard_duplicate(loc, name, count)
-        }
-        PresetSwitchRequest::Delete(_) => {
-            p_str::stream_guard_delete(loc, &prompt.target_name, count)
-        }
-        PresetSwitchRequest::Activate(_) | PresetSwitchRequest::Reapply => {
-            p_str::stream_guard_desc(loc, &prompt.target_name, count)
-        }
+    let (title, description) =
+        preset_interruption(prompt, m.plugins().window().window_id().0, loc, |pid| {
+            m.plugins().display_name(pid)
+        });
+    let delete = matches!(prompt.request, PresetSwitchRequest::Delete(_));
+    let labels = if delete {
+        (loc.pick("取消", "Cancel"), loc.pick("删除", "Delete"))
+    } else {
+        (
+            loc.pick("继续看", "Keep watching"),
+            loc.pick("停止并切换", "Stop and switch"),
+        )
     };
-    let mut body = vstack(10.)
-        .w_full()
-        .min_w(px(0.))
-        .children(prompt.changed.then(|| {
-            text_label(
-                loc.pick(
-                    "播放来源已变化，请核对更新后的列表。",
-                    "Playback sources changed. Review the updated list.",
-                ),
-                t.text_sm,
-                t.danger,
-            )
-        }))
-        .child(text_label(description, t.text_md, t.text))
-        .child(section_label(p_str::stream_guard_plugins_heading(loc), t));
-    let mut list_card = surface_card(6., t).min_w(px(0.)).border_color(t.danger);
-    for (window_id, pid) in prompt.affected() {
-        let label = if *window_id == m.plugins().window().window_id().0 {
-            loc.pick("当前窗口", "This window").to_owned()
-        } else {
-            format!("{} {window_id}", loc.pick("窗口", "Window"))
-        };
-        let name = m.plugins().display_name(pid);
-        let item = if name == *pid {
-            pid.clone()
-        } else {
-            format!("{name} ({pid})")
-        };
-        list_card = list_card.child(text_label(format!("{label} · {item}"), t.text_sm, t.text));
-    }
-    body = body.child(list_card).child(text_label(
-        loc.pick(
-            "取消将保持当前窗口与其他窗口的流媒体播放不受影响。",
-            "Cancelling keeps all active streams untouched across every window.",
-        ),
-        t.text_sm,
-        t.text_dim,
-    ));
     chrome
         .dialog(
             "host-preset-stream-guard",
-            p_str::stream_guard_title(loc),
-            (
-                p_str::stream_guard_cancel_btn(loc),
-                p_str::stream_guard_confirm_btn(loc),
-            ),
-            body,
+            title,
+            labels,
+            text_label(description, t.text_md, t.text),
             WindowShell::cancel_preset_stream_guard,
             WindowShell::confirm_preset_stream_guard,
         )
-        .with_submit_danger(true)
+        .with_submit_danger(delete)
 }
 
 fn render_workbench_consent_modal(
     prompt: &iris_app::WorkbenchConsentPrompt,
     chrome: &ModalChrome,
 ) -> ModalShellSpec<WindowShell> {
-    use super::super::super::strings::settings::workspace;
+    use iris_api::v2::Capability;
     let loc = chrome.loc;
     let t = chrome.tokens;
-    let mono_font = &chrome.mono_font;
-    let digest_chunks = format_digest_chunks(&prompt.content_digest);
-    let identity_card = surface_card(8., t)
-        .min_w(px(0.))
-        .child(meta_line(
-            loc.pick("工作台插件", "Workbench Plugin"),
-            format!("{} ({})", prompt.plugin_name, prompt.plugin_id),
-            false,
-            t,
-            mono_font,
-        ))
-        .child(meta_line(
-            loc.pick("执行模式", "Execution Mode"),
-            if prompt.has_wasm_code {
-                loc.pick(
-                    "声明式布局 + 沙箱 Wasm",
-                    "Declarative View + Sandboxed Wasm",
-                )
-                .to_owned()
-            } else {
-                loc.pick(
-                    "纯声明式工作台（零 Wasm）",
-                    "Pure Declarative Workbench (Zero Wasm)",
-                )
-                .to_owned()
-            },
-            false,
-            t,
-            mono_font,
-        ))
-        .child(meta_line(
-            loc.pick("包摘要 (SHA-256)", "Package Digest (SHA-256)"),
-            digest_chunks,
-            true,
-            t,
-            mono_font,
-        ));
-
-    let mut scope_box = vstack(4.).w_full().min_w(px(0.)).child(section_label(
+    let name = &prompt.plugin_name;
+    let title = match loc {
+        UiLocale::ZhHans => format!("换成「{name}」的界面"),
+        UiLocale::En => format!("Switch to the “{name}” interface"),
+    };
+    let mut body = vstack(8.).w_full().min_w_0().child(text_label(
         loc.pick(
-            "宿主派生的直接操作范围",
-            "Host-Derived Direct Operation Scope",
+            "只换这个窗口，随时可以在标题栏换回来。",
+            "Only this window changes. Switch back anytime from the title bar.",
         ),
-        t,
+        t.text_md,
+        t.text,
     ));
-    for line in &prompt.capabilities_lines {
-        scope_box = scope_box.child(text_label(format!("• {line}"), t.text_md, t.text));
-    }
-
-    let mut bounds_box = vstack(4.)
-        .w_full()
-        .min_w(px(0.))
-        .pt(px(6.))
-        .border_t_1()
-        .border_color(t.line)
-        .child(section_label(
-            loc.pick("宿主安全边界保证", "Host Security Guarantees"),
-            t,
+    if !prompt.has_wasm_code && prompt.permissions.is_empty() {
+        body = body.child(text_label(
+            loc.pick(
+                "它不能联网、读文件，也不会自己控制播放。",
+                "It can’t access the network, read files or control playback on its own.",
+            ),
+            t.text_sm,
+            t.text_dim,
         ));
-    for line in &prompt.boundary_guarantees {
-        bounds_box = bounds_box.child(text_label(format!("✓ {line}"), t.text_sm, t.text_dim));
+    } else {
+        body = body.child(text_label(
+            loc.pick("它可以", "It can"),
+            t.text_sm,
+            t.text_dim,
+        ));
+        for &cap in &prompt.permissions {
+            let label = match cap {
+                Capability::ReadState => loc.pick("知道你在播放什么", "See what you’re playing"),
+                Capability::ReadChapters => loc.pick("读取章节", "Read chapters"),
+                _ => crate::ui::strings::chrome::capability_label(loc, cap),
+            };
+            body = body.child(text_label(format!("•  {label}"), t.text_md, t.text));
+        }
+        if !prompt.derived_scope.auxiliary_targets.is_empty() {
+            body = body.child(text_label(
+                loc.pick("•  打开单独的小窗口", "•  Open separate windows"),
+                t.text_md,
+                t.text,
+            ));
+        }
+        if prompt.permissions.is_empty() && prompt.derived_scope.auxiliary_targets.is_empty() {
+            body = body.child(text_label(
+                loc.pick(
+                    "•  运行沙箱代码，没有额外权限",
+                    "•  Run sandboxed code without extra permissions",
+                ),
+                t.text_md,
+                t.text,
+            ));
+        }
     }
-
-    let body = vstack(10.)
-        .w_full()
-        .min_w(px(0.))
-        .child(identity_card)
-        .child(text_label(prompt.summary.clone(), t.text_md, t.text))
-        .child(scope_box)
-        .child(bounds_box);
-
     chrome.dialog(
         "host-workbench-consent",
-        prompt.title.clone(),
+        title,
         (
-            workspace::workbench_consent_cancel_btn(loc),
-            workspace::workbench_consent_confirm_btn(loc),
+            loc.pick("不换", "Keep current"),
+            loc.pick("换过去", "Switch"),
         ),
         body,
         WindowShell::cancel_custom_workbench_consent,
@@ -611,71 +638,118 @@ fn render_workbench_consent_modal(
     )
 }
 
-fn render_entry_menu_modal(
+fn render_entry_menu(
     model: &Entity<WindowShell>,
-    menu: &EntryMenu,
+    popup: &EntryPopup,
     chrome: &ModalChrome,
-) -> ModalShellSpec<WindowShell> {
-    let loc = chrome.loc;
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::kit::modal::{menu_backdrop, menu_panel, menu_row};
     let t = chrome.tokens;
     let owner = chrome.owner;
-    let mut body = vstack(8.).w_full().child(
-        div()
-            .text_color(t.text_dim)
-            .child(format!("{} · {}", menu.name, menu.plugin_id)),
-    );
-    for (i, action) in menu.choices.iter().enumerate() {
-        let choice = action.clone();
-        body = body.child(
-            chip_button(
-                ("entry-choice", i),
-                action.label.clone(),
-                menu.selected == Some(i),
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if this.workbench_input() == Some(owner)
-                    && let Some(menu) = this.workbench_ui.entry_menu.as_mut()
-                    && menu.choices.get(i) == Some(&choice)
-                {
-                    menu.selected = Some(i);
-                    this.notify_ui(cx);
+    let menu = &popup.menu;
+    let vp = window.viewport_size();
+    let width = (f32::from(vp.width) - 12.).clamp(0., 264. * t.ui_scale);
+    let top = f32::from(chrome.scrim_top) + 6.;
+    let height = (f32::from(vp.height) - top - 6.)
+        .max(0.)
+        .min((menu.choices.len() + 1) as f32 * f32::from(t.row_h) + 10.);
+    let x = f32::from(popup.anchor.x).clamp(6., (f32::from(vp.width) - width - 6.).max(6.));
+    let y = f32::from(popup.anchor.y).clamp(top, (f32::from(vp.height) - height - 6.).max(top));
+    let mut panel = menu_panel("wb-actions", width, height, &popup.scroll, t)
+        .left(px(x))
+        .top(px(y))
+        .track_focus(&popup.focus)
+        .font_family(ThemeFonts::builtin().ui)
+        .role(gpui::Role::Menu)
+        .aria_label(menu.name.clone())
+        .on_key_down(model_listener(
+            model,
+            move |shell, ev: &gpui::KeyDownEvent, _, cx| {
+                if shell.workbench_input() != Some(owner) {
+                    return;
                 }
-            })),
+                let Some(popup) = shell.workbench_ui.entry_menu.as_mut() else {
+                    return;
+                };
+                let menu = &mut popup.menu;
+                let n = menu.choices.len();
+                if n == 0 {
+                    return;
+                }
+                let i = match ev.keystroke.key.as_str() {
+                    "up" => menu.selected.map_or(n - 1, |i| (i + n - 1) % n),
+                    "down" => menu.selected.map_or(0, |i| (i + 1) % n),
+                    _ => return,
+                };
+                menu.selected = Some(i);
+                popup.scroll.scroll_to_item(i + 1);
+                shell.notify_ui(cx);
+                cx.stop_propagation();
+            },
+        ))
+        .child(
+            div()
+                .flex_none()
+                .h(t.row_h)
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .text_color(t.text_dim)
+                .text_size(t.text_xs)
+                .child(crate::ui::kit::ellipsis_text(menu.name.clone())),
+        );
+    for (i, choice) in menu.choices.iter().enumerate() {
+        let glyph = choice
+            .icon
+            .as_deref()
+            .and_then(crate::assets::Icon::from_name);
+        let selected = menu.selected == Some(i);
+        let choice = choice.clone();
+        let activate =
+            move |shell: &mut WindowShell, w: &mut Window, cx: &mut Context<WindowShell>| {
+                if shell.workbench_input() == Some(owner)
+                    && let Some(popup) = shell.workbench_ui.entry_menu.as_mut()
+                    && popup.menu.choices.get(i) == Some(&choice)
+                {
+                    popup.menu.selected = Some(i);
+                    shell.confirm_entry_menu(w, cx);
+                }
+            };
+        let click = activate.clone();
+        let weak = model.downgrade();
+        let action = &menu.choices[i];
+        panel = panel.child(
+            menu_row(
+                crate::ui::kit::stable_element_id("wb-entry-action", (popup.session, &action.id)),
+                glyph,
+                action.label.clone(),
+                None,
+                false,
+                t,
+                cx,
+            )
+            .role(gpui::Role::MenuItem)
+            .aria_label(action.label.clone())
+            .when(selected, |d| d.bg(t.hover))
+            .on_click(model_listener(model, move |shell, _, w, cx| {
+                click(shell, w, cx)
+            }))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                let _ = weak.update(cx, |shell, cx| activate(shell, w, cx));
+            }),
         );
     }
-    chrome
-        .dialog(
-            "host-entry-menu",
-            loc.pick("选择条目操作", "Choose an entry action"),
-            (
-                loc.pick("取消", "Cancel"),
-                loc.pick("执行所选操作", "Run selected action"),
-            ),
-            body,
-            WindowShell::close_entry_menu,
-            WindowShell::confirm_entry_menu,
-        )
-        .with_submit_busy(menu.selected.is_none())
+    menu_backdrop("wb-entry-backdrop", model, move |shell, w, cx| {
+        if shell.workbench_input() == Some(owner) {
+            shell.close_entry_menu(w, cx);
+        }
+    })
+    .occlude()
+    .child(panel)
+    .into_any_element()
 }
-
-const TARGET_LANGUAGES: [(&str, &str); 15] = [
-    ("zh-Hans", "简体中文"),
-    ("zh-Hant", "繁體中文"),
-    ("en", "English"),
-    ("ja", "日本語"),
-    ("ko", "한국어"),
-    ("fr", "Français"),
-    ("de", "Deutsch"),
-    ("es", "Español"),
-    ("pt", "Português"),
-    ("it", "Italiano"),
-    ("ru", "Русский"),
-    ("ar", "العربية"),
-    ("hi", "हिन्दी"),
-    ("id", "Bahasa Indonesia"),
-    ("vi", "Tiếng Việt"),
-];
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 fn probe_modal_chip<K: Copy + 'static>(
@@ -710,33 +784,16 @@ fn render_subtitle_transfer_modal(
     chrome: &ModalChrome,
     _cx: &App,
 ) -> ModalShellSpec<WindowShell> {
-    use super::super::super::strings::settings::workspace;
     let owner = chrome.owner;
     let loc = chrome.loc;
     let t = chrome.tokens;
-    let mono_font = &chrome.mono_font;
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let probes = model.read(_cx).workbench_ui.probes.clone();
-    let mut body = vstack(10.)
-        .w_full()
-        .min_w(px(0.))
-        .child(meta_line(
-            loc.pick("完整字幕轨道", "Full subtitle track"),
-            format!(
-                "{} (#{}, rev {})",
-                sub.track_label, sub.track.id, sub.track_revision
-            ),
-            false,
-            t,
-            mono_font,
-        ))
-        .child(section_label(
-            loc.pick(
-                "选择翻译提供者和目的地",
-                "Choose a translator and destination",
-            ),
-            t,
-        ));
+    let title = match loc {
+        UiLocale::ZhHans => format!("翻译「{}」字幕", sub.track_label),
+        UiLocale::En => format!("Translate “{}” subtitles", sub.track_label),
+    };
+    let mut body = vstack(6.).w_full().min_w_0();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     {
         let colors_slot = probes.modal_colors.clone();
@@ -753,125 +810,187 @@ fn render_subtitle_transfer_modal(
             .size(px(0.)),
         );
     }
-    for (i, route) in sub.routes.iter().enumerate() {
-        let selected = sub.selected == Some(i);
-        let expected = route.clone();
-        let destination = route
-            .destination
-            .clone()
-            .unwrap_or_else(|| loc.pick("仅本地", "Local only").to_owned());
-        let label = format!("{} ({})", route.name, route.plugin_id);
-        let route_chip = chip_button(("translator", i), label, selected, t);
+    let row = |id: &'static str, label: &'static str, value: String, picker| {
+        let open = sub.picker == Some(picker);
+        let button = Button::ghost(id, t)
+            .w_full()
+            .gap(px(8.))
+            .justify_between()
+            .border_t_1()
+            .border_color(t.line)
+            .aria_expanded(open)
+            .aria_label(format!("{label} {value}"))
+            .child(div().w(px(82.)).flex_none().child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_color(t.text)
+                    .child(crate::ui::kit::ellipsis_text(value)),
+            )
+            .child(if open { "▴" } else { "▾" });
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        let route_chip = probe_modal_chip(route_chip, probes.modal_routes.clone(), i, selected);
-        body = body.child(
-            surface_card(5., t)
-                .min_w(px(0.))
-                .child(
-                    route_chip.on_click(model_listener(model, move |this, _, _, cx| {
-                        if this.workbench_input() == Some(owner)
-                            && let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
-                            && prompt.routes.get(i) == Some(&expected)
-                        {
-                            prompt.selected = Some(i);
-                            this.notify_ui(cx);
-                        }
-                    })),
-                )
-                .child(text_label(destination, t.text_sm, t.text)),
-        );
+        let button =
+            button
+                .relative()
+                .child(probes.button("", id.into(), "subtitle_picker", false, false));
+        button.on_click(model_listener(model, move |shell, _, _, cx| {
+            if shell.workbench_input() == Some(owner)
+                && let Some(prompt) = shell.trusted_modals.subtitle_transfer_mut()
+            {
+                prompt.picker = (prompt.picker != Some(picker)).then_some(picker);
+                shell.notify_ui(cx);
+            }
+        }))
+    };
+    let choose = loc.pick("请选择", "Choose");
+    let selected = sub.route().map_or_else(
+        || choose.to_owned(),
+        |route| {
+            if sub
+                .routes
+                .iter()
+                .any(|other| other.name == route.name && other.plugin_id != route.plugin_id)
+            {
+                format!("{} ({})", route.name, route.plugin_id)
+            } else {
+                route.name.clone()
+            }
+        },
+    );
+    body = body.child(row(
+        "translator-picker",
+        loc.pick("用哪个", "Translator"),
+        selected,
+        SubtitlePicker::Translator,
+    ));
+    let options = |id: &'static str| {
+        vstack(2.)
+            .id(id)
+            .w_full()
+            .max_h(px(200.))
+            .overflow_y_scroll()
+            .border_1()
+            .border_color(t.line)
+    };
+    if sub.picker == Some(SubtitlePicker::Translator) {
+        let mut list = options("translator-options");
+        for (i, route) in sub.routes.iter().enumerate() {
+            let selected = sub.selected == Some(i);
+            let expected = route.clone();
+            let destination = route
+                .destination
+                .as_deref()
+                .unwrap_or(loc.pick("本机", "On device"));
+            let label = format!("{} ({}) · {destination}", route.name, route.plugin_id);
+            let button = Button::ghost(("translator", i), t)
+                .w_full()
+                .h(gpui::auto())
+                .py(px(6.))
+                .px(px(8.))
+                .justify_between()
+                .selected(selected)
+                .child(div().flex_1().min_w_0().child(label))
+                .child(if selected { "✓" } else { "" });
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let button = probe_modal_chip(button, probes.modal_routes.clone(), i, selected);
+            list = list.child(
+                button.on_click(model_listener(model, move |shell, _, _, cx| {
+                    if shell.workbench_input() == Some(owner)
+                        && let Some(prompt) = shell.trusted_modals.subtitle_transfer_mut()
+                        && prompt.picker == Some(SubtitlePicker::Translator)
+                        && prompt.routes.get(i) == Some(&expected)
+                    {
+                        prompt.selected = Some(i);
+                        prompt.picker = None;
+                        shell.notify_ui(cx);
+                    }
+                })),
+            );
+        }
+        body = body.child(list);
     }
-    let mut languages = hstack(5.).flex_wrap().w_full();
-    for (code, label) in TARGET_LANGUAGES {
-        let lang_selected = sub.target_lang == Some(code);
-        let lang_chip = chip_button(
-            SharedString::from(format!("translate-{code}")),
-            label,
-            lang_selected,
-            t,
-        );
-        #[cfg(any(debug_assertions, feature = "devtools"))]
-        let lang_chip = probe_modal_chip(
-            lang_chip,
-            probes.modal_languages.clone(),
-            code,
-            lang_selected,
-        );
-        languages = languages.child(lang_chip.on_click(model_listener(
-            model,
-            move |this, _, _, cx| {
-                if this.workbench_input() == Some(owner)
-                    && let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
-                {
-                    prompt.target_lang = Some(code);
-                    this.notify_ui(cx);
-                }
-            },
-        )));
+    let target = TARGET_LANGUAGES
+        .iter()
+        .find_map(|&(code, label)| (Some(code) == sub.target_lang).then_some(label))
+        .unwrap_or(choose);
+    body = body.child(row(
+        "language-picker",
+        loc.pick("翻成", "Translate to"),
+        target.to_owned(),
+        SubtitlePicker::Language,
+    ));
+    if sub.picker == Some(SubtitlePicker::Language) {
+        let mut list = options("language-options");
+        for (code, label) in TARGET_LANGUAGES {
+            let selected = sub.target_lang == Some(code);
+            let button = Button::ghost(SharedString::from(format!("translate-{code}")), t)
+                .w_full()
+                .px(px(8.))
+                .justify_between()
+                .selected(selected)
+                .child(label)
+                .child(if selected { "✓" } else { "" });
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let button = probe_modal_chip(button, probes.modal_languages.clone(), code, selected);
+            list = list.child(
+                button.on_click(model_listener(model, move |shell, _, _, cx| {
+                    if shell.workbench_input() == Some(owner)
+                        && let Some(prompt) = shell.trusted_modals.subtitle_transfer_mut()
+                        && prompt.picker == Some(SubtitlePicker::Language)
+                    {
+                        prompt.target_lang = Some(code);
+                        prompt.picker = None;
+                        shell.notify_ui(cx);
+                    }
+                })),
+            );
+        }
+        body = body.child(list);
     }
-    body = body
-        .child(section_label(
-            loc.pick("选择目标语言", "Choose a target language"),
-            t,
-        ))
-        .child(languages);
+    let mut submit = loc.pick("翻译", "Translate");
     if let Some(route) = sub.route() {
-        let explanation = match route.mode {
-            SubtitleTransferMode::LocalOnly => loc.pick(
-                "字幕仅交给所选本地插件翻译，不联网。",
-                "Only the selected local translator receives the text. No network transfer.",
-            ),
-            SubtitleTransferMode::HostMediated => loc.pick(
-                "Iris 仅向以下 HTTPS 地址提交一次字幕文本。",
-                "Iris sends the subtitle text once to this HTTPS address.",
-            ),
+        let message = match (&route.mode, &route.destination) {
+            (SubtitleTransferMode::HostMediated, Some(url)) => {
+                submit = loc.pick("发送并翻译", "Send and translate");
+                match loc {
+                    UiLocale::ZhHans => format!("整条字幕会发到 {url}，只发这一次。"),
+                    UiLocale::En => {
+                        format!("The entire subtitle track will be sent to {url} once.")
+                    }
+                }
+            }
+            (SubtitleTransferMode::LocalOnly, None) => loc
+                .pick(
+                    "在这台电脑上翻译，不联网。",
+                    "Translate on this device without using the network.",
+                )
+                .to_owned(),
+            _ => loc
+                .pick("翻译地址不可用", "Translation destination unavailable")
+                .to_owned(),
         };
-        let mut summary = surface_card(7., t)
-            .min_w(px(0.))
-            .border_color(t.accent)
-            .child(text_label(explanation, t.text_sm, t.text));
-        if let Some(endpoint) = &route.destination {
-            summary = summary.child(text_label(endpoint.clone(), t.text_sm, t.text));
-        }
-        summary = summary
-            .child(meta_line(
-                loc.pick("接收方与目标语言", "Recipient and language"),
-                format!("{} · {}", route.plugin_id, sub.target_lang.unwrap_or("—")),
-                false,
-                t,
-                mono_font,
-            ))
-            .child(meta_line(
-                loc.pick("大小上限和有效期", "Size limit and lifetime"),
-                format!(
-                    "{} bytes · {} s",
-                    route.max_bytes,
-                    iris_plugin_host::SUBTITLE_GRANT_TTL.as_secs()
-                ),
-                false,
-                t,
-                mono_font,
-            ));
+        body = body.child(
+            div()
+                .border_t_1()
+                .border_color(t.line)
+                .pt(px(10.))
+                .child(text_label(message, t.text_md, t.text)),
+        );
         if let Some(note) = &route.disclosure {
-            summary = summary.child(meta_line(
-                loc.pick("插件声明", "Plugin disclosure"),
-                note.clone(),
-                false,
-                t,
-                mono_font,
+            let label = loc.pick("插件说明", "Plugin disclosure");
+            body = body.child(text_label(
+                format!("{label} · {note}"),
+                t.text_sm,
+                t.text_dim,
             ));
         }
-        body = body.child(summary);
     }
-
     let spec = chrome
         .dialog(
             "host-subtitle-transfer-consent",
-            workspace::subtitle_transfer_consent_title(loc),
-            (
-                workspace::subtitle_transfer_cancel_btn(loc),
-                workspace::subtitle_transfer_confirm_btn(loc),
-            ),
+            title,
+            (loc.pick("取消", "Cancel"), submit),
             body,
             WindowShell::cancel_subtitle_transfer_prompt,
             WindowShell::confirm_subtitle_transfer_prompt,
@@ -953,6 +1072,32 @@ fn render_automation_conflict_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_counts_windows_and_distinguishes_same_named_providers() {
+        let mut prompt = PresetSwitchPrompt {
+            request: PresetSwitchRequest::Activate("cinema".into()),
+            target_name: "Cinema".into(),
+            streams: vec![(7, "a".into()), (9, "a".into()), (9, "b".into())],
+            changed: false,
+        };
+        let (title, body) = preset_interruption(&prompt, 7, UiLocale::ZhHans, |_| "视频".into());
+        assert!(title.contains("Cinema"));
+        assert!(body.contains("视频 (a) 和 视频 (b)") && body.contains("2 个窗口"));
+        assert_eq!(body.matches("视频 (a)").count(), 1);
+        prompt.streams.truncate(1);
+        prompt.request = PresetSwitchRequest::Delete("cinema".into());
+        prompt.changed = true;
+        let (title, body) = preset_interruption(&prompt, 9, UiLocale::En, str::to_owned);
+        assert!(title.contains("Delete") && body.contains("another window"));
+        assert!(body.contains("confirm again") && body.contains("undo"));
+        prompt.request = PresetSwitchRequest::Duplicate {
+            source_id: "cinema".into(),
+            name: "Home".into(),
+        };
+        let (title, body) = preset_interruption(&prompt, 7, UiLocale::En, str::to_owned);
+        assert!(title.contains("Home") && body.contains("this window"));
+    }
 
     fn sample_consent(pid: &str) -> iris_app::WorkbenchConsentPrompt {
         iris_app::WorkbenchConsentPrompt {
