@@ -20,22 +20,20 @@ use iris_core::portable_import::PortableProfileFile;
 use super::super::kit::form::{chip_button, segmented};
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::super::kit::{
-    ButtonSize, IconSize, badge_pill, ellipsis_text, hstack, icon, icon_px, section_label,
-    stable_element_id, text_label, tip_in, vstack,
+    Button, ButtonSize, ButtonVariant, IconSize, badge_pill, ellipsis_text, hstack, icon, icon_px,
+    section_label, stable_element_id, text_label, tip_in, vstack,
 };
-use super::super::state::{
-    RESET_ALL_SHORTCUTS, RecordingShortcut, SettingsTab, ShortcutFilter, settings_keys,
-};
+use super::super::state::{RecordingShortcut, SettingsTab, ShortcutFilter, settings_keys};
 use super::super::strings::actions as action_strings;
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
 use super::super::{SearchQuery, WindowShell};
-use super::confirm_button;
 use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::ui::dialogs::confirm::DestructiveAction;
 
 pub(in crate::ui) fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocale) -> &'static str {
     s_ws::shortcut_scope_label(loc, entry.scope_mask(), entry.context.contains("Viewport"))
@@ -88,6 +86,19 @@ impl WindowShell {
     ) {
         WindowManager::profile_imports(cx).saved(&[PortableProfileFile::Keymap]);
         self.apply_workbench_changes(changes, Some(window), cx);
+    }
+
+    pub(in crate::ui) fn reset_confirmed_shortcuts(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wb) = self.app.workbench_mut().reset_all_shortcuts() else {
+            self.shortcut_save_failed(cx);
+            return;
+        };
+        self.apply_saved_shortcuts(wb, w, cx);
+        self.show_toast(s_ws::reset_all_shortcuts_toast(self.ui_locale()), cx);
     }
 
     fn shortcut_save_failed(&mut self, cx: &mut Context<Self>) {
@@ -286,46 +297,28 @@ fn scheme_header(
     model: &Entity<WindowShell>,
     cur_scheme: KeymapScheme,
     has_any_overrides: bool,
-    confirm_reset_all: bool,
     #[cfg(any(debug_assertions, feature = "devtools"))] probe_scheme: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> (AnyElement, AnyElement) {
-    let reset_enabled = has_any_overrides || confirm_reset_all;
-    let tip_label = if confirm_reset_all {
-        s_str::confirm_again(loc)
-    } else {
-        s_ws::reset_all_shortcuts_btn(loc)
-    };
-    let reset_all_btn = confirm_button(
-        RESET_ALL_SHORTCUTS,
+    let reset_all_btn = Button::text(
+        "reset-all-shortcuts",
         s_ws::reset_all_shortcuts_btn(loc),
-        confirm_reset_all,
+        ButtonVariant::Secondary,
         ButtonSize::Sm,
-        loc,
         t,
     )
     .disabled_with_tip(
-        !reset_enabled,
+        !has_any_overrides,
         s_ws::shortcuts_already_default(loc),
-        crate::ui::kit::tip_in(t, tip_label, None),
+        crate::ui::kit::tip_in(t, s_ws::reset_all_shortcuts_btn(loc), None),
     )
     .on_click(model_listener(model, |this, _, w, cx| {
-        if !this.keymap().has_overrides() && !this.is_confirming(RESET_ALL_SHORTCUTS) {
-            return;
-        }
-        if !this.confirm_destructive(RESET_ALL_SHORTCUTS, cx) {
-            return;
-        }
-        this.stop_recording_shortcut(w, cx);
-        this.overlays.shortcut_conflict = None;
-        let Some(wb) = this.app.workbench_mut().reset_all_shortcuts() else {
-            this.shortcut_save_failed(cx);
-            return;
-        };
-        this.apply_saved_shortcuts(wb, w, cx);
-        let cur = this.ui_locale();
-        this.show_toast(s_ws::reset_all_shortcuts_toast(cur), cx);
+        this.confirm_action(
+            DestructiveAction::ResetShortcuts(this.keymap().clone()),
+            w,
+            cx,
+        );
     }));
 
     let actions = hstack(6.)
@@ -741,7 +734,6 @@ pub(super) fn settings_shortcuts(
     let live = saved.bindings();
     let cur_scheme = m.keymap().scheme;
     let has_any_overrides = m.keymap().has_overrides();
-    let confirm_reset_all = m.is_confirming(RESET_ALL_SHORTCUTS);
     let cur_filter = m.overlays.shortcut_filter;
     let recording = m.overlays.recording_shortcut.as_ref();
     let filter_raw = m.form_value(settings_keys::SHORTCUT_FILTER);
@@ -877,7 +869,6 @@ pub(super) fn settings_shortcuts(
         model,
         cur_scheme,
         has_any_overrides,
-        confirm_reset_all,
         #[cfg(any(debug_assertions, feature = "devtools"))]
         probe_scheme,
         loc,

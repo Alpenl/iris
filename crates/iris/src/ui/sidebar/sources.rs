@@ -19,6 +19,7 @@ use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
 use super::super::context_menu::ContextTarget;
+use super::super::dialogs::confirm::HistoryOrigin;
 use super::super::kit::list_row::{media_row_id, middle_ellipsis_title};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, ellipsis_text, hbetween, hstack, icon, section_label,
@@ -504,6 +505,16 @@ fn recent_row_matches(recent: &[MediaUri], index: usize, uri: &MediaUri, private
 }
 
 impl WindowShell {
+    /// The Files menu may be docked, floating or in a companion window.
+    /// Only the separate Settings window can clear history while private.
+    pub(in crate::ui) fn history_origin(&self, epoch: u64, window: &gpui::Window) -> HistoryOrigin {
+        if self.is_settings_window(window) {
+            HistoryOrigin::Settings(epoch)
+        } else {
+            HistoryOrigin::Sidebar(epoch)
+        }
+    }
+
     pub(in crate::ui) fn remove_recent_row(
         &mut self,
         index: usize,

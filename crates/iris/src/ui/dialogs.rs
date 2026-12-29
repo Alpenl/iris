@@ -2,6 +2,8 @@
 //! `InstallGithubPlugin`, and `ConfirmUninstallPlugin`) built on `kit::modal` and `kit::text_field`,
 //! plus Tab field cycling across plugin modals.
 
+pub(super) mod confirm;
+
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -27,9 +29,7 @@ use super::kit::text_field::{
 };
 use super::kit::{badge_pill, ellipsis_text, hstack, text_label, vstack};
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::{
-    BuiltinDialog, PluginInstallTarget, PortableImportPromptMode, dialog_keys, settings_keys,
-};
+use super::state::{BuiltinDialog, PortableImportPromptMode, dialog_keys, settings_keys};
 use super::strings::presets as p_str;
 use super::strings::settings::backup as s_bk;
 use super::views::model_listener;
@@ -155,7 +155,8 @@ impl WindowShell {
                 self.set_form_value(dialog_keys::GITHUB_PLUGIN_SPEC, "");
                 Some(dialog_keys::GITHUB_PLUGIN_SPEC)
             }
-            BuiltinDialog::ConfirmUninstallPlugin { .. }
+            BuiltinDialog::ConfirmDestructive(_)
+            | BuiltinDialog::ConfirmUninstallPlugin { .. }
             | BuiltinDialog::PortableConfigImport { .. } => None,
             BuiltinDialog::SavePreset { .. } => {
                 self.set_form_value(dialog_keys::PRESET_NAME, "");
@@ -207,10 +208,14 @@ impl WindowShell {
 
     fn dismiss_builtin_dialog_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlays.close_dialog(&mut self.text_inputs) {
-            self.reconcile_input_focus(window, cx);
-            self.touch_dock_if_visible(cx);
-            self.notify_ui(cx);
+            self.after_builtin_dialog_closed(window, cx);
         }
+    }
+
+    fn after_builtin_dialog_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_input_focus(window, cx);
+        self.touch_dock_if_visible(cx);
+        self.notify_ui(cx);
     }
 
     pub(super) fn close_builtin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -244,6 +249,13 @@ impl WindowShell {
             };
             shell.text_inputs.modal_input_targets(pid, modal)
         };
+        // A confirmation never cycles into a field covered by the scrim.
+        if self
+            .builtin_dialog_for(window)
+            .is_some_and(BuiltinDialog::is_confirmation)
+        {
+            return;
+        }
         // Only cycle through inputs mounted in the window that received Tab.
         let settings = self.is_settings_window(window);
         let targets = if !settings && self.has_floating_plugin_modal() {
@@ -494,19 +506,8 @@ impl WindowShell {
                     }
                 }
             }
-            BuiltinDialog::ConfirmUninstallPlugin {
-                target, keep_data, ..
-            } => {
-                self.close_builtin_dialog(w, cx);
-                if target.current(self.plugins().list()).is_some() {
-                    self.uninstall_plugin(&target.plugin_id, keep_data, cx);
-                } else {
-                    self.show_error_toast(
-                        iris_app::error_code_label(loc, iris_api::v2::ErrorCode::StaleHandle)
-                            .to_owned(),
-                        cx,
-                    );
-                }
+            // Root Enter and retained form callbacks cannot approve a confirmation.
+            BuiltinDialog::ConfirmDestructive(_) | BuiltinDialog::ConfirmUninstallPlugin { .. } => {
             }
             BuiltinDialog::SavePreset { scope } => {
                 let name = self.form_value(dialog_keys::PRESET_NAME).trim().to_string();
@@ -929,72 +930,6 @@ impl DialogCx<'_> {
         )
     }
 
-    fn confirm_uninstall(
-        &self,
-        target: PluginInstallTarget,
-        plugin_name: String,
-        keep_data: bool,
-    ) -> DialogParts {
-        let (loc, t) = (self.loc, self.t);
-        let m = self.model.read(self.cx);
-        let warnings = target
-            .current(m.plugins().list())
-            .map(|info| super::settings::dependency_warnings(m, info, t))
-            .unwrap_or_default();
-        let desc = if keep_data {
-            loc.pick(
-                "将立即停止并移除该插件包；登录凭据与偏好设置将保留在本地，重新安装插件包时可由你选择是否恢复。",
-                "Stops and removes the plugin package while keeping credentials and preferences locally for future reinstall.",
-            )
-        } else {
-            loc.pick(
-                "将立即停止该插件并彻底清除其安装包、登录凭据、本地状态与网络授权记录。",
-                "Stops the plugin and permanently removes its package, credentials, local state, and network grants.",
-            )
-        };
-        let prompt = match loc {
-            UiLocale::ZhHans => format!("确定要删除插件「{plugin_name}」吗？"),
-            UiLocale::En => format!("Remove plugin \"{plugin_name}\"?"),
-        };
-        let content = vstack(8.)
-            .w_full()
-            .child(text_label(prompt, t.text_md, t.text))
-            .child(
-                text_label(target.plugin_id.clone(), t.text_sm, t.text_muted)
-                    .font_family(ThemeFonts::of(self.cx).mono),
-            )
-            .children(warnings)
-            .child(checkbox(
-                "uninstall-keep-data",
-                keep_data,
-                loc.pick(
-                    "保留登录凭据与偏好设置（供后续重装恢复）",
-                    "Keep credentials and preferences for future reinstall",
-                ),
-                t,
-                None,
-                model_listener(self.model, move |this, &next, _, cx| {
-                    if let Some(BuiltinDialog::ConfirmUninstallPlugin {
-                        target: current,
-                        keep_data,
-                        ..
-                    }) = &mut this.overlays.dialog
-                        && *current == target
-                    {
-                        *keep_data = next;
-                        this.notify_ui(cx);
-                    }
-                }),
-            ))
-            .child(text_label(desc, t.text_sm, t.text_dim))
-            .into_any_element();
-        (
-            loc.pick("删除插件", "Remove Plugin"),
-            loc.pick("确认删除", "Remove"),
-            content,
-        )
-    }
-
     fn save_preset(
         &self,
         scope: PresetCaptureScope,
@@ -1253,11 +1188,14 @@ pub(super) fn render_builtin_dialog(
     let modal_w = (f32::from(vp.width) - 32.).clamp(0., (460. * scale).round());
     let max_h = (f32::from(vp.height) - scrim_top - 32.).clamp(0., (520. * scale).round());
 
-    let cancel_cb: ModalCallback<WindowShell> = Rc::new(WindowShell::close_builtin_dialog);
-    let submit_cb: ModalCallback<WindowShell> = if matches!(
-        dialog,
-        BuiltinDialog::PortableConfigImport { .. } | BuiltinDialog::ConfirmUninstallPlugin { .. }
-    ) {
+    let cancel_cb: ModalCallback<WindowShell> = if dialog.is_confirmation() {
+        dialog.confirmation_callback(false)
+    } else {
+        Rc::new(WindowShell::close_builtin_dialog)
+    };
+    let submit_cb: ModalCallback<WindowShell> = if dialog.is_confirmation() {
+        dialog.confirmation_callback(true)
+    } else if matches!(dialog, BuiltinDialog::PortableConfigImport { .. }) {
         // Two clicks can reach the old button before the updated confirmation paints.
         let displayed = dialog.clone();
         Rc::new(move |this, w, cx| {
@@ -1282,20 +1220,24 @@ pub(super) fn render_builtin_dialog(
         (st.time_pos, st.duration)
     };
     let is_danger = match &dialog {
-        BuiltinDialog::ConfirmUninstallPlugin { .. } => true,
+        BuiltinDialog::ConfirmDestructive(_) => true,
+        BuiltinDialog::ConfirmUninstallPlugin { keep_data, .. } => !*keep_data,
         BuiltinDialog::PortableConfigImport {
             mode: PortableImportPromptMode::SettingsManual,
             candidate,
         } => candidate.target_has_existing_data,
         _ => false,
     };
-    let session_key: SharedString = match &dialog {
+    let session_key: gpui::ElementId = match &dialog {
         BuiltinDialog::OpenUrl => "open-url".into(),
         BuiltinDialog::JumpToTime => "jump-to-time".into(),
         BuiltinDialog::EditTimeMarker { id, .. } => format!("edit-marker:{id}").into(),
         BuiltinDialog::InstallGithubPlugin => "install-github-plugin".into(),
+        BuiltinDialog::ConfirmDestructive(request) => {
+            super::kit::stable_element_id("confirm", request.identity())
+        }
         BuiltinDialog::ConfirmUninstallPlugin { target, .. } => {
-            format!("confirm-uninstall:{}", super::kit::stable_ui_hash(target)).into()
+            super::kit::stable_element_id("uninstall", target.identity())
         }
         BuiltinDialog::SavePreset { .. } => "save-preset".into(),
         BuiltinDialog::EditPreset { id } => format!("edit-preset:{id}").into(),
@@ -1309,15 +1251,15 @@ pub(super) fn render_builtin_dialog(
         BuiltinDialog::ConfirmUninstallPlugin { keep_data, .. } => Some(u64::from(*keep_data)),
         _ => None,
     };
-    let (title, cancel_label, submit_label, body) = match dialog {
+    let (title, cancel_label, submit_label, body): (SharedString, _, _, _) = match dialog {
         BuiltinDialog::OpenUrl => {
             let (title, submit, body) = dcx.open_url();
-            (title, default_cancel, submit, body)
+            (title.into(), default_cancel, submit, body)
         }
         BuiltinDialog::JumpToTime => {
             let (title, submit, body) =
                 dcx.jump_to_time(cur_pos, cur_dur, m.form_value(dialog_keys::JUMP_TIME));
-            (title, default_cancel, submit, body)
+            (title.into(), default_cancel, submit, body)
         }
         BuiltinDialog::EditTimeMarker {
             id,
@@ -1326,31 +1268,32 @@ pub(super) fn render_builtin_dialog(
             ..
         } => {
             let (title, submit, body) = dcx.edit_time_marker(id, position_ms, color);
-            (title, default_cancel, submit, body)
+            (title.into(), default_cancel, submit, body)
         }
         BuiltinDialog::InstallGithubPlugin => {
             let (title, submit, body) =
                 dcx.install_github_plugin(m.form_value(dialog_keys::GITHUB_PLUGIN_SPEC));
+            (title.into(), default_cancel, submit, body)
+        }
+        BuiltinDialog::ConfirmDestructive(request) => {
+            let (title, submit, body) = dcx.destructive(&request);
             (title, default_cancel, submit, body)
         }
-        BuiltinDialog::ConfirmUninstallPlugin {
-            target,
-            plugin_name,
-            keep_data,
-        } => {
-            let (title, submit, body) = dcx.confirm_uninstall(target, plugin_name, keep_data);
+        BuiltinDialog::ConfirmUninstallPlugin { target, keep_data } => {
+            let (title, submit, body) = dcx.uninstall(target, keep_data);
             (title, default_cancel, submit, body)
         }
         BuiltinDialog::SavePreset { scope } => {
             let (title, submit, body) = dcx.save_preset(scope, cur_win_size);
-            (title, default_cancel, submit, body)
+            (title.into(), default_cancel, submit, body)
         }
         BuiltinDialog::EditPreset { .. } => {
             let (title, submit, body) = dcx.edit_preset();
-            (title, default_cancel, submit, body)
+            (title.into(), default_cancel, submit, body)
         }
         BuiltinDialog::PortableConfigImport { mode, candidate } => {
-            dcx.portable_config_import(mode, &candidate)
+            let (title, cancel, submit, body) = dcx.portable_config_import(mode, &candidate);
+            (title.into(), cancel, submit, body)
         }
     };
 

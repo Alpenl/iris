@@ -23,6 +23,7 @@ use super::{
     plugin_enabled_listener, render_plugins_dir_row,
 };
 use crate::theme::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::ui::dialogs::confirm::{UninstallTarget, safe_mode_removable};
 
 // ── Safe Mode Plugin Management ───────────────────────────────────────────────
 
@@ -257,48 +258,21 @@ fn render_safe_mode_plugin_row(
         }),
     );
 
-    let uninstall_el = rec
-        .installation_id
-        .as_ref()
-        .filter(|_| !rec.bundled && !damaged)
-        .map(|installation| {
-            let pid_uninstall = rec.plugin_id.clone();
-            let installation = installation.clone();
-            let key = format!("safe-uninstall:{pid_uninstall}:{installation}");
-            let name_uninstall = display_name.clone();
-            let btn_label = if m.is_confirming(&key) {
-                s_ws::safe_mode_uninstall_confirm_btn(loc)
-            } else {
-                s_ws::safe_mode_uninstall_btn(loc)
-            };
-            let aria = format!("{btn_label} {display_name}");
-            a11y_action_button(
-                stable_element_id("safe-mode-uninstall", target),
-                btn_label,
-                aria,
-                ButtonVariant::Danger,
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if !this.confirm_destructive(key.clone(), cx) {
-                    return;
-                }
-                match this
-                    .app
-                    .safe_mode_uninstall_plugin(&pid_uninstall, &installation, false)
-                {
-                    Ok(()) => {
-                        let cur = this.ui_locale();
-                        this.show_toast(
-                            s_ws::safe_mode_uninstalled_toast(cur, &name_uninstall),
-                            cx,
-                        );
-                    }
-                    Err(err) => this.show_error_toast(err, cx),
-                }
-                this.notify_ui(cx);
-            }))
-        });
+    let uninstall_el = safe_mode_removable(rec).then(|| {
+        let displayed = rec.clone();
+        let btn_label = s_ws::plugin_remove_btn(loc);
+        let aria = format!("{btn_label} {display_name}");
+        a11y_action_button(
+            stable_element_id("safe-mode-uninstall", target),
+            btn_label,
+            aria,
+            ButtonVariant::Danger,
+            t,
+        )
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.confirm_uninstall(UninstallTarget::SafeMode(displayed.clone()), w, cx);
+        }))
+    });
 
     hbetween(10.)
         .w_full()
@@ -574,17 +548,14 @@ fn render_plugin_row(
                     t,
                 )
                 .on_click_in_row(model_listener(model, move |this, _, w, cx| {
-                    if remove.current(this.plugins().list()).is_some() {
-                        this.open_builtin_dialog(
-                            crate::ui::state::BuiltinDialog::ConfirmUninstallPlugin {
-                                target: remove.clone(),
-                                plugin_name: name.clone(),
-                                keep_data: true,
-                            },
-                            w,
-                            cx,
-                        );
-                    }
+                    this.confirm_uninstall(
+                        UninstallTarget::Installed {
+                            installation: remove.clone(),
+                            name: name.clone(),
+                        },
+                        w,
+                        cx,
+                    );
                 })),
             )
         });

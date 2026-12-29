@@ -89,10 +89,20 @@ l10n_fmt! {
     ),
 }
 
-pub(in crate::ui) fn confirm_restore_warning(loc: UiLocale, selection: BackupSelection) -> String {
+pub(in crate::ui) fn confirm_restore_warning(
+    loc: UiLocale,
+    selection: BackupSelection,
+    shortcut_count: usize,
+) -> String {
+    let shortcuts = match loc {
+        _ if shortcut_count == 0 => keymap_label(loc).to_owned(),
+        UiLocale::ZhHans => format!("快捷键（含 {shortcut_count} 项自定义修改）"),
+        UiLocale::En if shortcut_count == 1 => "Shortcuts (including 1 customization)".to_owned(),
+        UiLocale::En => format!("Shortcuts (including {shortcut_count} customizations)"),
+    };
     let names = [
         (selection.settings, settings_label(loc)),
-        (selection.keymap, keymap_label(loc)),
+        (selection.keymap, shortcuts.as_str()),
         (selection.presets, presets_label(loc)),
         (selection.bookmarks, bookmarks_label(loc)),
     ]

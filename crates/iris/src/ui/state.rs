@@ -21,6 +21,7 @@ use iris_core::player::{
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
+use super::dialogs::confirm::{Confirmation, DestructiveAction, UninstallTarget};
 use super::kit::text_buffer::TextInputBuffers;
 
 pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> FitWindowRect {
@@ -735,7 +736,7 @@ impl PluginInstallTarget {
     }
 }
 
-/// Host built-in lightweight modals (`OpenUrl`, `JumpToTime`, `EditTimeMarker`, `InstallGithubPlugin`, `ConfirmUninstallPlugin`, `PortableConfigImport`).
+/// Built-in dialogs share the window focus and Escape stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinDialog {
     OpenUrl,
@@ -747,9 +748,9 @@ pub(crate) enum BuiltinDialog {
         color: Option<ColorLabel>,
     },
     InstallGithubPlugin,
+    ConfirmDestructive(Confirmation<DestructiveAction>),
     ConfirmUninstallPlugin {
-        target: PluginInstallTarget,
-        plugin_name: String,
+        target: Confirmation<UninstallTarget>,
         keep_data: bool,
     },
     SavePreset {
@@ -774,7 +775,9 @@ impl BuiltinDialog {
             Self::SavePreset { .. } | Self::EditPreset { .. } => {
                 matches!(key, dialog_keys::PRESET_NAME | dialog_keys::PRESET_DESC)
             }
-            Self::ConfirmUninstallPlugin { .. } | Self::PortableConfigImport { .. } => false,
+            Self::ConfirmDestructive(_)
+            | Self::ConfirmUninstallPlugin { .. }
+            | Self::PortableConfigImport { .. } => false,
         }
     }
 }
@@ -827,8 +830,6 @@ pub(in crate::ui) enum BrowsePage {
     /// An inline add/edit location form backed by a plugin's declarative modal.
     InlineForm,
 }
-
-pub(super) const RESET_ALL_SHORTCUTS: &str = "reset-all-shortcuts";
 
 /// Active shortcut recording session in Settings -> Shortcuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2799,13 +2800,12 @@ mod tests {
 
     #[test]
     fn keymap_changes_cancel_pending_shortcut_edits_only() {
-        use super::{RESET_ALL_SHORTCUTS, RecordingShortcut};
+        use super::RecordingShortcut;
         use iris_app::ShortcutRecordMode;
 
         let mut ov = OverlayState::default();
         let now = Instant::now();
         let ttl = Duration::from_secs(3);
-        assert!(!ov.confirm_or_arm(RESET_ALL_SHORTCUTS, now, ttl));
         let rec = RecordingShortcut {
             target_id: "seek_back".into(),
             mode: ShortcutRecordMode::Replace(Some("alt-9".into())),
@@ -2815,10 +2815,9 @@ mod tests {
         assert!(ov.reconcile_shortcut_edits(true, |_| true));
         assert!(ov.recording_shortcut.is_none());
         assert!(ov.shortcut_conflict.is_none());
-        assert!(!ov.confirm_or_arm(RESET_ALL_SHORTCUTS, now, ttl));
-        assert!(!ov.confirm_or_arm("clear-recent", now, ttl));
+        assert!(!ov.confirm_or_arm("clear-diag:demo", now, ttl));
         assert!(!ov.reconcile_shortcut_edits(true, |_| true));
-        assert!(ov.is_confirming("clear-recent", now));
+        assert!(ov.is_confirming("clear-diag:demo", now));
     }
 
     #[test]

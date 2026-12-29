@@ -1,0 +1,509 @@
+//! Host confirmations. Only an explicit response from the rendered session
+//! may commit. Escape, a stale button and ordinary form submission never do.
+use std::{fmt, rc::Rc};
+
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window,
+    prelude::FluentBuilder, px,
+};
+use iris_core::{keymap::Keymap, locale::UiLocale, media_uri::MediaUri, preset::WorkspacePreset};
+use iris_plugin_host::SafeModePluginRecord;
+
+use super::DialogCx;
+use crate::ui::{
+    WindowShell,
+    kit::{
+        form::{setting_row, toggle},
+        modal::ModalCallback,
+        text_buffer::TextInputBuffers,
+        text_label, vstack,
+    },
+    overlays::OverlayState,
+    settings::{BackupRestore, dependency_warnings},
+    state::{
+        ActiveOverlayLayer, BrowsePage, BuiltinDialog, GeneralView, PluginInstallTarget,
+        SettingsTab,
+    },
+    strings::settings::{self as s, workspace as ws},
+    views::model_listener,
+};
+
+/// Each opening owns a new allocation. Keep that allocation alive in the
+/// listener, even when a replacement has exactly the same contents. Payloads
+/// can include private history or backup bytes, so never format them for logs.
+pub(crate) struct Confirmation<T>(Rc<T>);
+
+impl<T> Confirmation<T> {
+    pub(super) fn identity(&self) -> *const T {
+        Rc::as_ptr(&self.0)
+    }
+}
+
+impl<T> Clone for Confirmation<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> PartialEq for Confirmation<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Eq for Confirmation<T> {}
+
+impl<T> fmt::Debug for Confirmation<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Confirmation")
+    }
+}
+
+/// Remember the privacy interval seen by the trigger, including while
+/// a detached Files panel hands the request to its player window.
+pub(crate) enum HistoryOrigin {
+    Home(u64),
+    Sidebar(u64),
+    Settings(u64),
+}
+
+impl HistoryOrigin {
+    fn current(&self, shell: &WindowShell) -> bool {
+        match *self {
+            Self::Home(epoch) => shell.home_history_visible(epoch),
+            Self::Sidebar(epoch) => {
+                shell.app.privacy_epoch() == epoch
+                    && !shell.settings().privacy_mode
+                    && shell.effective_browse_page() == BrowsePage::Home
+            }
+            Self::Settings(epoch) => {
+                shell.app.privacy_epoch() == epoch
+                    && shell.overlays.settings_open
+                    && shell.overlays.settings_tab == SettingsTab::General
+                    && shell.overlays.general_view == GeneralView::History
+            }
+        }
+    }
+}
+
+pub(crate) enum DestructiveAction {
+    ClearRecent {
+        origin: HistoryOrigin,
+        recent: Vec<MediaUri>,
+    },
+    ClearProgress(HistoryOrigin),
+    PruneMissing(HistoryOrigin),
+    DeletePreset(Box<WorkspacePreset>),
+    ResetShortcuts(Keymap),
+    RestoreBackup(BackupRestore),
+}
+
+pub(crate) enum UninstallTarget {
+    Installed {
+        installation: PluginInstallTarget,
+        name: String,
+    },
+    SafeMode(SafeModePluginRecord),
+}
+
+impl UninstallTarget {
+    fn name(&self) -> &str {
+        match self {
+            Self::Installed { name, .. } => name,
+            Self::SafeMode(record) => record.name.as_deref().unwrap_or(&record.plugin_id),
+        }
+    }
+
+    fn current(&self, shell: &WindowShell) -> bool {
+        match self {
+            Self::Installed { installation, name } => {
+                !shell.app.is_safe_mode() && shell.can_uninstall_plugin(installation, name)
+            }
+            Self::SafeMode(expected) => {
+                shell.app.is_safe_mode()
+                    && safe_target_current(expected, &shell.plugins().safe_mode_inventory().plugins)
+            }
+        }
+    }
+}
+
+pub(in crate::ui) fn safe_mode_removable(expected: &SafeModePluginRecord) -> bool {
+    !expected.bundled
+        && expected.record_error.is_none()
+        && expected
+            .installation_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+}
+
+fn safe_target_current(expected: &SafeModePluginRecord, records: &[SafeModePluginRecord]) -> bool {
+    safe_mode_removable(expected) && records.contains(expected)
+}
+
+impl DestructiveAction {
+    fn current(&self, shell: &WindowShell, cx: &mut Context<WindowShell>) -> bool {
+        match self {
+            Self::ClearRecent { origin, recent } => {
+                origin.current(shell) && shell.catalog().store().recent() == recent.as_slice()
+            }
+            Self::ClearProgress(origin) | Self::PruneMissing(origin) => origin.current(shell),
+            Self::DeletePreset(expected) => {
+                preset_current(expected, shell.app.workbench().presets().get(&expected.id))
+            }
+            Self::ResetShortcuts(expected) => shortcuts_current(expected, shell.keymap()),
+            Self::RestoreBackup(restore) => restore.current(shell, cx),
+        }
+    }
+
+    fn labels(&self, loc: UiLocale) -> (SharedString, String, &'static str) {
+        match self {
+            Self::ClearRecent { .. } => (
+                loc.pick("清空最近播放", "Clear recent items").into(),
+                loc.pick(
+                    "系统菜单里的最近项目也会清掉。收藏和播放进度还在。",
+                    "This also clears Iris’s recent items in the system menu. Favorites and playback progress are kept.",
+                ).into(),
+                loc.pick("清空", "Clear"),
+            ),
+            Self::ClearProgress(_) => (
+                loc.pick("清除所有播放进度", "Clear all playback progress").into(),
+                loc.pick("每部影片都会从头开始放，不能恢复。", "Every video will start from the beginning. This cannot be undone.").into(),
+                s::clear_label(loc),
+            ),
+            Self::PruneMissing(_) => (
+                loc.pick("清理找不到的文件", "Remove missing files from history").into(),
+                loc.pick(
+                    "会删掉这些文件的收藏、进度和最近播放，不能恢复。没插上的硬盘也算找不到。",
+                    "This permanently removes favorites, progress and recent entries for missing files. Files on disconnected drives can count as missing.",
+                ).into(),
+                loc.pick("清理", "Remove"),
+            ),
+            Self::DeletePreset(preset) => (
+                match loc {
+                    UiLocale::ZhHans => format!("删除预设「{}」", preset.name),
+                    UiLocale::En => format!("Delete preset “{}”", preset.name),
+                }.into(),
+                loc.pick("删掉后不能恢复。", "This preset cannot be recovered.").into(),
+                crate::ui::strings::presets::delete_btn(loc),
+            ),
+            Self::ResetShortcuts(keymap) => (
+                loc.pick("快捷键全部恢复默认", "Reset all shortcuts to defaults").into(),
+                ws::reset_shortcuts_warning(loc, keymap.custom_target_count()),
+                loc.pick("恢复默认", "Reset"),
+            ),
+            Self::RestoreBackup(restore) => (
+                loc.pick("用备份覆盖当前数据", "Replace current data from backup").into(),
+                restore.warning(loc),
+                loc.pick("导入", "Import"),
+            ),
+        }
+    }
+}
+
+fn preset_current(expected: &WorkspacePreset, current: Option<&WorkspacePreset>) -> bool {
+    expected.is_custom() && current == Some(expected)
+}
+
+fn shortcuts_current(expected: &Keymap, current: &Keymap) -> bool {
+    expected.has_overrides() && expected == current
+}
+
+enum Answer<'a> {
+    Cancelled,
+    Execute(&'a DestructiveAction),
+    Uninstall {
+        target: &'a UninstallTarget,
+        keep_data: bool,
+    },
+}
+
+impl BuiltinDialog {
+    fn uninstall(target: UninstallTarget) -> Self {
+        Self::ConfirmUninstallPlugin {
+            target: Confirmation(Rc::new(target)),
+            keep_data: true,
+        }
+    }
+
+    pub(super) fn is_confirmation(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmDestructive(_) | Self::ConfirmUninstallPlugin { .. }
+        )
+    }
+
+    // Resolve against the exact session and choice the user saw, then
+    // consume it before any callback can synchronously open another dialog.
+    fn answer(
+        &self,
+        overlays: &mut OverlayState,
+        fields: &mut TextInputBuffers,
+        in_settings: bool,
+        accept: bool,
+    ) -> Option<Answer<'_>> {
+        if overlays.dialog_in_settings != in_settings || overlays.dialog.as_ref() != Some(self) {
+            return None;
+        }
+        let answer = match self {
+            Self::ConfirmDestructive(action) => Answer::Execute(&action.0),
+            Self::ConfirmUninstallPlugin { target, keep_data } => Answer::Uninstall {
+                target: &target.0,
+                keep_data: *keep_data,
+            },
+            _ => return None,
+        };
+        overlays.close_dialog(fields);
+        Some(if accept { answer } else { Answer::Cancelled })
+    }
+
+    pub(super) fn confirmation_callback(&self, accept: bool) -> ModalCallback<WindowShell> {
+        let displayed = self.clone();
+        Rc::new(move |shell, w, cx| {
+            let in_settings = shell.is_settings_window(w);
+            if !in_settings
+                && (!shell.is_player_window(w)
+                    || shell.top_overlay_layer() != Some(ActiveOverlayLayer::BuiltinDialog))
+            {
+                return;
+            }
+            let Some(answer) = displayed.answer(
+                &mut shell.overlays,
+                &mut shell.text_inputs,
+                in_settings,
+                accept,
+            ) else {
+                return;
+            };
+            shell.after_builtin_dialog_closed(w, cx);
+            match answer {
+                Answer::Cancelled => {}
+                Answer::Execute(action) => shell.apply_confirmed(action, w, cx),
+                Answer::Uninstall { target, keep_data } => {
+                    shell.apply_uninstall(target, keep_data, cx)
+                }
+            }
+        })
+    }
+}
+
+impl WindowShell {
+    pub(in crate::ui) fn confirm_action(
+        &mut self,
+        action: DestructiveAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action.current(self, cx) {
+            self.open_builtin_dialog(
+                BuiltinDialog::ConfirmDestructive(Confirmation(Rc::new(action))),
+                w,
+                cx,
+            );
+        }
+    }
+
+    pub(in crate::ui) fn confirm_clear_recent(
+        &mut self,
+        origin: HistoryOrigin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_action(
+            DestructiveAction::ClearRecent {
+                origin,
+                recent: self.catalog().store().recent().to_vec(),
+            },
+            w,
+            cx,
+        );
+    }
+
+    pub(in crate::ui) fn confirm_uninstall(
+        &mut self,
+        target: UninstallTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target.current(self) {
+            self.open_builtin_dialog(BuiltinDialog::uninstall(target), w, cx);
+        }
+    }
+
+    fn apply_confirmed(
+        &mut self,
+        action: &DestructiveAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !action.current(self, cx) {
+            self.show_error_toast(
+                self.ui_locale().pick(
+                    "数据已变化，请重新确认。",
+                    "The data changed. Review it and try again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        match action {
+            DestructiveAction::ClearRecent { .. } => {
+                if self.catalog().store().is_recent_write_blocked() {
+                    self.show_error_toast(
+                        s::recent_history_clear_error(
+                            self.ui_locale(),
+                            std::io::ErrorKind::InvalidData,
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                self.clear_recent_and_os_history(cx);
+            }
+            DestructiveAction::ClearProgress(_) => self.clear_confirmed_progress(cx),
+            DestructiveAction::PruneMissing(_) => self.prune_confirmed_missing(cx),
+            DestructiveAction::DeletePreset(preset) => {
+                self.delete_custom_preset(&preset.id, Some(w), cx)
+            }
+            DestructiveAction::ResetShortcuts(_) => self.reset_confirmed_shortcuts(w, cx),
+            DestructiveAction::RestoreBackup(restore) => restore.apply(self, w, cx),
+        }
+    }
+
+    fn apply_uninstall(
+        &mut self,
+        target: &UninstallTarget,
+        keep_data: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        if !target.current(self) {
+            self.show_error_toast(
+                iris_app::error_code_label(loc, iris_api::v2::ErrorCode::StaleHandle).to_owned(),
+                cx,
+            );
+            return;
+        }
+        match target {
+            UninstallTarget::Installed { installation, .. } => {
+                self.uninstall_plugin(&installation.plugin_id, keep_data, cx)
+            }
+            UninstallTarget::SafeMode(record) => {
+                let Some(id) = record.installation_id.as_deref() else {
+                    return;
+                };
+                // Safe Mode accepts delete_data. The normal host accepts keep_data.
+                match self
+                    .app
+                    .safe_mode_uninstall_plugin(&record.plugin_id, id, !keep_data)
+                {
+                    Ok(()) => {
+                        let toast = if keep_data {
+                            ws::safe_mode_uninstalled_toast(loc, target.name())
+                        } else {
+                            ws::safe_mode_deleted_toast(loc, target.name())
+                        };
+                        self.show_toast(toast, cx);
+                    }
+                    Err(err) => self.show_error_toast(err, cx),
+                }
+                self.notify_ui(cx);
+            }
+        }
+    }
+}
+
+impl DialogCx<'_> {
+    pub(super) fn destructive(
+        &self,
+        request: &Confirmation<DestructiveAction>,
+    ) -> (SharedString, &'static str, AnyElement) {
+        let (title, text, submit) = request.0.labels(self.loc);
+        (
+            title,
+            submit,
+            text_label(text, self.t.text_md, self.t.text_dim)
+                .w_full()
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn uninstall(
+        &self,
+        target: Confirmation<UninstallTarget>,
+        keep_data: bool,
+    ) -> (SharedString, &'static str, AnyElement) {
+        let (loc, t) = (self.loc, self.t);
+        let m = self.model.read(self.cx);
+        let name = target.0.name();
+        let title = match loc {
+            UiLocale::ZhHans => format!("卸载「{name}」"),
+            UiLocale::En => format!("Uninstall “{name}”"),
+        };
+        let warnings = match &*target.0 {
+            UninstallTarget::Installed { installation, .. } => installation
+                .current(m.plugins().list())
+                .map(|info| dependency_warnings(m, info, t))
+                .unwrap_or_default(),
+            UninstallTarget::SafeMode(_) => Vec::new(),
+        };
+        let keep = toggle(
+            "uninstall-keep-data",
+            keep_data,
+            t,
+            None,
+            model_listener(self.model, move |this, &next, w, cx| {
+                if this.overlays.dialog_in_settings != this.is_settings_window(w) {
+                    return;
+                }
+                if let Some(BuiltinDialog::ConfirmUninstallPlugin {
+                    target: current,
+                    keep_data: value,
+                }) = &mut this.overlays.dialog
+                    && *current == target
+                    && *value == keep_data
+                {
+                    *value = next;
+                    this.notify_ui(cx);
+                }
+            }),
+        );
+        let hint = if keep_data {
+            loc.pick(
+                "以后重装可以接着用",
+                "Use them again if you reinstall the plugin.",
+            )
+        } else {
+            ""
+        };
+        let deletion_warning = loc.pick(
+            "登录信息、插件设置和你给过的授权会一起删掉，不能恢复。",
+            "Login details, plugin settings and permissions will be permanently deleted.",
+        );
+        let content = vstack(12.)
+            .w_full()
+            .children(warnings)
+            .when(!keep_data, |d| {
+                d.child(text_label(deletion_warning, t.text_md, t.text_dim))
+            })
+            .child(
+                setting_row(
+                    loc.pick("保留登录信息和设置", "Keep login details and settings"),
+                    hint,
+                    keep,
+                    t,
+                )
+                .border_t_1()
+                .pt(px(10.)),
+            )
+            .into_any_element();
+        let submit = if keep_data {
+            ws::plugin_remove_btn(loc)
+        } else {
+            loc.pick("全部删除", "Delete All")
+        };
+        (title.into(), submit, content)
+    }
+}
+
+#[cfg(test)]
+mod tests;

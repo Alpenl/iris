@@ -49,6 +49,17 @@ pub(super) const MIN_COL_LG: f32 = 180.;
 pub(super) const MIN_BANNER_W: f32 = 200.;
 
 impl WindowShell {
+    pub(in crate::ui) fn can_uninstall_plugin(
+        &self,
+        target: &PluginInstallTarget,
+        name: &str,
+    ) -> bool {
+        target.current(self.plugins().list()).is_some_and(|info| {
+            let facts = PluginFacts::new(self, info);
+            facts.removable() && facts.name == name
+        })
+    }
+
     pub(in crate::ui) fn open_recent_plugin_settings(
         &mut self,
         plugin_id: &str,

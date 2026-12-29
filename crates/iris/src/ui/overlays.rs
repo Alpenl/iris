@@ -12,8 +12,8 @@ use super::popover::PopoverSelection;
 use super::state::{
     ActiveOverlayLayer, AppMenuState, AppearanceView, BuiltinDialog, ContextMenu, DirectoryPopup,
     EscapeStep, FormKeyScope, GeneralView, OverlayFocus, OverlayStackSnapshot, PlaybackView,
-    PluginFormLayer, PluginsView, PopoverKind, RESET_ALL_SHORTCUTS, RecordingShortcut, SettingsTab,
-    ShortcutFilter, TracksView, classify_form_key, settings_keys,
+    PluginFormLayer, PluginsView, PopoverKind, RecordingShortcut, SettingsTab, ShortcutFilter,
+    TracksView, classify_form_key, settings_keys,
 };
 use crate::platform::FileAssociationStatus;
 
@@ -203,12 +203,6 @@ impl OverlayState {
             if target.is_none_or(target_exists) {
                 return false;
             }
-        } else if self
-            .pending_confirm
-            .as_ref()
-            .is_some_and(|(key, _)| key == RESET_ALL_SHORTCUTS)
-        {
-            self.clear_pending_confirm();
         }
         self.shortcut_conflict = None;
         self.recording_shortcut.take().is_some()
