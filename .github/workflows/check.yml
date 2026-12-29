@@ -301,7 +301,17 @@ jobs:
             libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-xkb-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev \
             mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon xvfb xauth weston \
-            at-spi2-core libxtst6 libglib2.0-0t64 libx11-6
+            at-spi2-core libxtst6 libglib2.0-0t64 libx11-6 pulseaudio pulseaudio-utils
+      - name: Provide a private, clocked audio output for desktop tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PULSE_RUNTIME_PATH="$(mktemp -d "$RUNNER_TEMP/iris-pulse.XXXXXXXX")"
+          pulseaudio -n --daemonize=yes --exit-idle-time=-1 \
+            --load=module-native-protocol-unix --load='module-null-sink sink_name=iris_ci'
+          export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+          echo "PULSE_SERVER=$PULSE_SERVER" >> "$GITHUB_ENV"
+          test "$(pactl get-default-sink)" = iris_ci
       - name: Link desktop, inspect the loader and verify offline playback
         shell: bash
         run: |
@@ -349,6 +359,12 @@ jobs:
         run: |
           xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
             python3 -B scripts/dev.py test playback --bin target/debug/iris --session linux-wayland --weston
+      - name: Close the test audio server
+        if: ${{ always() && startsWith(env.PULSE_SERVER, 'unix:') }}
+        shell: bash
+        run: |
+          [[ "$PULSE_SERVER" == "unix:$RUNNER_TEMP"/iris-pulse.*/native ]]
+          pactl exit
   # Preserve job IDs for dependencies. New display names cannot satisfy the
   # legacy release gate. M5 must establish its own desktop acceptance matrix.
   macos:

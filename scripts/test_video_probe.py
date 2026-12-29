@@ -275,6 +275,13 @@ class NativeWindowTests(unittest.TestCase):
                       "cargo build --locked -p iris --features iris/devtools", "scripts/dev.py test playback --bin target/debug/iris",
                       "--session linux-wayland --weston", "--session linux-x11"):
             self.assertIn(token, linux)
+        # Audio-only WebDAV playback needs a clocked AO even in a headless job.
+        before, after = linux.split("cargo test --locked -p iris -p iris-media -p iris-mpv")
+        for token in ("pulseaudio-utils", "PULSE_RUNTIME_PATH=", "module-native-protocol-unix",
+                      "module-null-sink sink_name=iris_ci", "pactl get-default-sink", "PULSE_SERVER="):
+            self.assertIn(token, before)
+        self.assertIn("pactl exit", after)
+        self.assertNotIn("--skip", linux)
         self.assertEqual(linux.count("xvfb-run -a -e /dev/stderr"), 2)
         self.assertNotIn("continue-on-error", linux)
         windows = pipeline.split("\n  windows:", 1)[1]
