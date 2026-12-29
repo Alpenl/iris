@@ -175,7 +175,7 @@ pub(crate) fn text_is(window: &Window, expected: &str) -> Result<bool, &'static 
 
 pub(crate) enum Slider {
     Set(f64),
-    Progress(u8),
+    Read { value: f64, maximum: f64 },
 }
 
 pub(crate) fn slider(
@@ -186,7 +186,11 @@ pub(crate) fn slider(
 ) -> Result<bool, &'static str> {
     // SAFETY: The slider and its NSNumber values are used synchronously on the AppKit thread.
     super::macos_probe::with_control(window, id, "AXSlider", Some(label), |control| unsafe {
-        if let Slider::Progress(percent) = operation {
+        if let Slider::Read {
+            value: expected,
+            maximum,
+        } = operation
+        {
             let value: *mut Object = msg_send![control, accessibilityValue];
             let low: *mut Object = msg_send![control, accessibilityMinValue];
             let high: *mut Object = msg_send![control, accessibilityMaxValue];
@@ -205,11 +209,10 @@ pub(crate) fn slider(
                 Ok(number)
             };
             let (value, low, high) = (number(value)?, number(low)?, number(high)?);
-            if high <= low
-                || ((value - low) * 100. / (high - low) - f64::from(percent)).abs() > 0.0001
-            {
-                return Err("incorrect AX slider progress");
+            if low != 0. || (high - maximum).abs() > 0.0001 || !(low..=high).contains(&value) {
+                return Err("incorrect AX slider range");
             }
+            return Ok((value - expected).abs() <= 0.0001);
         }
         if let Slider::Set(target) = operation {
             if !target.is_finite() {

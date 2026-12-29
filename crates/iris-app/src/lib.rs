@@ -30,6 +30,7 @@ impl OpenRequest {
 pub struct Player {
     session: Session,
     requested_volume: Option<u8>,
+    requested_speed: Option<u16>,
 }
 
 impl Player {
@@ -40,6 +41,7 @@ impl Player {
     pub fn open(&mut self, path: PathBuf) -> Option<OpenRequest> {
         let volume = self.requested_volume.unwrap_or(self.session.state().volume);
         let id = self.session.begin()?;
+        self.requested_speed = None;
         Some(OpenRequest { id, path, volume })
     }
 
@@ -48,17 +50,37 @@ impl Player {
     }
 
     pub fn observe(&mut self, id: LoadId, state: State) -> bool {
+        let previous = self.state();
         if !self.session.observe(id, state) {
             return false;
         }
-        if self.requested_volume == Some(state.volume) {
+        // An unrelated tick can repeat the old value while two opposite steps
+        // are still queued. Only a change to the target can settle the intent.
+        if previous.volume != state.volume && self.requested_volume == Some(state.volume) {
             self.requested_volume = None;
+        }
+        if previous.speed_percent != state.speed_percent
+            && self.requested_speed == Some(state.speed_percent)
+        {
+            self.requested_speed = None;
         }
         true
     }
 
     pub fn state(&self) -> State {
         self.session.state()
+    }
+
+    /// Compose rapid adjustments against accepted requests, without changing
+    /// the visible state or the media clock ahead of backend observations.
+    pub fn adjust_speed(&self, points: i16) -> Action {
+        let base = self.requested_speed.unwrap_or(self.state().speed_percent);
+        Action::SpeedPercent(base.saturating_add_signed(points))
+    }
+
+    pub fn adjust_volume(&self, points: i8) -> Action {
+        let base = self.requested_volume.unwrap_or(self.state().volume);
+        Action::Volume(base.saturating_add_signed(points))
     }
 
     pub fn command(&self, action: Action) -> Option<Command> {
@@ -75,18 +97,26 @@ impl Player {
         if !send(command) {
             return false;
         }
-        if let Action::Volume(level) = command.action() {
-            self.requested_volume = Some(level);
+        match command.action() {
+            Action::Volume(level) => self.requested_volume = Some(level),
+            Action::SpeedPercent(percent) => self.requested_speed = Some(percent),
+            _ => {}
         }
         true
     }
 
     pub fn rejected(&mut self, id: LoadId, action: Action) {
-        if let Action::Volume(level) = action
-            && self.requested_volume == Some(level)
-            && self.is_current(id)
-        {
-            self.requested_volume = None;
+        if !self.is_current(id) {
+            return;
+        }
+        match action {
+            Action::Volume(level) if self.requested_volume == Some(level) => {
+                self.requested_volume = None
+            }
+            Action::SpeedPercent(percent) if self.requested_speed == Some(percent) => {
+                self.requested_speed = None
+            }
+            _ => {}
         }
     }
 

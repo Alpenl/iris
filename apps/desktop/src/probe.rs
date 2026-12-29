@@ -52,6 +52,7 @@ enum Stage {
     Pausing,
     Paused(Duration, Instant),
     Volume,
+    Seed,
     Seek,
     Audio(Duration),
     AudioStatus,
@@ -172,16 +173,21 @@ impl Probe {
     fn advance(&mut self, window: &mut Window, cx: &mut App) -> Result<bool> {
         let view = self.root.read(cx);
         let phase = view.player.phase();
+        if view.command_failed {
+            return Err("a playback command was not accepted");
+        }
         let state = view.player.state();
         self.tick += 1;
         if self.tick == 1 || self.tick.is_multiple_of(120) {
             println!(
-                "iris-probe: tick {} {phase:?} {} {} visible={} ax={}",
+                "iris-probe: tick {} {phase:?} {} {} visible={} ax={} speed={} volume={}",
                 self.tick,
                 state.position.as_millis(),
                 view.video.has_frame(),
                 window.is_visible(),
-                window.is_a11y_active()
+                window.is_a11y_active(),
+                state.speed_percent,
+                state.volume
             );
         }
         if phase == Phase::Failed && !matches!(self.stage, Stage::Lost | Stage::ReleaseFailed) {
@@ -234,6 +240,38 @@ impl Probe {
                 self.stage = Stage::Volume;
             }
             Stage::Volume if state.volume == 37 => {
+                // The initial pause can land at the test target. Start from a
+                // distinct known position so a no-op cannot satisfy the probe.
+                if !macos_input::slider(window, "position", "播放进度", Slider::Set(3.))? {
+                    return Err("native position slider unavailable");
+                }
+                self.stage = Stage::Seed;
+            }
+            Stage::Seed
+                if phase == Phase::Paused
+                    && state.position.abs_diff(Duration::from_secs(3))
+                        <= Duration::from_millis(45) =>
+            {
+                if !macos_input::slider(
+                    window,
+                    "volume",
+                    "音量",
+                    Slider::Read {
+                        value: 37.,
+                        maximum: 100.,
+                    },
+                )? || !macos_input::slider(
+                    window,
+                    "position",
+                    "播放进度",
+                    Slider::Read {
+                        value: state.position.as_secs_f64(),
+                        maximum: 10.,
+                    },
+                )? {
+                    window.refresh();
+                    return Ok(false);
+                }
                 println!("iris-probe: AX volume 37");
                 if !macos_input::slider(window, "position", "播放进度", Slider::Set(1.5))? {
                     return Err("native position slider unavailable");
@@ -245,7 +283,19 @@ impl Probe {
                     <= Duration::from_millis(45)
                     && phase == Phase::Paused =>
             {
-                println!("iris-probe: AX position 1.5");
+                if !macos_input::slider(
+                    window,
+                    "position",
+                    "播放进度",
+                    Slider::Read {
+                        value: state.position.as_secs_f64(),
+                        maximum: 10.,
+                    },
+                )? {
+                    window.refresh();
+                    return Ok(false);
+                }
+                println!("iris-probe: AX position 3 to 1.5");
                 if !state.audio.is_some_and(|a| a.ordinal == 1 && a.count == 2)
                     || state.speed_percent != 100
                 {
@@ -253,12 +303,14 @@ impl Probe {
                 }
                 let start = state.position;
                 send_key("a", window, cx)?;
-                send_key("]", window, cx)?;
-                send_key("right", window, cx)?;
+                for key in ["]", "]", "down", "up", "right"] {
+                    send_key(key, window, cx)?;
+                }
                 self.stage = Stage::Audio(start);
             }
             Stage::Audio(start)
-                if state.speed_percent == 110
+                if state.speed_percent == 120
+                    && state.volume == 37
                     && state.audio.is_some_and(|a| a.ordinal == 2 && a.count == 2)
                     && state.position.abs_diff(start + Duration::from_secs(5))
                         <= Duration::from_millis(90) =>
@@ -275,15 +327,23 @@ impl Probe {
                         window,
                         "playback-rate",
                         "AXGroup",
-                        Some("播放速度 1.10×"),
+                        Some("播放速度 1.20×"),
                     )?
                 {
                     return Err("missing native transport status");
                 }
-                if !macos_input::slider(window, "volume", "音量", Slider::Progress(37))? {
+                if !macos_input::slider(
+                    window,
+                    "volume",
+                    "音量",
+                    Slider::Read {
+                        value: 37.,
+                        maximum: 100.,
+                    },
+                )? {
                     return Err("native volume missing");
                 }
-                println!("iris-probe: audio 2/2 speed 110 seek +5");
+                println!("iris-probe: audio 2/2 speed 120 volume 37 seek +5");
                 let focus = view.toggle_focus.clone();
                 window.focus(&focus, cx);
                 window.resize(size(px(720.), px(480.)));
@@ -437,8 +497,15 @@ impl Probe {
             }
             Stage::ReplayButton if macos_probe::inspect(window, "transport", Some("重新播放"))? =>
             {
-                if !macos_input::slider(window, "position", "播放进度", Slider::Progress(100))?
-                {
+                if !macos_input::slider(
+                    window,
+                    "position",
+                    "播放进度",
+                    Slider::Read {
+                        value: 10.,
+                        maximum: 10.,
+                    },
+                )? {
                     return Err("native position missing");
                 }
                 println!("iris-probe: ended progress 100");

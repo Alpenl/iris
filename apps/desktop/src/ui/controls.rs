@@ -138,11 +138,7 @@ impl Desktop {
                     state.position.saturating_sub(delta)
                 })
             }
-            Slider::Volume => Action::Volume(if increase {
-                state.volume.saturating_add(5)
-            } else {
-                state.volume.saturating_sub(5)
-            }),
+            Slider::Volume => self.player.adjust_volume(if increase { 5 } else { -5 }),
         };
         self.perform(action, cx);
     }
@@ -320,13 +316,12 @@ impl Desktop {
                     }
                 }
                 "[" | "]" | "backspace" if !modifiers.shift && !key.is_held => {
-                    let speed = self.player.state().speed_percent;
                     let target = match stroke.key.as_str() {
-                        "[" => speed.saturating_sub(10),
-                        "]" => speed.saturating_add(10),
-                        _ => 100,
+                        "[" => self.player.adjust_speed(-10),
+                        "]" => self.player.adjust_speed(10),
+                        _ => Action::SpeedPercent(100),
                     };
-                    self.perform(Action::SpeedPercent(target), cx);
+                    self.perform(target, cx);
                 }
                 _ => return,
             }

@@ -49,6 +49,9 @@ impl Trial {
 
     fn advance(&mut self, window: &mut Window, cx: &mut App) -> Result<bool, &'static str> {
         let view = self.root.read(cx);
+        if view.command_failed {
+            return Err("a playback command was not accepted");
+        }
         let state = view.player.state();
         let phase = view.player.phase();
         if phase == Phase::Failed || Instant::now() > self.until {

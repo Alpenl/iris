@@ -82,3 +82,49 @@ fn a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed() {
     assert_eq!(b.open("a.mp4".into()).unwrap().volume(), 100);
     assert!(!a.submit(Action::Volume(75), |_| true));
 }
+
+#[test]
+fn rapid_steps_follow_the_last_queued_target_without_predicting_the_clock() {
+    use iris_app::{Action, State};
+    let mut player = Player::default();
+    let first = player.open("one.mp4".into()).unwrap().id();
+    let state = State {
+        volume: 37,
+        ..State::default()
+    };
+    assert!(player.observe(first, state));
+    for target in [110, 120] {
+        assert!(player.submit(player.adjust_speed(10), |cmd| cmd.action()
+            == Action::SpeedPercent(target)));
+    }
+    assert!(player.submit(player.adjust_volume(-5), |cmd| cmd.action()
+        == Action::Volume(32)));
+    assert!(player.submit(player.adjust_volume(5), |cmd| cmd.action()
+        == Action::Volume(37)));
+    assert!(!player.submit(player.adjust_volume(5), |_| false));
+    assert!(!player.submit(player.adjust_speed(-10), |_| false));
+    assert_eq!(player.state(), state);
+    // The first command has taken effect but the next one is still queued.
+    assert!(player.observe(first, state));
+    assert!(player.observe(
+        first,
+        State {
+            volume: 32,
+            speed_percent: 110,
+            ..state
+        }
+    ));
+    assert_eq!(player.adjust_speed(-10), Action::SpeedPercent(110));
+    assert_eq!(player.adjust_volume(5), Action::Volume(42));
+    player.rejected(first, Action::SpeedPercent(110));
+    assert_eq!(player.adjust_speed(10), Action::SpeedPercent(130));
+    let second = player.open("two.mp4".into()).unwrap();
+    assert_eq!(second.volume(), 37);
+    assert!(player.observe(second.id(), state));
+    assert_eq!(player.adjust_speed(10), Action::SpeedPercent(110));
+    assert!(player.submit(Action::SpeedPercent(120), |_| true));
+    player.rejected(first, Action::SpeedPercent(120));
+    assert_eq!(player.adjust_speed(10), Action::SpeedPercent(130));
+    player.rejected(second.id(), Action::SpeedPercent(120));
+    assert_eq!(player.adjust_speed(10), Action::SpeedPercent(110));
+}

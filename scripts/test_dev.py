@@ -155,7 +155,8 @@ class Commands(unittest.TestCase):
         app = libtest("a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
                       "closing_revokes_in_flight_work_before_backend_release",
                       "two_windows_reject_each_others_frames_and_closed_results",
-                      "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed")
+                      "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed",
+                      "rapid_steps_follow_the_last_queued_target_without_predicting_the_clock")
         control = ["worker::tests::playing_switches_reach_the_expected_decoded_audio",
                    "worker::tests::audio_only_requires_decoded_samples_and_an_output",
                    "worker::tests::decoded_peak_requires_a_fresh_marker_and_a_completed_seek",

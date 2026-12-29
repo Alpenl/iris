@@ -96,6 +96,8 @@ pub(crate) struct Desktop {
     media: Option<Playback>,
     #[cfg(feature = "devtools")]
     pub(crate) toggles: u32,
+    #[cfg(feature = "devtools")]
+    pub(crate) command_failed: bool,
     pub(crate) retiring: Option<Shared<Task<Result<(), Error>>>>,
     pub(crate) video: platform::Video,
     title: String,
@@ -135,6 +137,8 @@ impl Desktop {
             media: None,
             #[cfg(feature = "devtools")]
             toggles: 0,
+            #[cfg(feature = "devtools")]
+            command_failed: false,
             retiring: None,
             video,
             title: String::new(),
@@ -350,6 +354,10 @@ impl Desktop {
         }
         if let Some(action) = update.rejected {
             self.player.rejected(id, action);
+            #[cfg(feature = "devtools")]
+            {
+                self.command_failed = true;
+            }
             self.message = Some("未能执行此操作，可继续播放");
         }
         if let Some(frame) = update.frame {
@@ -388,6 +396,10 @@ impl Desktop {
             let accepted = self
                 .player
                 .submit(action, |command| media.send(command).is_ok());
+            #[cfg(feature = "devtools")]
+            {
+                self.command_failed |= !accepted;
+            }
             self.message = (!accepted).then_some("操作暂不可用，请重试");
             cx.notify();
         }
