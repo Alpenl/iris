@@ -5,6 +5,7 @@ Allows normal Iris releases and CI jobs to reuse checksum-pinned prebuilt
 `media-sdk-<target>.tar.gz` archives instead of recompiling 20 C/C++ upstream
 sources on every release, while automatically falling back to a clean source
 build whenever `sources.lock.json` or `build-media.py` changes.
+The explicit consume-candidate command is offline and never falls back.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import shutil
 import sys
 import tarfile
@@ -303,6 +305,118 @@ def verify_candidate_archives(lock: dict, assets_dir: Path) -> None:
             raise RuntimeError(f"Missing or inconsistent candidate SDK archive for {target}")
 
 
+def _extract_build_inputs(archive: Path, destination: Path) -> None:
+    """Stage a build-only SDK. Keep notices and corresponding source in the verified original."""
+    evidence = {"media-sdk/compliance/build-manifest.json", "media-sdk/compliance/sources.lock.json"}
+    required = evidence | {"media-sdk/compliance/corresponding-source.tar.gz", "media-sdk/compliance/NOTICES.txt"}
+    seen = set()
+    total = 0
+
+    def select(member, root):
+        nonlocal total
+        name = member.name
+        parts = PurePosixPath(name).parts
+        total += member.size
+        if (parts[:1] != ("media-sdk",) or ".." in parts or "\\" in name or ":" in name
+                or name != "/".join(parts) or name in seen or total > MAX_ARCHIVE_BYTES
+                or len(seen) >= 100_000):
+            raise RuntimeError(f"Unsafe, duplicate or oversized archive entry: {name}")
+        seen.add(name)
+        if name in required:
+            if not member.isfile() or member.size == 0:
+                raise RuntimeError(f"Invalid archive evidence: {name}")
+            required.remove(name)
+        # Let tarfile create parent directories. Directory attributes trigger a second filter call.
+        if member.isdir() or (not name.startswith("media-sdk/prefix/") and name not in evidence):
+            return None
+        # macOS links library aliases to versioned files in the same directory.
+        if member.issym():
+            if (not name.startswith("media-sdk/prefix/lib/") or "/" in member.linkname
+                    or "\\" in member.linkname or ":" in member.linkname or member.linkname in ("", ".", "..")):
+                raise RuntimeError(f"Unsafe archive link: {name}")
+        elif not member.isfile():
+            raise RuntimeError(f"Unsupported archive entry: {name}")
+        return tarfile.data_filter(member, root)
+
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(destination, filter=select)
+    if required:
+        raise RuntimeError(f"Missing archive evidence: {sorted(required)}")
+
+
+def _verify_build_inputs(directory: Path, target: str) -> None:
+    compliance = directory / "compliance"
+    manifest = json.loads((compliance / "build-manifest.json").read_bytes())
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1 or manifest.get("target") != target:
+        raise RuntimeError(f"Wrong build-manifest schema or target for {target}")
+    windows = target == "windows-x86_64"
+    lock = json.loads(SOURCES_LOCK.read_bytes())
+    # Match the target-specific source set selected by build-media.py.
+    windows_only = {"shaderc", "spirv-cross", "spirv-headers", "spirv-tools",
+                    "glslang", "llvm-mingw", "mingw-w64", "llvm-runtime"}
+    sources = {k: v for k, v in lock["sources"].items() if windows or k not in windows_only}
+    if (json.loads((compliance / "sources.lock.json").read_bytes()) != lock
+            or manifest.get("source_date_epoch") != lock["source_date_epoch"]
+            or manifest.get("sources") != sources):
+        raise RuntimeError(f"Candidate SDK sources differ from the current recipe for {target}")
+    if (manifest.get("ffmpeg") != {"gpl": False, "version3": False, "nonfree": False,
+                                  "chromaprint": False, "shared": True}
+            or manifest.get("mpv") != {"gpl": False, "libmpv": True, "cplayer": False, "d3d11": windows}):
+        raise RuntimeError("Candidate SDK license or platform configuration mismatch")
+    prefix = directory / "prefix"
+    files = {}
+    for path in prefix.rglob("*"):
+        if path.is_symlink() and not path.is_file():
+            raise RuntimeError(f"Invalid archive link: {path.name}")
+        if path.is_file():
+            files[path.relative_to(prefix).as_posix()] = file_sha256(path)
+    if (files != manifest.get("files") or "include/mpv/client.h" not in files
+            or (windows and "lib/mpv.lib" not in files)):
+        raise RuntimeError(f"Candidate SDK files differ from the build-manifest or are incomplete for {target}")
+
+    libraries = list(prefix.glob("bin/*mpv*.dll" if windows else "lib/libmpv.dylib"))
+    if len(libraries) != 1:
+        raise RuntimeError(f"Expected one libmpv for {target}")
+    # Inspect the pinned recipe's thin library header without loading any candidate code.
+    with libraries[0].open("rb") as library:
+        if windows:
+            header = library.read(64)
+            library.seek(int.from_bytes(header[60:64], "little"))
+            matches = len(header) == 64 and header.startswith(b"MZ") and library.read(6) == b"PE\0\0\x64\x86"
+        else:
+            cpu = 12 if target == "macos-arm64" else 7
+            matches = library.read(8) == b"\xcf\xfa\xed\xfe" + bytes([cpu, 0, 0, 1])
+        if not matches:
+            raise RuntimeError(f"Wrong libmpv architecture for {target}")
+
+
+def consume_candidate(candidate: Path, digest: str, target: str, output: Path) -> None:
+    """Consume the read-only candidate job's exact artifact without touching published SDK caches."""
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise RuntimeError("Expected a local candidate directory")
+    if (output.is_symlink() or output.exists() or output.resolve().is_relative_to(candidate.resolve())
+            or output.name.casefold().endswith(".tar.gz")):
+        raise RuntimeError("Use a fresh SDK directory outside the candidate and archive caches")
+    assets = candidate / "media-sdk-release"
+    lock_path = assets / PREBUILT_LOCK.name
+    if assets.is_symlink() or lock_path.is_symlink() or not lock_path.is_file():
+        raise RuntimeError("Missing or invalid candidate media SDK lock")
+    lock = json.loads(lock_path.read_bytes())
+    reason = freshness_reason(lock, target)
+    if reason:
+        raise RuntimeError(f"Stale candidate for {target}: {reason}")
+    verify_candidate_archives(lock, assets)
+    # The caller must supply needs.candidate.outputs.digest separately, never from the download.
+    gate = runpy.run_path(str(Path(__file__).with_name("check-release-gate.py")))
+    if not SHA256_RE.fullmatch(digest) or gate["candidate_digest"](candidate) != digest:
+        raise RuntimeError("Candidate digest does not match the verified build")
+    with tempfile.TemporaryDirectory(dir=output.parent) as work:
+        _extract_build_inputs(assets / f"media-sdk-{target}.tar.gz", Path(work))
+        staged = Path(work) / "media-sdk"
+        _verify_build_inputs(staged, target)
+        staged.rename(output)
+
+
 def build_lock_document(
     release_tag: str,
     repo: str,
@@ -356,6 +470,12 @@ def main(argv: list[str] | None = None) -> int:
     p_fetch.add_argument("--test-runtime-only", action="store_true")
     p_fetch.add_argument("--github-output", type=Path, default=None)
 
+    candidate = sub.add_parser("consume-candidate", help="Stage verified, unpublished SDK build inputs offline")
+    candidate.add_argument("--candidate-dir", required=True, type=Path, help="Root of the candidate job artifact")
+    candidate.add_argument("--digest", required=True, help="Independent digest from the same candidate job")
+    candidate.add_argument("--target", choices=TARGETS, required=True)
+    candidate.add_argument("--output", required=True, type=Path, help="New, isolated SDK directory")
+
     p_write = sub.add_parser("write-lock", help="Generate media-sdk-prebuilt.lock.json from built tarballs")
     p_write.add_argument("--release-tag", required=True)
     p_write.add_argument("--repo", required=True)
@@ -363,6 +483,14 @@ def main(argv: list[str] | None = None) -> int:
     p_write.add_argument("--output", type=Path, required=True)
 
     args = parser.parse_args(argv)
+    if args.command == "consume-candidate":
+        try:
+            consume_candidate(args.candidate_dir, args.digest, args.target, args.output)
+        except (OSError, RuntimeError, ValueError, tarfile.TarError, EOFError) as exc:
+            print(f"Candidate SDK rejected for {args.target}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Staged candidate SDK for {args.target}: {args.output}")
+        return 0
     if args.command == "validate":
         lock = json.loads(args.lock.read_text(encoding="utf-8"))
         validate_prebuilt_lock(lock)

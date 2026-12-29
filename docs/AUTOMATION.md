@@ -11,7 +11,7 @@
 | [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包与独立验包测试、媒体锁、依赖来源与许可检查。覆盖桌面清单和构建脚本、工具、契约、SDK、随附包、构建配方及资源目录。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
 | [media-sdk.yml](../.github/workflows/media-sdk.yml) | 被 Checks、媒体发行、应用发行和预热调用。按目标取受锁约束的库、测试运行库或从源码构建。 | 区分跳过、缓存命中和实际构建。平台配方、源码、构建环境和输出摘要一起记录。 |
-| [media-sdk-release.yml](../.github/workflows/media-sdk-release.yml) | `media-sdk-v*` 标签或手动。构建归档与锁，默认仅留候选。 | 独立审批环境 `media-sdk-release`。禁止覆盖现有草稿和同名资产。发布为非 latest 的预发布并回读。 |
+| [media-sdk-release.yml](../.github/workflows/media-sdk-release.yml) | `media-sdk-v*` 标签或手动。构建归档与锁，按同次尝试的独立摘要离线取用并原生静音验证。默认仅留候选。 | 独立审批环境 `media-sdk-release`。禁止覆盖现有草稿和同名资产。发布为非 latest 的预发布并回读。 |
 | [plugin-sdk-publish.yml](../.github/workflows/plugin-sdk-publish.yml) | `plugin-sdk-v*` 标签或手动。测试实际候选归档和消费端，默认不上传。 | `crates-io` 环境审批后核对不可变版本。仅缺包时申请短期身份。末尾验证公开包及独立消费者。现有双包同号限制在 M3 验证真实消费者时解除。 |
 | [release-build.yml](../.github/workflows/release-build.yml) | `v0.0.*` 标签只构建 local。手动可申请匹配标签的 release 签名候选。 | 仅手动显式请求且通过 `iris-release` 审批可公开交付。缺签名材料阻断正式路径。Linux 桌面待补。 |
 | [release-compile.yml](../.github/workflows/release-compile.yml) | 被应用发行与预热调用，按目标和特性编译 Rust 产物。 | 编译主机架构和目标架构分别记录。缓存不证明签名、安装或运行结果。 |
@@ -69,9 +69,17 @@ M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输�
 | 媒体 SDK 变更 | PR 验证使用分支、关闭发布并产出候选锁。用 `python3 -B scripts/release/fetch-media-sdk.py validate --lock "$LOCK" --assets-dir "$ASSETS"` 离线复验配方与每个归档的字节。正式 SDK 资产另需授权与不可变标识。合入前验证锁对应的实物可取得，不能只验 JSON 格式。 |
 | API 与插件 SDK | 分开记录版本、包内容、最低需求与发布资格。外部消费者测试要确认 Cargo 实际选用了待测版本和来源，另跑已发布原包、示例、授权和原地升级。 |
 
-**媒体 SDK 取用规则。** 正常构建使用已批准的锁与校验过的实物。当前[取包脚本](../scripts/release/fetch-media-sdk.py)可离线核对本地归档，但锁新鲜时的普通下载路径依赖已发布文件，不能证明未发布的候选可从冷缓存启动。
+**媒体 SDK 取用规则。** 正常构建使用已批准的锁与校验过的实物。[取包脚本](../scripts/release/fetch-media-sdk.py)的普通下载只用已发布文件。`validate --assets-dir` 核对配方与字节。未发布候选走独立的离线入口。
 
-[M0-3c](ACCEPTANCE.md#m0-3c) 和 [M0-4d](ACCEPTANCE.md#m0-4d) 需打通候选路径。改配方时显式选择从源码构建，在同次无发布权限的运行内，按目标生成候选归档与候选锁。清空缓存后，先离线核对配方、目标、摘要及运行来源，再直接消费该归档进行原生构建和实播。错锁、错目标、混入其他运行、归档缺失或普通下载失败均须报告具体原因，不能静默换源。另行授权正式 SDK 交付后，合入前从正式入口重新下载，按候选锁逐份核对文件。
+```sh
+python3 -B scripts/release/fetch-media-sdk.py consume-candidate \
+  --candidate-dir "$RUNNER_TEMP/candidate" --digest "$DIGEST" \
+  --target "$TARGET" --output "$RUNNER_TEMP/local-sdk"
+```
+
+强制源码作业上传的原件和汇总候选按 `github.run_attempt` 区分，缺少本次任一归档即停止。`DIGEST` 由 `needs.candidate.outputs.digest` 单独传入。核对归档、目标、内部清单、原生库架构与来源后才写入新目录。只取运行测试需要的文件，完整原件保留，禁止回源或填充正式缓存。`consume` 在 macOS 双架构和 Windows x64 上使用 `verify-media.py --ao null`。即使不发布也需验证，任一失败阻断发布。实际远端执行、Linux 和 Next 完整候选矩阵仍待验。
+
+[M0-3c](ACCEPTANCE.md#m0-3c) 和 [M0-4d](ACCEPTANCE.md#m0-4d) 按实际运行结果验收候选路径。改配方时显式选择从源码构建，在同次无发布权限的运行内，按目标生成候选归档与候选锁。清空缓存后，先离线核对配方、目标、摘要及运行来源，再直接消费该归档进行原生构建和实播。错锁、错目标、混入其他运行、归档缺失或普通下载失败均须报告具体原因，不能静默换源。另行授权正式 SDK 交付后，合入前从正式入口重新下载，按候选锁逐份核对文件。
 
 插件 SDK 使用[消费者和索引检查](../scripts/release/plugin_sdk.py)确认锁定依赖来源与归档摘要。M3-1b、M3-1c 和 M3-1g 用主仓外的独立工具、模板与校验器消费 API 和 SDK 不同版本的真实候选包，核对解析结果和来源，另跑旧版消费者。误用工作树、缓存旧包或版本错配必须检出。Cargo 从源码上传，申请身份前重新打包逐字节比较，发布后再核公开索引。API 已发、SDK 未发按[部分交付](RECOVERY.md#sdk插件与对应源码)处置。候选应用验包从 [Git 清单](../scripts/release/verify_payload.py)读取独立预期，干净环境复建另验。
 
