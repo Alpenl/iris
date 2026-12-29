@@ -73,9 +73,12 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
     seek(2350);
     wait(&player, &rx, |u| frame_at(u, 3000, 133));
     let mut expected = loaded.audio.unwrap().ordinal;
-    for round in 0..16 {
-        seek(5400);
-        wait(&player, &rx, |u| frame_at(u, 5400, 232));
+    // Keep the original 16 repeated switches, then include the last frame:
+    // the demuxer can be out of packets even though playback is paused.
+    let near_end = [5200, 5600, 5750, 5800, 5850, 5900, 5950, 5400];
+    for (round, anchor) in std::iter::repeat_n(5400, 16).chain(near_end).enumerate() {
+        seek(anchor);
+        wait(&player, &rx, |u| frame_at(u, anchor, 232));
         expected = 3 - expected;
         send(Action::CycleAudio);
         let speed = if round >= 8 && round % 2 == 0 {
@@ -88,6 +91,16 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
         }
         seek(1400);
         wait(&player, &rx, |u| {
+            let position = u.state.position;
+            assert!(
+                !u.state.ended
+                    && [anchor, 1400]
+                        .iter()
+                        .any(|&ms| position.abs_diff(Duration::from_millis(ms))
+                            <= Duration::from_millis(10)),
+                "round={round} unexpected clock after switching at {anchor}ms: {:?}",
+                u.state
+            );
             u.state.paused
                 && u.state.audio.is_some_and(|a| a.ordinal == expected)
                 && u.state.speed_percent == speed

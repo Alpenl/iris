@@ -2574,6 +2574,7 @@ dependencies = [
  "iris-base",
  "iris-core",
  "iris-mpv",
+ "serde_json",
  "tempfile",
 ]
 

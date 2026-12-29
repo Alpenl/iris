@@ -12,6 +12,7 @@ iris-base = { path = "../iris-base" }
 iris-mpv = { path = "../iris-mpv" }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3.27"
 
 [lints]

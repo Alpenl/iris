@@ -1,11 +1,13 @@
 //! Sequence commands without blocking the media event loop.
-use super::Observed;
+use super::{Error, Observed};
+mod switch;
 use iris_core::{Action, Command};
 use iris_mpv::{Event, Format, Mpv, Value};
 use std::{
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
+use switch::{Progress, Request, Switch};
 
 // One outstanding transport command per session. The client can deliver
 // its receipt after newer observations. Never use a receipt as a clock.
@@ -16,52 +18,12 @@ pub(super) struct Receipts {
     switching: Option<Switch>,
 }
 
-/// libmpv can acknowledge 'set aid' while the decoder still has the old
-/// audio clock. Wait for an audio reconfiguration and query a fresh PTS on
-/// that route. The query is async so rendering and cancellation keep working.
-struct Switch {
-    target: u32,
-    deadline: Instant,
-    configured: bool,
-    check: AudioCheck,
-    retry_at: Instant,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AudioCheck {
-    Clock,
-    ReadingClock,
-    SampleRate,
-    ReadingSampleRate,
-    Confirmed { paused_only: bool },
-    Discard,
-}
-
-impl Switch {
-    fn new(target: u32, now: Instant) -> Self {
-        Self {
-            target,
-            deadline: now + Duration::from_secs(3),
-            configured: false,
-            check: AudioCheck::Clock,
-            retry_at: now,
-        }
-    }
-
-    fn matches(&self, current: &Observed) -> bool {
-        self.configured
-            && current.aid == Some(self.target)
-            && current.audio_output
-            && current.audio_samples
-            && !current.seeking
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum Reply {
     Stale,
     Done,
     Rejected(Action),
+    Retire,
     Resume,
 }
 
@@ -70,25 +32,34 @@ impl Receipts {
         Duration::from_millis(if self.switching.is_some() { 10 } else { 250 })
     }
 
+    fn restoring(&self) -> bool {
+        self.switching.as_ref().is_some_and(Switch::restoring)
+    }
+
     pub(super) fn observe(
         &mut self,
         client: &Mpv,
-        current: &Observed,
+        current: &mut Observed,
         event: &Event,
-    ) -> Option<Action> {
-        if self.switching.is_some() {
-            self.audio_event(event, current, Instant::now());
-        }
+    ) -> Result<Option<Action>, Error> {
+        self.audio_event(event, current, Instant::now());
         if let Event::CommandReply { id, error } = *event
             && id > 1
         {
             match self.reply(id, error) {
-                Reply::Rejected(action) => return Some(action),
-                Reply::Resume => return self.submit(client, Action::Toggle, true, current),
+                Reply::Retire => return Err(Error::Decoder),
+                Reply::Rejected(action) => return Ok(Some(action)),
+                Reply::Resume => return Ok(self.submit(client, Action::Toggle, true, current)),
                 Reply::Done | Reply::Stale => {}
             }
         }
-        None
+        Ok(None)
+    }
+
+    fn audio_event(&mut self, event: &Event, current: &mut Observed, now: Instant) {
+        if let Some(change) = self.switching.as_mut() {
+            change.observe(self.last, event, current, now);
+        }
     }
 
     pub(super) fn dispatch(
@@ -96,133 +67,64 @@ impl Receipts {
         client: &Mpv,
         current: &Observed,
         commands: &Receiver<Command>,
-    ) -> Option<Action> {
-        if self.switching.is_some()
-            && let Some(failure) =
-                self.poll_switch(current, Instant::now(), |serial, name, format| {
-                    client.get_property_async(serial, name, format).is_ok()
-                })
-        {
-            return Some(failure);
+    ) -> Result<Option<Action>, Error> {
+        if self.switching.is_some() {
+            let restoring = self.restoring();
+            if let Some(failed) = self.poll_switch(current, Instant::now(), |serial, request| {
+                request.send(client, serial).is_ok()
+            }) {
+                // Never let another operation inherit a temporary seek policy.
+                // A failed restore retires this isolated client.
+                if restoring {
+                    return Err(Error::Decoder);
+                }
+                return Ok(Some(failed));
+            }
         }
         if self.ready()
             && let Ok(command) = commands.try_recv()
         {
-            return self.submit(client, command.action(), false, current);
+            return Ok(self.submit(client, command.action(), false, current));
         }
-        None
+        Ok(None)
     }
 
     fn ready(&self) -> bool {
         self.pending.is_none() && self.switching.is_none()
     }
 
-    fn audio_event(&mut self, event: &Event, current: &Observed, now: Instant) {
-        let Some(change) = self.switching.as_mut() else {
-            return;
-        };
-        match event {
-            Event::AudioReconfig => {
-                change.configured = true;
-                change.retry_at = now;
-                // A newer decoder configuration invalidates any pending read.
-                change.check = match change.check {
-                    AudioCheck::Clock | AudioCheck::SampleRate | AudioCheck::Confirmed { .. } => {
-                        AudioCheck::Clock
-                    }
-                    _ => AudioCheck::Discard,
-                };
-            }
-            Event::GetPropertyReply {
-                id,
-                name,
-                error,
-                value,
-            } if *id == self.last => {
-                let confirmed = match change.check {
-                    // Paused time stretching can withhold audio-pts indefinitely.
-                    // Read the decoder sample rate again on this exact route.
-                    AudioCheck::ReadingClock
-                        if *error == iris_mpv::PROPERTY_UNAVAILABLE && current.state.paused =>
-                    {
-                        change.check = AudioCheck::SampleRate;
-                        return;
-                    }
-                    AudioCheck::ReadingClock => {
-                        name == "audio-pts" && matches!(value,Value::Double(v) if v.is_finite())
-                    }
-                    AudioCheck::ReadingSampleRate => {
-                        current.state.paused
-                            && name == "audio-params/samplerate"
-                            && matches!(value, Value::Int(rate) if *rate>0)
-                    }
-                    AudioCheck::Discard => false,
-                    _ => return,
-                };
-                if confirmed && *error == 0 && change.matches(current) && now < change.deadline {
-                    // Wait for the event queue to drain. A newer decoder
-                    // reconfiguration in the same batch invalidates this reply.
-                    change.check = AudioCheck::Confirmed {
-                        paused_only: change.check == AudioCheck::ReadingSampleRate,
-                    };
-                } else {
-                    change.check = AudioCheck::Clock;
-                    change.retry_at = now + Duration::from_millis(10);
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn poll_switch(
         &mut self,
         current: &Observed,
         now: Instant,
-        query: impl FnOnce(u64, &str, Format) -> bool,
+        issue: impl FnOnce(u64, Request) -> bool,
     ) -> Option<Action> {
         let change = self.switching.as_mut()?;
-        if now >= change.deadline {
-            self.pending = None;
-            self.switching = None;
-            return Some(Action::CycleAudio);
-        }
-        match change.check {
-            AudioCheck::Confirmed { paused_only } => {
-                if change.matches(current) && (!paused_only || current.state.paused) {
-                    self.switching = None;
+        match change.poll(current, self.pending.is_some(), now) {
+            Progress::Wait => return None,
+            Progress::Done => {
+                self.switching = None;
+                return None;
+            }
+            Progress::Send(request) => {
+                self.last = self.next_id();
+                if issue(self.last, request) {
+                    if !matches!(request, Request::SampleRate | Request::Clock) {
+                        self.pending = Some(Action::CycleAudio);
+                    }
                     return None;
                 }
-                change.check = AudioCheck::Clock;
             }
-            AudioCheck::SampleRate if !current.state.paused => change.check = AudioCheck::Clock,
-            _ => {}
+            Progress::Reject => {}
         }
-        if self.pending.is_none() && now >= change.retry_at && change.matches(current) {
-            let (next, property, format) = match change.check {
-                AudioCheck::Clock => (AudioCheck::ReadingClock, "audio-pts", Format::Double),
-                AudioCheck::SampleRate => (
-                    AudioCheck::ReadingSampleRate,
-                    "audio-params/samplerate",
-                    Format::Int,
-                ),
-                _ => return None,
-            };
-            self.last = self.last.wrapping_add(1).max(2);
-            if !query(self.last, property, format) {
-                self.switching = None;
-                return Some(Action::CycleAudio);
-            }
-            change.check = next;
-        }
-        None
+        self.pending = None;
+        self.switching = None;
+        Some(Action::CycleAudio)
     }
 
-    fn begin(&mut self, action: Action) -> u64 {
-        debug_assert!(self.ready());
+    fn next_id(&self) -> u64 {
         // 0 ignores replies and 1 is reserved for loadfile.
-        self.last = self.last.wrapping_add(1).max(2);
-        self.pending = Some(action);
-        self.last
+        self.last.wrapping_add(1).max(2)
     }
 
     fn reply(&mut self, id: u64, error: i32) -> Reply {
@@ -233,8 +135,13 @@ impl Receipts {
             return Reply::Stale;
         };
         if error < 0 {
+            let restoring = self.restoring();
             self.switching = None;
-            return Reply::Rejected(action);
+            return if restoring {
+                Reply::Retire
+            } else {
+                Reply::Rejected(action)
+            };
         }
         if action == Action::Replay {
             Reply::Resume
@@ -250,7 +157,8 @@ impl Receipts {
         resume: bool,
         observed: &Observed,
     ) -> Option<Action> {
-        let id = self.begin(action);
+        debug_assert!(self.ready());
+        let id = self.next_id();
         let queued = match action {
             Action::Toggle if resume => client.command_with_reply(id, &["set", "pause", "no"]),
             Action::Toggle => client.command_with_reply(id, &["cycle", "pause"]),
@@ -265,18 +173,21 @@ impl Receipts {
             }
             Action::CycleAudio => {
                 let Some(target) = observed.next_audio() else {
-                    return self.pending.take();
+                    return Some(action);
                 };
-                self.switching = Some(Switch::new(target, Instant::now()));
-                client.command_with_reply(id, &["set", "aid", &target.to_string()])
+                let now = Instant::now();
+                self.switching = Some(Switch::new(target, now));
+                return self.poll_switch(observed, now, |serial, request| {
+                    request.send(client, serial).is_ok()
+                });
             }
         };
         if queued.is_err() {
-            self.switching = None;
-            self.pending.take()
-        } else {
-            None
+            return Some(action);
         }
+        self.last = id;
+        self.pending = Some(action);
+        None
     }
 }
 
@@ -284,179 +195,262 @@ impl Receipts {
 mod tests {
     use super::*;
 
+    fn started(receipts: &mut Receipts, action: Action) -> u64 {
+        assert!(receipts.ready());
+        receipts.last = receipts.next_id();
+        receipts.pending = Some(action);
+        receipts.last
+    }
+
     fn change_at(now: Instant) -> (Receipts, Observed) {
-        let mut receipts = Receipts::default();
-        receipts.begin(Action::CycleAudio);
-        receipts.switching = Some(Switch::new(17, now));
+        let mut receipts = Receipts {
+            switching: Some(Switch::new(17, now)),
+            ..Receipts::default()
+        };
         let mut current = Observed::default();
         current.property("track-list", Value::AudioTracks(vec![3, 17]));
         current.property("aid", Value::Str("3".to_owned()));
         assert_eq!(current.next_audio(), Some(17));
         current.property("current-ao", Value::Str("null".to_owned()));
         current.property("audio-params/samplerate", Value::Int(16000));
+        request(&mut receipts, &current, now, Request::Select(17));
         (receipts, current)
+    }
+
+    const RATE: &str = "audio-params/samplerate";
+    const PTS: &str = "audio-pts";
+
+    fn request(r: &mut Receipts, c: &Observed, now: Instant, expected: Request) -> u64 {
+        let mut requested = None;
+        assert_eq!(
+            r.poll_switch(c, now, |serial, op| {
+                assert_eq!(op, expected);
+                requested = Some(serial);
+                true
+            }),
+            None
+        );
+        requested.expect("missing audio route query")
+    }
+    fn wait(r: &mut Receipts, c: &Observed, now: Instant) {
+        assert_eq!(
+            r.poll_switch(c, now, |_, _| panic!("query too early")),
+            None
+        );
+        assert!(!r.ready());
+    }
+
+    fn answer(id: u64, name: &str, value: Value) -> Event {
+        Event::GetPropertyReply {
+            id,
+            error: if value == Value::None {
+                iris_mpv::PROPERTY_UNAVAILABLE
+            } else {
+                0
+            },
+            name: name.into(),
+            value,
+        }
+    }
+
+    #[test]
+    fn switching_reads_the_route_even_when_no_new_sample_rate_notification_arrives() {
+        let now = Instant::now();
+        let (mut r, mut c) = change_at(now);
+        c.property("aid", Value::Str("17".into()));
+        c.property(RATE, Value::None);
+        c.loaded = true;
+        c.no_video = true;
+        assert!(!c.ready());
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        assert_eq!(r.reply(r.last, 0), Reply::Done);
+        let stale = request(&mut r, &c, now, Request::SampleRate);
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        r.audio_event(&answer(stale, RATE, Value::Int(16000)), &mut c, now);
+        assert!(!c.ready());
+        wait(&mut r, &c, now);
+        let later = now + Duration::from_millis(20);
+        let invalid = request(&mut r, &c, later, Request::SampleRate);
+        r.audio_event(&answer(invalid, RATE, Value::Int(0)), &mut c, later);
+        wait(&mut r, &c, later);
+        assert!(!c.ready());
+        let later = later + Duration::from_millis(20);
+        let fresh = request(&mut r, &c, later, Request::SampleRate);
+        r.audio_event(&answer(stale, RATE, Value::Int(16000)), &mut c, later);
+        assert!(!c.ready());
+        r.audio_event(&answer(fresh, RATE, Value::Int(16000)), &mut c, later);
+        assert!(c.ready());
+        assert!(
+            !r.ready(),
+            "sample rate alone must not release the queued seek"
+        );
+        request(&mut r, &c, later, Request::Clock);
     }
 
     #[test]
     fn reconfiguration_must_match_the_track_clock_and_current_request() {
         let now = Instant::now();
-        let (mut receipts, mut current) = change_at(now);
-        let wait = |r: &mut Receipts, c: &Observed| {
-            assert!(
-                r.poll_switch(c, now, |_, _, _| panic!("query too early"))
-                    .is_none()
-            );
-            assert!(!r.ready());
+        let (mut r, mut c) = change_at(now);
+        wait(&mut r, &c, now);
+        let accepted = r.last;
+        assert_eq!(r.reply(accepted, 0), Reply::Done);
+        wait(&mut r, &c, now);
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        wait(&mut r, &c, now);
+        c.property("aid", Value::Str("17".into()));
+        assert_eq!(c.next_audio(), Some(3));
+        c.property("seeking", Value::Flag(true));
+        wait(&mut r, &c, now);
+        c.property("seeking", Value::Flag(false));
+        c.property("current-ao", Value::None);
+        wait(&mut r, &c, now);
+        c.property("current-ao", Value::Str("null".into()));
+        let check = |r: &mut Receipts, c: &mut Observed, t| {
+            let id = request(r, c, t, Request::SampleRate);
+            r.audio_event(&answer(id, RATE, Value::Int(16000)), c, t);
+            request(r, c, t, Request::Clock)
         };
-        wait(&mut receipts, &current);
-        let accepted = receipts.last;
-        assert_eq!(receipts.reply(accepted, 0), Reply::Done);
-        wait(&mut receipts, &current);
-        receipts.audio_event(&Event::AudioReconfig, &current, now);
-        wait(&mut receipts, &current);
-        current.property("aid", Value::Str("17".to_owned()));
-        assert_eq!(current.next_audio(), Some(3));
-        current.property("seeking", Value::Flag(true));
-        wait(&mut receipts, &current);
-        current.property("seeking", Value::Flag(false));
-        current.property("current-ao", Value::None);
-        wait(&mut receipts, &current);
-        current.property("current-ao", Value::Str("null".to_owned()));
-        current.property("audio-params/samplerate", Value::None);
-        wait(&mut receipts, &current);
-        current.property("audio-params/samplerate", Value::Int(16000));
-        let query = |r: &mut Receipts, t| {
-            assert_eq!(
-                r.poll_switch(&current, t, |_, prop, _| prop == "audio-pts"),
-                None
-            );
-            r.last
-        };
-        let first = query(&mut receipts, now);
-        assert_ne!(first, accepted);
-        let clock = |id| Event::GetPropertyReply {
-            id,
-            error: 0,
-            name: "audio-pts".into(),
-            value: Value::Double(3.),
-        };
-        receipts.audio_event(&clock(accepted), &current, now);
-        wait(&mut receipts, &current);
-        receipts.audio_event(&Event::AudioReconfig, &current, now);
-        receipts.audio_event(&clock(first), &current, now);
+        let first = check(&mut r, &mut c, now);
+        let clock = |id| answer(id, PTS, Value::Double(3.));
+        r.audio_event(&clock(accepted), &mut c, now);
+        wait(&mut r, &c, now);
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        r.audio_event(&clock(first), &mut c, now);
         let later = now + Duration::from_millis(20);
-        let second = query(&mut receipts, later);
+        let second = check(&mut r, &mut c, later);
         assert_ne!(first, second);
-        receipts.audio_event(&clock(first), &current, later);
-        assert!(!receipts.ready());
-        receipts.audio_event(&clock(second), &current, later);
-        // The same batch can still invalidate this answer.
-        assert!(!receipts.ready());
-        receipts.audio_event(&Event::AudioReconfig, &current, later);
-        let third = query(&mut receipts, later);
-        assert_ne!(third, second);
-        receipts.audio_event(&clock(third), &current, later);
-        assert_eq!(
-            receipts.poll_switch(&current, later, |_, _, _| panic!()),
-            None
-        );
-        assert!(receipts.ready());
+        r.audio_event(&clock(first), &mut c, later);
+        assert!(!r.ready());
+        r.audio_event(&clock(second), &mut c, later);
+        // An event later in the same batch can invalidate this answer.
+        assert!(!r.ready());
+        r.audio_event(&Event::AudioReconfig, &mut c, later);
+        let third = check(&mut r, &mut c, later);
+        r.audio_event(&clock(third), &mut c, later);
+        assert_eq!(r.poll_switch(&c, later, |_, _| panic!()), None);
+        assert!(r.ready());
     }
 
     #[test]
     fn missing_paused_pts_requires_new_format_and_timeout_revokes_the_read() {
         let now = Instant::now();
-        let (mut receipts, mut current) = change_at(now);
-        current.property("aid", Value::Str("17".to_owned()));
-        receipts.audio_event(&Event::AudioReconfig, &current, now);
-        assert_eq!(receipts.reply(receipts.last, 0), Reply::Done);
-        assert_eq!(receipts.poll_switch(&current, now, |_, _, _| true), None);
-        let absent = Event::GetPropertyReply {
-            id: receipts.last,
-            error: iris_mpv::PROPERTY_UNAVAILABLE,
-            name: String::new(),
-            value: Value::None,
+        let (mut r, mut c) = change_at(now);
+        c.property("aid", Value::Str("17".into()));
+        r.audio_event(&Event::AudioReconfig, &mut c, now);
+        assert_eq!(r.reply(r.last, 0), Reply::Done);
+        let missing = |r: &mut Receipts, c: &mut Observed, t| {
+            let format = request(r, c, t, Request::SampleRate);
+            r.audio_event(&answer(format, RATE, Value::Int(16000)), c, t);
+            let id = request(r, c, t, Request::Clock);
+            r.audio_event(&answer(id, "", Value::None), c, t);
         };
-        receipts.audio_event(&absent, &current, now);
-        assert!(!receipts.ready());
-        let now = now + Duration::from_millis(20);
-        assert_eq!(
-            receipts.poll_switch(&current, now, |_, name, _| name == "audio-pts"),
-            None,
-            "a playing track needs a real clock"
-        );
-        current.property("pause", Value::Flag(true));
-        let unavailable = |id| Event::GetPropertyReply {
-            id,
-            error: iris_mpv::PROPERTY_UNAVAILABLE,
-            name: String::new(),
-            value: Value::None,
-        };
-        receipts.audio_event(&unavailable(receipts.last), &current, now);
-        assert_eq!(
-            receipts.poll_switch(&current, now, |_, name, _| name
-                == "audio-params/samplerate"),
-            None
-        );
-        let format = Event::GetPropertyReply {
-            id: receipts.last,
-            error: 0,
-            name: "audio-params/samplerate".into(),
-            value: Value::Int(16000),
-        };
-        receipts.audio_event(&format, &current, now);
-        current.property("pause", Value::Flag(false));
-        assert_eq!(
-            receipts.poll_switch(&current, now, |_, name, _| name == "audio-pts"),
-            None
-        );
-        assert!(
-            !receipts.ready(),
-            "the paused fallback expired before dispatch"
-        );
-        current.property("pause", Value::Flag(true));
-        receipts.audio_event(&unavailable(receipts.last), &current, now);
-        assert_eq!(
-            receipts.poll_switch(&current, now, |_, name, _| name
-                == "audio-params/samplerate"),
-            None
-        );
-        receipts.audio_event(
-            &Event::GetPropertyReply {
-                id: receipts.last,
-                error: 0,
-                name: "audio-params/samplerate".into(),
-                value: Value::Int(16000),
-            },
-            &current,
-            now,
-        );
-        assert_eq!(
-            receipts.poll_switch(&current, now, |_, _, _| panic!()),
-            None
-        );
-        assert!(receipts.ready());
+        missing(&mut r, &mut c, now);
+        wait(&mut r, &c, now);
+        let later = now + Duration::from_millis(20);
+        c.property("pause", Value::Flag(true));
+        missing(&mut r, &mut c, later);
+        c.property("pause", Value::Flag(false));
+        // Even a successful paused fallback expires if playback resumes before dispatch.
+        c.property("seeking", Value::Flag(true));
+        wait(&mut r, &c, later);
+        c.property("seeking", Value::Flag(false));
+        c.property("pause", Value::Flag(true));
+        missing(&mut r, &mut c, later);
+        assert_eq!(r.poll_switch(&c, later, |_, _| panic!()), None);
+        assert!(r.ready());
 
-        let (mut receipts, _) = change_at(now);
-        let stale = receipts.last;
+        let (mut r, _) = change_at(now);
+        let stale = r.last;
         assert_eq!(
-            receipts.poll_switch(&current, now + Duration::from_secs(4), |_, _, _| panic!()),
+            r.poll_switch(&c, now + Duration::from_secs(4), |_, _| panic!()),
             Some(Action::CycleAudio)
         );
-        assert!(receipts.ready());
-        let active = receipts.begin(Action::Toggle);
-        assert_eq!(receipts.reply(stale, 0), Reply::Stale);
-        assert_eq!(receipts.reply(active, 0), Reply::Done);
+        assert!(r.ready());
+        let active = started(&mut r, Action::Toggle);
+        assert_eq!(r.reply(stale, 0), Reply::Stale);
+        assert_eq!(r.reply(active, 0), Reply::Done);
+        assert!(r.ready());
+    }
+
+    #[test]
+    fn paused_video_resyncs_once_and_waits_for_restore_before_seeking() {
+        let now = Instant::now();
+        let (mut receipts, mut current) = change_at(now);
+        current.property("aid", Value::Str("17".into()));
+        current.property("pause", Value::Flag(true));
+        current.has_frame = true;
+        receipts.audio_event(&Event::AudioReconfig, &mut current, now);
+        assert_eq!(receipts.reply(receipts.last, 0), Reply::Done);
+        let rate = request(&mut receipts, &current, now, Request::SampleRate);
+        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
+        let enable = request(&mut receipts, &current, now, Request::EnablePreroll);
+        wait(&mut receipts, &current, now);
+        assert_eq!(receipts.reply(enable, 0), Reply::Done);
+        let seek = request(&mut receipts, &current, now, Request::Resync);
+        // A restart may precede its receipt. Neither one alone releases commands.
+        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
+        wait(&mut receipts, &current, now);
+        assert_eq!(receipts.reply(seek, 0), Reply::Done);
+        let restore = request(&mut receipts, &current, now, Request::Restore);
+        assert_eq!(receipts.reply(seek, 0), Reply::Stale);
+        wait(&mut receipts, &current, now);
+        receipts.audio_event(
+            &Event::CommandReply {
+                id: restore,
+                error: 0,
+            },
+            &mut current,
+            now,
+        );
+        assert_eq!(receipts.reply(restore, 0), Reply::Done);
+        assert!(!receipts.restoring());
+        let rate = request(&mut receipts, &current, now, Request::SampleRate);
+        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
+        wait(&mut receipts, &current, now);
+        let later = now + Duration::from_millis(20);
+        request(&mut receipts, &current, later, Request::SampleRate);
+    }
+
+    #[test]
+    fn in_flight_seek_precedes_selection_and_failed_restore_retires_the_client() {
+        let now = Instant::now();
+        let mut receipts = Receipts {
+            switching: Some(Switch::new(17, now)),
+            ..Receipts::default()
+        };
+        let mut current = Observed {
+            seeking: true,
+            has_frame: true,
+            audio_output: true,
+            ..Observed::default()
+        };
+        wait(&mut receipts, &current, now);
+        current.seeking = false;
+        let select = request(&mut receipts, &current, now, Request::Select(17));
+        assert_eq!(receipts.reply(select, 0), Reply::Done);
+        current.property("pause", Value::Flag(true));
+        current.property("aid", Value::Str("17".into()));
+        receipts.audio_event(&Event::AudioReconfig, &mut current, now);
+        let rate = request(&mut receipts, &current, now, Request::SampleRate);
+        receipts.audio_event(&answer(rate, "", Value::None), &mut current, now);
+        let enable = request(&mut receipts, &current, now, Request::EnablePreroll);
+        assert_eq!(receipts.reply(enable, 0), Reply::Done);
+        let seek = request(&mut receipts, &current, now, Request::Resync);
+        assert_eq!(receipts.reply(seek, 0), Reply::Done);
+        wait(&mut receipts, &current, now);
+        receipts.audio_event(&Event::PlaybackRestart, &mut current, now);
+        let restore = request(&mut receipts, &current, now, Request::Restore);
+        assert_eq!(receipts.reply(restore, -1), Reply::Retire);
     }
 
     #[test]
     fn delayed_or_failed_controls_cannot_end_the_player() {
         let mut receipts = Receipts::default();
-        let first = receipts.begin(Action::Toggle);
+        let first = started(&mut receipts, Action::Toggle);
         assert_eq!(receipts.reply(first + 1, -1), Reply::Stale);
         assert!(!receipts.ready());
         assert_eq!(receipts.reply(first, -1), Reply::Rejected(Action::Toggle));
-        let replay = receipts.begin(Action::Replay);
+        let replay = started(&mut receipts, Action::Replay);
         assert_eq!(receipts.reply(first, -1), Reply::Stale);
         assert_eq!(receipts.reply(replay, 0), Reply::Resume);
         assert!(receipts.ready());

@@ -158,6 +158,10 @@ class Commands(unittest.TestCase):
                       "a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed")
         control = ["worker::tests::playing_switches_reach_the_expected_decoded_audio",
                    "worker::tests::audio_only_requires_decoded_samples_and_an_output",
+                   "worker::tests::decoded_peak_requires_a_fresh_marker_and_a_completed_seek",
+                   "worker::transport::tests::switching_reads_the_route_even_when_no_new_sample_rate_notification_arrives",
+                   "worker::transport::tests::paused_video_resyncs_once_and_waits_for_restore_before_seeking",
+                   "worker::transport::tests::in_flight_seek_precedes_selection_and_failed_restore_retires_the_client",
                    "worker::transport::tests::reconfiguration_must_match_the_track_clock_and_current_request",
                    "worker::transport::tests::missing_paused_pts_requires_new_format_and_timeout_revokes_the_read"]
         timeline = libtest("timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock", *control)
@@ -171,6 +175,8 @@ class Commands(unittest.TestCase):
         for outputs, expected in [
             ([core, app, timeline, media, startup], 0), ([libtest()], 1),
             ([core, app, libtest(*control)], 1),
+            *[([core, app, libtest("timeline::track_switch_fences_immediate_seeks_and_eof_keeps_the_clock",
+                                   *(name for name in control if name != missing))], 1) for missing in control],
             ([core, libtest("closing_revokes_in_flight_work_before_backend_release")], 1),
             ([core, app, libtest("unrelated")], 1),
             ([core, app, timeline, libtest("unrelated")], 1),

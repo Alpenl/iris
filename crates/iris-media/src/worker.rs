@@ -92,7 +92,7 @@ struct Observed {
     audio_samples: bool,
     seeking: bool,
     #[cfg(test)]
-    peak: Option<f64>,
+    probe: tests::Signals,
 }
 
 impl Observed {
@@ -145,8 +145,6 @@ impl Observed {
 
     fn property(&mut self, name: &str, value: Value) {
         match (name, value) {
-            #[cfg(test)]
-            (tests::PEAK, Value::Str(peak)) => self.peak = peak.parse().ok(),
             ("pause", Value::Flag(v)) => self.state.paused = v,
             ("eof-reached", Value::Flag(v)) => self.state.ended = v,
             ("volume", Value::Double(v)) if v.is_finite() => {
@@ -206,6 +204,8 @@ impl Observed {
     }
 
     fn event(&mut self, event: Event) -> Result<(), Error> {
+        #[cfg(test)]
+        self.probe.observe(&event);
         match event {
             Event::PropertyChange { name, value, .. } => self.property(&name, value),
             Event::FileLoaded => self.loaded = true,
@@ -270,11 +270,13 @@ fn pump(
             if shared.stop.is_cancelled() {
                 return Ok(());
             }
-            rejected = receipts.observe(&client, &current, &event).or(rejected);
+            rejected = receipts
+                .observe(&client, &mut current, &event)?
+                .or(rejected);
             current.event(event)?;
         }
         if rejected.is_none() {
-            rejected = receipts.dispatch(&client, &current, &commands);
+            rejected = receipts.dispatch(&client, &current, &commands)?;
         }
         let visible = shared.visible.load(Ordering::Relaxed);
         let size = current.size(limit);
@@ -317,7 +319,78 @@ fn pump(
 mod tests {
     use super::*;
 
-    pub(super) const PEAK: &str = "af-metadata/marker/by-key/lavfi.astats.Overall.Max_level";
+    // Read the entire filter map. Some system libmpv builds cannot look
+    // up individual fields before filter initialization.
+    const FILTER: &str = "af-metadata/marker";
+
+    #[derive(Default)]
+    pub(super) struct Signals {
+        peak: Option<f64>,
+        seeking: bool,
+        completed: usize,
+    }
+
+    impl Signals {
+        pub(super) fn observe(&mut self, event: &Event) {
+            match event {
+                Event::Seek => {
+                    self.seeking = true;
+                    self.peak = None;
+                }
+                Event::PlaybackRestart if self.seeking => {
+                    self.completed += 1;
+                    self.seeking = false;
+                }
+                Event::PropertyChange { name, value, .. } if name == FILTER => {
+                    self.peak = decoded_peak(value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn decoded_peak(value: &Value) -> Option<f64> {
+        let Value::Str(json) = value else { return None };
+        let tags: serde_json::Value = serde_json::from_str(json).ok()?;
+        tags["lavfi.astats.Overall.Max_level"]
+            .as_str()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+
+    #[test]
+    fn decoded_peak_requires_a_fresh_marker_and_a_completed_seek() {
+        let mut probe = Signals::default();
+        let set = |value| Event::PropertyChange {
+            id: 60,
+            name: FILTER.into(),
+            value,
+        };
+        let valid = set(Value::Str(
+            r#"{"lavfi.astats.Overall.Max_level":"2001.000000"}"#.into(),
+        ));
+        for invalid in [
+            Value::None,
+            Value::Str("{}".into()),
+            Value::Str("999".into()),
+            Value::Str(r#"{"lavfi.astats.1.Max_level":"1001"}"#.into()),
+            Value::Str(r#"{"lavfi.astats.Overall.Max_level":"NaN"}"#.into()),
+        ] {
+            probe.observe(&valid);
+            assert_eq!(probe.peak, Some(2001.));
+            probe.observe(&set(invalid));
+            assert_eq!(probe.peak, None);
+        }
+        probe.observe(&Event::PlaybackRestart);
+        probe.observe(&valid);
+        probe.observe(&Event::Seek);
+        assert_eq!(probe.peak, None);
+        assert_eq!(probe.completed, 0);
+        probe.observe(&Event::PlaybackRestart);
+        probe.observe(&Event::PlaybackRestart);
+        assert_eq!(probe.completed, 1);
+    }
 
     #[test]
     fn playing_switches_reach_the_expected_decoded_audio() {
@@ -341,7 +414,7 @@ mod tests {
                 "@marker:lavfi=[aformat=sample_fmts=s16,astats=metadata=1:reset=0]",
             ])
             .unwrap();
-        client.observe_property(60, PEAK, Format::Str).unwrap();
+        client.observe_property(60, FILTER, Format::Str).unwrap();
         let mut progress = 0;
         let deadline = Instant::now() + Duration::from_secs(8);
         let inspect = |current: &Observed| {
@@ -349,17 +422,19 @@ mod tests {
             let state = update.state;
             assert_eq!(update.rejected, None);
             assert!(session.observe(id, state));
-            let peak = current.peak.unwrap_or_default();
+            let peak = current.probe.peak.unwrap_or_default();
             assert!(
                 Instant::now() < deadline && !state.ended,
                 "step={progress} peak={peak} {state:?}"
             );
             let (track, start, end, target) = [
-                (1, 100, 1200, 1400),
-                (2, 1400, 2000, 4300),
-                (1, 4300, 5500, 0),
+                (1, 100, 1200, 4300),
+                (2, 4300, 5500, 1400),
+                (1, 1400, 2000, 0),
             ][progress];
-            if state.paused
+            // Natural playback through the time range is not a seek.
+            if current.probe.completed != progress
+                || state.paused
                 || state.audio.is_none_or(|t| t.ordinal != track)
                 || !(start..end).contains(&state.position.as_millis())
             {
@@ -373,7 +448,7 @@ mod tests {
                 return;
             }
             eprintln!(
-                "playing audio track={track} time={}ms decoded peak={peak}",
+                "playing audio track={track} seeks={progress} time={}ms decoded peak={peak}",
                 state.position.as_millis()
             );
             progress += 1;
