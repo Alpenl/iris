@@ -64,7 +64,7 @@ class ProjectSuiteTests(unittest.TestCase):
             "test_package.py", "test_iris_plugin_cli.py", "test_plugin_ui_harness.py",
             "test_iris_governance.py", "test_iris_evidence.py", "test_user_docs.py",
             "test_next_workspace.py", "test_legacy_snapshot.py", "test_component_probe.py",
-            "test_video_probe.py", "test_fetch_media_sdk.py",
+            "test_video_probe.py", "test_webdav_probe.py", "test_fetch_media_sdk.py",
         )
         empty = self.project()
         self.assertNotEqual(empty.returncode, 0)

@@ -37,6 +37,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_legacy_snapshot.py",
     "scripts/test_component_probe.py",
     "scripts/test_video_probe.py",
+    "scripts/test_webdav_probe.py",
     "scripts/test_fetch_media_sdk.py",
 }
 
