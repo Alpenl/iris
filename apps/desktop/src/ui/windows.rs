@@ -91,6 +91,106 @@ impl Desktop {
     }
 }
 
+enum Slot<T> {
+    Empty,
+    Active(T),
+    Done(Result<(), &'static str>),
+}
+
+impl<T> Slot<T> {
+    fn install(slot: &Mutex<Self>, value: T) -> Result<(), &'static str> {
+        let mut guard = slot.lock().map_err(|_| "session installation failed")?;
+        *guard = Self::Active(value);
+        Ok(())
+    }
+
+    fn finish(
+        slot: &Mutex<Self>,
+        poisoned: &'static str,
+        close: impl FnOnce(T) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut guard = slot.lock().map_err(|_| poisoned)?;
+        match std::mem::replace(&mut *guard, Self::Done(Err(poisoned))) {
+            Self::Empty => {
+                *guard = Self::Empty;
+                Ok(())
+            }
+            Self::Done(result) => {
+                *guard = Self::Done(result);
+                result
+            }
+            Self::Active(value) => {
+                let result = close(value);
+                *guard = Self::Done(result);
+                result
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuitPhase {
+    NotStarted,
+    Windows,
+    Background,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuitProgress {
+    phase: QuitPhase,
+    prior: Result<(), &'static str>,
+    windows: Result<(), &'static str>,
+    #[cfg(feature = "devtools")]
+    announced: bool,
+}
+
+impl Default for QuitProgress {
+    fn default() -> Self {
+        Self {
+            phase: QuitPhase::NotStarted,
+            prior: Ok(()),
+            windows: Ok(()),
+            #[cfg(feature = "devtools")]
+            announced: false,
+        }
+    }
+}
+
+fn complete_shutdown(
+    outcome: &Cell<Result<(), &'static str>>,
+    progress: &Cell<QuitProgress>,
+    finish_plugin: impl FnOnce() -> Result<(), &'static str>,
+    finish_session: impl FnOnce() -> Result<(), &'static str>,
+    #[cfg(feature = "devtools")] announce: impl FnOnce(),
+) -> Result<(), &'static str> {
+    // Always drain plugin and session resources, even when on_app_quit never
+    // ran, failed in an earlier phase, or hit GPUI's native quit deadline.
+    let plugin = finish_plugin();
+    let session = finish_session();
+    let mut state = progress.get();
+    match state.phase {
+        QuitPhase::NotStarted | QuitPhase::Windows | QuitPhase::Finished => {
+            outcome.get().and(plugin).and(session)
+        }
+        QuitPhase::Background => {
+            // Foreground window teardown already completed; GPUI's quit
+            // timeout only interrupted waiting for background cleanup.
+            let closed = state.windows.and(plugin).and(session);
+            let final_result = closed.and(state.prior);
+            outcome.set(final_result);
+            #[cfg(feature = "devtools")]
+            if closed.is_ok() && state.prior.is_ok() && !state.announced {
+                announce();
+                state.announced = true;
+            }
+            state.phase = QuitPhase::Finished;
+            progress.set(state);
+            final_result
+        }
+    }
+}
+
 pub fn launch(
     scope: startup::Scope,
     batch: LocalBatch,
@@ -98,6 +198,8 @@ pub fn launch(
 ) -> Result<(), &'static str> {
     let outcome = Rc::new(Cell::new(Err("could not create a window")));
     let launched = Rc::clone(&outcome);
+    let progress = Rc::new(Cell::new(QuitProgress::default()));
+    let quit_progress = Rc::clone(&progress);
     let Some(launch) = recovery::Launch::prepare(scope, &batch)? else {
         return Ok(());
     };
@@ -110,18 +212,25 @@ pub fn launch(
             return Err(error);
         }
     };
-    // Native shutdown can time out its quit callback. The application loop
-    // also owns a final attempt, serialized with the background shutdown.
-    let owner = Arc::new(Mutex::new(None::<session::Session>));
-    let install = Arc::clone(&owner);
-    let finish = move || -> Result<(), &'static str> {
-        let mut owner = owner.lock().map_err(|_| "session cleanup failed")?;
-        if let Some(session) = owner.take() {
-            session.finish()?;
-        }
-        Ok(())
+    // Native shutdown can drop its quit future at GPUI's quit deadline.
+    // Share one serialized slot per background resource so post-loop cleanup
+    // can finish or observe the exact in-flight result without double-running.
+    let plugin_slot = Arc::new(Mutex::new(Slot::<iris_plugin_host::runner::Runner>::Empty));
+    let install_plugin = Arc::clone(&plugin_slot);
+    let finish_plugin = move || -> Result<(), &'static str> {
+        Slot::finish(&plugin_slot, "plugin shutdown failed", |runner| {
+            runner.shutdown().map_err(|_| "plugin shutdown failed")
+        })
     };
-    let fallback = finish.clone();
+    let post_plugin = finish_plugin.clone();
+    let session_slot = Arc::new(Mutex::new(Slot::<session::Session>::Empty));
+    let install_session = Arc::clone(&session_slot);
+    let finish_session = move || -> Result<(), &'static str> {
+        Slot::finish(&session_slot, "profile shutdown failed", |session| {
+            session.finish()
+        })
+    };
+    let post_session = finish_session.clone();
     // Associations can arrive before the first GPUI window exists. Coalesce
     // the wakeup without dropping paths or sharing a window's playback state.
     let waiting = Rc::new(RefCell::new(Vec::new()));
@@ -181,13 +290,11 @@ pub fn launch(
             };
             let startup = session.startup.take();
             let forwarded = session.forwarded.take();
-            let Ok(mut owner) = install.lock() else {
-                launched.set(Err("session installation failed"));
+            if let Err(error) = Slot::install(&install_session, session) {
+                launched.set(Err(error));
                 cx.quit();
                 return;
-            };
-            *owner = Some(session);
-            drop(owner);
+            }
             cx.set_global(source_root);
             cx.set_global(layout.unwrap_or_default());
             super::feed::MediaTargets::install(mode, cx);
@@ -235,27 +342,60 @@ pub fn launch(
                 let executor = cx.background_executor().clone();
                 let runner =
                     plugins.map(|center| center.update(cx, |center, _| center.take_runner()));
-                let stopped = runner.map(|runner| executor.spawn(async move { runner.shutdown() }));
-                let finish = finish.clone();
+                let stopped = runner.map(|runner| {
+                    let installed = Slot::install(&install_plugin, runner)
+                        .map_err(|_| "plugin shutdown failed");
+                    let finish_plugin = finish_plugin.clone();
+                    executor.spawn(async move {
+                        installed?;
+                        finish_plugin()
+                    })
+                });
+                let finish_session = finish_session.clone();
                 let cleanup = Rc::clone(&cleanup);
-                let prior = cleanup.replace(Err("session cleanup failed"));
+                let quit_progress = Rc::clone(&quit_progress);
+                // GPUI may drop this future at its native quit deadline. Leave
+                // the outstanding phase visible and preserve any earlier failure.
+                let prior = cleanup.replace(Err("window shutdown interrupted"));
+                quit_progress.set(QuitProgress {
+                    phase: QuitPhase::Windows,
+                    prior,
+                    windows: Err("window shutdown interrupted"),
+                    #[cfg(feature = "devtools")]
+                    announced: false,
+                });
                 async move {
                     let released = join_all(tasks).await.into_iter().all(|r| r.is_ok());
                     // Final checkpoints retain their authorization until the
                     // last window's progress and playback tasks have finished.
                     drop(history);
-                    let plugins_stopped = match stopped {
-                        Some(task) => task.await.is_ok(),
-                        None => true,
+                    let windows = if failed || !released {
+                        Err("window shutdown failed")
+                    } else {
+                        Ok(())
                     };
-                    let cleaned = executor.spawn(async move { finish() }).await.is_ok();
-                    if !failed && released && plugins_stopped && cleaned {
-                        cleanup.set(prior);
-                        #[cfg(feature = "devtools")]
-                        if probe.is_some() {
-                            println!("iris-probe: shutdown finished");
-                        }
+                    let mut state = quit_progress.get();
+                    state.phase = QuitPhase::Background;
+                    state.windows = windows;
+                    quit_progress.set(state);
+                    let mut status = windows;
+                    if let Some(task) = stopped {
+                        cleanup.set(status.and(Err("plugin shutdown interrupted")));
+                        status = status.and(task.await);
                     }
+                    cleanup.set(status.and(Err("profile shutdown interrupted")));
+                    // Always drain the profile, even when a previous join failed.
+                    let cleaned = executor.spawn(async move { finish_session() }).await;
+                    let closed = status.and(cleaned);
+                    cleanup.set(closed.and(prior));
+                    let mut done = quit_progress.get();
+                    done.phase = QuitPhase::Finished;
+                    #[cfg(feature = "devtools")]
+                    if closed.is_ok() && prior.is_ok() && probe.is_some() && !done.announced {
+                        println!("iris-probe: shutdown finished");
+                        done.announced = true;
+                    }
+                    quit_progress.set(done);
                 }
             })
             .detach();
@@ -313,8 +453,18 @@ pub fn launch(
         move |cx: &mut App| launch.open(cx, opening, connect)
     };
     application.with_quit_mode(QuitMode::Explicit).run(run);
-    let closed = fallback();
-    outcome.get().and(closed)
+    complete_shutdown(
+        &outcome,
+        &progress,
+        post_plugin,
+        post_session,
+        #[cfg(feature = "devtools")]
+        || {
+            if probe.is_some() {
+                println!("iris-probe: shutdown finished");
+            }
+        },
+    )
 }
 
 impl Windows {
@@ -548,5 +698,218 @@ impl Desktop {
                 let _ = other.update(cx, Self::request_close);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_complete(
+        outcome: &Cell<Result<(), &'static str>>,
+        progress: &Cell<QuitProgress>,
+        plugin: impl FnOnce() -> Result<(), &'static str>,
+        session: impl FnOnce() -> Result<(), &'static str>,
+    ) -> (Result<(), &'static str>, usize) {
+        #[cfg(feature = "devtools")]
+        let announced = Cell::new(0usize);
+        let result = complete_shutdown(
+            outcome,
+            progress,
+            plugin,
+            session,
+            #[cfg(feature = "devtools")]
+            || announced.set(announced.get() + 1),
+        );
+        #[cfg(feature = "devtools")]
+        let count = announced.get();
+        #[cfg(not(feature = "devtools"))]
+        let count = 0;
+        (result, count)
+    }
+
+    #[test]
+    fn slot_finish_runs_once_and_replays_exact_result() {
+        let empty = Mutex::new(Slot::<u8>::Empty);
+        assert_eq!(Slot::finish(&empty, "poisoned", |_| Err("unused")), Ok(()));
+
+        let ok = Mutex::new(Slot::Empty);
+        Slot::install(&ok, 7u8).unwrap();
+        let mut calls = 0;
+        assert_eq!(
+            Slot::finish(&ok, "poisoned", |v| {
+                calls += 1;
+                assert_eq!(v, 7);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            Slot::finish(&ok, "poisoned", |_| {
+                calls += 1;
+                Err("second call")
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, 1);
+
+        let failed = Mutex::new(Slot::Empty);
+        Slot::install(&failed, 9u8).unwrap();
+        assert_eq!(
+            Slot::finish(&failed, "poisoned", |_| Err(
+                "temporary profile cleanup failed"
+            )),
+            Err("temporary profile cleanup failed")
+        );
+        assert_eq!(
+            Slot::finish(&failed, "poisoned", |_| Ok(())),
+            Err("temporary profile cleanup failed")
+        );
+    }
+
+    #[test]
+    fn background_interruption_completes_after_loop_exit_and_preserves_concrete_errors() {
+        // GPUI dropped on_app_quit while waiting for profile/plugin teardown,
+        // even though foreground window shutdown had already succeeded.
+        let outcome = Cell::new(Err("profile shutdown interrupted"));
+        let progress = Cell::new(QuitProgress {
+            phase: QuitPhase::Background,
+            prior: Ok(()),
+            windows: Ok(()),
+            #[cfg(feature = "devtools")]
+            announced: false,
+        });
+        let plugin = Mutex::new(Slot::Active(()));
+        let session = Mutex::new(Slot::Active(()));
+        let (result, announced) = run_complete(
+            &outcome,
+            &progress,
+            || Slot::finish(&plugin, "plugin shutdown failed", |_| Ok(())),
+            || Slot::finish(&session, "profile shutdown failed", |_| Ok(())),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(outcome.get(), Ok(()));
+        assert_eq!(progress.get().phase, QuitPhase::Finished);
+        #[cfg(feature = "devtools")]
+        assert_eq!(announced, 1);
+        #[cfg(not(feature = "devtools"))]
+        assert_eq!(announced, 0);
+
+        // If the background session finish actually failed after the timeout,
+        // its concrete error is observed via the shared slot instead of Ok(()).
+        let outcome = Cell::new(Err("profile shutdown interrupted"));
+        let progress = Cell::new(QuitProgress {
+            phase: QuitPhase::Background,
+            prior: Ok(()),
+            windows: Ok(()),
+            #[cfg(feature = "devtools")]
+            announced: false,
+        });
+        let session = Mutex::new(Slot::Active(()));
+        let _ = Slot::finish(&session, "profile shutdown failed", |_| {
+            Err("temporary profile cleanup failed")
+        });
+        let (result, announced) = run_complete(
+            &outcome,
+            &progress,
+            || Ok(()),
+            || Slot::finish(&session, "profile shutdown failed", |_| Ok(())),
+        );
+        assert_eq!(result, Err("temporary profile cleanup failed"));
+        assert_eq!(outcome.get(), Err("temporary profile cleanup failed"));
+        assert_eq!(announced, 0);
+
+        // A plugin failure still drains the session and preserves the plugin error.
+        let outcome = Cell::new(Err("plugin shutdown interrupted"));
+        let progress = Cell::new(QuitProgress {
+            phase: QuitPhase::Background,
+            prior: Ok(()),
+            windows: Ok(()),
+            #[cfg(feature = "devtools")]
+            announced: false,
+        });
+        let mut session_drained = false;
+        let (result, announced) = run_complete(
+            &outcome,
+            &progress,
+            || Err("plugin shutdown failed"),
+            || {
+                session_drained = true;
+                Ok(())
+            },
+        );
+        assert!(session_drained);
+        assert_eq!(result, Err("plugin shutdown failed"));
+        assert_eq!(announced, 0);
+    }
+
+    #[test]
+    fn window_interruption_and_prior_launch_errors_stay_fatal_while_draining() {
+        let outcome = Cell::new(Err("window shutdown interrupted"));
+        let progress = Cell::new(QuitProgress {
+            phase: QuitPhase::Windows,
+            prior: Ok(()),
+            windows: Err("window shutdown interrupted"),
+            #[cfg(feature = "devtools")]
+            announced: false,
+        });
+        let mut drained = (false, false);
+        let (result, announced) = run_complete(
+            &outcome,
+            &progress,
+            || {
+                drained.0 = true;
+                Ok(())
+            },
+            || {
+                drained.1 = true;
+                Ok(())
+            },
+        );
+        assert_eq!(drained, (true, true));
+        assert_eq!(result, Err("window shutdown interrupted"));
+        assert_eq!(announced, 0);
+
+        // Prior launch failure is preserved even when post-loop background cleanup succeeds.
+        let outcome = Cell::new(Err("profile shutdown interrupted"));
+        let progress = Cell::new(QuitProgress {
+            phase: QuitPhase::Background,
+            prior: Err("could not create a window"),
+            windows: Ok(()),
+            #[cfg(feature = "devtools")]
+            announced: false,
+        });
+        let (result, announced) = run_complete(&outcome, &progress, || Ok(()), || Ok(()));
+        assert_eq!(result, Err("could not create a window"));
+        assert_eq!(announced, 0);
+
+        // If on_app_quit already finished and announced, post-loop never double-announces.
+        let outcome = Cell::new(Ok(()));
+        let progress = Cell::new(QuitProgress {
+            phase: QuitPhase::Finished,
+            prior: Ok(()),
+            windows: Ok(()),
+            #[cfg(feature = "devtools")]
+            announced: true,
+        });
+        let (result, announced) = run_complete(&outcome, &progress, || Ok(()), || Ok(()));
+        assert_eq!(result, Ok(()));
+        assert_eq!(announced, 0);
+
+        // If on_app_quit never ran, session is still drained and prior failure is kept.
+        let outcome = Cell::new(Err("session installation failed"));
+        let progress = Cell::new(QuitProgress::default());
+        let mut session_drained = false;
+        let (result, _) = run_complete(
+            &outcome,
+            &progress,
+            || Ok(()),
+            || {
+                session_drained = true;
+                Ok(())
+            },
+        );
+        assert!(session_drained);
+        assert_eq!(result, Err("session installation failed"));
     }
 }

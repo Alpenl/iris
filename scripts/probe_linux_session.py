@@ -209,10 +209,10 @@ class PrivateDisplay:
 
 
 @contextmanager
-def child(command, root, env, *, announce=False):
+def child(command, root, env, *, announce=False, stderr=subprocess.DEVNULL):
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE if announce else subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            stderr=stderr)
     try:
         yield proc
     finally:

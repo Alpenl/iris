@@ -162,6 +162,13 @@ def accessibility_address(address):
         return session.call(service, path, service, "GetAddress", "s")
 
 
+class ShutdownFailure(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        kind = f"signal {-code}" if code < 0 else f"exit {code}"
+        super().__init__(f"player failed during shutdown ({kind})")
+
+
 class Probe:
     def __init__(self, player, display, bus):
         self.player, self.display, self.bus = player, display, bus
@@ -325,8 +332,9 @@ class Probe:
 
     def shutdown(self):
         self.key(CTRL, "w")
-        if self.player.wait(timeout=8):
-            raise RuntimeError("player failed during shutdown")
+        code = self.player.wait(timeout=8)
+        if code:
+            raise ShutdownFailure(code)
         self.wait("registry removal", lambda: not self.bus.call(
             DBUS, "/org/freedesktop/DBus", DBUS, "NameHasOwner", "b", f"('{self.owner}',)")
             and not any(name == self.owner for name, _ in self.applications()), shutdown=True)

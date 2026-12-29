@@ -1,6 +1,8 @@
 """Offline, synthetic gallery failures. No desktop or D-Bus connection."""
 
+from contextlib import nullcontext
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -210,6 +212,45 @@ class GalleryReadback(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "read failed"):
             run.visible(display, False, 100)
         display.destroy.assert_called_once_with(123)
+
+    def test_shutdown_keeps_nonzero_codes_signals_and_timeout_fatal_without_retry(self):
+        for code, reason in [(1, "exit 1"), (101, "exit 101"), (-11, "signal 11")]:
+            with self.subTest(code=code):
+                probe = reader(cache())
+                probe.player = Mock()
+                probe.player.wait.return_value = code
+                probe.key = Mock()
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    probe.shutdown()
+                probe.key.assert_called_once_with(run.ax.CTRL, "w")
+                probe.player.wait.assert_called_once_with(timeout=8)
+        probe.player.wait.side_effect = subprocess.TimeoutExpired("iris", 8)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            probe.shutdown()
+
+    def test_shutdown_diagnostics_reject_foreign_partial_or_unbounded_messages(self):
+        marker = b"iris-next-dev: profile shutdown interrupted"
+        for code, raw, expected in (
+            (1, b"secret" * 900 + b"\n" + marker + b"\n", "(exit 1) phase=profile-interrupted"),
+            (1, b"iris-next-dev: plugin shutdown failed\n", "(exit 1) phase=plugin-failed"),
+            (1, b"iris-next-dev: temporary profile cleanup failed\n", "(exit 1) phase=session-cleanup"),
+            (1, b"secret " + marker + b"\n", "(exit 1) phase=unknown"),
+            (1, marker + b"\nsecret\n", "(exit 1) phase=unknown"),
+            (1, marker, "(exit 1) phase=unknown"),
+            (1, b"\xff\0secret\n", "(exit 1) phase=unknown"),
+            (-6, marker + b"\n", "(signal 6)"),
+            (101, marker + b"\n", "(exit 101)"),
+        ):
+            with (self.subTest(code=code, expected=expected), tempfile.TemporaryDirectory() as folder,
+                  patch.object(run, "child", return_value=nullcontext(Mock())) as child):
+                with self.assertRaises(RuntimeError) as raised:
+                    with run.gallery_player(["iris"], Path(folder), {}, "linux-wayland"):
+                        stream = child.call_args.kwargs["stderr"]
+                        stream.write(raw)
+                        raise run.ax.ShutdownFailure(code)
+                self.assertEqual(str(raised.exception), "linux-wayland player failed during shutdown " + expected)
+                self.assertTrue(stream.closed)
+                child.assert_called_once()
 
     def test_missing_environment_stops_before_launch(self):
         for host in ("darwin", "linux"):

@@ -5,7 +5,7 @@ tree, native actions and visible photo bands. No login session is used.
 """
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import groupby
 import os
 from pathlib import Path
@@ -329,6 +329,40 @@ class Gallery(ax.Probe):
         self.shutdown()
 
 
+def shutdown_phase(stream):
+    # Inspect only the final complete line. Never forward paths, panic text,
+    # environment details or arbitrary player output to CI.
+    end = stream.seek(0, os.SEEK_END)
+    start = max(0, end - 128)
+    stream.seek(start)
+    tail = stream.read(128)
+    if start:
+        tail = tail.partition(b"\n")[2]
+    line = tail.split(b"\n")[-2] if tail.endswith(b"\n") else b""
+    return {
+        b"iris-next-dev: window shutdown interrupted": "window-interrupted",
+        b"iris-next-dev: window shutdown failed": "window-failed",
+        b"iris-next-dev: plugin shutdown interrupted": "plugin-interrupted",
+        b"iris-next-dev: plugin shutdown failed": "plugin-failed",
+        b"iris-next-dev: profile shutdown interrupted": "profile-interrupted",
+        b"iris-next-dev: profile shutdown failed": "profile-failed",
+        b"iris-next-dev: temporary session ownership changed": "session-owner",
+        b"iris-next-dev: temporary profile cleanup failed": "session-cleanup",
+        b"iris-next-dev: session cleanup failed": "session-failed",
+    }.get(line, "unknown")
+
+
+@contextmanager
+def gallery_player(command, root, env, session):
+    # An anonymous file avoids blocking a verbose player on an unread pipe.
+    with tempfile.TemporaryFile(dir=root) as errors, child(command, root, env, stderr=errors) as player:
+        try:
+            yield player
+        except ax.ShutdownFailure as error:
+            detail = f" phase={shutdown_phase(errors)}" if error.code == 1 else ""
+            raise RuntimeError(f"{session} {error}{detail}") from None
+
+
 def run(binary, session):
     if sys.platform != "linux" or session not in SESSIONS:
         raise RuntimeError("gallery probe requires a Linux virtual desktop")
@@ -343,7 +377,8 @@ def run(binary, session):
         with desktop(root, session) as (display, env):
             address = ax.accessibility_address(env["DBUS_SESSION_BUS_ADDRESS"])
             env = linux_player_environment(binary, env, os.environ.get("MPV_LIB_DIR"))
-            with closing(Bus(address)) as bus, child([binary, "--", *paths], root, env) as player:
+            with (closing(Bus(address)) as bus,
+                  gallery_player([binary, "--", *paths], root, env, session) as player):
                 probe = Gallery(player, display, bus)
                 profiles = list(root.glob("iris-next-dev-*"))
                 if len(profiles) != 1 or not (profiles[0] / "session.lock").is_file():

@@ -189,6 +189,16 @@ class NativeReadback(unittest.TestCase):
                     driver.shutdown()
                 driver.display.press.assert_called_once_with("Control_L", "w")
 
+    def test_shutdown_distinguishes_nonzero_exit_codes_and_signals(self):
+        for code, expected in ((1, "exit 1"), (101, "exit 101"), (-11, "signal 11")):
+            with self.subTest(code=code):
+                driver, _ = self.driver()
+                driver.player.wait.return_value = code
+                with self.assertRaisesRegex(probe.ShutdownFailure, expected) as raised:
+                    driver.shutdown()
+                self.assertEqual(raised.exception.code, code)
+                driver.display.press.assert_called_once_with("Control_L", "w")
+
     def test_live_range_rejects_old_values_bad_bounds_and_non_numbers(self):
         self.assertTrue(probe.matches_range((0., 1.51, 10.), 1.5, 10))
         for values in [(0., 1., 10.), (1., 1.5, 10.), (0., 1.5, 18.),
