@@ -7,7 +7,7 @@ use gpui::{
 };
 use iris_app::{Action, LoadId, OpenRequest, Player};
 use iris_media::{Error, Playback};
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 mod controls;
 
@@ -19,9 +19,12 @@ pub fn launch(
     path: Option<PathBuf>,
     #[cfg(feature = "devtools")] probe: Option<Probe>,
 ) -> Result<(), &'static str> {
+    let outcome = Rc::new(Cell::new(Err("could not create a window")));
+    let launched = Rc::clone(&outcome);
     platform::application()?
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
+            let opened = Rc::clone(&launched);
             let result = cx.open_window(platform::options(cx), move |window, cx| {
                 let root = cx.new(|cx| Desktop::new(window, cx));
                 if let Some(file) = path {
@@ -35,6 +38,7 @@ pub fn launch(
                 // Keep the owner alive even if the platform releases the root view
                 // before the quit future runs. Wait for native shutdown off-thread.
                 let owner = root.clone();
+                let cleanup = Rc::clone(&launched);
                 let mut scope = Some(scope);
                 cx.on_app_quit(move |cx| {
                     let shutdown = owner.update(cx, |view, cx| {
@@ -43,6 +47,7 @@ pub fn launch(
                         view.retiring.take()
                     });
                     let scope = scope.take();
+                    let cleanup = Rc::clone(&cleanup);
                     async move {
                         let released = match shutdown {
                             Some(task) => task.await.is_ok(),
@@ -50,7 +55,7 @@ pub fn launch(
                         };
                         let cleaned = scope.is_none_or(|scope| scope.finish().is_ok());
                         if !released || !cleaned {
-                            eprintln!("iris-next-dev: session cleanup failed");
+                            cleanup.set(Err("session cleanup failed"));
                             return;
                         }
                         #[cfg(feature = "devtools")]
@@ -64,15 +69,15 @@ pub fn launch(
             });
             cx.spawn(async move |cx| {
                 if result.await.is_err() {
-                    eprintln!("iris-next-dev: could not create a window");
                     cx.update(|cx| cx.quit());
                 } else {
+                    opened.set(Ok(()));
                     cx.update(|cx| cx.activate(true));
                 }
             })
             .detach();
         });
-    Ok(())
+    outcome.get()
 }
 
 pub(crate) struct Desktop {

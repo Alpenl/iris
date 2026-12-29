@@ -43,6 +43,25 @@ class Commands(unittest.TestCase):
         self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
+    def test_linux_checks_link_file_and_scopes_loader_to_the_selected_sdk(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "platform", "linux"):
+            root = Path(tmp).resolve()
+            with patch.dict(os.environ, {"MPV_LIB_DIR": str(root)}):
+                (root / "libmpv.so.2").touch()
+                self.assertIn("missing", dev._mpv("linux", "arm64"))
+                (root / "libmpv.so").touch()
+                self.assertIn("found", dev._mpv("linux", "arm64"))
+                for previous in ("", "/existing"):
+                    env = dev.configure_mpv_env({"MPV_LIB_DIR": str(root), "LD_LIBRARY_PATH": previous}, windows=False)
+                    self.assertEqual(env["LD_LIBRARY_PATH"].split(os.pathsep), [str(root)] + ([previous] if previous else []))
+            with patch.dict(os.environ, {}, clear=True), patch.object(dev, "_probe") as probe:
+                probe.return_value = "ok", str(root) + "\n"
+                self.assertIn("found", dev._mpv("linux", "x86_64"))
+                probe.assert_called_once_with(["pkg-config", "--variable=libdir", "mpv"])
+                probe.return_value = "ok", ""
+                self.assertIn("missing", dev._mpv("linux", "x86_64"))
+                self.assertEqual(dev.configure_mpv_env({}, windows=False), {})
+
     def test_doctor_hides_banners_and_environment_and_distinguishes_optional_tools(self):
         pin = tomllib.loads((SCRIPTS.parent / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 

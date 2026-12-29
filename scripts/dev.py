@@ -91,6 +91,16 @@ def _mpv(system: str, arch: str) -> str:
         folder = Path(override) if override else Path("/opt/homebrew/lib" if arch == "arm64" else "/usr/local/lib")
         if not (folder / "libmpv.dylib").is_file():
             return "missing libmpv.dylib"
+    elif system == "linux":
+        if override:
+            folder = Path(override)
+        else:
+            status, value = _probe(["pkg-config", "--variable=libdir", "mpv"])
+            folder = Path(value.strip())
+            if status != "ok" or not folder.is_absolute():
+                return "missing mpv development metadata (pkg-config or MPV_LIB_DIR)"
+        if not (folder / "libmpv.so").is_file():
+            return "missing libmpv.so"
     else:
         return "unsupported host for Iris app"
     return "found (link/load untested)"

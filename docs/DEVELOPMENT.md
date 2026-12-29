@@ -48,7 +48,7 @@ python3 -B scripts/dev.py check --dry-run
 python3 -B scripts/iris-plugin.py --help
 ```
 
-首次联网准备时，可用 `python3 -B scripts/check-project.py --prepare` 准备锁定的依赖检查与 SDK 校验器所需 Cargo 缓存。普通检查缺缓存应报告缺项，不隐式重试联网。此步骤不代表已备齐完整构建所需工具链、媒体 SDK 或平台开发库。
+首次联网准备时，可用 `python3 -B scripts/check-project.py --prepare` 准备锁定的依赖检查与 SDK 校验器所需 Cargo 缓存。普通检查缺缓存应报告缺项，不隐式重试联网。此步骤只准备检查本身的依赖。首次离线全仓构建前，另在联网准备时运行 `cargo fetch --locked --target <本机目标三元组>`，备齐工具链、媒体 SDK 和平台开发库。
 
 M0-3a 起使用开发身份 `iris-next-dev`。每个进程单独持有临时资料目录和锁，结束释放。遇到旧版 `IRIS_SETTINGS` 或 `IRIS_DATA_DIR` 会在创建目录前拒绝启动。它不接入旧通信、凭据、日志、安装注册或更新渠道。用专用测试会话清除这些覆盖后运行。
 
@@ -62,6 +62,8 @@ python3 -B scripts/release/fetch-media-sdk.py fetch --target macos-arm64 --outpu
   python3 -B scripts/release/verify-media.py --sdk "$sdk_dir/media-sdk" --ao null --stage-test-dir "$sdk_dir/lib" &&
   export MPV_LIB_DIR="$sdk_dir/lib"
 ```
+
+Linux 开发环境按 [Checks](../.github/workflows/check.yml) 的 `linux-native` 步骤准备 libmpv 开发包、字体、Wayland 与 X11 依赖。`doctor` 检查 `pkg-config` 的 mpv 库目录，设置 `MPV_LIB_DIR` 后改查指定位置的 `libmpv.so`。维护命令会把自备库目录加入本次进程的 `LD_LIBRARY_PATH`。直接启动时也需设置运行库搜索路径。用 `ldd` 核对实际加载位置及未解析的库。系统开发库只供验证，Linux 发行配方和支持下限均待验。
 
 环境就绪后构建和验证。实播命令最后一项替换为测试视频的本地文件路径。
 
@@ -146,12 +148,12 @@ python3 -B scripts/dev.py test playback
 
 - `doctor` 显示平台、架构、提交、Rust 版本和工具状态。环境变量只显示是否设置。可选的 FFmpeg、ffprobe、libx264 和 cargo-deny 缺失会单列。libmpv 只检查开发库和 Windows 运行库文件，实际链接和加载还需编译测试。构建插件另需 `wasm32-unknown-unknown` 目标。
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
-- **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；若需手动直接执行 `cargo test`，先在当前 PowerShell 会话执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
+- **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；手动执行 `cargo test` 或 `cargo run` 时，先把 DLL 目录加入当前 PowerShell 的 `PATH`。SDK 分设 `lib` 和 `bin` 时须包含同级 `bin`。默认单目录可执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
 - `test playback` 覆盖代次、重复打开、迟到结果、关闭、独立进程启动和实际 libmpv 视频解码、暂停、定位、显隐恢复、音量、重播与错误回收。使用 `--workspace` 可复用这次 Cargo 构建给出的实际测试程序。零命中、部分命中、测试程序不匹配或执行失败均返回非零。
 - 旧版 `test photo`、照片实窗、旧控件预览、账号、V2 宿主和旧性能采集需要[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)与对应构建。不要把旧端记录作为本分支验收。
 
-当前 Checks 在平台上验证 `test playback --workspace` 与启动。Linux 无头验证单独执行领域和应用测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。
+当前 Checks 在平台上验证 `test playback --workspace` 与启动。Linux 另有独立的纯领域与应用无头检查，以及桌面链接、动态库和无界面解码检查。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。
 
 ## 打开控件预览
 

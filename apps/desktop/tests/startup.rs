@@ -86,3 +86,25 @@ fn a_directory_missing_file_or_address_is_not_a_local_file() {
         assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_display_is_a_failed_launch_and_releases_the_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
+    for name in OVERRIDES {
+        command.env_remove(name);
+    }
+    let output = command
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("TMPDIR", root.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        output.stderr,
+        b"iris-next-dev: no Wayland or X11 display available\n"
+    );
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}

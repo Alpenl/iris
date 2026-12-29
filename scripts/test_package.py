@@ -5333,6 +5333,13 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             self.assertIn(required, linux)
         for forbidden in ("--workspace", "mpv", "media-sdk", "apps/desktop", "apt-get", "continue-on-error"):
             self.assertNotIn(forbidden, linux)
+        native = job_block(check_wf, "linux-native")
+        for required in ("runs-on: ubuntu-24.04", "libmpv-dev", "libxkbcommon-x11-dev", "libwayland-dev",
+                         "cargo build --locked -p iris", "cargo test --locked -p iris -p iris-media -p iris-mpv",
+                         "ldd target/debug/iris", "not found", "libmpv", "scripts/dev.py test playback", "--check-startup"):
+            self.assertIn(required, native)
+        for forbidden in ("continue-on-error", "secrets.", "media-sdk-release", "contents: write"):
+            self.assertNotIn(forbidden, native)
         for desktop in ("macos", "windows"):
             job = job_block(check_wf, desktop)
             for required in ("cargo test --locked --workspace --future-incompat-report",

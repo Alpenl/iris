@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +85,13 @@ def configure_mpv_env(env: dict[str, str], windows: bool | None = None) -> dict[
         if mpv_dir.name.lower() == "lib" and sibling_bin.is_dir():
             path_entries.insert(0, str(sibling_bin))
         env["PATH"] = os.pathsep.join([*path_entries, env.get("PATH", "")])
+    elif sys.platform == "linux" and env.get("MPV_LIB_DIR", "").strip():
+        # The build script emits -L, which does not affect the ELF loader.
+        # Never introduce an empty entry (current working directory).
+        sdk = str(Path(env["MPV_LIB_DIR"]).resolve())
+        env["MPV_LIB_DIR"] = sdk
+        previous = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join([sdk, previous]) if previous else sdk
     return env
 
 
