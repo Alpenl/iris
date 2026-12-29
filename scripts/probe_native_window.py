@@ -1,0 +1,126 @@
+"""M0-3c/d. Native Linux or Windows window and GPUI input smoke test.
+
+Checks decoded frames handed to a visible window. Actual display output and
+OS assistive technology require separate tests.
+"""
+import argparse
+from contextlib import contextmanager, nullcontext
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def write_clip(path: Path) -> None:
+    # Two five-second YUV 4:2:0 plates, no external encoder or sound device.
+    with path.open("xb") as clip:
+        clip.write(b"YUV4MPEG2 W96 H64 F10:1 Ip A1:1 C420jpeg\n")
+        for y, u, v in ((81, 90, 240), (41, 240, 110)):
+            frame = b"FRAME\n" + bytes([y]) * 6144 + bytes([u]) * 1536 + bytes([v]) * 1536
+            clip.write(frame * 50)
+
+
+def environment(session, root, inherited):
+    keys = ["LANG", "LC_ALL", "PATH", "SHELL", "USER"]
+    if session == "windows":
+        keys += ["SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "PROGRAMFILES", "PATHEXT"]
+    else:
+        keys += ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]
+        display = "DISPLAY" if session == "linux-x11" else "WAYLAND_DISPLAY"
+        if not inherited.get(display):
+            raise RuntimeError(f"no {display} for {session}")
+        keys += [display]
+        if session == "linux-x11":
+            keys += ["XAUTHORITY"]
+    env = {k: inherited[k] for k in keys if k in inherited}
+    env.update(HOME=str(root), TMPDIR=str(root), TMP=str(root), TEMP=str(root),
+               USERPROFILE=str(root), LOCALAPPDATA=str(root), APPDATA=str(root),
+               XDG_CACHE_HOME=str(root), XDG_CONFIG_HOME=str(root), XDG_DATA_HOME=str(root))
+    if session != "windows":
+        env.setdefault("XDG_RUNTIME_DIR", str(root))
+        env["XDG_SESSION_TYPE"] = session.removeprefix("linux-")
+    return env
+
+
+@contextmanager
+def weston(root):
+    """Run Weston nested on the CI job's Xvfb. The player only sees its Wayland socket."""
+    env = environment("linux-x11", root, os.environ)
+    env["XDG_RUNTIME_DIR"] = str(root)
+    socket = root / "wayland-iris"
+    args = ["weston", "--backend=x11", "--renderer=pixman", "--no-config", "--idle-time=0",
+            "--width=1280", "--height=800", "--socket=" + socket.name]
+    with subprocess.Popen(args, env=env, cwd=root, stdout=subprocess.DEVNULL) as process:
+        try:
+            deadline = time.monotonic() + 12
+            while not socket.is_socket():
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("no Weston session ready")
+                time.sleep(0.05)
+            yield dict(env, WAYLAND_DISPLAY=socket.name)
+            if process.poll() is not None:
+                raise RuntimeError("Weston exited during the probe")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError("Weston did not exit on request") from None
+
+
+def validate(session, returncode, output, diagnostics, root):
+    if returncode or "iris-probe failed:" in diagnostics or "iris-next-dev:" in diagnostics:
+        raise RuntimeError(f"native probe failed (exit {returncode})")
+    if any(root.glob("iris-next-dev-*")):
+        raise RuntimeError("unreleased temporary profile")
+    rows = [s.removeprefix("iris-probe: ") for s in output.splitlines() if s.startswith("iris-probe: ")]
+    if len(rows) != 7 or rows[0] not in (f"backend {session} hardware", f"backend {session} software"):
+        raise RuntimeError("wrong display, missing graphics device or incomplete evidence")
+    if rows[2] != "paused once" or rows[4:] != ["keyboard focus restored", "resumed once", "shutdown finished"]:
+        raise RuntimeError("wrong focus, action count or shutdown sequence")
+    for name, row in (("red", rows[1]), ("blue", rows[3])):
+        match = re.fullmatch(name + r" frame (\d{1,3}) (\d{1,3}) (\d{1,3})", row)
+        if not match:
+            raise RuntimeError(f"missing {name} frame")
+        r, g, b = map(int, match.groups())
+        main, other = (r, b) if name == "red" else (b, r)
+        if not 175 <= main <= 255 or max(other, g) > 80:
+            raise RuntimeError(f"incorrect {name} frame")
+
+
+def run(binary, session, nested):
+    host = "win32" if session == "windows" else "linux"
+    if sys.platform != host or (nested and session != "linux-wayland"):
+        raise RuntimeError("wrong host or session for requested native display")
+    binary = binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="iris-display-") as temp:
+        root = Path(temp).resolve()
+        clip = root / "Iris 红 蓝 #1.y4m"
+        write_clip(clip)
+        with (weston(root) if nested else nullcontext(os.environ)) as inherited:
+            env = environment(session, root, inherited)
+            result = subprocess.run([binary, "--probe-video", clip], env=env, cwd=root, timeout=35,
+                                    text=True, encoding="utf-8", errors="replace", capture_output=True)
+            for line in (result.stdout + "\n" + result.stderr).splitlines():
+                if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):
+                    print(line, flush=True)
+            validate(session, result.returncode, result.stdout, result.stderr, root)
+        print(f"Verified {session} window, decoded frames, keyboard and cleanup")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, required=True, help="Iris built with --features iris/devtools")
+    parser.add_argument("--session", choices=["linux-x11", "linux-wayland", "windows"], required=True)
+    parser.add_argument("--weston", action="store_true", help="launch a private Weston compositor on Xvfb")
+    args = parser.parse_args()
+    try:
+        run(args.bin, args.session, args.weston)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

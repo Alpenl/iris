@@ -108,3 +108,28 @@ fn no_display_is_a_failed_launch_and_releases_the_profile() {
     );
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }
+
+#[cfg(not(feature = "devtools"))]
+#[test]
+fn ordinary_build_rejects_the_video_probe_before_opening_a_window() {
+    let base = tempfile::tempdir().unwrap();
+    let clip = base.path().join("probe.y4m");
+    fs::write(&clip, b"synthetic").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris"));
+    for key in OVERRIDES {
+        cmd.env_remove(key);
+    }
+    let output = cmd
+        .current_dir(base.path())
+        .env("TMPDIR", base.path())
+        .env("TMP", base.path())
+        .env("TEMP", base.path())
+        .arg("--probe-video")
+        .arg(&clip)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.starts_with(b"iris-next-dev: usage:"));
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+}

@@ -5,9 +5,9 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import probe_video
+    from . import probe_native_window, probe_video
 else:
-    import probe_video
+    import probe_native_window, probe_video
 
 
 def sample(*rows):
@@ -42,3 +42,103 @@ class VideoProbeTests(unittest.TestCase):
     def test_no_cross_platform_credit(self):
         with patch.object(probe_video.sys, "platform", "linux"), self.assertRaisesRegex(RuntimeError, "macOS"):
             probe_video.run(Path("missing"))
+
+
+class NativeWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_wrong_backend_frame_focus_timeout_or_missing_shutdown_cannot_pass(self):
+        rows = ["backend linux-wayland software", "red frame 253 46 0", "paused once", "blue frame 2 0 255",
+                "keyboard focus restored", "resumed once", "shutdown finished"]
+        good = sample(*rows)
+        validate = probe_native_window.validate
+        validate("linux-wayland", 0, good, "", self.root)
+        for session in ("linux-x11", "windows"):
+            with self.assertRaises(RuntimeError):
+                validate(session, 0, good, "", self.root)
+            validate(session, 0, good.replace("linux-wayland software", session + " hardware"), "", self.root)
+        for i, row in enumerate(rows):
+            for malformed in (rows[:i] + rows[i + 1:], rows[:i] + [row] + rows[i:]):
+                with self.subTest(row=row), self.assertRaises(RuntimeError):
+                    validate("linux-wayland", 0, sample(*malformed), "", self.root)
+        for broken in ("headless", "linux-x11 software", "linux-wayland unavailable", "windows hardware"):
+            with self.assertRaises(RuntimeError):
+                validate("linux-wayland", 0, good.replace("linux-wayland software", broken), "", self.root)
+        for before, after in [("253 46 0", "2 0 255"), ("2 0 255", "256 0 90"), ("2 0 255", "0 0 0"),
+                              ("paused once", "paused twice"), ("keyboard focus restored", "only focused")]:
+            with self.assertRaises(RuntimeError):
+                validate("linux-wayland", 0, good.replace(before, after), "", self.root)
+        for code, error in [(1, ""), (0, "iris-probe failed: timed out"), (0, "iris-next-dev: failed")]:
+            with self.assertRaises(RuntimeError):
+                validate("linux-wayland", code, good, error, self.root)
+        (self.root / "iris-next-dev-left-behind").mkdir()
+        with self.assertRaises(RuntimeError):
+            validate("linux-wayland", 0, good, "", self.root)
+
+    def test_isolated_display_and_profile(self):
+        inherited = {"HOME": "/real", "IRIS_CONTROL": "x", "IRIS_SETTINGS": "x", "IRIS_DATA_DIR": "x",
+                     "IRIS_TEST_VAULT": "x", "GPUI_HEADLESS": "1", "WAYLAND_SOCKET": "2",
+                     "DISPLAY": ":98", "WAYLAND_DISPLAY": "wayland-97", "XDG_RUNTIME_DIR": str(self.root)}
+        for session, picked, excluded in [("linux-x11", "DISPLAY", "WAYLAND_DISPLAY"),
+                                           ("linux-wayland", "WAYLAND_DISPLAY", "DISPLAY")]:
+            env = probe_native_window.environment(session, self.root, inherited)
+            self.assertEqual(env[picked], inherited[picked])
+            self.assertEqual(Path(env["HOME"]), self.root)
+            self.assertNotIn(excluded, env)
+            self.assertNotIn("WAYLAND_SOCKET", env)
+            self.assertNotIn("GPUI_HEADLESS", env)
+            self.assertFalse(any(key.startswith("IRIS_") for key in env))
+            with self.assertRaises(RuntimeError):
+                probe_native_window.environment(session, self.root, {excluded: "not-the-requested-display"})
+        win = probe_native_window.environment("windows", self.root, inherited)
+        for key in ("TMP", "TEMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+            self.assertTrue(Path(win[key]).is_relative_to(self.root))
+        with patch.object(probe_native_window.sys, "platform", "darwin"), self.assertRaises(RuntimeError):
+            probe_native_window.run(Path("missing"), "linux-x11", False)
+
+    def test_fixture_keeps_exactly_one_red_and_one_blue_interval(self):
+        path = self.root / "plate.y4m"
+        probe_native_window.write_clip(path)
+        header, frames = path.read_bytes().split(b"\n", 1)
+        self.assertIn(b"W96 H64 F10:1", header)
+        values = frames.split(b"FRAME\n")
+        self.assertEqual(values[0], b"")
+        self.assertEqual(len(values), 101)
+        for i, frame in enumerate(values[1:]):
+            self.assertEqual(len(frame), 96 * 64 * 3 // 2)
+            yuv = (frame[0], frame[6144], frame[7680])
+            self.assertEqual(yuv, (81, 90, 240) if i < 50 else (41, 240, 110))
+
+    def test_nested_compositor_cleaned_after_failed_player_and_failed_start(self):
+        with patch.dict(probe_native_window.os.environ, {"DISPLAY": ":98"}, clear=True), \
+             patch.object(probe_native_window.subprocess, "Popen") as popen, \
+             patch.object(Path, "is_socket", return_value=True) as ready:
+            process = popen.return_value.__enter__.return_value
+            process.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "player failed"):
+                with probe_native_window.weston(self.root) as inherited:
+                    child = probe_native_window.environment("linux-wayland", self.root, inherited)
+                    self.assertNotIn("DISPLAY", child)
+                    self.assertEqual(child["WAYLAND_DISPLAY"], "wayland-iris")
+                    self.assertEqual(Path(child["XDG_RUNTIME_DIR"]), self.root)
+                    raise RuntimeError("player failed")
+            process.terminate.assert_called_once()
+            process.wait.assert_called_once_with(timeout=4)
+            ready.return_value = False
+            process.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "no Weston session"):
+                with probe_native_window.weston(self.root):
+                    self.fail("player launched without a compositor")
+
+    def test_linux_ci_requires_separate_window_launches_and_real_libraries(self):
+        pipeline = (Path(__file__).resolve().parents[1] / ".github/workflows/check.yml").read_text(encoding="utf-8")
+        linux = pipeline.split("\n  linux-native:", 1)[1].split("\n  macos:", 1)[0]
+        for token in ("mesa-vulkan-drivers", "xvfb", "weston", "dbus-run-session", "ldd target/debug/iris",
+                      "cargo build --locked -p iris --features iris/devtools", "scripts/probe_native_window.py",
+                      "--session linux-wayland --weston", "--session linux-x11"):
+            self.assertIn(token, linux)
+        self.assertNotIn("continue-on-error", linux)
+        windows = pipeline.split("\n  windows:", 1)[1]
+        self.assertLess(windows.index("windows_dependencies("),
+                        windows.index("cargo build --locked -p iris --features iris/devtools"))

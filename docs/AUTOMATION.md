@@ -7,7 +7,7 @@
 | 文件 | 触发与实际作用 | 限制和下一步 |
 | --- | --- | --- |
 | [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 做[文档及任务离线检查](GOVERNANCE.md#本地检查)。仅此作业为[新增登记复核](HARNESS.md#签收与重开)取完整历史，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
-| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、Linux 无头与原生构建、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
+| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、Linux 无头与两种虚拟图形会话、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
 | [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包与独立验包测试、媒体锁、依赖来源与许可检查。覆盖桌面清单和构建脚本、工具、契约、SDK、随附包、构建配方及资源目录。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
 | [media-sdk.yml](../.github/workflows/media-sdk.yml) | 被 Checks、媒体发行、应用发行和预热调用。按目标取受锁约束的库、测试运行库或从源码构建。 | 区分跳过、缓存命中和实际构建。平台配方、源码、构建环境和输出摘要一起记录。 |
@@ -19,7 +19,9 @@
 | [release-cache-warm.yml](../.github/workflows/release-cache-warm.yml) | `main` 推送或手动，仅在主线检查缺失的目标缓存并按需预热。 | 不签名、不发布。与正式构建共享分组输入，缓存失效不得影响正确性。 |
 | [cleanup-pr-caches.yml](../.github/workflows/cleanup-pr-caches.yml) | PR 关闭后尝试清理该 PR 合并引用的缓存，需要 Actions 写权限。 | 不检出 PR 代码。只按经校验的 PR 号、引用与缓存 ID 操作。无权限或已删除可能跳过，不能把绿色当作已清空。 |
 
-Next 的 macOS 和 Windows 作业用 `test playback --workspace` 核对实际 libmpv 解码与控制。`linux-headless` 保留纯领域与应用测试。`linux-native` 在 Ubuntu 使用系统开发库同时构建 Wayland 和 X11 后端，检查动态链接、启动隔离、真实解码和播放控制，不计桌面会话或发行 SDK 验收。[macOS 实窗脚本](../scripts/probe_video.py)要求前台会话，常规 CI 不计该项。
+Next 的 macOS 和 Windows 作业用 `test playback --workspace` 核对实际 libmpv 解码与控制。`linux-headless` 保留纯领域与应用测试。`linux-native` 在 Ubuntu 使用系统开发库同时构建 Wayland 和 X11 后端，检查动态链接、启动隔离、真实解码和播放控制。随后在两个独立 Xvfb 中运行[窗口探针](../scripts/probe_native_window.py)。一个直接连接 X11，另一个在 Xvfb 中启动 [Weston](https://manpages.ubuntu.com/manpages/noble/man1/weston.1.html)，播放器只连接其 Wayland 套接字。探针核对 GPUI 实际报告的后端、窗口可见状态、交给窗口的红蓝视频帧、键盘焦点和退出清理。后端不符、缺帧或超时均失败。
+
+Windows 作业先查普通程序的 DLL 导入，再链接开发版探针。[macOS 实窗脚本](../scripts/probe_video.py)和 Windows 探针要求前台会话，常规 CI 不计这两项实窗证据。虚拟图形会话及帧缓冲区检查不覆盖屏幕合成结果、真实设备、输入法候选或读屏操作，也不能代签桌面与发行 SDK。复验边界见[本地测试](TESTING.md#m0-本地复验)。
 
 [原桌面探针](../.github/actions/photo-desktop/action.yml)只供冻结版回放。Next Checks 未提供 `photo_desktop` 输入。可用的图形会话、读屏和真实外设仍需独立证明。新增、改名或删除工作流时，同步本表、调用方、触发条件、必需检查和验证脚本。
 

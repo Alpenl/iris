@@ -1,6 +1,7 @@
 //! Iris Next. Startup checks do not create a platform or media client.
 mod platform;
-#[cfg(all(feature = "devtools", target_os = "macos"))]
+#[cfg(feature = "devtools")]
+#[cfg_attr(not(target_os = "macos"), path = "native_probe.rs")]
 mod probe;
 mod startup;
 mod ui;
@@ -13,15 +14,10 @@ fn run() -> Result<(), &'static str> {
     let check = args.next_if(|value| value == "--check-startup").is_some();
     #[cfg(feature = "devtools")]
     let probe: Option<ui::Probe> = if !check && args.next_if(|v| v == "--probe-video").is_some() {
-        #[cfg(not(target_os = "macos"))]
-        return Err("native window probe unavailable on this platform");
-        #[cfg(target_os = "macos")]
-        {
-            if args.len() != 1 {
-                return Err("the video probe requires its synthetic clip");
-            }
-            Some(probe::start)
+        if args.len() != 1 {
+            return Err("the video probe requires its synthetic clip");
         }
+        Some(probe::start)
     } else {
         None
     };

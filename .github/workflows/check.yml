@@ -41,7 +41,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           echo 'Iris Next development checks only. Stable release blocked until M5.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'No legacy V2 host, photo, account, Linux desktop or real playback acceptance.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Legacy host, photo and account checks stay on the frozen revision. Linux window checks use virtual displays. Physical desktop acceptance is pending.' >> "$GITHUB_STEP_SUMMARY"
           echo '### Checks selected for this change' >> "$GITHUB_STEP_SUMMARY"
           python3 -B scripts/ci-changes.py --event "$EVENT_NAME" --github-output "$GITHUB_OUTPUT" |
             sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
@@ -293,7 +293,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libmpv-dev libfontconfig1-dev libfreetype6-dev \
             libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-xkb-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev \
+            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon xvfb xauth weston
       - name: Link desktop, inspect the loader and verify offline playback
         shell: bash
         run: |
@@ -305,6 +306,16 @@ jobs:
           target/debug/iris --check-startup
           cargo test --locked -p iris -p iris-media -p iris-mpv
           python3 -B scripts/dev.py test playback
+      - name: Build the development-only native window probe
+        run: cargo build --locked -p iris --features iris/devtools
+      - name: Verify X11 window, frames and keyboard in a private X server
+        run: |
+          xvfb-run -a -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
+            python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-x11
+      - name: Verify Wayland window, frames and keyboard on a separate nested Weston
+        run: |
+          xvfb-run -a -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
+            python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-wayland --weston
   # Preserve job IDs for dependencies. New display names cannot satisfy the
   # legacy release gate. M5 must establish its own desktop acceptance matrix.
   macos:
@@ -730,6 +741,9 @@ jobs:
                   raise
               print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host and iris-updater.exe.")
           PYTHON
+      - name: Link the Windows native probe after checking the ordinary binary
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo build --locked -p iris --features iris/devtools
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
