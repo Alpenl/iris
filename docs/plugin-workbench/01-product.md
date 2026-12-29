@@ -22,7 +22,7 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 
 **本体不提供工作台编辑器。** 如果用户和作者都能改写同一份布局，插件升级时就需要合并两份设计，还要处理冲突和损坏恢复。由作者交付完整作品，本体就可以省去通用的控件拖放、布局编排、撤销重做和用户布局文件。播放列表排序、面板开合、个人偏好和既有工作区预设属于正常使用。插件可以自行提供业务设置，Iris 不为某个工作台定制设置页。
 
-工作台负责组织界面与交互，主题负责视觉样式，预设记录进入场景时的配置，功能插件提供业务能力。多个插件影响同一状态时遵守专题 06 的归属规则。现有[工作区预设与个人设置](../../crates/iris-app/src/workbench/presets.rs)仍按当前规则运行。新工作台的选择独立于预设激活，入口与旧接口的职责见[最小契约 §10](06-minimal-contracts.md)。
+工作台负责组织界面与交互，主题负责视觉样式，预设记录进入场景时的配置，功能插件提供业务能力。多个插件影响同一状态时遵守专题 06 的归属规则。现有[工作区预设与个人设置](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/presets.rs)仍按当前规则运行。新工作台的选择独立于预设激活，入口与旧接口的职责见[最小契约 §10](06-minimal-contracts.md)。
 
 ## 02 · 界面与绘制
 
@@ -63,10 +63,10 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 ### 现有约束
 
 - 当前分支 `codex/window-geometry@35c1f80ff944` 的每个窗口有独立的[窗口尺寸状态机](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/docs/WINDOW-GEOMETRY-PROPOSAL.md)。全屏、系统贴靠、手动拖边和预设尺寸已有还原规则。迷你模式的临时尺寸约定仅适用于工作台切换，普通无边框切换按本分支规则处理。对照的本地 `origin/main@34172aa14272` 没有这份方案，换基线后须重新核对。
-- [窗口管理器](../../crates/iris/src/ui/window_manager.rs)已有跨窗口设置同步。按[最小契约 §10–11](06-minimal-contracts.md)，安装启用与用户共享偏好保留全局归属。主工作台、临时外观和关联窗仅在本窗有效，不写入共享快照、次窗初始值或长期偏好。切换工作台不能改变停用集合或连带停止 B 的供流。
-- [窗口根布局](../../crates/iris/src/ui/mod.rs)组织标题栏、侧栏、视口和宿主弹层。[视口](../../crates/iris/src/ui/viewport.rs)还承担照片手势、画面坐标换算及部分外围界面。调整布局时需要保护既有媒体会话。
-- 当前[主题合成](../../crates/iris/src/theme/contrast.rs)保持窗口背景不透明。窗口内可以绘制圆形控件。让圆形外部露出桌面、允许点击穿透或改变系统窗口形状，分别需要平台验证。
-- 各窗口共享插件宿主，当前最多有 [4 个插件窗口会话](../../crates/iris-plugin-host/src/lib.rs)。辅助窗口如何计入资源预算仍需评估。
+- [窗口管理器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)已有跨窗口设置同步。按[最小契约 §10–11](06-minimal-contracts.md)，安装启用与用户共享偏好保留全局归属。主工作台、临时外观和关联窗仅在本窗有效，不写入共享快照、次窗初始值或长期偏好。切换工作台不能改变停用集合或连带停止 B 的供流。
+- [窗口根布局](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs)组织标题栏、侧栏、视口和宿主弹层。[视口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport.rs)还承担照片手势、画面坐标换算及部分外围界面。调整布局时需要保护既有媒体会话。
+- 当前[主题合成](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/theme/contrast.rs)保持窗口背景不透明。窗口内可以绘制圆形控件。让圆形外部露出桌面、允许点击穿透或改变系统窗口形状，分别需要平台验证。
+- 各窗口共享插件宿主，当前最多有 [4 个插件窗口会话](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/lib.rs)。辅助窗口如何计入资源预算仍需评估。
 
 ### 辅助窗口、透明与异形显示、原生视口
 
@@ -96,8 +96,8 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 
 ### 现有行为与取舍
 
-1. [安装扫描](../../crates/iris-plugin-host/src/installation.rs)在没有可复用的已验证清单时，会读取归档、解析包并核对摘要。[加载调度](../../crates/iris-plugin-host/src/hub/worker.rs)在有活动窗口时陆续加载已启用的插件。限制同时加载的数量仍会让无关插件在稍后启动。需要分别测量发现插件与运行插件的成本。
-2. [数据源与 URL 入口](../../crates/iris-plugin-host/src/ui.rs)依赖插件就绪。若直接延迟启动，用户可能找不到唤醒插件的入口。[WebDAV](../../crates/iris-plugin-webdav/src/lib.rs)在初始化后读取服务器列表。[构图辅助线](../../crates/iris-plugin-guides/src/lib.rs)在窗口打开时读取先前模式。按需激活还要处理动态入口和用户要求恢复的功能。
+1. [安装扫描](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation.rs)在没有可复用的已验证清单时，会读取归档、解析包并核对摘要。[加载调度](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)在有活动窗口时陆续加载已启用的插件。限制同时加载的数量仍会让无关插件在稍后启动。需要分别测量发现插件与运行插件的成本。
+2. [数据源与 URL 入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs)依赖插件就绪。若直接延迟启动，用户可能找不到唤醒插件的入口。[WebDAV](../../crates/iris-plugin-webdav/src/lib.rs)在初始化后读取服务器列表。[构图辅助线](../../crates/iris-plugin-guides/src/lib.rs)在窗口打开时读取先前模式。按需激活还要处理动态入口和用户要求恢复的功能。
 
 ### 什么时候需要运行插件
 
@@ -134,8 +134,8 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 
 ### 现行接口与设计目标的差异
 
-- [命令授权表](../../crates/iris-api/src/v2/wire.rs)将调速、修改收藏、截图、置顶和清空队列等归入 `ControlPlayback`。[命令校验](../../crates/iris-plugin-host/src/actor/mailbox.rs)已对剪贴板写入和激活预设检查真实用户交互。
-- [任务授权表](../../crates/iris-api/src/v2/task.rs)将当前媒体指纹计算归入 `ReadState`，允许拥有 `Secrets` 或 `MediaSource` 的插件请求凭据读写。[存储执行器](../../crates/iris-plugin-host/src/storage/executor.rs)按安装身份隔离凭据，并对绑定到特定来源的凭据复核授权。
+- [命令授权表](../../crates/iris-api/src/v2/wire.rs)将调速、修改收藏、截图、置顶和清空队列等归入 `ControlPlayback`。[命令校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs)已对剪贴板写入和激活预设检查真实用户交互。
+- [任务授权表](../../crates/iris-api/src/v2/task.rs)将当前媒体指纹计算归入 `ReadState`，允许拥有 `Secrets` 或 `MediaSource` 的插件请求凭据读写。[存储执行器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/storage/executor.rs)按安装身份隔离凭据，并对绑定到特定来源的凭据复核授权。
 
 ### 展示、读取与自动控制分开
 
@@ -192,7 +192,7 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 3. 翻译插件取得对所选字幕的限时只读访问。云翻译另按专题 05 检查传输授权。译文作为新轨道返回，原字幕保留。
 4. 学习工作台通过宿主并排展示两轨。若用户选择一句加入生词本，只向所选功能交付获准的文本。切换影片或改选字幕后，旧译文不得覆盖新选择。
 
-**验证场景**　用两个独立插件验证自定义契约。契约不匹配、响应超限、用户撤权或请求超时都只影响相关功能，不能干扰原字幕和播放。后续审计可对照[现有媒体附件归属检查](../../crates/iris-plugin-host/src/enhancement.rs)核对资源从交付到失效的完整路径。
+**验证场景**　用两个独立插件验证自定义契约。契约不匹配、响应超限、用户撤权或请求超时都只影响相关功能，不能干扰原字幕和播放。后续审计可对照[现有媒体附件归属检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/enhancement.rs)核对资源从交付到失效的完整路径。
 
 ### 多个插件提出冲突请求时的归属规则
 
@@ -201,7 +201,7 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 | 对象 | 归属规则 | 举例 |
 | --- | --- | --- |
 | 多个结果可以并存 | 按来源区分，用户选择或排序，由宿主分配总预算。 | 多轨字幕、工具栏按钮、时间轴标记可以共存。新返回的字幕不自动抢走已选轨道。 |
-| 同时只能选一个提供者 | 优先遵守用户在当前范围的选择。出现歧义时让用户选，不依赖插件加载顺序或响应速度。已选提供者失效时，不把原请求静默转交其他插件。 | 多个插件匹配同一链接时，沿用[现有选择逻辑](../../crates/iris-app/src/plugins/sources.rs)。是否记住选择由用户决定。 |
+| 同时只能选一个提供者 | 优先遵守用户在当前范围的选择。出现歧义时让用户选，不依赖插件加载顺序或响应速度。已选提供者失效时，不把原请求静默转交其他插件。 | 多个插件匹配同一链接时，沿用[现有选择逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)。是否记住选择由用户决定。 |
 | 持续改变同一状态 | 播放状态按所属会话、界面状态按所属窗口，每项同一时刻只允许一条自动规则生效。辅助窗共享主窗会话。冲突时沿用用户已选的规则。没有明确选择时保持当前值，提示用户选择，不中断播放。 | 播客助手和学习工作台分别要求 1.5 倍速和 0.75 倍速时，不能由最后一次回调决定。 |
 | 用户手动接管 | 用户手动调整后暂停该项自动化，直到当前媒体结束或用户主动恢复。主动选择了与当前值相同的值也算接管。换片后重新匹配规则。 | 用户改成 1.25 倍速后，之后的回调不能把速度改回去。字幕自动化和另一个窗口的速度均不受影响。 |
 | 用户长期偏好和已确认的数据 | 工作台及自动化只持有作用域内的临时变化。退出时撤销自己仍生效的覆盖，保留后续用户操作。明确保存的笔记、收藏和导出文件独立保留。 | 退出学习工作台时，临时布局消失。用户刚刚调整的本片速度和主动保存的生词不随之撤销。 |
@@ -218,7 +218,7 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 
 ### 已有基础
 
-[资源账本](../../crates/iris-plugin-host/src/ledger.rs)已按单个插件和全局限制内存、任务、连接、句柄、临时文件和叠层等资源。[宿主调度](../../crates/iris-plugin-host/src/hub/worker.rs)区分控制实例异常和需要停止整个插件的错误。已有[契约测试](../../crates/iris-plugin-host/tests/plugin_v2_contracts.rs)覆盖控制超时后继续读取已接纳的独立媒体流。依赖控制实例续签或更新清单的流仍可能中断。
+[资源账本](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ledger.rs)已按单个插件和全局限制内存、任务、连接、句柄、临时文件和叠层等资源。[宿主调度](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)区分控制实例异常和需要停止整个插件的错误。已有[契约测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_contracts.rs)覆盖控制超时后继续读取已接纳的独立媒体流。依赖控制实例续签或更新清单的流仍可能中断。
 
 ### 故障发生时的默认行为
 
@@ -248,7 +248,7 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 
 [启动时序与验收](06-minimal-contracts.md#18-验证顺序与完成标准)覆盖正常、损坏和已运行实例。安全模式跳过插件，不放宽配置恢复、授权或持久化保护。
 
-**沿用[进程内 Wasm 运行时](../../crates/iris-plugin-host/src/engine.rs)。** 宿主可处理受控的插件异常、超时和资源超限。若宿主原生代码发生进程级崩溃，无法在原进程内恢复界面或保持播放。下次启动仍应能进入安全模式。一次无法归因的进程退出不能作为隔离某个插件的依据。待有实际故障或测量证据表明现有隔离不足时，再评估独立进程的收益和成本。
+**沿用[进程内 Wasm 运行时](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/engine.rs)。** 宿主可处理受控的插件异常、超时和资源超限。若宿主原生代码发生进程级崩溃，无法在原进程内恢复界面或保持播放。下次启动仍应能进入安全模式。一次无法归因的进程退出不能作为隔离某个插件的依据。待有实际故障或测量证据表明现有隔离不足时，再评估独立进程的收益和成本。
 
 **验证场景**　先记录无插件和正常播放基线，再注入卡死、消息堆积、协作循环和资源超限。记录输入延迟、帧时间、播放下溢与取消后资源回收。分别检查独立供流、依赖续签和撤权三种结果。模拟同版反复初始化失败和普通断网，重启后核对隔离范围。让随包插件也无法初始化，验证安全模式可直接播放本地文件、查看诊断和禁用插件，全程无插件执行。普通启动提示和具体版本隔离各自先按连续两次验证，分别实测误报和漏报。资源预算另行测定。
 
@@ -287,7 +287,7 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 
 [现有 CLI](../../scripts/iris-plugin.py)提供基础插件、数据源、纯主题三种模板，以及打包、打开开发目录和重载。已有 [MockHost](../../crates/iris-plugin-sdk/src/testing.rs) 支持可控时钟和异步任务测试，[实窗回归脚本](../../scripts/plugin-ui-harness.py)可以使用独立的测试目录运行开发构建。正式版的[开发者模式](../PLUGINS.md)默认关闭，开发目录加载仍需宿主审核。
 
-讨论中用临时主题复现过一个差异。清单中的 `settings_command_id` 指向未声明的命令，CLI 可以完成打包，[宿主读包](../../crates/iris-plugin-host/src/package.rs)调用的[清单校验器](../../crates/iris-api/src/v2/manifest.rs)会拒绝。这应成为第一条贯穿本地打包、发布检查和宿主安装的回归用例。
+讨论中用临时主题复现过一个差异。清单中的 `settings_command_id` 指向未声明的命令，CLI 可以完成打包，[宿主读包](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/package.rs)调用的[清单校验器](../../crates/iris-api/src/v2/manifest.rs)会拒绝。这应成为第一条贯穿本地打包、发布检查和宿主安装的回归用例。
 
 ### 作者如何做出一个唱片工作台
 
@@ -320,8 +320,8 @@ Iris 独立提供完整、轻量的本地照片、视频和音频播放体验。
 ### 现有基础和需要补上的环节
 
 - [社区目录](../PLUGIN_REGISTRY.md)只负责发现。作者可使用自己的 GitHub 仓库。目录里的作者名属于自述，权限提示以安装包和宿主审核为准。[现行安装入口](../PLUGINS.md)还包括 GitHub 直装、本地包和开发目录。随包官方插件由宿主内嵌摘要识别，保留 `iris.*`。
-- 当前未锁定版本的 GitHub 安装默认开启自动更新。[应用层更新逻辑](../../crates/iris-app/src/plugins/github.rs)会等待相关播放释放资源。[宿主更新检查](../../crates/iris-plugin-host/src/installation/github.rs)核对仓库、插件 ID、API、权限和网络声明，旧清单不可读时要求重新审核。现有仓库名和包摘要没有建立跨版本的作者签名记录。
-- [安装记录提交](../../crates/iris-plugin-host/src/installation.rs)后会尝试清理旧包。[更新通知](../../crates/iris-plugin-host/src/hub/github_ops.rs)可以在新实例就绪前发出。要分别证明包已写入、首次使用成功，以及失败后数据仍可读取。
+- 当前未锁定版本的 GitHub 安装默认开启自动更新。[应用层更新逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/github.rs)会等待相关播放释放资源。[宿主更新检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation/github.rs)核对仓库、插件 ID、API、权限和网络声明，旧清单不可读时要求重新审核。现有仓库名和包摘要没有建立跨版本的作者签名记录。
+- [安装记录提交](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation.rs)后会尝试清理旧包。[更新通知](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/github_ops.rs)可以在新实例就绪前发出。要分别证明包已写入、首次使用成功，以及失败后数据仍可读取。
 
 ### 谁可以发布，谁可以替换已安装的版本
 

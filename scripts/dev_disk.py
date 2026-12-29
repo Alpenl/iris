@@ -318,7 +318,9 @@ def _clean(root, trees, apply):
         members = manifest.get("workspace", {}).get("members", [])
         crates = {member.split("/")[1].replace("-", "_") for member in members
                   if isinstance(member, str) and re.fullmatch(r"crates/iris(?:-[a-z]+)*", member)}
-        if "iris" not in crates:
+        if "apps/desktop" in members:
+            crates.add("iris")
+        if "iris" not in crates or "crates/iris" in members:
             raise ValueError("unverified Iris workspace")
         target = stack.enter_context(_opened(checkout, "target", folder=True))
         debug = stack.enter_context(_opened(target, "debug", folder=True))
@@ -328,7 +330,7 @@ def _clean(root, trees, apply):
         # A copied or borrowed build tree can contain equally valid rustc signatures.
         dep_info = _read(debug, "iris.d", 4 << 20).replace(b"\\ ", b" ")
         if (not dep_info.startswith(os.fsencode(root / "target/debug/iris") + b": ")
-                or os.fsencode(root / "crates/iris/src/main.rs") not in dep_info):
+                or os.fsencode(root / "apps/desktop/src/main.rs") not in dep_info):
             raise ValueError("cannot verify local Iris build origin")
         sessions = _sessions(stack, debug, crates, locks)
         for relative, _, files in sessions:

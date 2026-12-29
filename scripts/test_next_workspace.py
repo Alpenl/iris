@@ -1,0 +1,121 @@
+"""Executable boundaries for M0-3a. Do not derive the oracle from Cargo.toml."""
+from copy import deepcopy
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+spec = spec_from_file_location("check_project", ROOT / "scripts/check-project.py")
+checks = module_from_spec(spec)
+spec.loader.exec_module(checks)
+
+
+def cargo(root, *args):
+    return subprocess.run(
+        ["cargo", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
+        env=dict(os.environ, CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0"),
+    )
+
+
+class WorkspaceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        result = cargo(ROOT, "metadata", "--offline", "--locked", "--no-deps", "--format-version=1")
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        cls.metadata = json.loads(result.stdout)
+        cls.packages = {p["name"]: p for p in cls.metadata["packages"]}
+
+    def test_only_one_desktop_assembles_the_player(self):
+        entry = ROOT / "apps/desktop/Cargo.toml"
+        self.assertEqual(Path(self.packages["iris"]["manifest_path"]), entry)
+        self.assertEqual(self.metadata["workspace_default_members"], [self.packages["iris"]["id"]])
+        self.assertFalse((ROOT / "crates/iris/Cargo.toml").exists())
+        for key, required in (("iris", "iris-app"), ("iris-app", "iris-core")):
+            self.assertIn(required, {d["name"] for d in self.packages[key]["dependencies"] if not d["kind"]})
+
+    def test_pure_domain_and_headless_application(self):
+        self.assertEqual([d["name"] for d in self.packages["iris-core"]["dependencies"]], [])
+        result = cargo(ROOT, "tree", "--locked", "--offline", "--target", "all", "--all-features",
+                       "-p", "iris-app", "-e", "normal,build,dev", "--prefix", "none", "--format", "{p}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = {line.split()[0] for line in result.stdout.splitlines() if line}
+        self.assertFalse(found & {"iris-mpv", "iris-media", "iris-plugin-host", "iris-updater", "wasmtime",
+                                  "rusqlite", "libsqlite3-sys", "reqwest", "gpui"})
+
+    def test_an_outdated_lock_is_rejected_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            lock = root / "Cargo.lock"
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text("fn main() {}", encoding="utf-8")
+            manifest.write_text('[package]\nname="fixture"\nversion="0.0.1"\nedition="2024"\n', encoding="utf-8")
+            result = cargo(root, "generate-lockfile", "--offline")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = lock.read_bytes()
+            args = ("tree", "--offline", "--locked", "--workspace")
+            self.assertEqual(cargo(root, *args).returncode, 0)
+            manifest.write_text(manifest.read_text().replace("0.0.1", "0.0.2"), encoding="utf-8")
+            result = cargo(root, *args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--locked", result.stderr)
+            self.assertEqual(lock.read_bytes(), saved)
+
+
+    def test_feature_alias_platform_and_indirect_engine_edges_are_blocked(self):
+        checks.check_workspace_edges(self.packages)
+        for owner, target in (("iris", "iris-mpv"), ("iris-app", "iris-mpv"),
+                              ("iris-updater", "iris-core"), ("iris-core", "serde"),
+                              ("iris-plugin-sdk", "iris-app"), ("iris-base", "iris-api")):
+            for kind in (None, "build", "dev"):
+                with self.subTest(owner=owner, target=target, kind=kind), self.assertRaisesRegex(AssertionError, owner):
+                    bad = deepcopy(self.packages)
+                    bad[owner]["dependencies"].append(dict(name=target, rename="helper", kind=kind,
+                                                            optional=True, target="cfg(windows)"))
+                    checks.check_workspace_edges(bad)
+        bad = deepcopy(self.packages)
+        bad["iris-app"]["dependencies"][0]["path"] = str(ROOT / "other")
+        with self.assertRaisesRegex(AssertionError, "from the workspace"):
+            checks.check_workspace_edges(bad)
+        for name in ("gpui", "iris-mpv", "iris-media", "rusqlite", "wasmtime", "reqwest"):
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, name):
+                checks.check_no_transitive_gpui(f"iris-app v0.0.67\n|-- helper v1\n|   `-- {name} v1\n")
+
+    def test_release_switches_cannot_move_to_another_module(self):
+        for source in ('let key = "IRIS_CONTROL";', 'std::env::var_os(r#"IRIS_TEST_VAULT"#);',
+                       "fn debug_command() {}", "mod debug_cmd;"):
+            with self.subTest(source=source):
+                checks.check_control_gate("tools/dev/src/lib.rs", '#[cfg(feature = "devtools")]\n' + source)
+                with self.assertRaisesRegex(AssertionError, "devtools cfg gate"):
+                    checks.check_control_gate("tools/dev/src/lib.rs", source)
+
+    def test_missing_substituted_extra_and_unresolved_icons_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icons = root / "Resources/Icons"
+            icons.mkdir(parents=True)
+            expected = {"play.svg": sha256(b"ok\n").hexdigest()}
+            with self.assertRaisesRegex(AssertionError, "play.svg"):
+                checks.check_icons(root, expected)
+            (icons / "play.svg").write_bytes(b"wrong")
+            with self.assertRaisesRegex(AssertionError, "play.svg"):
+                checks.check_icons(root, expected)
+            (icons / "play.svg").write_bytes(b"ok\r\n")
+            checks.check_icons(root, expected)
+            (icons / "added.svg").touch()
+            with self.assertRaisesRegex(AssertionError, "added.svg"):
+                checks.check_icons(root, expected)
+            (icons / "added.svg").unlink()
+            ui = root / "apps/desktop/src/ui"
+            ui.mkdir(parents=True)
+            (ui / "mod.rs").write_text('const X: &str = "Icons/stop.svg";', encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "stop.svg"):
+                checks.check_icons(root, expected)

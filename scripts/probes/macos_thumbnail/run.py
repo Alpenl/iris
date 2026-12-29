@@ -37,7 +37,12 @@ def probe(sdk, work):
     prepared = work / "unsigned"
     prepared.mkdir()
     # Run the actual Settings code against a unique identifier, never the real Iris election.
-    source = (ROOT / "crates/iris/src/platform/thumbnails.rs").read_text()
+    # Only the legacy implementation has the Settings action. Use its immutable
+    # Git object even when the probe is invoked from the new workspace.
+    source = subprocess.check_output([
+        "git", "--no-replace-objects", "show",
+        "a0453e7320117f7a67bff1612b89a83cf6a1cd97:crates/iris/src/platform/thumbnails.rs",
+    ], cwd=ROOT, encoding="utf-8")
     (work / "thumbnails.rs").write_text(source.replace(thumbnails.IDENTIFIER, identifier))
     (work / "main.rs").write_text('''
 mod thumbnails;

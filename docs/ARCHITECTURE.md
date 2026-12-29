@@ -1,8 +1,10 @@
 # Iris Next 架构
 
-本页先定义重写目标。分隔线后的[基线实现](#基线实现)供复用和回归定位，描述的是当前检出的代码。按[产品范围](PRODUCT.md)和[验收表](ACCEPTANCE.md)核对交付状态。重写在独立分支完成，桌面版本统一切换，保留 Git 历史、用户原件及已发布契约。
+本页先定义重写目标。分隔线后的[基线实现](#基线实现)供复用和回归定位，描述[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)。按[产品范围](PRODUCT.md)和[验收表](ACCEPTANCE.md)核对交付状态。重写在独立分支完成，桌面版本统一切换，保留 Git 历史、用户原件及已发布契约。
 
 ## 目录与编译依赖
+
+M0-3a 的最小可执行路径为 `apps/desktop` → `iris-app` → `iris-core`。桌面检查输入、持有进程临时目录与文件锁，应用编排打开与关闭，领域负责加载代次和最终关闭状态。重开同一路径也分配新代次。保留的独立更新器、旧 SDK、随附包与示例供对照和契约检查。旧宿主及原桌面整套源码由冻结提交保管。下表给出最终允许边，未接入的能力按需建立。
 
 本仓承载三个桌面平台、公共契约、SDK、开发与发行工具、随附插件、示例和文档。其他插件由作者仓库独立发布，可信原生组件在专用流程构建。插件目录只聚合元数据。大型二进制、模型和发行物放在带摘要的发布存储。
 
@@ -271,16 +273,16 @@ crates/
 
 - 设置、快捷键、书签和预设各自选择备份范围。导出时拒绝把读取受阻的选中项写成空值。恢复先检查整包长度、结构和重复键，再校验所选内容。未选中某一项时不触碰它的目标文件。快捷键页只接受独立的快捷键 JSON。
 - `presets.json` 使用稳定的侧栏值 `files` 和 `queue`。插件接口使用 `browse` 和 `playlist`，由应用在边界转换。每种格式各有唯一拼写。预设列表里有无效条目时，独立有效的条目仍可读取，整份文件禁止覆盖。
-- [Keymap](../crates/iris-core/src/keymap/mod.rs) 依据键位来源和媒体范围计算每个键的实际用途。不可用的插件命令和预设不占键，已保存的绑定不随之删除。[工作台](../crates/iris-app/src/workbench/shortcuts.rs) 将候选修改及全部影响交给设置页，在写入前重算。目标键已被换走时拒绝提交，影响清单改变时要求重新确认。按键派发、投屏控制和入口提示使用当前有效绑定，焦点、模态层和媒体能力仍由窗口复核。
-- [预设切换](../crates/iris-app/src/model/presets_ops.rs) 用同一个预设转换计算停用项。提示绑定原始请求、目标内容、安装身份和各窗受影响的播放来源。确认只能消费当前提示一次。目标已替换则取消，新增或替换的播放来源需再确认，已消失的来源不扩大授权。其他窗口收到停用通知后，要再核对当前禁用状态、安装、播放会话和条目。即使重新打开相同地址，也不会把较早的停用通知用在新播放上。插件请求只允许操作自身有权使用的预设，不能代用户同意中断播放。
-- [工作台导航](../crates/iris-app/src/plugins/catalog_visits/navigation.rs) 在页面转移前检查工作台、挂载、来源、安装与可见路径。当前页和前进、后退栈共同决定哪些访问仍被引用。GPUI 记录绘制、滚动和焦点，回到原页时依据访问与条目恢复。文档提交按会话、提交号和修订核对回执，关闭确认还绑定当前草稿，较早的成功回执不能关闭较新的草稿。
+- [Keymap](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs) 依据键位来源和媒体范围计算每个键的实际用途。不可用的插件命令和预设不占键，已保存的绑定不随之删除。[工作台](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs) 将候选修改及全部影响交给设置页，在写入前重算。目标键已被换走时拒绝提交，影响清单改变时要求重新确认。按键派发、投屏控制和入口提示使用当前有效绑定，焦点、模态层和媒体能力仍由窗口复核。
+- [预设切换](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/presets_ops.rs) 用同一个预设转换计算停用项。提示绑定原始请求、目标内容、安装身份和各窗受影响的播放来源。确认只能消费当前提示一次。目标已替换则取消，新增或替换的播放来源需再确认，已消失的来源不扩大授权。其他窗口收到停用通知后，要再核对当前禁用状态、安装、播放会话和条目。即使重新打开相同地址，也不会把较早的停用通知用在新播放上。插件请求只允许操作自身有权使用的预设，不能代用户同意中断播放。
+- [工作台导航](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/catalog_visits/navigation.rs) 在页面转移前检查工作台、挂载、来源、安装与可见路径。当前页和前进、后退栈共同决定哪些访问仍被引用。GPUI 记录绘制、滚动和焦点，回到原页时依据访问与条目恢复。文档提交按会话、提交号和修订核对回执，关闭确认还绑定当前草稿，较早的成功回执不能关闭较新的草稿。
 - 原生照片切换至 mpv 属于同一次打开操作。只接受当前加载代次的结果，保留旋转、翻转和历史记录限制。远程媒体先按 URL 路径判定类型；路径没有明确媒体扩展名时（例如图床以 `/png` 结尾的无扩展名直链接口），后台用有界 Range 读取响应首部，按图片魔数识别并进入照片查看流程，不能把这类直链误判为视频。缺失的标题在展示时本地化，占位文字不写入历史。
 
 ### 可选账号、私有插件与遥测
 
-- [WindowManager](../crates/iris/src/ui/window_manager/online.rs) 跨窗口持有一个 [Account](../crates/iris-app/src/account/mod.rs) 和一个 [Telemetry](../crates/iris-app/src/telemetry.rs)。凭据与网络工作由 GPUI 后台执行器调度，等候浏览器时让出执行器。私有包下载沿用已有的 `PluginUpdater` 线程。退出、撤销和策略变化由 `CancelToken` 中断。未新增系统线程。
+- [WindowManager](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/online.rs) 跨窗口持有一个 [Account](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/account/mod.rs) 和一个 [Telemetry](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/telemetry.rs)。凭据与网络工作由 GPUI 后台执行器调度，等候浏览器时让出执行器。私有包下载沿用已有的 `PluginUpdater` 线程。退出、撤销和策略变化由 `CancelToken` 中断。未新增系统线程。
 - 发行时固定 `IRIS_SERVICE_ORIGIN`，只接受规范 HTTPS 来源，禁止网络重定向。没有配置时不启用服务。打开账号页才读取系统凭据库。登录用[系统浏览器和临时回环端口](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)，绑定一次性状态、PKCE S256、身份提供商和发起时的会话。仅账号服务持有 OAuth 客户端密钥。Go 服务端在独立私有仓库维护。桌面端按服务来源保存 Iris 会话及短期 GitHub 用户令牌，插件不能访问该凭据作用域。
-- [私有插件发现](../crates/iris-plugin-host/src/github/private.rs) 限用户本人或所属组织的私有仓库，仓库需同时授权给 GitHub App 和当前用户。凭据仅发送到固定 GitHub API，资产跳转限制到下载域名并移除请求头。公开下载的持久化来源只适用于公开仓库，私有包不进入公共更新检查。GitHub 用户令牌按提供商给出的有效期限制列表、安装及凭据恢复，过期后保留 Iris 登录和绑定关系。
+- [私有插件发现](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/github/private.rs) 限用户本人或所属组织的私有仓库，仓库需同时授权给 GitHub App 和当前用户。凭据仅发送到固定 GitHub API，资产跳转限制到下载域名并移除请求头。公开下载的持久化来源只适用于公开仓库，私有包不进入公共更新检查。GitHub 用户令牌按提供商给出的有效期限制列表、安装及凭据恢复，过期后保留 Iris 登录和绑定关系。
 - 遥测使用 `iris_core::logging` 已脱敏的结构化事件，再按白名单提取错误种类及受限的 libmpv 或 HTTP 错误码。关闭时只等待策略变化，已完成当日统计后等待下一个 UTC 日或首条新诊断。首次启动和诊断汇总保留一分钟等待，失败后遵守十五分钟重试间隔。单独的随机安装标识和上次成功日期保存在 `telemetry.json`。自动摘要和用户主动提交的有序报告使用独立接口。账号、插件身份、原始日志和媒体信息均不进入请求。配置读取受阻、保存待重试、隐私模式和安全模式会暂停遥测，关闭开关立即丢弃待发送内容。重新开启时按日志事件序号排除开启前的记录。新窗口在实际创建时继承当前策略，设置备份恢复保留本机遥测选择。
 
 ### 本地目录的片头片尾
@@ -350,9 +352,9 @@ stateDiagram-v2
 
 ### 工作台、来源列表与按需音频分析
 
-来源行键标识一次目录出现，稳定媒体 URI 用于解析、历史和临时队列。来源的重复位置另由播放列表修订和位置确定。`iris-app` 的 [playback_group](../crates/iris-app/src/plugins/catalog_visits/playback_group.rs) 使用原有浏览请求及资源账本收集有限快照，`plugins/dispatch.rs` 在实际加载确认后交给当前播放会话。原生侧栏与工作台消费同一个 `PlaylistView`。流切换沿用单个 `ScopedStart`，一次确定位置和暂停状态。
+来源行键标识一次目录出现，稳定媒体 URI 用于解析、历史和临时队列。来源的重复位置另由播放列表修订和位置确定。`iris-app` 的 [playback_group](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/catalog_visits/playback_group.rs) 使用原有浏览请求及资源账本收集有限快照，`plugins/dispatch.rs` 在实际加载确认后交给当前播放会话。原生侧栏与工作台消费同一个 `PlaylistView`。流切换沿用单个 `ScopedStart`，一次确定位置和暂停状态。
 
-[同步文本](../crates/iris-plugin-host/src/ui/timed_text.rs)使用已有增强任务和覆盖层时钟。整轨按媒体生存，定位改变查询时间。滚动、跟随及译文显示按渲染窗口保存。[分析视图](../crates/iris/src/ui/workbench_view/media.rs) 汇总当前可见需求，由 `iris-app` 再检查工作台声明和隐私状态。[播放器](../crates/iris-core/src/player/audio.rs) 在现有事件泵进入常规队列前合并最新一次分析，不创建线程，不向 Wasm 转发样本。详见[播放工作台](PLUGIN_PLAYBACK.md)。
+[同步文本](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/timed_text.rs)使用已有增强任务和覆盖层时钟。整轨按媒体生存，定位改变查询时间。滚动、跟随及译文显示按渲染窗口保存。[分析视图](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/media.rs) 汇总当前可见需求，由 `iris-app` 再检查工作台声明和隐私状态。[播放器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/player/audio.rs) 在现有事件泵进入常规队列前合并最新一次分析，不创建线程，不向 Wasm 转发样本。详见[播放工作台](PLUGIN_PLAYBACK.md)。
 
 ### 音频卡片与歌词
 

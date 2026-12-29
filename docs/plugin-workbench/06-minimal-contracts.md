@@ -51,7 +51,7 @@
 
 - **作品入口**　建议沿用清单的名字和身份，新增一处工作台声明。每包在本样例中只有一个工作台入口。入口只能指向同一已校验包内的界面资源。禁止把路径当作文件系统访问或网络请求。清单上不再复制整个布局，也不要求空模块、主题或预设。
 - **版本与格式**　`0.1.0` 是例子中作品自己的版本。协议和 ABI 沿用当前数字帮助阅读，目标 API 版本刻意留作占位。将来只能填入工具与宿主都接受的确切版本，不允许占位符进入发行包。现有[清单 `Manifest`](../../crates/iris-api/src/v2/manifest.rs)没有 `workbench`，当前[打包工具 `validate_manifest`](../../scripts/iris-plugin.py)和[宿主校验 `Manifest::validate`](../../crates/iris-api/src/v2/manifest.rs)也不接受这样的独立声明作品。
-- **文件边界**　[当前读包路径 `from_files`](../../crates/iris-plugin-host/src/package.rs)已有 `assets/`。拆出界面文件便于独立编辑、按需读取和定位错误。静态文件仍需校验大小、深度、引用与展开成本。不能借独立文件避开预算。第一组不引入多文件导入、递归模板或第二种清单格式。
+- **文件边界**　[当前读包路径 `from_files`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/package.rs)已有 `assets/`。拆出界面文件便于独立编辑、按需读取和定位错误。静态文件仍需校验大小、深度、引用与展开成本。不能借独立文件避开预算。第一组不引入多文件导入、递归模板或第二种清单格式。
 - **权限含义**　空权限列表是本轮提案中的关键取舍。它表示作品没有额外的程序访问权。宿主从明确声明的绑定和动作核对这份作品的展示与操作范围，在用户选择时说明。仅限当前窗口、当前媒体和真实操作，仍受用户决定与宿主策略限制。详见 §4。
 
 ### assets/player.json
@@ -162,7 +162,7 @@
 | 键盘或读屏增加一步 | 各自独立测试时只请求一次跳到 85 秒 | 同一调节动作，不叠加全窗快进。到达边界后不重复提交相同目标 |
 | 激活中央键 | 只请求一次播放，确认后显示暂停图标与对应名称 | 按下后若外部操作已改变动作含义，取消过期激活，不能反向切回 |
 
-**现有实现给出的提醒**　[时间轴比例 `timeline_ratios`](../../crates/iris/src/ui/controls/timeline.rs)已经区分预览和真实位置。但[按下处理 `render_timeline`](../../crates/iris/src/ui/controls/timeline.rs)在非视频媒体上可能立即跳转，[拖动处理 `on_root_mouse_move`](../../crates/iris/src/ui/chrome/pointer.rs)也可能发出快速跳转。若原样复用这两段输入回调，“取消时零提交”就无法保证。建议复用已有[播放控制 `seek_absolute`](../../crates/iris-app/src/playback/actions.rs)与结果处理，将圆弧的局部预览和提交时机分开验证。此提案没有要求修改默认时间轴的交互。
+**现有实现给出的提醒**　[时间轴比例 `timeline_ratios`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/timeline.rs)已经区分预览和真实位置。但[按下处理 `render_timeline`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/timeline.rs)在非视频媒体上可能立即跳转，[拖动处理 `on_root_mouse_move`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs)也可能发出快速跳转。若原样复用这两段输入回调，“取消时零提交”就无法保证。建议复用已有[播放控制 `seek_absolute`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/playback/actions.rs)与结果处理，将圆弧的局部预览和提交时机分开验证。此提案没有要求修改默认时间轴的交互。
 
 ## 6. 最小样例要经得住哪些变化
 
@@ -309,7 +309,7 @@
 | `viewport` | 本次布局中至多一个原生矩形媒体视口，填充剩余可用区域。音频画布或浏览页可无视口。画面暂时隐藏不卸载媒体。移位时先撤旧位置命中，按新矩形与缩放同步原生表面后再开放交互。位置无效就显示占位。不得复制画面、重开播放器或同时把输入送给两个矩形 |
 | `toggle_fullscreen` | 只作用于 B 当前系统窗口，使用用户真实操作。系统拒绝时以宿主实际状态为准。返回窗口模式后重算矩形，不执行第二次播放 |
 
-四个插件窗口会话的[现有限制](../../crates/iris-plugin-host/src/lib.rs)继续作为验证条件。辅助窗虽然复用会话，仍计入持有者与全局的窗口、资源及刷新预算。达到限制时拒绝新请求并提示用户，原有窗口可用。新开的普通播放窗口不能绕过现有会话上限。
+四个插件窗口会话的[现有限制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/lib.rs)继续作为验证条件。辅助窗虽然复用会话，仍计入持有者与全局的窗口、资源及刷新预算。达到限制时拒绝新请求并提示用户，原有窗口可用。新开的普通播放窗口不能绕过现有会话上限。
 
 ## 10. 哪些状态共享，谁能改变它
 
@@ -323,7 +323,7 @@
 
 **优先级按字段区分。** 普通视觉基线按个人设置、当前有效预设、本窗允许的临时覆盖依次合成。用户指定的正文字体、字号、减少动效、明确改绑或取消的键位及可信操作按既有决定优先。本窗内用户手动改动同一字段后，撤掉冲突的临时值，不在下次重绘抢回。切出时重新读取最新有效基线。隐私、权限和紧急退出不经过样式合成。
 
-**现有交界。** [设置同步与次窗复制](../../crates/iris-app/src/workbench/mod.rs)包含预设运行状态。[内置和用户预设](../../crates/iris-core/src/preset/runtime.rs)能修改停用集合，插件来源预设已有结构限制。[宿主接收停用变更](../../crates/iris-plugin-host/src/hub/dispatch.rs)时会停掉相关插件。因此工作台请求无边框只能改变本窗呈现，不能通过修改共享偏好或临时激活预设实现。当前一窗播放一份媒体只描述样例拓扑，不把窗口标识当作永久会话标识。
+**现有交界。** [设置同步与次窗复制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs)包含预设运行状态。[内置和用户预设](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs)能修改停用集合，插件来源预设已有结构限制。[宿主接收停用变更](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs)时会停掉相关插件。因此工作台请求无边框只能改变本窗呈现，不能通过修改共享偏好或临时激活预设实现。当前一窗播放一份媒体只描述样例拓扑，不把窗口标识当作永久会话标识。
 
 **播放归属**　首阶段每个播放主窗展示一个矩形原生视口，按视口关联播放会话。移动或暂时隐藏视口、切换工作台、打开歌词窗都不能重建播放。关联窗借用允许展示的状态，不接管原生视图。跨窗复用原生句柄不在契约内。
 
@@ -424,7 +424,7 @@
 
 ### 视图引用、业务对象和一次操作
 
-复用[来源与条目](../../crates/iris-api/src/v2/source.rs)、[浏览和解析事件](../../crates/iris-api/src/v2/wire.rs)及现有[应用浏览状态](../../crates/iris-app/src/plugins/sources.rs)中能表达的部分。下表描述宿主需要核对的事实，不要求把每列编码成对外字段。
+复用[来源与条目](../../crates/iris-api/src/v2/source.rs)、[浏览和解析事件](../../crates/iris-api/src/v2/wire.rs)及现有[应用浏览状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)中能表达的部分。下表描述宿主需要核对的事实，不要求把每列编码成对外字段。
 
 | 环节 | 最小输入与返回 | 何时失效 |
 | --- | --- | --- |
@@ -519,7 +519,7 @@
 | 4 · 现行决策与未来方案分开 | 沿用[决议 2.15、4.13、4.17](../DECISIONS.md)。同号发布与同源更新仍生效。独立交付需求及精确依赖校验见[专题 08](01-product.md#08--接口稳定与演进)，修复延迟、主动开启条件、密钥丢失与撤销见[专题 10](01-product.md#10--分发更新与生态治理) |
 | 5 · 直接绘制能力有限 | §11 已核对本地 GPUI 路径。将基础圆弧与彩色位图、文字旋转分开实测。未经验证不承诺变换能力，不提前维护渲染引擎补丁 |
 | 6 · 安全启动尚未实现 | [产品专题 07](01-product.md#07--性能故障隔离与恢复)确认三种入口，共用本次新进程的决定。在应用插件预设、构造普通插件宿主及分派启动文件前完成。已有实例冲突时提示先退出，卡死时由用户结束旧进程。不能把安全请求当文件转发、自动终止旧实例或宣称已进入。恢复范围和启动成功判定见[专题 11](11-recovery.md#2-用户如何进入安全模式) |
-| 7 · 打包校验差异成立 | 将悬空设置命令、来源配置命令和 §16 负例纳入第一批验证。建议为每个目标 API 提供作者工具可调用的离线归档检查，Rust 和纯声明作者的 CI 使用同一校验版本并锁定工具摘要。缺少校验器时显示未验证。单独调用 [Manifest::validate](../../crates/iris-api/src/v2/manifest.rs) 仍不能代替[宿主读包校验](../../crates/iris-plugin-host/src/package.rs) |
+| 7 · 打包校验差异成立 | 将悬空设置命令、来源配置命令和 §16 负例纳入第一批验证。建议为每个目标 API 提供作者工具可调用的离线归档检查，Rust 和纯声明作者的 CI 使用同一校验版本并锁定工具摘要。缺少校验器时显示未验证。单独调用 [Manifest::validate](../../crates/iris-api/src/v2/manifest.rs) 仍不能代替[宿主读包校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/package.rs) |
 | 8 · 按真实需求推进 | 只有有限重查无法完成真实任务才要求多游标。只有标准输入输出不足以支持真实协作才新增类型。没有机制时分别损失精确返回或特定协作，保留基础体验。发布身份、更新策略和密钥轮换单独验证，不给首个控件增加依赖 |
 | 9 · 基线依赖 | 本稿以当前本地提交为依据。进入其他分支前检查窗口几何文档及代码是否存在，不能把本分支的静态证据外推到另一棵树 |
 | 10 · 链接漂移 | 01–07 的本地源码引用按文件与符号或职责定位。[复核报告](10-review-check.md)保留旧行号与基线对照。切换分支时重新核对拥有该行为的路径 |

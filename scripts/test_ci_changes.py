@@ -49,7 +49,7 @@ class PathPolicyTests(unittest.TestCase):
             (["scripts/fixtures/iris-next-baseline.json", "docs/FEATURES.md"], SCRIPTS),
             (["scripts/fixtures/iris-next-acceptance.json"], SCRIPTS),
             (["scripts/test_iris_governance.py", "scripts/test_user_docs.py"], SCRIPTS),
-            (["scripts/docs_baseline.py", "crates/iris/src/main.rs"], PLATFORMS),
+            (["scripts/docs_baseline.py", "apps/desktop/src/ui/mod.rs"], PLATFORMS),
             (["scripts/ci-changes.py", "scripts/fixtures/iris-next-baseline.json"], REBUILD),
             (["scripts/release/verify_upgrade.py", "scripts/release/verify_payload.py"], SCRIPTS),
             (["scripts/dev.py"], PLATFORMS),
@@ -58,7 +58,7 @@ class PathPolicyTests(unittest.TestCase):
             (["scripts/make-photo-test-media.sh", "scripts/release/build-delta.py",
               "scripts/release/windows-installer.iss", "scripts/release/sign-windows.ps1",
               ".github/workflows/release-policy.yml"], SCRIPTS),
-            (["docs/TESTING.md", "scripts/ci-deps-hash.py", "crates/iris/src/main.rs"], PLATFORMS),
+            (["docs/TESTING.md", "scripts/ci-deps-hash.py", "apps/desktop/src/ui/mod.rs"], PLATFORMS),
             (["unknown", "Cargo.lock"], REBUILD),
         ]:
             with self.subTest(paths=paths):
@@ -84,11 +84,11 @@ class PathPolicyTests(unittest.TestCase):
             ".md", "docs.md.txt", "fake\nREADME.md",
         ):
             with self.subTest(path=path):
-                result = changes.classify(["docs/guide.md", "scripts/test_docs.py", "crates/iris/src/main.rs", path],
+                result = changes.classify(["docs/guide.md", "scripts/test_docs.py", "apps/desktop/src/ui/mod.rs", path],
                                           self.crates)
                 self.assertEqual(result[:3], REBUILD)
                 self.assertIn(ascii(path), result.reason)
-        for path in ("crates/iris/src/ui/button.rs", "apps/desktop/src/ui/button.rs"):
+        for path in ("apps/desktop/src/ui/mod.rs", "apps/desktop/src/ui/button.rs"):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
 
@@ -98,7 +98,7 @@ class PathPolicyTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
                 self.assertEqual(changes.classify(["docs/TESTING.md", path], self.crates)[:3], SCRIPTS)
-                self.assertEqual(changes.classify([path, "crates/iris/src/main.rs"], self.crates)[:3], PLATFORMS)
+                self.assertEqual(changes.classify([path, "apps/desktop/src/ui/mod.rs"], self.crates)[:3], PLATFORMS)
 
     def test_every_official_source_and_published_readme_requires_rebuild(self):
         builder = runpy.run_path(str(changes.ROOT / "scripts/build-official-plugins.py"))

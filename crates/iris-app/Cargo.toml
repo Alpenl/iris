@@ -6,28 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+iris-core = { path = "../iris-core" }
+
 [lints]
 workspace = true
-
-[features]
-devtools = ["iris-core/devtools"]
-
-[dependencies]
-anyhow.workspace = true
-base64.workspace = true
-futures.workspace = true
-httparse.workspace = true
-iris-api = { path = "../iris-api" }
-iris-base = { path = "../iris-base" }
-iris-core = { path = "../iris-core" }
-iris-plugin-host = { path = "../iris-plugin-host" }
-iris-updater = { path = "../iris-updater" }
-log.workspace = true
-ring.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-url.workspace = true
-
-[dev-dependencies]
-wat = "1"
-zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }

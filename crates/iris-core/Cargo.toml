@@ -6,46 +6,5 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# Headless core: sessions, commands, state, geometry, metadata, VFS, keymaps, and records.
-# No GPUI and no native windowing API may be added here.
-
-[features]
-devtools = []
-
-[dependencies]
-anyhow.workspace = true
-iris-mpv = { path = "../iris-mpv" }
-iris-base = { path = "../iris-base" }
-futures.workspace = true
-miniz_oxide.workspace = true
-log.workspace = true
-env_logger = "0.11"
-serde = { workspace = true, features = ["derive"] }
-# Profile edits compare decoded settings to the values just written, including f64 speeds.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
-url.workspace = true
-percent-encoding.workspace = true
-base64.workspace = true
-# Lyrics files are often GBK, Big5 or Shift_JIS.
-chardetng = "0.1"
-encoding_rs = "0.8"
-mio = { workspace = true, features = ["net", "os-poll"] }
-nanomp3-core.workspace = true
-ring.workspace = true
-tempfile = "3.27"
-zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.7"
-# APFS compares decomposed, case-folded names even before a profile file exists.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-unicase = "2"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
-
 [lints]
 workspace = true

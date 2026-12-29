@@ -34,7 +34,7 @@ A 为迁移前 [34172aa1](https://github.com/Alpenl/iris/commit/34172aa1)，P �
 
 ## 为什么启动要等
 
-[入口](../../crates/iris/src/main.rs)在取得独占锁、处理安全模式、恢复配置后创建 GPUI 应用。优化前，[窗口管理器](../../crates/iris/src/ui/window_manager.rs)在主线程同步调用 [Session::new](../../crates/iris-core/src/player/mod.rs)。它要创建和初始化 libmpv、登记属性观察并启动事件泵。此时启动回调、菜单和插件目录初始化都已经结束。
+[入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs)在取得独占锁、处理安全模式、恢复配置后创建 GPUI 应用。优化前，[窗口管理器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)在主线程同步调用 [Session::new](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/player/mod.rs)。它要创建和初始化 libmpv、登记属性观察并启动事件泵。此时启动回调、菜单和插件目录初始化都已经结束。
 
 用临时计时构建在进程内按单调时钟记录各阶段。每版先预热一次。优化前 4 次中位数为平台初始化 94.77 ms，播放会话 71.77 ms，GPUI 开窗请求到根视图回调 69.05 ms，视频挂接 20.02 ms。空配置的插件宿主和更新检查句柄构造只占约 0.36 ms。这个数只覆盖启动中的构造段，不能推断所有插件的激活成本。
 

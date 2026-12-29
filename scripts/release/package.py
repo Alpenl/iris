@@ -1110,7 +1110,7 @@ def build_installer(payload, output, artifact, version, release):
         if not installed.is_file():
             raise RuntimeError("Inno Setup compiler required; run scripts/release/install-inno.ps1")
         iscc = installed
-    app_icon = ROOT / "crates/iris/app.ico"
+    app_icon = ROOT / "apps/desktop/app.ico"
     if not app_icon.is_file():
         raise RuntimeError(f"Windows application icon missing: {app_icon}")
     args = [iscc, "/DAppVersion=" + version, "/DPayload=" + str(payload), "/DArtifact=" + artifact,

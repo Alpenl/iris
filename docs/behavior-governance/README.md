@@ -2,7 +2,7 @@
 
 [总单 #473](https://github.com/Alpenl/iris/issues/473) · [先做 #474](https://github.com/Alpenl/iris/issues/474) · [验收矩阵](ACCEPTANCE.md) · [97 项动作评审](ACTIONS.md) · [19 个跨动作场景](ACTION-TABLES.md#验收场景)
 
-> **实施记录**　四个阶段的复现、修复、验收命令和未覆盖平台见[测试记录](../TESTING.md)。后续的[用户结果验证](OUTCOMES.md)列出了跨入口、真实桌面和更新交接的验证方法。当前的[操作约定](../DECISIONS.md)及[状态归属](../ARCHITECTURE.md)已纳入项目文档。下文保留立项时的判断和代码位置。动作评审中的 97 项及后来新增的 3 项均有[按 ID 列出的预期](../../crates/iris/src/ui/actions/catalog_tests.rs)。
+> **实施记录**　四个阶段的复现、修复、验收命令和未覆盖平台见[测试记录](../TESTING.md)。后续的[用户结果验证](OUTCOMES.md)列出了跨入口、真实桌面和更新交接的验证方法。当前的[操作约定](../DECISIONS.md)及[状态归属](../ARCHITECTURE.md)已纳入项目文档。下文保留立项时的判断和代码位置。动作评审中的 97 项及后来新增的 3 项均有[按 ID 列出的预期](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions/catalog_tests.rs)。
 
 **先用两条真实用户操作证明测试能发现回归，再改决定这些行为的写入路径。** 每次改动都要说清用户要求改变什么，谁能批准，哪些状态必须保持，下一次输入或重启能观察到什么。实现只应改动获准的范围。第一阶段只治理现有行为，不扩充产品能力。
 
@@ -12,8 +12,8 @@
 
 | 操作 | 预期与独立观察值 | 现有证据 | 改动落点 |
 |---|---|---|---|
-| 用户只把视频「下一帧」改为空格，随后播放音频、切到图片、重置该键 | 视频逐帧，音频仍能用空格暂停，图片保持原命令。确认内容应覆盖实际变更范围。记录重置、导入、重启后的有效键 | 历史内存实验发现音频绑定丢失，录制和导入后重置的结果不同。必须在实施基线上再现 | [冲突查询](../../crates/iris-app/src/workbench/shortcuts.rs#L80)、[冲突清除](../../crates/iris-core/src/keymap/mod.rs#L1071)、[运行时绑定](../../crates/iris/src/ui/actions.rs#L346) |
-| 总宽 900，左右偏好各 342，中间至少 300，右侧先分配。左栏可见 258，向左拖小 1，再取消并放大 | 左栏不得反向增大。取消后左中右仍为 258、300、342，优先级不变。放大到容得下两侧时，偏好仍为 342、342 | 历史纯布局实验得到 341、300、259。总宽正确仍然反向增加 83。没有据此认定原生手势已复现 | [手势](../../crates/iris/src/ui/plugin_ui/panels.rs#L352)、[放置与布局](../../crates/iris/src/ui/kit/dock_panel.rs#L122)、[实窗脚本](../../scripts/test-panel-windows.py) |
+| 用户只把视频「下一帧」改为空格，随后播放音频、切到图片、重置该键 | 视频逐帧，音频仍能用空格暂停，图片保持原命令。确认内容应覆盖实际变更范围。记录重置、导入、重启后的有效键 | 历史内存实验发现音频绑定丢失，录制和导入后重置的结果不同。必须在实施基线上再现 | [冲突查询](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs#L80)、[冲突清除](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1071)、[运行时绑定](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L346) |
+| 总宽 900，左右偏好各 342，中间至少 300，右侧先分配。左栏可见 258，向左拖小 1，再取消并放大 | 左栏不得反向增大。取消后左中右仍为 258、300、342，优先级不变。放大到容得下两侧时，偏好仍为 342、342 | 历史纯布局实验得到 341、300、259。总宽正确仍然反向增加 83。没有据此认定原生手势已复现 | [手势](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L352)、[放置与布局](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L122)、[实窗脚本](../../scripts/test-panel-windows.py) |
 
 先检查今天的版本。如果问题已消失，保留能区分正确与错误行为的最小回归证据并解释保护来自哪里。若预期有争议，分开记录现状和待定选择。禁止把错误结果当长期预期，也不把未决设计写成强制门禁。
 
@@ -24,11 +24,11 @@
 | 判断 | 证据级别 | 应采取的行动 |
 |---|---|---|
 | 同一动作的冲突预览、修改、重置、派发与提示分开判断 | 源码及早期内存实验 | 复核录制、导入和实际焦点，按目标及作用范围统一判断 |
-| 新窗口重置置顶，普通编辑从本窗生效设置重建个人基线 | [副窗初始化](../../crates/iris-app/src/workbench/mod.rs#L584)、[普通编辑](../../crates/iris-core/src/preset/runtime.rs#L713)、[退出提交](../../crates/iris-core/src/preset/runtime.rs#L342) 显示路径不同。最终磁盘表现待测 | 先跑 A 置顶、B 只改语言，检查备份和重启，无需假定并发 |
-| 有待发编辑的窗口略过收到的整包设置，仍需继承写保护 | [广播](../../crates/iris/src/ui/window_manager/sync.rs#L65) 与 [接收](../../crates/iris-app/src/workbench/mod.rs#L672) 可见条件风险 | 分别测试自然输入和受控交错。普通点击、滚轮是否能同批进入 GPUI 更新尚未证实，不能把隐私回滚称为已复现缺陷 |
-| 预设确认丢弃先前展示的影响集合 | [确认入口](../../crates/iris/src/ui/workbench_ctrl.rs#L1090) 与 [保护判断](../../crates/iris-app/src/model/presets_ops.rs#L355) | 让另一窗口在确认期间改变播放来源，验证提交不会扩大授权 |
-| 更新策略由窗口模型和进程服务各处理一次 | [进程更新器](../../crates/iris/src/ui/window_manager.rs#L162)、[模型中的控制器](../../crates/iris-app/src/model/mod.rs#L228)、[恢复协调](../../crates/iris-app/src/model/workbench_ops.rs#L1214) | 对比手动关闭与导入关闭时真实任务的取消次数，不能只看设置页 |
-| 页面切换和访问回收在 UI 串联多步 | [change_page](../../crates/iris/src/ui/workbench_view/layout/catalog.rs#L78) | 用历史返回、插件替换与迟到回执验证，再收窄跨层修改权限 |
+| 新窗口重置置顶，普通编辑从本窗生效设置重建个人基线 | [副窗初始化](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L584)、[普通编辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs#L713)、[退出提交](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs#L342) 显示路径不同。最终磁盘表现待测 | 先跑 A 置顶、B 只改语言，检查备份和重启，无需假定并发 |
+| 有待发编辑的窗口略过收到的整包设置，仍需继承写保护 | [广播](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L65) 与 [接收](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L672) 可见条件风险 | 分别测试自然输入和受控交错。普通点击、滚轮是否能同批进入 GPUI 更新尚未证实，不能把隐私回滚称为已复现缺陷 |
+| 预设确认丢弃先前展示的影响集合 | [确认入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L1090) 与 [保护判断](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/presets_ops.rs#L355) | 让另一窗口在确认期间改变播放来源，验证提交不会扩大授权 |
+| 更新策略由窗口模型和进程服务各处理一次 | [进程更新器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs#L162)、[模型中的控制器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L228)、[恢复协调](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L1214) | 对比手动关闭与导入关闭时真实任务的取消次数，不能只看设置页 |
+| 页面切换和访问回收在 UI 串联多步 | [change_page](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/catalog.rs#L78) | 用历史返回、插件替换与迟到回执验证，再收窄跨层修改权限 |
 
 历史修复提供两个测试教训。激活请求返回时，下一条指令可能仍指向旧窗口。窗口被遮挡时，业务和磁盘可以已更新，探针仍属于旧帧。分别声明请求已接受、目标已生效、用户已看到、状态已保存中的哪些条件必须满足。不要靠延长等待掩盖选错观察对象。
 

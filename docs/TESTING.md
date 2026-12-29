@@ -2,6 +2,13 @@
 
 ## 重写版自动检测与证据要求
 
+### M0 本地复验
+
+1. 从干净检出按[快速开始](DEVELOPMENT.md#当前检出的快速开始)运行，保存提交、平台与依赖版本。`scripts/test_next_workspace.py` 以错误的目标依赖、过期锁、错误来源、遗失图标及发布控制开关做反例。`apps/desktop/tests/startup.rs` 检查文件路径、旧环境、锁与目录回收。`iris-app` 验证 A→B→A 及关闭后晚到的结果。缺少任一必需用例都不能作为成功记录。
+2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
+3. 在有 `sandbox-exec` 的 macOS 上执行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，确认拒绝相邻文件和网络后才发送载荷，复验中断、超时、超限和进程回收。直接调用缺环境返回失败。其他平台运行普通单测只计可用项。这个试验未验证 Office 解析、正式隔离后端或 PPTX 是否进入范围。
+
+
 分隔线前规定重写版的检查方法。分隔线后的[主线测试与历史记录](#主线测试与历史记录)保留 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 收录的实测、命令和限制。历史结果只对记录中的版本和环境有效。下列检查是工程目标，实际可运行的命令见[开发手册](DEVELOPMENT.md)。
 
 从[产品功能组](FEATURES.md)定位受影响的用户操作，跨模块场景从[架构验收](ARCHITECTURE-ACCEPTANCE.md)进入。例如 `M0-1a` 的实施范围、依赖关系查任务书，独立预期、结果和复现证据查验收表。此处不复制签收状态。
@@ -123,7 +130,7 @@ M0 用隔离的主线与重写工作树分别取证。Windows 和 macOS 固定�
 
 ## 2026-12-27 键位、确认和窗口归属（#473 第三、四阶段）
 
-[动作目录](../crates/iris-core/src/keymap/catalog.rs) 有 100 项。[逐项预期](../crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。
+[动作目录](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs) 有 100 项。[逐项预期](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions/catalog_tests.rs) 覆盖原评审的 97 项及后来加入的 `next_highlight`、`play_highlights`、`note_highlight`。按动作 ID 对照，不依赖目录行号。四套方案分别检查空闲、视频、音频、图片和文档下的有效绑定、提示与触发方式。仅限媒体的按键另查弹层与输入焦点。动图、无效媒体、插件状态与连续按键还有单独的操作检查。
 
 ### #476 跨动作场景 01–19
 
@@ -192,19 +199,19 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --catalog
 
 ## 2026-12-27 从用户操作定位跨模块回归（#473 第一、二阶段）
 
-先找要改变的对象，再检查必须保持的状态和下一次操作。以「视频下一帧改为空格」为例，搜 `frame_forward` 找到[动作定义](../crates/iris-core/src/keymap/catalog.rs)，沿[录制和重置](../crates/iris-app/src/workbench/shortcuts.rs)、[生效范围](../crates/iris-core/src/keymap/mod.rs)、[GPUI 绑定](../crates/iris/src/ui/actions.rs)检查输入。下面第一条命令会执行同名开头的三项测试。其他主题可按第二列选择过滤词，确认执行数大于零。
+先找要改变的对象，再检查必须保持的状态和下一次操作。以「视频下一帧改为空格」为例，搜 `frame_forward` 找到[动作定义](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs)，沿[录制和重置](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs)、[生效范围](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs)、[GPUI 绑定](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs)检查输入。下面第一条命令会执行同名开头的三项测试。其他主题可按第二列选择过滤词，确认执行数大于零。
 
 | 操作和入口 | Rust 测试过滤词 | 观察值与对照 |
 |---|---|---|
 | 视频改键，切音频、图片，再重置 | `frame_forward_space` | 录制确认和导入后，视频逐帧，音频仍暂停，图片仍翻页。重置后重读磁盘，视频空格恢复暂停。另验文本输入焦点。 |
-| 主窗口与[投屏控制台](../crates/iris/src/ui/presenter_control.rs)的导航 | `nav_respects_media_claims` | 图片下一张改绑 PageUp 后，图片前进、视频后退。附加的 Alt+P 仍可后退，重置后图片 PageUp 也恢复后退。 |
-| [受限面板](../crates/iris/src/ui/plugin_ui/panels.rs)拖小、取消、放大 | `constrained_panel_shrink`、`panel_resize_`、`floating_resize_` | 两种分配顺序都检查单侧宽度、画面宽度、落盘和目标丢失。有效拖动松手时保存可见尺寸，取消保留原偏好，见第三、四阶段复验。 |
-| 同名[插件表单](../crates/iris-app/src/plugins/tests/modal.rs)重开并再次提交 | `late_submission_cannot`、`dependency_modal_` | Wasm 返回的独立状态标记证明旧结果已送达。新表单仍等自己的响应，有效响应可完成。接收文本的插件独立维护自己的表单。 |
-| [同值倍速接管](../crates/iris-app/src/model/tests/wave3.rs)和[照片评分](../crates/iris-app/src/model/tests/photo_edits.rs) | `ownership_manual_same_value`、`failed_manual_takeover`、`on_media_changed_resets`、`rating_receipt_after_opening` | 1.5 倍手动接管后拒绝自动改为 1.75 倍，另验失败和换媒体。A 评分，切到 C 后收到成功，只保存 A，撤销仍停在 C。留在 A 则只前进到 B。 |
-| [偏好写入](../crates/iris-core/src/preset/runtime.rs)与[跨窗接收](../crates/iris/src/ui/window_manager/sync.rs) | `secondary_edits_`、`global_memory_multi_window_a3`、`serial_locale_`、`importing_privacy_settings`、`sibling_reverting_compact` | 核对本窗值、个人基线、备份、重试、重启和两种关窗顺序。已准备好的旧图片在切换隐私及往返后送达均无效，之后新的打开可完成。 |
+| 主窗口与[投屏控制台](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/presenter_control.rs)的导航 | `nav_respects_media_claims` | 图片下一张改绑 PageUp 后，图片前进、视频后退。附加的 Alt+P 仍可后退，重置后图片 PageUp 也恢复后退。 |
+| [受限面板](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs)拖小、取消、放大 | `constrained_panel_shrink`、`panel_resize_`、`floating_resize_` | 两种分配顺序都检查单侧宽度、画面宽度、落盘和目标丢失。有效拖动松手时保存可见尺寸，取消保留原偏好，见第三、四阶段复验。 |
+| 同名[插件表单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/tests/modal.rs)重开并再次提交 | `late_submission_cannot`、`dependency_modal_` | Wasm 返回的独立状态标记证明旧结果已送达。新表单仍等自己的响应，有效响应可完成。接收文本的插件独立维护自己的表单。 |
+| [同值倍速接管](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests/wave3.rs)和[照片评分](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests/photo_edits.rs) | `ownership_manual_same_value`、`failed_manual_takeover`、`on_media_changed_resets`、`rating_receipt_after_opening` | 1.5 倍手动接管后拒绝自动改为 1.75 倍，另验失败和换媒体。A 评分，切到 C 后收到成功，只保存 A，撤销仍停在 C。留在 A 则只前进到 B。 |
+| [偏好写入](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs)与[跨窗接收](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs) | `secondary_edits_`、`global_memory_multi_window_a3`、`serial_locale_`、`importing_privacy_settings`、`sibling_reverting_compact` | 核对本窗值、个人基线、备份、重试、重启和两种关窗顺序。已准备好的旧图片在切换隐私及往返后送达均无效，之后新的打开可完成。 |
 | 另一窗口切换预设或修改快进步长 | `peer_preset_switch_cannot`、`peer_edit_keeps_local` | A 开小窗置顶，B 直接或经默认切到精听学习。未手调的 640×360 不落盘，手调的 960×540 能保留。B 只改步长时，A 手动取消置顶的修改标记仍在。 |
 | [更新线程](../crates/iris-updater/src/tests.rs)取消后立即手动检查 | `cancelled_worker_accepts_one_successor` | 用通道暂缓旧任务返回，确认取消和下一次请求已经返回。重复点击只接收一次，撤销排队的检查后只发出最后一次请求的事件。 |
-| [更新策略](../crates/iris-app/src/updater.rs)与[原生窗口](../crates/iris/src/ui/settings/updates.rs) | `updater_policy_from_settings_backup`、`updater_uses_current_policy`、`switching_off_revokes`、`manual_updater_results` | 仅一次启动和取消，迟到进度及结束事件均不能恢复任务。保留显式检查、下载与策略任务的区别，手动提示只给发起窗。 |
+| [更新策略](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/updater.rs)与[原生窗口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/updates.rs) | `updater_policy_from_settings_backup`、`updater_uses_current_policy`、`switching_off_revokes`、`manual_updater_results` | 仅一次启动和取消，迟到进度及结束事件均不能恢复任务。保留显式检查、下载与策略任务的区别，手动提示只给发起窗。 |
 
 ```sh
 cargo test --locked -p iris-core -p iris-app -p iris -- frame_forward_space

@@ -46,6 +46,10 @@ SCRIPT_INPUTS = {
     "scripts/acceptance_bundle.py",
     "scripts/check-project.py",
     "scripts/docs_baseline.py",
+    "scripts/legacy_snapshot.py",
+    "scripts/fixtures/iris-legacy-release.json",
+    "scripts/fixtures/iris-next-resources.json",
+    "tests/probes/component/worker.rs",
     "scripts/iris_tasks.py",
     "scripts/iris_evidence.py",
     ".agents/skills/iris-task/SKILL.md",
@@ -128,7 +132,7 @@ def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
         elif path.isprintable() and re.fullmatch(r"(?:docs/.*|[^/]+)\.md", path):
             continue
         elif (path.startswith(("scripts/", ".agents/", ".github/", "docs/", "examples/plugins/"))
-              or (path.startswith(("crates/iris/src/", "apps/desktop/src/ui/")) and path.endswith(".rs"))):
+              or (path.startswith("apps/desktop/src/ui/") and path.endswith(".rs"))):
             other = other or path
         else:
             # Newly introduced production inputs (including apps and tools)

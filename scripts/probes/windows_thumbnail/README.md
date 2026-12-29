@@ -1,6 +1,6 @@
 # Windows 资源管理器视频缩略图验收
 
-使用[正式实现](../../../crates/iris/native/thumbnails/)和随机测试注册，保留日常文件关联。参见[系统视频缩略图](../../../docs/SYSTEM-THUMBNAILS.md)。
+使用[正式实现](../../../apps/desktop/native/thumbnails/)和随机测试注册，保留日常文件关联。参见[系统视频缩略图](../../../docs/SYSTEM-THUMBNAILS.md)。
 
 在 Windows x64 普通权限 PowerShell 中从仓库根目录运行。需要 x64 Python 3.11+、Visual Studio 2022 C++ x64 构建工具和 Windows SDK。测试样片由 PATH 中带 libx264、libx265、libaom-av1、libvpx-vp9 与 AAC 编码器的 ffmpeg 生成。处理器本身不运行 ffmpeg.exe。
 

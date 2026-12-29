@@ -22,10 +22,10 @@
 
 ## 业务约定
 
-- [内容控制](../../crates/iris/src/ui/content_control.rs)按当前窗口显示的内容、用户绑定和有效动作决定按钮与按键的含义。控制窗转发时再次核对目标。到达边界、目标已经更换或原动作不可用时停下，不能顺手操作另一个列表。
-- [播放导航](../../crates/iris-app/src/catalog/navigation.rs)区分保存在磁盘上的列表和当前播放安排。明确选中一个来源后，历史列表仍可手动打开。当前安排里主动追加的条目按约定插播，结束后可以返回来源。普通打开和明确从手动列表播放仍能接续该列表。移除后再添加同一地址属于新的选择。
-- [打开操作](../../crates/iris-app/src/model/catalog_ops.rs)允许先浏览新目录，连续导航跟随当前选择。只有匹配的成功加载才能确认播放、更新历史及通知其他窗口。失败、取消和迟到回报不能替用户消费条目。
-- [窗口尺寸](../../crates/iris/src/ui/chrome/geometry.rs)只在计算依赖媒体时绑定媒体身份。换片后作废旧缩放，固定尺寸保持有效。仅当系统报告的正常窗口边界已与当前请求吻合时，才允许补记缺失的确认。不得为补记再发一次缩放命令。
+- [内容控制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/content_control.rs)按当前窗口显示的内容、用户绑定和有效动作决定按钮与按键的含义。控制窗转发时再次核对目标。到达边界、目标已经更换或原动作不可用时停下，不能顺手操作另一个列表。
+- [播放导航](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/catalog/navigation.rs)区分保存在磁盘上的列表和当前播放安排。明确选中一个来源后，历史列表仍可手动打开。当前安排里主动追加的条目按约定插播，结束后可以返回来源。普通打开和明确从手动列表播放仍能接续该列表。移除后再添加同一地址属于新的选择。
+- [打开操作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/catalog_ops.rs)允许先浏览新目录，连续导航跟随当前选择。只有匹配的成功加载才能确认播放、更新历史及通知其他窗口。失败、取消和迟到回报不能替用户消费条目。
+- [窗口尺寸](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs)只在计算依赖媒体时绑定媒体身份。换片后作废旧缩放，固定尺寸保持有效。仅当系统报告的正常窗口边界已与当前请求吻合时，才允许补记缺失的确认。不得为补记再发一次缩放命令。
 
 ## 如何复验
 

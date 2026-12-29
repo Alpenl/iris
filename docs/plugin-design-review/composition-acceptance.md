@@ -10,10 +10,10 @@
 
 | 责任 | 代码与裁决 |
 | --- | --- |
-| 声明与审核 | [视图校验](../../crates/iris-api/src/workbench_view/validate.rs)、[清单](../../crates/iris-api/src/v2/manifest.rs)、[归档](../../crates/iris-plugin-host/src/package/bundle.rs)和[作者工具](../../crates/iris-plugin-sdk/examples/validate-manifest.rs)按角色及每份贡献分别推导字段与命令。全包合并只用于一致性检查和完整快照。无跨包命令寻址 |
-| 请求归属 | [窗口使用集合](../../crates/iris-plugin-host/src/ui/components.rs)保留实际挂载、独立原生使用、预设和已接纳 HUD。[Hub](../../crates/iris-plugin-host/src/hub/dispatch.rs)核对安装、摘要、窗口与代次。按键释放复核按下时语义，窗口按实际挂载清理 |
-| 结果与状态 | [Actor 回执](../../crates/iris-plugin-host/src/actor/component.rs)在进入 Guest 前取得执行权。回执和待投影的最新状态置于同一使用期，队列只搬运一次可执行负载。按提供者和窗口保留一个在途操作。通知丢失时仍有终态及截止时间，刷新状态不重放操作 |
-| 呈现 | [宿主工具区](../../crates/iris/src/ui/workbench_view/layout/tools.rs)负责信任来源、选择、容量、确认状态和退出。只显示当前贡献需要的字段。插件不能扩展宿主动作权限。无组件时保留原布局 |
+| 声明与审核 | [视图校验](../../crates/iris-api/src/workbench_view/validate.rs)、[清单](../../crates/iris-api/src/v2/manifest.rs)、[归档](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/package/bundle.rs)和[作者工具](../../crates/iris-plugin-sdk/examples/validate-manifest.rs)按角色及每份贡献分别推导字段与命令。全包合并只用于一致性检查和完整快照。无跨包命令寻址 |
+| 请求归属 | [窗口使用集合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/components.rs)保留实际挂载、独立原生使用、预设和已接纳 HUD。[Hub](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs)核对安装、摘要、窗口与代次。按键释放复核按下时语义，窗口按实际挂载清理 |
+| 结果与状态 | [Actor 回执](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/component.rs)在进入 Guest 前取得执行权。回执和待投影的最新状态置于同一使用期，队列只搬运一次可执行负载。按提供者和窗口保留一个在途操作。通知丢失时仍有终态及截止时间，刷新状态不重放操作 |
+| 呈现 | [宿主工具区](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/tools.rs)负责信任来源、选择、容量、确认状态和退出。只显示当前贡献需要的字段。插件不能扩展宿主动作权限。无组件时保留原布局 |
 | 使用期 | [计时示例](../../examples/plugins/watch-stats/src/lib.rs)按窗口持有自然时间、手动偏好和预设状态。首次选用开始，重置、徽标、侧栏和 HUD 使用同一份数据。停止与待机分开，保留独立使用时不会因关闭影院而停用 |
 | 既有风险 | 本轮处理原评审 B 的虚假操作反馈、C 的区域释放及 E、F 的组合和契约问题。A 的跨窗更新候选归属与 D 的初始化确认策略仍按[统一设计第十节](https://github.com/Alpenl/iris/issues/338#issuecomment-7996580379)单独处理。初始化成功不能保证首个业务动作成功，业务失败不能自动回滚已写入数据 |
 
@@ -35,11 +35,11 @@
 
 ### 验收暴露的故障
 
-- [原生照片](../../crates/iris/src/ui/native_photo.rs)在首次加载途中收到重绘。旧会话仍是空闲或视频状态，清理视图会一并取消刚开始的照片解码，让合法 PNG 回退到 mpv。修复后，等待本地文件打开期间保留解码，真正离开照片或清除历史仍使它失效。本地连续三轮检查空配置、50 个无关包、单个规则、安全模式、第二窗口和重启，18 次打开都观察到原生照片。
-- [队列容量测试](../../crates/iris-plugin-host/src/hub/tests.rs)使用的插件在收到窗口事件后会发一条通知。目录已就绪时它可能尚未入队，测试原本提前清空了信箱。现在先等到这条真实通知，再断言普通通知 24 条、生命周期保留位 8 条、溢出标记以及排空后的 32 条记录。生产限额未变。
+- [原生照片](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/native_photo.rs)在首次加载途中收到重绘。旧会话仍是空闲或视频状态，清理视图会一并取消刚开始的照片解码，让合法 PNG 回退到 mpv。修复后，等待本地文件打开期间保留解码，真正离开照片或清除历史仍使它失效。本地连续三轮检查空配置、50 个无关包、单个规则、安全模式、第二窗口和重启，18 次打开都观察到原生照片。
+- [队列容量测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/tests.rs)使用的插件在收到窗口事件后会发一条通知。目录已就绪时它可能尚未入队，测试原本提前清空了信箱。现在先等到这条真实通知，再断言普通通知 24 条、生命周期保留位 8 条、溢出标记以及排空后的 32 条记录。生产限额未变。
 - [Windows 自动化](../../scripts/test-window-interactions.py)初次在表盘滑块就绪前超时。现在使用进程的主窗口句柄取得 UI Automation 元素并核对归属，区分助手提前退出和启动超时。回归检查替换媒体后旧元素失效、新元素可聚焦、值可写和仅定位一次。各组使用隔离配置，出现失败会继续执行其他组，在报告列出失败组并返回失败。
-- [标准窗口的工具区](../../crates/iris/src/ui/workbench_view/layout/tools.rs)在 Windows 的 960×640 窗口原先只排下两项。本地复现时又发现，把第三项放回横排后，单列列表的第六项会被裁掉。现在先留出 72 个逻辑像素给“更多”，每项占 274 个逻辑像素，另留 6 个像素的间距，工具区可用宽度达到 912 时能排三项。展开列表在可用宽度达到 844 时分两列，窄窗保留单列和滚动。测试在打开工作台后设置并读取实际窗口尺寸，仍要求六个候选、三个可见位置、窄窗保留置顶项和非重叠命中区。
-- [控制实例的回收](../../crates/iris-plugin-host/src/hub/plugin_state.rs)原来先查退出状态、再查线程是否已经结束。Intel 作业卡在手动重试后等待再次暂停。本地用临时同步延迟复现，读到 `Stopping` 后，线程转入 `Failed(InvalidArgument)` 并结束。宿主仍按第一次读到的状态回收，漏记初始化失败。两个回收入口现在共用一次判断，先确认线程结束，再检查最终状态。相同交错重测通过，临时延迟已移除。[重试测试](../../crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)同时确认只实例化一次、目录重新暂停和磁盘故障计数回到 2，避免把重试前的目录当作本次完成。未放宽超时或重试次数。
+- [标准窗口的工具区](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/tools.rs)在 Windows 的 960×640 窗口原先只排下两项。本地复现时又发现，把第三项放回横排后，单列列表的第六项会被裁掉。现在先留出 72 个逻辑像素给“更多”，每项占 274 个逻辑像素，另留 6 个像素的间距，工具区可用宽度达到 912 时能排三项。展开列表在可用宽度达到 844 时分两列，窄窗保留单列和滚动。测试在打开工作台后设置并读取实际窗口尺寸，仍要求六个候选、三个可见位置、窄窗保留置顶项和非重叠命中区。
+- [控制实例的回收](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/plugin_state.rs)原来先查退出状态、再查线程是否已经结束。Intel 作业卡在手动重试后等待再次暂停。本地用临时同步延迟复现，读到 `Stopping` 后，线程转入 `Failed(InvalidArgument)` 并结束。宿主仍按第一次读到的状态回收，漏记初始化失败。两个回收入口现在共用一次判断，先确认线程结束，再检查最终状态。相同交错重测通过，临时延迟已移除。[重试测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)同时确认只实例化一次、目录重新暂停和磁盘故障计数回到 2，避免把重试前的目录当作本次完成。未放宽超时或重试次数。
 
 ### T01–T14 证据与限制
 
@@ -47,16 +47,16 @@
 | --- | --- | --- |
 | T01 | 当前示例仅同步清单版本。另用 v0.0.54 未改动的 Deep Cinema 归档跑通新组件，操作前后 SHA-256 一致。只装影院再装工具，发现阶段 Wasm 实例数为 0。禁用、重新启用、卸载及同包重装后旧挂载或安装身份失效 | 实窗验证安装和退出，禁用与重装在宿主测试验证 |
 | T02 | 拒绝未注册目标、跨包目标、私有动作、同字段异型、回退交互、缺少订阅、低版本及缺少 Overlay 声明。主视图与辅助窗不能借组件权限。旧静态样本通过 | [API 测试](../../crates/iris-api/src/workbench_view/tests.rs)检查文件和路径，[归档矩阵](../../scripts/run-plugin-v2-ci.py)检查三端判定。未逐字符比较全部本地化消息 |
-| T03 | 两个同名提供者、同窗两挂载和第二窗口独立。冷启动和已有实例接入分开。错挂载、私有命令和重复输入被拒绝，确认只出现在发起处 | [受控 Wasm](../../crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)记录回调完成时的窗口 ID，[真实示例](../../crates/iris-plugin-host/tests/plugin_v2_examples.rs)另验计时、重置和 HUD |
+| T03 | 两个同名提供者、同窗两挂载和第二窗口独立。冷启动和已有实例接入分开。错挂载、私有命令和重复输入被拒绝，确认只出现在发起处 | [受控 Wasm](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)记录回调完成时的窗口 ID，[真实示例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_examples.rs)另验计时、重置和 HUD |
 | T04 | Hub 开始分发和 Actor 领取前分别关掉发起工作台，立即在同窗重挂。两次原请求均未进入业务回调。另一次在 Actor 已出队时由另一个窗口禁用，目标窗口未轮询，执行权仍被拒绝 | 使用测试构建中的暂停点。退出和禁用通过窗口接口触发，未用系统鼠标精确控制线程交错 |
-| T05 | 在 Wasm 返回且回执尚未提交、回执已确认但窗口未轮询两个位置退出。发起窗口和另一窗口各执行一次。保留的侧栏有结果，第二挂载与重挂入口均无旧确认 | 同一条命令的业务事实和一次性提示分别断言。由[回执测试](../../crates/iris-plugin-host/src/actor/tests/windows.rs)另验超时后仍可推进合法修订，终态仍为未知 |
+| T05 | 在 Wasm 返回且回执尚未提交、回执已确认但窗口未轮询两个位置退出。发起窗口和另一窗口各执行一次。保留的侧栏有结果，第二挂载与重挂入口均无旧确认 | 同一条命令的业务事实和一次性提示分别断言。由[回执测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/tests/windows.rs)另验超时后仍可推进合法修订，终态仍为未知 |
 | T06 | 空回复、重复结果、错误使用期、错误字段、重复快照、缺快照、相同修订不同值均无虚假成功。102、103、104、103、102 最终保留 104。业务拒绝与执行故障分开 | Actor 单测、队列拒绝和超时测试。超时不证明写入失败 |
 | T07 | 按真实时钟计时，暂停、倍速、定位、换片、长间隔及重置由 Guest 单测覆盖。两个实窗布局均从 0 开始、播放增长、暂停重置为 0 | 长间隔用可控时钟，不宣称经过整机休眠测试 |
 | T08 | 显式目标值、重复开启、预设前后的手动偏好、原生关闭、独立保留和无权限拒绝有测试。另验开启 HUD 的执行中、拒绝、等待窗口接纳和取走投影四个状态。两个实窗均观察到 HUD 值和已接纳槽位同步开关 | 接纳不等于屏幕像素可见。遮挡、撤权和预设组合未逐一做人工视觉验收 |
-| T09 | 组件命令只带使用期、本地贡献、命令及有限输入。夹带调速或剪贴板被拒。原生 1.5× 同值手动接管沿用[应用层测试](../../crates/iris-app/src/model/tests/wave3.rs)。示例不再提前报告播放器动作成功 | 没有新增通用跨包数据读取或替用户接管自动规则的入口 |
+| T09 | 组件命令只带使用期、本地贡献、命令及有限输入。夹带调速或剪贴板被拒。原生 1.5× 同值手动接管沿用[应用层测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests/wave3.rs)。示例不再提前报告播放器动作成功 | 没有新增通用跨包数据读取或替用户接管自动规则的入口 |
 | T10 | 960×640 六项争三位，564×640 保留一项。长英文标题下实际点击区不交叠。优先显示后 Enter 打开列表，Tab 进入首项，Esc 回到“更多”，空格重开。隐藏、恢复、置顶、拖动退出均有记录。选择器前后实例数、回调数不变 | 开发阶段在 macOS 2× 窗口核对了实际 AccessKit 树。尚缺读屏软件实际朗读、真机触控及不同系统缩放的核对 |
 | T11 | 同片关开区域不恢复旧节点。暂停 Hub，在另一窗口排入命令后填满剩余 63 位，重挂入口的新请求收到背压且没有等待项。另一窗口先取到确认。原生使用保留侧栏，最后理由移除后节点清空、使用期弱引用失效 | 慢窗口、队列满和重挂在同一测试覆盖。独立供流及区域回收在各自路径验证，未把持续网络传输纳入同一压力运行 |
-| T12 | [一次授权的受控接收者](../../crates/iris-plugin-host/src/subtitle_transfer.rs)记录实际载荷。拒绝授权、同名键换安装、换摘要、旧轨道修订均无交付。写入后模拟丢失响应，第二次请求被拒，只交付一次 | 使用现有字幕传输授权与请求边界做模型验证，未交付词典、生词本或远端写入查询 |
+| T12 | [一次授权的受控接收者](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/subtitle_transfer.rs)记录实际载荷。拒绝授权、同名键换安装、换摘要、旧轨道修订均无交付。写入后模拟丢失响应，第二次请求被拒，只交付一次 | 使用现有字幕传输授权与请求边界做模型验证，未交付词典、生词本或远端写入查询 |
 | T13 | 最低宿主、冻结包、候选宿主、保持安装身份升级、替换摘要、重装、初始化故障、首命令故障、安全模式均有分项证据 | 见下节。没有以安装校验替代第三方账号登录与播放 |
 | T14 | 独立归档的同一统计工具分别进入底栏与顶栏。另一个声明包复用局部 ID 且能直接控制播放，`study.tools` 不混入 `media.tools` | 两种布局由仓库示例模拟独立作者。macOS 与 Windows 记录见下表。没有证明两个独立团队可互换任意业务数据 |
 
@@ -79,9 +79,9 @@
 
 压力测试发现并修正了三个会影响真实操作的时序问题。
 
-- 最后一个挂载在重置回调已经完成、结果尚未交付时退出，同片立即重开。修复前，测试两次读到同一使用期 ID，旧侧栏有机会进入新工作台。修复后，[最后一个使用者释放](../../crates/iris-plugin-host/src/ui/components.rs)会立即关闭临时投影。新挂载获得独立使用期，旧回包不再生成侧栏或确认，旧使用期引用随回调释放。明确开启 HUD 的操作仍可完成，等待期间新入口收到忙，拒绝后结束等待，成功后由窗口接纳展示节点并决定独立使用。
-- 禁用可能发生在 Actor 出队之后、领取执行权之前。原先这时会把尚未进入业务回调的操作算作“结果未知”。[领取执行权](../../crates/iris-plugin-host/src/actor/component.rs)时会在同一临界区复核 Actor 的取消标志。另一窗口已禁用时，本窗口不用先轮询目录。
-- 定位可能刚好发生在取出消息与选择窗口代次之间。切换中的窗口暂时没有准备好，原先会丢弃仍然有效的重置请求。复现时，播放定位序号从 0 变为 1，窗口上下文没有改变。[回调选择](../../crates/iris-plugin-host/src/actor/mailbox/windows.rs)现在等当前切换结束后再使用最新代次。关闭、停用或作用域失效仍会终止交付。状态查询和输出交付保持非阻塞。
+- 最后一个挂载在重置回调已经完成、结果尚未交付时退出，同片立即重开。修复前，测试两次读到同一使用期 ID，旧侧栏有机会进入新工作台。修复后，[最后一个使用者释放](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/components.rs)会立即关闭临时投影。新挂载获得独立使用期，旧回包不再生成侧栏或确认，旧使用期引用随回调释放。明确开启 HUD 的操作仍可完成，等待期间新入口收到忙，拒绝后结束等待，成功后由窗口接纳展示节点并决定独立使用。
+- 禁用可能发生在 Actor 出队之后、领取执行权之前。原先这时会把尚未进入业务回调的操作算作“结果未知”。[领取执行权](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/component.rs)时会在同一临界区复核 Actor 的取消标志。另一窗口已禁用时，本窗口不用先轮询目录。
+- 定位可能刚好发生在取出消息与选择窗口代次之间。切换中的窗口暂时没有准备好，原先会丢弃仍然有效的重置请求。复现时，播放定位序号从 0 变为 1，窗口上下文没有改变。[回调选择](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox/windows.rs)现在等当前切换结束后再使用最新代次。关闭、停用或作用域失效仍会终止交付。状态查询和输出交付保持非阻塞。
 
 在修复后的整合分支上用同一份测试二进制连续执行 100 轮，每轮 9 项，共 900 次通过。用例覆盖双窗口与禁用、四个退出时间点、最后一个挂载退出后立即重开、窗口代次切换、取消、HUD 接纳、快照原子性、信箱预留容量，以及初始化失败后的回滚与手动重试。按测试名复跑可使用以下命令。
 
@@ -119,7 +119,7 @@ cargo test --locked -p iris-plugin-host --lib -- component_ mailbox_next_holds i
 | 同一安装更新后丢失隐藏与优先展示 | 布局按安装和节点关联，执行同意仍校验双方摘要。原地升级保留布局并要求重新选用，重装两者都不继承 |
 | 同片连续定位每次清空时钟，实际播放 1,200 毫秒却累计为零 | 只在媒体或上下文切换时重建时钟锚点。验证连续定位、暂停、结束使用后的快照及再次启动 |
 
-核对入口为[宿主生命周期测试](../../crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)、[工作台布局测试](../../crates/iris/src/ui/workbench_view/layout/tools.rs)和[计时示例测试](../../examples/plugins/watch-stats/src/lib.rs)。队列边界由受控调度复现，时钟使用可控输入，实窗另验真实归档与交互。
+核对入口为[宿主生命周期测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)、[工作台布局测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/tools.rs)和[计时示例测试](../../examples/plugins/watch-stats/src/lib.rs)。队列边界由受控调度复现，时钟使用可控输入，实窗另验真实归档与交互。
 
 保留按窗口和提供者共享的状态与单个回执槽。每个挂载各建一份业务状态会让原生入口和工作台计时分叉，给每个按钮增加重试队列又会重复执行重置。现有 Hub 和 Actor 足以承担调度，本轮没有引入通用插件互调、跨包数据通道或额外线程。
 

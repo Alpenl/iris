@@ -41,9 +41,9 @@ class Fixture(unittest.TestCase):
         self.enterContext(redirect_stderr(self.log))
         self.enterContext(patch.object(report, "ROOT", self.root))
         write(self.root / ".gitignore", b"/target\n/out\n")
-        write(self.root / "crates/iris/src/main.rs", b"fn main() {}")
+        write(self.root / "apps/desktop/src/main.rs", b"fn main() {}")
         write(self.root / "Cargo.toml",
-              b'[workspace]\nmembers=["crates/iris"]\n[workspace.package]\nversion="0.0.1"\n')
+              b'[workspace]\nmembers=["apps/desktop"]\n[workspace.package]\nversion="0.0.1"\n')
         for path in ("docs/TESTING.md", "docs/PLUGIN_V2_ARCHITECTURE.md"):
             write(self.root / path, (SCRIPTS.parent / path).read_bytes())
         self.git("init", "-q")
@@ -142,7 +142,7 @@ class Cleanup(Fixture):
         for lock in disk.LOCKS:
             write(self.debug / lock)
         write(self.target / "CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n")
-        write(self.debug / "iris.d", os.fsencode(f"{self.debug}/iris: {self.root}/crates/iris/src/main.rs\n"))
+        write(self.debug / "iris.d", os.fsencode(f"{self.debug}/iris: {self.root}/apps/desktop/src/main.rs\n"))
         self.binary = write(self.debug / "iris", b"tested binary")
         base = self.debug / "incremental/iris-030j9dcy7u46c"
         self.lock = write(base / "s-hp0hl2ryih-0js8e6r.lock")

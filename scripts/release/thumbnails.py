@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import tempfile
 
-SOURCE = Path(__file__).resolve().parents[2] / "crates/iris/native/thumbnails"
+SOURCE = Path(__file__).resolve().parents[2] / "apps/desktop/native/thumbnails"
 SERVER = "IrisThumbnail.dll"
 CONTROL = "iris-thumbnails.exe"
 EXTENSION = "IrisThumbnails.appex"

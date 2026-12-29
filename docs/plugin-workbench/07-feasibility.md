@@ -28,7 +28,7 @@ Zed 在[官方公告](https://zed.dev/blog/gpui-own-repository)中说明 GPUI �
 
 ## 2. 将当前 Iris 换到 0.3.0 会发生什么
 
-对同一份源码做临时复制。候选仅把根清单中的 `gpui` 换成 `=0.3.0`，加入同版 `gpui_platform`，两者均关闭直接依赖的默认特性。将 [iris 清单](../../crates/iris/Cargo.toml)中的 `font-kit`、`runtime_shaders` 移到平台包，把[程序入口](../../crates/iris/src/main.rs)改为 `gpui_platform::application()` 并移除旧导入。其余源码不改。在副本内重新解析依赖，两次都用 `CARGO_INCREMENTAL=0 cargo check --locked -p iris --message-format=short`，候选开 3 个编译任务，对照因磁盘空间限制以 2 个任务续跑。范围限 macOS 默认开发配置。
+对同一份源码做临时复制。候选仅把根清单中的 `gpui` 换成 `=0.3.0`，加入同版 `gpui_platform`，两者均关闭直接依赖的默认特性。将 [iris 清单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/Cargo.toml)中的 `font-kit`、`runtime_shaders` 移到平台包，把[程序入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs)改为 `gpui_platform::application()` 并移除旧导入。其余源码不改。在副本内重新解析依赖，两次都用 `CARGO_INCREMENTAL=0 cargo check --locked -p iris --message-format=short`，候选开 3 个编译任务，对照因磁盘空间限制以 2 个任务续跑。范围限 macOS 默认开发配置。
 
 | 检查 | 结果 |
 | --- | --- |
@@ -39,12 +39,12 @@ Zed 在[官方公告](https://zed.dev/blog/gpui-own-repository)中说明 GPUI �
 
 | 影响面 | 已观察到的变化 | 迁移时怎样判定可用 |
 | --- | --- | --- |
-| [窗口管理](../../crates/iris/src/ui/window_manager.rs) | [新版开窗](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/app.rs#L1768)返回任务。当前 `open_window_inner` 同步创建会话、取得句柄、登记窗口，再返回 ID。异步上下文更新与关窗回调签名也有变化 | 发起时标记正在打开，完成时核对请求仍有效，成功才登记。失败、退出、取消都释放预留和会话。连续打开两个不同文件、连点同一辅助窗、启动中退出各测一次。等待期间不重复建会话，不遗留孤窗 |
-| [按键](../../crates/iris/src/ui/actions.rs)、焦点与菜单 | 动态键名不能再借给静态 `Keystroke::parse`。[上游解析入口](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/platform/keystroke.rs#L120)提供 `parse_with_os`。焦点移动需要上下文，菜单须明确禁用状态 | 核对用户改键、两端 `secondary-`、IME、焦点回退、禁用项和 Esc。一次按键只能触发一个动作 |
-| [文字省略](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/crates/iris/src/ui/kit/ellipsis.rs#L36-L43)、[输入框](../../crates/iris/src/ui/kit/text_field.rs)、[插件覆盖层](../../crates/iris/src/ui/plugin_runtime/overlay.rs) | 换行、截断、文字区段及绘制参数变化，`IntoElement` 实现冲突 | 中英混排、组合输入、长标题、高 DPI、截断及选区按实际像素和命中验收 |
+| [窗口管理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs) | [新版开窗](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/app.rs#L1768)返回任务。当前 `open_window_inner` 同步创建会话、取得句柄、登记窗口，再返回 ID。异步上下文更新与关窗回调签名也有变化 | 发起时标记正在打开，完成时核对请求仍有效，成功才登记。失败、退出、取消都释放预留和会话。连续打开两个不同文件、连点同一辅助窗、启动中退出各测一次。等待期间不重复建会话，不遗留孤窗 |
+| [按键](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs)、焦点与菜单 | 动态键名不能再借给静态 `Keystroke::parse`。[上游解析入口](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/platform/keystroke.rs#L120)提供 `parse_with_os`。焦点移动需要上下文，菜单须明确禁用状态 | 核对用户改键、两端 `secondary-`、IME、焦点回退、禁用项和 Esc。一次按键只能触发一个动作 |
+| [文字省略](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/crates/iris/src/ui/kit/ellipsis.rs#L36-L43)、[输入框](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs)、[插件覆盖层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_runtime/overlay.rs) | 换行、截断、文字区段及绘制参数变化，`IntoElement` 实现冲突 | 中英混排、组合输入、长标题、高 DPI、截断及选区按实际像素和命中验收 |
 | 滚动、指针与列表 | 滚动偏移由尺寸变为点，列表句柄借用变化，滚轮接口出现弃用警告，原隐藏光标枚举项不可用 | 触控板和鼠标分别测。确认拖动不穿透、长列表定位正确、视频空闲隐藏光标只影响目标窗口 |
 
-另外有两个编译检查覆盖不到的风险。macOS [视频层](../../crates/iris/src/video/mac.rs)依赖 NSView 层级与透明合成。Windows [视频层](../../crates/iris/src/video/windows.rs)依赖同一 HWND 上的 D3D11 与 DirectComposition。分别验证播放、暂停、缩放、全屏、跨屏、照片切视频、窗口关闭和图形资源恢复。重新核对[决议 2.4](../DECISIONS.md)中关于旧 Objective-C 依赖的理由，不能由框架升版直接推出 Iris 也应同时替换原生桥接。
+另外有两个编译检查覆盖不到的风险。macOS [视频层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/video/mac.rs)依赖 NSView 层级与透明合成。Windows [视频层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/video/windows.rs)依赖同一 HWND 上的 D3D11 与 DirectComposition。分别验证播放、暂停、缩放、全屏、跨屏、照片切视频、窗口关闭和图形资源恢复。重新核对[决议 2.4](../DECISIONS.md)中关于旧 Objective-C 依赖的理由，不能由框架升版直接推出 Iris 也应同时替换原生桥接。
 
 ## 3. 双窗进度环实验
 
@@ -57,7 +57,7 @@ Zed 在[官方公告](https://zed.dev/blog/gpui-own-repository)中说明 GPUI �
 | 在顶部松开两次，随后点击右侧 (216, 120) 和缺口 (120, 216) | A 的列表依次为 120、200，重复释放和缺口都没有额外提交 |
 | 再按下顶部，Esc 取消后松开，按一次右方向键 | A 最终为 `[120, 200, 85]`，B 为空。两窗的临时值均已清除 |
 
-**结果的边界**　验证了路径构造、GPUI 绘制回调、事件分发与窗口局部状态。两个窗口各自持有独立的 `Dial`，没有共享偏好、资源或供流。没有读回 GPU 像素。此实验固定画布尺寸与坐标原点，只做进度环。拖动仍限制在半径 82–110 内，进入缺口时保留上次值。[契约 §5](06-minimal-contracts.md#5-把一次拖动算清楚)要求的跨带拖动、端点锁定尚未验证。中央键、失焦和窗外捕获、媒体切换、遮挡时取消、mpv 回执与超时也需另测。后续要在真实音频上复核实际落点，不能直接复用[已有时间轴](../../crates/iris/src/ui/controls/timeline.rs)按下时可能立即跳转的行为。
+**结果的边界**　验证了路径构造、GPUI 绘制回调、事件分发与窗口局部状态。两个窗口各自持有独立的 `Dial`，没有共享偏好、资源或供流。没有读回 GPU 像素。此实验固定画布尺寸与坐标原点，只做进度环。拖动仍限制在半径 82–110 内，进入缺口时保留上次值。[契约 §5](06-minimal-contracts.md#5-把一次拖动算清楚)要求的跨带拖动、端点锁定尚未验证。中央键、失焦和窗外捕获、媒体切换、遮挡时取消、mpv 回执与超时也需另测。后续要在真实音频上复核实际落点，不能直接复用[已有时间轴](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/timeline.rs)按下时可能立即跳转的行为。
 
 **无障碍**　0.3.0 提供[原生辅助功能接入](https://gpui.rs/docs/app/accessibility/)。实验已注册滑块角色、名称、范围、步长及增减动作。三次均为 `enabled=true, active=false`。读屏器未接入，没有验证实际树、系统调节回调、朗读顺序和焦点。下一轮用 VoiceOver 和 Windows 讲述人分别从 80 秒加一步，核对每次只提交 85 秒一次。
 
@@ -93,7 +93,7 @@ cargo +1.100.0 run --manifest-path "$probe/Cargo.toml"
 
 **共享偏好会同步到其他窗口。** 用仓库现有的调试程序创建 A、B 两窗。按稳定窗口 ID 确认 A 在查看照片、B 空闲。在 A 选用内置 daylight，切到 B 后也读到 daylight，两窗占用状态保持原样。这符合当前共享设置的设计。以后切换本窗工作台时，不能经过同一个共享主题写回入口。
 
-**旧图标地址可读到新包的字节。** 在独立进程中直接编译本次源码的 [assets.rs](../../crates/iris/src/assets.rs) 与 `iris-api`，链接 GPUI 0.3.0，依次调用 `set_theme_icon_overrides` 装入名称均为 `play`、内容分别带 A 和 B 标记的 SVG。每次用 `custom_icon_path("play")` 取得地址，通过 `AssetSource::load` 读取。结果如下。
+**旧图标地址可读到新包的字节。** 在独立进程中直接编译本次源码的 [assets.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/assets.rs) 与 `iris-api`，链接 GPUI 0.3.0，依次调用 `set_theme_icon_overrides` 装入名称均为 `play`、内容分别带 A 和 B 标记的 SVG。每次用 `custom_icon_path("play")` 取得地址，通过 `AssetSource::load` 读取。结果如下。
 
 | 请求时间 | 地址 | 读到的内容 |
 | --- | --- | --- |
@@ -101,7 +101,7 @@ cargo +1.100.0 run --manifest-path "$probe/Cargo.toml"
 | 再装入 B | `theme-icons/2/play.svg` | B |
 | 用 A 的旧地址再读一次 | `theme-icons/1/play.svg` | **B** |
 
-[主题同步](../../crates/iris/src/ui/workbench_ctrl.rs)替换进程级图标表。加载时忽略路径中的版本，只查当前表内的文件名。此处直接测了加载器，未模拟 GPUI 缓存命中率或声称用户已看到错图。
+[主题同步](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs)替换进程级图标表。加载时忽略路径中的版本，只查当前表内的文件名。此处直接测了加载器，未模拟 GPUI 缓存命中率或声称用户已看到错图。
 
 建议由宿主按工作台实例和资源代次解析地址。仍持有合法引用时读回原内容，释放后旧地址失效，绝不回退到当前同名文件。相同资源可共享不可变字节。验收时让 A 连续重载两次，B 保持原样，最后再送达 A 的旧请求。退出后复核引用和内存是否释放。
 
@@ -124,8 +124,8 @@ cargo +1.100.0 run --manifest-path "$probe/Cargo.toml"
 
 **仍有两项前置风险。**
 
-1. [启动入口](../../crates/iris/src/main.rs)尚未实现[专题 07](01-product.md#07--性能故障隔离与恢复)确定的三种入口。[窗口初始化](../../crates/iris/src/ui/window_manager.rs)会建立插件宿主与更新器，[宿主开窗](../../crates/iris-plugin-host/src/product.rs)还可能再建 Hub。应在启动文件转发和预设恢复前决定本次进程模式，验证后续开窗、恢复和更新都不会绕过选择。用损坏插件、已有实例、本地文件、原生管理和退出分别验收。不要用本次目录故障代替显式安全启动。
-2. [扫描登记](../../crates/iris-plugin-host/src/hub/jobs.rs)会把启用状态用于初始化 `restart`。[工作线程](../../crates/iris-plugin-host/src/hub/worker.rs)有窗口后可以提交加载任务，同时加载上限为二。并发上限不能证明无关插件启动数为零。下一轮分别统计发现、读包、编译、Wasm 实例化和入口调用，区分内嵌插件与测试插件。使用同一正式配置测无插件和 50 个无关插件，排除恢复和授权后台任务后，要求无关实例化与入口调用均为零。
+1. [启动入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs)尚未实现[专题 07](01-product.md#07--性能故障隔离与恢复)确定的三种入口。[窗口初始化](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)会建立插件宿主与更新器，[宿主开窗](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/product.rs)还可能再建 Hub。应在启动文件转发和预设恢复前决定本次进程模式，验证后续开窗、恢复和更新都不会绕过选择。用损坏插件、已有实例、本地文件、原生管理和退出分别验收。不要用本次目录故障代替显式安全启动。
+2. [扫描登记](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/jobs.rs)会把启用状态用于初始化 `restart`。[工作线程](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)有窗口后可以提交加载任务，同时加载上限为二。并发上限不能证明无关插件启动数为零。下一轮分别统计发现、读包、编译、Wasm 实例化和入口调用，区分内嵌插件与测试插件。使用同一正式配置测无插件和 50 个无关插件，排除恢复和授权后台任务后，要求无关实例化与入口调用均为零。
 
 ## 6. 下一步的通过条件
 

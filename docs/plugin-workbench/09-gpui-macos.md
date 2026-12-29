@@ -14,7 +14,7 @@
 
 ## 1. NativeView 与真实视频
 
-**验证问题**　Iris 目前自行把 [mpv 视频层](../../crates/iris/src/video/mac.rs)放在 GPUI 下面。若让 [NativeView](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/window/native_view.rs)负责放置原生视图，移动布局时能否保持同一条播放会话，画面和点击是否都按裁剪区工作？
+**验证问题**　Iris 目前自行把 [mpv 视频层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/video/mac.rs)放在 GPUI 下面。若让 [NativeView](https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/window/native_view.rs)负责放置原生视图，移动布局时能否保持同一条播放会话，画面和点击是否都按裁剪区工作？
 
 [视频实验](../../scripts/probes/gpui_macos/video.m)用 FFmpeg 生成 320 × 180、24 帧每秒的无声本地片段，每半秒交替红蓝两色。libmpv 通过 OpenGL 渲染到 CAOpenGLLayer，NSView 只交给 GPUI 一次。关闭用户配置、脚本、音频和硬件解码。GPUI 在视频左上方绘制 48 × 32 点的绿色遮挡控件。每阶段从本进程窗口读三次像素，用三次窗口内合成点击检查事件去向。
 
@@ -30,7 +30,7 @@
 - **输入**　相对区域左上角分别点击 (36, 32)、(104, 32)、(200, 32)。第一点被绿色控件遮挡，后两点位于视频内。裁掉右半后第三点不再送给视频。检查的是每阶段两类接收方的总次数，未验证跨区域拖动、滚轮、焦点切换或真实硬件输入。
 - **播放与回收**　三轮每轮均只有一个 `FILE_LOADED`，渲染错误计数为 0。隐藏阶段播放位置仍推进，视频绘制次数分别保持在 98、98、97。实验在隐藏时主动停止提交画面，不能推断解码器停转或 GPUI 自动节电。恢复后画面继续变化。释放最后一个句柄后视图脱离父视图，未测 GPU 资源全部回收所需时间。
 
-**限制**　单窗口、单视口、固定显示器。实验使用主线程轮询更新标志，正式 Iris 使用登记过的渲染工作线程。未验证真实播放器中的色彩管理、HDR、硬解、全屏、跨屏、关窗竞态和并发供流。上游这一版的 NativeView 仅支持 macOS，原生视图按不透明内容处理，普通元素透明度和变换不会自动作用于它。[Windows 视频合成](../../crates/iris/src/video/windows.rs)仍需独立验证。
+**限制**　单窗口、单视口、固定显示器。实验使用主线程轮询更新标志，正式 Iris 使用登记过的渲染工作线程。未验证真实播放器中的色彩管理、HDR、硬解、全屏、跨屏、关窗竞态和并发供流。上游这一版的 NativeView 仅支持 macOS，原生视图按不透明内容处理，普通元素透明度和变换不会自动作用于它。[Windows 视频合成](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/video/windows.rs)仍需独立验证。
 
 **对工作台的直接影响**　按上游句柄规则，同一帧绘制多次只显示第一处，视图绑定创建时的窗口。首阶段只允许作品安排一个矩形媒体区，宿主在本窗持有视图。关联窗不借用同一句柄。视觉遮挡与拦截输入也须分开处理，本轮控件显式调用了 `occlude()`。后续要单测透明装饰、拖动跨越视频区和焦点回到宿主后的快捷键。
 

@@ -27,12 +27,12 @@
 
 | 当前实现 | 可以复用的做法 | 仍须验证的部分 |
 | --- | --- | --- |
-| [插件控件](../../crates/iris-api/src/workbench.rs)与[控件渲染](../../crates/iris/src/ui/plugin_ui/widgets.rs) | 行、列、输入框、按钮、滑块和列表项已有类型与宿主实现 | 能否将原生输入和自绘外观组合在同一布局中，重排后保持正确焦点 |
-| [矢量叠层](../../crates/iris-api/src/overlay.rs)与[绘制入口](../../crates/iris/src/ui/plugin_ui/overlay.rs) | 圆、折线、文字与可点击按钮已有实例 | 自绘圆弧如何获得连续拖动、键盘调节与可读的当前值 |
-| [原生图库](../../crates/iris/src/ui/photo_gallery.rs)与[缩略图请求](../../crates/iris/src/ui/photo_gallery.rs) | 由窗口可用宽度计算列数，按可见行生成内容，核对版本后请求图片 | 远端分页、异步排序和稳定条目标识。当前本地图库持有路径集合，不能据此断言远端大目录已解决 |
-| [窗口根布局 `IrisWindow::render`](../../crates/iris/src/ui/mod.rs)与[原生视口](../../crates/iris/src/ui/viewport.rs) | 复用 GPUI、媒体会话、合成和原生授权入口 | 移动视口后，视频合成、照片缩放中心、拖动与焦点都要按新的实际区域计算 |
+| [插件控件](../../crates/iris-api/src/workbench.rs)与[控件渲染](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets.rs) | 行、列、输入框、按钮、滑块和列表项已有类型与宿主实现 | 能否将原生输入和自绘外观组合在同一布局中，重排后保持正确焦点 |
+| [矢量叠层](../../crates/iris-api/src/overlay.rs)与[绘制入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/overlay.rs) | 圆、折线、文字与可点击按钮已有实例 | 自绘圆弧如何获得连续拖动、键盘调节与可读的当前值 |
+| [原生图库](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/photo_gallery.rs)与[缩略图请求](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/photo_gallery.rs) | 由窗口可用宽度计算列数，按可见行生成内容，核对版本后请求图片 | 远端分页、异步排序和稳定条目标识。当前本地图库持有路径集合，不能据此断言远端大目录已解决 |
+| [窗口根布局 `IrisWindow::render`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs)与[原生视口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport.rs) | 复用 GPUI、媒体会话、合成和原生授权入口 | 移动视口后，视频合成、照片缩放中心、拖动与焦点都要按新的实际区域计算 |
 
-现有[控件校验](../../crates/iris-plugin-host/src/validation/ui.rs)有 512 个控件的计数上限和嵌套深度检查，[叠层校验](../../crates/iris-plugin-host/src/validation/ui.rs)限制节点数量。[当前单条消息](../../crates/iris-api/src/v2/mod.rs)上限为 64 KiB。这些是现行约束。工作台的预算要通过原型测量，不能把一万张卡片一次塞入控件树，也不能靠放大上限解决。
+现有[控件校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs)有 512 个控件的计数上限和嵌套深度检查，[叠层校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs)限制节点数量。[当前单条消息](../../crates/iris-api/src/v2/mod.rs)上限为 64 KiB。这些是现行约束。工作台的预算要通过原型测量，不能把一万张卡片一次塞入控件树，也不能靠放大上限解决。
 
 ## 3. 谁决定每一块区域怎么摆
 
@@ -129,10 +129,10 @@
 
 | 已有依据 | 对技术设计的影响 |
 | --- | --- |
-| [应用级按键注册 `rebind_keys`](../../crates/iris/src/ui/actions.rs)会清空再注册按键，[核心键位表](../../crates/iris-core/src/keymap/mod.rs)已有保留动作 | 不能因 A 窗口切换工作台就重写共享键位。建议沿用现有键位与冲突检测，在事件所属窗口内解析临时映射 |
-| [导航层选择](../../crates/iris/src/ui/nav.rs)、[焦点恢复](../../crates/iris/src/ui/focus.rs)、[逐层退出](../../crates/iris/src/ui/state.rs)已有独立处理 | 插件快捷键只在当前可交互的范围内参与匹配。输入法、弹窗与原生恢复路径继续按宿主规则处理 |
-| [视口按下](../../crates/iris/src/ui/viewport.rs)、[松开与延迟单击](../../crates/iris/src/ui/chrome/pointer.rs)、[媒体指针规则](../../crates/iris-core/src/input.rs)共同决定拖窗、单击、双击、滚轮与缩放 | 插件和原生逻辑必须对同一手势作出一致决定。不能让两边各排一个稍后执行的点击 |
-| [文件拖入与系统媒体键](../../crates/iris/src/ui/mod.rs)由宿主接收，[用户触发事件](../../crates/iris-plugin-host/src/hub/client.rs)和[命令审核](../../crates/iris-plugin-host/src/actor/mailbox.rs)已有区分 | 允许工作台声明业务目标，保留系统路由与敏感命令校验。普通移动、定时器和异步完成不能获得真实点击的权限 |
+| [应用级按键注册 `rebind_keys`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs)会清空再注册按键，[核心键位表](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs)已有保留动作 | 不能因 A 窗口切换工作台就重写共享键位。建议沿用现有键位与冲突检测，在事件所属窗口内解析临时映射 |
+| [导航层选择](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/nav.rs)、[焦点恢复](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs)、[逐层退出](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/state.rs)已有独立处理 | 插件快捷键只在当前可交互的范围内参与匹配。输入法、弹窗与原生恢复路径继续按宿主规则处理 |
+| [视口按下](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport.rs)、[松开与延迟单击](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs)、[媒体指针规则](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/input.rs)共同决定拖窗、单击、双击、滚轮与缩放 | 插件和原生逻辑必须对同一手势作出一致决定。不能让两边各排一个稍后执行的点击 |
+| [文件拖入与系统媒体键](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs)由宿主接收，[用户触发事件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/client.rs)和[命令审核](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs)已有区分 | 允许工作台声明业务目标，保留系统路由与敏感命令校验。普通移动、定时器和异步完成不能获得真实点击的权限 |
 
 ## 9. 键盘、菜单与焦点
 
@@ -214,8 +214,8 @@
 
 ### 现有基础
 
-- [FieldCondition](../../crates/iris-api/src/workbench.rs)已能依据同一表单中某字段的值决定可见性。[播放快照](../../crates/iris-api/src/v2/source.rs)与[事件过滤](../../crates/iris-plugin-host/src/runtime/events.rs)已有状态交付和权限检查。现有快照不能直接当作工作台可任意读取的字段表。
-- [应用层时钟同步](../../crates/iris-app/src/plugins/mod.rs)把位置、倍速、暂停、缓冲和时长交给[叠层时钟](../../crates/iris-plugin-host/src/overlay/clock.rs)。原生位置通知之间可以估算媒体位置。[定时叠层](../../crates/iris-plugin-host/src/overlay.rs)会查找当前内容和下一处时间变化。没有连续动画时可[按下一处变化安排唤醒](../../crates/iris-app/src/plugins/enhance.rs)，有动画时由[原生绘制](../../crates/iris/src/ui/plugin_runtime/overlay.rs)请求下一帧。可复用这些行为，尚未实现完整的工作台绑定系统。
+- [FieldCondition](../../crates/iris-api/src/workbench.rs)已能依据同一表单中某字段的值决定可见性。[播放快照](../../crates/iris-api/src/v2/source.rs)与[事件过滤](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/events.rs)已有状态交付和权限检查。现有快照不能直接当作工作台可任意读取的字段表。
+- [应用层时钟同步](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/mod.rs)把位置、倍速、暂停、缓冲和时长交给[叠层时钟](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/overlay/clock.rs)。原生位置通知之间可以估算媒体位置。[定时叠层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/overlay.rs)会查找当前内容和下一处时间变化。没有连续动画时可[按下一处变化安排唤醒](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/enhance.rs)，有动画时由[原生绘制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_runtime/overlay.rs)请求下一帧。可复用这些行为，尚未实现完整的工作台绑定系统。
 
 ### 纯声明逻辑开放到哪一层
 
@@ -323,9 +323,9 @@
 
 ### 现有实现能借用什么
 
-- [来源浏览状态](../../crates/iris-app/src/plugins/sources.rs)按插件、来源、目录保存最近的部分分页结果。[关闭视图](../../crates/iris-app/src/plugins/sources.rs)可以保留分页，但仍取消浏览并清空筛选。返回同一目录还要辨认查询、筛选和排序，不能仅凭目录相同复用结果。
-- [分页交付 `apply_notice_ref`](../../crates/iris-app/src/plugins/dispatch.rs)与[待处理请求匹配 `take_page`](../../crates/iris-app/src/plugins/sources.rs)已核对运行绑定、上下文、请求、来源和期限。后续要能区分同一个详情页模板的多次打开，以及同一页中不同区域的独立请求。
-- [弹窗提交状态 `begin_submit`](../../crates/iris-app/src/plugins/modal.rs)、[字段缓冲](../../crates/iris/src/ui/kit/text_buffer.rs)和[焦点归还](../../crates/iris/src/ui/focus.rs)已分别处理忙碌反馈、草稿与目标有效性。保留这些职责，普通导航历史中不复制表单运行对象或敏感输入。
+- [来源浏览状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)按插件、来源、目录保存最近的部分分页结果。[关闭视图](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)可以保留分页，但仍取消浏览并清空筛选。返回同一目录还要辨认查询、筛选和排序，不能仅凭目录相同复用结果。
+- [分页交付 `apply_notice_ref`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/dispatch.rs)与[待处理请求匹配 `take_page`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)已核对运行绑定、上下文、请求、来源和期限。后续要能区分同一个详情页模板的多次打开，以及同一页中不同区域的独立请求。
+- [弹窗提交状态 `begin_submit`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/modal.rs)、[字段缓冲](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs)和[焦点归还](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs)已分别处理忙碌反馈、草稿与目标有效性。保留这些职责，普通导航历史中不复制表单运行对象或敏感输入。
 
 ## 21. 导航与播放如何共存
 
@@ -391,7 +391,7 @@
 | 详情页同时加载封面、介绍、演职员 | 独立区域各自校验，单个区域失败可单独重试。跨区必须一致的内容在共同上级一次生效 | 演职员接口超时使整页不可用，或新片名配上旧影片的播放按钮 |
 | 表单保存后继续编辑 | 保存结果只确认提交时的那份内容。新草稿仍标为未保存 | 迟到的成功提示清掉后续输入。关闭和重开后重复发起已执行的写入 |
 
-当用户从影片 A 进入 B，随后返回 A，先前已取消的 A 请求不能仅凭影片 ID 相同写入新界面。允许被复用的是已验证且仍适用的数据。历史记录、取消令牌和执行权限不能混为一体。开发预览可对照[已有重载与请求取消测试](../../crates/iris-plugin-host/src/hub/dev_ops.rs)验证。
+当用户从影片 A 进入 B，随后返回 A，先前已取消的 A 请求不能仅凭影片 ID 相同写入新界面。允许被复用的是已验证且仍适用的数据。历史记录、取消令牌和执行权限不能混为一体。开发预览可对照[已有重载与请求取消测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dev_ops.rs)验证。
 
 ## 25. 第四轮结论 · 页面生命周期与动态更新
 
@@ -424,7 +424,7 @@
 
 ### 现有实现与缺口
 
-- 宿主已有[插件命令](../../crates/iris-plugin-host/src/ui.rs)和[侧栏、徽章、工具栏、叠加内容](../../crates/iris-plugin-host/src/ui.rs)的来源信息。[专属侧栏 `exclusive_sidebar_plugin`](../../crates/iris-app/src/model/workbench_ops.rs)按预设归属筛选显示。新设计需要让作者能选择“所有符合条件的媒体源”或“当前条目的更多操作”，无需逐个识别插件 ID。
+- 宿主已有[插件命令](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs)和[侧栏、徽章、工具栏、叠加内容](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs)的来源信息。[专属侧栏 `exclusive_sidebar_plugin`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs)按预设归属筛选显示。新设计需要让作者能选择“所有符合条件的媒体源”或“当前条目的更多操作”，无需逐个识别插件 ID。
 - [来源条目](../../crates/iris-api/src/v2/source.rs)已有类型、缩略图、进度和附加操作等字段。[WebDAV 构造条目](../../crates/iris-plugin-webdav/src/browse/page.rs)时用路径作标识。直接把原始条目交给工作台，连看似无害的 ID 都可能暴露目录结构。宿主需要区分用于自身定位的值、可展示的内容和插件代码获准读取的值。
 
 ## 27. 两个作者无需事先认识对方
@@ -504,10 +504,10 @@
 
 ### 现有实现与需要重新设计的地方
 
-- [主题同步 `sync_theme_tokens`](../../crates/iris/src/ui/workbench_ctrl.rs)会写入应用全局的颜色和字体，[主题图标](../../crates/iris/src/assets.rs)也共用一份当前图标包。[图标加载 `AssetSource::load`](../../crates/iris/src/assets.rs)虽有版本路径，读取时仍按名字查当前包。现有机制服务于共享外观。允许两窗独立后，旧请求就可能取到另一包的同名图标。临时样式与资源选择需要按窗口和实际提供者解析。
-- [插件包校验](../../crates/iris-plugin-host/src/package.rs)已接受 `assets/`，现有[静态 SVG 校验](../../crates/iris-plugin-host/src/validation/ui.rs)和[主题图标限额](../../crates/iris-plugin-host/src/validation/ui.rs)可以复用。归档可容纳文件只说明能保存它，具体字体、图片和效果仍需各自的校验与展示规则。
-- [内置字体注册](../../crates/iris/src/main.rs)在应用启动时完成，[字体解析](../../crates/iris/src/theme/mod.rs)优先采用用户明确设置。随包字体需要另验同名字体隔离、缺字替补和卸载回收。
-- [标题栏渐变](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/crates/iris/src/ui/titlebar.rs#L843-L871)已有使用场景。[北欧霜镜主题](../../examples/plugins/nordic-glass/plugin.json)使用半透明控制栏，[原生视频合成](../../crates/iris/src/theme/contrast.rs)仍要求窗口底色不透明。实时模糊视频、透出桌面和系统窗口材质都需要独立证据。
+- [主题同步 `sync_theme_tokens`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs)会写入应用全局的颜色和字体，[主题图标](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/assets.rs)也共用一份当前图标包。[图标加载 `AssetSource::load`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/assets.rs)虽有版本路径，读取时仍按名字查当前包。现有机制服务于共享外观。允许两窗独立后，旧请求就可能取到另一包的同名图标。临时样式与资源选择需要按窗口和实际提供者解析。
+- [插件包校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/package.rs)已接受 `assets/`，现有[静态 SVG 校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs)和[主题图标限额](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs)可以复用。归档可容纳文件只说明能保存它，具体字体、图片和效果仍需各自的校验与展示规则。
+- [内置字体注册](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs)在应用启动时完成，[字体解析](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/theme/mod.rs)优先采用用户明确设置。随包字体需要另验同名字体隔离、缺字替补和卸载回收。
+- [标题栏渐变](https://github.com/Alpenl/iris/blob/35c1f80ff9442a1125f4d7657c8439171f0b80ac/crates/iris/src/ui/titlebar.rs#L843-L871)已有使用场景。[北欧霜镜主题](../../examples/plugins/nordic-glass/plugin.json)使用半透明控制栏，[原生视频合成](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/theme/contrast.rs)仍要求窗口底色不透明。实时模糊视频、透出桌面和系统窗口材质都需要独立证据。
 
 ## 33. 工作台、主题与用户偏好谁优先
 
@@ -597,9 +597,9 @@
 
 ### 现有实现与缺口
 
-- [插件控件](../../crates/iris-api/src/workbench.rs)已区分只读进度和可调滑杆。[滑杆实现](../../crates/iris/src/ui/plugin_ui/widgets/controls.rs)已有数值范围、步进、拖动和提交逻辑。今后自绘进度环、键盘步进和系统调节请求应共用同一动作及范围检查。
-- [导航层选择](../../crates/iris/src/ui/nav.rs)、[焦点归还](../../crates/iris/src/ui/focus.rs)和[文本缓冲测试](../../crates/iris/src/ui/kit/text_buffer.rs)可作为键盘与输入法的基础。[控件规范的按钮与事件规则](../UI-CONTROLS.md#选择按钮和事件)明确了预览中的焦点组范围。还要单独验证正式窗口向系统暴露的名称、角色、状态和动作。
-- [语言解析](../../crates/iris-core/src/locale.rs)目前只产生简体中文或英文。[命令标题](../../crates/iris-api/src/manifest.rs)等使用字符串，[工作区变化通知](../../crates/iris-app/src/plugins/dispatch.rs)可带上当前语言。需要让静态入口在 Wasm 未启动时也能匹配插件译文，并保留宿主尚未提供的语言选择。
+- [插件控件](../../crates/iris-api/src/workbench.rs)已区分只读进度和可调滑杆。[滑杆实现](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets/controls.rs)已有数值范围、步进、拖动和提交逻辑。今后自绘进度环、键盘步进和系统调节请求应共用同一动作及范围检查。
+- [导航层选择](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/nav.rs)、[焦点归还](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs)和[文本缓冲测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs)可作为键盘与输入法的基础。[控件规范的按钮与事件规则](../UI-CONTROLS.md#选择按钮和事件)明确了预览中的焦点组范围。还要单独验证正式窗口向系统暴露的名称、角色、状态和动作。
+- [语言解析](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/locale.rs)目前只产生简体中文或英文。[命令标题](../../crates/iris-api/src/manifest.rs)等使用字符串，[工作区变化通知](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/dispatch.rs)可带上当前语言。需要让静态入口在 Wasm 未启动时也能匹配插件译文，并保留宿主尚未提供的语言选择。
 
 ## 39. 一个进度环如何服务不同输入方式
 

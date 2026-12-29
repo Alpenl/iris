@@ -1,0 +1,171 @@
+"""M0-1a/c. Never download, install or execute code from a package in a test."""
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+if __package__:
+    from . import legacy_snapshot as legacy
+else:
+    import legacy_snapshot as legacy
+
+
+class LegacyTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.entry = dict(id="community.test", github_spec="owner/example", api_version="0.0.3",
+                          min_iris_version="0.0.43", permissions_hint=["read_state"])
+        self.directory = self.root / self.entry["id"]
+        self.directory.mkdir()
+        self.filename = "community.test-v0.1.4.irisplugin"
+
+    def package(self, **changes):
+        # Historical tags remain as published, even outside the current development series.
+        manifest = dict(id=self.entry["id"], version="0.1.4", api_version="0.0.3", permissions=["read_state"],
+                        author="Test", entry="plugin.wasm") | changes
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as package:
+            package.writestr("plugin.json", json.dumps(manifest))
+            package.writestr("plugin.wasm", b"never executed")
+        data = stream.getvalue()
+        (self.directory / self.filename).write_bytes(data)
+        digest = sha256(data).hexdigest()
+        sums = f"{digest} {self.filename}\n".encode()
+        (self.directory / "SHA256SUMS").write_bytes(sums)
+        return dict(tag="v0.1.4", size=len(data), sha256=digest, sums_sha256=sha256(sums).hexdigest())
+
+    def test_published_bytes_and_manifest_identity_are_independent_checks(self):
+        pin = self.package()
+        result = legacy.verify_package(self.root, self.entry, pin)
+        self.assertEqual(result["author"], "Test")
+        self.assertFalse(result["web_indicators"])
+        self.package(author="rebuilt")
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS|digest"):
+            legacy.verify_package(self.root, self.entry, pin)
+        for changes in (dict(version="0.0.1"), dict(api_version="0.0.9"), dict(id="other"),
+                        dict(dependencies=["extra"]), dict(permissions=[])):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "manifest"):
+                legacy.verify_package(self.root, self.entry, self.package(**changes))
+
+    def test_missing_or_inconsistent_published_checksum_never_verified(self):
+        pin = self.package()
+        path = self.directory / "SHA256SUMS"
+        original = path.read_bytes()
+        for data in (original * 2, original.replace(b"test", b"other"), b"0" * 64 + original[64:]):
+            path.write_bytes(data)
+            with self.subTest(data=data[:10]), self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                legacy.verify_package(self.root, self.entry, pin | dict(sums_sha256=sha256(data).hexdigest()))
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+            legacy.verify_package(self.root, self.entry, pin)
+
+    def test_nested_web_contribution_records_a_static_followup_only(self):
+        release = self.package(contributions={"panels": [{"webview": True}]})
+        self.assertTrue(legacy.verify_package(self.root, self.entry, release)["web_indicators"])
+
+    def test_release_requires_signature_and_checks_installer_if_supplied(self):
+        folder = self.root / "player"
+        folder.mkdir()
+        original = b"synthetic application"
+        records = [
+            {"name": f"asset{i}", "url": f"https://github.com/Alpenl/iris/releases/download/v0.0.67/asset{i}",
+             "sha256": sha256(original).hexdigest(), "size": len(original)} for i in range(9)
+        ]
+        data = json.dumps(dict(schema=1, tag="v0.0.67", version="0.0.67", assets=records[:6],
+                               deltas=records[6:])).encode()
+        (folder / "latest.json").write_bytes(data)
+        signature = b"synthetic signature"
+        (folder / "latest.json.sig").write_bytes(signature)
+        downloads = {r["name"]: {"sha256": r["sha256"], "size": r["size"]} for r in records}
+        player = dict(tag="v0.0.67", manifest_sha256=sha256(data).hexdigest(),
+                      signature_sha256=sha256(signature).hexdigest(), downloads=downloads)
+        # Existing signer tests exercise real keys. Here the switch isolates hand-off and scope.
+        verifier = {"parse_public_keys": lambda text: [text], "verify_manifest_signature": lambda *args: False}
+        with patch.object(legacy.runpy, "run_path", return_value=verifier):
+            with self.assertRaisesRegex(ValueError, "signature"):
+                legacy.verify_release(self.root, player, b"fixture")
+            verifier["verify_manifest_signature"] = lambda *args: args == (data, signature, ["fixture"])
+            self.assertEqual(legacy.verify_release(self.root, player, b"fixture"), [])
+            (folder / "asset0").write_bytes(original)
+            self.assertEqual(legacy.verify_release(self.root, player, b"fixture"), ["asset0"])
+            (folder / "asset0").write_bytes(original[::-1])
+            with self.assertRaisesRegex(ValueError, "digest"):
+                legacy.verify_release(self.root, player, b"fixture")
+            (folder / "asset0").unlink()
+            downloads.pop("asset0")
+            with self.assertRaisesRegex(ValueError, "scope"):
+                legacy.verify_release(self.root, player, b"fixture")
+
+    def test_pinned_release_and_registry_cannot_shrink(self):
+        baseline, pins = legacy.inputs()
+        self.assertEqual(pins["player"]["commit"], baseline["source"])
+        self.assertEqual(pins["player"]["tag"], "v" + baseline["guide"]["player"])
+        self.assertEqual(len(pins["player"]["downloads"]), 9)
+        self.assertEqual(len(pins["community"]), 6)
+        for data in pins["community"].values():
+            self.assertRegex(data["sha256"], "^[0-9a-f]{64}$")
+            self.assertRegex(data["commit"], "^[0-9a-f]{40}$")
+            self.assertRegex(data["sums_sha256"], "^[0-9a-f]{64}$")
+            self.assertGreater(data["size"], 0)
+
+    def test_no_borrowing_head_or_other_worktree_when_source_is_missing(self):
+        # Even with a populated parent checkout, only the supplied repository can provide the source.
+        repo = self.root / "other"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        with patch.dict(os.environ, GIT_DIR=str(legacy.ROOT / ".git")):
+            with self.assertRaisesRegex(ValueError, "frozen commit"):
+                legacy.snapshot(repo, None)
+
+    def test_shallow_refs_do_not_imply_ancestry_or_replace_the_frozen_commit(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", *args], cwd=self.root, text=True).strip()
+
+        git("init", "-q", "-b", "main")
+        git("commit", "-qm", "frozen", "--allow-empty")
+        old = git("rev-parse", "HEAD")
+        git("commit", "-qm", "later", "--allow-empty")
+        git("clone", "-q", "--no-local", "--depth=1", ".", "shallow")
+        shallow = self.root / "shallow"
+        refs = legacy.local_refs(shallow, old, "v0.0.67")
+        self.assertTrue(refs["shallow"])
+        self.assertNotIn("only_in_frozen", refs["refs/heads/main"])
+        with patch.object(legacy, "inputs", return_value=({"source": old, "guide": {}}, {"player": {}})):
+            with self.assertRaisesRegex(ValueError, "frozen commit"):
+                legacy.snapshot(shallow, None)
+        git("tag", "v0.0.67")
+        with self.assertRaisesRegex(ValueError, "local release tag"):
+            legacy.local_refs(self.root, old, "v0.0.67")
+
+    def test_complete_source_or_explicit_missing_history(self):
+        source = legacy.inputs()[0]["source"]
+        exists = (legacy.ROOT / ".git").exists() and not subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "-e", source],
+            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"), cwd=legacy.ROOT, capture_output=True).returncode
+        result = subprocess.run([sys.executable, "-B", str(legacy.ROOT / "scripts/legacy_snapshot.py")],
+                                cwd=self.root, capture_output=True, text=True)
+        if not exists:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("frozen commit", result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["source"]["commit"], source)
+        self.assertEqual(len(report["bundled"]), 2)
+        self.assertEqual(len(report["community"]), 6)
+        self.assertEqual(len(report["examples"]), 21)
+        self.assertTrue(all(r["tree"] and "min_iris_version" in r for r in report["examples"]))
+        self.assertEqual(report["source"]["media_sdk"], "media-sdk-v11")
+        self.assertEqual(len(report["source"]["media_targets"]), 3)
+        self.assertEqual(report["source"]["toolchain"], "1.100.0")
+        self.assertIsNone(report["release"]["signature_verified"])
+        self.assertFalse(any(row["verified"] for row in report["community"]))
+        self.assertIn("offline_replay", report["not_verified"])

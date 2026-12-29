@@ -214,9 +214,12 @@ class IgnoredCoverageTests(unittest.TestCase):
             ci.audit_ignored({("iris-app", "lib"): {name}}, {})
 
     def test_wrong_target_or_duplicate_binary_cannot_replace_a_required_suite(self):
+        manifest = Path(self.enterContext(tempfile.TemporaryDirectory())) / "Cargo.toml"
+        manifest.write_text('[package]\nname="iris-plugin-host"\n', encoding="utf-8")
+
         def artefact(target, executable, **profile):
             return json.dumps({"reason": "compiler-artifact", "executable": executable,
-                               "manifest_path": str(ci.ROOT / "crates/iris-plugin-host/Cargo.toml"),
+                               "manifest_path": str(manifest),
                                "target": {"kind": ["test"], "name": target}, "profile": profile})
 
         bad = artefact("plugin_v2_examples", "/not-a-test", test=False)

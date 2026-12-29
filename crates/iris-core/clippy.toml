@@ -1,4 +1,14 @@
-# Only Session::render_handle may wrap Arc<Mpv> into RenderHandle inside iris-core.
+# File and socket ownership stays with the desktop or a service adapter.
+disallowed-types = [
+    "std::fs::File",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+    "std::process::Command",
+]
 disallowed-methods = [
-    { path = "iris_mpv::RenderHandle::new", reason = "Only Session::render_handle may construct RenderHandle" },
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "std::fs::write",
+    "std::thread::sleep",
+    "std::process::exit",
 ]

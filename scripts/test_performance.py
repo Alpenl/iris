@@ -45,9 +45,12 @@ class CaptureTest(unittest.TestCase):
         self.binary = self.folder / "iris"
         self.binary.write_bytes(b"fixture")
         self.version = "0.0.35"
+        source = self.folder / "workload.rs"
+        source.write_bytes(b"fn main() {}")
+        self.enterContext(patch.object(perf, "WORKLOAD_SOURCE", source))
         self.workload = {
             "commit": SOURCE, "version": "0.0.35", "debug": False,
-            "source_sha256": perf.digest(perf.ROOT / "crates/iris-app/examples/performance.rs"),
+            "source_sha256": perf.digest(source),
             "fixture": "mixed", "added": 10000, "persisted": 10000,
             "partial_save_ms": None, "discovery_error": None,
             "samples": {k: 1.25 for k in perf.METRICS["workload"]},
@@ -124,6 +127,9 @@ class CaptureTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.capture("v0.0.35")
         self.version = "0.0.35"
+        source = self.folder / "workload.rs"
+        source.write_bytes(b"fn main() {}")
+        self.enterContext(patch.object(perf, "WORKLOAD_SOURCE", source))
         with self.assertRaises(SystemExit):
             self.capture("mixed", "--devtools-bin", str(self.binary), "--devtools-commit", "other")
         self.workload["commit"] = "2" * 40

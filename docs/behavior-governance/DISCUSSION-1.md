@@ -347,9 +347,9 @@ AI 很容易把眼前一个局部功能实现得很好，但很难每一次都�
 
 涉及代码：
 
-- [context_menu.rs:683](../../crates/iris/src/ui/context_menu.rs#L683)
-- [menus.rs:179](../../crates/iris/src/ui/popover/menus.rs#L179)
-- [action_playback.rs:479](../../crates/iris/src/ui/action_playback.rs#L479)
+- [context_menu.rs:683](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/context_menu.rs#L683)
+- [menus.rs:179](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/popover/menus.rs#L179)
+- [action_playback.rs:479](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_playback.rs#L479)
 
 从用户角度理解，假设当前队列有 A、B、C 三首歌。
 
@@ -368,11 +368,11 @@ AI 很容易把眼前一个局部功能实现得很好，但很难每一次都�
 - 主动切换到另一首时仍然保留暂停模式。
 - 切换单曲循环再切回来，仍然恢复暂停模式。
 
-见 [model/tests.rs:3541](../../crates/iris-app/src/model/tests.rs#L3541)。
+见 [model/tests.rs:3541](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests.rs#L3541)。
 
 与此同时，UI 的测试还专门验证菜单应该显示「本曲播完暂停」。
 
-见 [context_menu.rs:2289](../../crates/iris/src/ui/context_menu.rs#L2289)。
+见 [context_menu.rs:2289](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/context_menu.rs#L2289)。
 
 于是我们得到了这样的结果：
 
@@ -410,7 +410,7 @@ AI 很容易把眼前一个局部功能实现得很好，但很难每一次都�
 
 看这里：
 
-[playback_ops.rs:1121](../../crates/iris-app/src/model/playback_ops.rs#L1121)
+[playback_ops.rs:1121](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/playback_ops.rs#L1121)
 
 ```rust
 pub fn effective_playback_mode(&self) -> OnEof
@@ -448,7 +448,7 @@ pub fn effective_playback_mode(&self) -> OnEof
 
 设置页面的「播完后行为」读取和修改的是 `settings.on_eof`。
 
-见 [settings/playback.rs:243](../../crates/iris/src/ui/settings/playback.rs#L243)。
+见 [settings/playback.rs:243](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/playback.rs#L243)。
 
 而控制栏读取的是上面这个综合计算后的实际播放模式。
 
@@ -472,7 +472,7 @@ pub fn effective_playback_mode(&self) -> OnEof
 
 我觉得这是目前最值得作为架构改进样本的模块之一。
 
-看 [catalog_ops.rs:815-950](../../crates/iris-app/src/model/catalog_ops.rs#L815)。
+看 [catalog_ops.rs:815-950](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/catalog_ops.rs#L815)。
 
 目前有大量独立的队列操作：
 
@@ -513,11 +513,11 @@ self.queue_pause_after_each = false;
 
 这些后续处理分布在：
 
-- [sidebar/playlist.rs](../../crates/iris/src/ui/sidebar/playlist.rs#L407)
-- [sidebar/queue.rs](../../crates/iris/src/ui/sidebar/queue.rs#L335)
-- [context_menu.rs](../../crates/iris/src/ui/context_menu.rs#L1604)
-- [plugin_ctrl.rs](../../crates/iris/src/ui/plugin_ctrl.rs#L741)
-- [events.rs](../../crates/iris/src/ui/events.rs#L549)
+- [sidebar/playlist.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/sidebar/playlist.rs#L407)
+- [sidebar/queue.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/sidebar/queue.rs#L335)
+- [context_menu.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/context_menu.rs#L1604)
+- [plugin_ctrl.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ctrl.rs#L741)
+- [events.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/events.rs#L549)
 
 这里已经有一些不错的复用。例如快捷键删除与右键删除共用了 `remove_playlist_queue_row`，插件编辑还有批量合并通知的机制。
 
@@ -566,7 +566,7 @@ UI 根据操作结果处理焦点、滚动和反馈。
 
 这是另一个非常有代表性的地方。
 
-在 [workbench_ops.rs:948](../../crates/iris-app/src/model/workbench_ops.rs#L948) 里面，已经有：
+在 [workbench_ops.rs:948](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L948) 里面，已经有：
 
 ```rust
 fn sync_privacy(&mut self)
@@ -586,7 +586,7 @@ fn sync_privacy(&mut self)
 
 UI 层也有统一的：
 
-[workbench_ctrl.rs:636](../../crates/iris/src/ui/workbench_ctrl.rs#L636)
+[workbench_ctrl.rs:636](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L636)
 
 ```rust
 fn apply_privacy_transition(...)
@@ -610,10 +610,10 @@ fn apply_privacy_transition(...)
 
 | 入口 | 相关代码 |
 |---|---|
-| 用户主动切换隐私模式 | [workbench_ctrl.rs:667](../../crates/iris/src/ui/workbench_ctrl.rs#L667) |
-| 接收其他窗口的设置 | [workbench_ctrl.rs:507](../../crates/iris/src/ui/workbench_ctrl.rs#L507) |
-| 恢复备份 | [settings/backup.rs:56](../../crates/iris/src/ui/settings/backup.rs#L56) |
-| 导入便携配置 | [dialogs.rs:485](../../crates/iris/src/ui/dialogs.rs#L485) |
+| 用户主动切换隐私模式 | [workbench_ctrl.rs:667](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L667) |
+| 接收其他窗口的设置 | [workbench_ctrl.rs:507](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L507) |
+| 恢复备份 | [settings/backup.rs:56](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/backup.rs#L56) |
+| 导入便携配置 | [dialogs.rs:485](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/dialogs.rs#L485) |
 
 这些地方都需要提前记住旧的隐私状态，再调用相应的切换处理。
 
@@ -629,7 +629,7 @@ always_on_top_changed
 
 却没有直接表达隐私模式发生了什么变化。
 
-见 [workbench/mod.rs:56](../../crates/iris-app/src/workbench/mod.rs#L56)。
+见 [workbench/mod.rs:56](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L56)。
 
 这就产生了一种很奇怪的开发体验。
 
@@ -651,11 +651,11 @@ always_on_top_changed
 
 比如：
 
-- [catalog_ops.rs:107](../../crates/iris-app/src/model/catalog_ops.rs#L107) 的 `finish_native_open`
-- [catalog_ops.rs:142](../../crates/iris-app/src/model/catalog_ops.rs#L142) 的 `prepare_opened_media`
-- [catalog_ops.rs:162](../../crates/iris-app/src/model/catalog_ops.rs#L162) 的 `record_opened_item`
-- [playback_ops.rs:1256](../../crates/iris-app/src/model/playback_ops.rs#L1256) 的 `process_session_updates`
-- [plugin_ops.rs:439](../../crates/iris-app/src/model/plugin_ops.rs#L439) 的 `apply_plugin_media_side_effect`
+- [catalog_ops.rs:107](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/catalog_ops.rs#L107) 的 `finish_native_open`
+- [catalog_ops.rs:142](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/catalog_ops.rs#L142) 的 `prepare_opened_media`
+- [catalog_ops.rs:162](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/catalog_ops.rs#L162) 的 `record_opened_item`
+- [playback_ops.rs:1256](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/playback_ops.rs#L1256) 的 `process_session_updates`
+- [plugin_ops.rs:439](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/plugin_ops.rs#L439) 的 `apply_plugin_media_side_effect`
 
 它们已经区分了媒体请求、准备、开始加载、确认加载以及历史记录等阶段。
 
@@ -677,9 +677,9 @@ reset_note_media()
 
 见：
 
-- [events.rs:115](../../crates/iris/src/ui/events.rs#L115)
-- [events.rs:359](../../crates/iris/src/ui/events.rs#L359)
-- [notebook.rs:625](../../crates/iris/src/ui/plugin_ui/panels/documents/notebook.rs#L625)
+- [events.rs:115](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/events.rs#L115)
+- [events.rs:359](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/events.rs#L359)
+- [notebook.rs:625](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/documents/notebook.rs#L625)
 
 笔记本身还有 `same_source()`，用来核对加载、文档代次、音轨和媒体身份。
 
@@ -710,9 +710,9 @@ reset_note_media()
 
 以下几个位置都有类似的打开逻辑：
 
-- [action_view.rs:714](../../crates/iris/src/ui/action_view.rs#L714)，打开搜索。
-- [plugin_ctrl.rs:729](../../crates/iris/src/ui/plugin_ctrl.rs#L729)，插件打开侧栏。
-- [workbench_ctrl.rs:990](../../crates/iris/src/ui/workbench_ctrl.rs#L990)，切换侧栏模式。
+- [action_view.rs:714](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_view.rs#L714)，打开搜索。
+- [plugin_ctrl.rs:729](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ctrl.rs#L729)，插件打开侧栏。
+- [workbench_ctrl.rs:990](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L990)，切换侧栏模式。
 
 都需要判断：
 
@@ -1027,14 +1027,14 @@ reset_note_media()
 
 | 模块 | 当前职责 |
 |---|---|
-| [iris-core/keymap/catalog.rs](../../crates/iris-core/src/keymap/catalog.rs) | 内置动作目录、默认快捷键、作用域 |
-| [iris-core/keymap/mod.rs](../../crates/iris-core/src/keymap/mod.rs) | 快捷键配置、冲突检查、方案、持久化 |
-| [iris-app/workbench/shortcuts.rs](../../crates/iris-app/src/workbench/shortcuts.rs) | 快捷键录制、修改、覆盖、重置、导入导出 |
-| [ui/settings/shortcuts.rs](../../crates/iris/src/ui/settings/shortcuts.rs) | 设置页面、录制交互、冲突提示 |
-| [ui/actions.rs](../../crates/iris/src/ui/actions.rs) | GPUI 运行时快捷键注册、作用域限制 |
-| [ui/nav.rs](../../crates/iris/src/ui/nav.rs) | 侧栏、弹窗、设置等键盘导航 |
-| [ui/focus.rs](../../crates/iris/src/ui/focus.rs) | 输入框和焦点处理 |
-| [ui/palette.rs](../../crates/iris/src/ui/palette.rs) | 命令面板动作及快捷键展示 |
+| [iris-core/keymap/catalog.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs) | 内置动作目录、默认快捷键、作用域 |
+| [iris-core/keymap/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs) | 快捷键配置、冲突检查、方案、持久化 |
+| [iris-app/workbench/shortcuts.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs) | 快捷键录制、修改、覆盖、重置、导入导出 |
+| [ui/settings/shortcuts.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/shortcuts.rs) | 设置页面、录制交互、冲突提示 |
+| [ui/actions.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs) | GPUI 运行时快捷键注册、作用域限制 |
+| [ui/nav.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/nav.rs) | 侧栏、弹窗、设置等键盘导航 |
+| [ui/focus.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs) | 输入框和焦点处理 |
+| [ui/palette.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/palette.rs) | 命令面板动作及快捷键展示 |
 
 目前内置动作、插件命令和预设已经共用了一套快捷键配置。
 
@@ -1086,7 +1086,7 @@ preset:预设ID
 - 各种控件自己的键盘事件处理。
 - GPUI 本身的焦点和按键匹配机制。
 
-例如 [actions.rs:332](../../crates/iris/src/ui/actions.rs#L332) 里面就有：
+例如 [actions.rs:332](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L332) 里面就有：
 
 ```rust
 fn is_sidebar_nav_reserved_key(...)
@@ -1096,7 +1096,7 @@ fn with_navigation_firewall(...)
 
 它们知道侧栏会占用哪些按键，并且需要主动修改其他快捷键的生效条件。
 
-而侧栏自己又在 [nav.rs:561](../../crates/iris/src/ui/nav.rs#L561) 里面处理相应按键。
+而侧栏自己又在 [nav.rs:561](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/nav.rs#L561) 里面处理相应按键。
 
 这意味着，如果明天侧栏新增一个键盘操作，开发者可能还需要知道另一个文件中存在一套快捷键排除规则。
 
@@ -1536,20 +1536,20 @@ GPUI 的按键匹配、原生菜单、macOS 系统按键等平台机制仍然留
 
 | 当前代码 | 主要职责 |
 |---|---|
-| [ui/mod.rs](../../crates/iris/src/ui/mod.rs#L2686) | 根界面组装、渲染顺序、浮层挂载 |
-| [chrome/shell.rs](../../crates/iris/src/ui/chrome/shell.rs) | 标题栏、控制栏、侧栏呈现方式 |
-| [chrome/geometry.rs](../../crates/iris/src/ui/chrome/geometry.rs#L517) | 窗口尺寸、全屏恢复、自动贴合状态 |
-| [chrome/mod.rs](../../crates/iris/src/ui/chrome/mod.rs#L1766) | 实际窗口尺寸调整和贴合调度 |
-| [chrome/pointer.rs](../../crates/iris/src/ui/chrome/pointer.rs#L315) | 鼠标拖动、捕获、取消、光标行为 |
-| [kit/dock_panel.rs](../../crates/iris/src/ui/kit/dock_panel.rs) | 通用面板尺寸、停靠、合并和空间分配 |
-| [plugin_ui/panels.rs](../../crates/iris/src/ui/plugin_ui/panels.rs) | 原生与插件面板的挂载、拖动、布局保存 |
-| [plugin_ui/panels/native.rs](../../crates/iris/src/ui/plugin_ui/panels/native.rs) | 原生侧栏与面板布局、可见性、临时展示 |
-| [viewport.rs](../../crates/iris/src/ui/viewport.rs) | 视频画面、图片变换、视口交互 |
-| [popover/mod.rs](../../crates/iris/src/ui/popover/mod.rs#L419) | 锚点、弹出菜单位置计算 |
-| [workbench_view](../../crates/iris/src/ui/workbench_view) | 插件自定义工作台布局 |
-| [window_manager.rs](../../crates/iris/src/ui/window_manager.rs#L79) | 多窗口、附属窗口、系统级资源 |
-| [iris-app/workbench/window_fit.rs](../../crates/iris-app/src/workbench/window_fit.rs) | 窗口与视频比例计算 |
-| [ui/state.rs](../../crates/iris/src/ui/state.rs) | 浮层、交互、焦点等界面状态 |
+| [ui/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L2686) | 根界面组装、渲染顺序、浮层挂载 |
+| [chrome/shell.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/shell.rs) | 标题栏、控制栏、侧栏呈现方式 |
+| [chrome/geometry.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L517) | 窗口尺寸、全屏恢复、自动贴合状态 |
+| [chrome/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1766) | 实际窗口尺寸调整和贴合调度 |
+| [chrome/pointer.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs#L315) | 鼠标拖动、捕获、取消、光标行为 |
+| [kit/dock_panel.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs) | 通用面板尺寸、停靠、合并和空间分配 |
+| [plugin_ui/panels.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs) | 原生与插件面板的挂载、拖动、布局保存 |
+| [plugin_ui/panels/native.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs) | 原生侧栏与面板布局、可见性、临时展示 |
+| [viewport.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport.rs) | 视频画面、图片变换、视口交互 |
+| [popover/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/popover/mod.rs#L419) | 锚点、弹出菜单位置计算 |
+| [workbench_view](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view) | 插件自定义工作台布局 |
+| [window_manager.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs#L79) | 多窗口、附属窗口、系统级资源 |
+| [iris-app/workbench/window_fit.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/window_fit.rs) | 窗口与视频比例计算 |
+| [ui/state.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/state.rs) | 浮层、交互、焦点等界面状态 |
 
 这里首先要明确，文件多、模块多本身并不构成问题。
 
@@ -1563,7 +1563,7 @@ GPUI 的按键匹配、原生菜单、macOS 系统按键等平台机制仍然留
 
 现在 Iris 已经有一套不错的 `PanelDeck`。
 
-见 [dock_panel.rs:149](../../crates/iris/src/ui/kit/dock_panel.rs#L149)。
+见 [dock_panel.rs:149](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L149)。
 
 它负责：
 
@@ -1600,11 +1600,11 @@ GPUI 的按键匹配、原生菜单、macOS 系统按键等平台机制仍然留
 - 是否应该使用临时布局。
 - 是否正处于自定义工作台。
 
-例如，实际面板渲染在 [panels.rs:773](../../crates/iris/src/ui/plugin_ui/panels.rs#L773) 计算可用高度时会考虑标题栏。
+例如，实际面板渲染在 [panels.rs:773](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L773) 计算可用高度时会考虑标题栏。
 
-窗口自动贴合在 [chrome/mod.rs:1576](../../crates/iris/src/ui/chrome/mod.rs#L1576) 又需要组合面板占用、标题栏和控制栏的尺寸。
+窗口自动贴合在 [chrome/mod.rs:1576](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1576) 又需要组合面板占用、标题栏和控制栏的尺寸。
 
-弹出菜单在 [popover/mod.rs:419](../../crates/iris/src/ui/popover/mod.rs#L419) 也需要了解面板占用情况。
+弹出菜单在 [popover/mod.rs:419](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/popover/mod.rs#L419) 也需要了解面板占用情况。
 
 这些计算用途确实有所区别，不能仅凭调用点多就判断为错误。但它们之间需要保持一致的条件越多，未来修改的成本就越大。
 
@@ -1635,7 +1635,7 @@ DPI 变化
 操作系统窗口限制
 ```
 
-现有的 [WindowGeometryState](../../crates/iris/src/ui/chrome/geometry.rs#L517) 已经承担了不少统一工作。
+现有的 [WindowGeometryState](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L517) 已经承担了不少统一工作。
 
 例如：
 
@@ -1646,7 +1646,7 @@ DPI 变化
 - 保存音乐封面贴合之前的窗口位置。
 - 处理预设拥有窗口尺寸的情况。
 
-尤其是 [plan_window_fit](../../crates/iris/src/ui/chrome/geometry.rs#L908)，已经开始把这些规则集中到一起。
+尤其是 [plan_window_fit](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L908)，已经开始把这些规则集中到一起。
 
 这是正确方向。
 
@@ -1670,7 +1670,7 @@ DPI 变化
 
 ## 3. 拖动事件是一个完整的业务流程
 
-当前 [chrome/pointer.rs:315](../../crates/iris/src/ui/chrome/pointer.rs#L315) 中存在：
+当前 [chrome/pointer.rs:315](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs#L315) 中存在：
 
 ```rust
 active_pointer_drag()
@@ -1705,7 +1705,7 @@ cancel_all_pointer_drags()
 
 这里也有一个很好的现有实践。
 
-面板拖动在 [panels.rs:446](../../crates/iris/src/ui/plugin_ui/panels.rs#L446) 会记录初始状态：
+面板拖动在 [panels.rs:446](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L446) 会记录初始状态：
 
 ```rust
 Drag {
@@ -1934,7 +1934,7 @@ WindowLayout {
 
 窗口尺寸变化时，浮层应该根据所属区域重新定位。
 
-现在 Iris 已经有 [ActiveOverlayLayer](../../crates/iris/src/ui/state.rs#L132) 和统一的浮层优先级，这是一个很好的基础。
+现在 Iris 已经有 [ActiveOverlayLayer](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/state.rs#L132) 和统一的浮层优先级，这是一个很好的基础。
 
 接下来可以进一步检查浮层的绘制顺序、鼠标命中、键盘优先级、焦点恢复和布局定位，是否始终遵循同一套结果。
 
@@ -1963,7 +1963,7 @@ WindowLayout {
 
 如果界面在自动适配过程中直接将用户配置修改为 300px，用户之前的选择就丢失了。
 
-现在 Iris 的 [PanelLayout::fitted](../../crates/iris/src/ui/kit/dock_panel.rs#L66) 和 [PanelDeck::for_viewport](../../crates/iris/src/ui/kit/dock_panel.rs#L184) 已经体现了这个设计。
+现在 Iris 的 [PanelLayout::fitted](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L66) 和 [PanelDeck::for_viewport](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L184) 已经体现了这个设计。
 
 窗口缩小时临时合并面板，保留原始布局，空间恢复后再恢复展示。
 
@@ -2087,7 +2087,7 @@ WindowLayout {
 | 用户与插件控制权 | 现有 `SessionOwnership` | 手动接管、自动化冲突 |
 | 媒体衍生任务 | 各任务所属功能 + 播放生命周期 | 歌词、响度、缩略图、转录的有效期 |
 
-其中 [SessionOwnership](../../crates/iris-core/src/ownership.rs) 已经很好地体现了业务所有权，明确了用户主动操作如何接管插件自动化控制。
+其中 [SessionOwnership](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/ownership.rs) 已经很好地体现了业务所有权，明确了用户主动操作如何接管插件自动化控制。
 
 ## D. 媒体库与用户数据管理
 
@@ -2523,8 +2523,8 @@ Iris 已经有 DevTools、`DebugStateSnapshot`、UI 状态查询和不少 Python
 
 例如：
 
-- [model/debug.rs](../../crates/iris-app/src/model/debug.rs)
-- [ui/debug_cmd.rs](../../crates/iris/src/ui/debug_cmd.rs)
+- [model/debug.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/debug.rs)
+- [ui/debug_cmd.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/debug_cmd.rs)
 - [test-panel-windows.py](../../scripts/test-panel-windows.py)
 
 这些都是可以利用的现有基础。
@@ -2954,7 +2954,7 @@ p.resize(dx, dy);
 
 ### 规则三：最近激活的面板优先获得空间
 
-见 [dock_panel.rs:278](../../crates/iris/src/ui/kit/dock_panel.rs#L278)。
+见 [dock_panel.rs:278](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L278)。
 
 保证当前正在操作的面板拥有足够空间。
 
@@ -2972,7 +2972,7 @@ self.panels.deck.put(drag.id, drag.initial);
 
 同样合理。
 
-问题在于，[PanelDeck::put](../../crates/iris/src/ui/kit/dock_panel.rs#L154) 更新面板布局的同时，还改变了面板的排列顺序，而这个顺序又决定空间分配优先级。
+问题在于，[PanelDeck::put](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L154) 更新面板布局的同时，还改变了面板的排列顺序，而这个顺序又决定空间分配优先级。
 
 用户拖动的是实际显示的 258px 面板，代码计算的却是偏好的 342px 面板，同时还改变了它的空间优先级。
 
@@ -4019,7 +4019,7 @@ bindings_for_action_in()
 
 我还专门检查了 Iris 当前锁定的 GPUI 0.3.0 本地源码，这些方法已经存在。
 
-而 Iris 目前的 [key_hint](../../crates/iris/src/ui/actions.rs#L531) 主要从快捷键配置中查询动作绑定。
+而 Iris 目前的 [key_hint](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L531) 主要从快捷键配置中查询动作绑定。
 
 这两者的区别是：
 
@@ -4622,9 +4622,9 @@ Zed 有两处做法特别适合 Iris。一处是把选中面板和调整尺寸�
 
 当前几个函数各自都有合理的逻辑。
 
-- [PanelLayout::resize](../../crates/iris/src/ui/kit/dock_panel.rs#L82) 根据偏好尺寸计算变化。
-- [PanelDeck::put](../../crates/iris/src/ui/kit/dock_panel.rs#L154) 更新布局，同时调整面板顺序。
-- [PanelDeck::layout](../../crates/iris/src/ui/kit/dock_panel.rs#L282) 优先满足最后激活的面板。
+- [PanelLayout::resize](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L82) 根据偏好尺寸计算变化。
+- [PanelDeck::put](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L154) 更新布局，同时调整面板顺序。
+- [PanelDeck::layout](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L282) 优先满足最后激活的面板。
 - [cancel_panel_drag](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376) 通过重新放置原始布局取消拖动。
 
 问题出在它们组合之后。
@@ -4711,7 +4711,7 @@ Iris 有自己的特殊需求，包括视频比例、窗口贴合、四边停靠
 
 这里有一点需要修正我之前的建议。
 
-当前 Iris [已经有明确的持续贴合暂停逻辑](../../crates/iris/src/ui/chrome/mod.rs#L1559)，目的是避免用户浏览侧栏时系统窗口在鼠标下面移动。
+当前 Iris [已经有明确的持续贴合暂停逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1559)，目的是避免用户浏览侧栏时系统窗口在鼠标下面移动。
 
 这个设计值得保留。
 
@@ -4756,7 +4756,7 @@ Iris 有自己的特殊需求，包括视频比例、窗口贴合、四边停靠
 
 另外，我还发现了一个真实的需求漂移案例。
 
-[旧决策文档](../../docs/DECISIONS.md#L79) 中仍然记载拖放媒体到受保护的播放器会打开新窗口，而[当前路由实现](../../crates/iris-app/src/window_routing.rs#L245)和[对应测试](../../crates/iris/src/ui/contract_tests.rs#L2660)已经明确改成替换落点窗口。
+[旧决策文档](../../docs/DECISIONS.md#L79) 中仍然记载拖放媒体到受保护的播放器会打开新窗口，而[当前路由实现](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/window_routing.rs#L245)和[对应测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/contract_tests.rs#L2660)已经明确改成替换落点窗口。
 
 这说明即使有架构文档、有测试，也需要维护一份具有明确现行效力的产品行为约定。
 
@@ -5909,7 +5909,7 @@ iris/
 
 用户没有调整任何尺寸，布局却发生了变化。
 
-原因就在 [PanelDeck::put](../../crates/iris/src/ui/kit/dock_panel.rs#L154)。
+原因就在 [PanelDeck::put](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L154)。
 
 它同时承担了多个职责：
 
@@ -5923,7 +5923,7 @@ iris/
 
 ## 2. 同一个面板框，切换标签后竟然有不同的调整权限
 
-目前 [面板调节手柄](../../crates/iris/src/ui/plugin_ui/panels.rs#L1120) 是否出现，取决于一个判断。
+目前 [面板调节手柄](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L1120) 是否出现，取决于一个判断。
 
 ```rust
 !detached && displayed == p
@@ -6007,9 +6007,9 @@ iris/
 
 现有拖动主要集中在三个位置。
 
-- [panels.rs](../../crates/iris/src/ui/plugin_ui/panels.rs#L446)
+- [panels.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L446)
 - [panels/native.rs](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)
-- [chrome/pointer.rs](../../crates/iris/src/ui/chrome/pointer.rs#L340)
+- [chrome/pointer.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs#L340)
 
 现有主要问题是拖动过程中已经开始修改正式布局，取消时再尝试恢复。
 
@@ -6077,11 +6077,11 @@ iris/
 
 | 代码位置 | 当前使用的空间依据 |
 |---|---|
-| [visible_deck](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L354) | 当前窗口宽高 |
-| [frames](../../crates/iris/src/ui/plugin_ui/panels.rs#L772) | 扣除固定标题栏后的高度 |
-| [fit_insets_resolver](../../crates/iris/src/ui/chrome/mod.rs#L1572) | 候选窗口宽高及额外计算的控件占位 |
+| [visible_deck](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L354) | 当前窗口宽高 |
+| [frames](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L772) | 扣除固定标题栏后的高度 |
+| [fit_insets_resolver](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1572) | 候选窗口宽高及额外计算的控件占位 |
 | [Inspector]（工作树中的 crates/iris/src/ui/chrome/inspector.rs#L219） | 结合面板、标题栏和播放栏计算 |
-| [Popover](../../crates/iris/src/ui/popover/mod.rs#L419) | 从窗口宽高查询面板占位 |
+| [Popover](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/popover/mod.rs#L419) | 从窗口宽高查询面板占位 |
 
 这里不同消费方的需求确实有区别，但它们必须使用一致的基础布局规则。
 
@@ -6162,13 +6162,13 @@ iris/
 
 | 入口 | 代码位置 |
 |---|---|
-| 标题栏按钮、Tab | [action_view.rs](../../crates/iris/src/ui/action_view.rs#L638) |
-| 搜索 | [action_view.rs](../../crates/iris/src/ui/action_view.rs#L692) |
-| 命令面板 | [workbench_ctrl.rs](../../crates/iris/src/ui/workbench_ctrl.rs#L990) |
-| 插件主动打开 | [plugin_ctrl.rs](../../crates/iris/src/ui/plugin_ctrl.rs#L705) |
-| 鼠标边缘悬停 | [chrome/pointer.rs](../../crates/iris/src/ui/chrome/pointer.rs#L489) |
-| 键盘切换标签 | [nav.rs](../../crates/iris/src/ui/nav.rs#L481) |
-| 面板激活和放置 | [panels.rs](../../crates/iris/src/ui/plugin_ui/panels.rs#L240) |
+| 标题栏按钮、Tab | [action_view.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_view.rs#L638) |
+| 搜索 | [action_view.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_view.rs#L692) |
+| 命令面板 | [workbench_ctrl.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L990) |
+| 插件主动打开 | [plugin_ctrl.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ctrl.rs#L705) |
+| 鼠标边缘悬停 | [chrome/pointer.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs#L489) |
+| 键盘切换标签 | [nav.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/nav.rs#L481) |
+| 面板激活和放置 | [panels.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L240) |
 
 其中部分判断已经复用了 `opens_sidebar_as_overlay()`，但打开、关闭、选择、焦点和状态保存仍然分散。
 
@@ -6205,7 +6205,7 @@ iris/
 self.app.set_sidebar_mode(mode);
 ```
 
-而 [Catalog::set_sidebar_mode](../../crates/iris-app/src/catalog/mod.rs#L479) 除了设置当前页面，还会把 `sidebar_mode_explicit` 设置为真。
+而 [Catalog::set_sidebar_mode](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/catalog/mod.rs#L479) 除了设置当前页面，还会把 `sidebar_mode_explicit` 设置为真。
 
 这个标记会影响以后打开侧栏时的默认页面选择。
 
@@ -6241,7 +6241,7 @@ self.app.set_sidebar_mode(mode);
 
 尤其要处理当前原生面板默认宽度同步对插件的影响。
 
-[原生面板同步逻辑](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L235) 在某些条件下会更新整个停靠边的宽度，其中也可能包含插件面板。
+[原生面板同步逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L235) 在某些条件下会更新整个停靠边的宽度，其中也可能包含插件面板。
 
 建议统一尺寸的决定顺序。
 
@@ -6257,7 +6257,7 @@ self.app.set_sidebar_mode(mode);
 
 # 七、第六项统一：窗口尺寸和面板布局的关系
 
-目前已经有 [WindowGeometryState](../../crates/iris/src/ui/chrome/geometry.rs#L517)，这个结构应该继续保留。
+目前已经有 [WindowGeometryState](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L517)，这个结构应该继续保留。
 
 它已经处理了不少复杂情况，无需重新建立窗口管理体系。
 
@@ -6435,11 +6435,11 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 原因很明确。
 
-[冲突检测](../../crates/iris-core/src/keymap/mod.rs#L1516)只返回第一个冲突项。
+[冲突检测](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1516)只返回第一个冲突项。
 
-[冲突清除](../../crates/iris-core/src/keymap/mod.rs#L1019)却循环清除所有冲突项。
+[冲突清除](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1019)却循环清除所有冲突项。
 
-[设置页面](../../crates/iris/src/ui/settings/shortcuts.rs#L145)又只展示了检测返回的那一个。
+[设置页面](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/shortcuts.rs#L145)又只展示了检测返回的那一个。
 
 三个地方各自的逻辑都能解释得通，组合起来却导致用户确认了一件事，实际上发生了两件事。
 
@@ -6471,7 +6471,7 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 两个动作最终都拥有有效的 F8 绑定。录制页面原本会阻止这种冲突，导入却允许通过。
 
-相关代码在[快捷键录制](../../crates/iris-app/src/workbench/shortcuts.rs#L80)和[导入校验](../../crates/iris-core/src/keymap/mod.rs#L1362)。
+相关代码在[快捷键录制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs#L80)和[导入校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1362)。
 
 **具体改法**
 
@@ -6492,7 +6492,7 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 缺失的预设也存在相同的问题。
 
-原因是[设置页面](../../crates/iris/src/ui/settings/shortcuts.rs#L893)读取可用的插件和预设，而[实际按键注册](../../crates/iris/src/ui/actions.rs#L455)直接读取保存的绑定。
+原因是[设置页面](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/shortcuts.rs#L893)读取可用的插件和预设，而[实际按键注册](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L455)直接读取保存的绑定。
 
 顺便澄清一下，目前插件提供的 `shortcut_hint` 是建议快捷键，命令面板也明确区分了建议与实际绑定。这部分设计值得保留。
 
@@ -6507,7 +6507,7 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 ### 4. 主窗口与演示控制窗口各有一套快捷键逻辑
 
-[演示控制窗口的快捷键处理](../../crates/iris/src/ui/presenter_control.rs#L178)目前存在这样的情况。
+[演示控制窗口的快捷键处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/presenter_control.rs#L178)目前存在这样的情况。
 
 | 功能 | 是否读取用户配置 |
 |---|---|
@@ -6519,11 +6519,11 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 | 调整音量 | 固定上下方向键 |
 | 静音 | 固定 M |
 
-而且[按钮提示](../../crates/iris/src/ui/presenter_control.rs#L883)也直接写死了 Space 和 M。
+而且[按钮提示](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/presenter_control.rs#L883)也直接写死了 Space 和 M。
 
 例如用户把空格改成下一项，演示窗口优先识别用户配置的下一项，播放按钮却仍然提示空格可以暂停。
 
-现有[单元测试](../../crates/iris/src/ui/presenter_control.rs#L1502)已经覆盖了自定义导航优先于固定控制键的行为，却没有验证按钮提示与实际操作是否一致。
+现有[单元测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/presenter_control.rs#L1502)已经覆盖了自定义导航优先于固定控制键的行为，却没有验证按钮提示与实际操作是否一致。
 
 这就是一个非常典型的**测试可以通过，产品逻辑仍然有问题**的例子。
 
@@ -6551,9 +6551,9 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 按照正常理解，第五步应该结束整个操作。
 
-但目前[字幕切换逻辑](../../crates/iris-app/src/playback/actions.rs#L814)在没有字幕轨时返回一个仅包含提示的结果。
+但目前[字幕切换逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/playback/actions.rs#L814)在没有字幕轨时返回一个仅包含提示的结果。
 
-而[全局记忆逻辑](../../crates/iris-app/src/model/playback_ops.rs#L137)只判断有没有错误，没有错误就继续提交当前状态。
+而[全局记忆逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/playback_ops.rs#L137)只判断有没有错误，没有错误就继续提交当前状态。
 
 结合现有跨窗口同步方式，这条路径可能把窗口 B 的旧字幕状态重新写回全局。
 
@@ -6573,9 +6573,9 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 目前鼠标和触控板行为分散在：
 
-- [基础鼠标规则](../../crates/iris-core/src/input.rs#L95)
-- [视口滚轮处理](../../crates/iris/src/ui/viewport.rs#L786)
-- [插件滑动手势](../../crates/iris/src/ui/viewport/swipe.rs#L105)
+- [基础鼠标规则](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/input.rs#L95)
+- [视口滚轮处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport.rs#L786)
+- [插件滑动手势](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport/swipe.rs#L105)
 
 这里有一个值得处理的冲突。
 
@@ -6601,11 +6601,11 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 但还存在一个产品逻辑问题。
 
-[导航可用性判断](../../crates/iris-app/src/catalog/navigation.rs#L852)会根据队列、插队、来源、插件列表等不同条件判断能不能前进。
+[导航可用性判断](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/catalog/navigation.rs#L852)会根据队列、插队、来源、插件列表等不同条件判断能不能前进。
 
 例如插件列表存在多个项目，但下一项不可用，也可能禁止前进。
 
-然而[控制栏按钮](../../crates/iris/src/ui/controls/fields.rs#L241)对普通媒体统一给出的禁用理由是：
+然而[控制栏按钮](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/fields.rs#L241)对普通媒体统一给出的禁用理由是：
 
 > 当前列表仅有一项
 
@@ -6623,13 +6623,13 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 现在图片相关的空格行为已经比普通播放复杂很多。
 
-[图片前进动作](../../crates/iris/src/ui/actions.rs#L543)的实际优先级是：
+[图片前进动作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L543)的实际优先级是：
 
 1. 正在播放幻灯片时停止幻灯片。
 2. 当前是动图时暂停或继续动图。
 3. 普通图片前进一张。
 
-但是[控制栏](../../crates/iris/src/ui/controls/dock/rows.rs#L376)优先判断是否为动图，动图按钮直接操作动画时钟。
+但是[控制栏](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/dock/rows.rs#L376)优先判断是否为动图，动图按钮直接操作动画时钟。
 
 快捷键提示又会在动图状态下把暂停映射到图片前进动作。
 
@@ -6655,7 +6655,7 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 目前不少地方已经考虑到了这些差异。
 
-但[启动应用设置](../../crates/iris-app/src/model/mod.rs#L502)、[跨窗口同步](../../crates/iris-app/src/model/mod.rs#L582)、[便携配置导入](../../crates/iris-app/src/model/workbench_ops.rs#L1222)分别处理了设置如何应用到播放会话。
+但[启动应用设置](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L502)、[跨窗口同步](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L582)、[便携配置导入](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L1222)分别处理了设置如何应用到播放会话。
 
 例如便携配置导入在空闲窗口中只在需要静音时设置静音，只在需要隐藏字幕时隐藏字幕。原会话已经处于相反状态时，是否能够完整恢复到导入的设置，需要进一步验证。
 
@@ -6782,16 +6782,16 @@ Iris 已经做了很多模块解耦，也有不少统一的数据结构。但同
 
 | 文件 | 当前职责 | 存在的问题 |
 |---|---|---|
-| [keymap/catalog.rs](../../crates/iris-core/src/keymap/catalog.rs) | 97 个动作、分类、默认键位、作用范围 | 作用范围存在重复定义 |
-| [keymap/mod.rs](../../crates/iris-core/src/keymap/mod.rs) | 按键解析、冲突、绑定、持久化 | 修改、覆盖、导入规则不完全一致 |
-| [workbench/shortcuts.rs](../../crates/iris-app/src/workbench/shortcuts.rs) | 快捷键编辑流程 | 部分规则只有录制入口执行 |
-| [ui/actions.rs](../../crates/iris/src/ui/actions.rs) | 动作定义、绑定、派发、原生菜单 | 同一动作有多套映射关系 |
-| [strings/actions.rs](../../crates/iris/src/ui/strings/actions.rs) | 动作名称、搜索关键词 | 与动作目录通过字符串关联 |
-| [settings/shortcuts.rs](../../crates/iris/src/ui/settings/shortcuts.rs) | 设置页面、录制、冲突提示 | 自行判断部分目标是否存在 |
-| [palette.rs](../../crates/iris/src/ui/palette.rs) | 命令面板 | 自行组织、筛选和执行命令 |
-| [context_menu.rs](../../crates/iris/src/ui/context_menu.rs) | 右键菜单 | 自行组合动作、提示和执行逻辑 |
-| [titlebar/app_menu.rs](../../crates/iris/src/ui/titlebar/app_menu.rs) | 应用菜单 | 独立动作枚举和执行分支 |
-| [presenter_control.rs](../../crates/iris/src/ui/presenter_control.rs) | 演示窗口 | 部分快捷键和提示写死 |
+| [keymap/catalog.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs) | 97 个动作、分类、默认键位、作用范围 | 作用范围存在重复定义 |
+| [keymap/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs) | 按键解析、冲突、绑定、持久化 | 修改、覆盖、导入规则不完全一致 |
+| [workbench/shortcuts.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs) | 快捷键编辑流程 | 部分规则只有录制入口执行 |
+| [ui/actions.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs) | 动作定义、绑定、派发、原生菜单 | 同一动作有多套映射关系 |
+| [strings/actions.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/strings/actions.rs) | 动作名称、搜索关键词 | 与动作目录通过字符串关联 |
+| [settings/shortcuts.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/shortcuts.rs) | 设置页面、录制、冲突提示 | 自行判断部分目标是否存在 |
+| [palette.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/palette.rs) | 命令面板 | 自行组织、筛选和执行命令 |
+| [context_menu.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/context_menu.rs) | 右键菜单 | 自行组合动作、提示和执行逻辑 |
+| [titlebar/app_menu.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/titlebar/app_menu.rs) | 应用菜单 | 独立动作枚举和执行分支 |
+| [presenter_control.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/presenter_control.rs) | 演示窗口 | 部分快捷键和提示写死 |
 | `controls/`、`popover/` | 控制栏、弹出菜单、溢出菜单 | 各自指定按键提示和点击行为 |
 
 这里最大的问题是，**这些模块之间依靠开发者自己记得它们应该保持一致。**
@@ -6878,7 +6878,7 @@ dispatch_action_id 派发
 
 ## 3.1 保留并完善现有 ACTIONS
 
-当前的 [ActionEntry](../../crates/iris-core/src/keymap/catalog.rs#L39) 已经定义了：
+当前的 [ActionEntry](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs#L39) 已经定义了：
 
 - 动作 ID
 - 动作分类
@@ -6896,9 +6896,9 @@ dispatch_action_id 派发
 
 例如 `toggle_pause` 在目录中声明的是视频上下文。
 
-然后在 [scope_mask](../../crates/iris-core/src/keymap/catalog.rs#L69) 中额外声明它支持视频和音频。
+然后在 [scope_mask](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs#L69) 中额外声明它支持视频和音频。
 
-又在 [gpui_contexts_for_os](../../crates/iris-core/src/keymap/catalog.rs#L103) 中重复列出一次。
+又在 [gpui_contexts_for_os](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/catalog.rs#L103) 中重复列出一次。
 
 设置页面还要根据这些信息生成作用范围标签。
 
@@ -6949,9 +6949,9 @@ GPUI 最终需要的上下文表达式仍然保留在 UI 注册过程中。
 
 例如 `photo_peek`。
 
-- [动作名称](../../crates/iris/src/ui/strings/actions.rs#L133)是「按住临时查看原图或全图」。
-- [键盘执行](../../crates/iris/src/ui/actions.rs#L918)调用 `begin_photo_peek`，松开后恢复。
-- [命令面板执行](../../crates/iris/src/ui/actions.rs#L674)却调用 `toggle_image_size`，直接切换缩放状态。
+- [动作名称](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/strings/actions.rs#L133)是「按住临时查看原图或全图」。
+- [键盘执行](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L918)调用 `begin_photo_peek`，松开后恢复。
+- [命令面板执行](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L674)却调用 `toggle_image_size`，直接切换缩放状态。
 
 用户搜索到一个临时操作，执行后却永久改变了当前视图。
 
@@ -7017,7 +7017,7 @@ GPUI 最终需要的上下文表达式仍然保留在 UI 注册过程中。
 
 ### 需要进一步统一部分作用范围重叠的情况
 
-现有 [action_key](../../crates/iris-core/src/keymap/mod.rs#L973) 只要发现作用范围存在交集，就可能直接让整个默认按键失效。
+现有 [action_key](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L973) 只要发现作用范围存在交集，就可能直接让整个默认按键失效。
 
 例如用户将仅视频可用的逐帧前进绑定为空格。
 
@@ -7081,7 +7081,7 @@ GPUI 最终需要的上下文表达式仍然保留在 UI 注册过程中。
 
 ## 4.4 所有修改入口共用规则
 
-目前 [Keymap](../../crates/iris-core/src/keymap/mod.rs#L1155) 存在大量平行修改入口。
+目前 [Keymap](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1155) 存在大量平行修改入口。
 
 ```text
 set_binding
@@ -7140,15 +7140,15 @@ set_scheme
 
 # 五、第三部分，统一命令执行
 
-这一部分主要针对 [ui/actions.rs](../../crates/iris/src/ui/actions.rs)。
+这一部分主要针对 [ui/actions.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs)。
 
 目前这里有三处非常相似的映射关系。
 
 | 函数 | 负责内容 |
 |---|---|
-| [action_for_id](../../crates/iris/src/ui/actions.rs#L196) | 动作 ID 转换为 GPUI Action |
-| [dispatch_action_id](../../crates/iris/src/ui/actions.rs#L591) | 动作 ID 直接调用业务函数 |
-| [bind_window_actions](../../crates/iris/src/ui/actions.rs#L830) | GPUI Action 关联业务函数 |
+| [action_for_id](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L196) | 动作 ID 转换为 GPUI Action |
+| [dispatch_action_id](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L591) | 动作 ID 直接调用业务函数 |
+| [bind_window_actions](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L830) | GPUI Action 关联业务函数 |
 
 以暂停为例。
 
@@ -7212,11 +7212,11 @@ GPUI 键盘注册与程序主动执行都使用这一份关系。
 | 图片删除 | 删除资格、目标文件、隐私限制 | 键盘额外检查焦点和输入状态 |
 | 打开文件 | 文件打开业务流程 | 不同入口的菜单关闭、焦点恢复 |
 
-例如现有 [toggle_pause_with_osd](../../crates/iris/src/ui/action_playback.rs#L126) 就是比较好的做法。
+例如现有 [toggle_pause_with_osd](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_playback.rs#L126) 就是比较好的做法。
 
 主窗口和演示窗口共用暂停业务，演示窗口只改变反馈方式。
 
-而[照片删除](../../crates/iris/src/ui/photo_transfer.rs#L636)的键盘焦点保护也必须保留，避免用户在搜索框、侧栏或图库里按 Delete 时误删当前照片。
+而[照片删除](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/photo_transfer.rs#L636)的键盘焦点保护也必须保留，避免用户在搜索框、侧栏或图库里按 Delete 时误删当前照片。
 
 ## 5.3 命令可用性应该统一
 
@@ -7261,7 +7261,7 @@ GPUI 键盘注册与程序主动执行都使用这一份关系。
 
 现在项目里已经存在违反这个原则的地方。
 
-例如[控制栏溢出菜单](../../crates/iris/src/ui/popover/more/sections.rs#L100)。
+例如[控制栏溢出菜单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/popover/more/sections.rs#L100)。
 
 | 菜单项 | 点击后的行为 | 当前展示的快捷键对应行为 |
 |---|---|---|
@@ -7326,9 +7326,9 @@ GPUI 键盘注册与程序主动执行都使用这一份关系。
 - macOS `⌘⌥⇧R`
 - Windows `Ctrl+Alt+Shift+R`
 
-该快捷键在 [RESERVED_SHORTCUTS](../../crates/iris-core/src/keymap/mod.rs#L28) 中定义。
+该快捷键在 [RESERVED_SHORTCUTS](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L28) 中定义。
 
-但是[标题栏菜单](../../crates/iris/src/ui/titlebar/app_menu.rs#L371)和[右键菜单](../../crates/iris/src/ui/context_menu.rs#L520)调用的是普通的 `key_hint("reset_appearance")`。
+但是[标题栏菜单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/titlebar/app_menu.rs#L371)和[右键菜单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/context_menu.rs#L520)调用的是普通的 `key_hint("reset_appearance")`。
 
 现有普通查询无法得到这个固定按键。
 
@@ -7352,7 +7352,7 @@ GPUI 键盘注册与程序主动执行都使用这一份关系。
 
 这里不能全部强行合并。
 
-目前 [macOS 平台代码](../../crates/iris/src/platform/macos/mod.rs#L452)会过滤部分原生菜单快捷键，避免普通字母、空格等被系统菜单抢走。
+目前 [macOS 平台代码](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/platform/macos/mod.rs#L452)会过滤部分原生菜单快捷键，避免普通字母、空格等被系统菜单抢走。
 
 这属于客观的 GPUI 和 AppKit 限制，应该保留。
 
@@ -7378,7 +7378,7 @@ GPUI 键盘注册与程序主动执行都使用这一份关系。
 - 媒体库添加来源命令。
 - 插件设置入口。
 
-而当前[命令面板](../../crates/iris/src/ui/palette.rs#L580)会分别遍历插件命令和媒体库提供方。
+而当前[命令面板](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/palette.rs#L580)会分别遍历插件命令和媒体库提供方。
 
 这意味着同一个 `add_server` 可以被组装成两个不同标题的命令面板条目，其中一条读取用户绑定，另一条没有读取。
 
@@ -7404,7 +7404,7 @@ WebDAV
 
 ## 7.2 插件的右键菜单和命令面板共享信息
 
-目前[插件右键菜单](../../crates/iris/src/ui/context_menu.rs#L468)会读取插件的命令标题，但快捷键位置直接传入 `None`。
+目前[插件右键菜单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/context_menu.rs#L468)会读取插件的命令标题，但快捷键位置直接传入 `None`。
 
 命令面板却会读取实际绑定。
 
@@ -7416,7 +7416,7 @@ WebDAV
 
 这里还有一个很容易忽略的技术问题。
 
-现有 [rebind_keys](../../crates/iris/src/ui/actions.rs#L376) 是 GPUI 应用全局的注册。
+现有 [rebind_keys](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L376) 是 GPUI 应用全局的注册。
 
 但插件可用性来自各个窗口的插件状态。
 
@@ -7441,11 +7441,11 @@ WebDAV
 
 ## 8.1 菜单变化后，用户选择的命令可能改变
 
-当前[标题栏应用菜单](../../crates/iris/src/ui/titlebar/app_menu.rs#L121)已经做了正确处理。
+当前[标题栏应用菜单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/titlebar/app_menu.rs#L121)已经做了正确处理。
 
 它根据动作身份保存用户选择。如果原动作消失，就取消选择，避免执行后来占据相同位置的另一个动作。
 
-但[命令面板](../../crates/iris/src/ui/palette.rs#L120)主要根据列表索引选择，执行时重新生成列表，然后调整索引到合法范围。
+但[命令面板](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/palette.rs#L120)主要根据列表索引选择，执行时重新生成列表，然后调整索引到合法范围。
 
 可能出现这样的操作。
 
@@ -7466,7 +7466,7 @@ WebDAV
 
 如果列表变化和回车执行之间没有正确协调，用户有可能触发另一个命令。
 
-现有[测试](../../crates/iris/src/ui/palette.rs#L1149)主要验证的是索引不会越界。
+现有[测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/palette.rs#L1149)主要验证的是索引不会越界。
 
 这个测试可以通过，但用户关心的是选中的命令有没有改变。
 
@@ -7513,7 +7513,7 @@ WebDAV
 - 设置窗口录制和输入优先级。
 - 独立窗口的焦点与生命周期。
 
-现有的[五层输入优先级](../../crates/iris/src/ui/mod.rs#L3)整体思路是合理的，没必要推翻。
+现有的[五层输入优先级](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L3)整体思路是合理的，没必要推翻。
 
 ---
 
@@ -7623,12 +7623,12 @@ WebDAV
 
 | 层级 | 现有位置 | 负责验收 |
 |---|---|---|
-| 核心规则 | [keymap/mod.rs](../../crates/iris-core/src/keymap/mod.rs#L1585) | 冲突、作用范围、覆盖、持久化 |
-| 应用编排 | [workbench/tests.rs](../../crates/iris-app/src/workbench/tests.rs#L427) | 录制、修改、导入、恢复 |
-| UI 绑定 | [actions.rs](../../crates/iris/src/ui/actions.rs#L1106) | 动作注册、实际绑定、动作完整性 |
-| UI 行为 | [contract_tests.rs](../../crates/iris/src/ui/contract_tests.rs) | 上下文、输入优先级、菜单行为 |
-| 命令面板 | [palette.rs](../../crates/iris/src/ui/palette.rs#L1095) | 搜索、去重、选择和执行 |
-| 演示窗口 | [presenter_control.rs](../../crates/iris/src/ui/presenter_control.rs#L1501) | 自定义按键与实际提示 |
+| 核心规则 | [keymap/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1585) | 冲突、作用范围、覆盖、持久化 |
+| 应用编排 | [workbench/tests.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/tests.rs#L427) | 录制、修改、导入、恢复 |
+| UI 绑定 | [actions.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L1106) | 动作注册、实际绑定、动作完整性 |
+| UI 行为 | [contract_tests.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/contract_tests.rs) | 上下文、输入优先级、菜单行为 |
+| 命令面板 | [palette.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/palette.rs#L1095) | 搜索、去重、选择和执行 |
+| 演示窗口 | [presenter_control.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/presenter_control.rs#L1501) | 自定义按键与实际提示 |
 | 实窗交互 | [test-window-interactions.py](../../scripts/test-window-interactions.py) | 真实焦点、菜单、窗口和媒体操作 |
 
 尤其要增加跨入口的行为验证，不能只验证每个模块自己的返回值。
@@ -7732,12 +7732,12 @@ WebDAV
 | 在此取消 | 342 / 300 / 258 | 258 / 300 / 342 | 同一环境下恢复按下前状态 |
 | 另起一次，向左 20 松手 | 未测完整提交路径 | 238 / 320 / 342 | 松手时看见什么，松手后还是什么 |
 
-**复核边界。** 从当前 [dock_panel.rs](../../crates/iris/src/ui/kit/dock_panel.rs#L14) 提取纯布局代码和它的 5 个单测，配最小容器调用现有 [取消函数](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)，按现有预览顺序调用 resize 和 put，交叉核对矩形与占位。5 个原测试通过。整数宽度 764 至 1200 的同一组输入中，765 至 982 出现反向移动，765 至 983 取消后宽度分配变化。宽 1200 时，初始 342 / 516 / 342，左移 1 后 341 / 517 / 342，取消正常。没有执行完整 GPUI 事件、系统窗口、存盘或多平台测试。区间仅适用于这组偏好和顺序。
+**复核边界。** 从当前 [dock_panel.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L14) 提取纯布局代码和它的 5 个单测，配最小容器调用现有 [取消函数](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)，按现有预览顺序调用 resize 和 put，交叉核对矩形与占位。5 个原测试通过。整数宽度 764 至 1200 的同一组输入中，765 至 982 出现反向移动，765 至 983 取消后宽度分配变化。宽 1200 时，初始 342 / 516 / 342，左移 1 后 341 / 517 / 342，取消正常。没有执行完整 GPUI 事件、系统窗口、存盘或多平台测试。区间仅适用于这组偏好和顺序。
 
 这里有两件可独立出现的事。
 
-1. [按下和预览](../../crates/iris/src/ui/plugin_ui/panels.rs#L446) 取出偏好布局，[resize](../../crates/iris/src/ui/kit/dock_panel.rs#L82) 从 342 起算，用户抓住的是 258 处的边界。仅开左栏，偏好 400，窗口宽 600，实际宽 300，左移 20 后仍显示 300。即使没有对边，指针也有一段空行程。
-2. [put](../../crates/iris/src/ui/kit/dock_panel.rs#L154) 同步同边尺寸并把条目挪到末尾。[分配空间](../../crates/iris/src/ui/kit/dock_panel.rs#L282) 从末尾开始。第一次预览让左边突然优先，取消又调用 put，只还原了偏好。标签激活、浮层顺序和空间分配共用同一顺序，导致一个动作附带了其他动作的效果。
+1. [按下和预览](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L446) 取出偏好布局，[resize](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L82) 从 342 起算，用户抓住的是 258 处的边界。仅开左栏，偏好 400，窗口宽 600，实际宽 300，左移 20 后仍显示 300。即使没有对边，指针也有一段空行程。
+2. [put](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L154) 同步同边尺寸并把条目挪到末尾。[分配空间](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L282) 从末尾开始。第一次预览让左边突然优先，取消又调用 put，只还原了偏好。标签激活、浮层顺序和空间分配共用同一顺序，导致一个动作附带了其他动作的效果。
 
 **这解释了为什么单测能全绿。** 341 + 300 + 259 仍然等于 900，面板和中间列都符合最小尺寸。检查一张结果图很难发现异常，需要比较按下前、移动中、取消后和下一次操作。
 
@@ -7776,7 +7776,7 @@ WebDAV
 | 视频视口 | 宿主给视频表面分配的区域 | 从客户区扣除实际占位的各块，覆盖层不扣 |
 | 实际媒体画面及输入范围 | 视频呈现和对应操作的命中规则 | 宽高比、黑边、裁剪、缩放、控件遮挡。字幕投放、视频点击、列表拖入的有效区域各有定义 |
 
-**现行普通播放布局的阅读顺序**，参见 [render_workspace](../../crates/iris/src/ui/mod.rs#L2679) 和 [标题栏、底栏决策](../../crates/iris/src/ui/chrome/shell.rs#L159)。
+**现行普通播放布局的阅读顺序**，参见 [render_workspace](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L2679) 和 [标题栏、底栏决策](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/shell.rs#L159)。
 
 ~~~text
 ┌────────────────────── 固定标题栏（若占位） ──────────────────────┐
@@ -7799,7 +7799,7 @@ WebDAV
 
 ### 3.2　空间不足时的先后次序
 
-现行 [PanelDeck::for_viewport](../../crates/iris/src/ui/kit/dock_panel.rs#L184) 和 [临时抽屉处理](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L354) 的普通展开场景如下。独立窗不参与合并。
+现行 [PanelDeck::for_viewport](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L184) 和 [临时抽屉处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L354) 的普通展开场景如下。独立窗不参与合并。
 
 | 输入 | 现行行为 | 建议保持的结果 |
 |---|---|---|
@@ -7809,7 +7809,7 @@ WebDAV
 | 普通投影高度 < 484 | 上下都展开时，上边并入下边。极窄窗优先走上一行 | 操作切换后保留原边、宽高和未关闭的会话 |
 | 边缘悬停或全屏临时抽屉 | 原生抽屉覆盖，绕过普通合并，另有插件停靠时单独计算它的占位 | 抽屉消失恢复原界面，偏好文件不变 |
 
-**需验证的高度问题。** 当前最小展开宽高 232 × 156，折叠占 36，布局以 300 × 172 为期望画面保留量。764、532、484 来自这些数值。现有 [可见性投影](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L354) 参考窗口高，[实际摆放](../../crates/iris/src/ui/plugin_ui/panels.rs#L773) 扣除固定标题栏，中间列还可能有固定控制栏。三个高度不能混用。
+**需验证的高度问题。** 当前最小展开宽高 232 × 156，折叠占 36，布局以 300 × 172 为期望画面保留量。764、532、484 来自这些数值。现有 [可见性投影](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L354) 参考窗口高，[实际摆放](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L773) 扣除固定标题栏，中间列还可能有固定控制栏。三个高度不能混用。
 
 例如客户区高 500，固定标题栏 36，固定播放栏 60，上下各 156，余下视口只有 92。按窗口高判断能放下两框，按实际画面高度判断放不下。这是根据函数算出的风险场景，尚未做桌面复现。**建议按真正留给视口和上下框的净高度决定是否合并**，该例应先合到下方。若下框偏好 156，余下 248。此建议会改变部分窗口的合并时机。
 
@@ -7818,7 +7818,7 @@ WebDAV
 <a id="behaviors"></a>
 ## 4　按用户动作约定结果
 
-以下为建议验收口径。基于 [插件与原生面板现行约定](../../docs/PLUGIN_PANELS.md#L107)、[面板放置](../../crates/iris/src/ui/plugin_ui/panels.rs#L217)、[展开文档页](../../crates/iris/src/ui/plugin_ui/panels/page.rs#L88) 和 [焦点规则](../../docs/UI-CONTROLS.md#L98)。其中取消、尺寸分配、过期事件处理按本文建议加严。
+以下为建议验收口径。基于 [插件与原生面板现行约定](../../docs/PLUGIN_PANELS.md#L107)、[面板放置](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L217)、[展开文档页](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/page.rs#L88) 和 [焦点规则](../../docs/UI-CONTROLS.md#L98)。其中取消、尺寸分配、过期事件处理按本文建议加严。
 
 | 用户动作 | 可以发生 | 必须保持或禁止发生 |
 |---|---|---|
@@ -7840,7 +7840,7 @@ WebDAV
 - **长期偏好**　原生按文件目录、播放列表分别保存。插件按安装身份和面板 ID 区分。记录停靠边、偏好宽高。首次跟随设置或声明，显式安排后保存，重置后重新跟随。重开按保存边停靠，浮动坐标、临时折叠和独立系统窗口位置不写入这份文件。
 - **每个播放器当前会话**　挂载、所属窗口、选择、浮层顺序、当前焦点、文档及修订互相隔离。同一数据目录可共享下次打开的偏好。建议 A 改宽时，已打开的 B 保持原布局，B 未动过时也不能在关窗时拿旧值覆盖。若 A、B 都明确调整，同一面板以最后一次成功保存为准。
 - **只在当前画面或手势有效**　压缩、临时合并、吸附提示、预览、浮层命中、遮挡。解除条件后重算，不写成偏好。
-- **写失败**　[现行读取和保存](../../crates/iris/src/ui/plugin_ui/panels.rs#L161) 按文件校验并原子写入，[同框保存](../../crates/iris/src/ui/plugin_ui/panels.rs#L318) 逐项执行。不能据此承诺整组原子性。建议在触碰一组记录前核对所有目标，遇到读错、解析失败、无法安全保留的扩展列，阻止覆盖并提示。运行期写入失败需明确「本次生效，未全部保存」，保留受损原件，不得把部分成功报为全部成功。验收检查所有相关文件及重开结果。
+- **写失败**　[现行读取和保存](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L161) 按文件校验并原子写入，[同框保存](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L318) 逐项执行。不能据此承诺整组原子性。建议在触碰一组记录前核对所有目标，遇到读错、解析失败、无法安全保留的扩展列，阻止覆盖并提示。运行期写入失败需明确「本次生效，未全部保存」，保留受损原件，不得把部分成功报为全部成功。验收检查所有相关文件及重开结果。
 
 <a id="window"></a>
 ## 5　谁可以改变系统窗口
@@ -7854,28 +7854,28 @@ WebDAV
 | 设置、插件辅助窗、演示控制等 | 保持各自已有生命周期和命令范围 | 它们可以获得系统焦点，不能因获得焦点就被当作媒体播放器或某个停靠框 |
 | 全屏、无边框、最大化、展开页、自定义工作台 | 是既有主窗的模式或内容展示 | 保留可恢复的普通窗口信息。离开时检查现有显示器、当前媒体和仍存活的面板 |
 
-**多窗口的实际路由**，以普通媒体、目标有效为前提，参见 [route_open_request](../../crates/iris-app/src/window_routing.rs#L176) 和 [播放权协调](../../crates/iris/src/ui/window_manager/sync.rs#L602)。
+**多窗口的实际路由**，以普通媒体、目标有效为前提，参见 [route_open_request](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/window_routing.rs#L176) 和 [播放权协调](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L602)。
 
 - 拖到 A 的播放列表或标签，加入 A 队列。拖到 A 的画面，直接在 A 打开，即使 A 正在播放。A 内部目录、队列、翻页作用于 A。明确要求新建则新建。
 - 从系统打开时，多窗口模式优先最近聚焦的播放器，若其会话受保护，优先找后台空闲或失败窗，否则新建。从应用内显式打开时，发起窗受保护则通常新建。单窗口设置影响这两类打开。纯字幕、插件包和空请求单独判断。
 - 用户在 A 进行布局动作不能触发播放权申请。用户通过 A 的面板真正开始播放后，是否让 B 暂停由现有同时播放设置和播放权规则决定。
 
-**一个真实的需求漂移。** [历史决策 4.11](../../docs/DECISIONS.md#L79) 和 [4.21](../../docs/DECISIONS.md#L89) 仍记载部分受保护窗口上拖放媒体会新开窗。后续 [3ef700df 对应的改动](https://github.com/Alpenl/iris/commit/3ef700dff1ba0e283c2ef6ad34482abe1076f234)、[当前路由](../../crates/iris-app/src/window_routing.rs#L245) 和 [拖放文案测试](../../crates/iris/src/ui/contract_tests.rs#L2660) 已指向「替换落点窗口」。本稿采纳后者。建议未来更改同一规则时，让历史条目标明已被哪项取代，现行行为只保留一处说明，并对提示、目标播放器、队列、窗口数一起验收。
+**一个真实的需求漂移。** [历史决策 4.11](../../docs/DECISIONS.md#L79) 和 [4.21](../../docs/DECISIONS.md#L89) 仍记载部分受保护窗口上拖放媒体会新开窗。后续 [3ef700df 对应的改动](https://github.com/Alpenl/iris/commit/3ef700dff1ba0e283c2ef6ad34482abe1076f234)、[当前路由](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/window_routing.rs#L245) 和 [拖放文案测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/contract_tests.rs#L2660) 已指向「替换落点窗口」。本稿采纳后者。建议未来更改同一规则时，让历史条目标明已被哪项取代，现行行为只保留一处说明，并对提示、目标播放器、队列、窗口数一起验收。
 
 ### 5.2　窗口尺寸要按触发原因裁决
 
-**修正一条先前建议。** 已有 [持续贴合条件](../../crates/iris/src/ui/chrome/mod.rs#L1559) 特意让停靠区占空间时暂停持续贴合，方便用户浏览列表。建议保留。稳定播放期间打开停靠面板，让主窗内部重新分配空间，系统外窗留在原处。若正好发生新媒体首次打开、明确尺寸命令或无边框单次贴合，按对应的独立规则裁决。
+**修正一条先前建议。** 已有 [持续贴合条件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1559) 特意让停靠区占空间时暂停持续贴合，方便用户浏览列表。建议保留。稳定播放期间打开停靠面板，让主窗内部重新分配空间，系统外窗留在原处。若正好发生新媒体首次打开、明确尺寸命令或无边框单次贴合，按对应的独立规则裁决。
 
 | 触发 | 现行依据 | 建议验收口径 |
 |---|---|---|
 | 打开、切换、调整停靠面板 | [空间占用](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L322-L367) | 没有独立尺寸请求时，外窗位置和大小不变。折叠条仍占位。最后一块占位消失后恢复贴合资格，按当前画面重新判断，不能重放旧目标 |
-| 视频持续贴合、音乐封面贴合 | [plan_window_fit](../../crates/iris/src/ui/chrome/geometry.rs#L908) | 有面板占位或自定义工作台时暂停。普通悬浮层不单独阻止贴合，手势期间另行保护。封面适配前的普通窗口可恢复。连续同尺寸事件不能引起反复伸缩 |
-| 新视频首次打开尺寸 | [plan_open_window_size](../../crates/iris/src/ui/chrome/geometry.rs#L764) | 同一次视频加载最多一次。默认不额外调节。50%、100%、150%、200% 以视频物理像素和显示缩放换算，按目标窗口计算占位并限制到工作区。最大化和全屏时跳过普通比例调整。首开全屏另走全屏请求。尺寸由预设控制或自定义工作台时尊重现有约束 |
-| 进入无边框或收起停靠侧栏 | [单次贴合](../../crates/iris/src/ui/chrome/geometry.rs#L733)、[控件约定](../../docs/UI-CONTROLS.md#L98) | 绑定这次加载。允许等解码尺寸，也可带着停靠面板算一次，不改变持续贴合设置。换片、离开模式、手动调窗、进入全屏或最大化后丢弃旧意图 |
-| 用户明确选择缩放、窗口尺寸或尺寸预设 | [窗口尺寸规划](../../crates/iris/src/ui/chrome/geometry.rs#L1309) | 这是单独的改变外窗意图。在允许的模式下计算工作区内目标，已有请求应按新意图失效。全屏中的预设沿用现有延后应用规则，不能污染普通窗口快照 |
-| 拖系统边框与原生缩放结束 | [原生调整保护](../../crates/iris/src/ui/chrome/mod.rs#L1766) | 系统拖动期间不反向设置中间帧，面板跟可用区重排。稳定后按当前贴合条件收敛，避免来回修正。面板偏好不变 |
-| 进入、退出全屏或最大化，关窗重开 | [普通窗口快照和全屏切换](../../crates/iris/src/ui/chrome/geometry.rs#L1517) | 不把全屏、最大化或过渡动画的矩形保存成普通窗口。回到原显示器时按现有恢复策略检查，原屏消失则限制在有效工作区。恢复后再次切换不得逐次偏移 |
-| 延迟任务准备落到系统 | [目标序号](../../crates/iris/src/ui/chrome/geometry.rs#L1258)、[实际应用处](../../crates/iris/src/ui/chrome/mod.rs#L1996) | 提交时再核对任务仍属于此窗、此媒体、此模式且没有新的交互接管。已失效的任务应无效果。序号能排除已替换请求，还要验证手势开始是否使旧任务失效 |
+| 视频持续贴合、音乐封面贴合 | [plan_window_fit](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L908) | 有面板占位或自定义工作台时暂停。普通悬浮层不单独阻止贴合，手势期间另行保护。封面适配前的普通窗口可恢复。连续同尺寸事件不能引起反复伸缩 |
+| 新视频首次打开尺寸 | [plan_open_window_size](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L764) | 同一次视频加载最多一次。默认不额外调节。50%、100%、150%、200% 以视频物理像素和显示缩放换算，按目标窗口计算占位并限制到工作区。最大化和全屏时跳过普通比例调整。首开全屏另走全屏请求。尺寸由预设控制或自定义工作台时尊重现有约束 |
+| 进入无边框或收起停靠侧栏 | [单次贴合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L733)、[控件约定](../../docs/UI-CONTROLS.md#L98) | 绑定这次加载。允许等解码尺寸，也可带着停靠面板算一次，不改变持续贴合设置。换片、离开模式、手动调窗、进入全屏或最大化后丢弃旧意图 |
+| 用户明确选择缩放、窗口尺寸或尺寸预设 | [窗口尺寸规划](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L1309) | 这是单独的改变外窗意图。在允许的模式下计算工作区内目标，已有请求应按新意图失效。全屏中的预设沿用现有延后应用规则，不能污染普通窗口快照 |
+| 拖系统边框与原生缩放结束 | [原生调整保护](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1766) | 系统拖动期间不反向设置中间帧，面板跟可用区重排。稳定后按当前贴合条件收敛，避免来回修正。面板偏好不变 |
+| 进入、退出全屏或最大化，关窗重开 | [普通窗口快照和全屏切换](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L1517) | 不把全屏、最大化或过渡动画的矩形保存成普通窗口。回到原显示器时按现有恢复策略检查，原屏消失则限制在有效工作区。恢复后再次切换不得逐次偏移 |
+| 延迟任务准备落到系统 | [目标序号](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L1258)、[实际应用处](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1996) | 提交时再核对任务仍属于此窗、此媒体、此模式且没有新的交互接管。已失效的任务应无效果。序号能排除已替换请求，还要验证手势开始是否使旧任务失效 |
 
 ### 5.3　两个合法操作撞在一起
 
@@ -7897,15 +7897,15 @@ WebDAV
 
 | 要回答的问题 | 最终负责的现有位置 | 其他地方负责提供什么 |
 |---|---|---|
-| 这个请求应该进入哪个播放器 | [iris-app 的 window_routing](../../crates/iris-app/src/window_routing.rs#L176) | UI 识别来源、落点和媒体类别。窗口管理提供最近使用顺序及占用情况，执行决定。提示读取同一决定 |
-| 创建、级联、查找、退出哪些播放器，谁取得播放权 | [WindowManager](../../crates/iris/src/ui/window_manager.rs#L79)、[placement](../../crates/iris/src/ui/window_manager/placement.rs#L79)、[lifecycle](../../crates/iris/src/ui/window_manager/lifecycle.rs) | 平台提供显示器和窗口事实。单个面板不参与全局播放仲裁 |
-| A 窗现在有哪些面板、谁可见、属于哪一宿主、能否关闭 | 每个 [WindowShell 的面板入口](../../crates/iris/src/ui/plugin_ui/panels.rs#L217) 和 [native](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L296) | 原生和插件提供身份、内容、默认值及可用性。插件权限与合法挂载仍由现有插件边界校验。布局内核无权卸载面板 |
-| 一次输入属于什么对象，哪时结束 | [窗口指针处理](../../crates/iris/src/ui/chrome/pointer.rs#L340) 负责捕获与释放，[已捕获的面板动作](../../crates/iris/src/ui/plugin_ui/panels.rs#L446) 负责预览、提交、取消 | 控件提供真实手柄和按下坐标。列表、视频、窗口拖动不能重复处理同一指针序列 |
-| 哪个框有多大、能否合并、占哪条边 | [PanelDeck 和 PanelLayout](../../crates/iris/src/ui/kit/dock_panel.rs#L136) | 宿主传入可展示集合、对应可用面积、操作意图。纯布局返回可见结果，不能开窗、写盘、决定插件权限或改变播放 |
-| 标题栏、控制栏是否占位，内容在哪，遮挡和命中如何对齐 | [shell 展示规则](../../crates/iris/src/ui/chrome/shell.rs#L159) 给出占位类型，[render_workspace](../../crates/iris/src/ui/mod.rs#L2679) 组装，[面板矩形与占位查询](../../crates/iris/src/ui/plugin_ui/panels.rs#L339) 消费同一布局规则 | viewport、菜单、字幕、拖放、浮层使用相应的实际区域。禁止在单一插件或某个菜单再写一套断点 |
-| 现在是否允许改变外窗、目标多大 | [WindowGeometryState](../../crates/iris/src/ui/chrome/geometry.rs#L517) 决定请求，[iris-app 的纯计算](../../crates/iris-app/src/workbench/window_fit.rs#L188) 算几何 | [chrome](../../crates/iris/src/ui/chrome/mod.rs#L1766) 收集约束、核对有效性并调用系统。面板只提供占位与手势状态。iris-app 保持无 GPUI |
-| 焦点归谁、草稿是否能丢、关窗能否继续 | [focus](../../crates/iris/src/ui/focus.rs#L27)、[文档会话](../../crates/iris/src/ui/plugin_ui/panels/documents.rs#L416)、[退出确认](../../crates/iris/src/ui/window_manager/draft_close.rs#L103)各决定自己的问题 | UI 反映当前确认和焦点。系统关子窗与卸载内容分开，插件回执不能替代当前修订的用户决定 |
-| 哪些值可以保存 | [面板偏好](../../crates/iris/src/ui/plugin_ui/panels.rs#L161)、[默认与重置](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L204) 管理用户布局。[窗口快照](../../crates/iris/src/ui/chrome/geometry.rs#L1679) 管理系统窗口 | 只接收已提交的真实安排。渲染、临时投影、取消、普通失焦不得把临时状态保存为偏好 |
+| 这个请求应该进入哪个播放器 | [iris-app 的 window_routing](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/window_routing.rs#L176) | UI 识别来源、落点和媒体类别。窗口管理提供最近使用顺序及占用情况，执行决定。提示读取同一决定 |
+| 创建、级联、查找、退出哪些播放器，谁取得播放权 | [WindowManager](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs#L79)、[placement](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/placement.rs#L79)、[lifecycle](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/lifecycle.rs) | 平台提供显示器和窗口事实。单个面板不参与全局播放仲裁 |
+| A 窗现在有哪些面板、谁可见、属于哪一宿主、能否关闭 | 每个 [WindowShell 的面板入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L217) 和 [native](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L296) | 原生和插件提供身份、内容、默认值及可用性。插件权限与合法挂载仍由现有插件边界校验。布局内核无权卸载面板 |
+| 一次输入属于什么对象，哪时结束 | [窗口指针处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs#L340) 负责捕获与释放，[已捕获的面板动作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L446) 负责预览、提交、取消 | 控件提供真实手柄和按下坐标。列表、视频、窗口拖动不能重复处理同一指针序列 |
+| 哪个框有多大、能否合并、占哪条边 | [PanelDeck 和 PanelLayout](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L136) | 宿主传入可展示集合、对应可用面积、操作意图。纯布局返回可见结果，不能开窗、写盘、决定插件权限或改变播放 |
+| 标题栏、控制栏是否占位，内容在哪，遮挡和命中如何对齐 | [shell 展示规则](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/shell.rs#L159) 给出占位类型，[render_workspace](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L2679) 组装，[面板矩形与占位查询](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L339) 消费同一布局规则 | viewport、菜单、字幕、拖放、浮层使用相应的实际区域。禁止在单一插件或某个菜单再写一套断点 |
+| 现在是否允许改变外窗、目标多大 | [WindowGeometryState](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L517) 决定请求，[iris-app 的纯计算](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/window_fit.rs#L188) 算几何 | [chrome](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1766) 收集约束、核对有效性并调用系统。面板只提供占位与手势状态。iris-app 保持无 GPUI |
+| 焦点归谁、草稿是否能丢、关窗能否继续 | [focus](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs#L27)、[文档会话](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/documents.rs#L416)、[退出确认](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/draft_close.rs#L103)各决定自己的问题 | UI 反映当前确认和焦点。系统关子窗与卸载内容分开，插件回执不能替代当前修订的用户决定 |
+| 哪些值可以保存 | [面板偏好](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L161)、[默认与重置](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L204) 管理用户布局。[窗口快照](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L1679) 管理系统窗口 | 只接收已提交的真实安排。渲染、临时投影、取消、普通失焦不得把临时状态保存为偏好 |
 
 **开发人员要掌握多少上下文。** 新加一个「章节」插件面板时，只需声明稳定身份、默认边、内容和输入需求，遵守已有挂载与会话协议。无需编写小窗阈值、全屏隐藏、拆窗、贴合或拖动算法。改动分隔线时，主要工作集中在面板手势和纯布局两处，窗口贴合只作为受影响的验收项。若每个新增面板还要同时改视频命中、标题栏、窗口路由和插件特判，就说明有一条公共规则仍在向外泄漏。
 
@@ -7950,8 +7950,8 @@ WebDAV
 
 ### 7.3　用已有工具证明，哪些要补
 
-1. **纯计算和动作顺序。** 在 [现有面板单测](../../crates/iris/src/ui/kit/dock_panel.rs#L571) 附近覆盖 P01 至 P05 的尺寸与顺序。利用 [窗口几何测试](../../crates/iris/src/ui/chrome/geometry.rs#L2071) 中的过期目标、[无边框](../../crates/iris/src/ui/chrome/geometry.rs#L3038)、[首次打开](../../crates/iris/src/ui/chrome/geometry.rs#L3359) 和 [封面贴合](../../crates/iris/src/ui/chrome/geometry.rs#L3725) 样例补 P07 和 W 组交错事件。测试预期使用独立算例，不调用同一个布局函数生成期望值。
-2. **真实控件路径。** [test-panel-windows.py](../../scripts/test-panel-windows.py#L67) 已有四边、窄窗恢复、原生与插件拆窗，[现有分隔线检查](../../scripts/test-panel-windows.py#L302)主要看宽窗拖后是否明显增宽。先补 900 宽的首帧、取消、松手及下一次拉宽。检查 [panel-state 的字段来源](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L135)，其中 width 和 height 取自布局条目，受挤压时不能作为手柄真实位置。使用实际绘制的手柄或边框坐标，与实际视口交叉核对。已有字段不够时，后续只在测试环境补最少的可观察数据。
+1. **纯计算和动作顺序。** 在 [现有面板单测](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L571) 附近覆盖 P01 至 P05 的尺寸与顺序。利用 [窗口几何测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L2071) 中的过期目标、[无边框](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L3038)、[首次打开](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L3359) 和 [封面贴合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L3725) 样例补 P07 和 W 组交错事件。测试预期使用独立算例，不调用同一个布局函数生成期望值。
+2. **真实控件路径。** [test-panel-windows.py](../../scripts/test-panel-windows.py#L67) 已有四边、窄窗恢复、原生与插件拆窗，[现有分隔线检查](../../scripts/test-panel-windows.py#L302)主要看宽窗拖后是否明显增宽。先补 900 宽的首帧、取消、松手及下一次拉宽。检查 [panel-state 的字段来源](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L135)，其中 width 和 height 取自布局条目，受挤压时不能作为手柄真实位置。使用实际绘制的手柄或边框坐标，与实际视口交叉核对。已有字段不够时，后续只在测试环境补最少的可观察数据。
 3. **组合路径。** [窗口交互](../../scripts/test-window-interactions.py)、[笔记](../../scripts/test-study-window.py)、[多窗口 IPC]（工作树中的 scripts/test-window-ipc.py） 分别承接焦点、工作台、文档和路由。若现有桌面注入无法稳定复现指针顺序，再评估借鉴 Zed 的 GPUI 测试支持。先确认 Iris 使用的 GPUI 版本及特性，不把引入新框架当成本次前提。
 4. **实机体验。** macOS 与 Windows 分别记录机型或系统版本、显示缩放、是否真鼠标、是否发生原生全屏与跨屏。实机重点看首帧跳动、失焦后的释放、系统关窗与面板 × 的理解、输入法候选窗、从小窗恢复后是否还找得到原来的内容。[当前 CI 的桌面步骤](../../.github/workflows/check.yml#L442) 有手动触发条件，[Windows 亦然](../../.github/workflows/check.yml#L690)。普通构建绿灯不能替代这些结果。
 
@@ -8147,7 +8147,7 @@ python3 -B scripts/test-window-ipc.py --bin target/debug/iris
 | 可执行场景、精确输入和期望值 | 贴近生产实现的 Rust 测试及现有桌面脚本 | 短表不复制 22 行测试矩阵，产品预期不由当前函数自动生成 |
 | 测试入口、当前结果与历史记录 | [dev.py](../../scripts/dev.py#L29)、CI 摘要、已有 [TESTING.md](../../docs/TESTING.md#L64) 和按需的 [验收报告](../../scripts/acceptance_report.py#L350) | 文档不手填「一直通过」，上次 macOS 的结果不能证明这次 Windows 通过 |
 
-第一轮只处理真正冲突的陈述。例子是历史决策 4.11、4.21 的拖放叙述，现行 WINDOW-004 已经对应 [明确的后续提交](https://github.com/Alpenl/iris/commit/3ef700dff1ba0e283c2ef6ad34482abe1076f234)、[路由函数](../../crates/iris-app/src/window_routing.rs#L176)和[提示测试](../../crates/iris/src/ui/contract_tests.rs#L2660)。保留历史背景时标明被取代的部分，即可避免 AI 把它当成新的需求。
+第一轮只处理真正冲突的陈述。例子是历史决策 4.11、4.21 的拖放叙述，现行 WINDOW-004 已经对应 [明确的后续提交](https://github.com/Alpenl/iris/commit/3ef700dff1ba0e283c2ef6ad34482abe1076f234)、[路由函数](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/window_routing.rs#L176)和[提示测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/contract_tests.rs#L2660)。保留历史背景时标明被取代的部分，即可避免 AI 把它当成新的需求。
 
 ### 5.2　区分产品授权和验证结果
 
@@ -8203,10 +8203,10 @@ python3 -B scripts/test-window-ipc.py --bin target/debug/iris
 ### B　用一个真实缺陷闭环
 
 1. 分隔线先做 P01 至 P07，另用 L02 验证 D3。P01 的 900 宽样例已经有隔离复核结果，后续在仓库里应直接调用生产路径。观察真实手柄，避免重新实现一份生产算法用于测试。对需要改生产逻辑的 D3，先复核实际净高和占位输入。
-2. 只在已有 [布局](../../crates/iris/src/ui/kit/dock_panel.rs#L154)、[手势](../../crates/iris/src/ui/plugin_ui/panels.rs#L446)、[取消](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)、[窗口几何](../../crates/iris/src/ui/chrome/geometry.rs#L908) 对应问题处收口。不要以此为由重写窗口管理。试点验证行为约束能否减少改动所需的上下文。
+2. 只在已有 [布局](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L154)、[手势](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L446)、[取消](https://github.com/Alpenl/iris/blob/69760eb4c356a20cdafe1b30a1f4518c91150f1d/crates/iris/src/ui/plugin_ui/panels/native.rs#L368-L376)、[窗口几何](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs#L908) 对应问题处收口。不要以此为由重写窗口管理。试点验证行为约束能否减少改动所需的上下文。
 3. 在 [dev.py](../../scripts/dev.py#L29) 的 TEST_GROUPS 增加一个 panels 分组，同时含最相关的窗口测试。候选本地命令为「python3 -B scripts/dev.py test panels」，CI 复用「python3 -B scripts/dev.py test panels --workspace」。目前这两条命令都不存在。
 4. 在完整平台测试后复用工作区产物，仅补跑小组并核对关键用例。沿用 [照片分组的 macOS 入口](../../.github/workflows/check.yml#L419) 和 [Windows 入口](../../.github/workflows/check.yml#L640)。不凭路径推断是否跳过这些小测试。保留既有平台与触发条件，不宣称仅有文档改动的 PR 已执行 Rust 或桌面测试。
-5. [test-panel-windows.py](../../scripts/test-panel-windows.py#L67) 承担真实拖动。现有 [panel-state](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L135) 的宽高来自布局条目，需要用已绘制边界核对实际手柄。优先复用已有输出，确实不足才在开发测试环境补最少数据。窗口焦点和贴合复用 [窗口交互脚本](../../scripts/test-window-interactions.py)。
+5. [test-panel-windows.py](../../scripts/test-panel-windows.py#L67) 承担真实拖动。现有 [panel-state](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L135) 的宽高来自布局条目，需要用已绘制边界核对实际手柄。优先复用已有输出，确实不足才在开发测试环境补最少数据。窗口焦点和贴合复用 [窗口交互脚本](../../scripts/test-window-interactions.py)。
 6. 首批交付证据放现有 CI 摘要和验证段。若实窗结果开始频繁重复收集，再扩展 [acceptance_report.py](../../scripts/acceptance_report.py#L350) 和现有运行证据。沿用提交、平台、测试二进制、执行结果的校验思路，不能把一次历史运行算成本次通过。当前 [手动桌面动作](../../.github/actions/photo-desktop/action.yml#L42) 没有直接调用 test-panel-windows.py。
 
 ### C　用真实遗漏决定要不要加强

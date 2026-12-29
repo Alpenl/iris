@@ -13,20 +13,20 @@
 | 需求 | 已有入口 | 仍缺少的能力 |
 |---|---|---|
 | 独立笔记本 | [DockPanel 与 Document](PLUGIN_PANELS.md) 可停靠、浮动、拆窗和保存带修订号的草稿。编辑器可用 `.media(id)` 绑定当前媒体 | 多行纯文本可以写 Markdown 源码。渲染、时间链接、持久图片和大型文档仍需补充 |
-| 逐帧和回看 | [SDK 播放命令](../crates/iris-plugin-sdk/src/ui.rs) 有 `frame_step`、`frame_back_step`、`seek_absolute`、`sub_seek_prev` 和 `sub_seek_next`。申请 `control_playback` 后经[宿主映射](../crates/iris-plugin-host/src/ui/effects.rs)走[播放内核](../crates/iris-core/src/player/machine/reduce_commands.rs) | 步进和定位异步执行，发出命令不代表画面已切换。没有逐命令返回已显示帧及其时间的回执 |
-| 插入时间、点击回跳 | [面板动作](../crates/iris-app/src/model/plugin_ops.rs) 携带播放快照和可选编辑目标。申请 `read_state` 后可取位置、媒体 ID、轨道和可选帧率。[宿主](../crates/iris-plugin-host/src/runtime/events.rs) 按授权裁剪快照 | `position` 表示播放位置，不能推导变帧率视频当前帧号。当前可用面板按钮或列表完成回跳，不能在纯文本框内直接点击时间链接 |
-| 一键插入当前帧 | `TakeScreenshot` 走[宿主截图操作](../crates/iris/src/ui/action_view.rs)，按用户设置保存。[mpv 封装](../crates/iris-mpv/src/lib.rs) 有 `screenshot_raw_video`，现有[悬停预览](../crates/iris-core/src/player/preview.rs) 使用独立解码实例 | 截图命令不向插件返回图片或附件 ID，预览帧也无法证明是主播放实例当前画面。[Widget::Image](../crates/iris-api/src/workbench.rs) 支持远端资源和 SVG，尚无本地笔记图片引用 |
-| 字幕与转写输出 | [轨道摘要](../crates/iris-api/src/v2/source.rs) 含选中状态和语言等元数据。已有 `ui_overlay` 定时提示、`media_enhance` 附加字幕和上下句跳转。[整轨翻译](../crates/iris/src/ui/workbench_view/mod.rs) 可在确认后读取选中的完整外部 WebVTT 或 SRT 文本 | 轨道摘要不含台词。翻译有[专用授权](../crates/iris-plugin-host/src/subtitle_transfer.rs)，没有面向笔记的当前句、分段或整轨读取权限 |
+| 逐帧和回看 | [SDK 播放命令](../crates/iris-plugin-sdk/src/ui.rs) 有 `frame_step`、`frame_back_step`、`seek_absolute`、`sub_seek_prev` 和 `sub_seek_next`。申请 `control_playback` 后经[宿主映射](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/effects.rs)走[播放内核](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/player/machine/reduce_commands.rs) | 步进和定位异步执行，发出命令不代表画面已切换。没有逐命令返回已显示帧及其时间的回执 |
+| 插入时间、点击回跳 | [面板动作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/plugin_ops.rs) 携带播放快照和可选编辑目标。申请 `read_state` 后可取位置、媒体 ID、轨道和可选帧率。[宿主](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/events.rs) 按授权裁剪快照 | `position` 表示播放位置，不能推导变帧率视频当前帧号。当前可用面板按钮或列表完成回跳，不能在纯文本框内直接点击时间链接 |
+| 一键插入当前帧 | `TakeScreenshot` 走[宿主截图操作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_view.rs)，按用户设置保存。[mpv 封装](../crates/iris-mpv/src/lib.rs) 有 `screenshot_raw_video`，现有[悬停预览](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/player/preview.rs) 使用独立解码实例 | 截图命令不向插件返回图片或附件 ID，预览帧也无法证明是主播放实例当前画面。[Widget::Image](../crates/iris-api/src/workbench.rs) 支持远端资源和 SVG，尚无本地笔记图片引用 |
+| 字幕与转写输出 | [轨道摘要](../crates/iris-api/src/v2/source.rs) 含选中状态和语言等元数据。已有 `ui_overlay` 定时提示、`media_enhance` 附加字幕和上下句跳转。[整轨翻译](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/mod.rs) 可在确认后读取选中的完整外部 WebVTT 或 SRT 文本 | 轨道摘要不含台词。翻译有[专用授权](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/subtitle_transfer.rs)，没有面向笔记的当前句、分段或整轨读取权限 |
 | 音频与模型 | [虚拟音频示例](../examples/plugins/virtual-audio/src/lib.rs) 从插件向宿主提供媒体字节。[网络与凭据接口](PLUGINS.md) 具备目的地授权与凭据管理 | [现有权限表](../crates/iris-api/src/v2/manifest.rs) 未开放播放器解码后的音频采样。声明网络权限也拿不到当前媒体的声音 |
 
 ## 第一阶段可以直接做的插件
 
 1. 声明 `ui_dock_panel`、`read_state`、`control_playback`，订阅 `dock_panel` 和 `text_area`。插件在面板里组合步进按钮、可滚动编辑器和最近时间点列表。手动提交即可，无需自动读取用户每次输入，也无需网络。编辑区有焦点时保留文本快捷键。
-2. 按播放器窗口隔离运行状态，拆出独立面板仍操作原窗口。用户点「记下此处」时从这次 `DockPanelAction` 读取 `snapshot.position` 和 `editor`。校验媒体一致、时间有效，在**同一回合**用 `InsertAtSelection` 写入如 `[00:03:17.240]` 的普通文本。参见[便笺示例](../examples/plugins/notes/src/lib.rs)和[动作校验](../crates/iris-plugin-host/src/actor.rs)。没有可用目标时提示先选中编辑器，等待写入成功再确认，避免选区变化后改错位置。
+2. 按播放器窗口隔离运行状态，拆出独立面板仍操作原窗口。用户点「记下此处」时从这次 `DockPanelAction` 读取 `snapshot.position` 和 `editor`。校验媒体一致、时间有效，在**同一回合**用 `InsertAtSelection` 写入如 `[00:03:17.240]` 的普通文本。参见[便笺示例](../examples/plugins/notes/src/lib.rs)和[动作校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor.rs)。没有可用目标时提示先选中编辑器，等待写入成功再确认，避免选区变化后改错位置。
 3. 用已提交的文本重建时间点列表。点击条目时再次核对当前媒体，再发 `seek_absolute(197.240)`。若媒体不匹配、流不可回看或媒体已关闭，保留笔记并提示原因。正文不跟随播放自动改写，当前时间只高亮相应条目。
-4. 会话 ID 和媒体代次只用于运行期。对已授权的本地当前文件可用 [HashCurrentMedia](../crates/iris-plugin-host/src/files/executor.rs) 辅助跨次识别，异步执行并允许失败。网络媒体缺少可靠关联时让用户选笔记，避免按标题自动合并，也不存带鉴权信息的 URL。
+4. 会话 ID 和媒体代次只用于运行期。对已授权的本地当前文件可用 [HashCurrentMedia](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/files/executor.rs) 辅助跨次识别，异步执行并允许失败。网络媒体缺少可靠关联时让用户选笔记，避免按标题自动合并，也不存带鉴权信息的 URL。
 
-[安装级状态存储](../crates/iris-plugin-host/src/storage.rs) 限 1 MiB、512 键、单值 48 KiB，并受 JSON 编码预算限制。[文本会话](../crates/iris-api/src/panel.rs) 可容纳 256 KiB 不代表整篇都能存入一个状态值。小样例可沿用便笺的 24 KiB 限制。大笔记、附件和逐字稿需要单独设计持久存储，不能把临时 Artifact 当永久附件。
+[安装级状态存储](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/storage.rs) 限 1 MiB、512 键、单值 48 KiB，并受 JSON 编码预算限制。[文本会话](../crates/iris-api/src/panel.rs) 可容纳 256 KiB 不代表整篇都能存入一个状态值。小样例可沿用便笺的 24 KiB 限制。大笔记、附件和逐字稿需要单独设计持久存储，不能把临时 Artifact 当永久附件。
 
 ## 第二阶段提案 · 一次点击插入画面和时间
 

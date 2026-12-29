@@ -28,10 +28,14 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable, "-B"]
 TEST_GROUPS = {
     "playback": [
-        ("iris-core", ["--lib"], ["player::machine::tests::", "store::folder_skip::tests::folder_skip_"]),
-        ("iris-app", ["--lib"], ["playback::tests::", "model::tests::folder_skip_"]),
+        ("iris-core", ["--lib"], ["tests::generation_never_wraps_or_revives_a_closed_session"]),
         ("iris-app", ["--test", "playback_headless"],
-         ["headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract"]),
+         ["a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
+          "closing_revokes_in_flight_work_before_backend_release"]),
+        ("iris", ["--test", "startup"],
+         ["startup_and_shutdown_use_a_private_namespace_even_with_a_legacy_lock",
+          "inherited_profile_overrides_are_rejected", "old_control_and_credential_endpoints_are_never_used",
+          "a_directory_missing_file_or_address_is_not_a_local_file"]),
     ],
     "photo": [
         ("iris-core", ["--lib"], ["photo::", "geometry::tests::", "player::machine::tests::photo_",
@@ -186,7 +190,7 @@ def focused_tests(scope: str, dry_run: bool, workspace: bool = False) -> int:
         else:
             command = ["cargo", "test", "--locked", "-p", crate, *target, "--"]
         command.extend([*filters, "--test-threads=1", *LIBTEST_FORMAT])
-        if "--test" in target:
+        if scope == "playback" or "--test" in target:
             command.append("--exact")
         _show(command)
         if dry_run:
@@ -196,13 +200,8 @@ def focused_tests(scope: str, dry_run: bool, workspace: bool = False) -> int:
         print(run.stdout, end="", flush=True)
         run.check_returncode()
         names = passed_tests(crate, run.stdout)
-        if "--test" in target and names != set(filters):
-            raise ValueError("unexpected playback_headless case")
-        if scope == "playback" and crate == "iris-app" and target == ["--lib"]:
-            policy = {name for name in names if name.startswith("playback::tests::folder_skip_")}
-            if not policy:
-                raise ValueError("no passing folder skip playback policy tests")
-            names -= policy  # Also require ordinary playback coverage.
+        if (scope == "playback" or "--test" in target) and names != set(filters):
+            raise ValueError(f"{crate} {target}: missing or unexpected tests: {sorted(names ^ set(filters))}")
         # One nested suite cannot also satisfy its more general parent.
         covered = {max((p for p in filters if name.startswith(p)), key=len, default=None) for name in names}
         for prefix in filters:

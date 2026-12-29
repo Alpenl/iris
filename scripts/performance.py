@@ -23,6 +23,7 @@ import traceback
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
+WORKLOAD_SOURCE = ROOT / "crates/iris-app/examples/performance.rs"
 JIT = runpy.run_path(str(SCRIPTS / "benchmark-plugin-v2.py"))
 PLUGINS = ("iris.guides", "iris.webdav")
 PHASES = ("compile_ms", "cache_hit_ms", "instantiate_ms", "callback_ms")
@@ -219,6 +220,8 @@ def runtime(data, row, binary, env):
 
 
 def workload(data, row, binary, env):
+    if not WORKLOAD_SOURCE.is_file():
+        raise IdentityMismatch("Legacy workload capture requires its matching source checkout")
     result = subprocess.run([str(binary)], env=env, text=True, capture_output=True, check=True, timeout=180)
     probe = json.loads(result.stdout)
     binary_info = data["binaries"]["workload"]
@@ -226,7 +229,7 @@ def workload(data, row, binary, env):
         raise IdentityMismatch("workload IRIS_BENCH_COMMIT or version does not match capture")
     if probe["debug"] is not (binary_info["build"] == "debug"):
         raise IdentityMismatch("--workload-build does not match workload receipt")
-    if probe["source_sha256"] != digest(ROOT / "crates/iris-app/examples/performance.rs"):
+    if probe["source_sha256"] != digest(WORKLOAD_SOURCE):
         raise IdentityMismatch("workload example source mismatch")
     if probe["added"] != 10000 or probe["persisted"] not in (2000, 10000):
         raise ValueError("unexpected benchmark result")

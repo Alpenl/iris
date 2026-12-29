@@ -80,18 +80,18 @@ Windows 核对 UIA 和 Narrator、NVDA，macOS 核对 AX 和 VoiceOver，Linux �
 
 | 状态 | 归属 | 变更方式 |
 |---|---|---|
-| 播放、队列、设置、插件任务 | `AppModel` 与各领域控制器 | [窗口壳](../crates/iris/src/ui/mod.rs)读取当前值，通过命令请求变更。下一次渲染以模型结果为准 |
-| 当前窗口的页面、列表键盘位置、菜单和对话框 | `WindowShell` 内对应的[窗口状态](../crates/iris/src/ui/state.rs) | 用 `OverlayState` 管菜单互斥和关闭顺序，触发按钮从已打开的菜单推导选中态 |
-| 面板停靠边、用户偏好尺寸、同边标签和独立窗口 | [PanelDeck 与 DetachedPanel](../crates/iris/src/ui/kit/dock_panel.rs) | 容器按可用空间从偏好计算显示区域，内容按实际宽度重排。切换位置沿用原模型，详见[面板指南](PLUGIN_PANELS.md) |
-| 面板展开成大界面、左栏和画面是否收起 | [Page](../crates/iris/src/ui/plugin_ui/panels/page.rs) | 不改面板保存的停靠布局。渲染前由 `sync_page_surface` 统一决定画面是否隐藏、字幕画在画面里还是左栏。全屏、照片墙和自定义工作台暂时接管，退出后恢复 |
-| 输入焦点、文本草稿、选区、输入法组合文本和撤销记录 | [TextInputHub](../crates/iris/src/ui/kit/text_field.rs) 和 [TextInputBuffers](../crates/iris/src/ui/kit/text_buffer.rs) | 用字段键区分编辑会话。重绘时保留草稿，提交、取消或离开时按字段的生命周期清理 |
-| 悬停、按压、短期复制反馈 | GPUI 元素或[有稳定 ID 的控件](../crates/iris/src/ui/kit/copy.rs) | 样式跟随命中区域。只在连续挂载期间保留的反馈可用 `window.use_keyed_state` |
+| 播放、队列、设置、插件任务 | `AppModel` 与各领域控制器 | [窗口壳](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs)读取当前值，通过命令请求变更。下一次渲染以模型结果为准 |
+| 当前窗口的页面、列表键盘位置、菜单和对话框 | `WindowShell` 内对应的[窗口状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/state.rs) | 用 `OverlayState` 管菜单互斥和关闭顺序，触发按钮从已打开的菜单推导选中态 |
+| 面板停靠边、用户偏好尺寸、同边标签和独立窗口 | [PanelDeck 与 DetachedPanel](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs) | 容器按可用空间从偏好计算显示区域，内容按实际宽度重排。切换位置沿用原模型，详见[面板指南](PLUGIN_PANELS.md) |
+| 面板展开成大界面、左栏和画面是否收起 | [Page](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/page.rs) | 不改面板保存的停靠布局。渲染前由 `sync_page_surface` 统一决定画面是否隐藏、字幕画在画面里还是左栏。全屏、照片墙和自定义工作台暂时接管，退出后恢复 |
+| 输入焦点、文本草稿、选区、输入法组合文本和撤销记录 | [TextInputHub](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs) 和 [TextInputBuffers](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs) | 用字段键区分编辑会话。重绘时保留草稿，提交、取消或离开时按字段的生命周期清理 |
+| 悬停、按压、短期复制反馈 | GPUI 元素或[有稳定 ID 的控件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/copy.rs) | 样式跟随命中区域。只在连续挂载期间保留的反馈可用 `window.use_keyed_state` |
 
-[控件库](../crates/iris/src/ui/kit/mod.rs)负责绘制和派发事件，不直接持有 `AppModel`。普通控件接收当前值和回调，调用处用 [`model_listener`](../crates/iris/src/ui/views.rs) 访问仍然存活的窗口壳。输入框和弹窗沿用现有窗口接口。涉及平台差异时复用 [platform](../crates/iris/src/platform/mod.rs) 提供的能力，分层边界见[架构说明](ARCHITECTURE.md#1-分层)。
+[控件库](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/mod.rs)负责绘制和派发事件，不直接持有 `AppModel`。普通控件接收当前值和回调，调用处用 [`model_listener`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/views.rs) 访问仍然存活的窗口壳。输入框和弹窗沿用现有窗口接口。涉及平台差异时复用 [platform](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/platform/mod.rs) 提供的能力，分层边界见[架构说明](ARCHITECTURE.md#1-分层)。
 
 ## 选择按钮和事件
 
-在 [`kit/button.rs`](../crates/iris/src/ui/kit/button.rs) 选外观，再配置状态、说明和事件。最后绑定动作会消耗 `Button` 并返回 `AnyElement`。尺寸调整和子元素装饰放在绑定之前。
+在 [`kit/button.rs`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/button.rs) 选外观，再配置状态、说明和事件。最后绑定动作会消耗 `Button` 并返回 `AnyElement`。尺寸调整和子元素装饰放在绑定之前。
 
 | 用途 | 入口 |
 |---|---|
@@ -100,9 +100,9 @@ Windows 核对 UIA 和 Narrator、NVDA，macOS 核对 AX 和 VoiceOver，Linux �
 | 小型带边框的操作或选项 | `kit::form::chip_button(id, label, active, t)` 复用 `Button` 的选中态 |
 | 等宽数值或定制内容 | `text_button(id, label, t, cx)` 用于倍率等短文本。已有样式无法容纳的复合内容可用 `Button::surface` |
 
-**让外观与交互共用一个判断。** `Button` 以 `!disabled && !busy` 决定是否绑定业务回调、显示悬停与按压效果、使用手形光标，以及 Tab 能否停在控件上。`selected` 独立表达当前选择，可以与禁用同时成立。用 `disabled_with_tip` 或 `busy_with_tip` 说明禁用原因或正在执行的动作，避免只调透明度。[弹窗提交](../crates/iris/src/ui/kit/modal.rs)用 `with_submit_busy` 表达处理中，危险操作仍须保留原有确认流程。
+**让外观与交互共用一个判断。** `Button` 以 `!disabled && !busy` 决定是否绑定业务回调、显示悬停与按压效果、使用手形光标，以及 Tab 能否停在控件上。`selected` 独立表达当前选择，可以与禁用同时成立。用 `disabled_with_tip` 或 `busy_with_tip` 说明禁用原因或正在执行的动作，避免只调透明度。[弹窗提交](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/modal.rs)用 `with_submit_busy` 表达处理中，危险操作仍须保留原有确认流程。
 
-[更新检查](../crates/iris/src/ui/settings/updates.rs)在渲染时显示忙碌状态，也在事件到达时重新检查任务状态。两次渲染之间可能已有其他入口启动了检查。
+[更新检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/updates.rs)在渲染时显示忙碌状态，也在事件到达时重新检查任务状态。两次渲染之间可能已有其他入口启动了检查。
 
 ```rust
 Button::text("upd-check-btn", label, ButtonVariant::Secondary, ButtonSize::Md, t)
@@ -120,14 +120,14 @@ Button::text("upd-check-btn", label, ButtonVariant::Secondary, ButtonSize::Md, t
 - 普通激活用 `on_click`。有焦点的按钮由 GPUI 将 Enter 和空格送到同一回调，避免再绑一次快捷键。预览用 `tab_index` 显式加入焦点组，该接口只在测试、调试或 `devtools` 构建中提供。禁用后即使焦点还在，操作也应无效，Tab 和 Shift-Tab 能继续移动。播放控件保留原有焦点和快捷键策略。
 - 滚轮与触控板滚动事件统一使用 `.on_scroll(...)` 与 `ScrollEvent`（GPUI 0.3.0 已弃用 `on_scroll_wheel` / `ScrollWheelEvent`）。
 - 行内独立动作使用 `on_click_in_row`，禁用时也截住冒泡。左右键共用可用条件时用 `on_click_and_right_down`。菜单需要按下即定位时用 `on_left_down`。标题栏的 `stop_mouse_down` 只隔离拖动等父级行为。
-- 文本单行/多行截断统一复用 [`kit::ellipsis_text` / `kit::ellipsis_text_lines`](../crates/iris/src/ui/kit/mod.rs)（底层调用 GPUI 0.3.0 原生 `.truncate()` 与 `.text_ellipsis().line_clamp(n)`，并保留换行符规范化；切勿将 `.truncate()` 与 `.line_clamp(...)` 串联，否则 `whitespace_nowrap` 会关闭多行换行）。
+- 文本单行/多行截断统一复用 [`kit::ellipsis_text` / `kit::ellipsis_text_lines`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/mod.rs)（底层调用 GPUI 0.3.0 原生 `.truncate()` 与 `.text_ellipsis().line_clamp(n)`，并保留换行符规范化；切勿将 `.truncate()` 与 `.line_clamp(...)` 串联，否则 `whitespace_nowrap` 会关闭多行换行）。
 - GPUI 0.3.0 在布局阶段烘焙文本颜色：任何包含文字且使用 `.hover(|s| s.text_color(...))` 或 `.group_hover(..., |s| s.text_color(...))` 的容器必须带有 `.id(...)`（`Stateful<Div>`），否则悬停变色不会在重布局时生效。
-- GPUI 0.3.0 默认按输入模态在按键后抑制 `.on_hover(...)` 回调；若控件需要在快捷键操作期间持续跟踪指针悬停（如[时间轴](../crates/iris/src/ui/controls/timeline.rs)），必须显式标注 `.hover_listener_mode(HoverListenerMode::InputModalityIndependent)`。
-- 从当前 [ThemeTokens 和 ThemeFonts](../crates/iris/src/theme/mod.rs) 取颜色、字号和几何尺寸。文案用 `UiLocale` 和现有文案表。普通提示用 `tip`，局部主题用 `tip_in(t, label, key)`。窄窗让长标签换行，检查中英文提示和完整点击区域。
+- GPUI 0.3.0 默认按输入模态在按键后抑制 `.on_hover(...)` 回调；若控件需要在快捷键操作期间持续跟踪指针悬停（如[时间轴](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/timeline.rs)），必须显式标注 `.hover_listener_mode(HoverListenerMode::InputModalityIndependent)`。
+- 从当前 [ThemeTokens 和 ThemeFonts](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/theme/mod.rs) 取颜色、字号和几何尺寸。文案用 `UiLocale` 和现有文案表。普通提示用 `tip`，局部主题用 `tip_in(t, label, key)`。窄窗让长标签换行，检查中英文提示和完整点击区域。
 
 ## 表单上报目标值
 
-[`toggle` 和 `checkbox`](../crates/iris/src/ui/kit/form.rs) 接收当前布尔值和可选的禁用原因。可用时回调收到 `&bool` 表示目标值。禁用时只保留提示和事件隔离。[`checkbox` 的备份选项](../crates/iris/src/ui/settings/backup.rs)直接保存目标值。
+[`toggle` 和 `checkbox`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/form.rs) 接收当前布尔值和可选的禁用原因。可用时回调收到 `&bool` 表示目标值。禁用时只保留提示和事件隔离。[`checkbox` 的备份选项](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/backup.rs)直接保存目标值。
 
 ```rust
 let selection = m.overlays.backup_selection;
@@ -152,48 +152,48 @@ checkbox(
 ```
 
 - 含图标、文字和空白的整行使用 `checkbox_row(row, checked, t, on_change)`。让行接收一次点击，尾部勾选标记只负责显示。互斥选项用 `segmented`，重复点击当前选项不派发变更。
-- 若命令的语义是翻转最新状态，如[记住播放速度](../crates/iris/src/ui/settings/playback.rs)，让控制器读取执行时的值。用旧渲染值反推并写回会丢掉连续操作。
-- [步进控件](../crates/iris/src/ui/kit/form.rs)的两个方向分别由 `StepAvailability::between` 判断可用性。上下限取自执行操作时使用的同一组常量或插件声明。到达边界的方向不响应点击，另一个方向和重置仍按当前值独立判断。插件步进还要在量化后比较新旧值，结果相同就不派发。
-- [插件控件](../crates/iris/src/ui/plugin_ui/widgets/controls.rs)沿用插件、页面或弹窗和字段的作用域。提交前复核活动弹窗身份，交给 [`dispatch_widget_value`](../crates/iris/src/ui/plugin_ui/widgets.rs) 区分草稿更新和插件动作。弹窗内没有显式动作时只更新草稿，保留宿主授权和提交边界。
+- 若命令的语义是翻转最新状态，如[记住播放速度](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/playback.rs)，让控制器读取执行时的值。用旧渲染值反推并写回会丢掉连续操作。
+- [步进控件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/form.rs)的两个方向分别由 `StepAvailability::between` 判断可用性。上下限取自执行操作时使用的同一组常量或插件声明。到达边界的方向不响应点击，另一个方向和重置仍按当前值独立判断。插件步进还要在量化后比较新旧值，结果相同就不派发。
+- [插件控件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets/controls.rs)沿用插件、页面或弹窗和字段的作用域。提交前复核活动弹窗身份，交给 [`dispatch_widget_value`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets.rs) 区分草稿更新和插件动作。弹窗内没有显式动作时只更新草稿，保留宿主授权和提交边界。
 
 ## 身份、重排与短期反馈
 
-**让 ID 跟着对象移动。** 行号可能在按下与松开之间变更。队列和最近播放用 [`media_row_id`](../crates/iris/src/ui/kit/list_row.rs) 将列表作用域和媒体身份组合成进程内的键，避免路径和 URL 出现在 ID 中。[删除队列项](../crates/iris/src/ui/sidebar/playlist.rs)或[重置最近播放进度](../crates/iris/src/ui/sidebar/sources.rs)前，仍要从模型核对当前位置、媒体和操作条件。
+**让 ID 跟着对象移动。** 行号可能在按下与松开之间变更。队列和最近播放用 [`media_row_id`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/list_row.rs) 将列表作用域和媒体身份组合成进程内的键，避免路径和 URL 出现在 ID 中。[删除队列项](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/sidebar/playlist.rs)或[重置最近播放进度](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/sidebar/sources.rs)前，仍要从模型核对当前位置、媒体和操作条件。
 
 - 尾部动作使用 `with_hover_actions` 和 GPUI 的 `group_hover`。隐藏时用 `invisible` 排除点击，显示时为动作留出空间，移出后还原标题、进度和角标。避免把悬停行号存进窗口，再在滚动和切页时逐处清空。
-- [`CopyButton`](../crates/iris/src/ui/kit/copy.rs) 用 `RenderOnce` 和按 ID 保存的一个可取消任务显示两秒反馈。[插件诊断](../crates/iris/src/ui/settings/plugin_diagnostics.rs)按插件区分，备份按操作区分。生成内容并发出剪贴板写入请求后才返回成功。GPUI 不提供系统写入确认。连击重新计时，失败清掉旧成功并保留错误提示，卸载时取消任务。反馈状态不保存报告正文。
-- 切换主题、语言、尺寸或选中态时沿用原 ID。确实需要结束旧生命周期时才换键。例如重置预览会清理样例，照片[缩放按钮](../crates/iris/src/ui/controls/dock/rows.rs)仅在边界提示变化时换键，以清除 GPUI 仍在显示的旧提示。
+- [`CopyButton`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/copy.rs) 用 `RenderOnce` 和按 ID 保存的一个可取消任务显示两秒反馈。[插件诊断](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/plugin_diagnostics.rs)按插件区分，备份按操作区分。生成内容并发出剪贴板写入请求后才返回成功。GPUI 不提供系统写入确认。连击重新计时，失败清掉旧成功并保留错误提示，卸载时取消任务。反馈状态不保存报告正文。
+- 切换主题、语言、尺寸或选中态时沿用原 ID。确实需要结束旧生命周期时才换键。例如重置预览会清理样例，照片[缩放按钮](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/dock/rows.rs)仅在边界提示变化时换键，以清除 GPUI 仍在显示的旧提示。
 
 ## 底栏空间和窗口尺寸
 
-- [底栏布局](../crates/iris/src/ui/controls/dock/mod.rs)根据媒体、停靠方式、可用宽度和界面缩放统一分配插件工具栏与状态组。两组独立计算。`Some(n)` 表示前 n 项在底栏，其余进入 `+N`。`None` 表示整组进入「更多」。[菜单](../crates/iris/src/ui/popover/mod.rs)和底栏使用同一份规则，单个动作只出现一次。只读状态保留说明，不占用键盘动作序号。
-- [无边框贴合](../crates/iris/src/ui/chrome/geometry.rs)在进入无边框或收起停靠侧栏时记录当前视频的加载代次。解码器延后给出尺寸时仍可执行一次，按目标窗口重新计算侧栏占位。换片、离开无边框、用户主动调整大小或进入全屏和最大化时放弃旧请求。单次贴合不改变持续贴合偏好。
+- [底栏布局](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/controls/dock/mod.rs)根据媒体、停靠方式、可用宽度和界面缩放统一分配插件工具栏与状态组。两组独立计算。`Some(n)` 表示前 n 项在底栏，其余进入 `+N`。`None` 表示整组进入「更多」。[菜单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/popover/mod.rs)和底栏使用同一份规则，单个动作只出现一次。只读状态保留说明，不占用键盘动作序号。
+- [无边框贴合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/geometry.rs)在进入无边框或收起停靠侧栏时记录当前视频的加载代次。解码器延后给出尺寸时仍可执行一次，按目标窗口重新计算侧栏占位。换片、离开无边框、用户主动调整大小或进入全屏和最大化时放弃旧请求。单次贴合不改变持续贴合偏好。
 - [窗口回归](../scripts/test-window-interactions.py)使用独立测试插件，按 `ui_json` 中控件经裁切后的实际坐标点击。核对插件回复、`status_visible` 和 `status_buttons`，覆盖状态在底栏、整组移入「更多」、工具栏 `+N` 同时可用三种情形。总数只能说明插件已声明控件。
 
 ## 菜单和输入焦点
 
-1. 打开阻挡输入的界面时记录[焦点来源](../crates/iris/src/ui/focus.rs)。新对话框设置字段键前调用 `begin_overlay_focus`。菜单互换保留最初来源。
+1. 打开阻挡输入的界面时记录[焦点来源](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs)。新对话框设置字段键前调用 `begin_overlay_focus`。菜单互换保留最初来源。
 2. 关闭时只清理自己拥有的字段。内置对话框共用 `close_dialog`，Esc 按 `dismiss_next_escape` 等已有路径逐层退出。调用 `reconcile_input_focus` 核对当前焦点、字段键和可见性。只有原界面仍拥有焦点且目标有效时才归还。
 3. 多个输入框共用 `form_focus`。临时菜单打开时，单击另一个可见输入框应直接关闭菜单并把光标放到点击处。用 `active_form_key` 区分目标，刷新后继续在新字段输入。菜单内容、模态遮罩和清除按钮要拦住自己的事件，不能把点击传给下层文件或播放动作。
-4. 沿用 [`TextFieldSpec` 和 `render_text_field`](../crates/iris/src/ui/kit/text_field.rs) 的选区、拖动和输入法处理。输入法组合期间保留候选确认和取消按键，防止误提交或触发播放器快捷键。避免用定时器、下一帧强制聚焦或重放点击补救焦点冲突。
+4. 沿用 [`TextFieldSpec` 和 `render_text_field`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs) 的选区、拖动和输入法处理。输入法组合期间保留候选确认和取消按键，防止误提交或触发播放器快捷键。避免用定时器、下一帧强制聚焦或重放点击补救焦点冲突。
 
 ## 插件内容面板
 
-- [富文本](../crates/iris/src/ui/plugin_ui/rich_text.rs)由同一份排版结果决定绘制、命中与复制范围。重复链接按出现位置区分，拖选或滚动后释放不能触发动作。图片预留几何，复制时使用替代文本。
-- [变高集合](../crates/iris/src/ui/plugin_ui/collection.rs)按稳定行键与偏移保持阅读位置。首屏、刷新、翻页和重试只在可绘制的当前面板发起。暂停播放也要根据面板数据变化重绘。
-- [多行编辑器](../crates/iris/src/ui/kit/text_field/multiline.rs)使用原有文本缓冲、输入法与撤销。预编辑时禁止提交。清稿前核对插件归属、窗口、面板、目标和修订。完整示例与授权见[内容面板开发指南](PLUGIN_CONTENT.md)。
+- [富文本](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/rich_text.rs)由同一份排版结果决定绘制、命中与复制范围。重复链接按出现位置区分，拖选或滚动后释放不能触发动作。图片预留几何，复制时使用替代文本。
+- [变高集合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/collection.rs)按稳定行键与偏移保持阅读位置。首屏、刷新、翻页和重试只在可绘制的当前面板发起。暂停播放也要根据面板数据变化重绘。
+- [多行编辑器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field/multiline.rs)使用原有文本缓冲、输入法与撤销。预编辑时禁止提交。清稿前核对插件归属、窗口、面板、目标和修订。完整示例与授权见[内容面板开发指南](PLUGIN_CONTENT.md)。
 
 ## 插件表单
 
-- 侧栏表单和浮动对话框共用 [提交回调与次要按钮](../crates/iris/src/ui/plugin_ui/mod.rs)。按钮身份由插件 ID、表单 ID 和操作 ID 组成。点击时再次核对当前表单和操作声明，避免重排或换页后触发其他操作。主提交的 `action` 为 `None`，次要操作使用插件声明的 ID。提交期间两者都进入忙碌状态，取消仍可用。
-- [字段缓冲区](../crates/iris/src/ui/kit/text_buffer.rs) 根据 `visible_when` 判断可见性，渲染、Tab、焦点恢复和提交使用同一条件。隐藏字段保留当前草稿，提交时排除。本地编辑和插件刷新都要立即重算可见字段。焦点仍在原字段时保留，原字段隐藏后优先转交给原位置附近新出现的输入框。已经离开表单的焦点不应被刷新拉回。
+- 侧栏表单和浮动对话框共用 [提交回调与次要按钮](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/mod.rs)。按钮身份由插件 ID、表单 ID 和操作 ID 组成。点击时再次核对当前表单和操作声明，避免重排或换页后触发其他操作。主提交的 `action` 为 `None`，次要操作使用插件声明的 ID。提交期间两者都进入忙碌状态，取消仍可用。
+- [字段缓冲区](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs) 根据 `visible_when` 判断可见性，渲染、Tab、焦点恢复和提交使用同一条件。隐藏字段保留当前草稿，提交时排除。本地编辑和插件刷新都要立即重算可见字段。焦点仍在原字段时保留，原字段隐藏后优先转交给原位置附近新出现的输入框。已经离开表单的焦点不应被刷新拉回。
 - 侧栏和浮窗都将 `modal_scroll` 挂到表单内容本身。副标题和每个可见顶层控件分别作为直接子项，嵌套输入框使用所属顶层项的滚动索引。Tab、Shift+Tab、条件切换和错误定位都应把目标滚入可视范围。
-- [表单状态](../crates/iris-app/src/plugins/modal.rs)把本次提交与当前草稿分开处理。当前插件重复返回相同表单也表示本次提交已收到回复。其他插件的安装或刷新不能解除忙碌状态。编辑任意字段立即作废上次的成功或错误提示，异步请求仍在执行时继续禁止重复提交。只有当前草稿的结果才能作为验证反馈。
+- [表单状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/modal.rs)把本次提交与当前草稿分开处理。当前插件重复返回相同表单也表示本次提交已收到回复。其他插件的安装或刷新不能解除忙碌状态。编辑任意字段立即作废上次的成功或错误提示，异步请求仍在执行时继续禁止重复提交。只有当前草稿的结果才能作为验证反馈。
 - 插件通过 `status`、`SourceError.kind` 和 `focus_field` 表达结果与纠错目标。宿主只聚焦当前表单中可见的输入框。协议细节见[插件接口指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 
 ## 隔离预览
 
-按[本地开发步骤](DEVELOPMENT.md#打开控件预览)构建调试版或启用 `devtools` 的开发版。运行 `python3 -B scripts/preview-controls.py --bin target/debug/iris`，Windows 使用 `target/debug/iris.exe`。[脚本](../scripts/preview-controls.py)用临时配置、隐私模式和独立控制端点打开空闲窗口，只挂载[真实控件样例](../crates/iris/src/ui/control_preview/examples.rs)，不挂载工作区动作。
+按[本地开发步骤](DEVELOPMENT.md#打开控件预览)构建调试版或启用 `devtools` 的开发版。运行 `python3 -B scripts/preview-controls.py --bin target/debug/iris`，Windows 使用 `target/debug/iris.exe`。[脚本](../scripts/preview-controls.py)用临时配置、隐私模式和独立控制端点打开空闲窗口，只挂载[真实控件样例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/control_preview/examples.rs)，不挂载工作区动作。
 
 | 页签 | 手动复现 | 看什么 |
 |---|---|---|
@@ -203,7 +203,7 @@ checkbox(
 | 复制反馈 | 点 A 后换序，再点 B。重复点 A，打开模拟失败后点 B | 反馈跟着各自的报告，B 的失败不清掉 A。示例只返回成功或失败信号，不写剪贴板 |
 | 图文 | 在多行框输入五行文字，用方向键跨行移动，再按 ⌘/Ctrl + Enter。拖选下方富文本并展开引文 | 前四行随内容增高，此后内部滚动。每次提交只计数一次，草稿不外发。选中内容和链接使用模拟动作 |
 
-切换外观应保留样例值。重置应清除计数、编辑历史和复制反馈。用 Esc 逐层退出或点关闭按钮，也可以在启动脚本的终端按 Ctrl-C。增加样例时复用现有控件，在[预览协议](../crates/iris/src/ui/control_preview/protocol.rs)暴露必要的几何、焦点和计数，按实际渲染结果断言，不返回输入正文或凭据。
+切换外观应保留样例值。重置应清除计数、编辑历史和复制反馈。用 Esc 逐层退出或点关闭按钮，也可以在启动脚本的终端按 Ctrl-C。增加样例时复用现有控件，在[预览协议](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/control_preview/protocol.rs)暴露必要的几何、焦点和计数，按实际渲染结果断言，不返回输入正文或凭据。
 
 ## 提交前复核
 

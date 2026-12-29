@@ -1,39 +1,66 @@
-//! Headless media core: viewport sessions, semantic commands and state,
-//! coordinate geometry, input policy, folder scanning, photo metadata,
-//! unified media URIs, credential vault, catalog & play queue,
-//! keymaps, settings, and URI-keyed records. No GPUI or native windowing types.
+//! Playback rules. No engine, window, filesystem or persistence handles.
+#![forbid(unsafe_code)]
 
-pub use iris_base::{bounded_json, fs_util, semver, text};
+/// Monotonic within one player. Never identify an open by the file name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadId(u64);
 
-pub mod archive;
-mod audio_container;
-pub mod audio_cover;
-pub mod backup;
-pub mod bookmarks;
-pub mod catalog;
-pub mod document;
-mod export;
-pub mod geometry;
-pub mod input;
-pub mod keymap;
-pub mod library;
-pub mod locale;
-pub mod logging;
-pub mod lyrics;
-pub mod media_uri;
-pub mod ownership;
-pub mod photo;
-pub mod player;
-pub mod playlist;
-pub mod plugin_ids;
-pub mod portable_import;
-pub mod preset;
-pub mod profile_restore;
-pub mod safe_mode;
-pub mod settings;
-pub mod store;
-pub mod vault;
-pub mod write_guard;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Empty,
+    Opening,
+    Failed,
+    Closed,
+}
+
+#[derive(Default)]
+pub struct Session {
+    generation: u64,
+    phase: Phase,
+}
+
+impl Session {
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn begin(&mut self) -> Option<LoadId> {
+        if self.phase == Phase::Closed {
+            return None;
+        }
+        self.generation = self.generation.checked_add(1)?;
+        self.phase = Phase::Opening;
+        Some(LoadId(self.generation))
+    }
+
+    pub fn fail(&mut self, id: LoadId) -> bool {
+        if id.0 != self.generation || self.phase != Phase::Opening {
+            return false;
+        }
+        self.phase = Phase::Failed;
+        true
+    }
+
+    pub fn close(&mut self) -> bool {
+        std::mem::replace(&mut self.phase, Phase::Closed) != Phase::Closed
+    }
+}
 
 #[cfg(test)]
-mod test_util;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_never_wraps_or_revives_a_closed_session() {
+        let mut session = Session {
+            generation: u64::MAX - 1,
+            phase: Phase::Empty,
+        };
+        let request = session.begin().unwrap();
+        assert!(session.begin().is_none());
+        assert!(session.fail(request));
+        assert!(session.close());
+        assert!(session.begin().is_none());
+    }
+}

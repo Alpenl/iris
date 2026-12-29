@@ -84,9 +84,9 @@ A、B 同时请求同一个插件。宿主只启动了一次，初始化时该�
 
 ### 现有宿主已经能区分什么
 
-- [加载结果处理 `loaded`](../../crates/iris-plugin-host/src/hub/jobs.rs)核对加载任务、取消状态与安装记录。宿主预留资源失败也可能表现为加载失败。不能看到 `Failed` 就把责任归给插件。
-- [控制状态检查](../../crates/iris-plugin-host/src/runtime/control.rs)和[工作线程](../../crates/iris-plugin-host/src/hub/worker.rs)已有控制实例失效与整插件停止两种处理。当前处理范围和跨重启暂停某个版本是两个决定。
-- [控制失效测试](../../crates/iris-plugin-host/src/hub/tests/control_recovery.rs)及[已接纳播放测试](../../crates/iris-plugin-host/tests/plugin_v2_contracts.rs)覆盖了部分请求清理和独立供流。这里仅核对源码，尚未验证新的跨重启策略。
+- [加载结果处理 `loaded`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/jobs.rs)核对加载任务、取消状态与安装记录。宿主预留资源失败也可能表现为加载失败。不能看到 `Failed` 就把责任归给插件。
+- [控制状态检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/control.rs)和[工作线程](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)已有控制实例失效与整插件停止两种处理。当前处理范围和跨重启暂停某个版本是两个决定。
+- [控制失效测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/tests/control_recovery.rs)及[已接纳播放测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_contracts.rs)覆盖了部分请求清理和独立供流。这里仅核对源码，尚未验证新的跨重启策略。
 
 ### 哪些失败应当计入
 
@@ -151,11 +151,11 @@ A、B 同时请求同一个插件。宿主只启动了一次，初始化时该�
 
 | 当前源码事实 | 设计要守住的边界 |
 | --- | --- |
-| [启动分派](../../crates/iris/src/main.rs)在 Windows 调用 [instance::claim](../../crates/iris/src/instance.rs)，另有文件回调和重新激活入口。[StartupWorkbench::load](../../crates/iris-app/src/workbench/mod.rs)处理配置恢复 | 在普通转发前辨认显式请求。模式确定前不消费启动文件、不应用插件预设。必要的数据恢复与插件激活分开 |
-| [WindowManager::bootstrap](../../crates/iris/src/ui/window_manager.rs)创建共享宿主、插件更新器和独立的应用更新器。[AppModel::open_shared_window](../../crates/iris-app/src/model/mod.rs)把宿主交给[窗口插件控制器](../../crates/iris-app/src/plugins/mod.rs) | 启动、后续新窗、外部文件和恢复路径都服从同一个进程决定。安全模式不创建普通执行宿主、不启动插件后台更新，不混淆应用更新与插件更新 |
-| [PluginHost::open_window](../../crates/iris-plugin-host/src/product.rs)在 Hub 缺失或取消后可能重建它。[扫描](../../crates/iris-plugin-host/src/hub/jobs.rs)会依据启用状态设置 `restart`，[Worker::pump](../../crates/iris-plugin-host/src/hub/worker.rs)有窗口时可推进加载 | 跳过一次初始化不足以阻止后续执行。正常模式允许静态发现，只有具体用户操作、已授权恢复、供流或后台任务能激活所需实例。合并同一安装的并发启动，分别验证各窗口的操作，每次最多交付一次 |
-| [原生标记任务](../../crates/iris-app/src/plugins/enhance.rs)也调用 `PluginHost::begin_host_annotation` 预留资源 | 不能直接假设去掉宿主后所有本地编辑照常可用。先核对照片打开、读取标记、评分及保存路径。需要写入且无法安全完成时明确提示，不得假装已保存或悄悄启动插件 |
-| [控制实例与整插件失败处理](../../crates/iris-plugin-host/src/hub/worker.rs)已有不同路径。[关窗与退出](../../crates/iris/src/ui/window_manager.rs)区分普通关闭、最后一窗和应用退出 | 关闭 A 只撤回 A 的操作。B 仍使用共享实例时不连带停止。完全退出后不再接受新激活，取消任务并确认资源回收。当前最后一窗关闭会请求退出，不引入额外常驻进程 |
+| [启动分派](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs)在 Windows 调用 [instance::claim](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/instance.rs)，另有文件回调和重新激活入口。[StartupWorkbench::load](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs)处理配置恢复 | 在普通转发前辨认显式请求。模式确定前不消费启动文件、不应用插件预设。必要的数据恢复与插件激活分开 |
+| [WindowManager::bootstrap](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)创建共享宿主、插件更新器和独立的应用更新器。[AppModel::open_shared_window](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs)把宿主交给[窗口插件控制器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/mod.rs) | 启动、后续新窗、外部文件和恢复路径都服从同一个进程决定。安全模式不创建普通执行宿主、不启动插件后台更新，不混淆应用更新与插件更新 |
+| [PluginHost::open_window](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/product.rs)在 Hub 缺失或取消后可能重建它。[扫描](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/jobs.rs)会依据启用状态设置 `restart`，[Worker::pump](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)有窗口时可推进加载 | 跳过一次初始化不足以阻止后续执行。正常模式允许静态发现，只有具体用户操作、已授权恢复、供流或后台任务能激活所需实例。合并同一安装的并发启动，分别验证各窗口的操作，每次最多交付一次 |
+| [原生标记任务](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/enhance.rs)也调用 `PluginHost::begin_host_annotation` 预留资源 | 不能直接假设去掉宿主后所有本地编辑照常可用。先核对照片打开、读取标记、评分及保存路径。需要写入且无法安全完成时明确提示，不得假装已保存或悄悄启动插件 |
+| [控制实例与整插件失败处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)已有不同路径。[关窗与退出](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)区分普通关闭、最后一窗和应用退出 | 关闭 A 只撤回 A 的操作。B 仍使用共享实例时不连带停止。完全退出后不再接受新激活，取消任务并确认资源回收。当前最后一窗关闭会请求退出，不引入额外常驻进程 |
 
 ### 正常打开一张本地照片时，先创建什么
 
@@ -167,16 +167,16 @@ A、B 同时请求同一个插件。宿主只启动了一次，初始化时该�
 | B · 共享宿主，按需激活 | 正常启动保留共享宿主。用已核验清单提供静态入口，命中真实需求才启动对应实例 | 已采用。入口发现与运行就绪分开，单独测宿主固定成本和首次点击等待 |
 | C · 首次需要时才创建整个宿主 | 首个真实需求前连普通执行宿主都不创建 | 仍要解决插件发现、用户已选的主题、恢复规则和本地标记资源归属。若测量表明 B 仍显著拖慢默认路径，再按热点决定推迟哪些部分 |
 
-[共享资源初始化](../../crates/iris-plugin-host/src/services.rs)包含运行引擎、I/O 池和资源账本，[Hub 创建](../../crates/iris-plugin-host/src/hub.rs)还会启动协调线程。[运行引擎](../../crates/iris-plugin-host/src/engine.rs)按执行需要启动计时线程。创建引擎、编译模块、创建实例和调用插件应分开记录。[随包插件检查](../../crates/iris-plugin-host/src/official.rs)遇到需重新审核的更新时可进入[归档审核](../../crates/iris-plugin-host/src/installation/review.rs)并编译模块，这种情况与普通本地打开分组测量。账本预留额度不能当作实际内存占用。
+[共享资源初始化](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/services.rs)包含运行引擎、I/O 池和资源账本，[Hub 创建](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub.rs)还会启动协调线程。[运行引擎](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/engine.rs)按执行需要启动计时线程。创建引擎、编译模块、创建实例和调用插件应分开记录。[随包插件检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/official.rs)遇到需重新审核的更新时可进入[归档审核](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation/review.rs)并编译模块，这种情况与普通本地打开分组测量。账本预留额度不能当作实际内存占用。
 
 ### 入口可见与执行许可分开
 
-[Worker::publish](../../crates/iris-plugin-host/src/hub/worker.rs)可在没有运行绑定时发布已有清单。当前[命令、来源和 URL 入口](../../crates/iris-plugin-host/src/ui.rs)通过就绪状态和绑定筛选。若只停止自动加载，用户可能连第一次点击的入口都找不到。
+[Worker::publish](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)可在没有运行绑定时发布已有清单。当前[命令、来源和 URL 入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs)通过就绪状态和绑定筛选。若只停止自动加载，用户可能连第一次点击的入口都找不到。
 
 1. **只浏览时**　优先复用已经验证的清单，按启用、权限和故障状态展示静态入口。支持用户允许保留的来源摘要。没有可用摘要时只显示通用入口，不为补齐菜单启动所有插件。摘要不能用作访问凭据。
 2. **首次使用时**　用户选择“家庭 NAS”，宿主核对当前安装内容和授权，只唤醒所属插件。并发请求共享一次激活。每次操作分别保留窗口、对象和有效范围。加载中允许取消，不能在准备完成前把点击当作已经执行。
 3. **就绪时**　再次核对窗口、媒体、用户选择和授权。若 A 已关窗而 B 仍等待，只交付 B 的有效请求一次。若最后一个请求也取消，停止不再需要的工作，迟到结果不得重新打开界面。原操作可能已经产生副作用时遵守 §3。
-4. **绑定窗口时**　当前 [Worker::pump](../../crates/iris-plugin-host/src/hub/worker.rs)会尝试把活跃插件挂到多个窗口。只给实际需要的窗口交付上下文。A 的激活不能授予读取 B 的媒体信息。已获授权的恢复规则在各窗口独立判断。同一实例一旦合法接收两窗的数据就可能记住它们。窗口路由只能控制宿主交付，不能证明共享内存中的内容彼此隔离，敏感交付仍须按[最小契约 §14](06-minimal-contracts.md#14-字幕协作的最小交付)处理。
+4. **绑定窗口时**　当前 [Worker::pump](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)会尝试把活跃插件挂到多个窗口。只给实际需要的窗口交付上下文。A 的激活不能授予读取 B 的媒体信息。已获授权的恢复规则在各窗口独立判断。同一实例一旦合法接收两窗的数据就可能记住它们。窗口路由只能控制宿主交付，不能证明共享内存中的内容彼此隔离，敏感交付仍须按[最小契约 §14](06-minimal-contracts.md#14-字幕协作的最小交付)处理。
 
 ### 什么时候能释放实例
 
@@ -190,9 +190,9 @@ A、B 同时请求同一个插件。宿主只启动了一次，初始化时该�
 | 更新等待中 | 空闲等待不应阻挡合规更新。实际供流、未完成写入和取消中的任务仍按原规则检查，不能靠切包强制释放 |
 | 禁用、撤权或退出 | 不等到待机期满，立即拒绝受影响的新操作并取消对应任务。任务实际结束前继续计入预算。用户授权的后台任务也不能让 Iris 在完全退出后继续运行 |
 
-**待机与缓存分别计量。** 待机期间仍有实例占用资源。实例释放后，[运行引擎的模块缓存](../../crates/iris-plugin-host/src/engine.rs)可在既有预算内按 Wasm 内容复用编译结果。命中缓存不恢复旧实例的内存、窗口、请求或授权。新实例仍按当前安装内容重新校验并初始化。分别记录编译命中、活跃实例和资源占用，不能用缓存命中推断插件仍在运行。
+**待机与缓存分别计量。** 待机期间仍有实例占用资源。实例释放后，[运行引擎的模块缓存](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/engine.rs)可在既有预算内按 Wasm 内容复用编译结果。命中缓存不恢复旧实例的内存、窗口、请求或授权。新实例仍按当前安装内容重新校验并初始化。分别记录编译命中、活跃实例和资源占用，不能用缓存命中推断插件仍在运行。
 
-**最需要防止的误判**　现有 [Plugin::stop](../../crates/iris-plugin-host/src/hub/worker.rs)会使运行绑定失效，[Control::stop](../../crates/iris-plugin-host/src/runtime/control.rs)会撤销网络授权并取消窗口媒体。[供流契约测试](../../crates/iris-plugin-host/tests/plugin_v2_contracts.rs)覆盖控制超时后独立播放仍可读、显式关闭后停止。不能由此推断主动停止控制实例也能保持供流。首轮验证应同时记录视频能否继续读取、是否需要重复打开、控制实例数和实际资源释放时刻。
+**最需要防止的误判**　现有 [Plugin::stop](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)会使运行绑定失效，[Control::stop](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/control.rs)会撤销网络授权并取消窗口媒体。[供流契约测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_contracts.rs)覆盖控制超时后独立播放仍可读、显式关闭后停止。不能由此推断主动停止控制实例也能保持供流。首轮验证应同时记录视频能否继续读取、是否需要重复打开、控制实例数和实际资源释放时刻。
 
 ### 谁能决定插件继续运行
 

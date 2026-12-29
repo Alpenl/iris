@@ -129,13 +129,15 @@ class Commands(unittest.TestCase):
                 self.assertEqual(getattr(options, "apply", False), "--apply" in args)
 
     def test_playback_rejects_empty_filters_partial_coverage_and_failing_processes(self):
-        core = libtest("player::machine::tests::coalesce", "store::folder_skip::tests::folder_skip_roundtrip")
-        model = "model::tests::folder_skip_isolated"
-        app = libtest("playback::tests::speed", "playback::tests::folder_skip_first", model)
-        headless = libtest("headless_session_one_shot_attach_slot_and_two_phase_shutdown_contract")
+        core = libtest("tests::generation_never_wraps_or_revives_a_closed_session")
+        app = libtest("a_reopened_path_gets_a_distinct_load_and_rejects_late_completion",
+                      "closing_revokes_in_flight_work_before_backend_release")
+        startup = libtest("startup_and_shutdown_use_a_private_namespace_even_with_a_legacy_lock",
+                          "inherited_profile_overrides_are_rejected", "old_control_and_credential_endpoints_are_never_used",
+                          "a_directory_missing_file_or_address_is_not_a_local_file")
         for outputs, expected in [
-            ([core, app, headless], 0), ([libtest()], 1), ([core, libtest("playback::tests::speed", model)], 1),
-            ([core, libtest("playback::tests::folder_skip_first", model)], 1),
+            ([core, app, startup], 0), ([libtest()], 1),
+            ([core, libtest("closing_revokes_in_flight_work_before_backend_release")], 1),
             ([core, app, libtest("unrelated")], 1), ([libtest("irrelevant", code=101)], 101),
         ]:
             with self.subTest(expected=expected), patch.object(subprocess, "run", side_effect=outputs) as run:

@@ -10,12 +10,12 @@
 
 | 问题 | 已查到的行为 | 开发决定 |
 | --- | --- | --- |
-| 增量更新可能丢失 | [组件订阅](../../crates/iris-plugin-host/src/actor/component.rs#L273-L398)会按界面位置保留最后一份侧栏快照。[窗口收件箱](../../crates/iris-plugin-host/src/hub/client.rs#L394-L475)还可能分轮交付一次回复中的多条命令 | 保留 `SetSidebar` 的完整快照语义。每次列表变更单独封装成一条可原子应用的命令，绑定已挂载的列表和请求 |
-| 数据可能串到下一条内容 | [普通动作](../../crates/iris-plugin-host/src/scope.rs#L74-L97)和[控制面 HTTP](../../crates/iris-plugin-host/src/actor/mailbox.rs#L24-L43)可以跨媒体切换存活。同一媒体内也可能切账号或排序 | 宿主管挂载和请求有效期，插件管业务目标与查询版本。写入结果与当前界面分开核对 |
-| 表单刷新可能被当作提交成功 | [现有表单](../../crates/iris-app/src/plugins/modal.rs)允许同一表单刷新结束忙碌。旧侧栏字段按插件和字段区分，缺少编辑目标 | 新提交要求明确结果。只清除已确认的那一版草稿，重绘不代表业务成功 |
-| 行内图片和输入无法只改样式 | GPUI 0.3.0 的 `TextRun` 没有图片宽度，单次排版使用同一字号。[当前输入框](../../crates/iris/src/ui/kit/text_field.rs)使用单行形状与水平滚动 | 在隔离预览中先验证混排行框和多行输入法，再固定公开字段 |
-| 工作台组件不能直接上传或发布 | [组件回调](../../crates/iris-plugin-host/src/imports.rs#L14-L20)禁止提交普通任务。[普通控件点击](../../crates/iris-app/src/plugins/lifecycle.rs#L307-L327)另有标注选择和播放快照逻辑 | 工作台只负责放置面板。宿主把操作直接交给拥有内容的插件，保留现有组件回调限制，避免附带不需要的上下文 |
-| 选择附件带来新的数据授权 | [当前文件能力](../../crates/iris-plugin-host/src/files.rs)限媒体哈希与临时产物。通用网络权限不能代替用户选择文件 | 附件单独评审。使用宿主选择器和受限上传，不向插件提供本地路径或通用文件读取能力 |
+| 增量更新可能丢失 | [组件订阅](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/component.rs#L273-L398)会按界面位置保留最后一份侧栏快照。[窗口收件箱](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/client.rs#L394-L475)还可能分轮交付一次回复中的多条命令 | 保留 `SetSidebar` 的完整快照语义。每次列表变更单独封装成一条可原子应用的命令，绑定已挂载的列表和请求 |
+| 数据可能串到下一条内容 | [普通动作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/scope.rs#L74-L97)和[控制面 HTTP](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs#L24-L43)可以跨媒体切换存活。同一媒体内也可能切账号或排序 | 宿主管挂载和请求有效期，插件管业务目标与查询版本。写入结果与当前界面分开核对 |
+| 表单刷新可能被当作提交成功 | [现有表单](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/modal.rs)允许同一表单刷新结束忙碌。旧侧栏字段按插件和字段区分，缺少编辑目标 | 新提交要求明确结果。只清除已确认的那一版草稿，重绘不代表业务成功 |
+| 行内图片和输入无法只改样式 | GPUI 0.3.0 的 `TextRun` 没有图片宽度，单次排版使用同一字号。[当前输入框](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs)使用单行形状与水平滚动 | 在隔离预览中先验证混排行框和多行输入法，再固定公开字段 |
+| 工作台组件不能直接上传或发布 | [组件回调](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/imports.rs#L14-L20)禁止提交普通任务。[普通控件点击](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L307-L327)另有标注选择和播放快照逻辑 | 工作台只负责放置面板。宿主把操作直接交给拥有内容的插件，保留现有组件回调限制，避免附带不需要的上下文 |
+| 选择附件带来新的数据授权 | [当前文件能力](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/files.rs)限媒体哈希与临时产物。通用网络权限不能代替用户选择文件 | 附件单独评审。使用宿主选择器和受限上传，不向插件提供本地路径或通用文件读取能力 |
 
 ### 现有面板的容量
 
@@ -30,16 +30,16 @@
 
 复现时构造 `Reply::Ok`，只放一条 `SetSidebar`。标题为“示例”，单个分区标题为空。条目采用 `Column(Label("作者"), Label("文" × 120), Button("展开", "open.0000"))`，动作编号从 0000 递增。将省略可选字段的 JSON 解成 `Reply<HostCommand>`，分别用 `serde_json::to_vec` 计量、[SDK 编码器](../../crates/iris-plugin-sdk/src/json.rs#L794-L826)执行限额检查。具体字节数只适用于此样本。
 
-**分页依据为最终编码后的整条消息长度。** 不能仅凭控件数量或原文长度判断能否送达。保留[协议上限](../../crates/iris-api/src/v2/mod.rs#L25-L29)和[既有控件限制](../../crates/iris-plugin-host/src/validation/ui.rs#L8-L11)。所有新接口同时核算单条传输和多批驻留的成本。
+**分页依据为最终编码后的整条消息长度。** 不能仅凭控件数量或原文长度判断能否送达。保留[协议上限](../../crates/iris-api/src/v2/mod.rs#L25-L29)和[既有控件限制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs#L8-L11)。所有新接口同时核算单条传输和多批驻留的成本。
 
 ## 2. 模块和产品边界
 
 | 位置 | 新增或扩展内容 | 责任边界 |
 | --- | --- | --- |
 | [iris-api](../../crates/iris-api/src/workbench.rs) | 文本块、片段、集合、编辑字段、类型化事件和结果。清单校验新能力的最低版本 | 保持仅依赖 `serde`。不引入解析器、GPUI 或平台数据结构 |
-| [iris-plugin-host](../../crates/iris-plugin-host/src/ui.rs) | 校验来源、窗口、挂载、修订、资源和授权。保存每个挂载已接纳的有界数据，分派事件 | 管交付与撤销。无法根据网络状态判断远端业务是否成功 |
-| [iris-app](../../crates/iris-app/src/plugins/mod.rs) | 提供无界面依赖的查询和操作入口，协调提交状态、目标切换与离开提示 | 不复制第二份列表正文，不处理排版或平台请求 |
-| [iris](../../crates/iris/src/ui/plugin_ui/mod.rs) | 原生排版、选区、命中、滚动、焦点、输入法、选择器和无障碍 | 保留局部编辑状态。渲染、测量和滚动回调均不得直接调用 Wasm 或同步等待网络 |
+| [iris-plugin-host](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs) | 校验来源、窗口、挂载、修订、资源和授权。保存每个挂载已接纳的有界数据，分派事件 | 管交付与撤销。无法根据网络状态判断远端业务是否成功 |
+| [iris-app](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/mod.rs) | 提供无界面依赖的查询和操作入口，协调提交状态、目标切换与离开提示 | 不复制第二份列表正文，不处理排版或平台请求 |
+| [iris](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/mod.rs) | 原生排版、选区、命中、滚动、焦点、输入法、选择器和无障碍 | 保留局部编辑状态。渲染、测量和滚动回调均不得直接调用 Wasm 或同步等待网络 |
 | [iris-plugin-sdk](../../crates/iris-plugin-sdk/src/ui.rs) | 构造器、按字节分批、请求匹配、模拟样本与错误示例 | 复用 `WindowMap` 与已有任务工具。插件选择数据源和业务策略 |
 
 插件自行处理账号、鉴权、接口、会话、游标、排序、回复关系、平台表情映射、点赞等操作和远端结果核实。时间笔记的字段、保存和检索也归插件。播放器继续独占播放与解码，弹幕显示复用现有定时叠层。平台名称与业务动作只出现在示例、测试和说明里。
@@ -70,7 +70,7 @@
 
 1. 插件发送有序块和片段。块类型涵盖段落、标题、引用、列表、代码块和独立配图。片段包含文本、行内代码和带替代文字的图片。允许粗体、斜体、删除线、下划线、等宽、主题色与强调色。字号和间距先按块设置。用户输入的普通文本按字面显示。
 2. 显式 Markdown 在 `iris-plugin-host` 的受限后台任务中解析为相同的块。先用禁用非必要特性的事件流解析器验证体积、耗时和依赖，再决定引入的库。限制源字节、嵌套、块、片段、链接和图片数量，也限制解析后的展开量。解析结果按挂载和正文版本接纳，已过期就释放。避免在 UI 渲染时解析。
-3. 禁用 HTML 执行、脚本和自定义命令。原始 HTML 与不支持语法按文本保留。实体解码后再检查地址，普通链接仅走[外链校验](../../crates/iris-plugin-host/src/url_resolver/policy.rs)与目标域名确认。Markdown 不能创建插件动作、播放命令、授权头或本地路径引用。远程图仍需插件的网络授权，未授权时保留替代文字。
+3. 禁用 HTML 执行、脚本和自定义命令。原始 HTML 与不支持语法按文本保留。实体解码后再检查地址，普通链接仅走[外链校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/url_resolver/policy.rs)与目标域名确认。Markdown 不能创建插件动作、播放命令、授权头或本地路径引用。远程图仍需插件的网络授权，未授权时保留替代文字。
 4. 首版每个 Markdown 输入都应是一个完整文档。跨页长文由插件通过集合按独立结构化块分批交付。SDK 不按任意字节切开代码围栏或跨段链接，单块超限时返回定位信息，让作者选择完整段落边界或改用结构化片段。
 5. 宿主按片段拼接 UTF-8，自己生成样式范围和字素边界，校验覆盖长度。普通段落先验证 GPUI `StyledText` 与 `TextRun`。图文段按可用宽度测量文字和图片盒子，按基线组合，保留字形与源文位置对应关系。不能靠插入空格猜测图片宽度。
 
@@ -79,14 +79,14 @@
 - 排版结果同时供绘制、行内命中、选区、光标及辅助功能使用。换行时保留源文位置与视觉行的对应关系。跨片段和跨段落复制使用原文及图片替代文字，保留显式换行，忽略软换行和折叠按钮。复制选区由宿主执行，不向插件广播剪贴板或选区。
 - 点击动作在按下和抬起都命中同一有效目标时触发。发生拖选、滚动、失焦或内容替换即取消点击。键盘可聚焦并激活链接，读屏可辨认操作名称、折叠状态和图片替代文字。
 - 结构化正文可声明受控外链、插件动作或跳转时间。跳转复用已有播放权限，释放时复核媒体与可跳转范围。按时间显示的普通字符串不会自动获得跳转能力。
-- 头像和表情复用[缩略图调度](../../crates/iris-app/src/plugins/thumbnails.rs)与[授权检查](../../crates/iris-plugin-host/src/ui/overlay_rt.rs#L315-L390)。[解码器](../../crates/iris/src/platform/mod.rs#L854-L878)现有上限为 4 MiB，PNG、JPEG、WebP 最终缩至 160 × 160 以内。正文配图在高分屏另测清晰度。如需更高分辨率，扩展同一管线的目标尺寸和缓存键，按实际解码内存记账。先占位，再异步替换，失败不影响文字。
+- 头像和表情复用[缩略图调度](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/thumbnails.rs)与[授权检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/overlay_rt.rs#L315-L390)。[解码器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/platform/mod.rs#L854-L878)现有上限为 4 MiB，PNG、JPEG、WebP 最终缩至 160 × 160 以内。正文配图在高分屏另测清晰度。如需更高分辨率，扩展同一管线的目标尺寸和缓存键，按实际解码内存记账。先占位，再异步替换，失败不影响文字。
 - 预览样例包含中英文、组合 Emoji、长链接、图片跨行、空段、引用、代码围栏和连续两处相同链接。排版缓存随正文修订、可用宽度、字体、缩放和样式变化失效。只要图片尺寸未变，图片到达只触发重绘。
 
 ## 5. 列表交付和滚动
 
 ### 先挂载，再读取
 
-对于集合，`SetSidebar` 只声明位置、作用域和数据键。侧栏、工作台布局或组件投影发生变化后，先按[实际窗口采用的界面](../../crates/iris-plugin-host/src/ui.rs#L770-L790)核对挂载，再发读取事件。相同位置和数据键的无关重绘保留挂载。只在最终可见的挂载上读取，防止同一轮被覆盖的面板启动请求。
+对于集合，`SetSidebar` 只声明位置、作用域和数据键。侧栏、工作台布局或组件投影发生变化后，先按[实际窗口采用的界面](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs#L770-L790)核对挂载，再发读取事件。相同位置和数据键的无关重绘保留挂载。只在最终可见的挂载上读取，防止同一轮被覆盖的面板启动请求。
 
 插件切换查询时先产生新数据键，再开始异步读取。SDK 示例要求每次完成回调核对发起时的查询标识，禁止从旧查询回调重发完整面板。即使从 A 切到 B 又切回 A，也要重新生成挂载标识。宿主可以拒收旧挂载的批次，但无法从插件重新提交的整面板中猜出业务数据是否过期。
 
@@ -103,15 +103,15 @@
 
 ### 顺序和容量
 
-- 在 [Actor 参数校验](../../crates/iris-plugin-host/src/actor/mailbox.rs#L690-L761)检查格式、版本、权限、窗口和单批预算。在 `WindowSession` 对照当前挂载检查条目标识、引用、修订及最终容量。先在临时变更集验证，申请足够资源后一次提交。重复键、删除不存在的目标、无效图片或最后一项超限都不能留下半批结果。
+- 在 [Actor 参数校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs#L690-L761)检查格式、版本、权限、窗口和单批预算。在 `WindowSession` 对照当前挂载检查条目标识、引用、修订及最终容量。先在临时变更集验证，申请足够资源后一次提交。重复键、删除不存在的目标、无效图片或最后一项超限都不能留下半批结果。
 - 一次读取以一个结果结束。未能入队或截止时间到达时释放读取占用，保留现有列表并显示重试入口，迟到结果按旧请求号丢弃。下一次请求携带实际接纳的修订。允许无变化的空结果，同版本不同内容拒绝。基线不符只尝试一次按锚点重读。读取期间收到变更通知就标记待刷新，完成后合并读取一次。分页成功但边界没有前进时停止自动请求。
 - 批次和操作结果仅走普通窗口命令通路，禁止进入全局初始化重放、组件覆盖槽或 `ComponentCommand` 的回包。队列繁忙时合并读取意图，保留明确失败或超时反馈。测量、渲染和滚轮事件不可逐次唤醒插件。
 - SDK 根据[实际编码](../../crates/iris-plugin-sdk/src/guest.rs#L213-L230)分批，连同回复外层及同批其他命令计算。按条目键和片段边界截取，单个条目超限需由插件拆成可独立展示的块。行内布局复用允许的显示控件、按钮和容器，不允许递归集合或把编辑器放进会被回收的行。
-- 只保留当前窗口所需的条目数据，按 [Ledger](../../crates/iris-plugin-host/src/ledger.rs) 预留。不要为每一页长期保留包含其他命令和资源的 `Arc<Update>`。接近容量时从远离视口的一端回收，保留边界键供反向读取。首个基准用 1,000 条记录验证驻留曲线，再确定条目、字节和图片的默认上限。
+- 只保留当前窗口所需的条目数据，按 [Ledger](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ledger.rs) 预留。不要为每一页长期保留包含其他命令和资源的 `Arc<Update>`。接近容量时从远离视口的一端回收，保留边界键供反向读取。首个基准用 1,000 条记录验证驻留曲线，再确定条目、字节和图片的默认上限。
 
 ### 可变高度滚动
 
-在[侧栏渲染](../../crates/iris/src/ui/plugin_ui/mod.rs#L304-L438)中让集合占据剩余高度，固定输入区在滚动区之外。包含主帖的页面使用同一个纵向滚动区域，避免套两层滚动条。现有普通面板不改布局。
+在[侧栏渲染](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/mod.rs#L304-L438)中让集合占据剩余高度，固定输入区在滚动区之外。包含主帖的页面使用同一个纵向滚动区域，避免套两层滚动条。现有普通面板不改布局。
 
 先用锁定的 GPUI 0.3.0 `list` 和 `ListState` 验证。更新前保存 `logical_scroll_top` 对应的条目键与条内偏移。插删调用 `splice`，折叠和高度变化调用 `remeasure_items`，宽度或字号变化后重新测量。按键重新定位并用 `scroll_to` 恢复。锚点删除时先选后继，再选前驱。用户主动换内容后使用新数据键的初始位置。首屏不足一屏时也能触发补页，隐藏、到底、失败或没有进展时停下。
 
@@ -119,9 +119,9 @@
 
 ### 多行输入
 
-复用 [`TextInputState`](../../crates/iris/src/ui/kit/text_buffer.rs) 的字素移动、选区、UTF-16 映射和撤销栈，沿用 [`WindowShell` 输入处理](../../crates/iris/src/ui/focus.rs) 与 [`TextInputHub`](../../crates/iris/src/ui/kit/text_field.rs)。单行搜索、密码和现有插件表单保持原行为。
+复用 [`TextInputState`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs) 的字素移动、选区、UTF-16 映射和撤销栈，沿用 [`WindowShell` 输入处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs) 与 [`TextInputHub`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs)。单行搜索、密码和现有插件表单保持原行为。
 
-1. 统一初值、粘贴、输入法预编辑和最终提交的换行策略。多行模式把 CRLF 和 CR 规范化为 LF，保留空行和文末换行。字数按用户感知的字素计，协议另按 UTF-8 和实际转义长度校验。提交前核对[事件信封预留](../../crates/iris-plugin-host/src/hub/client.rs#L581-L599)，超限就保留原稿并提示，不截断发送。
+1. 统一初值、粘贴、输入法预编辑和最终提交的换行策略。多行模式把 CRLF 和 CR 规范化为 LF，保留空行和文末换行。字数按用户感知的字素计，协议另按 UTF-8 和实际转义长度校验。提交前核对[事件信封预留](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/client.rs#L581-L599)，超限就保留原稿并提示，不截断发送。
 2. 在既有输入布局中增加视觉行、行高、字节范围和垂直偏移。支持上下移动时保留目标横坐标、行首尾导航、跨行拖选、自动增高和超过上限后的内部滚动。基于同一份布局计算输入法候选窗位置和二维点选。处理软换行两端对应同一字节位置的情况。
 3. 建议默认 Enter 换行，Cmd/Ctrl+Enter 提交，插件可选择 Enter 提交与 Shift+Enter 换行。候选词未确认时由输入法优先处理。编辑焦点内的空格、方向键和快捷键不透传给播放器。表情选择和插入走当前选区及撤销机制。
 4. 草稿由窗口内的安装身份、包实例、编辑目标与字段键定位。列表排序、显隐及同目标重绘都不重灌初值。切换目标保留独立草稿。离开且将丢弃未保存内容时提供保存、放弃、继续编辑。没有持久化能力时明示原因，保留可复制的原稿。撤权或停用后禁止回调失效插件，未发送的内容不能自动交给新安装。
@@ -129,7 +129,7 @@
 
 ### 操作结果
 
-从真实控件派发普通、绑定所有者的事件。复用 [`EventOrigin::Bound`](../../crates/iris-plugin-host/src/hub/dispatch.rs#L694-L752) 对安装身份、摘要和取消令牌的检查，补上挂载及目标检查。新事件不自动附带播放快照、标注选择、剪贴板或预设切换权限。用户主动复制走已有宿主复制入口。读取、定时器和预取均不能充当用户点击。
+从真实控件派发普通、绑定所有者的事件。复用 [`EventOrigin::Bound`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs#L694-L752) 对安装身份、摘要和取消令牌的检查，补上挂载及目标检查。新事件不自动附带播放快照、标注选择、剪贴板或预设切换权限。用户主动复制走已有宿主复制入口。读取、定时器和预取均不能充当用户点击。
 
 | 状态 | 触发条件 | 界面处理 |
 | --- | --- | --- |
@@ -149,15 +149,15 @@
 
 - 只能由用户点击宿主入口打开系统选择器。宿主在后台检查普通文件、大小和数量，建立受配额限制的只读快照，防止选中后文件被替换。展示安全文件名、大小、所属插件、移除入口及实际上传目标。取消选择不向插件交付内容。
 - 提交时将短期引用绑定到安装、窗口、编辑目标、操作号及获准的上传目的地。插件组织业务参数、上传协议和服务端校验。建议通过仅控制面可用的 `HttpWriteSelection`，向同一已获准的流式 HTTP 请求分块写入文件。发送前由宿主核对真实目标，经用户确认后才交付附件字节。禁止插件提交任意路径、借用其他窗口的句柄、重放或跨域转发。
-- 在[任务授权](../../crates/iris-api/src/v2/task.rs)、[控制面服务](../../crates/iris-plugin-host/src/services.rs#L226-L274)、[任务作用域](../../crates/iris-plugin-host/src/actor/mailbox.rs#L24-L43)和[网络执行器](../../crates/iris-plugin-host/src/network/executor.rs)一起接入。链接已有取消令牌，移除、退出、撤权、重装和过期均停止后续传输并回收快照。已送达的字节无法追回。
-- [现有上传](../../crates/iris-plugin-host/src/network/raw.rs#L395-L439)采用 HTTP 分块传输。原型用两个本地接收端验证上传与重定向隔离，并单独测试只接受固定长度的服务。若目标需要整文件签名或固定长度，在实现前记录具体不兼容环节和最小扩展，不能将分块通过写成全平台兼容。
+- 在[任务授权](../../crates/iris-api/src/v2/task.rs)、[控制面服务](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/services.rs#L226-L274)、[任务作用域](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs#L24-L43)和[网络执行器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/network/executor.rs)一起接入。链接已有取消令牌，移除、退出、撤权、重装和过期均停止后续传输并回收快照。已送达的字节无法追回。
+- [现有上传](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/network/raw.rs#L395-L439)采用 HTTP 分块传输。原型用两个本地接收端验证上传与重定向隔离，并单独测试只接受固定长度的服务。若目标需要整文件签名或固定长度，在实现前记录具体不兼容环节和最小扩展，不能将分块通过写成全平台兼容。
 
 ## 7. 工作台复用
 
 建议在主工作台的普通布局中增加受控面板位置。由工作台声明位置、可用空间和接受的用途，宿主根据用户选择挂载提供者自己的面板。先验证同包，再用独立的工作台包和内容包验证。无提供者、拒绝授权或停用时保留正常播放与退出路径。
 
 - [视图校验](../../crates/iris-api/src/workbench_view/validate.rs)限制放置位置，禁止在条目模板、非交互装饰区或其他面板中递归挂载。保留现有 `ViewNode::Slot` 的工具语义。先试用现有槽的提供者选择逻辑，确实需要新增面板角色时再扩展声明。
-- [工作台布局](../../crates/iris/src/ui/workbench_view/layout/mod.rs#L618-L651)负责挂载与释放。将 [`WidgetSurface`](../../crates/iris/src/ui/plugin_ui/widgets.rs) 从侧栏、弹窗扩到工作台面板，复用同一渲染入口。工作台只拿布局信息，读不到其他插件的正文、草稿、附件、账号和私有动作。
+- [工作台布局](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/mod.rs#L618-L651)负责挂载与释放。将 [`WidgetSurface`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets.rs) 从侧栏、弹窗扩到工作台面板，复用同一渲染入口。工作台只拿布局信息，读不到其他插件的正文、草稿、附件、账号和私有动作。
 - 通过宿主把点击送回原提供者的普通控制实例。保留 [#338 的工具回调约束](../PLUGIN_COMPONENTS.md)，拒绝借 `ComponentCommand` 代发请求。页面切换后取消不可见的预取、清理挂载和交互引用，保留仍被其他窗口或独立播放使用的资源。
 
 ## 8. 开发顺序与交付物
@@ -166,7 +166,7 @@
 
 | 批次 | 依赖 | 具体改动 | 通过条件 |
 | --- | --- | --- | --- |
-| 0 · 验证风险 | 无 | 在[隔离预览](../../crates/iris/src/ui/control_preview/examples.rs)做混排和多行输入样例。在现有宿主测试中复现两次侧栏投影、跨轮交付和过期回包。建立编码与性能基线 | 能复现第 1 节的容量差异，拿到窄栏命中、输入法候选框和列表增量顺序的证据。只使用内部样例 |
+| 0 · 验证风险 | 无 | 在[隔离预览](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/control_preview/examples.rs)做混排和多行输入样例。在现有宿主测试中复现两次侧栏投影、跨轮交付和过期回包。建立编码与性能基线 | 能复现第 1 节的容量差异，拿到窄栏命中、输入法候选框和列表增量顺序的证据。只使用内部样例 |
 | 1 · 契约与正文 | 0 | 新控件的校验、版本检查和 SDK 构造器随首个消费者提交。先让结构化正文在侧栏和弹窗展示，打通选区、动作、播放跳转与拒绝分支 | 同一段文字两处显示，选字不跳转，点时间只跳一次，越权动作无效 |
 | 2 · Markdown 与图片 | 1 | 解析与结构化正文共用布局，扩展远程图片、折叠及替代文字 | 不可信内容、跨块长文、延迟图片、解码失败和超限都有测试 |
 | 3 · 集合与分页 | 1，使用 2 的图片样例 | 实现挂载、单次读取、原子批次、增量通知、资源回收和滚动锚点。添加可切排序的示例 | 连续阅读 1,000 条，重排与失败重试不跳位，单项变更不重发整面板，两个窗口互不影响 |
@@ -180,7 +180,7 @@
 
 基线为协议 2、ABI 2、清单 API `0.1.2`、Rust 包 `0.2.0`。新增可选能力若对既有报文保持兼容，可评估清单 API `0.1.3`。新增公开枚举变体可能破坏 Rust 穷举匹配，按[版本策略](../PLUGIN_API_0_0_1_MIGRATION.md)独立评估 `0.3.0`。这是一次集中发布的候选组合，分批发布时按实际已发布版本重新确定。
 
-在[清单](../../crates/iris-api/src/v2/manifest.rs)、[事件过滤](../../crates/iris-plugin-host/src/runtime/events.rs)、运行时命令检查、归档和 CLI 里同步校验最低版本及订阅。未声明新能力的包不收到新事件。低版本宿主拒绝需要新接口的包。已有冻结样本按原契约运行。每次涉及已发布包内容的变更遵循[仓库发布规则](../../AGENTS.md)，变更 API 或 SDK 时同步重建并校验内嵌插件。正式发布前验证最低宿主、候选宿主和已安装社区包原地升级。
+在[清单](../../crates/iris-api/src/v2/manifest.rs)、[事件过滤](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/events.rs)、运行时命令检查、归档和 CLI 里同步校验最低版本及订阅。未声明新能力的包不收到新事件。低版本宿主拒绝需要新接口的包。已有冻结样本按原契约运行。每次涉及已发布包内容的变更遵循[仓库发布规则](../../AGENTS.md)，变更 API 或 SDK 时同步重建并校验内嵌插件。正式发布前验证最低宿主、候选宿主和已安装社区包原地升级。
 
 ## 9. 验收计划
 
@@ -219,13 +219,13 @@
 | 项目 | 本地证据 | 仍需验证 |
 | --- | --- | --- |
 | T01 正文 | [控件预览](../../scripts/test-controls.py)通过 32 组外观检查。实窗覆盖跨样式拖选、键盘和右键复制、两个同名链接、时间点及展开收起。拖选没有派发动作 | 两端读屏、同一正文在三处的逐项对照 |
-| T02 输入校验 | [正文校验](../../crates/iris-plugin-host/src/validation/text.rs)测试类型、图片尺寸、链接、引用展开与总预算。实际 Wasm 刷新超限后，原来的面板仍可用。缺权限的混合命令仍拒绝 | 真实慢网、延迟图片、远端解码失败对照 |
-| T03 交付 | [宿主集合测试](../../crates/iris-plugin-host/src/ui/collections.rs)覆盖跨轮交付、重复通知、修订缺口、尾项无效、预算不足和超时。无效批次不留下部分修改 | 持续弱网与突发断连的长时观察 |
-| T04 列表 | [示例](../../examples/plugins/content-reader/src/lib.rs)正反两种排序各读完 1,000 个唯一条目。[实包测试](../../crates/iris-plugin-host/tests/plugin_v2_examples.rs)每种排序读取 12 页、验证淘汰和反向回填。单测检查锚点及相邻替代行，实窗暂停后首批显示 24 行 | 多种宽度下的像素偏移分布与慢网补图 |
+| T02 输入校验 | [正文校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/text.rs)测试类型、图片尺寸、链接、引用展开与总预算。实际 Wasm 刷新超限后，原来的面板仍可用。缺权限的混合命令仍拒绝 | 真实慢网、延迟图片、远端解码失败对照 |
+| T03 交付 | [宿主集合测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/collections.rs)覆盖跨轮交付、重复通知、修订缺口、尾项无效、预算不足和超时。无效批次不留下部分修改 | 持续弱网与突发断连的长时观察 |
+| T04 列表 | [示例](../../examples/plugins/content-reader/src/lib.rs)正反两种排序各读完 1,000 个唯一条目。[实包测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_examples.rs)每种排序读取 12 页、验证淘汰和反向回填。单测检查锚点及相邻替代行，实窗暂停后首批显示 24 行 | 多种宽度下的像素偏移分布与慢网补图 |
 | T05 输入 | 实窗多行框从 52 增高到 71 和 90，继续输入时保持 90。键盘提交一次。文本缓冲测试覆盖预编辑、字素、撤销、粘贴、换目标和回执期间续写。关闭与更新重启会重新核对未保存修订 | 真实输入法候选窗、系统退出和另存对话框 |
 | T06 示例 | [模拟服务](../../examples/plugins/shared/mock.rs)记录操作号与目标。图文验证发帖、回复、点赞及取消、收藏、转发、关注、分享。视频验证评论、楼中楼、时间点与弹幕。丢失回执后只核对一次写入。笔记实包在另一窗口读回已存内容 | X、B 站等线上服务由各自插件联调，本次没有向平台写入 |
 | T07 生命周期 | 两窗隔离、切排序、切媒体、同媒体跳转、旧调用、重复确认及重试后的迟到回执有测试。视频和笔记显式更换媒体草稿键。工作台切换来源后停用不可见面板的定时器及新读取 | 使用真实账号切换和平台登录失效 |
-| T08 附件 | [快照](../../crates/iris-plugin-host/src/selection/upload.rs)与[网络测试](../../crates/iris-plugin-host/src/network/tests/http.rs)覆盖文件替换、跨窗、重放、目标与方法、撤销、重定向及 multipart。固定长度接收端返回 411 时不重试 | 原生选择器全流程。首版单文件最多 8 MiB、HTTPS 分块传输，不支持要求固定长度的服务 |
+| T08 附件 | [快照](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/selection/upload.rs)与[网络测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/network/tests/http.rs)覆盖文件替换、跨窗、重放、目标与方法、撤销、重定向及 multipart。固定长度接收端返回 411 时不重试 | 原生选择器全流程。首版单文件最多 8 MiB、HTTPS 分块传输，不支持要求固定长度的服务 |
 | T09 回归 | 见下方基准与兼容验证 | Windows 实窗、正式 CI 及整机升级验收 |
 
 ### 复审补测
@@ -257,7 +257,7 @@ python3 -B scripts/bench_content.py --bin target/debug/iris --output target/cont
 - 仓库边界、格式、严格 Clippy 和官方产物检查通过。复审后工作区 1,866 项通过、0 失败、21 项按测试定义默认忽略。另运行 V2 套件，五组共 17 项通过，含需编译 C、Rust 和 Wasm 样本的用例。两组结果有重叠。发行前仍需平台 CI。上游 `block 0.1.6` 有 Rust 未来版本兼容警告。
 - Guides `0.1.3` 与 WebDAV `0.1.5` 用固定 Linux amd64 容器重建，独立输出目录与[内嵌包](../../Resources/Plugins/index.json)逐字节一致。宿主、SDK 和作者 CLI 对 16 个示例、2 个官方包、14 个反例判断一致。低接口的内容工作台、低接口的提供者和缺网络权限的上传包都被拒绝。
 - 用 [community_plugins.py](../../scripts/release/community_plugins.py) 分别驱动本机 v0.0.43 与候选宿主，对六个清单接口 `0.0.3` 的真实发布包做离线归档检查。两端均通过 Bilibili 0.2.5、红果短剧 0.3.4、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4、Aurora Glass 0.1.0。旧版对新图文包返回接口不兼容。没有运行这些社区包的登录或发布逻辑。
-- [隔离目录升级测试](../../crates/iris-plugin-host/src/installation/dev.rs)从 `0.0.3`、`0.1.0`、`0.1.1` 和 `0.1.2` 分别升级。错误声明保留旧安装，合法升级保留身份与原授权，新增上传和网络能力进入单独审核。这是测试插件的原地升级，真实用户配置未改动。
+- [隔离目录升级测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation/dev.rs)从 `0.0.3`、`0.1.0`、`0.1.1` 和 `0.1.2` 分别升级。错误声明保留旧安装，合法升级保留身份与原授权，新增上传和网络能力进入单独审核。这是测试插件的原地升级，真实用户配置未改动。
 
 ### macOS 工作台与播放表现
 
@@ -281,6 +281,6 @@ python3 -B scripts/bench_content.py --bin target/debug/iris --output target/cont
 
 ### 界面回归与跨平台边界
 
-- [插件界面检查](../../scripts/plugin-ui-harness.py)的首轮有 67 个断言仍按旧规则判断窗口拖动。[既有变更 b8463c90](https://github.com/Alpenl/iris/commit/b8463c90) 与 [Rust 单测](../../crates/iris/src/ui/chrome/shell.rs)已明确，两种窗口边框在非全屏下都允许视口拖动。同步校验器与测试样本，新增重置后禁拖时必须失败的反例，保留全屏禁拖检查。复审时遇到底部控制栏未显示、标题栏悬停未命中和按钮位置缺失。日志中窗口样式已变化，渲染计数仍停在上一帧。脚本现按实际窗口尺寸悬停，切换样式时等待新帧，并在测试浮动标题栏前激活主窗口。40 个脚本测试通过。最终 132 组组合全部通过，恢复外观检查通过，隐藏面板 2 秒内重绘增量为 0。
+- [插件界面检查](../../scripts/plugin-ui-harness.py)的首轮有 67 个断言仍按旧规则判断窗口拖动。[既有变更 b8463c90](https://github.com/Alpenl/iris/commit/b8463c90) 与 [Rust 单测](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/shell.rs)已明确，两种窗口边框在非全屏下都允许视口拖动。同步校验器与测试样本，新增重置后禁拖时必须失败的反例，保留全屏禁拖检查。复审时遇到底部控制栏未显示、标题栏悬停未命中和按钮位置缺失。日志中窗口样式已变化，渲染计数仍停在上一帧。脚本现按实际窗口尺寸悬停，切换样式时等待新帧，并在测试浮动标题栏前激活主窗口。40 个脚本测试通过。最终 132 组组合全部通过，恢复外观检查通过，隐藏面板 2 秒内重绘增量为 0。
 - `cargo deny --locked check` 的安全公告、依赖限制、许可证与来源检查通过。Windows x64 交叉验证在 macOS 使用仓库固定的 Windows 媒体 SDK、LLVM 22 的 Clang、资源编译器和 Zig 配套 Windows C 头文件。应用 `cargo check` 和全工作区 `cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc --features iris/devtools -- -D warnings` 均通过。这里只覆盖 Rust 交叉检查及构建脚本，未完成 Windows 原生链接与运行。
 - [#350](https://github.com/Alpenl/iris/issues/350) 保持开放。发布前仍需双端输入法与辅助功能、系统文件选择和退出交互、远程图片及真实账号场景、已安装社区插件升级、Windows 实窗和受信任 CI 的记录。

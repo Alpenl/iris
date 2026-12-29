@@ -1,7 +1,29 @@
 [workspace]
 resolver = "2"
-members = ["crates/iris-mpv", "crates/iris-api", "crates/iris-base", "crates/iris-plugin-sdk", "crates/iris-plugin-guides", "crates/iris-plugin-webdav", "crates/iris-core", "crates/iris-updater", "crates/iris-plugin-host", "crates/iris-app", "crates/iris", "examples/plugins/watch-stats", "examples/plugins/virtual-audio", "examples/plugins/amber-dial-marks", "examples/plugins/subtitle-translator", "examples/plugins/notes", "examples/plugins/text-preview", "examples/plugins/study", "examples/plugins/minutes", "examples/plugins/content-reader", "examples/plugins/video-discussion", "examples/plugins/notebook"]
-default-members = ["crates/iris"]
+members = [
+    "crates/iris-mpv",
+    "crates/iris-api",
+    "crates/iris-base",
+    "crates/iris-plugin-sdk",
+    "crates/iris-plugin-guides",
+    "crates/iris-plugin-webdav",
+    "crates/iris-core",
+    "crates/iris-updater",
+    "crates/iris-app",
+    "apps/desktop",
+    "examples/plugins/watch-stats",
+    "examples/plugins/virtual-audio",
+    "examples/plugins/amber-dial-marks",
+    "examples/plugins/subtitle-translator",
+    "examples/plugins/notes",
+    "examples/plugins/text-preview",
+    "examples/plugins/study",
+    "examples/plugins/minutes",
+    "examples/plugins/content-reader",
+    "examples/plugins/video-discussion",
+    "examples/plugins/notebook",
+]
+default-members = ["apps/desktop"]
 
 [workspace.package]
 version = "0.0.67"
@@ -13,28 +35,20 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
-cocoa = "=0.26.0"
 futures = "0.3"
 gpui = { version = "=0.3.0", default-features = false }
 gpui_platform_macos = { version = "=0.3.0", default-features = false }
 gpui_platform_windows = { version = "=0.3.0", default-features = false }
 httparse = "1.10"
-image = { version = "0.25", default-features = false }
 libc = "0.2"
 log = "0.4"
-miniz_oxide = "0.8"
 mio = "1"
-nanomp3-core = "0.2"
 percent-encoding = "2.3"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false }
 serde = "1"
 serde_json = "1"
-tungstenite = { version = "=0.30.0", default-features = false }
 url = "2"
-wasmtime = { version = "=51.0.2", default-features = false }
-windows = "0.61"
-windows-core = "0.61"
 windows-sys = "0.61"
 zip = { version = "=9.8.2", default-features = false }
 
@@ -53,42 +67,6 @@ disallowed_types = "deny"
 
 [profile.dev]
 debug = 0
-
-# Keep the Windows still decoder optimized in the desktop test build.
-[profile.dev.package.libwebp-sys]
-opt-level = 2
-
-# Optimize Wasmtime's Pulley interpreter and Cranelift bytecode compiler in dev/test builds
-# so Wasm plugin loading and integration tests do not spend minutes in unoptimized codegen.
-[profile.dev.package.pulley-interpreter]
-opt-level = 2
-
-[profile.dev.package.cranelift-codegen]
-opt-level = 2
-
-[profile.dev.package.cranelift-frontend]
-opt-level = 2
-
-[profile.dev.package.cranelift-entity]
-opt-level = 2
-
-[profile.dev.package.cranelift-bforest]
-opt-level = 2
-
-[profile.dev.package.cranelift-bitset]
-opt-level = 2
-
-[profile.dev.package.regalloc2]
-opt-level = 2
-
-[profile.dev.package.wasmparser]
-opt-level = 2
-
-[profile.dev.package.wasmtime-environ]
-opt-level = 2
-
-[profile.dev.package.wasmtime-internal-cranelift]
-opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"

@@ -18,9 +18,9 @@
 
 | 需要证明的事 | 先使用 | 还要独立观察什么 |
 |---|---|---|
-| 规则、范围、控制权、保存范围 | [核心键位](../../crates/iris-core/src/keymap/mod.rs#L1668)、[控制权](../../crates/iris-core/src/ownership.rs)、[队列合并](../../crates/iris-core/src/store/queue.rs) | 给定输入的明确预期，不能只调用同一函数生成预期值 |
-| 多窗口状态、插件回执、保存失败 | [模型测试](../../crates/iris-app/src/model/tests.rs)、[控制权场景](../../crates/iris-app/src/model/tests/wave3.rs)、[模态交付](../../crates/iris-app/src/plugins/tests/modal.rs) | 实际指令计数、磁盘重读、请求身份和下一步正向动作 |
-| 布局、菜单、真实焦点 | [UI 契约](../../crates/iris/src/ui/contract_tests.rs)、[动作与标题](../../crates/iris/src/ui/actions.rs#L814)、[面板](../../crates/iris/src/ui/kit/dock_panel.rs) | 当前窗口、真实输入命中、释放后下一次按键。能运行 GPUI 交互测试时先做窄样本 |
+| 规则、范围、控制权、保存范围 | [核心键位](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1668)、[控制权](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/ownership.rs)、[队列合并](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/store/queue.rs) | 给定输入的明确预期，不能只调用同一函数生成预期值 |
+| 多窗口状态、插件回执、保存失败 | [模型测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests.rs)、[控制权场景](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests/wave3.rs)、[模态交付](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/tests/modal.rs) | 实际指令计数、磁盘重读、请求身份和下一步正向动作 |
+| 布局、菜单、真实焦点 | [UI 契约](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/contract_tests.rs)、[动作与标题](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L814)、[面板](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs) | 当前窗口、真实输入命中、释放后下一次按键。能运行 GPUI 交互测试时先做窄样本 |
 | 原生事件、遮挡、显示器、播放器 | [面板实窗](../../scripts/test-panel-windows.py)、[窗口交互](../../scripts/test-window-interactions.py)、[测试说明](../TESTING.md) | 目标系统窗口已经激活，画面来自当前有效帧，后端已确认。区分系统输入与合成事件 |
 
 聚焦示例可从 `cargo test --locked -p iris-core builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall` 和 `cargo test --locked -p iris catalog_actions_bind_and_supply_localized_titles_and_search_terms` 开始。两条已有检查只覆盖目录及部分入口。新场景按真实测试名补录。须检查实际执行用例数，不把过滤后零测试当通过。环境要求与提交前检查遵循 [AGENTS.md](../../AGENTS.md) 和现有测试说明。GPUI 调度种子只描述它控制的任务，系统输入、原生解码和插件 I/O 要另行验证。

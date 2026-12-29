@@ -108,7 +108,7 @@ let command = ui::write_text(host, session_id, request_id, base_revision,
 
 ## 宿主如何复用容器
 
-[通用组件](../crates/iris/src/ui/kit/dock_panel.rs)接收调用方的键和 GPUI 元素。`PanelDeck<K>` 维护排序和布局，`dock_panel` 组合标题、内容和拖动手柄。`DetachedPanel<P, K>` 使用弱引用观察原模型，通过回调绘制内容和处理回停靠。[原生面板](../crates/iris/src/ui/plugin_ui/panels/native.rs)用目录和播放列表各自的键接入，同一个播放器内可以和插件面板混排。插件的挂载、授权与事件分发留在[插件接入层](../crates/iris/src/ui/plugin_ui/panels.rs)。
+[通用组件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs)接收调用方的键和 GPUI 元素。`PanelDeck<K>` 维护排序和布局，`dock_panel` 组合标题、内容和拖动手柄。`DetachedPanel<P, K>` 使用弱引用观察原模型，通过回调绘制内容和处理回停靠。[原生面板](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs)用目录和播放列表各自的键接入，同一个播放器内可以和插件面板混排。插件的挂载、授权与事件分发留在[插件接入层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs)。
 
 - 拖动标题或标签到四边可吸附，拖到中间可浮动。「布局」也可以选择位置或拆出独立窗口。独立窗口可以移动和缩放，系统关窗或点击「停靠」会回到原窗口。面板内的 × 关闭挂载。拆出和停靠共享同一播放器、插件和文本会话。
 - 同边多个面板使用标签切换，标签代替标题，顺序固定，并共用一个尺寸。异边可以同时显示。可沿分隔线调节大小，也能折叠。空间紧张时先缩小面板，仍放不下就临时合并为一组标签，停靠面板不会盖住画面。浮动面板限制在可视区域。拉宽后恢复偏好。全屏与自定义工作台隐藏主窗内的面板。

@@ -23,7 +23,6 @@ use mio::Waker;
 /// Centralized concurrency and OS thread caps shared across network, playback,
 /// plugin runtime, and application services.
 pub mod budget {
-    pub const CONTROL_PIPE_THREADS: usize = 1;
     pub const SINGLE_INSTANCE_THREADS: usize = 1;
     pub const APP_UPDATER_THREADS: usize = 1;
     pub const HLS_PROBE_WORKERS_GLOBAL: usize = 16;
@@ -515,7 +514,6 @@ macro_rules! thread_roles {
 }
 
 thread_roles! {
-    ControlPipe => ("iris-control", Some(budget::CONTROL_PIPE_THREADS)),
     SingleInstanceIpc => ("iris-open-files", Some(budget::SINGLE_INSTANCE_THREADS)),
     VideoSurface => ("iris-video", None),
     MpvEventPump => ("iris-mpv-events", None),
@@ -665,21 +663,21 @@ mod tests {
     fn thread_registry_tracks_live_threads_and_enforces_singleton_caps() {
         let barrier = Arc::new(Barrier::new(2));
         let worker_barrier = barrier.clone();
-        let handle = spawn_thread(ThreadRole::ControlPipe, move || {
+        let handle = spawn_thread(ThreadRole::SingleInstanceIpc, move || {
             worker_barrier.wait();
             worker_barrier.wait();
         })
         .unwrap();
 
         barrier.wait();
-        assert_eq!(live_threads(ThreadRole::ControlPipe), 1);
+        assert_eq!(live_threads(ThreadRole::SingleInstanceIpc), 1);
 
-        let second = spawn_thread(ThreadRole::ControlPipe, || {});
+        let second = spawn_thread(ThreadRole::SingleInstanceIpc, || {});
         assert_eq!(second.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 
         barrier.wait();
         handle.join().unwrap();
-        assert_eq!(live_threads(ThreadRole::ControlPipe), 0);
+        assert_eq!(live_threads(ThreadRole::SingleInstanceIpc), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Iris 开发入口
 
-此文件适用于贡献者和自动化助手。目标分支为 `codex/iris-next`。产品范围、架构和验收要求已确认。基线 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73) 的程序仍可运行，重写交付状态见[验收表](docs/ACCEPTANCE.md)。不要从设计文本推断功能或平台已经可用。
+此文件适用于贡献者和自动化助手。目标分支为 `codex/iris-next`。产品范围、架构和验收要求已确认。重写已从 M0-3a 启动。开发程序在 [apps/desktop](apps/desktop/Cargo.toml)。旧端运行与回放请单独检出 [a0453e73](https://github.com/Alpenl/iris/tree/a0453e73)，重写交付状态见[验收表](docs/ACCEPTANCE.md)。不要从设计文本推断功能或平台已经可用。
 
 按[决定 0006 的四条原则](docs/decisions/0006-scope-and-verification.md#四条原则)与[决定 0007 的五条执行原则](docs/decisions/0007-execution-and-evidence.md#五条执行原则)取舍。保留主线体验、用户作品和通用扩展能力，守住安全与恢复底线，仅为真实调用或可复现风险增加工程机制。桌面优先，继续独立重写并一次切换。
 
@@ -30,7 +30,7 @@
 ## 依赖、状态与安全
 
 - 以[目标包表](docs/ARCHITECTURE.md#目录与编译依赖)约束新增边及所有目标的传递依赖。桌面装配，应用层提交意图与授权决定，领域层只持规则。应用层不依赖 GPUI、数据库、媒体或插件引擎。媒体后端不能经核心层进入宿主或导入器。更新器不依赖核心，`iris-api` 常规外部依赖仅限 `serde`。
-- 旧代码仍由 [check-project.py](scripts/check-project.py) 中的现行依赖与工具链规则约束。M0 替换包结构时同步换成新图、维护命令和正反样例，禁止关掉检查过渡。不得用 `#[allow(clippy::disallowed_*)]` 绕过 `clippy.toml`。生产 Rust 插件也校验模块环。`crates/iris-plugin-webdav` 旧源码仅限已核实的 config 与 modal 双向边，替换时清除，不沿用到随附包新目录。顶层模块默认无环。确需保留局部环时经审查记录原因及强连通分量全部环边到 `KNOWN_MODULE_CYCLE_EDGES`，同步 [test_package.py](scripts/test_package.py) 的零环断言。禁止自动登记。
+- [check-project.py](scripts/check-project.py) 按实际接入的包检查依赖和工具链。新增边同步修改生产装配、检查、维护命令及[反例](scripts/test_next_workspace.py)。不得关掉检查过渡。不得用 `#[allow(clippy::disallowed_*)]` 绕过 `clippy.toml`。生产 Rust 插件也校验模块环。`crates/iris-plugin-webdav` 旧源码仅限已核实的 config 与 modal 双向边，替换时清除，不沿用到随附包新目录。顶层模块默认无环。确需保留局部环时经审查记录原因及强连通分量全部环边到 `KNOWN_MODULE_CYCLE_EDGES`，同步 [test_package.py](scripts/test_package.py) 的零环断言。禁止自动登记。
 - 一个窗口一个主会话，每次打开有新代次，每份资料一个协调写入口。渲染只读快照。跨窗口操作、异步回调、资源交付和权限变化均需复核目标。播放宿主及运行时生产代码不得直接使用 `std::thread::spawn` 或未登记的 `std::thread::Builder`。通过 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记，传递取消并在架构文档登记资源和回收责任。独立工具没有默认豁免，需要并发时另证有界、取消、回收和脱敏，不为复用配额耦合播放器。
 - 不得把外来文件名、URL 或插件数据拼为 mpv 命令字符串。所有运行日志与结构化事件经唯一脱敏入口，基线为 `iris-core::logging`，新包图中由 `iris-base` 承担。测试使用临时资料、隔离身份及合成或经授权素材。禁止提交凭据、用户媒体、私人日志或实际资料。
 - 读取或解析失败即停止覆盖，保留原件。未知配置键、TSV 扩展列等只随原记录无损保留，不参与业务判定，无法保证时拒绝写回。隐私活动不回写，账号、同步、遥测、主动反馈和更新分别遵守[隐私规范](docs/PRIVACY.md)。严禁自动或永久删除原始媒体。
@@ -63,6 +63,8 @@
 - 机器人只以明确身份在获准范围内回复。先核对回执、预算和停止条件。发现重复缺陷时保留复现与证据，提出测试或规则修订，按[复盘流程](docs/COMMUNITY.md#复盘和改进)审查。参考案例见 [Magpie 研究记录](docs/references/MAGPIE.md)。
 
 ## 验证命令
+
+M0 在隔离目录执行 `cargo run --locked -p iris -- --check-startup` 及 `python3 -B scripts/dev.py test playback --workspace`。前者只验证启动和回收，后者核对实际执行的用例。对照[当前检出的快速开始](docs/DEVELOPMENT.md#当前检出的快速开始)。不要用新二进制回放旧版开发控制、宿主、账号或照片脚本。Next 作业不满足原版发行门禁。
 
 先按[开发手册](docs/DEVELOPMENT.md)确认当前可用工具。主仓继续用 Python `scripts/dev.py`，不整体迁往 xtask。独立 Rust 作者 CLI 按 M3 交付。缺 Cargo 缓存时显式准备 `python3 -B scripts/check-project.py --prepare`，离线检查禁止隐式联网回退。用 `python3 -B scripts/dev.py check --dry-run` 复核选择，再用 `python3 -B scripts/dev.py check` 执行。纯文档变更可按实际选择运行，另查链接、编号、证据和 `git diff --check`。代码验证覆盖受影响包与反向依赖。公共契约、发行或范围不明时跑完整矩阵。以下为现行全量验证入口。
 

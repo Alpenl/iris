@@ -34,7 +34,7 @@
 
 **发现一处交付缺口。** [打包工具](../../scripts/iris-plugin.py)和[清单校验 `Manifest::validate`](../../crates/iris-api/src/v2/manifest.rs)目前要求无模块包至少提供主题或预设。即使 [assets 目录](../../scripts/iris-plugin.py)能打包，也无法据此注册独立工作台。设计上应允许工作台单独构成作品，仍用同一插件包及同一套声明校验。基础样例先用隔离数据验证，不绕过现行校验或修改已发布 SDK。
 
-**内容来源必须单独验收。** [当前音频卡片](../../crates/iris/src/ui/viewport_cards.rs)从会话取得曲名、时间和状态。[播放快照](../../crates/iris-plugin-host/src/ui/snapshot.rs)按身份规则过滤标题和地址。这两条路径不能证明任意音频已有可复用封面、同步歌词或精确逐字时间。允许使用授权内容并不意味着本体需要增加歌词搜索、封面抓取或网络服务。
+**内容来源必须单独验收。** [当前音频卡片](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport_cards.rs)从会话取得曲名、时间和状态。[播放快照](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/snapshot.rs)按身份规则过滤标题和地址。这两条路径不能证明任意音频已有可复用封面、同步歌词或精确逐字时间。允许使用授权内容并不意味着本体需要增加歌词搜索、封面抓取或网络服务。
 
 **绘制与输入分开验**　黑胶样例采用静止彩色封面、直立文字和旋转的单色 SVG 纹路。定时变换不会更新命中范围，唱针和高光不接收输入。进度环独立核对按下、拖动、取消、越过缺口和读屏调节。不能从单次画面变化推导彩色纹理可旋转或手势已完整实现。
 
@@ -54,7 +54,7 @@
 
 ### 同一窗口里的两个目录
 
-[应用浏览状态](../../crates/iris-app/src/plugins/sources.rs)有一份当前页面集合、运行绑定和待处理浏览请求。[缩略图读取](../../crates/iris-app/src/plugins/thumbnails.rs)会核对当前绑定。[WebDAV 窗口](../../crates/iris-plugin-webdav/src/lib.rs)也只有一份目录缓存，[完成新浏览](../../crates/iris-plugin-webdav/src/lib.rs)时会替换它，[后续翻页](../../crates/iris-plugin-webdav/src/browse/page.rs)还要校验目录、查询和序号。这些检查保护当前模型。只给宿主新增标签历史，无法让原来的游标继续有效。
+[应用浏览状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)有一份当前页面集合、运行绑定和待处理浏览请求。[缩略图读取](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/thumbnails.rs)会核对当前绑定。[WebDAV 窗口](../../crates/iris-plugin-webdav/src/lib.rs)也只有一份目录缓存，[完成新浏览](../../crates/iris-plugin-webdav/src/lib.rs)时会替换它，[后续翻页](../../crates/iris-plugin-webdav/src/browse/page.rs)还要校验目录、查询和序号。这些检查保护当前模型。只给宿主新增标签历史，无法让原来的游标继续有效。
 
 **推演**　电影页拿到下一页游标，用户切到音乐页并完成加载。回电影页后，即使保留了前几页，旧游标也可能已失效。建议各标签独立保留查询和定位信息，首期允许单活动目录的来源在返回时按需重查。先验证有限重查的体验，再决定是否需要来源同时维持多个游标。若两个区域必须同时独立翻页，就要在应用和提供者两端证明相应能力，不能用同一份当前目录轮流冒充。
 
@@ -72,11 +72,11 @@
 | 交叉点 | 具体失效情形与源码依据 | 建议约束及反例验收 |
 | --- | --- | --- |
 | **撤权与区域更新** · 第三、四、五轮 | 新区域校验失败，旧区域仍显示已撤权的封面、字幕和按钮。仅丢弃迟到请求无法清除已显示的派生颜色、缓存或读屏名称 | 先使失效对象和操作不可用，再决定旧区域能否保留。撤权与非法更新同时到达，两种顺序都不能泄露旧内容。保留无关区域和原生退出入口 |
-| **布局、命中与真实操作** · 第一、二、七轮 | 用户按下卡片后，同一位置被换成另一个动作。只校验控件名字或[用户发起标志](../../crates/iris-plugin-host/src/actor/mailbox.rs)无法证明用户选中了新对象 | 按下时确定实际窗口、组件归属、对象和动作，提交时按当前状态复核。动作改义、目标失效或出现阻挡层就取消。单纯进度刷新不打断有效拖动。键盘和辅助激活同样校验 |
+| **布局、命中与真实操作** · 第一、二、七轮 | 用户按下卡片后，同一位置被换成另一个动作。只校验控件名字或[用户发起标志](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs)无法证明用户选中了新对象 | 按下时确定实际窗口、组件归属、对象和动作，提交时按当前状态复核。动作改义、目标失效或出现阻挡层就取消。单纯进度刷新不打断有效拖动。键盘和辅助激活同样校验 |
 | **展示权限与自由绘制** · 第一、三、五、六、七轮 | 工作台能展示片名，但若将[来源条目](../../crates/iris-plugin-webdav/src/browse/page.rs)交给它排序，标识本身就含路径。把受控文字的测量值、主色或读屏标签交回 Wasm 也会突破展示范围 | 只展示时让宿主完成排版、命中、格式化和可访问名称。插件收到已约定的动作和获准字段。用带唯一标记的目录和字幕检查事件、日志、调试信息与导出。确需分析原文时另取授权 |
-| **窗口隔离与共享故障** · 第二、五、六轮 | [外观同步 `sync_theme_tokens`](../../crates/iris/src/ui/workbench_ctrl.rs)写全局值，[图标加载 `AssetSource::load`](../../crates/iris/src/assets.rs)用文件名查询当前包。[共享控制实例失败 `fail_control`](../../crates/iris-plugin-host/src/hub/worker.rs)又会影响该插件的多个使用方 | 窗口只拥有自己的选择、焦点和临时覆盖。A 的布局失败只在 A 处理。同一提供者的控制实例失败时，所有仍依赖它的操作都须失效，其他插件和独立获准的流继续。用同名图标和两个窗口交叉重载验证 |
-| **页面转场与原生画面** · 第一、二、四轮 | [窗口根布局 `IrisWindow::render`](../../crates/iris/src/ui/mod.rs)安排视口与宿主弹层，[边界探测](../../crates/iris/src/ui/viewport.rs)更新实际视频表面，部分同步在下一帧执行。新旧播放页同时争用视口可能造成画面与输入错位 | 一次布局只接受一个有效视口位置。需要换位时沿用会话，旧位置可显示占位。尚无可靠新位置时不把输入发往旧坐标。跨屏缩放、全屏返回、打开授权和照片捏合分别验证 |
-| **多语言与最小授权** · 第三、七轮 | [工作区事件过滤](../../crates/iris-plugin-host/src/runtime/events.rs)受 `ReadState` 限制，且[事件内容](../../crates/iris-api/src/v2/wire.rs)还包含窗口状态。若依赖这一事件匹配译文，纯静态包和无状态读取权限的插件就被排除 | 宿主按包匹配文案，动态内容只取得所需语言。用日语系统、英文宿主回退、日文插件和未授权读取状态四个条件一起验证。切语言不重复提交或改字幕轨道 |
+| **窗口隔离与共享故障** · 第二、五、六轮 | [外观同步 `sync_theme_tokens`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs)写全局值，[图标加载 `AssetSource::load`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/assets.rs)用文件名查询当前包。[共享控制实例失败 `fail_control`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)又会影响该插件的多个使用方 | 窗口只拥有自己的选择、焦点和临时覆盖。A 的布局失败只在 A 处理。同一提供者的控制实例失败时，所有仍依赖它的操作都须失效，其他插件和独立获准的流继续。用同名图标和两个窗口交叉重载验证 |
+| **页面转场与原生画面** · 第一、二、四轮 | [窗口根布局 `IrisWindow::render`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs)安排视口与宿主弹层，[边界探测](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/viewport.rs)更新实际视频表面，部分同步在下一帧执行。新旧播放页同时争用视口可能造成画面与输入错位 | 一次布局只接受一个有效视口位置。需要换位时沿用会话，旧位置可显示占位。尚无可靠新位置时不把输入发往旧坐标。跨屏缩放、全屏返回、打开授权和照片捏合分别验证 |
+| **多语言与最小授权** · 第三、七轮 | [工作区事件过滤](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/events.rs)受 `ReadState` 限制，且[事件内容](../../crates/iris-api/src/v2/wire.rs)还包含窗口状态。若依赖这一事件匹配译文，纯静态包和无状态读取权限的插件就被排除 | 宿主按包匹配文案，动态内容只取得所需语言。用日语系统、英文宿主回退、日文插件和未授权读取状态四个条件一起验证。切语言不重复提交或改字幕轨道 |
 | **虚拟化与辅助导航** · 第一、四、七轮 | 只向系统报告屏幕上已绘制的节点，读屏用户可能走不到下一行。创建整个目录又会抵消虚拟化收益 | 按需提供相邻目标和继续加载操作，区分焦点、业务选择与激活。用未知总数、最后一张卡片、翻页失败和重排验证。预览中的焦点遍历不能替代两端实测 |
 
 **冲突处理顺序**　撤权和紧急退出立即生效。随后校验当前用户操作的实际目标，再接纳仍有效的异步结果。导航恢复、装饰性动画和缓存复用不能恢复已失效的授权、焦点或待执行动作。这是冲突时的取舍，不要求为每个事件新建调度系统。
@@ -91,13 +91,13 @@
 | `iris` | 以同一份可用界面完成原生排版、绘制、命中、焦点和系统辅助信息。掌握视口、可信授权和退出 | 第二套 UI 引擎、由作者维护的平行读屏界面、每个动画各自的定时线程、每帧同步调用插件 |
 | 原生播放器与底层库 | 沿用播放、媒体位置、供流与既有资源保护。无工作台时仍直接使用默认界面 | 将默认播放器插件化、在媒体核心引入工作台协议、为尚未验证的消费者拆新 crate 或通用管理器 |
 
-**需要区分三种身份。** 影片身份用于返回后找回原卡片，同一次页面访问用于接收异步结果，真实用户操作用于一次提交。它们的有效期不同。复用现有[请求匹配](../../crates/iris-app/src/plugins/sources.rs)、[媒体与上下文标识](../../crates/iris-api/src/v2/mod.rs)和运行绑定，只补足具体反例证明缺失的部分。不要把全部内部标识暴露为 SDK 参数。
+**需要区分三种身份。** 影片身份用于返回后找回原卡片，同一次页面访问用于接收异步结果，真实用户操作用于一次提交。它们的有效期不同。复用现有[请求匹配](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/sources.rs)、[媒体与上下文标识](../../crates/iris-api/src/v2/mod.rs)和运行绑定，只补足具体反例证明缺失的部分。不要把全部内部标识暴露为 SDK 参数。
 
-**数量限制的作用域。** [当前单条消息上限](../../crates/iris-api/src/v2/mod.rs)和[控件上限 `MAX_WIDGET_COUNT`](../../crates/iris-plugin-host/src/validation/ui.rs)继续保护现行接口。一个海报模板复用 36 次，应分别核算描述字节、展开后的绘制与命中、已解码图片和在途任务。一个很短的描述也可能触发大量工作。先测真实样例，再决定最小公开能力及限额。
+**数量限制的作用域。** [当前单条消息上限](../../crates/iris-api/src/v2/mod.rs)和[控件上限 `MAX_WIDGET_COUNT`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs)继续保护现行接口。一个海报模板复用 36 次，应分别核算描述字节、展开后的绘制与命中、已解码图片和在途任务。一个很短的描述也可能触发大量工作。先测真实样例，再决定最小公开能力及限额。
 
 ## 6. 默认播放器的成本与故障边界
 
-[窗口启动 `WindowManager::bootstrap`](../../crates/iris/src/ui/window_manager.rs)会创建插件宿主和更新器，[加载调度 `Worker::pump`](../../crates/iris-plugin-host/src/hub/worker.rs)会推进实例启动，[运行时加载](../../crates/iris-plugin-host/src/runtime.rs)还会初始化服务。只证明某个作品没有 Wasm，无法据此推断普通启动已经足够轻。按[原审查 §7](02-architecture-review.md)统一采集对照数据。
+[窗口启动 `WindowManager::bootstrap`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)会创建插件宿主和更新器，[加载调度 `Worker::pump`](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)会推进实例启动，[运行时加载](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime.rs)还会初始化服务。只证明某个作品没有 Wasm，无法据此推断普通启动已经足够轻。按[原审查 §7](02-architecture-review.md)统一采集对照数据。
 
 | 场景 | 必须满足的行为 | 对照测量 |
 | --- | --- | --- |
@@ -105,7 +105,7 @@
 | 安装并启用 50 个无关插件，无恢复或后台授权 | 只因打开本地文件而启动的无关 Wasm 数为零，不预热无关字体、纹理和动效 | 分开统计扫描、读包、静态入口、服务初始化、编译与网络请求 |
 | 唱片播放、暂停、隐藏与退出 | 静态交互无逐帧插件调用，隐藏装饰停止请求帧，窗口切换不抢占另一窗口焦点 | 记录输入到反馈、帧时间分布、解码与效果重算次数、退出后仍存的任务及缓存 |
 | 影院滚动、翻页、并发字幕与双窗 | 不重复播放或投递，不串来源。插件超时不能阻塞原生操作。收到取消后直到任务实际结束仍计入占用 | 分开记录 UI 元素、已取目录条目、网络量、解码峰值、队列积压、取消到释放耗时和活跃供流 |
-| 共享控制实例失败、原生恢复、安全模式 | 依赖范围内失效，能退出并禁用故障插件。安全模式跳过全部插件执行，包括官方插件。原生进程崩溃依靠下次启动恢复 | 对照[控制实例与整插件失败](../../crates/iris-plugin-host/src/hub/worker.rs)，检查退出后的会话、权限、持久化偏好与诊断 |
+| 共享控制实例失败、原生恢复、安全模式 | 依赖范围内失效，能退出并禁用故障插件。安全模式跳过全部插件执行，包括官方插件。原生进程崩溃依靠下次启动恢复 | 对照[控制实例与整插件失败](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)，检查退出后的会话、权限、持久化偏好与诊断 |
 
 硬条件失败应先修对应路径。性能阈值以相同平台的重复基线和真实负载确定，保留原始分布。没有基线时不承诺零开销、固定帧率或任意规模目录。macOS 与 Windows 的效果、字体、读屏和输入分别报告。
 

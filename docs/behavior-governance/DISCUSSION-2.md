@@ -251,7 +251,7 @@ Analyzed package.py:L530-570
 
 你说得对，上一条我聚焦在了核对具体 Bug 清单。如果把视角拉高——为什么**不止快捷键和面板，播放、队列、隐私、设置、插件、多窗口几乎所有模块**在快速迭代时都在冒同类小毛病？
 
-我刚才直接拉取了 Zed 最新主线源码（包括它的 `AGENTS.md`、`crates/workspace`、`crates/command_palette`、`crates/settings`）以及你本机锁定的 `gpui-0.3.0` 测试调度器源码（`src/test.rs`），和 Iris 现有架构（[ARCHITECTURE.md](../../docs/ARCHITECTURE.md)、[AppModel](../../crates/iris-app/src/model/mod.rs#L62)、[WindowShell](../../crates/iris/src/ui/mod.rs#L243)）做了系统对照。
+我刚才直接拉取了 Zed 最新主线源码（包括它的 `AGENTS.md`、`crates/workspace`、`crates/command_palette`、`crates/settings`）以及你本机锁定的 `gpui-0.3.0` 测试调度器源码（`src/test.rs`），和 Iris 现有架构（[ARCHITECTURE.md](../../docs/ARCHITECTURE.md)、[AppModel](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L62)、[WindowShell](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L243)）做了系统对照。
 
 结论非常清晰：**Iris 已经把「代码空间上的解耦」（Crate 单向分层、模块零环、无头与 UI 隔离）做到了极致，但在「状态同步方向」「运行时事实派生」和「交互/并发测试模型」这三个设计哲学上，仍停留在容易让开发者（尤其是无历史记忆的 AI）反复踩坑的模式。**
 
@@ -399,9 +399,9 @@ Zed 专门做了 `KeyContextView` 等运行时决策视图。Iris 已经有很�
 
 原因隐藏在三个各自合理的实现里。
 
-1. [开始拖动](../../crates/iris/src/ui/plugin_ui/panels.rs#L446) 记录的是偏好宽度 342，而用户看到的是 258。
-2. [PanelDeck::put](../../crates/iris/src/ui/kit/dock_panel.rs#L154) 在修改尺寸的同时，将面板移到列表末尾。
-3. [布局计算](../../crates/iris/src/ui/kit/dock_panel.rs#L278) 优先给列表末尾的面板分配空间。
+1. [开始拖动](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L446) 记录的是偏好宽度 342，而用户看到的是 258。
+2. [PanelDeck::put](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L154) 在修改尺寸的同时，将面板移到列表末尾。
+3. [布局计算](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/dock_panel.rs#L278) 优先给列表末尾的面板分配空间。
 
 取消时又通过 `put` 写回原始尺寸，空间分配顺序却已经变了。
 
@@ -478,9 +478,9 @@ Zed 专门做了 `KeyContextView` 等运行时决策视图。Iris 已经有很�
 
 Iris 实际上已经有一部分这样的设计。
 
-- [WorkbenchDomainChanges](../../crates/iris-app/src/workbench/mod.rs#L54) 负责表达工作区发生了哪些变化。
-- [apply_workbench_changes](../../crates/iris/src/ui/workbench_ctrl.rs#L421) 负责将变化应用到界面。
-- [sync_privacy](../../crates/iris-app/src/model/workbench_ops.rs#L948) 负责隐私变化引起的领域处理。
+- [WorkbenchDomainChanges](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L54) 负责表达工作区发生了哪些变化。
+- [apply_workbench_changes](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L421) 负责将变化应用到界面。
+- [sync_privacy](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L948) 负责隐私变化引起的领域处理。
 
 问题在于这些机制尚未覆盖完整。
 
@@ -541,7 +541,7 @@ Iris 实际上已经有一部分这样的设计。
 
 异步回执也是同理。应该检查影响本次操作的前提是否仍然成立，不能因为用户做了任何其他操作，就把全部在途任务作废。
 
-Iris 已经有一个很好的正面例子。[照片评分后的自动前进](../../crates/iris-app/src/model/photo_edits.rs#L425) 会核对媒体代次、目录代次、队列、照片身份和下一张目标。
+Iris 已经有一个很好的正面例子。[照片评分后的自动前进](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/photo_edits.rs#L425) 会核对媒体代次、目录代次、队列、照片身份和下一张目标。
 
 这个思路值得推广。
 
@@ -556,7 +556,7 @@ Iris 已经有一个很好的正面例子。[照片评分后的自动前进](../
 
 所以不能承诺一个种子就能百分之百复现所有竞态问题。
 
-我也不建议现在为了接入测试，就先把整个 `WindowShell` 泛型化。现有 [with_test_app](../../crates/iris/src/main.rs#L719) 已经提供了部分无头能力，可以先从真实缺口出发。
+我也不建议现在为了接入测试，就先把整个 `WindowShell` 泛型化。现有 [with_test_app](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs#L719) 已经提供了部分无头能力，可以先从真实缺口出发。
 
 ---
 
@@ -653,9 +653,9 @@ Zed 的 [Dock 实现](https://github.com/zed-industries/zed/blob/main/crates/wor
 按 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 的初衷，`iris-app` 应该是完整的无头业务编排层，`crates/iris` 只是薄的 GPUI 界面呈现层。但在 `v0.0.50` 之后的高速迭代中，大量**本该下沉的业务状态机甚至磁盘持久化**直接写进了 `crates/iris/src/ui/`：
 
 1. **配置持久化绕过了核心写保护与备份体系**：
-   看 [panels.rs](../../crates/iris/src/ui/plugin_ui/panels.rs#L111-L147)，面板布局直接在 UI 层调 `fs_util::atomic_write_private` 读写 `panel-layout/*.tsv`——既没有接入 `iris-core` 统一的 `WriteGuard`（Fail-Closed 写保护），遇到未来扩展列直接判失败（违背 TSV 保留尾部扩展列约定），也完全游离在 `backup.rs` 便携配置备份/恢复事务之外。
+   看 [panels.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L111-L147)，面板布局直接在 UI 层调 `fs_util::atomic_write_private` 读写 `panel-layout/*.tsv`——既没有接入 `iris-core` 统一的 `WriteGuard`（Fail-Closed 写保护），遇到未来扩展列直接判失败（违背 TSV 保留尾部扩展列约定），也完全游离在 `backup.rs` 便携配置备份/恢复事务之外。
 2. **同一个业务拆成跨 Crate 的“双状态机”**：
-   例如目录与播放列表：`CatalogController` 在 `iris-app` 里管条目、队列和 `dir_generation`，而 [ui/mod.rs](../../crates/iris/src/ui/mod.rs#L183-L231) 里的 `CatalogUiState` 又管 `browse_page`、`browse_page_gen`、`playlist_selection`、`upcoming_expanded`、`inline_form`。两边靠手动比对 `browse_page_gen != dir_generation` 对齐。同理，文档/笔记的修订状态机（[documents.rs](../../crates/iris/src/ui/plugin_ui/panels/documents.rs#L37-L85) `Delivery` 的 `accepted` / `flight`）也全留在 `crates/iris` 里。
+   例如目录与播放列表：`CatalogController` 在 `iris-app` 里管条目、队列和 `dir_generation`，而 [ui/mod.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L183-L231) 里的 `CatalogUiState` 又管 `browse_page`、`browse_page_gen`、`playlist_selection`、`upcoming_expanded`、`inline_form`。两边靠手动比对 `browse_page_gen != dir_generation` 对齐。同理，文档/笔记的修订状态机（[documents.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/documents.rs#L37-L85) `Delivery` 的 `accepted` / `flight`）也全留在 `crates/iris` 里。
 
 **工程后果**：凡是滞留在 `crates/iris` 里的业务逻辑，天然脱离了 `AppModel\<FakeSession>` 的无头测试保护、脱离了备份导入事务，还逼着 `WindowShell` 在 `AppModel` 之上再做第二次手工编排。
 **设计准则建议**：立一条**「状态与持久化下沉原则」**——UI 层禁止直接做任何配置/用户数据的文件持久化；凡是带修订号、代次、持久化或跨功能生命周期的纯状态机，尽量收口在无头纯数据结构中。
@@ -666,9 +666,9 @@ Zed 的 [Dock 实现](https://github.com/zed-industries/zed/blob/main/crates/wor
 
 Zed 和 Iris 在多窗口设计上有一个根本差异：
 - **Zed** 把**进程级共享事实**（`SettingsStore`、`Keymap`、扩展状态、历史存储）做成整个进程**唯一一份实体**，各窗口只持有**窗口本地会话状态**，通过订阅读取共享真源；
-- **Iris** 目前让每个窗口的 `AppModel` **各自克隆持有一整套 `Settings`、`Keymap`、`PresetManager`、`Store`、`LocationStore`**，然后在 UI 层的 [window_manager/sync.rs](../../crates/iris/src/ui/window_manager/sync.rs#L44-L275) 里维护了 **8 条不同的跨窗广播通道**（`defer_workbench_sync`、`broadcast_history_cleared`、`broadcast_photo_annotations`、`broadcast_folder_skip`、`update_import_peers`、`broadcast_store_sync`、`broadcast_plugin_lifecycle`、`broadcast_github_mirror`）。
+- **Iris** 目前让每个窗口的 `AppModel` **各自克隆持有一整套 `Settings`、`Keymap`、`PresetManager`、`Store`、`LocationStore`**，然后在 UI 层的 [window_manager/sync.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L44-L275) 里维护了 **8 条不同的跨窗广播通道**（`defer_workbench_sync`、`broadcast_history_cleared`、`broadcast_photo_annotations`、`broadcast_folder_skip`、`update_import_peers`、`broadcast_store_sync`、`broadcast_plugin_lifecycle`、`broadcast_github_mirror`）。
 
-这种“每窗一份克隆 + 事后推整包快照（Last-Writer-Wins）”在并发交互下非常脆弱。看 [window_manager/sync.rs](../../crates/iris/src/ui/window_manager/sync.rs#L58-L116) 的真实路径：
+这种“每窗一份克隆 + 事后推整包快照（Last-Writer-Wins）”在并发交互下非常脆弱。看 [window_manager/sync.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L58-L116) 的真实路径：
 1. 同一轮事件里，**窗口 A 开启隐私模式**（`win_A.pending_workbench_edits` 变 `1`，排入 `cx.defer` 广播快照 A：`privacy_mode = true`）；
 2. 在 `cx.defer` 执行前，**窗口 B 滚轮调了一下音量**（`win_B.pending_workbench_edits` 变 `1`，排入 `cx.defer` 广播快照 B：`privacy_mode = false`）；
 3. 快照 A 先执行：看到 `win_B.pending_workbench_edits > 0`，第 90 行为了不回滚 B 的编辑直接 **`continue` 跳过了 `apply_synced_workbench_snapshot`**（只清了 B 的历史预览，没把 B 的 `privacy_mode` 改成 `true`）；
@@ -728,7 +728,7 @@ Zed 几乎所有工作都在 GPUI 单一前景线程与自家后台 Executor 内
 ### 六、测试工程的深层瓶颈：缺一套「每步自动验全局不变量的场景夹具（Scenario Rig）」
 
 前面我们定了要重点补**第 2 层（转换测试）、第 3 层（无干扰测试）、第 4 层（序列测试）**。但在工程落地时有一个很现实的阻力：
-看现在的 [model/tests.rs](../../crates/iris-app/src/model/tests.rs)（6040 行）和 [contract_tests.rs](../../crates/iris/src/ui/contract_tests.rs)（2894 行），每个测试都要自己搭一堆前置状态、手写断言。结果 AI 修一个 Bug 时，最省力的做法就是写一个只测那 1 个函数返回值的 15 行单测——**指望每个 AI 每次自觉手写 10 条“无干扰断言”是不现实的。**
+看现在的 [model/tests.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests.rs)（6040 行）和 [contract_tests.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/contract_tests.rs)（2894 行），每个测试都要自己搭一堆前置状态、手写断言。结果 AI 修一个 Bug 时，最省力的做法就是写一个只测那 1 个函数返回值的 15 行单测——**指望每个 AI 每次自觉手写 10 条“无干扰断言”是不现实的。**
 
 真正能让这套测试体系长期自运转的工程做法有三条：
 
@@ -809,7 +809,7 @@ UI 本身就存在大量合理的状态机，例如焦点切换、鼠标捕获�
 
 ### 面板持久化确实有进一步统一的空间
 
-当前 [panels.rs](../../crates/iris/src/ui/plugin_ui/panels.rs#L162) 中，布局偏好直接由 UI 读写。
+当前 [panels.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L162) 中，布局偏好直接由 UI 读写。
 
 不过原分析有一点需要纠正。现有实现已经会在写入之前重新读取和校验原文件，解析失败时拒绝覆盖。因此它具备一定的写保护能力。
 
@@ -819,7 +819,7 @@ UI 本身就存在大量合理的状态机，例如焦点切换、鼠标捕获�
 - 多个标签共享一个面板尺寸，实际保存却涉及多个独立文件，可能出现部分成功。
 - 布局偏好与其他个人设置采用不同的保存、错误反馈和恢复机制。
 
-甚至在 [native.rs](../../crates/iris/src/ui/plugin_ui/panels/native.rs#L108) 中，恢复默认布局已经做了所有文件的删除前校验，但实际删除仍然是逐个进行的。
+甚至在 [native.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/native.rs#L108) 中，恢复默认布局已经做了所有文件的删除前校验，但实际删除仍然是逐个进行的。
 
 这里首先应该确定一个产品问题。
 
@@ -837,11 +837,11 @@ UI 本身就存在大量合理的状态机，例如焦点切换、鼠标捕获�
 
 涉及的实际路径包括：
 
-- [音量操作](../../crates/iris-app/src/model/playback_ops.rs#L215)
-- [设置变更与延迟保存](../../crates/iris/src/ui/workbench_ctrl.rs#L421)
-- [多窗口广播](../../crates/iris/src/ui/window_manager/sync.rs#L44)
-- [接收并应用共享快照](../../crates/iris-app/src/workbench/mod.rs#L685)
-- [预设与个人基线同步](../../crates/iris-core/src/preset/runtime.rs#L277)
+- [音量操作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/playback_ops.rs#L215)
+- [设置变更与延迟保存](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L421)
+- [多窗口广播](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L44)
+- [接收并应用共享快照](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L685)
+- [预设与个人基线同步](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs#L277)
 
 ### 隐私回滚的分析有成立的条件，但还不能认定为已复现的真实 Bug
 
@@ -873,7 +873,7 @@ UI 本身就存在大量合理的状态机，例如焦点切换、鼠标捕获�
 | 播放后端实际确认的音量 | 播放后端 |
 | 预设临时指定的音量 | 预设覆盖 |
 
-当前项目已经有[相关测试](../../crates/iris-app/src/model/tests.rs#L5456)，保证 A 修改记忆音量后，B 窗口正在播放的音量不受影响，新窗口 C 则继承新的记忆值。
+当前项目已经有[相关测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests.rs#L5456)，保证 A 修改记忆音量后，B 窗口正在播放的音量不受影响，新窗口 C 则继承新的记忆值。
 
 这是很好的设计。
 
@@ -941,7 +941,7 @@ macOS 窗口被完全遮挡时，实际模型和磁盘数据已经更新，布�
 
 它有时是当前帧，有时是上一帧，窗口被遮挡时甚至可能长期停留在旧帧。
 
-当前 [WorkbenchUiState](../../crates/iris/src/ui/workbench_view/mod.rs#L284) 已经在处理坐标空间变化与旧命中区域失效的问题。
+当前 [WorkbenchUiState](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/mod.rs#L284) 已经在处理坐标空间变化与旧命中区域失效的问题。
 
 更值得统一的是：
 
@@ -964,13 +964,13 @@ macOS 窗口被完全遮挡时，实际模型和磁盘数据已经更新，布�
 
 不过当前项目实际情况比原分析描述的稍好。
 
-例如 [PanelWorkspace](../../crates/iris/src/ui/plugin_ui/panels.rs#L95) 中的 `deck` 已经是模块私有字段，其他 UI 模块不能直接操作它。
+例如 [PanelWorkspace](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels.rs#L95) 中的 `deck` 已经是模块私有字段，其他 UI 模块不能直接操作它。
 
 但仍然有不少非常典型的问题。
 
 ### 一个更准确的例子是文本输入状态
 
-[TextInputHub](../../crates/iris/src/ui/kit/text_field.rs#L73) 已经提供了 `clear_active_form()`。
+[TextInputHub](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs#L73) 已经提供了 `clear_active_form()`。
 
 这个方法同时负责：
 
@@ -990,10 +990,10 @@ AI 在某个局部文件中看到需要清除输入焦点，很容易只清空�
 
 当前至少有以下几处直接参与侧栏打开、关闭和状态切换。
 
-- [用户动作](../../crates/iris/src/ui/action_view.rs#L645)
-- [插件请求](../../crates/iris/src/ui/plugin_ctrl.rs#L705)
-- [鼠标边缘悬停](../../crates/iris/src/ui/chrome/pointer.rs#L489)
-- [侧栏隐藏后的清理](../../crates/iris/src/ui/mod.rs#L479)
+- [用户动作](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/action_view.rs#L645)
+- [插件请求](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ctrl.rs#L705)
+- [鼠标边缘悬停](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/pointer.rs#L489)
+- [侧栏隐藏后的清理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L479)
 
 它们有不同的打开原因，但共享一些必须遵守的行为。
 
@@ -1040,9 +1040,9 @@ AI 在某个局部文件中看到需要清除输入焦点，很容易只清空�
 
 例如当前的：
 
-- [plugin_surface_visible](../../crates/iris-app/src/model/workbench_ops.rs#L841) 主要判断独占侧栏的显示关系。
-- [can_start_source_request](../../crates/iris-app/src/plugins/commands.rs#L160) 允许符合条件的休眠插件被唤醒。
-- [on_privacy_changed](../../crates/iris-app/src/plugins/lifecycle.rs#L226) 处理隐私变化后的媒体绑定和授权撤销。
+- [plugin_surface_visible](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L841) 主要判断独占侧栏的显示关系。
+- [can_start_source_request](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/commands.rs#L160) 允许符合条件的休眠插件被唤醒。
+- [on_privacy_changed](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L226) 处理隐私变化后的媒体绑定和授权撤销。
 
 这些逻辑的语义不同，不能合并成一个简单的 `plugin_enabled`。
 
@@ -1068,10 +1068,10 @@ AI 在某个局部文件中看到需要清除输入焦点，很容易只清空�
 
 例如：
 
-- [CatalogRig](../../crates/iris-app/src/catalog/tests/mod.rs#L34)
+- [CatalogRig](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/catalog/tests/mod.rs#L34)
 - [插件 AppRig]（工作树中的 crates/iris-app/src/plugins/tests/support.rs#L319）
-- [97 个动作的穷尽检查](../../crates/iris-core/src/keymap/mod.rs#L1657)
-- [动作绑定、本地化标题与搜索词检查](../../crates/iris/src/ui/actions.rs#L1111)
+- [97 个动作的穷尽检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1657)
+- [动作绑定、本地化标题与搜索词检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/actions.rs#L1111)
 
 说明我们已经有一部分这样的思想。
 
@@ -1107,7 +1107,7 @@ AI 在某个局部文件中看到需要清除输入焦点，很容易只清空�
 
 这是我最近看整个项目时，最希望推广的一种现有设计。
 
-Iris 在 [SessionOwnership](../../crates/iris-core/src/ownership.rs#L210) 中已经有一个非常好的例子。
+Iris 在 [SessionOwnership](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/ownership.rs#L210) 中已经有一个非常好的例子。
 
 假设用户默认倍速是 1.0。
 
@@ -1119,7 +1119,7 @@ Iris 在 [SessionOwnership](../../crates/iris-core/src/ownership.rs#L210) 中已
 
 但是用户已经主动表达了自己的选择，因此插件失去了继续自动控制当前倍速的权利。
 
-项目甚至已经有[完整的相关回归测试](../../crates/iris-app/src/model/tests/wave3.rs#L852)。
+项目甚至已经有[完整的相关回归测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests/wave3.rs#L852)。
 
 这个设计非常值得推广。
 
@@ -1164,7 +1164,7 @@ AI 很容易看到新旧值相同，就增加一个提前返回的逻辑。
 | 打开 A → 打开 B → 再打开 A | 不能简单合并 |
 | 保存草稿 → 修改草稿 → 收到保存成功 | 不能简单合并 |
 
-以隐私模式为例，当前 [sync_privacy](../../crates/iris-app/src/model/workbench_ops.rs#L948) 会更新隐私代次、取消任务、清理照片编辑状态等。
+以隐私模式为例，当前 [sync_privacy](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L948) 会更新隐私代次、取消任务、清理照片编辑状态等。
 
 即使用户最终又关闭了隐私模式，中间的开启过程也必须发生。
 
@@ -1268,7 +1268,7 @@ AI 很容易看到新旧值相同，就增加一个提前返回的逻辑。
 
 Iris 已经有一个很好的例子。
 
-[插件迟到回执测试](../../crates/iris-app/src/plugins/tests/modal.rs#L240) 不仅检查旧回执没有破坏新表单，还通过一个独立的状态标记确认旧回执确实已经到达。
+[插件迟到回执测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/tests/modal.rs#L240) 不仅检查旧回执没有破坏新表单，还通过一个独立的状态标记确认旧回执确实已经到达。
 
 这个思想应该推广到其他测试。
 
@@ -1559,13 +1559,13 @@ Iris 进程
 
 主要代码入口：
 
-- [WindowManager](../../crates/iris/src/ui/window_manager.rs#L80)
-- [WindowShell](../../crates/iris/src/ui/mod.rs#L230)
-- [AppModel](../../crates/iris-app/src/model/mod.rs#L67)
-- [WorkbenchController](../../crates/iris-app/src/workbench/mod.rs#L348)
-- [CatalogController](../../crates/iris-app/src/catalog/mod.rs#L369)
-- [PlaybackOrchestrator](../../crates/iris-app/src/playback/state.rs#L545)
-- [PluginController](../../crates/iris-app/src/plugins/mod.rs#L177)
+- [WindowManager](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs#L80)
+- [WindowShell](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L230)
+- [AppModel](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L67)
+- [WorkbenchController](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L348)
+- [CatalogController](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/catalog/mod.rs#L369)
+- [PlaybackOrchestrator](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/playback/state.rs#L545)
+- [PluginController](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/mod.rs#L177)
 
 这个架构本身有不少优点，尤其是播放核心与 UI 分离、插件宿主独立、无头业务编排、平台适配独立。
 
@@ -1730,7 +1730,7 @@ Iris 进程
 
 **这是我认为目前整个项目最需要优先处理的状态问题。**
 
-当前 [Settings](../../crates/iris-core/src/settings/mod.rs) 中混合了：
+当前 [Settings](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/settings/mod.rs) 中混合了：
 
 - 全局偏好。
 - 当前窗口状态。
@@ -1752,7 +1752,7 @@ Iris 进程
 
 用户在窗口 A 设置始终置顶，然后新建窗口 B。
 
-[clone_for_secondary_window](../../crates/iris-app/src/workbench/mod.rs#L597) 会将 B 的置顶模式重置为 `Never`。
+[clone_for_secondary_window](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L597) 会将 B 的置顶模式重置为 `Never`。
 
 这符合当前新窗口的设计。
 
@@ -1760,10 +1760,10 @@ Iris 进程
 
 实际调用路径为：
 
-1. [语言设置入口](../../crates/iris/src/ui/settings/general.rs#L104)。
-2. [AppModel 设置语言](../../crates/iris-app/src/model/mod.rs#L338)。
-3. [WorkbenchController 保存设置](../../crates/iris-app/src/workbench/mod.rs#L524)。
-4. [PresetRuntime 重建个人基线](../../crates/iris-core/src/preset/runtime.rs#L665)。
+1. [语言设置入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/general.rs#L104)。
+2. [AppModel 设置语言](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L338)。
+3. [WorkbenchController 保存设置](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L524)。
+4. [PresetRuntime 重建个人基线](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs#L665)。
 
 最后一步存在关键问题。
 
@@ -1778,7 +1778,7 @@ Iris 进程
 | B 修改语言后的预期 | 始终 | 从不 | 始终 |
 | 按当前代码推导的保存结果 | 始终 | 从不 | 可能变为从不 |
 
-值得注意的是，[退出保存](../../crates/iris-core/src/preset/runtime.rs#L306) 已经专门避免了窗口本地置顶、侧栏状态覆盖其他窗口的修改。
+值得注意的是，[退出保存](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/preset/runtime.rs#L306) 已经专门避免了窗口本地置顶、侧栏状态覆盖其他窗口的修改。
 
 但是普通设置修改仍然存在整份生效设置参与基线重建的路径。
 
@@ -1849,13 +1849,13 @@ Iris 进程
 
 但这些对象的共享语义并不完全相同。
 
-例如 [QueueStore](../../crates/iris-core/src/store/queue.rs#L424) 已经考虑了多窗口独立修改后的合并。
+例如 [QueueStore](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/store/queue.rs#L424) 已经考虑了多窗口独立修改后的合并。
 
 它会区分新增、删除、排序变化等情况，并且已有针对不同保存顺序的测试。
 
 这个设计说明项目实际上已经意识到了多窗口写入的复杂性。
 
-而工作台设置使用的仍然是 [WorkbenchSyncSnapshot](../../crates/iris-app/src/workbench/mod.rs#L141) 整包快照。
+而工作台设置使用的仍然是 [WorkbenchSyncSnapshot](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L141) 整包快照。
 
 ### 三种不同的共享方式应该明确分开
 
@@ -1910,7 +1910,7 @@ Iris 进程
 
 这也是我认为特别值得优化的地方。
 
-当前 [AppModel](../../crates/iris-app/src/model/mod.rs#L443) 对外提供了：
+当前 [AppModel](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L443) 对外提供了：
 
 - `playback_mut()`
 - `workbench_mut()`
@@ -1935,7 +1935,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 ### 以隐私模式为例
 
-现在完整的应用级入口是 [AppModel::set_privacy_mode](../../crates/iris-app/src/model/workbench_ops.rs#L973)。
+现在完整的应用级入口是 [AppModel::set_privacy_mode](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L973)。
 
 它会进一步协调：
 
@@ -1948,11 +1948,11 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 - 音频分析。
 - 文件夹跳过规则。
 
-但是底层 [WorkbenchController::set_privacy_mode](../../crates/iris-app/src/workbench/settings_ops.rs#L534) 同样是公开方法。
+但是底层 [WorkbenchController::set_privacy_mode](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/settings_ops.rs#L534) 同样是公开方法。
 
 它只负责修改设置和保存。
 
-另外，[WorkbenchController::commit_settings_edit](../../crates/iris-app/src/workbench/mod.rs#L447) 还是一个允许调用者通过闭包修改 Settings 的公开入口。
+另外，[WorkbenchController::commit_settings_edit](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L447) 还是一个允许调用者通过闭包修改 Settings 的公开入口。
 
 这意味着未来 AI 如果直接通过这些路径修改隐私设置，有可能只完成配置变更，遗漏必要的业务同步。
 
@@ -1960,7 +1960,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 ### 语言同样存在这个问题
 
-完整入口 [AppModel::set_locale](../../crates/iris-app/src/model/mod.rs#L338) 会重新解析语言，并向播放器、目录、插件、更新器、工作台传播。
+完整入口 [AppModel::set_locale](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L338) 会重新解析语言，并向播放器、目录、插件、更新器、工作台传播。
 
 底层 WorkbenchController 也存在只修改语言设置的公开方法。
 
@@ -1991,7 +1991,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 这一点与我们前面讨论的同步反转高度相关。
 
-当前 [WorkbenchDomainChanges](../../crates/iris-app/src/workbench/mod.rs#L55) 已经是一种比较好的设计。
+当前 [WorkbenchDomainChanges](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/mod.rs#L55) 已经是一种比较好的设计。
 
 它会告诉 UI：
 
@@ -2003,7 +2003,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 - 需要调整窗口。
 - 需要延迟保存。
 
-接着由 [apply_workbench_changes](../../crates/iris/src/ui/workbench_ctrl.rs#L421) 完成处理。
+接着由 [apply_workbench_changes](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L421) 完成处理。
 
 然而很多业务操作仍然存在这样的开发流程。
 
@@ -2025,16 +2025,16 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 当前项目中：
 
-- [WindowManager](../../crates/iris/src/ui/window_manager.rs#L162) 创建实际运行的更新控制器。
-- [AppModel](../../crates/iris-app/src/model/mod.rs#L248) 默认拥有一个 disabled 更新控制器，用于保存镜像状态。
-- [AppModel 的更新策略处理](../../crates/iris-app/src/model/workbench_ops.rs#L880) 实现了一套更新策略切换逻辑。
-- [WindowManager 的更新策略处理](../../crates/iris/src/ui/window_manager/sync.rs#L572) 又实现了一套类似逻辑。
+- [WindowManager](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs#L162) 创建实际运行的更新控制器。
+- [AppModel](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/mod.rs#L248) 默认拥有一个 disabled 更新控制器，用于保存镜像状态。
+- [AppModel 的更新策略处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L880) 实现了一套更新策略切换逻辑。
+- [WindowManager 的更新策略处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L572) 又实现了一套类似逻辑。
 
 于是设置页修改更新策略时，需要显式完成两次处理。
 
-见 [settings/updates.rs](../../crates/iris/src/ui/settings/updates.rs#L203)。
+见 [settings/updates.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/updates.rs#L203)。
 
-另外，[备份恢复](../../crates/iris/src/ui/settings/backup.rs#L40) 会经过 AppModel 的恢复协调逻辑，但在我检查到的恢复路径中，没有发现与设置页相同的进程更新控制器策略通知。
+另外，[备份恢复](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/backup.rs#L40) 会经过 AppModel 的恢复协调逻辑，但在我检查到的恢复路径中，没有发现与设置页相同的进程更新控制器策略通知。
 
 如果用户通过备份将自动下载改为关闭，实际进行中的更新任务是否立即停止，就值得专门验收。
 
@@ -2064,13 +2064,13 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 ### 预设切换确认
 
-当前 [try_switch_preset_guarded](../../crates/iris-app/src/model/presets_ops.rs#L370) 在切换预设之前，会检查是否影响其他窗口正在播放的插件。
+当前 [try_switch_preset_guarded](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/presets_ops.rs#L370) 在切换预设之前，会检查是否影响其他窗口正在播放的插件。
 
 如果会影响，就提示用户确认。
 
 这个设计本身很好。
 
-但是 [confirm_preset_stream_guard](../../crates/iris/src/ui/workbench_ctrl.rs#L1175) 在确认时，取出了预设 ID，丢弃了此前记录的受影响插件集合，然后以 `confirmed = true` 重新执行。
+但是 [confirm_preset_stream_guard](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_ctrl.rs#L1175) 在确认时，取出了预设 ID，丢弃了此前记录的受影响插件集合，然后以 `confirmed = true` 重新执行。
 
 这就产生了一个需要验证的场景。
 
@@ -2087,9 +2087,9 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 ### 快捷键冲突也存在类似结构
 
-[快捷键录制](../../crates/iris-app/src/workbench/shortcuts.rs#L80) 会寻找冲突并返回一个目标。
+[快捷键录制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/workbench/shortcuts.rs#L80) 会寻找冲突并返回一个目标。
 
-而 [clear_conflicts](../../crates/iris-core/src/keymap/mod.rs#L1019) 在强制覆盖时，会循环清除实际发现的冲突。
+而 [clear_conflicts](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/keymap/mod.rs#L1019) 在强制覆盖时，会循环清除实际发现的冲突。
 
 显示给用户的影响对象，与最终处理的对象可能不完全相同。
 
@@ -2115,7 +2115,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 如果影响范围扩大或者目标已经被替换，就终止旧确认或重新展示。
 
-项目在 [文档确认逻辑](../../crates/iris/src/ui/plugin_ui/panels/documents.rs#L54) 中已经有非常好的设计，确认目标绑定了文档、修订、提交状态和关闭请求。
+项目在 [文档确认逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/documents.rs#L54) 中已经有非常好的设计，确认目标绑定了文档、修订、提交状态和关闭请求。
 
 我认为应该推广这种做法。
 
@@ -2131,9 +2131,9 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 相关代码：
 
-- [TextInputHub](../../crates/iris/src/ui/kit/text_field.rs#L73)
-- [TextInputBuffers](../../crates/iris/src/ui/kit/text_buffer.rs#L1147)
-- [焦点协调](../../crates/iris/src/ui/focus.rs#L98)
+- [TextInputHub](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs#L73)
+- [TextInputBuffers](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs#L1147)
+- [焦点协调](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs#L98)
 
 当前一个输入会话实际上涉及：
 
@@ -2167,7 +2167,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 ### 6.2 侧栏状态
 
-当前 [CatalogController::set_sidebar_mode](../../crates/iris-app/src/catalog/mod.rs#L479) 除了切换页面，还会将 `sidebar_mode_explicit` 设置为真。
+当前 [CatalogController::set_sidebar_mode](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/catalog/mod.rs#L479) 除了切换页面，还会将 `sidebar_mode_explicit` 设置为真。
 
 这意味着这个方法同时表达两个含义：
 
@@ -2228,7 +2228,7 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 这部分我认为甚至比普通面板更值得关注，因为后续插件功能还会不断增加。
 
-当前 [ActiveCustomWorkbench](../../crates/iris-app/src/plugins/custom_workbench.rs#L1213) 公开了大量字段，包括：
+当前 [ActiveCustomWorkbench](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/custom_workbench.rs#L1213) 公开了大量字段，包括：
 
 - 插件 ID。
 - 安装身份。
@@ -2242,9 +2242,9 @@ UI 对业务子控制器拥有相当广泛的修改能力。
 
 与此同时，AppModel 提供了整个工作台的可变访问。
 
-还有 [CatalogVisit](../../crates/iris-app/src/plugins/catalog_visits.rs#L208)，同样公开了来源身份、目录、过滤、排序、选中项和其他状态。
+还有 [CatalogVisit](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/catalog_visits.rs#L208)，同样公开了来源身份、目录、过滤、排序、选中项和其他状态。
 
-在 [workbench_view/layout/catalog.rs](../../crates/iris/src/ui/workbench_view/layout/catalog.rs#L78) 中，UI 已经承担了多个实际业务步骤。
+在 [workbench_view/layout/catalog.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/catalog.rs#L78) 中，UI 已经承担了多个实际业务步骤。
 
 包括：
 
@@ -2285,7 +2285,7 @@ UI 应该能够表达“打开该目录”“进入详情”“返回上一页�
 
 ## 1. SessionOwnership 的控制权模型
 
-[ownership.rs](../../crates/iris-core/src/ownership.rs#L153)
+[ownership.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/ownership.rs#L153)
 
 它已经明确区分：
 
@@ -2303,7 +2303,7 @@ UI 应该能够表达“打开该目录”“进入详情”“返回上一页�
 
 ## 2. PhotoEdits 的异步提交边界
 
-[photo_edits.rs](../../crates/iris-app/src/model/photo_edits.rs#L344)
+[photo_edits.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/photo_edits.rs#L344)
 
 照片评分完成后，除了处理存储结果，还会检查：
 
@@ -2324,7 +2324,7 @@ UI 应该能够表达“打开该目录”“进入详情”“返回上一页�
 
 ## 3. QueueStore 的多窗口合并
 
-[queue.rs](../../crates/iris-core/src/store/queue.rs#L243)
+[queue.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/store/queue.rs#L243)
 
 当前已经考虑了独立窗口修改、磁盘内容变化、队列合并、损坏文件保护等问题。
 
@@ -2334,7 +2334,7 @@ UI 应该能够表达“打开该目录”“进入详情”“返回上一页�
 
 ## 4. 本地笔记的并发保护
 
-[documents/local.rs](../../crates/iris/src/ui/plugin_ui/panels/documents/local.rs#L33)
+[documents/local.rs](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/panels/documents/local.rs#L33)
 
 本地笔记保存前会获取文件锁并重新读取文件，比较当前磁盘内容与此前保存的内容，发生冲突时拒绝覆盖。
 
@@ -2348,11 +2348,11 @@ UI 应该能够表达“打开该目录”“进入详情”“返回上一页�
 
 ## 5. PlayerMachine 的媒体生命周期
 
-[PlayerMachine](../../crates/iris-core/src/player/machine.rs#L415)
+[PlayerMachine](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/player/machine.rs#L415)
 
 播放器核心拥有媒体的真实加载状态、来源身份和播放状态。
 
-UI 通过 [PlaybackView](../../crates/iris-app/src/playback/view.rs#L28) 获取必要的信息。
+UI 通过 [PlaybackView](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/playback/view.rs#L28) 获取必要的信息。
 
 这种“内部可修改，外部拥有受限查询能力”的结构，非常适合作为其他领域的参考。
 

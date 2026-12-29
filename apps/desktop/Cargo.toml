@@ -1,0 +1,17 @@
+[package]
+name = "iris"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+devtools = []
+
+[dependencies]
+iris-app = { path = "../../crates/iris-app" }
+tempfile = "3.27"
+
+[lints]
+workspace = true

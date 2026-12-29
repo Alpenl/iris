@@ -56,7 +56,7 @@ let editor = ui::text_area("body", "target-12", "submit");
 | `TextContent::markdown` | 每次提供完整文档。支持标题、段落、强调、列表、引用、行内代码、代码块、链接和图片。原始 HTML 只显示字面内容，不执行标签或脚本 |
 | `TextContent::Blocks` | 通过 `TextBlock` 和 `TextSpan` 指定样式、图片及动作。可使用粗体、斜体、下划线、删除线、等宽、强调色和弱化色。强调和弱化不能同时开启。清单 API `0.1.5` 起，带动作的片段可设 `quiet`，保持正文的颜色、不画下划线，适合整句可点的文字；同一行里另留一处看得出能点的内容 |
 
-[宿主校验器](../crates/iris-plugin-host/src/validation/text.rs)在控制实例返回后、进入界面前解析 Markdown。单份源文最多 16 KiB，展开预算 32 KiB，最多 1,024 个显式行、128 个块、512 个片段、64 处动作和 32 张图片。解析深度上限 16。单次回复连同 JSON 转义和信封不得超过 64 KiB。另按本次回复中全部 Markdown 解析生成的结构化正文累计计量，序列化后合计上限也是 64 KiB。超长内容按完整段落拆成多行集合条目，分批交付。
+[宿主校验器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/text.rs)在控制实例返回后、进入界面前解析 Markdown。单份源文最多 16 KiB，展开预算 32 KiB，最多 1,024 个显式行、128 个块、512 个片段、64 处动作和 32 张图片。解析深度上限 16。单次回复连同 JSON 转义和信封不得超过 64 KiB。另按本次回复中全部 Markdown 解析生成的结构化正文累计计量，序列化后合计上限也是 64 KiB。超长内容按完整段落拆成多行集合条目，分批交付。
 
 已完成初始化的普通展示刷新中，正文格式或展开预算不合格会使整批刷新失效，用户仍可阅读上次通过校验的内容。集合可通过读取错误路径重试。初始化、越权、无效协议、组件回调和含副作用的混合回复仍按宿主原有的错误处理规则执行。
 
@@ -100,4 +100,4 @@ let editor = ui::text_area("body", "target-12", "submit");
 
 主布局使用 `{"kind":"content_panel","id":"content"}`，每份布局最多一处。辅助窗口、组件、列表项模板和装饰区域不能声明它。用户从当前有权展示的来源中选择面板。布局包拿不到提供者文本、草稿、附件或私有动作。已有 `Slot` 和 `ComponentCommand` 的工具权限边界不变。
 
-[开发方案及验收矩阵](plugin-design-review/content-development-plan.md)包含异常场景和双端检查项。使用 [控件预览](UI-CONTROLS.md)、[实包测试](../crates/iris-plugin-host/tests/plugin_v2_examples.rs) 和 [滚动基准](../scripts/bench_content.py) 分别验证原生交互、插件契约和播放表现。调试数据仅记录几何、计数和耗时，避免记录正文、文件路径和凭据。
+[开发方案及验收矩阵](plugin-design-review/content-development-plan.md)包含异常场景和双端检查项。使用 [控件预览](UI-CONTROLS.md)、[实包测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_examples.rs) 和 [滚动基准](../scripts/bench_content.py) 分别验证原生交互、插件契约和播放表现。调试数据仅记录几何、计数和耗时，避免记录正文、文件路径和凭据。

@@ -6,24 +6,15 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
-    inputs:
-      photo_desktop:
-        description: Exercise isolated photo and workbench windows on the hosted desktops (requires working graphics)
-        required: false
-        type: boolean
-        default: false
   schedule:
     - cron: '41 3 * * 1'
 permissions:
   contents: read
 concurrency:
   group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref_name) || format('{0}-{1}', github.event_name, github.sha)) }}
-  # Keep every main push run complete so release gates can wait for a trusted
-  # result. PR runs still cancel when a newer commit supersedes them.
+  # Complete all push runs. Only superseded PR runs may be cancelled.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  IRIS_FUZZ_ITERATIONS: ${{ github.event_name == 'schedule' && '200000' || '2000' }}
-  IRIS_FUZZ_SEED: ${{ github.run_id }}
   PYTHONDONTWRITEBYTECODE: '1'
   CARGO_INCREMENTAL: '0'
 jobs:
@@ -49,6 +40,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          echo 'Iris Next development checks only. Stable release blocked until M5.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'No legacy V2 host, photo, account, Linux desktop or real playback acceptance.' >> "$GITHUB_STEP_SUMMARY"
           echo '### Checks selected for this change' >> "$GITHUB_STEP_SUMMARY"
           python3 -B scripts/ci-changes.py --event "$EVENT_NAME" --github-output "$GITHUB_OUTPUT" |
             sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
@@ -163,15 +156,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/wasm-fixtures
           key: iris-v2-wasm-fixtures-bundle-v1-${{ needs.changes.outputs.wasm_fixtures_hash }}
-      - name: Verify cached Wasm fixture bundle
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -s "$RUNNER_TEMP/wasm-fixtures/contracts/contract-c.wasm"
-          test -s "$RUNNER_TEMP/wasm-fixtures/contracts/iris_v2_contract_guest.wasm"
-          compgen -G "$RUNNER_TEMP/wasm-fixtures/examples/*.irisplugin" >/dev/null
-          echo "Reused content-addressed Wasm fixture bundle from cache."
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && steps.bundle-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -221,35 +205,67 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/run-plugin-v2-ci.py --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"
-      - name: Generate a shared seekable clip for real workbench playback
-        if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
+      - name: Verify fresh or cached Wasm example and contract fixtures
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          # A previous desktop build may already have cached the exact clip.
-          # Never trust a filename alone. Other encoder outputs are regenerated.
-          clip="$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
-          if [[ -f "$clip" ]] && echo "15dd3c9622a0fc8000ab030c9ed079f1cedbec94915d234414ed0576e01bd604  $clip" | sha256sum --check --status; then
-            echo "Reusing verified workbench playback fixture"
-            exit 0
-          fi
-          if ! command -v ffmpeg > /dev/null; then
-            sudo apt-get update -q
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-          ffmpeg -y -v error -nostdin -f lavfi -i color=c=red:duration=100:size=256x144:rate=4 \
-            -an -c:v libx264 -g 4 -crf 28 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
-            "$clip"
+          test -s "$RUNNER_TEMP/wasm-fixtures/contracts/contract-c.wasm"
+          test -s "$RUNNER_TEMP/wasm-fixtures/contracts/iris_v2_contract_guest.wasm"
+          for archive in "$RUNNER_TEMP"/wasm-fixtures/examples/*.irisplugin; do
+            test -s "$archive"
+          done
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: v2-wasm-fixtures
           overwrite: true
-          path: ${{ runner.temp }}/wasm-fixtures
+          path: |
+            ${{ runner.temp }}/wasm-fixtures/contracts/*.wasm
+            ${{ runner.temp }}/wasm-fixtures/examples/*.irisplugin
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+  linux-headless:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install the pinned minimal Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+      - name: Test portable session and player logic without a desktop SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PYTHON'
+          import subprocess
+          from scripts.rust_tests import LIBTEST_FORMAT, passed_tests
+
+          for package, *target in (("iris-core", "--lib"), ("iris-app", "--test", "playback_headless")):
+              result = subprocess.run(
+                  ["cargo", "test", "--locked", "-p", package, *target, "--", *LIBTEST_FORMAT],
+                  stdout=subprocess.PIPE, text=True,
+              )
+              print(result.stdout, end="", flush=True)
+              result.check_returncode()
+              passed_tests(package, result.stdout)
+          PYTHON
+  # Preserve job IDs for dependencies. New display names cannot satisfy the
+  # legacy release gate. M5 must establish its own desktop acceptance matrix.
   macos:
+    name: Next macOS (${{ matrix.runner }})
     needs: [changes, official-plugins, wasm-fixtures]
     timeout-minutes: 30
     strategy:
@@ -261,9 +277,9 @@ jobs:
       - name: Skip build and test for docs-only PR
         if: needs.changes.outputs.docs_only == 'true'
         run: echo "Docs-only pull request; skipping macOS build and test."
-      - name: Skip Intel macOS runtime on pull_request (verified on main and release)
+      - name: Skip Intel macOS runtime on pull_request (verified on pushes)
         if: needs.changes.outputs.docs_only != 'true' && matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request'
-        run: echo "Pull request verified on macos-15 (ARM64) and windows; native macos-15-intel runtime tests run on main push, workflow_dispatch, and schedule."
+        run: echo "PR desktop coverage targets macOS ARM64 and Windows. Intel runs on pushes, merge groups, manual runs and schedules."
       - if: needs.changes.outputs.docs_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -277,11 +293,6 @@ jobs:
         with:
           name: verified-official-plugins
           path: ${{ runner.temp }}/verified-official-plugins
-      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: v2-wasm-fixtures
-          path: ${{ runner.temp }}/v2-wasm-fixtures
       - name: Install Rust toolchain
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         shell: bash
@@ -422,44 +433,25 @@ jobs:
         # Let that runner seed its Cargo cache within the existing 30-minute job.
         timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 25 || 15 }}
         run: cargo test --locked --workspace --future-incompat-report
-      - name: Exercise desktop account and diagnostics against the loopback fixture
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner == 'macos-15'
-        run: cargo test --locked -p iris-app --lib --features devtools desktop_service_roundtrip
-      - name: Check non-empty headless photo groups using the workspace binaries
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
-        run: python3 -B scripts/dev.py test photo --workspace
-      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
-        id: plugin_runtime
-        run: python3 -B scripts/run-plugin-v2-ci.py
+      - name: Verify canonical official plugin archives and build native Wasm when required
+        if: steps.workspace_tests.outcome == 'success'
+        shell: bash
         env:
           IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
-          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
-          IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
-          IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
-          IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
-      - name: Report acceptance coverage for this build
-        if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
-        env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
-          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}/v2-wasm-fixtures
-        run: python3 -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
-      - name: Exercise real photo and workbench windows (manual only)
-        if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
-        timeout-minutes: 10
-        uses: ./.github/actions/photo-desktop
-      - name: Upload verified plugin runtime and ignored test inventory
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: iris-plugin-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            target/v2-ci/jit-smoke.json
-            target/v2-ci/jit-smoke.evidence.json
-            target/v2-ci/ignored-tests.json
-            target/v2-ci/ignored-tests.evidence.json
-            target/v2-ci/acceptance.json
-          if-no-files-found: error
-          retention-days: 7
+          SKIP_NATIVE_WASM: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          set --
+          if [[ "$SKIP_NATIVE_WASM" == '1' ]]; then
+            set -- --no-build
+          fi
+          python3 -B scripts/build-official-plugins.py --verify-embedded "$@"
+      - name: Verify non-empty Next playback tests using the workspace binaries
+        if: steps.workspace_tests.outcome == 'success'
+        run: python3 -B scripts/dev.py test playback --workspace
+      - name: Check Next desktop startup
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo run --locked -p iris -- --check-startup
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
@@ -534,6 +526,7 @@ jobs:
       test_runtime_only: true
       skip: ${{ needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true' }}
   windows:
+    name: Next Windows
     needs: [changes, official-plugins, wasm-fixtures, windows-media]
     runs-on: windows-2025
     timeout-minutes: 35
@@ -554,11 +547,6 @@ jobs:
         with:
           name: verified-official-plugins
           path: ${{ runner.temp }}/verified-official-plugins
-      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: v2-wasm-fixtures
-          path: ${{ runner.temp }}/v2-wasm-fixtures
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
         with:
@@ -642,22 +630,34 @@ jobs:
       - if: needs.changes.outputs.docs_only != 'true'
         run: python -B scripts/check-project.py
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
+        id: workspace_tests
         timeout-minutes: 20
         run: cargo test --locked --workspace --future-incompat-report
-      - name: Check non-empty headless photo groups using the workspace binaries
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
-        run: python -B scripts/dev.py test photo --workspace
-      - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
-        id: plugin_runtime
-        run: python -B scripts/run-plugin-v2-ci.py
+      - name: Verify canonical official plugin archives and build native Wasm when required
+        if: steps.workspace_tests.outcome == 'success'
+        shell: bash
         env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
-          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
-          IRIS_V2_REUSE_WORKSPACE_TESTS: '1'
-          IRIS_PHOTO_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.photo_desktop && '1' || '0' }}
-          IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}/verified-official-plugins
+          SKIP_NATIVE_WASM: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          set --
+          if [[ "$SKIP_NATIVE_WASM" == '1' ]]; then
+            set -- --no-build
+          fi
+          python -B scripts/build-official-plugins.py --verify-embedded "$@"
+      - name: Verify non-empty Next playback tests using the workspace binaries
+        if: steps.workspace_tests.outcome == 'success'
+        run: python -B scripts/dev.py test playback --workspace
+      - name: Check Next desktop startup
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo run --locked -p iris -- --check-startup
+      - name: Build the standalone updater for DLL import checks
+        id: build_updater
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo build --locked -p iris-updater
       - name: Check Windows DLL imports with the release packager
-        if: steps.plugin_runtime.outcome == 'success'
+        if: steps.build_updater.outcome == 'success'
         shell: bash
         run: |
           python -B - <<'PYTHON'
@@ -687,29 +687,6 @@ jobs:
                   raise
               print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host and iris-updater.exe.")
           PYTHON
-      - name: Report acceptance coverage for this build
-        if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
-        env:
-          IRIS_VERIFIED_OFFICIAL_PLUGINS: ${{ runner.temp }}\verified-official-plugins
-          IRIS_V2_PREBUILT_FIXTURES: ${{ runner.temp }}\v2-wasm-fixtures
-        run: python -B scripts/dev.py report --require-plugins --github-summary --format json --output target/v2-ci/acceptance.json
-      - name: Exercise real photo and workbench windows (manual only)
-        if: github.event_name == 'workflow_dispatch' && inputs.photo_desktop
-        timeout-minutes: 10
-        uses: ./.github/actions/photo-desktop
-      - name: Upload verified plugin runtime and ignored test inventory
-        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: iris-plugin-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            target/v2-ci/jit-smoke.json
-            target/v2-ci/jit-smoke.evidence.json
-            target/v2-ci/ignored-tests.json
-            target/v2-ci/ignored-tests.evidence.json
-            target/v2-ci/acceptance.json
-          if-no-files-found: error
-          retention-days: 7
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'

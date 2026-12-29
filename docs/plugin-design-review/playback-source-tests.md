@@ -4,7 +4,7 @@
 
 ## T07 有限来源跨页播放
 
-[控制器用例](../../crates/iris-app/src/plugins/tests/playback_group.rs) 和 [宿主请求表用例](../../crates/iris-plugin-host/src/requests/tests.rs) 覆盖以下场景。
+[控制器用例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/tests/playback_group.rs) 和 [宿主请求表用例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/requests/tests.rs) 覆盖以下场景。
 
 | 场景 | 本次观察到的结果 |
 | --- | --- |
@@ -14,7 +14,7 @@
 | 取消与失败 | 重选、主动取消、单页超时、禁用提供者、目标变化、重复游标、混合修订、末页错误和连续三页无新增可播放项均有测试。失败不会把已收集的前半段写成新列表。 |
 | 来源列表与显式队列 | 显式队列按 URI 去重并核对预期修订。保存文件不含创作者、封面、目录出现键或授权句柄。 |
 
-[实现上限](../../crates/iris-app/src/plugins/catalog_visits/playback_group.rs) 为每窗同时收集一组、每组同时请求一页、单页 30 秒、整组 60 秒、最多 256 页。沿用宿主每视图 10,000 个唯一目录行限制。跨页来源需要同一非空 `revision`。摘要另有 16 MiB 预算，额度不足时整组失败。测试覆盖摘要超限与单页超时，未逐一耗尽 256 页或实等 60 秒。
+[实现上限](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/catalog_visits/playback_group.rs) 为每窗同时收集一组、每组同时请求一页、单页 30 秒、整组 60 秒、最多 256 页。沿用宿主每视图 10,000 个唯一目录行限制。跨页来源需要同一非空 `revision`。摘要另有 16 MiB 预算，额度不足时整组失败。测试覆盖摘要超限与单页超时，未逐一耗尽 256 页或实等 60 秒。
 
 [SDK 分批用例](../../crates/iris-plugin-sdk/src/source.rs) 按完整的单命令回复计算大小，包含请求 ID、JSON 包装和转义后的游标。479 项入队样本覆盖单批 200 项限制、长标题触发按字节切分、下一项插入顺序和单项超限。每批分别回复，多批追加不提供队列原子替换。
 
@@ -26,15 +26,15 @@
 | 多个可见位置 | 同一窗口内，当前媒体、对应来源行和显式队列行在资源修订一致时共用缓存键。重复发起被拒绝，清理目录缩略图不影响播放封面。关闭最后一个可见位置后图片引用失效并释放至少 128 KiB 的图像租约。 |
 | 双窗、换账号和撤权 | 同一安装下的两个宿主窗口使用不同缓存键，不能把另一窗口的请求转投本窗。关闭第二窗不影响第一窗。通过资源修订模拟账号变化，旧完成无效。重新确认同一个私有来源后，旧授权句柄立即失效。卸载并重装同一包也不能复用旧结果。 |
 | 隐私与诊断 | 切换隐私代次不能命中旧图。私有媒体快照不含 URI 和标题。带测试令牌与账号请求头的封面请求不会把这些值、修订或授权字段写入缓存键、通用快照或插件诊断。另有私有 URL 解析测试。 |
-| 图片预算 | [平台解码用例](../../crates/iris/src/platform/mod.rs) 检查不支持的格式、损坏、超大输入、EXIF 方向和像素预约被拒绝。320 × 180 的样图在解码前申请 230,400 字节。压缩输入上限 4 MiB，单边上限 4096，解码上限 64 MiB，输出限制在 160 × 160 内。 |
+| 图片预算 | [平台解码用例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/platform/mod.rs) 检查不支持的格式、损坏、超大输入、EXIF 方向和像素预约被拒绝。320 × 180 的样图在解码前申请 230,400 字节。压缩输入上限 4 MiB，单边上限 4096，解码上限 64 MiB，输出限制在 160 × 160 内。 |
 
-[封面请求与缓存](../../crates/iris-app/src/plugins/thumbnails.rs) 复用 [宿主下载和内存账本](../../crates/iris-plugin-host/src/ui/overlay_rt.rs)。控制器测试以可控回调代替图像解码，单独的平台测试使用实际图像。尚未人工核对主窗和辅助窗的占位图外观、真实换账号界面或 Windows 上的窗口交互。
+[封面请求与缓存](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/thumbnails.rs) 复用 [宿主下载和内存账本](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/overlay_rt.rs)。控制器测试以可控回调代替图像解码，单独的平台测试使用实际图像。尚未人工核对主窗和辅助窗的占位图外观、真实换账号界面或 Windows 上的窗口交互。
 
 ## 离线示例与同步文本
 
 [virtual-audio](../../examples/plugins/virtual-audio/src/lib.rs) 使用现有 3 秒 PCM 测试夹具。第一页为三个独立条目，第二页的复习行指向首项。改变频率或增益后，旧游标失效。单项默认起点依次为从头、续播、从第 1 秒开始。提供原始增益和降低增益两个版本。插件没有网络权限，适合检查无远程封面时的显示。
 
-[实际示例包联调](../../crates/iris-plugin-host/tests/plugin_v2_examples.rs) 安装打包后的 Wasm，经宿主翻页并解析复习行。通过隔离的 `RandomAccess` 读取 48,044 字节 WAV，核对实际返回的 `quiet` 版本和起点。只有匹配请求收到 `StreamStatus` 后的首次 `MediaOpened` 才提交双语同步文本。宿主在 1.6 秒定位到第二段，段首为 1.5 秒，切换媒体后不再读取旧轨道。
+[实际示例包联调](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/plugin_v2_examples.rs) 安装打包后的 Wasm，经宿主翻页并解析复习行。通过隔离的 `RandomAccess` 读取 48,044 字节 WAV，核对实际返回的 `quiet` 版本和起点。只有匹配请求收到 `StreamStatus` 后的首次 `MediaOpened` 才提交双语同步文本。宿主在 1.6 秒定位到第二段，段首为 1.5 秒，切换媒体后不再读取旧轨道。
 
 ### 补充回归
 

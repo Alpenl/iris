@@ -7,7 +7,7 @@
 | 文件 | 触发与实际作用 | 限制和下一步 |
 | --- | --- | --- |
 | [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 做[文档及任务离线检查](GOVERNANCE.md#本地检查)。仅此作业为[新增登记复核](HARNESS.md#签收与重开)取完整历史，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
-| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
+| [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、Linux 无头、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
 | [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包与独立验包测试、媒体锁、依赖来源与许可检查。覆盖桌面清单和构建脚本、工具、契约、SDK、随附包、构建配方及资源目录。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
 | [media-sdk.yml](../.github/workflows/media-sdk.yml) | 被 Checks、媒体发行、应用发行和预热调用。按目标取受锁约束的库、测试运行库或从源码构建。 | 区分跳过、缓存命中和实际构建。平台配方、源码、构建环境和输出摘要一起记录。 |
@@ -19,9 +19,11 @@
 | [release-cache-warm.yml](../.github/workflows/release-cache-warm.yml) | `main` 推送或手动，仅在主线检查缺失的目标缓存并按需预热。 | 不签名、不发布。与正式构建共享分组输入，缓存失效不得影响正确性。 |
 | [cleanup-pr-caches.yml](../.github/workflows/cleanup-pr-caches.yml) | PR 关闭后尝试清理该 PR 合并引用的缓存，需要 Actions 写权限。 | 不检出 PR 代码。只按经校验的 PR 号、引用与缓存 ID 操作。无权限或已删除可能跳过，不能把绿色当作已清空。 |
 
-[桌面探针复合动作](../.github/actions/photo-desktop/action.yml)由工作流调用。手动开启 `photo_desktop` 才覆盖其指定实窗情形。可用的图形会话、读屏和真实外设仍需独立证明。新增、改名或删除工作流时，同步本表、调用方、触发条件、必需检查和验证脚本。
+[原桌面探针](../.github/actions/photo-desktop/action.yml)只供冻结版回放。Next Checks 未提供 `photo_desktop` 输入。可用的图形会话、读屏和真实外设仍需独立证明。新增、改名或删除工作流时，同步本表、调用方、触发条件、必需检查和验证脚本。
 
 ## 本地与 CI 怎样选测
+
+M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输出。`Next macOS (macos-15)`、`Next macOS (macos-15-intel)` 和 `Next Windows` 检查桌面启动及会话。官方包仍按固定环境复建或比对，示例与契约夹具检查非空。旧版宿主忽略用例、照片实窗与账号流程只在冻结检出回放。未覆盖的能力依验收表保留待验。
 
 现有[分类器](../scripts/ci-changes.py)在 PR 合并结果上与第一父提交比较，要求两个父提交可用。重命名同时考虑删除与新增。本地使用 [dev.py](../scripts/dev.py) 检查索引、未暂存和未跟踪改动。带 `--base` 时还比较已提交差异。本地始终运行项目检查。GitHub 上原 Checks 对纯文档可以跳过主要步骤，独立文档作业给出明确结果。
 
@@ -49,6 +51,8 @@
 4. **候选。** 正式文件按平台和摘要单独归档。CI 记录运行 ID、尝试次数、事件、工作流版本、提交、工具链、运行环境、选择理由、输入摘要、命令、退出状态、执行数量、跳过原因、实际结果和脱敏证据。按[性能](PERFORMANCE.md)及[测试规范](TESTING.md)复核，按[验收表](ACCEPTANCE.md)签收。
 
 ## 发布资格与重跑
+
+**当前禁止发行。** M0 的 Next 检查名称和覆盖范围已经改变。旧发行脚本要求的原桌面作业不能由这些结果代替，独立反例验证了全绿的 Next 作业也会被拒绝。M5 补齐桌面环境和所有必需证据后再同步更改门禁和远端必需检查。
 
 [本分支资格脚本](../scripts/release/check-release-gate.py)只采信同仓 `main` 推送的指定 Checks 工作流与提交。整次运行须成功，在对应最新尝试中核对五个现有必需作业各一次且均成功。重写分支、合并队列、PR、手动与定时结果均不能替代。外层另验标签与主线历史。现有名单仍缺 Linux 桌面与完整发行材料，远端策略和三端正式资格保持待验。按[决定 0006](decisions/0006-scope-and-verification.md)，Next 从同一目标清单生成构建、SDK、验包和必需作业矩阵。保留独立最低预期，删除 Linux x86_64、任一 macOS 架构或 Windows x64 必须报错。Linux 原生实窗、输入法、读屏、GPU 回退及 AppImage 另验 Wayland 与 X11，不能用 Ubuntu 工具任务代签。
 

@@ -17,15 +17,15 @@
 
 ## 2. 安全启动、恢复与宿主生命周期
 
-- [启动健康记录](../../crates/iris-core/src/safe_mode.rs)、[单实例](../../crates/iris/src/instance.rs)、[应用恢复测试](../../crates/iris-app/src/model/tests/wave3.rs)覆盖连续两次启动失败、损坏记录保护、禁用及重启。测试只释放自己持有的文件锁或命名互斥量，避免 Windows 并发用例相互解锁。
-- [宿主测试](../../crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)检查只读清点与普通执行路径隔离。安全模式下不启动普通 Hub、执行会话、Wasm 或插件 I/O。归因不足时不能自动停用任意插件。重建视图不得重发播放、字幕发送等一次性操作。
+- [启动健康记录](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/safe_mode.rs)、[单实例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/instance.rs)、[应用恢复测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/tests/wave3.rs)覆盖连续两次启动失败、损坏记录保护、禁用及重启。测试只释放自己持有的文件锁或命名互斥量，避免 Windows 并发用例相互解锁。
+- [宿主测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)检查只读清点与普通执行路径隔离。安全模式下不启动普通 Hub、执行会话、Wasm 或插件 I/O。归因不足时不能自动停用任意插件。重建视图不得重发播放、字幕发送等一次性操作。
 - macOS 临时配置启动 `--safe-mode`，同配置普通进程返回 1，重复安全模式请求返回 0，原窗口仍可查询。退出后用相同配置正常重新打开。另见下表的零执行计数。
 
 **待验收**　两端真实 Shift 启动和连续失败后的系统弹窗，Windows 已有实例、禁用后重启、退出与锁交接。需要记录最终窗口、后台请求和原始损坏文件是否保留。
 
 ## 3. 按需激活与授权
 
-本窗默认关闭自动唤醒。用户可为符合条件的 Wasm 插件选择视频、音频或照片。授权绑定会话、安装身份和包摘要，启用状态、故障、换包与排队后身份变化都要复查。该选择只改变唤醒时机，不增加权限、不冒充用户手势。关闭唤醒不会强制销毁正在服务的实例。见[设置入口](https://github.com/Alpenl/iris/blob/fc17161bf900f61d802df192e87cee15b03d15cb/crates/iris/src/ui/settings/plugins.rs#L1255-L1286)和[宿主派发](../../crates/iris-plugin-host/src/hub/dispatch.rs)。
+本窗默认关闭自动唤醒。用户可为符合条件的 Wasm 插件选择视频、音频或照片。授权绑定会话、安装身份和包摘要，启用状态、故障、换包与排队后身份变化都要复查。该选择只改变唤醒时机，不增加权限、不冒充用户手势。关闭唤醒不会强制销毁正在服务的实例。见[设置入口](https://github.com/Alpenl/iris/blob/fc17161bf900f61d802df192e87cee15b03d15cb/crates/iris/src/ui/settings/plugins.rs#L1255-L1286)和[宿主派发](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs)。
 
 macOS 在 `36183366` 的隔离观测构建中读取生命周期计数。用独立配置安装 50 个有效的空操作 Wasm 包，打开真实 PNG 和菜单。授权调用与设置界面相同的方法，未模拟勾选动作。观测命令只存在于本次临时构建。
 
@@ -37,13 +37,13 @@ macOS 在 `36183366` 的隔离观测构建中读取生命周期计数。用独�
 | 重开后未授权 | 52 | 0 | 0 | 0 |
 | 安全模式 | 0 | 0 | 0 | 0 |
 
-[生命周期套件](../../crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)另测双窗并发启动合并、类型不符、旧摘要与撤权、流和增强依赖、待机、模块缓存与回收。修复了连续被动通知掩盖空闲的问题。派发前复用[同一依赖判断](../../crates/iris-plugin-host/src/hub/worker.rs)，保留任务、授权和待处理工作保护。待机用例本机连续通过 8 次。
+[生命周期套件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/tests/lifecycle_and_safe_mode.rs)另测双窗并发启动合并、类型不符、旧摘要与撤权、流和增强依赖、待机、模块缓存与回收。修复了连续被动通知掩盖空闲的问题。派发前复用[同一依赖判断](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs)，保留任务、授权和待处理工作保护。待机用例本机连续通过 8 次。
 
 **待验收**　真实双窗长时间供流、续签、取消、换包和末窗退出的组合场景。上表为短时计数，不能推断长时间内存上限。
 
 ## 4. 琥珀唱盘与真实播放
 
-[真实播放回归脚本](../../scripts/test-window-interactions.py)使用 100 秒媒体，经 GPUI 输入和真实 mpv 属性核对[绘制与命中](../../crates/iris/src/ui/workbench_view/canvas.rs)、[焦点与键盘](https://github.com/Alpenl/iris/blob/fc17161bf900f61d802df192e87cee15b03d15cb/crates/iris/src/ui/workbench_view/layout.rs)及[工作台状态](../../crates/iris-app/src/plugins/custom_workbench.rs)。
+[真实播放回归脚本](../../scripts/test-window-interactions.py)使用 100 秒媒体，经 GPUI 输入和真实 mpv 属性核对[绘制与命中](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/canvas.rs)、[焦点与键盘](https://github.com/Alpenl/iris/blob/fc17161bf900f61d802df192e87cee15b03d15cb/crates/iris/src/ui/workbench_view/layout.rs)及[工作台状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/custom_workbench.rs)。
 
 - 环内空白点击无跳转。按下 20%，拖到 50% 仅预览，在 75% 松手只提交一次，mpv 实际落点约 75 秒。修复前使用了最后一次移动位置。
 - 右方向键步进 5 秒，Tab 和 Shift+Tab 移出再返回，左方向键退回 5 秒。合计三次提交，无全局快捷键重复触发。另测中心按钮、空格暂停和恢复、上下键步进与弧形缺口。
@@ -53,7 +53,7 @@ macOS 在 `36183366` 的隔离观测构建中读取生命周期计数。用独�
 
 ## 5. 双窗、关联窗与资源归属
 
-macOS 实窗使用两个独立暂停位置。A 在 1000×672 进入琥珀唱盘，临时缩为 680×360。此时创建 B，进入深海影院。修复前 B 继承 A 的临时尺寸。[窗口管理](../../crates/iris/src/ui/window_manager.rs)现在按 A 进入工作台前的正常尺寸决定新窗口大小。
+macOS 实窗使用两个独立暂停位置。A 在 1000×672 进入琥珀唱盘，临时缩为 680×360。此时创建 B，进入深海影院。修复前 B 继承 A 的临时尺寸。[窗口管理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager.rs)现在按 A 进入工作台前的正常尺寸决定新窗口大小。
 
 | 操作 | A | B | 总窗数 |
 |---|---|---|---:|
@@ -68,9 +68,9 @@ macOS 实窗使用两个独立暂停位置。A 在 1000×672 进入琥珀唱盘�
 
 ### 目录、动作与 WebDAV
 
-- [目录状态测试](../../crates/iris-app/src/plugins/catalog_visits.rs)使用 10,000 条确定数据，在宽 1140 与 564 间从 6 列切到 3 列，检查焦点恢复、分页游标不前进、最多两页重查、独立标签页和同名对象来源隔离。双击播放合并请求，重访历史不重放操作。这里测的是模型，未把 10,000 个卡片同时画到屏幕上。
-- [操作菜单与字幕确认](../../crates/iris/src/ui/workbench_view/mod.rs)要求用户明确选择条目动作。确认时复核工作台、访问、包摘要、来源、对象和候选项，任一变化均拒绝旧选择。
-- [官方 WebDAV 集成测试](../../crates/iris-plugin-host/tests/support/official_webdav.rs)用真实 Wasm、回环 HTTP 和合成 XML。正常目录一次 PROPFIND、共 79 页，顺序与条数一致。10,001 项明确返回 `QuotaExceeded`，定位到 `base_path`，之后仍能读取普通目录。XML、节点数及缓存字节各有独立上限，长名称可能更早触发限制。
+- [目录状态测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/catalog_visits.rs)使用 10,000 条确定数据，在宽 1140 与 564 间从 6 列切到 3 列，检查焦点恢复、分页游标不前进、最多两页重查、独立标签页和同名对象来源隔离。双击播放合并请求，重访历史不重放操作。这里测的是模型，未把 10,000 个卡片同时画到屏幕上。
+- [操作菜单与字幕确认](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/mod.rs)要求用户明确选择条目动作。确认时复核工作台、访问、包摘要、来源、对象和候选项，任一变化均拒绝旧选择。
+- [官方 WebDAV 集成测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/tests/support/official_webdav.rs)用真实 Wasm、回环 HTTP 和合成 XML。正常目录一次 PROPFIND、共 79 页，顺序与条数一致。10,001 项明确返回 `QuotaExceeded`，定位到 `base_path`，之后仍能读取普通目录。XML、节点数及缓存字节各有独立上限，长名称可能更早触发限制。
 - [目录解析](../../crates/iris-plugin-webdav/src/protocol.rs)减少逐项 URL 解析和临时分配，保留直接子项、路径分隔符和来源校验。[边界测试](../../crates/iris-plugin-webdav/src/tests.rs)覆盖路径与 URI 的不同写法。原有 2 秒回调预算保持不变。隔离计时下，单次万条回调从约 1,031 ms 降到 529 ms，但 [Intel Mac](https://github.com/Alpenl/iris/actions/runs/49453921906/job/152234462889) 上读完 79 页后仍在超限场景遇到超时。后续仅对含百分号的路径段执行解码，统一去除查询和片段，按路径实际长度分配字符串，按响应数预留有上限的去重空间。仅降低分配开销仍不足以稳定通过 [Intel 回归](https://github.com/Alpenl/iris/actions/runs/49457756488/job/152247357030)。
 
 [浏览](../../crates/iris-plugin-webdav/src/browse.rs)与[连接测试](../../crates/iris-plugin-webdav/src/probe.rs)共用一个增量解析器，单次读取上限 64 KiB。仅插件依赖 xmlparser 来识别完整的一级子元素边界，roxmltree 继续校验命名空间、实体、标签匹配及 DTD 禁令。分块保留根标签和未完成的后缀，跨批累计 16 MiB、131,072 节点和 10,000 项上限，统一去重。最终收到真实结束标签并验证完整响应后才排序和交付。测试覆盖逐字节切分 UTF-8、注释、CDATA、同名元素、损坏后缀和跨批超限。极大单个元素仍可能触及单回调限制。
@@ -91,7 +91,7 @@ M4 上交替运行普通和万条回环用例各三次。用 `/usr/bin/time -l` 
 
 宿主列出提供方和目的地。只有唯一可用路线时才预选，用户明确选择目标语言并确认。发送前复核工作台、播放会话、轨道版本和已确认内容。宿主代理模式下不向来宾新增目的地传参，实际请求与授权不符即拒绝，不能将请求转发给另一地址。多目的地插件需要自己构造匹配的请求。
 
-[字幕回环测试](../../crates/iris-plugin-host/src/tests/subtitle_transfer_e2e.rs)使用合成字幕，授权 A 只收到一次，B 为零，错误代际未发出请求，重复使用授权未产生第二次发送。普通跳转后仍能挂载一次，撤权、换轨、关闭工作台、更换媒体、摘要变化和重放均拒绝挂载。本轮没有把真实字幕发到外部服务。
+[字幕回环测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/tests/subtitle_transfer_e2e.rs)使用合成字幕，授权 A 只收到一次，B 为零，错误代际未发出请求，重复使用授权未产生第二次发送。普通跳转后仍能挂载一次，撤权、换轨、关闭工作台、更换媒体、摘要变化和重放均拒绝挂载。本轮没有把真实字幕发到外部服务。
 
 ## 7. 工具、归档和发布边界
 

@@ -1,0 +1,106 @@
+{
+  "schema": 1,
+  "upstream": {
+    "main": "a0453e7320117f7a67bff1612b89a83cf6a1cd97",
+    "observed_at": "2026-12-29T10:35:10Z"
+  },
+  "observed_at": "2026-12-29T10:32:24Z",
+  "registry_commit": "3549f817a383f5f18b5a2a737e9f3ce02cc7cec2",
+  "registry_sha256": "0af65bd97067930796c414a0f9adf6662ab257c895207908b245b2ebe9090a07",
+  "player": {
+    "tag": "v0.0.67",
+    "tag_object": "2b494480a095339415f3546ec7910b6ea41ae2eb",
+    "commit": "a0453e7320117f7a67bff1612b89a83cf6a1cd97",
+    "published_at": "2026-12-28T12:58:22Z",
+    "manifest_sha256": "8b6075a2af0f9fda4bcea2ba8e43485dfe12ed0dde7f079da740c9e6af29ee0c",
+    "signature_sha256": "d055508a0ca1386d18a6cdd715a59f92b55c15c4711e246e0b20ce3188f1eb26",
+    "downloads": {
+      "Iris-0.0.67-macos-arm64.dmg": {
+        "size": 45112936,
+        "sha256": "cb1dbed7e5f0f8609b4836881a1439ac4363f056ae6e485270769ce2fc9da98a"
+      },
+      "Iris-0.0.67-macos-arm64.zip": {
+        "size": 41947338,
+        "sha256": "3018c5a4389dd8ed05e5bfee578b600c55feb6465083a88f7215e2585847c030"
+      },
+      "Iris-0.0.67-macos-x86_64.dmg": {
+        "size": 50163682,
+        "sha256": "4a04e5dd549c01f58c1e9c581bd928ff89054b9cd5986731869e463a79682329"
+      },
+      "Iris-0.0.67-macos-x86_64.zip": {
+        "size": 46043306,
+        "sha256": "7488eb9d8752de4e159e9f50914211928cf78be54086a9657699028da349862f"
+      },
+      "Iris-0.0.67-windows-x86_64-setup.exe": {
+        "size": 34283995,
+        "sha256": "bffc27be9653e65ead625adece172b3c5523dc36ad9288a6543c373a5d65eefe"
+      },
+      "Iris-0.0.67-windows-x86_64.zip": {
+        "size": 50609042,
+        "sha256": "94049e8af50605244fcc10ffc99070a2ab4bfb42104227b43c1fcd7ba79e37b6"
+      },
+      "Iris-0.0.66-to-0.0.67-macos-arm64.delta.zip": {
+        "size": 6305701,
+        "sha256": "7ab730f254cb35f26f67fef11cbe133eb63796df3d256ab13e8e8eea14b75636"
+      },
+      "Iris-0.0.66-to-0.0.67-macos-x86_64.delta.zip": {
+        "size": 6298239,
+        "sha256": "65425d25b79075f4ccfd2ab1cadd2d4bef7b7f8b919f08eee75a7b26984dc601"
+      },
+      "Iris-0.0.66-to-0.0.67-windows-x86_64.delta.zip": {
+        "size": 6529925,
+        "sha256": "06800f653c784024bf7d709f98065fec24b68a53b0cd989bfc1420bd7d5c809b"
+      }
+    }
+  },
+  "community": {
+    "community.bilibili": {
+      "tag": "v0.0.5",
+      "commit": "ace258f49edff7f683dafa6eee7ff304dfac999f",
+      "published_at": "2026-12-27T14:05:29Z",
+      "size": 3164000,
+      "sha256": "54c5f9777f3cfbf7f72a47c8a735dc6e32e1f78b63e1494939d3061e7d7f732a",
+      "sums_sha256": "0fc12f393be9d268a750d7cbe771f60f227f5be30375ccdc54c6feb7df4f28c1"
+    },
+    "hongguo.drama": {
+      "tag": "v0.0.5",
+      "commit": "1cdde1f0d8263710d362420b93b4e5158b551edd",
+      "published_at": "2026-12-27T14:05:26Z",
+      "size": 1791815,
+      "sha256": "99bbe5011d787624247967cd8e03fb177dc9557909d6c9b59d5cde75f8960059",
+      "sums_sha256": "c5c565980e8d17e466c702a0f5c43252aa6a2f516bf97035ffeb29f5b1983151"
+    },
+    "community.youtube": {
+      "tag": "v0.0.8",
+      "commit": "57fde3572eb7b01bd99bab8a831968ac0b6ecbae",
+      "published_at": "2026-12-17T03:24:08Z",
+      "size": 1777955,
+      "sha256": "4a1af8e11a7e2a351b843165a3d1fe10dc988b739e5c9a847ea77e57e4774c0c",
+      "sums_sha256": "2e669b78f79f8f1cf14634808aeb8b4d22ad57182c6f4afdac5d7796e75bcef6"
+    },
+    "community.baidupan": {
+      "tag": "v0.0.7",
+      "commit": "b3694de83c380b1028ee7f60628c9bf8bc0a5f08",
+      "published_at": "2026-12-17T03:22:08Z",
+      "size": 1695071,
+      "sha256": "b6b4e947ea47454dd0718ceac104de9027ea2cb4d0deb9acdfa8c8dc60bd5089",
+      "sums_sha256": "9b226f8040c762719a1e79195fdc5a07e4337753df9e635d249d216da868599e"
+    },
+    "community.slate": {
+      "tag": "v0.1.4",
+      "commit": "77b95807d64feb5bdca9a295ea8436f1b1e5fd10",
+      "published_at": "2026-12-17T03:20:53Z",
+      "size": 1130,
+      "sha256": "1c57840412ad8b7ec92d27c0442576a47867352b3f69941c27d2f83e46a1128d",
+      "sums_sha256": "3aa617a72a7181dbb5ba34eb11c560071ae9c511a7236cf5c6fda52cab066b77"
+    },
+    "community.aurora-glass": {
+      "tag": "v0.1.0",
+      "commit": "9d3b583f0f97e49a420f7d6652aa5f9333509713",
+      "published_at": "2026-12-22T14:09:23Z",
+      "size": 19820,
+      "sha256": "78dd829dd3b1a74208db291c246154ff7323e5c1819767cf343ef5d01dc74750",
+      "sums_sha256": "f3a350fd7e4c106c6a6920a2c8cd0b6643f54915546ab1f1c7eed0b5593ded53"
+    }
+  }
+}

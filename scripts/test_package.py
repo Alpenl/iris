@@ -731,7 +731,7 @@ class WindowsSigningTests(unittest.TestCase):
                         direct,
                         [expected.resolve(), *options.split(), script, "-SignTool", sdk_signtool.resolve(), "-File", executable],
                     )
-                    self.assertIn("/DAppIcon=" + str(package.ROOT / "crates/iris/app.ico"), installer)
+                    self.assertIn("/DAppIcon=" + str(package.ROOT / "apps/desktop/app.ico"), installer)
                     signtool = next(arg for arg in installer if str(arg).startswith("/Siris="))
                     quoted = re.sub(r"\$(\$|q|f)", lambda m: {"$": "$", "q": '"', "f": f'"{executable}"'}[m[1]],
                                     signtool.removeprefix("/Siris="))
@@ -1690,7 +1690,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
     def test_metadata_licenses_match_crate_names_across_version_bumps(self):
         resolved = package.resolve_metadata_licenses()
         self.assertTrue(resolved)
-        self.assertIn("wasmtime-internal-core", {entry.split("@", 1)[0] for entry in resolved})
+        self.assertIn("r-efi", {entry.split("@", 1)[0] for entry in resolved})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             lock = root / "Cargo.lock"
@@ -1916,7 +1916,9 @@ class PluginV2CiTests(unittest.TestCase):
             )
 
     def test_parse_workspace_test_executables_extracts_all_host_v2_bins(self):
-        host_manifest = str(run_plugin_v2_ci.ROOT / "crates/iris-plugin-host/Cargo.toml")
+        host_manifest = Path(self.enterContext(tempfile.TemporaryDirectory())) / "Cargo.toml"
+        host_manifest.write_text('[package]\nname="iris-plugin-host"\n', encoding="utf-8")
+        host_manifest = str(host_manifest)
         other_manifest = str(run_plugin_v2_ci.ROOT / "examples/plugins/watch-stats/Cargo.toml")
         lines = [
             "non-json cargo notice",
@@ -2060,7 +2062,7 @@ class CheckProjectHelperTests(unittest.TestCase):
 
     def test_ui_submodule_cycle_ratchet_enforces_one_way_shrink_and_tracks_nested_paths(self):
         with tempfile.TemporaryDirectory() as directory:
-            ui_dir = Path(directory) / "crates/iris/src/ui"
+            ui_dir = Path(directory) / "apps/desktop/src/ui"
             (ui_dir / "kit/sub").mkdir(parents=True)
             (ui_dir / "mod.rs").write_text(
                 "mod alpha;\nmod beta;\nmod kit;\n#[cfg(test)]\nmod contract_tests;\n",
@@ -2109,8 +2111,8 @@ class CheckProjectHelperTests(unittest.TestCase):
             self.assertIn("Resolved UI cycle edges", str(ctx_resolved.exception))
             self.assertIn("KNOWN_UI_CYCLE_EDGES", str(ctx_resolved.exception))
 
-        # Live workspace `crates/iris/src/ui/` must match KNOWN_UI_CYCLE_EDGES exactly.
-        check_project.check_ui_submodule_cycles(RELEASE_DIR.parents[1] / "crates/iris/src/ui")
+        # Live workspace `apps/desktop/src/ui/` must match KNOWN_UI_CYCLE_EDGES exactly.
+        check_project.check_ui_submodule_cycles(RELEASE_DIR.parents[1] / "apps/desktop/src/ui")
 
     def test_bidi_parity_guard_checks_exact_codepoints_and_rejects_duplicates(self):
         canonical_base = (
@@ -2236,12 +2238,12 @@ class CheckProjectHelperTests(unittest.TestCase):
         self.assertIsNotNone(proc.stderr)
         self.assertIn("\ufffd", proc.stderr)
 
-    def test_clippy_and_docs_sync_gates_enforce_exact_exemptions_and_crate_lists(self):
-        # 1. Disallowed lint suppression scan (R-08 temporary `player_scoped_plugin` exemption removed in R-09).
-        check_project.check_disallowed_lint_suppressions(
-            Path("crates/iris/src/video/mod.rs"),
-            "#![allow(clippy::disallowed_types, clippy::disallowed_methods)]\n",
-        )
+    def test_clippy_denies_old_exemptions_and_missing_side_effect_rules(self):
+        with self.assertRaisesRegex(AssertionError, "disallowed_"):
+            check_project.check_disallowed_lint_suppressions(
+                Path("crates/iris/src/video/mod.rs"),
+                "#![allow(clippy::disallowed_types, clippy::disallowed_methods)]\n",
+            )
         valid_player_mod = (
             "impl Session {\n"
             "    #[allow(clippy::disallowed_methods)]\n"
@@ -2250,7 +2252,8 @@ class CheckProjectHelperTests(unittest.TestCase):
             "    pub fn video_recovery(&self) {}\n"
             "}\n"
         )
-        check_project.check_disallowed_lint_suppressions(Path("crates/iris-core/src/player/mod.rs"), valid_player_mod)
+        with self.assertRaisesRegex(AssertionError, "disallowed_"):
+            check_project.check_disallowed_lint_suppressions(Path("crates/iris-core/src/player/mod.rs"), valid_player_mod)
         for bad_rel, bad_src in (
             (
                 Path("crates/iris-core/src/player/mod.rs"),
@@ -2285,64 +2288,41 @@ class CheckProjectHelperTests(unittest.TestCase):
                 "#[allow(clippy::disallowed_types)]\nstruct S;\n",
             ),
             (
-                Path("crates/iris/src/ui/mod.rs"),
+                Path("apps/desktop/src/ui/mod.rs"),
                 "#[allow(clippy::style)]\nfn sneaky() {}\n",
             ),
             (
-                Path("crates/iris/src/ui/mod.rs"),
+                Path("apps/desktop/src/ui/mod.rs"),
                 "#![expect(\n    clippy::pedantic,\n    clippy::all,\n)]\n",
             ),
         ):
             with self.subTest(rel=bad_rel), self.assertRaisesRegex(AssertionError, "disallowed_"):
                 check_project.check_disallowed_lint_suppressions(bad_rel, bad_src)
         check_project.check_disallowed_lint_suppressions(
-            Path("crates/iris/src/ui/mod.rs"),
+            Path("apps/desktop/src/ui/mod.rs"),
             "// #[allow(clippy::style)]\nconst S: &str = \"#[allow(clippy::all)]\";\n#[allow(clippy::too_many_arguments)]\nfn ok() {}\n",
         )
 
-        # 2. `clippy.toml` verification across `iris`, `iris-app`, `iris-core`, and `iris-plugin-host`.
         with tempfile.TemporaryDirectory() as directory:
-            fake_root = Path(directory)
-            for rel_dir in ("crates/iris", "crates/iris-app", "crates/iris-core", "crates/iris-plugin-host"):
-                (fake_root / rel_dir).mkdir(parents=True)
-            (fake_root / "Cargo.toml").write_text(
-                '[workspace.lints.clippy]\ndisallowed_methods = "deny"\ndisallowed_types = "deny"\n',
-                encoding="utf-8",
-            )
-            for rel_toml in (
-                "crates/iris/clippy.toml",
-                "crates/iris-app/clippy.toml",
-                "crates/iris-core/clippy.toml",
-                "crates/iris-plugin-host/clippy.toml",
-            ):
-                shutil.copy2(check_project.ROOT / rel_toml, fake_root / rel_toml)
-            check_project.check_clippy_disallowed_configs(fake_root)
-
-            (fake_root / "crates/iris-app/clippy.toml").write_text(
-                'disallowed-types = [{ path = "iris_mpv::Mpv" }]\ndisallowed-methods = []\n',
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(AssertionError, "iris-app/clippy.toml"):
-                check_project.check_clippy_disallowed_configs(fake_root)
-            shutil.copy2(check_project.ROOT / "crates/iris-app/clippy.toml", fake_root / "crates/iris-app/clippy.toml")
-
-            for bad_host_toml in (
-                'disallowed-types = []\ndisallowed-methods = [{ path = "iris_core::player::Session::render_handle" }]\n',
-                'disallowed-types = [{ path = "iris_core::player::Session" }]\ndisallowed-methods = []\n',
-            ):
-                (fake_root / "crates/iris-plugin-host/clippy.toml").write_text(bad_host_toml, encoding="utf-8")
-                with self.assertRaisesRegex(AssertionError, "iris-plugin-host/clippy.toml"):
-                    check_project.check_clippy_disallowed_configs(fake_root)
-
-            shutil.copy2(check_project.ROOT / "crates/iris-plugin-host/clippy.toml",
-                         fake_root / "crates/iris-plugin-host/clippy.toml")
-            ui = fake_root / "crates/iris/clippy.toml"
-            original = ui.read_text(encoding="utf-8")
-            for method in ("Settings::save_to", "Store::save", "AnnotationTarget::transact",
-                           "Mpv::get_property_f64", "Session::audio_devices", "VideoAttachSlot::session"):
-                with self.subTest(method=method), self.assertRaisesRegex(AssertionError, method):
-                    ui.write_text(original.replace(f'::{method}"', '::removed"'), encoding="utf-8")
-                    check_project.check_clippy_disallowed_configs(fake_root)
+            root = Path(directory)
+            shutil.copy2(check_project.ROOT / "Cargo.toml", root)
+            cases = {
+                "apps/desktop": ("std::thread::sleep", "std::sync::mpsc::Receiver::recv", "std::env::set_var"),
+                "crates/iris-app": ("std::net::TcpStream", "std::fs::read", "std::process::Command"),
+                "crates/iris-core": ("std::fs::File", "std::process::exit"),
+            }
+            for rel in cases:
+                (root / rel).mkdir(parents=True)
+                shutil.copy2(check_project.ROOT / rel / "clippy.toml", root / rel)
+            check_project.check_clippy_disallowed_configs(root)
+            for rel, names in cases.items():
+                path = root / rel / "clippy.toml"
+                original = path.read_text(encoding="utf-8")
+                for name in names:
+                    with self.subTest(name=name), self.assertRaisesRegex(AssertionError, name):
+                        path.write_text(original.replace(name, "removed"), encoding="utf-8")
+                        check_project.check_clippy_disallowed_configs(root)
+                path.write_text(original, encoding="utf-8")
 
     def test_default_features_cannot_reach_devtools_through_alias_or_normal_dependency(self):
         pkgs = {
@@ -2389,8 +2369,8 @@ class CheckProjectHelperTests(unittest.TestCase):
         for rel, item in (
             ("crates/iris/src/main.rs", 'let c = std::env::var_os(r#"IRIS_CONTROL"#);'),
             ("crates/iris/src/debug.rs", "pub(crate) fn control_channel() {}"),
-            ("crates/iris/src/ui/mod.rs", "mod debug_cmd;"),
-            ("crates/iris/src/ui/window_manager.rs", "if let Some(pipe) = debug::control_channel() {}"),
+            ("apps/desktop/src/ui/mod.rs", "mod debug_cmd;"),
+            ("apps/desktop/src/ui/window_manager.rs", "if let Some(pipe) = debug::control_channel() {}"),
             ("crates/iris-core/src/player/mod.rs", "pub fn debug_property() {}"),
         ):
             with self.subTest(rel=rel):
@@ -2475,7 +2455,7 @@ class CheckProjectHelperTests(unittest.TestCase):
 
     def test_standalone_tests_rs_classified_as_test_file(self):
         self.assertTrue(check_project.is_standalone_test_file(Path("examples/plugins/baidupan/src/tests.rs"), Path("examples/plugins/baidupan/src/tests.rs")))
-        self.assertTrue(check_project.is_standalone_test_file(Path("crates/iris/src/ui/contract_tests.rs"), Path("crates/iris/src/ui/contract_tests.rs")))
+        self.assertTrue(check_project.is_standalone_test_file(Path("apps/desktop/src/ui/contract_tests.rs"), Path("apps/desktop/src/ui/contract_tests.rs")))
         self.assertTrue(check_project.is_standalone_test_file(Path("crates/iris-plugin-host/src/test_support.rs"), Path("crates/iris-plugin-host/src/test_support.rs")))
         self.assertFalse(check_project.is_standalone_test_file(Path("crates/iris/src/debug.rs"), Path("crates/iris/src/debug.rs")))
 
@@ -2521,7 +2501,7 @@ class CheckProjectHelperTests(unittest.TestCase):
             "iris-app v0.0.2 (/src/iris-app)\n"
             "├── iris-core v0.0.2\n"
             "│   └── safe v1.0.0\n"
-            "└── iris-plugin-host v0.0.2\n"
+            "└── fixture-helper v0.0.2\n"
             "    ├── safe v1.0.0 (*)\n"
             "    └── gpui-tools v1.0.0\n"
         )
@@ -2529,7 +2509,7 @@ class CheckProjectHelperTests(unittest.TestCase):
         for forbidden_crate in ("gpui", "gpui_platform_macos", "gpui_platform_windows", "gpui-macros"):
             with self.subTest(crate=forbidden_crate), self.assertRaises(AssertionError) as ctx:
                 check_project.check_no_transitive_gpui(tree + f"        └── {forbidden_crate} v0.3.0 (*)\n")
-            self.assertIn(f"iris-app -> iris-plugin-host -> gpui-tools -> {forbidden_crate}", str(ctx.exception))
+            self.assertIn(f"iris-app -> fixture-helper -> gpui-tools -> {forbidden_crate}", str(ctx.exception))
             self.assertNotIn("safe", str(ctx.exception))
             self.assertNotIn("iris-core", str(ctx.exception))
         with self.assertRaisesRegex(AssertionError, "iris-app -> gpui"):
@@ -2682,12 +2662,12 @@ class GuestPolicyDriftTests(unittest.TestCase):
         return (RELEASE_DIR.parents[1] / rel).read_text(encoding="utf-8")
 
     def test_webdav_media_tables_match_core_and_drift_is_rejected(self):
-        core = self.read("crates/iris-core/src/library.rs")
+        core = json.loads(self.read("scripts/fixtures/iris-next-resources.json"))["extensions"]
         webdav = self.read("crates/iris-plugin-webdav/src/media.rs")
         check_project.check_webdav_media_extensions(core, webdav)
         with self.assertRaisesRegex(AssertionError, "Kind::Video"):
             check_project.check_webdav_media_extensions(core, webdav.replace('| "mpeg"', ""))
-        for ext in check_project._rust_str_list(core, "LOCAL_PREVIEW_EXT"):
+        for ext in core["LOCAL_PREVIEW_EXT"]:
             with self.subTest(ext=ext), self.assertRaisesRegex(AssertionError, "Kind::Photo"):
                 check_project.check_webdav_media_extensions(core, webdav.replace('"bmp"', f'"bmp" | "{ext}"'))
         with self.assertRaisesRegex(AssertionError, "Kind::Audio"):
@@ -2710,33 +2690,30 @@ class GuestPolicyDriftTests(unittest.TestCase):
             )
 
     def test_file_association_extensions_stay_synced_with_core_and_drift_is_rejected(self):
-        core = self.read("crates/iris-core/src/library.rs")
+        core = json.loads(self.read("scripts/fixtures/iris-next-resources.json"))["extensions"]
         iss = self.read("scripts/release/windows-installer.iss")
         pkg = self.read("scripts/release/package.py")
-        assoc = self.read("crates/iris/src/platform/file_associations.rs")
-        check_project.check_file_association_extensions(core, iss, pkg, assoc)
+        check_project.check_file_association_extensions(core, iss, pkg)
 
         expected = (
-            check_project._rust_str_list(core, "VIDEO_EXT")
-            + check_project._rust_str_list(core, "PHOTO_EXT")
-            + check_project._rust_str_list(core, "LOCAL_PREVIEW_EXT")
-            + check_project._rust_str_list(core, "AUDIO_EXT")
+            core["VIDEO_EXT"]
+            + core["PHOTO_EXT"]
+            + core["LOCAL_PREVIEW_EXT"]
+            + core["AUDIO_EXT"]
         )
         self.assertEqual(list(check_windows_installer.EXTENSIONS), expected)
         self.assertEqual(len(check_windows_installer.OPEN_WITH), len(expected))
 
         with self.assertRaisesRegex(AssertionError, "windows-installer.iss extensions"):
-            check_project.check_file_association_extensions(core, iss.replace(" wma ", " "), pkg, assoc)
+            check_project.check_file_association_extensions(core, iss.replace(" wma ", " "), pkg)
         with self.assertRaisesRegex(AssertionError, "windows-installer.iss extensions"):
-            check_project.check_file_association_extensions(core, iss.replace(" wma ", " wma mka "), pkg, assoc)
+            check_project.check_file_association_extensions(core, iss.replace(" wma ", " wma mka "), pkg)
         with self.assertRaisesRegex(AssertionError, "trailing space"):
-            check_project.check_file_association_extensions(core, iss.replace(' wma "', ' wma"'), pkg, assoc)
+            check_project.check_file_association_extensions(core, iss.replace(' wma "', ' wma"'), pkg)
         with self.assertRaisesRegex(AssertionError, "package.py MEDIA_EXTENSIONS"):
-            check_project.check_file_association_extensions(core, iss, pkg.replace('"wma",', ""), assoc)
-        with self.assertRaisesRegex(AssertionError, "media_extensions"):
-            check_project.check_file_association_extensions(
-                core, iss, pkg, assoc.replace("media_extensions()", "hardcoded_exts()")
-            )
+            check_project.check_file_association_extensions(core, iss, pkg.replace('"wma",', ""))
+        with self.assertRaisesRegex(AssertionError, "windows-installer.iss extensions"):
+            check_project.check_file_association_extensions(dict(core, AUDIO_EXT=[]), iss, pkg)
 
     def test_macos_stage_payload_declares_utis_and_all_media_extensions(self):
         import plistlib
@@ -2785,7 +2762,7 @@ class GuestPolicyDriftTests(unittest.TestCase):
         inputs = package.application_inputs()
         self.assertIn("Resources/AppIcon.svg", inputs)
         self.assertIn("Resources/AppIcon.icns", inputs)
-        self.assertIn("crates/iris/app.ico", inputs)
+        self.assertIn("apps/desktop/app.ico", inputs)
 
         svg_text = (package.ROOT / "Resources/AppIcon.svg").read_text(encoding="utf-8").strip()
         self.assertTrue(svg_text.startswith("<svg ") and svg_text.endswith("</svg>"))
@@ -2857,9 +2834,9 @@ class GuestPolicyDriftTests(unittest.TestCase):
                 self.assertIn("icon_16x16.png", extracted)
                 self.assertIn("icon_512x512@2x.png", extracted)
 
-        # Verify Windows crates/iris/app.ico hybrid binary structure:
+        # Verify Windows apps/desktop/app.ico hybrid binary structure:
         # 16..128 as standard 32-bit BGRA BMP/DIB (with 1-bit AND mask) and 256 as 32-bit RGBA PNG.
-        ico_raw = (package.ROOT / "crates/iris/app.ico").read_bytes()
+        ico_raw = (package.ROOT / "apps/desktop/app.ico").read_bytes()
         reserved, ico_type, count = struct.unpack_from("<HHH", ico_raw, 0)
         self.assertEqual((reserved, ico_type), (0, 1))
         ico_sizes = []
@@ -5103,6 +5080,33 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             for digest in lines.values():
                 self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
+    def test_next_desktop_checks_cannot_satisfy_the_legacy_release_gate(self):
+        check = (RELEASE_DIR.parents[1] / ".github/workflows/check.yml").read_text(encoding="utf-8")
+        spec = spec_from_file_location("release_gate", RELEASE_DIR / "check-release-gate.py")
+        gate = module_from_spec(spec)
+        spec.loader.exec_module(gate)
+
+        # Simulate the successful push jobs using GitHub display names. M5
+        # must establish new evidence before lifting the release block.
+        names = []
+        for job, body in re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", check.split("jobs:\n", 1)[1]):
+            display = re.search(r"(?m)^    name: (.+)$", body)
+            name = display[1] if display else job
+            if job == "macos":
+                for runner in ("macos-15", "macos-15-intel"):
+                    names.append(name.replace("${{ matrix.runner }}", runner) if display else f"{job} ({runner})")
+            elif job == "windows-media":
+                names.append(f"{name} / build")
+            else:
+                names.append(name)
+        jobs = [dict(name=name, run_attempt=1, status="completed", conclusion="success") for name in names]
+        passed, reason = gate.jobs_verdict(dict(jobs=jobs, total_count=len(jobs)), 1)
+        self.assertFalse(passed)
+        for missing in ("macos (macos-15)", "macos (macos-15-intel)", "windows"):
+            self.assertIn(f"{missing}: expected exactly once, got 0", reason)
+        for current in ("Next macOS (macos-15)", "Next macOS (macos-15-intel)", "Next Windows"):
+            self.assertEqual(names.count(current), 1, current)
+
     def test_release_build_workflow_speedup_and_security_policies(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
@@ -5307,6 +5311,31 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
 
         # check.yml retains macos-15-intel (fast PR skip on ubuntu-24.04; slim native Intel runtime on main/release),
         # caches relocated LGPL prebuilt libmpv with Homebrew fallback, computes external-deps hashes, and hardens cargo-deny install.
+        # M0 covers portable sessions and the new desktop startup. The legacy
+        # V2 fixtures still build, but no host / photo / account verdict survives.
+        self.assertIn("M5", check_wf)
+        v2 = re.findall(r"python3? -B scripts/run-plugin-v2-ci\.py(.*)", check_wf)
+        self.assertEqual(v2, [' --build-fixtures-only "$RUNNER_TEMP/wasm-fixtures"'])
+        for old in ("photo_desktop", "photo-desktop", "test photo --workspace", "desktop_service_roundtrip",
+                    "IRIS_V2_", "report --require-plugins", "iris-plugin-v2-", "steps.plugin_runtime"):
+            self.assertNotIn(old, check_wf)
+        linux = job_block(check_wf, "linux-headless")
+        for required in ("runs-on: ubuntu-24.04", "rustup toolchain install", "rust-toolchain.toml",
+                         '"cargo", "test", "--locked"', '"iris-core", "--lib"', '"iris-app", "--test", "playback_headless"',
+                         "passed_tests(package, result.stdout)"):
+            self.assertIn(required, linux)
+        for forbidden in ("--workspace", "mpv", "media-sdk", "apps/desktop", "apt-get", "continue-on-error"):
+            self.assertNotIn(forbidden, linux)
+        for desktop in ("macos", "windows"):
+            job = job_block(check_wf, desktop)
+            for required in ("cargo test --locked --workspace --future-incompat-report",
+                             "scripts/dev.py test playback --workspace", "cargo run --locked -p iris -- --check-startup",
+                             "IRIS_VERIFIED_OFFICIAL_PLUGINS:", "scripts/build-official-plugins.py --verify-embedded",
+                             "cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings"):
+                self.assertIn(required, job)
+            self.assertNotIn("continue-on-error", job)
+        windows = job_block(check_wf, "windows")
+        self.assertLess(windows.index("cargo build --locked -p iris-updater"), windows.index("windows_dependencies("))
         self.assertIn("macos-15-intel", check_wf)
         mac_job = job_block(check_wf, "macos")
         self.assertIn(
@@ -5318,7 +5347,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             mac_job,
         )
         self.assertIn(
-            "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}",
+            "SKIP_NATIVE_WASM: ${{ (matrix.runner == 'macos-15-intel' || needs.changes.outputs.official_plugins_changed != 'true') && '1' || '0' }}",
             mac_job,
         )
         # A timed-out Intel build must still save its Cargo cache, but never under the complete key.
@@ -5350,9 +5379,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("skip: ${{ needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.scripts_only == 'true' }}", win_media_job)
         win_job = job_block(check_wf, "windows")
         self.assertNotIn("--component rustfmt", win_job)
-        self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}", win_job)
-        # PR checks may be superseded, while each main push must finish so a
-        # release can consume a complete trusted Checks run.
+        self.assertIn("SKIP_NATIVE_WASM: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}", win_job)
+        # Complete every push run and cancel only superseded PR checks.
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", check_wf)
         self.assertNotIn("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}", check_wf)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", policy_wf)

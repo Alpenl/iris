@@ -4,6 +4,7 @@ import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
 import difflib
+import hashlib
 from importlib import import_module
 import json
 import os
@@ -32,6 +33,9 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_iris_governance.py",
     "scripts/test_iris_evidence.py",
     "scripts/test_user_docs.py",
+    "scripts/test_next_workspace.py",
+    "scripts/test_legacy_snapshot.py",
+    "scripts/test_component_probe.py",
 }
 
 
@@ -53,7 +57,6 @@ KNOWN_FUTURE_INCOMPATIBILITIES = {
 }
 FUTURE_INCOMPAT_WARNING_RE = re.compile(r"(?m)^> warning(?:\[([^]]+)\])?: ([^\r\n]+)")
 
-# One-way ratchet for top-level module dependency cycles in all crates under `crates/*/src`.
 KNOWN_MODULE_CYCLE_EDGES: dict[str, frozenset[tuple[str, str]]] = {
     "iris-core": frozenset(),
     "iris-app": frozenset(),
@@ -61,51 +64,14 @@ KNOWN_MODULE_CYCLE_EDGES: dict[str, frozenset[tuple[str, str]]] = {
 }
 
 # Frozen 0.0.67 config builds the form and modal reads config.secret_key.
-# Keep this exact legacy path under a shrinking cap until the source is replaced.
+# Never carry this exception over to a new path.
 FROZEN_WEBDAV_CYCLE_EDGES = frozenset({("config", "modal"), ("modal", "config")})
 
-# One-way ratchet for top-level submodule dependency cycles inside `crates/iris/src/ui/`.
-# New cycle edges fail immediately; resolved edges fail with a prompt to shrink this baseline.
-KNOWN_UI_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ("chrome", "controls"),
-    ("chrome", "info"),
-    ("context_menu", "controls"),
-    ("context_menu", "nav"),
-    ("context_menu", "window_manager"),
-    ("controls", "chrome"),
-    ("controls", "plugin_runtime"),
-    ("controls", "plugin_ui"),
-    ("info", "chrome"),
-    ("info", "plugin_runtime"),
-    ("native_photo", "photo_controls"),
-    ("nav", "sidebar"),
-    ("photo_controls", "native_photo"),
-    ("plugin_runtime", "plugin_ui"),
-    ("plugin_runtime", "window_manager"),
-    ("plugin_ui", "chrome"),
-    ("plugin_ui", "sidebar"),
-    ("sidebar", "context_menu"),
-    ("sidebar", "controls"),
-    ("sidebar", "plugin_runtime"),
-    ("sidebar", "plugin_ui"),
-    ("sidebar", "window_manager"),
-    ("window_manager", "workbench_view"),
-    ("workbench_view", "chrome"),
-    ("workbench_view", "plugin_runtime"),
-    ("workbench_view", "plugin_ui"),
-    ("workbench_view", "sidebar"),
-    ("workbench_view", "window_manager"),
-})
-
-# Exact file/directory exemptions for `allow/expect(clippy::disallowed_*)` across `crates/*/{src,tests}`.
-DISALLOWED_LINT_EXEMPT_PREFIXES = ("crates/iris/src/video/",)
+# No inherited UI cycle or disallowed-lint exemptions in the new workspace.
+KNOWN_UI_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset()
 DISALLOWED_LINT_SUPPRESSION_RE = re.compile(
     r"(?:#\s*!?\s*\[\s*)?(?:allow|expect)\s*\([^)]*\b(?:(?:clippy::)?disallowed_[A-Za-z0-9_]+|clippy::(?:style|all))\b[^)]*\)",
     re.S,
-)
-CORE_PLAYER_EXEMPT_ALLOW_RE = re.compile(
-    r"#\s*\[\s*(?:allow|expect)\s*\(\s*clippy::disallowed_methods\s*\)\s*\]\s*"
-    r"pub\s+fn\s+(render_handle|video_recovery)\s*\("
 )
 
 
@@ -642,7 +608,7 @@ def check_ui_submodule_cycles(
     *,
     prod_code_reader=None,
 ):
-    """Enforce a one-way cycle ratchet on top-level submodules inside `crates/iris/src/ui/`."""
+    """Enforce a one-way cycle ratchet on top-level submodules inside `apps/desktop/src/ui/`."""
     nodes, edges = extract_ui_submodule_edges(ui_dir, prod_code_reader=prod_code_reader)
     sccs = tarjan_sccs(nodes, edges)
     cycle_edges = frozenset(
@@ -657,7 +623,7 @@ def check_ui_submodule_cycles(
         resolved = baseline - cycle_edges
         scc_desc = "; ".join("[" + ", ".join(scc) + "]" for scc in sccs) if sccs else "none"
         lines = [
-            "UI submodule cycle ratchet mismatch in `crates/iris/src/ui/`:",
+            "UI submodule cycle ratchet mismatch in `apps/desktop/src/ui/`:",
             f"  SCCs ({len(sccs)}): {scc_desc}",
             f"  Current cycle edges ({len(cycle_edges)}): {_format_edges(cycle_edges)}",
         ]
@@ -789,84 +755,25 @@ def check_clippy_disallowed_configs(root: Path):
                 paths.add(entry["path"])
         return paths
 
-    def configured_paths(rel_toml: str) -> set[str]:
-        return configured_section_paths(rel_toml, "disallowed-types") | configured_section_paths(
-            rel_toml, "disallowed-methods"
-        )
+    for crate in ("iris-core", "iris-app"):
+        rel = f"crates/{crate}/clippy.toml"
+        types = configured_section_paths(rel, "disallowed-types")
+        methods = configured_section_paths(rel, "disallowed-methods")
+        for name in ("std::fs::File", "std::net::TcpStream", "std::net::UdpSocket", "std::process::Command"):
+            _require(name in types, f"{rel} must disallow type `{name}`")
+        for name in ("std::fs::read", "std::fs::read_to_string", "std::fs::write",
+                     "std::thread::sleep", "std::process::exit"):
+            _require(name in methods, f"{rel} must disallow method `{name}`")
 
-    required_mpv_types = (
-        "iris_mpv::Mpv",
-        "iris_mpv::Error",
-        "iris_mpv::Event",
-        "iris_mpv::Format",
-        "iris_mpv::Value",
-        "iris_mpv::RenderHandle",
-        "iris_mpv::render::RenderContext",
-    )
-    required_mpv_methods = (
-        "iris_mpv::RenderHandle::new",
-        "iris_core::player::Session::render_handle",
-        "iris_core::player::Session::video_recovery",
-    )
-    for rel_toml in ("crates/iris/clippy.toml", "crates/iris-app/clippy.toml"):
-        types = configured_section_paths(rel_toml, "disallowed-types")
-        methods = configured_section_paths(rel_toml, "disallowed-methods")
-        for required_type in required_mpv_types:
-            _require(required_type in types, f"{rel_toml} must disallow type `{required_type}`")
-        for required_method in required_mpv_methods:
-            _require(required_method in methods, f"{rel_toml} must disallow method `{required_method}`")
-
-    # Guard representative entry points. Clippy resolves the full per-crate
-    # policy by DefId, including methods with the same name on UI cache types.
-    ui = "crates/iris/clippy.toml"
+    ui = "apps/desktop/clippy.toml"
     methods = configured_section_paths(ui, "disallowed-methods")
-    for required in (
-        "iris_core::settings::Settings::load_checked", "iris_core::settings::Settings::save_to",
-        "iris_core::store::Store::load", "iris_core::store::Store::save",
-        "iris_core::store::QueueStore::sync_from_queue", "iris_core::store::AnnotationTarget::transact",
-        "iris_mpv::Mpv::get_property_string", "iris_mpv::Mpv::get_property_f64",
-        "iris_core::player::Session::audio_devices", "iris_core::player::Session::media_stats",
-        "iris_app::SessionPort::refresh_dynamic_stats", "iris_app::VideoAttachSlot::session",
-    ):
-        _require(required in methods, f"{ui} must disallow method `{required}`")
-
-    core_paths = configured_paths("crates/iris-core/clippy.toml")
-    _require(
-        "iris_mpv::RenderHandle::new" in core_paths,
-        "crates/iris-core/clippy.toml must disallow `iris_mpv::RenderHandle::new`",
-    )
-
-    host_types = configured_section_paths("crates/iris-plugin-host/clippy.toml", "disallowed-types")
-    host_methods = configured_section_paths("crates/iris-plugin-host/clippy.toml", "disallowed-methods")
-    _require(
-        "iris_core::player::Session" in host_types,
-        "crates/iris-plugin-host/clippy.toml must disallow type `iris_core::player::Session`",
-    )
-    _require(
-        "iris_core::player::Session::render_handle" in host_methods,
-        "crates/iris-plugin-host/clippy.toml must disallow `iris_core::player::Session::render_handle`",
-    )
+    for name in ("std::thread::sleep", "std::process::exit", "std::env::set_var", "std::env::remove_var",
+                 "std::sync::mpsc::Receiver::recv"):
+        _require(name in methods, f"{ui} must disallow method `{name}`")
 
 
 def check_disallowed_lint_suppressions(rel: Path, raw_text: str, *, sanitized: str | None = None):
-    """Reject `allow/expect(clippy::disallowed_*|clippy::style|clippy::all)` outside reviewed paths."""
-    posix = rel.as_posix()
-    if any(posix == prefix or posix.startswith(prefix) for prefix in DISALLOWED_LINT_EXEMPT_PREFIXES):
-        return
     sanitized_src = strip_comments_and_literals(raw_text) if sanitized is None else sanitized
-    if posix == "crates/iris-core/src/player/mod.rs":
-        seen_fns: list[str] = []
-
-        def _strip_allowed(match: re.Match) -> str:
-            fn_name = match.group(1)
-            seen_fns.append(fn_name)
-            return f"pub fn {fn_name}("
-
-        sanitized_src = CORE_PLAYER_EXEMPT_ALLOW_RE.sub(_strip_allowed, sanitized_src)
-        _require(
-            len(seen_fns) == len(set(seen_fns)),
-            f"{rel} has duplicate `clippy::disallowed_methods` exemptions: {seen_fns}",
-        )
     offending = DISALLOWED_LINT_SUPPRESSION_RE.search(sanitized_src)
     _require(
         offending is None,
@@ -887,8 +794,7 @@ def check_rust_sources(root: Path, *, read_raw=None, read_no_literals=None, read
             _require(not re.search(r"\btarget_os\b", strip_comments(raw)), f"{rel} scatters target_os cfg in UI layer")
         if is_standalone_test_file(path, rel):
             continue
-        if (posix.startswith(("crates/iris/src/", "apps/desktop/src/")) and posix not in CONTROL_ENTRIES
-                and "IRIS_CONTROL" in raw):
+        if CONTROL_SYMBOLS.search(raw):
             check_control_gate(posix, raw)
         prod = read_prod(path) if read_prod else strip_cfg_test_items(sanitized)
         check_lock_poisoning(rel, raw, prod_code=prod)
@@ -919,7 +825,7 @@ def run_cargo_tree(extra_args: list[str], *, cwd: Path = ROOT) -> str:
 
 # Cargo's {p} prints the original package name even when a manifest renames the dependency.
 IRIS_APP_TREE_ARGS = [
-    "-p", "iris-app", "-e", "normal,build,dev", "--target", "all",
+    "-p", "iris-app", "-e", "normal,build,dev", "--target", "all", "--all-features",
     "--color", "never", "--charset", "ascii", "--format", "{p}",
 ]
 
@@ -930,6 +836,40 @@ FORBIDDEN_GPUI_TREE_RE = re.compile(r"(?:^|\s)(gpui(?:_[A-Za-z0-9_]+|-macros)?)\
 
 def is_forbidden_gpui_crate(name: str) -> bool:
     return name == "gpui" or name == "gpui-macros" or name.startswith("gpui_")
+
+
+FORBIDDEN_APP_DEPS = {
+    "iris-mpv", "iris-media", "iris-plugin-host", "iris-plugin-sdk", "iris-updater",
+    "wasmtime", "rusqlite", "libsqlite3-sys", "reqwest", "winit", "raw-window-handle",
+    "image", "windows", "objc2", "objc", "cocoa",
+}
+
+
+def check_workspace_edges(pkgs: dict):
+    """Cargo resolves alias names. Include optional, target, build and test edges."""
+    allowed = {
+        "iris": {"iris-app"}, "iris-app": {"iris-core"}, "iris-core": set(),
+        "iris-mpv": set(), "iris-base": set(), "iris-updater": {"iris-base"},
+        "iris-api": set(), "iris-plugin-sdk": {"iris-api"},
+    }
+    for name, pkg in pkgs.items():
+        deps = pkg["dependencies"]
+        permitted = allowed.get(name, {"iris-plugin-sdk"})
+        edges = {d["name"] for d in deps if d["name"] in pkgs or d["name"].startswith("iris-")}
+        illegal = edges - permitted
+        _require(not illegal, f"{name} forbidden workspace dependencies: {sorted(illegal)}")
+        required = {d["name"] for d in deps if not d.get("kind") and not d.get("target") and not d.get("optional")}
+        _require(permitted <= required, f"{name} missing required production edges: {sorted(permitted - required)}")
+        if name == "iris-core":
+            _require(not deps, "iris-core must remain dependency-free")
+        if name in {"iris-app", "iris-base", "iris-updater"}:
+            bad = {d["name"] for d in deps if d["name"] in FORBIDDEN_APP_DEPS or is_forbidden_gpui_crate(d["name"])}
+            _require(not bad, f"{name} forbidden backend or UI: {sorted(bad)}")
+        for dep in deps:
+            if dep["name"] in pkgs:
+                expected = Path(pkgs[dep["name"]]["manifest_path"]).parent.resolve()
+                _require(dep.get("path") and Path(dep["path"]).resolve() == expected,
+                         f"{name} must resolve {dep['name']} from the workspace")
 
 
 def check_no_transitive_gpui(tree_output: str):
@@ -951,8 +891,8 @@ def check_no_transitive_gpui(tree_output: str):
 
         # Keep the actual ban independent of the indentation used for diagnostics.
         match = FORBIDDEN_GPUI_TREE_RE.search(line)
-        if match:
-            matched_pkg = match.group(1)
+        if match or package in FORBIDDEN_APP_DEPS:
+            matched_pkg = match.group(1) if match else package
             detail = " -> ".join(path) if package == matched_pkg else line.strip()
             raise AssertionError(
                 f"iris-app transitive dependency graph must never contain `{matched_pkg}`: {detail}"
@@ -989,15 +929,11 @@ def check_default_devtools(pkgs: dict):
         _require("devtools" not in active[name], f"{name} enables devtools by default")
 
 
-# These are the actual edges of the private command channel. Keep the check
-# local to them, not every debug helper, render method or feature annotation.
-CONTROL_ENTRIES = {
-    "crates/iris/src/debug.rs": r"\b(?:control_channel|ControlPipe)\b",
-    "crates/iris/src/ui/mod.rs": r"\bmod\s+debug_cmd\b",
-    "crates/iris/src/ui/window_manager.rs": r"\b(?:control_channel|handle_debug_control_line)\b",
-    "crates/iris-core/src/player/mod.rs": r"\bfn\s+debug_(?:property|command)\b",
-    "crates/iris-app/src/model/debug.rs": r"\bfn\s+debug_mpv_(?:property|command)\b",
-}
+# Protect the channel wherever a module moves, including future service adapters.
+CONTROL_SYMBOLS = re.compile(
+    r"\b(?:IRIS_CONTROL|IRIS_TEST_VAULT|control_channel|ControlPipe|handle_debug_control_line|"
+    r"debug_cmd|debug_(?:mpv_)?(?:property|command))\b"
+)
 
 # Only strip predicates known to be false in a normal release. An extra
 # alternative in any(...) or an inverted predicate must not make the gate pass.
@@ -1009,13 +945,12 @@ _DISABLED_CFG = re.compile(
 
 
 def check_control_gate(rel: str, src: str):
-    code = _strip_rust(src, blank_literals=True, keep=frozenset(("devtools", "IRIS_CONTROL")))
+    code = _strip_rust(src, blank_literals=True, keep=frozenset(("devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT")))
     # A file-level inner cfg applies to the entire module.
     if code.lstrip().startswith("#!") and _DISABLED_CFG.match(code.lstrip().replace("#!", "#", 1)):
         return
     release = _strip_cfg_items(code, _DISABLED_CFG)
-    entry = CONTROL_ENTRIES.get(rel)
-    _require('"IRIS_CONTROL"' not in release and (not entry or not re.search(entry, release)),
+    _require(not CONTROL_SYMBOLS.search(release),
              f"{rel} missing devtools cfg gate on the release control path")
 
 
@@ -1036,15 +971,20 @@ def check_devtools_gates(pkgs: dict, root: Path):
             "iris-plugin-host must not define a devtools feature; gate dev sideload on "
             "Settings::plugin_developer_mode in iris-app",
         )
-    for rel in CONTROL_ENTRIES:
-        _require((root / rel).is_file(), f"{rel} missing devtools cfg gate")
-        check_control_gate(rel, (root / rel).read_text(encoding="utf-8"))
 
 
-def _rust_str_list(src: str, const_name: str) -> list[str]:
-    m = re.search(rf"const {const_name}: &\[&str\] = &\[(.*?)\];", src, re.S)
-    _require(m is not None, f"crates/iris-core/src/library.rs must define `{const_name}`")
-    return re.findall(r'"([^"]+)"', m.group(1))
+def check_icons(root: Path, expected: dict[str, str]):
+    """During M0 preserve all baseline icons, even before their controls return."""
+    icons = root / "Resources/Icons"
+    actual = {
+        p.name: hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        for p in icons.glob("*.svg")
+    }
+    changed = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+    _require(actual and not changed, f"SVG icon mismatch: {changed}")
+    for path in (root / "apps/desktop/src").rglob("*.rs"):
+        for name in re.findall(r'Icons/([^"/]+\.svg)"', strip_comments(path.read_text(encoding="utf-8"))):
+            _require(name in actual, f"{path}: missing SVG icon {name}")
 
 
 def _match_arm_names(body: str, result: str) -> list[str]:
@@ -1053,42 +993,41 @@ def _match_arm_names(body: str, result: str) -> list[str]:
     return re.findall(r'"([^"]+)"', m.group(1))
 
 
-def check_webdav_media_extensions(core_library: str, webdav_media: str):
+def check_webdav_media_extensions(extensions: dict[str, list[str]], webdav_media: str):
     """The WebDAV plugin keeps its own extension table (it cannot depend on iris-core);
     it matches streamable types, excluding formats that require local preview verification."""
     core = {
-        "Kind::Video": _rust_str_list(core_library, "VIDEO_EXT"),
-        "Kind::Photo": _rust_str_list(core_library, "PHOTO_EXT"),
-        "Kind::Audio": _rust_str_list(core_library, "AUDIO_EXT"),
+        "Kind::Video": extensions["VIDEO_EXT"],
+        "Kind::Photo": extensions["PHOTO_EXT"],
+        "Kind::Audio": extensions["AUDIO_EXT"],
     }
     for kind, expected in core.items():
         got = _match_arm_names(webdav_media, kind)
         _require(
             sorted(got) == sorted(expected),
-            f"WebDAV `{kind}` extensions {sorted(got)} must match iris-core {sorted(expected)}",
+            f"WebDAV `{kind}` extensions {sorted(got)} must match frozen extensions {sorted(expected)}",
         )
-    core_subs = set(_rust_str_list(core_library, "SUBTITLE_EXT"))
+    core_subs = set(extensions["SUBTITLE_EXT"])
     m = re.search(r"fn is_subtitle\(.*?matches!\([^,]+,\s*((?:\"[a-z0-9]+\"\s*\|?\s*)+)\)", webdav_media, re.S)
     _require(m is not None, "WebDAV media.rs must define `is_subtitle` as a `matches!` list")
     webdav_subs = set(re.findall(r'"([^"]+)"', m.group(1)))
     _require(
         webdav_subs <= core_subs,
-        f"WebDAV subtitle extensions {sorted(webdav_subs - core_subs)} are not loaded by iris-core",
+        f"WebDAV subtitle extensions {sorted(webdav_subs - core_subs)} were not loaded by the frozen player",
     )
 
 
 def check_file_association_extensions(
-    core_library: str,
+    extensions: dict[str, list[str]],
     installer_iss: str,
     package_py: str,
-    file_assoc_rs: str,
 ):
-    """Windows installer, macOS bundle Info.plist, and runtime file associations must stay synced with iris-core."""
+    """Keep the frozen installer and bundle extension lists aligned until shell integration."""
     expected = (
-        _rust_str_list(core_library, "VIDEO_EXT")
-        + _rust_str_list(core_library, "PHOTO_EXT")
-        + _rust_str_list(core_library, "LOCAL_PREVIEW_EXT")
-        + _rust_str_list(core_library, "AUDIO_EXT")
+        extensions["VIDEO_EXT"]
+        + extensions["PHOTO_EXT"]
+        + extensions["LOCAL_PREVIEW_EXT"]
+        + extensions["AUDIO_EXT"]
     )
     iss_match = re.search(r'(?m)^#define Extensions "([^"]+)"', installer_iss)
     _require(iss_match is not None, "scripts/release/windows-installer.iss must define `Extensions`")
@@ -1100,7 +1039,7 @@ def check_file_association_extensions(
     iss_exts = raw_iss.split()
     _require(
         iss_exts == expected,
-        f"windows-installer.iss extensions {iss_exts} must match iris-core {expected}",
+        f"windows-installer.iss extensions {iss_exts} must match frozen extensions {expected}",
     )
 
     pkg_tree = ast.parse(package_py, filename="scripts/release/package.py")
@@ -1113,13 +1052,7 @@ def check_file_association_extensions(
     _require(pkg_exts is not None, "scripts/release/package.py must define `MEDIA_EXTENSIONS`")
     _require(
         pkg_exts == expected,
-        f"package.py MEDIA_EXTENSIONS {pkg_exts} must match iris-core {expected}",
-    )
-
-    assoc_prod = prod_code_only(file_assoc_rs)
-    _require(
-        "media_extensions()" in assoc_prod,
-        "crates/iris/src/platform/file_associations.rs must iterate `iris_core::library::media_extensions()`",
+        f"package.py MEDIA_EXTENSIONS {pkg_exts} must match frozen extensions {expected}",
     )
 
 
@@ -1534,7 +1467,7 @@ def main():
             ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
 
         # 2. Clippy boundaries, UI platform isolation, lock poisoning & registered OS threads
-        iris_src = ROOT / "crates/iris/src"
+        iris_src = ROOT / "apps/desktop/src"
         ui_dir = iris_src / "ui"
 
         check_clippy_disallowed_configs(ROOT)
@@ -1548,16 +1481,15 @@ def main():
         check_ui_submodule_cycles(ui_dir, prod_code_reader=read_prod)
         check_vendored_d3d11_patch(ROOT)
 
-        core_library_text = read_raw(ROOT / "crates/iris-core/src/library.rs")
+        resources = json.loads(read_raw(ROOT / "scripts/fixtures/iris-next-resources.json"))
         check_webdav_media_extensions(
-            core_library_text,
+            resources["extensions"],
             read_raw(ROOT / "crates/iris-plugin-webdav/src/media.rs"),
         )
         check_file_association_extensions(
-            core_library_text,
+            resources["extensions"],
             (ROOT / "scripts/release/windows-installer.iss").read_text(encoding="utf-8"),
             (ROOT / "scripts/release/package.py").read_text(encoding="utf-8"),
-            read_raw(ROOT / "crates/iris/src/platform/file_associations.rs"),
         )
         check_bounded_json_in_sync(
             read_raw(ROOT / "crates/iris-base/src/bounded_json.rs"),
@@ -1566,29 +1498,8 @@ def main():
         )
         check_bidi_parity(ROOT, prod_code_reader=read_prod, raw_code_reader=read_raw)
 
-        # 4. Bidirectional SVG icon registry & zero-reference check
-        icons_on_disk = {p.name for p in (ROOT / "Resources/Icons").glob("*.svg")}
-        assets_path = ROOT / "crates/iris/src/assets.rs"
-        assets_text = read_raw(assets_path)
-        icons_block = re.search(r"icons!\s*\{([^}]*)\}", assets_text)
-        _require(icons_block is not None, "assets.rs missing `icons! { ... }` invocation")
-        icon_entries = re.findall(r'([A-Za-z0-9_]+)\s*=>\s*"([A-Za-z0-9_.-]+)"', icons_block.group(1))
-        icons_in_code = {f"{filename}.svg" for _, filename in icon_entries}
-        _require(
-            icons_on_disk == icons_in_code,
-            f"SVG icon mismatch: disk-only={icons_on_disk - icons_in_code}, code-only={icons_in_code - icons_on_disk}",
-        )
-        iris_non_assets_code = "\n".join(
-            read_no_comments(p)
-            for p in sorted(iris_src.rglob("*.rs"))
-            if p != assets_path
-        )
-        unused_icons = sorted(
-            f"Icon::{variant} ({filename}.svg)"
-            for variant, filename in icon_entries
-            if not re.search(rf"\bIcon::{variant}\b", iris_non_assets_code)
-        )
-        _require(not unused_icons, f"Unreferenced SVG icons in crates/iris/src: {', '.join(unused_icons)}")
+        # 4. Frozen visual reference set & live asset names
+        check_icons(ROOT, resources["icons"])
 
         # 5. Example & official plugin manifest schema, entry, and registry verification
         api_src = read_raw(ROOT / "crates/iris-api/src/lib.rs")
@@ -1674,7 +1585,6 @@ def main():
         host_crates = (
             "iris",
             "iris-app",
-            "iris-plugin-host",
             "iris-core",
             "iris-base",
             "iris-updater",
@@ -1748,32 +1658,6 @@ def main():
             )
         check_devtools_gates(pkgs, ROOT)
 
-        host_default_feats = pkgs["iris-plugin-host"]["features"].get("default", [])
-        _require(
-            "test-support" not in host_default_feats,
-            f"iris-plugin-host enables test-support by default: {host_default_feats}",
-        )
-        for consumer in ("iris", "iris-app"):
-            for dep in pkgs[consumer]["dependencies"]:
-                if dep["name"] == "iris-plugin-host":
-                    _require(
-                        "test-support" not in dep.get("features", []),
-                        f"{consumer} must not enable `iris-plugin-host/test-support`",
-                    )
-        host_manifest = tomllib.loads((ROOT / "crates/iris-plugin-host/Cargo.toml").read_text(encoding="utf-8"))
-        for test_target in host_manifest.get("test", []):
-            _require(
-                "required-features" not in test_target,
-                "crates/iris-plugin-host/Cargo.toml must not use `required-features` on test targets",
-            )
-
-        vault = ROOT / "crates/iris-core/src/vault.rs"
-        guard = r'#\[cfg\(any\(debug_assertions, feature = "devtools"\)\)\]'
-        _require(
-            bool(re.search(guard + r'\s+if let Some\(p\) = std::env::var_os\("IRIS_TEST_VAULT"\)', read_raw(vault))),
-            "IRIS_TEST_VAULT must be gated out of production builds",
-        )
-
         for name, pkg in pkgs.items():
             manifest_text = Path(pkg["manifest_path"]).read_text(encoding="utf-8")
             _require(
@@ -1790,46 +1674,7 @@ def main():
         api_normal = [d["name"] for d in pkgs["iris-api"]["dependencies"] if d["kind"] is None]
         _require(api_normal == ["serde"], f"iris-api normal deps must be ['serde'] only, got {api_normal}")
 
-        forbidden_headless = {
-            "gpui",
-            "gpui-macros",
-            "cocoa",
-            "objc",
-            "objc2",
-            "raw-window-handle",
-            "winit",
-            "windows",
-            "image",
-            "iris-plugin-sdk",
-        }
-
-        def forbidden_in(deps: set[str], extra: set[str]) -> set[str]:
-            return (deps & (forbidden_headless | extra)) | {d for d in deps if is_forbidden_gpui_crate(d)}
-
-        base_deps = {d["name"] for d in pkgs["iris-base"]["dependencies"]}
-        bad_base = forbidden_in(base_deps, {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv"})
-        _require(not bad_base, f"iris-base must stay domain-free, found {bad_base}")
-
-        core_deps = {d["name"] for d in pkgs["iris-core"]["dependencies"]}
-        bad_core = forbidden_in(core_deps, {"iris-plugin-host", "iris-app", "iris", "iris-api", "wasmtime"})
-        _require(not bad_core, f"iris-core must stay headless and plugin-free, found {bad_core}")
-
-        host_deps = {d["name"] for d in pkgs["iris-plugin-host"]["dependencies"]}
-        bad_host = forbidden_in(host_deps, {"iris-app", "iris", "iris-mpv", "iris-updater"})
-        _require(not bad_host, f"iris-plugin-host must stay headless and mpv-free, found {bad_host}")
-
-        updater_deps = {d["name"] for d in pkgs["iris-updater"]["dependencies"]}
-        bad_updater = forbidden_in(updater_deps, {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"})
-        _require(
-            not bad_updater,
-            f"iris-updater must stay headless, core-free, and plugin-free, found {bad_updater}",
-        )
-        _require("iris-updater" not in core_deps, "iris-core must not depend on iris-updater")
-
-        app_deps = {d["name"] for d in pkgs["iris-app"]["dependencies"]}
-        bad_app = forbidden_in(app_deps, {"iris-mpv", "iris"})
-        _require(not bad_app, f"iris-app must stay headless and mpv-free, found {bad_app}")
-
+        check_workspace_edges(pkgs)
         check_workspace_manifests(ROOT, pkgs)
 
         # 7. Rust toolchain version sync across CI workflows & standalone fixtures

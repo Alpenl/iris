@@ -24,12 +24,12 @@
 | 已核对的入口 | 当前行为与本次影响 |
 |---|---|
 | [Widget 与容器](../crates/iris-api/src/workbench.rs#L363) · [SDK 构建器](../crates/iris-plugin-sdk/src/ui.rs#L912) | 侧栏和弹窗共用控件树。`Input` 在侧栏回车提交。增加同级控件，保留短输入框原有行为 |
-| [原生控件渲染](../crates/iris/src/ui/plugin_ui/widgets.rs#L45) · [输入回调](../crates/iris/src/ui/plugin_ui/widgets/controls.rs#L423) | `WidgetSurface` 区分 Sidebar 和 Modal。增加面板上下文，所有嵌套控件都继承来源及挂载身份 |
-| [输入缓冲区](../crates/iris/src/ui/kit/text_buffer.rs#L454) · [绘制](../crates/iris/src/ui/kit/text_field.rs#L348) · [输入法](../crates/iris/src/ui/focus.rs#L808) | 当前粘贴和原生提交都会将换行变为空格。绘制使用单个 `ShapedLine`，点击与候选框只按 x 定位。需共同改造文本规范化、逐行布局和命中测试 |
+| [原生控件渲染](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets.rs#L45) · [输入回调](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ui/widgets/controls.rs#L423) | `WidgetSurface` 区分 Sidebar 和 Modal。增加面板上下文，所有嵌套控件都继承来源及挂载身份 |
+| [输入缓冲区](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_buffer.rs#L454) · [绘制](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs#L348) · [输入法](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/focus.rs#L808) | 当前粘贴和原生提交都会将换行变为空格。绘制使用单个 `ShapedLine`，点击与候选框只按 x 定位。需共同改造文本规范化、逐行布局和命中测试 |
 | [清单](../crates/iris-api/src/v2/manifest.rs#L17) · [命令和事件](../crates/iris-api/src/v2/wire.rs#L75) · [工作台组件](PLUGIN_COMPONENTS.md) | `ViewNode` 是另一套声明式视图。当前开发版动态组件仅传时长和布尔值，组件回调限制副作用。继续保持隔离 |
-| [输入校验](../crates/iris-plugin-host/src/validation/ui.rs#L167) · [消息上限](../crates/iris-api/src/v2/mod.rs#L25) · [安装状态](../crates/iris-plugin-host/src/storage.rs#L28) | `Input.value` 和 `Label.text` 各限 4096 字节。消息 64 KiB，单块 Blob 1 MiB。状态总计 1 MiB、512 键、单值 48 KiB，另受 JSON 转义预算限制 |
-| [窗口插件会话](../crates/iris-plugin-host/src/ui.rs#L682) · [槽位](../crates/iris-plugin-host/src/ui/slots.rs#L141) · [分发](../crates/iris-app/src/plugins/dispatch.rs#L254) | 同一安装可以服务多个窗口。每个窗口独立接收更新，依活跃 Binding 清理槽位，汇总 `PollReport` 后交给应用。面板和文本沿用这条路径 |
-| [窗口根布局](../crates/iris/src/ui/mod.rs#L1992) · [外框](../crates/iris/src/ui/chrome/shell.rs#L187) · [窗口贴合](../crates/iris/src/ui/chrome/mod.rs#L1017) | 原生播放器把侧栏与播放器并排，底栏分为占位与覆盖两种。当前宽度计算只扣原生侧栏。四边面板需要同时影响布局、底栏、命中和窗口贴合 |
+| [输入校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/validation/ui.rs#L167) · [消息上限](../crates/iris-api/src/v2/mod.rs#L25) · [安装状态](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/storage.rs#L28) | `Input.value` 和 `Label.text` 各限 4096 字节。消息 64 KiB，单块 Blob 1 MiB。状态总计 1 MiB、512 键、单值 48 KiB，另受 JSON 转义预算限制 |
+| [窗口插件会话](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs#L682) · [槽位](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/slots.rs#L141) · [分发](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/dispatch.rs#L254) | 同一安装可以服务多个窗口。每个窗口独立接收更新，依活跃 Binding 清理槽位，汇总 `PollReport` 后交给应用。面板和文本沿用这条路径 |
+| [窗口根布局](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L1992) · [外框](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/shell.rs#L187) · [窗口贴合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/chrome/mod.rs#L1017) | 原生播放器把侧栏与播放器并排，底栏分为占位与覆盖两种。当前宽度计算只扣原生侧栏。四边面板需要同时影响布局、底栏、命中和窗口贴合 |
 
 当前提交与本地缓存的 `origin/main@93c2a5de` 均为 Rust 包和清单接口 `0.1.1`。工作区已有 Rust 包 `0.2.0`、接口 `0.1.2` 的未提交实现。缓存分支另有 13 个提交，涉及演示控制窗、窗口状态和指针处理。实施前在实际整合树复核相关入口，避免两边各做一套窗口逻辑。
 
@@ -197,7 +197,7 @@ let output = Document::read_only("output", "preview")
 | 插件停用、撤权、重装、更新、故障 | 先撤销交付权，丢弃未发送消息与迟到命令。有未提交输入时仅保留给当前用户复制或丢弃的本窗口内存副本，不传给下一实例。只读内容及已接受稿释放 |
 | 强制终止、断电、系统无法拦截的退出 | 未确认的内存草稿可能丢失。首版不承诺崩溃恢复，也不把笔记写进布局偏好或日志 |
 
-当前[系统关窗与主动关窗](../crates/iris/src/ui/mod.rs#L641)以及[应用退出](../crates/iris/src/main.rs#L555)有不同入口。正常关窗须在隐藏窗口与 `shutdown_with_persist` **之前**检查未提交会话，等待时返回拒绝本次关闭。确认后以单次关闭意图继续，复查目标修订。主动 Quit 先汇总窗口，全部通过后再执行 `cx.quit()`。不能在已进入 `on_app_quit` 或收到 `WindowClosed` 后才等待插件。
+当前[系统关窗与主动关窗](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs#L641)以及[应用退出](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/main.rs#L555)有不同入口。正常关窗须在隐藏窗口与 `shutdown_with_persist` **之前**检查未提交会话，等待时返回拒绝本次关闭。确认后以单次关闭意图继续，复查目标修订。主动 Quit 先汇总窗口，全部通过后再执行 `cx.quit()`。不能在已进入 `on_app_quit` 或收到 `WindowClosed` 后才等待插件。
 
 ### 4.4 多行编辑细节
 
@@ -269,26 +269,26 @@ let output = Document::read_only("output", "preview")
 
 宿主在窗口级 `WindowSession` 记录挂载、对应的活跃 Binding、会话归属和取消标记。Binding 同时核对安装身份、包摘要和本次运行实例，不能只比插件名或可重复的元素 ID。跨窗口的 Wasm 控制实例不能替另一窗口写入。控件树里不得声明任意宿主会话 ID。
 
-- **入口校验。** [权限与清单](../crates/iris-api/src/v2/manifest.rs)、[命令授权与 Blob 列举](../crates/iris-api/src/v2/wire.rs#L835)、[运行时过滤](../crates/iris-plugin-host/src/runtime/events.rs)、[插件命令校验](../crates/iris-plugin-host/src/actor/mailbox.rs#L690)同时覆盖。编辑器会话命令需核实目标容器的实际授权，不能仅根据“拥有任一界面权限”放行。流实例、无窗口回合、工作台组件投影均不得发布面板或创建文档会话，递归检查藏在容器中的字段。
-- **投递校验。** 新事件只定向发送给活跃且已订阅的所有者，不走全体广播。按[现有作用域](../crates/iris-plugin-host/src/scope.rs#L75)区分窗口上下文和媒体绑定，不把 seek 当成换片。消息入队和出队、插件回复实际应用时分别复核。操作进入 Wasm 后无法撤回已经交付的正文，撤权需阻止此后的交付和写回。
-- **两处队列必须一致。** [Hub 分发](../crates/iris-plugin-host/src/hub/dispatch.rs#L973)和[窗口收件箱](../crates/iris-plugin-host/src/hub/client.rs#L408)都检查代次。面板树和会话消息在上下文有效时可送到窗口再核对目标，实际写入必须核对当前会话和可选媒体代次。把普通文本写入归入只接受完整代次相等的播放动作，会让 seek 丢失合法保存回执。只按槽位放行又会让旧媒体结果越界。两处复用相同分类，最终应用前再次检查绑定。
-- **手势校验。** [Client](../crates/iris-plugin-host/src/hub/client.rs#L512)、[控制实例](../crates/iris-plugin-host/src/runtime/control.rs#L111)和[窗口邮箱](../crates/iris-plugin-host/src/actor/mailbox/windows.rs#L370)对允许的事件种类使用同一判断。仅宿主确认的明确点击才可赋予面板动作手势，拖动、变化投递和保存回执均无权打开其他界面、激活预设或写剪贴板。光标插入只允许来自同面板的本次动作，侧栏首版不提供此操作。
+- **入口校验。** [权限与清单](../crates/iris-api/src/v2/manifest.rs)、[命令授权与 Blob 列举](../crates/iris-api/src/v2/wire.rs#L835)、[运行时过滤](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/events.rs)、[插件命令校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox.rs#L690)同时覆盖。编辑器会话命令需核实目标容器的实际授权，不能仅根据“拥有任一界面权限”放行。流实例、无窗口回合、工作台组件投影均不得发布面板或创建文档会话，递归检查藏在容器中的字段。
+- **投递校验。** 新事件只定向发送给活跃且已订阅的所有者，不走全体广播。按[现有作用域](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/scope.rs#L75)区分窗口上下文和媒体绑定，不把 seek 当成换片。消息入队和出队、插件回复实际应用时分别复核。操作进入 Wasm 后无法撤回已经交付的正文，撤权需阻止此后的交付和写回。
+- **两处队列必须一致。** [Hub 分发](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs#L973)和[窗口收件箱](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/client.rs#L408)都检查代次。面板树和会话消息在上下文有效时可送到窗口再核对目标，实际写入必须核对当前会话和可选媒体代次。把普通文本写入归入只接受完整代次相等的播放动作，会让 seek 丢失合法保存回执。只按槽位放行又会让旧媒体结果越界。两处复用相同分类，最终应用前再次检查绑定。
+- **手势校验。** [Client](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/client.rs#L512)、[控制实例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/control.rs#L111)和[窗口邮箱](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox/windows.rs#L370)对允许的事件种类使用同一判断。仅宿主确认的明确点击才可赋予面板动作手势，拖动、变化投递和保存回执均无权打开其他界面、激活预设或写剪贴板。光标插入只允许来自同面板的本次动作，侧栏首版不提供此操作。
 - **隐私。** 输入区域的插件来源常驻可见。实时变化权限和网络授权独立审核。正文一旦交给具备联网能力的同一 Wasm 实例，界面权限无法约束它之后如何使用这份文本，审核界面需说明。诊断、日志、计数器和 `ui_json` 不含正文、剪贴板、候选文字或选区文本。隔离预览仅用合成内容。
 
 ### 6.2 数据归属与资源预算
 
 | 所有者 | 保存什么 | 如何释放 |
 |---|---|---|
-| `iris-plugin-host::WindowSession` 和 [Slots](../crates/iris-plugin-host/src/ui/slots.rs#L241) | 活跃身份、声明树、挂载状态、在途操作及其预算。按面板 ID 存放多份内容，独立于 `sidebar` | 加载中和已挂载面板计入活跃依赖，清单发现与布局偏好不保活。关闭最后一个挂载后走现有待机条件 |
-| [PluginController](../crates/iris-app/src/plugins/dispatch.rs#L254) | 校验结果、按序传入的文本操作和需要宿主处理的动作 | 通过 [PluginBatchOutcome](../crates/iris-app/src/plugins/ports.rs#L195) 交付，不保存可写文本副本 |
-| [WindowShell](../crates/iris/src/ui/mod.rs) 与 [TextInputHub](../crates/iris/src/ui/kit/text_field.rs#L64) | 当前布局、拖动、文本、当前及已接受修订、IME、光标和撤销历史 | 同一挂载重排保留，结束时释放。未提交内容适用第 4.3 节 |
+| `iris-plugin-host::WindowSession` 和 [Slots](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/slots.rs#L241) | 活跃身份、声明树、挂载状态、在途操作及其预算。按面板 ID 存放多份内容，独立于 `sidebar` | 加载中和已挂载面板计入活跃依赖，清单发现与布局偏好不保活。关闭最后一个挂载后走现有待机条件 |
+| [PluginController](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/dispatch.rs#L254) | 校验结果、按序传入的文本操作和需要宿主处理的动作 | 通过 [PluginBatchOutcome](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/ports.rs#L195) 交付，不保存可写文本副本 |
+| [WindowShell](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/mod.rs) 与 [TextInputHub](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/kit/text_field.rs#L64) | 当前布局、拖动、文本、当前及已接受修订、IME、光标和撤销历史 | 同一挂载重排保留，结束时释放。未提交内容适用第 4.3 节 |
 | 插件 | 业务文档键、保存任务、已确认数据、只读输出的权威来源 | 由插件负责持久化和重新载入。不同窗口保存同一文档时由插件按业务版本处理冲突 |
 
-**长正文通道。** 更新正文复用 `HostCommand::blobs()` 与 `DetachedBlob`，提交正文复用[带附件的窗口事件](../crates/iris-plugin-host/src/actor/mailbox/windows.rs#L509)。整批先检查句柄所有权、类型、大小和唯一消费，失败不发布部分树。树槽位当前通过 `Arc<Update>` 保存整批命令，若同批还带正文，须让持久槽位只保留结构或拆出本次消费的附件，避免树长时间占用无关 Blob。回调完成、取消、超时或失效时释放预留和句柄。
+**长正文通道。** 更新正文复用 `HostCommand::blobs()` 与 `DetachedBlob`，提交正文复用[带附件的窗口事件](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/actor/mailbox/windows.rs#L509)。整批先检查句柄所有权、类型、大小和唯一消费，失败不发布部分树。树槽位当前通过 `Arc<Update>` 保存整批命令，若同批还带正文，须让持久槽位只保留结构或拆出本次消费的附件，避免树长时间占用无关 Blob。回调完成、取消、超时或失效时释放预留和句柄。
 
 **首轮拟测预算**　每个文档最多 256 KiB，单次追加或区间修改最多 32 KiB，初始化及整体替换可达文档上限。每个插件每窗口所有活跃和待处理草稿正文合计 1 MiB，撤销与重做合计 2 MiB 且每字段沿用最多 32 步。每个面板复用整树 512 个控件、嵌套深度 4 的上限。所有驻留正文、在途附件和历史都计入资源预算。超限提示具体类别，先释放过期历史，禁止静默清空稿件或截断 UTF-8。以实测决定是否调整，不能据此承诺 256 KiB 笔记可由一次 `StateWrite` 保存。
 
-**更新与重绘分离。** 增加面板结构脏标记，串通 `DirtySlots::all/merge`、[界面刷新判断](../crates/iris/src/ui/views.rs#L21)和[焦点清理](../crates/iris/src/ui/plugin_ctrl.rs#L785)。文本命令按序执行，不能压缩成一个布尔标记。隐藏的已挂载面板仍处理有界数据命令及回执，跳过布局和重绘。新增 `ActivePointerDrag` 的面板移动与分隔线模式，复用现有根窗口捕获和取消流程。面板输入、时间轴、目录调宽和画面平移同时只能有一个拖动所有者。
+**更新与重绘分离。** 增加面板结构脏标记，串通 `DirtySlots::all/merge`、[界面刷新判断](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/views.rs#L21)和[焦点清理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/plugin_ctrl.rs#L785)。文本命令按序执行，不能压缩成一个布尔标记。隐藏的已挂载面板仍处理有界数据命令及回执，跳过布局和重绘。新增 `ActivePointerDrag` 的面板移动与分隔线模式，复用现有根窗口捕获和取消流程。面板输入、时间轴、目录调宽和画面平移同时只能有一个拖动所有者。
 
 ### 6.3 SDK 版本与交付边界
 

@@ -31,7 +31,7 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 | 窗口与媒体 | 窗口令牌、媒体代次、seek 代次、上下文分开。普通跳转不需要打断所有工作 | 同一媒体上换界面，哪些回复仍然有效？ |
 | 用户正在操作的对象 | 目录访问保存视图和请求编号，字幕同意绑定轨道修订、工作台实例及安装内容 | 目标关闭、替换或失去资格时，谁取消还没完成的操作？ |
 
-这些边界各自对应实际失败模式。建议沿用[安全模式入口](../../crates/iris-plugin-host/src/product.rs#L118)、[事件作用域](../../crates/iris-plugin-host/src/scope.rs#L44)、[目录回包校验](../../crates/iris-app/src/plugins/catalog_visits.rs#L1039)和[字幕授予记录](../../crates/iris-plugin-host/src/subtitle_transfer.rs#L392)的做法。目录按访问编号接收结果，不随当前标签页变化，是区域生命周期可以借鉴的例子。
+这些边界各自对应实际失败模式。建议沿用[安全模式入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/product.rs#L118)、[事件作用域](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/scope.rs#L44)、[目录回包校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/catalog_visits.rs#L1039)和[字幕授予记录](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/subtitle_transfer.rs#L392)的做法。目录按访问编号接收结果，不随当前标签页变化，是区域生命周期可以借鉴的例子。
 
 当前证据没有要求更换 Wasmtime、拆出独立插件进程、为每个窗口复制全部插件，或再造一层总管理器。这些改动都无法直接修复下列状态归属问题，还会增加启动、同步与回收成本。性能没有做本轮实测，不据此调整线程数、待机时间和缓存策略。
 
@@ -43,17 +43,17 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 
 **原因。** 下载器是共享的，接收下载结果的窗口却独占了后半程。
 
-1. [窗口管理器](../../crates/iris/src/ui/window_manager/sync.rs#L271)挑一个目标窗口取走事件，汇总其他窗口正在播放的插件。
-2. [应用层](../../crates/iris-app/src/plugins/github.rs#L692)把字节、来源和手动检查意图放进该窗口的 `DeferredIdle`。[跨窗镜像](../../crates/iris-app/src/plugins/github.rs#L76)只同步安装标签、检查状态和目录等信息。其他窗口无法从镜像恢复候选包。
-3. [关窗](../../crates/iris/src/ui/window_manager/lifecycle.rs#L1197)会清掉目标窗口编号。[停播后的检查](../../crates/iris/src/ui/window_manager/sync.rs#L310)只遍历仍然存活的窗口。重新选择收件窗口能处理未来的事件，不能恢复已被消费的包。
+1. [窗口管理器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L271)挑一个目标窗口取走事件，汇总其他窗口正在播放的插件。
+2. [应用层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/github.rs#L692)把字节、来源和手动检查意图放进该窗口的 `DeferredIdle`。[跨窗镜像](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/github.rs#L76)只同步安装标签、检查状态和目录等信息。其他窗口无法从镜像恢复候选包。
+3. [关窗](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/lifecycle.rs#L1197)会清掉目标窗口编号。[停播后的检查](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/window_manager/sync.rs#L310)只遍历仍然存活的窗口。重新选择收件窗口能处理未来的事件，不能恢复已被消费的包。
 
-还有一处独立的时序风险。[判断播放是否空闲](../../crates/iris-app/src/plugins/github.rs#L526)依赖当时的 `is_loaded` 和 `ended`。[提交后台更新](../../crates/iris-plugin-host/src/hub/github_ops.rs#L40)后还要校验、编译和写安装记录，[应用新记录](../../crates/iris-plugin-host/src/hub/jobs.rs#L936)时会停止旧控制实例。在这些步骤之间重新开始播放或仍处于加载中的情况，需要在最终替换处验证。**本轮没有复现播放中断。**
+还有一处独立的时序风险。[判断播放是否空闲](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/github.rs#L526)依赖当时的 `is_loaded` 和 `ended`。[提交后台更新](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/github_ops.rs#L40)后还要校验、编译和写安装记录，[应用新记录](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/jobs.rs#L936)时会停止旧控制实例。在这些步骤之间重新开始播放或仍处于加载中的情况，需要在最终替换处验证。**本轮没有复现播放中断。**
 
 **建议。** 复用现有共享下载器与宿主，给每个安装的候选包一个进程内所有者。等待、待审核、应用中和结束状态从同一处读取。窗口持有审核对话框和回调，关窗让尚未确认的交互失效，候选仍可在其他窗口重新查看。不要把包字节复制到每个窗口，也没有必要为了关一扇窗而承诺跨进程续装。
 
 开始替换前，由掌握实际供流和加载状态的一侧协调新播放准入与版本切换。界面收集的空闲快照可用于提示。把耗时的下载和编译留在这个临界区外，同时保留安装记录、来源、策略和撤权复核。
 
-**验收。** A 发起、B 播放、C 后开，三窗都能看到同一个候选。关 A 后 B 播放不受影响，停播后只提交一次。再测等待期间锁版、卸载重装、重新起播、审核窗关闭。任何旧确认都不能跟到新安装。现有[手动更新测试](../../crates/iris-app/src/plugins/tests/github.rs#L403)已覆盖其他窗占用，需补上持有候选的控制器先消失这一段。
+**验收。** A 发起、B 播放、C 后开，三窗都能看到同一个候选。关 A 后 B 播放不受影响，停播后只提交一次。再测等待期间锁版、卸载重装、重新起播、审核窗关闭。任何旧确认都不能跟到新安装。现有[手动更新测试](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/tests/github.rs#L403)已覆盖其他窗占用，需补上持有候选的控制器先消失这一段。
 
 ### B　用户点了按钮，宿主按自动化处理，插件却提前宣布成功
 
@@ -66,7 +66,7 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 
 保护用户手动选择是正确的。困难在于，用户确实可能正通过插件选另一个倍速。宿主只知道“用户点过这个插件”，并不知道插件回包里哪些操作是用户亲自选定的，也没有把某条操作的成功与反馈绑定起来。
 
-[控件入口](../../crates/iris-app/src/plugins/lifecycle.rs#L309)标记了用户发起的事件。[动作分类](../../crates/iris-plugin-host/src/ui/effects.rs#L205)展开 `ApplyAutoRule`，保留规则 ID。[应用层](../../crates/iris-app/src/plugins/dispatch.rs#L357)按控制键把调速、画幅、字幕选择、去隔行和音频均衡交给同一种仲裁。手动接管后，后续自动化会被[拒绝](../../crates/iris-core/src/ownership.rs#L231)，同批提示仍可独立执行。相比 HEAD 按清单顺序推断规则，工作区新增的显式规则 ID 已经解决“谁在控制”的一部分，仍缺“用户具体要求了什么”和“这次是否生效”。
+[控件入口](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L309)标记了用户发起的事件。[动作分类](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/effects.rs#L205)展开 `ApplyAutoRule`，保留规则 ID。[应用层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/dispatch.rs#L357)按控制键把调速、画幅、字幕选择、去隔行和音频均衡交给同一种仲裁。手动接管后，后续自动化会被[拒绝](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-core/src/ownership.rs#L231)，同批提示仍可独立执行。相比 HEAD 按清单顺序推断规则，工作区新增的显式规则 ID 已经解决“谁在控制”的一部分，仍缺“用户具体要求了什么”和“这次是否生效”。
 
 **建议。** 利用已经存在的两条输入路径，分别定义语义。
 
@@ -83,10 +83,10 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 
 | 阶段 | 已知信息 | 丢失的信息或后果 |
 | --- | --- | --- |
-| [发起刷新](../../crates/iris/src/ui/workbench_view/mod.rs#L1059) | 工作台实例、媒体代次、章节指纹、时长 | 向应用调用时没有传工作台实例和刷新序号 |
-| [冷启动排队](../../crates/iris-app/src/plugins/lifecycle.rs#L69) | 安装、内容摘要、媒体、区域、尺寸、章节 | [按工作台取消](../../crates/iris-app/src/plugins/lifecycle.rs#L572)只能识别字幕请求 |
-| [登记区域](../../crates/iris-plugin-host/src/ui.rs#L331)与[接收回复](../../crates/iris-plugin-host/src/ui.rs#L719) | 插件 ID、区域 ID、媒体代次 | 同一媒体上重开同名区域，缺少区别前后请求的依据 |
-| [退出工作台](../../crates/iris-app/src/model/workbench_ops.rs#L430) | 关闭目录、交互、辅助窗和工作台实例，释放 UI | [关闭实例](../../crates/iris-plugin-host/src/ui.rs#L375)撤销字幕。区域登记和[已有节点](../../crates/iris-plugin-host/src/ui/slots.rs#L232)仍会让宿主[保留实例](../../crates/iris-plugin-host/src/ui.rs#L744) |
+| [发起刷新](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/mod.rs#L1059) | 工作台实例、媒体代次、章节指纹、时长 | 向应用调用时没有传工作台实例和刷新序号 |
+| [冷启动排队](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L69) | 安装、内容摘要、媒体、区域、尺寸、章节 | [按工作台取消](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L572)只能识别字幕请求 |
+| [登记区域](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs#L331)与[接收回复](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs#L719) | 插件 ID、区域 ID、媒体代次 | 同一媒体上重开同名区域，缺少区别前后请求的依据 |
+| [退出工作台](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/model/workbench_ops.rs#L430) | 关闭目录、交互、辅助窗和工作台实例，释放 UI | [关闭实例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs#L375)撤销字幕。区域登记和[已有节点](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui/slots.rs#L232)仍会让宿主[保留实例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/ui.rs#L744) |
 
 **建议。** 让区域跟随实际挂载存在。请求、待发送项、结果和持有运行实例的理由指向同一次挂载。退出、卸载组件或替换版本时一起失效。已有区域内容可以作为缓存，但只有活着的使用者才能要求继续运行。异步回复若需要区分同一媒体上的两次刷新，必须有可核对的请求身份。先明确协议如何携带该身份，再作兼容性决策。只在退出时清空画面，无法处理已经发出的旧回复。
 
@@ -98,7 +98,7 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 
 当前有三个用户可能理解为“更新好了”的时点。安装记录指向新包，控制实例完成初始化，用户依赖的入口第一次可用。三者有时相隔几天，尤其是按需启动的插件。
 
-[安装器](../../crates/iris-plugin-host/src/installation.rs#L583)对符合条件的 Wasm 原地更新保留上一版，纯声明包直接确认。[协调器](../../crates/iris-plugin-host/src/hub/worker.rs#L414)等待初始化成功并检查待处理工作，在排空待发送请求之前调用确认。[确认安装](../../crates/iris-plugin-host/src/installation.rs#L738)时取走 `previous_good` 并尝试删除旧对象，之后才进入[运行期故障处理](../../crates/iris-plugin-host/src/hub/worker.rs#L925)。[暂存文件恢复](../../crates/iris-plugin-host/src/storage.rs#L159)已经处理了记录确认和状态提交之间的中断，不能把这两个步骤的先后顺序直接等同于数据丢失。
+[安装器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation.rs#L583)对符合条件的 Wasm 原地更新保留上一版，纯声明包直接确认。[协调器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs#L414)等待初始化成功并检查待处理工作，在排空待发送请求之前调用确认。[确认安装](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/installation.rs#L738)时取走 `previous_good` 并尝试删除旧对象，之后才进入[运行期故障处理](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs#L925)。[暂存文件恢复](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/storage.rs#L159)已经处理了记录确认和状态提交之间的中断，不能把这两个步骤的先后顺序直接等同于数据丢失。
 
 复验中，新版在第一条业务命令失败时已经是 `Confirmed`，没有上一版记录，宿主暂停了本次运行。这符合[现行初始化保障](../PLUGINS.md#L166)。[产品草案](../plugin-workbench/01-product.md#L344)还设想验证必要入口和纯声明作品首次应用。这里要先决定用户能依赖哪一级承诺。
 
@@ -117,14 +117,14 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 | 改默认外观或一次切换布局与播放设置 | 主题和预设 | 需要保持外观、设置基线和临时覆盖各自的含义 |
 | 做账户配置、搜索参数或插件自有按钮 | [Widget 与表单](../../crates/iris-api/src/workbench.rs#L400) | 按钮回传插件的 `action_id`，需控制实例解释和反馈 |
 | 做影院、唱盘和原生媒体控制 | [ViewNode、ViewBinding、ViewAction](../../crates/iris-api/src/workbench_view/schema.rs#L33) | 可组合宿主规定的数据和动作，不能直接绑定任意插件私有动作 |
-| 把工具嵌入另一个工作台 | [组件槽](../../crates/iris/src/ui/workbench_view/layout/mod.rs#L641) | 按 `slot_kind` 匹配，仍使用工作台动作集。匹配项会全部排列 |
+| 把工具嵌入另一个工作台 | [组件槽](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/mod.rs#L641) | 按 `slot_kind` 匹配，仍使用工作台动作集。匹配项会全部排列 |
 | 用 Wasm 生成局部图形 | [DecorNode](../../crates/iris-api/src/workbench_view/schema.rs#L230) | 只返回非交互图元，命中、焦点和播放操作仍由宿主决定 |
 
 **用真实作者场景检验。** 观影统计插件能在自己的侧栏里做“重置计时”，又能贡献一个声明式播放按钮。作者若想把“重置计时”原样放进影院工具槽，现有 `ViewAction` 没有相应动作，也没有指向组件提供者公开命令的声明。这会迫使作者把功能留在外部面板，或要求播放器每次新增一种业务动作。单纯增加更多布局节点解决不了它。
 
 建议先确定工作台的定位。如果只承诺组合宿主动作，就在作者文档、模板和检查器中明确列出边界。若希望跨插件使用业务按钮，优先试验一个真实需求，让组件能调用**提供者自己已经公开的命令**。命令由宿主解析，保留提供者、挂载、用户操作和取消关系。外层工作台不接收私有数据，不代替提供者持有权限。宿主继续控制通用播放、布局、焦点和恢复。等这个场景可用后再判断是否需要数据绑定，不先建设通用插件间消息总线。
 
-**现有接口里已有一处可验证的不一致。** [包校验](../../crates/iris-plugin-host/src/package/bundle.rs#L185)把组件视图中的区域合入提供者自己的集合，[节点校验器](../../crates/iris-api/src/workbench_view/validate.rs#L946)允许区域出现在组件中。[渲染器](../../crates/iris/src/ui/workbench_view/layout/mod.rs#L682)用组件提供者的上下文绘制，[刷新逻辑](../../crates/iris/src/ui/workbench_view/mod.rs#L1164)却只枚举主工作台所属包，并从主视图查画布。由此推断，独立供应组件的插件可能只有静态回退。该项为代码推演，未做实窗验证。
+**现有接口里已有一处可验证的不一致。** [包校验](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/package/bundle.rs#L185)把组件视图中的区域合入提供者自己的集合，[节点校验器](../../crates/iris-api/src/workbench_view/validate.rs#L946)允许区域出现在组件中。[渲染器](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/layout/mod.rs#L682)用组件提供者的上下文绘制，[刷新逻辑](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/mod.rs#L1164)却只枚举主工作台所属包，并从主视图查画布。由此推断，独立供应组件的插件可能只有静态回退。该项为代码推演，未做实窗验证。
 
 **验收。** 分开安装纯声明影院和有自己逻辑的工具插件。验证两个同类提供者同时出现时能辨认来源，窄窗口能操作，触发只到正确的提供者，卸载后旧回调失效。动态区域要么按真正的组件和画布调度，要么在校验阶段清楚说明能力边界。保留零 Wasm 的纯声明创作路径。
 
@@ -134,8 +134,8 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 
 本次变更有两个值得在发布前固定证据的地方。
 
-- **宿主下发。** [字幕路由](../../crates/iris-plugin-host/src/subtitle_transfer.rs#L309)为宿主中介模式生成端点序号，[事件](../../crates/iris-api/src/v2/wire.rs#L235)将其编码为可选字段。旧 Rust 事件类型允许忽略额外字段，不能据此断言旧包损坏。反过来，成功解码也不能证明旧插件知道如何选择第二个端点。应分别验证旧单端点插件、新多端点插件和不支持选路的组合，尤其要保证无法选路时不会假装成功。
-- **插件上行。** HEAD 曾为普通控制命令查找第一个匹配规则。工作区[改为默认归插件，显式命令归规则](../../crates/iris-app/src/plugins/dispatch.rs#L1582)。这个方向消除了清单顺序依赖。同一个旧包的冲突归属和提示可能变化，需要确定原来的推断是否属于已承诺行为。用同一份旧包对照结果，若破坏已发布契约则按仓库策略切换不兼容系列，避免引入猜测旧意图的分支。
+- **宿主下发。** [字幕路由](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/subtitle_transfer.rs#L309)为宿主中介模式生成端点序号，[事件](../../crates/iris-api/src/v2/wire.rs#L235)将其编码为可选字段。旧 Rust 事件类型允许忽略额外字段，不能据此断言旧包损坏。反过来，成功解码也不能证明旧插件知道如何选择第二个端点。应分别验证旧单端点插件、新多端点插件和不支持选路的组合，尤其要保证无法选路时不会假装成功。
+- **插件上行。** HEAD 曾为普通控制命令查找第一个匹配规则。工作区[改为默认归插件，显式命令归规则](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/dispatch.rs#L1582)。这个方向消除了清单顺序依赖。同一个旧包的冲突归属和提示可能变化，需要确定原来的推断是否属于已承诺行为。用同一份旧包对照结果，若破坏已发布契约则按仓库策略切换不兼容系列，避免引入猜测旧意图的分支。
 
 [发布工作流](../../.github/workflows/release-package.yml#L221)使用候选程序[检查社区归档](../../scripts/release/community_plugins.py#L62)。它能验证实际下载的包、版本、摘要与清单。它不执行第三方 Wasm，也不复现同一安装的历史状态。[官方包运行冒烟](../../scripts/release/package.py#L981)验证的是另外一组产品路径。
 
@@ -147,14 +147,14 @@ A、B、C 有独立可复现的后果，适合进入实现排期。D 涉及已�
 
 | 编号 | 发现与依据 | 最小验证 |
 | --- | --- | --- |
-| 01 | [预设激活](../../crates/iris-app/src/plugins/lifecycle.rs#L649)在冷启动时调用带 UI 占用的激活，已就绪时只发事件。[停用](../../crates/iris-app/src/plugins/lifecycle.rs#L669)未对称释放。宿主的[窗口集合](../../crates/iris-plugin-host/src/hub/dispatch.rs#L218)也分不出同窗多个占用理由 | 冷、热启动分别切入切出同一预设，比较无其他依赖时的待机状态。再叠加一个需要继续保留的工具栏 |
-| 02 | [待发意图](../../crates/iris-app/src/plugins/lifecycle.rs#L883)把普通命令绑定到媒体。[宿主已接收的 Command](../../crates/iris-plugin-host/src/scope.rs#L75)按窗口上下文处理。冷、热状态下点击相同命令可能出现不同的切媒行为 | 加载期间点击“打开设置”随即切片，与已就绪场景比较。只对确实依赖旧媒体的动作要求取消 |
-| 03 | [区域刷新](../../crates/iris/src/ui/workbench_view/mod.rs#L1206)先登记已刷新，再忽略请求返回值。[应用层](../../crates/iris-app/src/plugins/reconcile.rs#L131)在章节非空且未授予读取章节时拒绝请求 | 测试无需章节的装饰遇到带章节媒体，以及队列繁忙后能否恢复。保持章节按授权投影 |
-| 04 | [来源摘要](../../crates/iris-plugin-host/src/hub/jobs.rs#L557)、[安装确认与故障记录](../../crates/iris-plugin-host/src/hub/worker.rs#L562)有协调线程直接读写磁盘的路径。共享线程也负责其他插件通知 | 先测慢盘或安装锁竞争时另一插件的命令延迟。没有测量前不调整执行器 |
-| 05 | [故障状态映射](../../crates/iris-plugin-host/src/hub/plugin_state.rs#L368)将各类 `Failed` 都投影为 `SecurityBlocked`。[详情提示](../../crates/iris/src/ui/strings/settings/workspace.rs#L244)称手动命令仍可用，[调度侧](../../crates/iris-plugin-host/src/hub/dispatch.rs#L591)会拒绝自动暂停中的直接派发 | 对运行故障、安装 I/O 失败、版本隔离分别检查提示和可用按钮。明确是否须先手动重试 |
-| 06 | [事件订阅校验](../../crates/iris-api/src/v2/manifest.rs#L207)验证标识和重复项。[运行时](../../crates/iris-plugin-host/src/runtime/events.rs#L34)识别固定事件名。普通订阅又不负责[唤醒待机实例](../../crates/iris-plugin-host/src/hub/dispatch.rs#L615) | 作者工具对拼错的已知事件名给诊断。演示订阅、唤醒、恢复快照的差异，避免把增量通知理解为完整历史 |
-| 07 | [自动规则](../../crates/iris-api/src/v2/manifest.rs#L65)可以声明多条，默认唤醒以[整个插件是否有默认启用规则](../../crates/iris-plugin-host/src/hub.rs#L169)决定。[窗口选择](../../crates/iris/src/ui/settings/plugins/detail.rs#L243)按媒体类型登记 | 同一插件有两条规则时验证设置页能否准确解释“允许唤醒”和“选择哪条规则控制” |
-| 08 | [自动化提交](../../crates/iris-app/src/playback/state.rs#L121)和[释放](../../crates/iris-app/src/playback/state.rs#L840)明确保存、恢复倍速基线。其他键释放控制权未在这里还原先前值 | 按画幅、去隔行、均衡、字幕分别验证禁用与换片后的值。先明确哪些结果应保留，禁止盲目恢复已失效的轨道编号 |
+| 01 | [预设激活](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L649)在冷启动时调用带 UI 占用的激活，已就绪时只发事件。[停用](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L669)未对称释放。宿主的[窗口集合](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs#L218)也分不出同窗多个占用理由 | 冷、热启动分别切入切出同一预设，比较无其他依赖时的待机状态。再叠加一个需要继续保留的工具栏 |
+| 02 | [待发意图](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/lifecycle.rs#L883)把普通命令绑定到媒体。[宿主已接收的 Command](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/scope.rs#L75)按窗口上下文处理。冷、热状态下点击相同命令可能出现不同的切媒行为 | 加载期间点击“打开设置”随即切片，与已就绪场景比较。只对确实依赖旧媒体的动作要求取消 |
+| 03 | [区域刷新](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/workbench_view/mod.rs#L1206)先登记已刷新，再忽略请求返回值。[应用层](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/plugins/reconcile.rs#L131)在章节非空且未授予读取章节时拒绝请求 | 测试无需章节的装饰遇到带章节媒体，以及队列繁忙后能否恢复。保持章节按授权投影 |
+| 04 | [来源摘要](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/jobs.rs#L557)、[安装确认与故障记录](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/worker.rs#L562)有协调线程直接读写磁盘的路径。共享线程也负责其他插件通知 | 先测慢盘或安装锁竞争时另一插件的命令延迟。没有测量前不调整执行器 |
+| 05 | [故障状态映射](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/plugin_state.rs#L368)将各类 `Failed` 都投影为 `SecurityBlocked`。[详情提示](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/strings/settings/workspace.rs#L244)称手动命令仍可用，[调度侧](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs#L591)会拒绝自动暂停中的直接派发 | 对运行故障、安装 I/O 失败、版本隔离分别检查提示和可用按钮。明确是否须先手动重试 |
+| 06 | [事件订阅校验](../../crates/iris-api/src/v2/manifest.rs#L207)验证标识和重复项。[运行时](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/runtime/events.rs#L34)识别固定事件名。普通订阅又不负责[唤醒待机实例](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub/dispatch.rs#L615) | 作者工具对拼错的已知事件名给诊断。演示订阅、唤醒、恢复快照的差异，避免把增量通知理解为完整历史 |
+| 07 | [自动规则](../../crates/iris-api/src/v2/manifest.rs#L65)可以声明多条，默认唤醒以[整个插件是否有默认启用规则](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-plugin-host/src/hub.rs#L169)决定。[窗口选择](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris/src/ui/settings/plugins/detail.rs#L243)按媒体类型登记 | 同一插件有两条规则时验证设置页能否准确解释“允许唤醒”和“选择哪条规则控制” |
+| 08 | [自动化提交](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/playback/state.rs#L121)和[释放](https://github.com/Alpenl/iris/blob/a0453e7320117f7a67bff1612b89a83cf6a1cd97/crates/iris-app/src/playback/state.rs#L840)明确保存、恢复倍速基线。其他键释放控制权未在这里还原先前值 | 按画幅、去隔行、均衡、字幕分别验证禁用与换片后的值。先明确哪些结果应保留，禁止盲目恢复已失效的轨道编号 |
 | 09 | [工作台旧索引](../plugin-workbench/README.md)仍描述 GPUI 0.2.2 和待实施阶段，[后续记录](../plugin-workbench/12-acceptance.md)与[现行架构](../ARCHITECTURE.md#L275)已进入其他阶段 | 给历史材料注明适用版本与当前入口。版本矩阵指向[升级指南](../PLUGIN_API_0_0_1_MIGRATION.md)，避免把产品草案当成已交付契约 |
 
 ## 五、建议的交付顺序

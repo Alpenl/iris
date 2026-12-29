@@ -14,6 +14,8 @@ python3 -B scripts/dev.py task M3-2c
 
 ## 旧端封存
 
+`python3 -B scripts/legacy_snapshot.py --artifacts out/legacy-0.0.67` 只读[冻结清单](../scripts/fixtures/iris-legacy-release.json)、本地 Git 对象与指定副本。先取得对应的公开更新清单和签名、六个插件各自的原包与校验清单。副本保存在忽略目录，另留授权的离线备份。命令不访问网络、不安装或执行包。缺少原件、标签与平台时按输出区分无法核对的项目。发行页的文件摘要不能替代已安装程序。两端实装和原件上的真实操作仍按 M0-1a/c 跟进。
+
 [M0-1a](ACCEPTANCE.md#m0-1a) 从固定源码开始。在仓库根只读核对，缺少引用时如实登记，不用相近版本替代。
 
 ```sh
@@ -48,14 +50,16 @@ python3 -B scripts/iris-plugin.py --help
 
 首次联网准备时，可用 `python3 -B scripts/check-project.py --prepare` 准备锁定的依赖检查与 SDK 校验器所需 Cargo 缓存。普通检查缺缓存应报告缺项，不隐式重试联网。此步骤不代表已备齐完整构建所需工具链、媒体 SDK 或平台开发库。
 
-当前桌面代码面向 macOS 和 Windows x64。按[构建说明](../README.md#build-from-source)准备 libmpv。macOS 本地可用 Homebrew 的 mpv，Windows MSVC 需要导入库及可加载的 DLL。Linux 是重写版首发目标，须完成平台接入和实机验证。以下命令使用当前包名，构建调试程序并检查版本，不需要正式账号或签名凭据。
+M0-3a 使用开发身份 `iris-next-dev`。每个进程单独持有临时资料目录和锁，结束释放。遇到旧版 `IRIS_SETTINGS` 或 `IRIS_DATA_DIR` 会在创建目录前拒绝启动。它不接入旧通信、凭据、日志、安装注册或更新渠道。用专用测试会话清除这些覆盖后运行。
 
 ```sh
 cargo build --locked -p iris
-cargo run --locked -p iris -- --version
+cargo run --locked -p iris -- --check-startup
+cargo test --locked -p iris-core -p iris-app
+python3 -B scripts/dev.py test playback --workspace
 ```
 
-需要运行播放器时，先准备隔离测试资料和合成媒体。使用开发版控件预览可自动启动临时实例，见[打开控件预览](#打开控件预览)。本地开发库只用于开发验证，分发须走[受信构建](RELEASE.md)。提交前按变更运行 `python3 -B scripts/dev.py check`，并补齐专项测试和真实桌面操作。[现行检查说明](#选取检查)列出选择逻辑和 Windows 的动态库路径设置。
+`--check-startup` 可附一个可读本地文件，验证输入、会话建立和退出，不计首帧。单独的领域与应用测试无需图形和媒体库。全工作区需要本机 libmpv，Windows MSVC 还需导入库与 DLL。用 `MPV_LIB_DIR` 指向验证过的运行库。开发库只用于开发验证，正式分发见[受信构建](RELEASE.md)。提交前运行 `python3 -B scripts/dev.py check`。
 
 ## M0 起的目标开发流程
 
@@ -122,19 +126,20 @@ python3 -B scripts/dev.py check --dry-run
 python3 -B scripts/dev.py check --base origin/main --dry-run
 python3 -B scripts/dev.py check
 python3 -B scripts/dev.py test playback
-python3 -B scripts/dev.py test photo
 ```
 
 - `doctor` 显示平台、架构、提交、Rust 版本和工具状态。环境变量只显示是否设置。可选的 FFmpeg、ffprobe、libx264 和 cargo-deny 缺失会单列。libmpv 只检查开发库和 Windows 运行库文件，实际链接和加载还需编译测试。构建插件另需 `wasm32-unknown-unknown` 目标。
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
-- **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-core`、`iris-plugin-host`、`iris-app`、`iris`）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；若需手动直接执行 `cargo test`，先在当前 PowerShell 会话执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
+- **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；若需手动直接执行 `cargo test`，先在当前 PowerShell 会话执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
-- `test playback` 串行运行核心状态机、目录跳过设置、应用播放编排、窗口隔离和无头会话测试。任一组零命中、进程失败或测试输出不完整时返回非零。可加 `--dry-run` 看过滤条件。
-- `test photo` 检查照片头、方向与缩放、快捷键、翻页、幻灯片、缩略图和评分事务。每个过滤条件都要有通过的测试。这个命令无需桌面，也不会生成[实窗验收记录](TESTING.md#照片实测脚本)。
+- `test playback` 覆盖代次、重复打开、迟到结果、关闭以及独立进程启动。使用 `--workspace` 可复用这次 Cargo 构建给出的实际测试程序。零命中、部分命中、测试程序不匹配或执行失败均返回非零。
+- 旧版 `test photo`、照片实窗、旧控件预览、账号、V2 宿主和旧性能采集需要[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)与对应构建。不要把旧端记录作为本分支验收。
 
-CI 在工作区构建后运行 `test photo --workspace`，直接使用同一组 Rust 测试程序。`test photo --desktop` 单独运行实窗测试，要求已经构建同一提交的 devtools 程序。可加 `--dry-run` 查看命令。各项彼此独立，失败后继续跑其余项，最后统一返回非零。见[实窗验收及图册生成](TESTING.md#照片实测脚本)。
+当前 Checks 在平台上验证 `test playback --workspace` 与启动。Linux 无头验证单独执行领域和应用测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。
 
 ## 打开控件预览
+
+本节和下方原播放器实测、图册及性能比较步骤仅供冻结检出使用。构建空间管理适用于当前分支。
 
 在可见桌面上使用调试版或启用 `devtools` 的开发构建。Windows 将程序路径换成 `target/debug/iris.exe`。
 
