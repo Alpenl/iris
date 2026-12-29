@@ -1,7 +1,7 @@
 //! Exercise the renderer handoff with a real offscreen mpv session.
 
 use super::*;
-use crate::{LocalOpenIntent, MediaOpenCommit};
+use crate::{MediaOpenCommit, MediaOpenIntent};
 use iris_core::player::prepare;
 
 fn check_photo_fallback(private: bool) {
@@ -37,9 +37,9 @@ fn check_photo_fallback(private: bool) {
     assert!(Store::load_from_dir(&store_dir).recent().is_empty());
 
     // A late completion from a superseded preparation cannot change the presenter.
-    let stale = app.begin_local_uri_open(uri.clone(), LocalOpenIntent::PhotoFallback);
+    let stale = app.begin_local_uri_open(uri.clone(), MediaOpenIntent::PhotoFallback);
     app.cancel_in_flight_media_loads();
-    let generation = app.begin_local_uri_open(uri.clone(), LocalOpenIntent::PhotoFallback);
+    let generation = app.begin_local_uri_open(uri.clone(), MediaOpenIntent::PhotoFallback);
     assert!(matches!(
         app.commit_prepared_local_open(stale, prepare(&path, None), Instant::now()),
         MediaOpenCommit::StaleGeneration

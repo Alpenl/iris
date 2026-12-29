@@ -21,7 +21,7 @@ use crate::catalog::{
     LocalRefreshTicket, NativeOpen, StepAction, StepOptions, StoreFlushIntent, TrashedPhotoOutcome,
     default_playlist_export_dir,
 };
-use crate::playback::{LocalOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
+use crate::playback::{MediaOpenIntent, NowPlayingSnapshot, SessionPort, SlideshowState};
 use crate::plugins::{DialCancelReason, PluginBatchOutcome};
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -147,11 +147,12 @@ impl<S: SessionPort> AppModel<S> {
     /// intact until the backend confirms the target, including across failed variant changes.
     pub(super) fn prepare_opened_media(&mut self, replay: Option<crate::QueueReplay>) {
         let session = self.playback.session();
-        let preserve_source = session.current_media_uri().as_ref().is_some_and(|uri| {
-            self.catalog.opening_manual_queue(uri)
+        let uri = session.current_media_uri();
+        let preserve_source = uri.as_ref().is_some_and(|uri| {
+            self.catalog.preparing_manual_queue() == Some(uri)
                 || self.catalog.retains_interrupted_source(uri, replay)
         });
-        self.catalog.clear_native_open();
+        self.catalog.admit_queue_selection(uri.as_ref());
         self.plugins.sync_media_open_state(session, preserve_source);
         if !self.plugins.opening_variant() {
             self.catalog
@@ -245,20 +246,20 @@ impl<S: SessionPort> AppModel<S> {
         self.playback.begin_local_load(first)
     }
 
-    pub fn begin_local_uri_open(&mut self, uri: MediaUri, intent: LocalOpenIntent) -> u64 {
+    pub fn begin_local_uri_open(&mut self, uri: MediaUri, intent: MediaOpenIntent) -> u64 {
         self.plugins.clear_active_stream_meta();
         self.catalog
-            .prepare_native_queue_item(Some(&uri), intent == LocalOpenIntent::ManualQueue);
+            .prepare_native_queue_item(Some(&uri), intent == MediaOpenIntent::ManualQueue);
         self.playback.begin_uri_load(Some(uri), intent)
     }
 
     pub fn begin_remote_stream_open(
         &mut self,
         uri: &MediaUri,
-        manual_queue: bool,
+        intent: MediaOpenIntent,
     ) -> (u64, HttpCancel, Arc<futures::lock::Mutex<()>>) {
         self.catalog
-            .prepare_native_queue_item(Some(uri), manual_queue);
+            .prepare_native_queue_item(Some(uri), intent == MediaOpenIntent::ManualQueue);
         let generation = self.playback.begin_remote_load();
         let (cancel, slot) = self.catalog.begin_remote_load();
         (generation, cancel, slot)
@@ -296,6 +297,11 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     fn navigation_uri(&self) -> Option<MediaUri> {
+        // HTTP and plugin resolves have no pending local load. The latest
+        // queue click still owns turns from the start of preparation.
+        if let Some(uri) = self.catalog.preparing_manual_queue() {
+            return Some(uri.clone());
+        }
         let (uri, replay) = if let Some((uri, intent)) = self.playback.pending_local_open() {
             (uri.clone(), intent.replay())
         } else if let Some(failed) = self.playback.failed_photo_uri() {
@@ -398,6 +404,13 @@ impl<S: SessionPort> AppModel<S> {
         );
         // A restored occurrence can replace an alias without changing the length.
         self.save_queue_change(self.catalog.queue().revision() != queue_revision);
+        // A single-row wrap can only seek the track that actually loaded.
+        if matches!(action, StepAction::ReplayCurrent)
+            && (self.loaded_media_uri().as_ref() != current
+                || current.is_some_and(|uri| self.catalog.opening_manual_queue(uri)))
+        {
+            return StepAction::Noop;
+        }
         if let StepAction::PluginPlaylist(ref mut out) = action {
             self.reconcile_plugin_outcome(out);
         }
@@ -1052,7 +1065,7 @@ impl<S: SessionPort> AppModel<S> {
         {
             let uri = slides.shuffled_target(&self.filtered_photos(), &current)?;
             StepAction::OpenMediaUri {
-                replay: None,
+                intent: self.catalog.photo_turn_intent(&current),
                 uri,
                 title: None,
             }
@@ -1178,7 +1191,7 @@ impl AppModel<Session> {
         let Some(intent) = self.playback.accept_prepared_local_load(generation) else {
             return MediaOpenCommit::StaleGeneration;
         };
-        if intent == LocalOpenIntent::PhotoFallback {
+        if intent == MediaOpenIntent::PhotoFallback {
             self.catalog.clear_native_preparation();
             let session = self.playback.session_mut();
             if !session.is_native_photo() {
@@ -1228,7 +1241,7 @@ impl AppModel<Session> {
         &mut self,
         generation: u64,
         req: RemoteMediaRequest,
-        replay: Option<crate::QueueReplay>,
+        intent: MediaOpenIntent,
         now: Instant,
     ) -> MediaOpenCommit {
         if !self.playback.accept_prepared_load(generation) {
@@ -1247,7 +1260,7 @@ impl AppModel<Session> {
             .open_remote(req, &self.workbench.settings, resume)
         {
             Ok(()) => {
-                self.finish_native_open(replay);
+                self.finish_native_open(intent.replay());
                 self.opened_commit(None)
             }
             Err(error) => {

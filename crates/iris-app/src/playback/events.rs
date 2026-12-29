@@ -15,7 +15,7 @@ use super::ports::{
 };
 use super::speed_boost::SpeedBoostCancelReason;
 use super::state::{
-    LocalOpenIntent, NOW_PLAYING_MIN_INTERVAL, PendingSubtitle, PlaybackClaimState,
+    MediaOpenIntent, NOW_PLAYING_MIN_INTERVAL, PendingSubtitle, PlaybackClaimState,
     PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,
     is_actively_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
@@ -500,14 +500,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.
     pub fn begin_local_load(&mut self, pending_path: Option<PathBuf>) -> u64 {
-        self.begin_uri_load(pending_path.map(MediaUri::Local), LocalOpenIntent::Select)
+        self.begin_uri_load(pending_path.map(MediaUri::Local), MediaOpenIntent::Select)
     }
 
     /// Starts a local or archive media preparation, advancing `load_generation`.
     pub fn begin_uri_load(
         &mut self,
         pending_uri: Option<MediaUri>,
-        intent: LocalOpenIntent,
+        intent: MediaOpenIntent,
     ) -> u64 {
         self.begin_load(pending_uri.map(|uri| (uri, intent)), false)
     }
@@ -522,7 +522,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.begin_load(None, true)
     }
 
-    fn begin_load(&mut self, local: Option<(MediaUri, LocalOpenIntent)>, external: bool) -> u64 {
+    fn begin_load(&mut self, local: Option<(MediaUri, MediaOpenIntent)>, external: bool) -> u64 {
         self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.advance_load(false);
         self.load.pending_local = local;
@@ -585,7 +585,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub(crate) fn accept_prepared_local_load(
         &mut self,
         generation: u64,
-    ) -> Option<LocalOpenIntent> {
+    ) -> Option<MediaOpenIntent> {
         let intent = self.load.pending_local.as_ref()?.1;
         self.accept_prepared_load(generation).then_some(intent)
     }

@@ -1561,7 +1561,7 @@ fn start_queued_plugin_row(
             else {
                 panic!("expected a plugin row")
             };
-            app.resolve_plugin_uri(
+            let out = app.resolve_plugin_uri(
                 plugin_id,
                 source_id,
                 entry_id,
@@ -1569,6 +1569,9 @@ fn start_queued_plugin_row(
                 manual,
                 Instant::now(),
             );
+            for effect in &out.effects {
+                app.apply_plugin_media_side_effect(effect, Instant::now());
+            }
         }
         _ => unreachable!(),
     }
@@ -1606,24 +1609,24 @@ fn native_queue_open(
     app: &mut crate::model::AppModel<super::support::FakePlayer>,
     delta: isize,
 ) -> (iris_core::media_uri::MediaUri, Option<crate::QueueReplay>) {
-    let crate::StepAction::OpenMediaUri { uri, replay, .. } =
+    let crate::StepAction::OpenMediaUri { uri, intent, .. } =
         app.step_media(delta, true, Instant::now())
     else {
         panic!("expected native queue step")
     };
-    (uri, replay)
+    (uri, intent.replay())
 }
 
 fn start_http_probe(
     app: &mut crate::model::AppModel<super::support::FakePlayer>,
     uri: &iris_core::media_uri::MediaUri,
-    manual: bool,
+    intent: crate::MediaOpenIntent,
 ) {
     let _ = app.prepare_direct_remote_entry();
     app.cancel_in_flight_media_loads();
     app.save_current_progress_sync();
     assert!(app.advance_plugin_media().0);
-    let _probe = app.begin_remote_stream_open(uri, manual);
+    let _probe = app.begin_remote_stream_open(uri, intent);
 }
 
 #[test]
@@ -1643,7 +1646,7 @@ fn native_cut_in_can_only_consume_an_item_after_it_loaded() {
     app.playback.session_mut().uri = Some(a.clone());
     app.finish_media_open();
     assert_eq!(native_queue_open(&mut app, 1), (b.clone(), None));
-    start_http_probe(&mut app, &b, false);
+    start_http_probe(&mut app, &b, crate::MediaOpenIntent::Select);
     let path = rig.dir.0.join("queue.json");
     let saved = std::fs::read(&path).unwrap();
     assert_eq!(app.playback.session_mut().uri, Some(a));
@@ -1704,8 +1707,8 @@ fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
     // A stale replay and a manual selection of the same file cannot claim
     // the cut-in. A current Previous keeps the cursor through preparation.
     for intent in [
-        crate::LocalOpenIntent::Replay(stale.unwrap()),
-        crate::LocalOpenIntent::Select,
+        crate::MediaOpenIntent::Replay(stale.unwrap()),
+        crate::MediaOpenIntent::Select,
     ] {
         app.begin_local_uri_open(first.clone(), intent);
         assert!(!app.can_step_media(-1));
@@ -1714,7 +1717,7 @@ fn native_previous_returns_to_the_plugin_group_after_the_removal_gap_expires() {
     let (uri, replay) = native_queue_open(&mut app, -1);
     assert_eq!(uri, first);
     let generation =
-        app.begin_local_uri_open(uri.clone(), crate::LocalOpenIntent::Replay(replay.unwrap()));
+        app.begin_local_uri_open(uri.clone(), crate::MediaOpenIntent::Replay(replay.unwrap()));
     assert!(app.can_step_media(-1));
     assert_eq!(native_queue_open(&mut app, -1), (first.clone(), replay));
     let intent = app.playback.accept_prepared_local_load(generation).unwrap();
@@ -1773,7 +1776,7 @@ fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
         let (uri, replay) = native_queue_open(&mut app, -1);
         assert_eq!(uri, a);
         assert!(replay.is_some());
-        start_http_probe(&mut app, &a, false);
+        start_http_probe(&mut app, &a, crate::MediaOpenIntent::Select);
         assert!(app.cancel_in_flight_media_loads());
         assert_eq!(app.playlist_view().current_queue_index(), Some(0));
         assert_eq!(app.catalog.queue_played()[0].item.uri, a);
@@ -1792,13 +1795,13 @@ fn native_previous_restores_only_the_confirmed_current_history_occurrence() {
                 Kind::Audio
             ))),
             CancelNextProbe => {
-                start_http_probe(&mut app, &a, false);
+                start_http_probe(&mut app, &a, crate::MediaOpenIntent::Select);
                 assert!(app.cancel_in_flight_media_loads());
             }
             Supersede => {
                 // Reopening the same URI replaces the session, whereas merely
                 // probing and cancelling a second request leaves it intact.
-                start_http_probe(&mut app, &a, false);
+                start_http_probe(&mut app, &a, crate::MediaOpenIntent::Select);
                 app.catalog.cancel_remote_load();
                 app.playback.commit_media_open_generation();
                 app.finish_media_open();
@@ -1850,7 +1853,7 @@ fn native_queue_only_highlights_the_confirmed_occurrence() {
                 .row_key(PlaylistVirtualRow::PlayedQueue { played_index: 0 })
                 .unwrap();
             let Some(crate::StepAction::OpenMediaUri {
-                replay: Some(target),
+                intent: crate::MediaOpenIntent::Replay(target),
                 ..
             }) = app.replay_queue_item(&key, Instant::now())
             else {
@@ -1893,6 +1896,91 @@ fn native_queue_only_highlights_the_confirmed_occurrence() {
         );
         app.shutdown_plugins();
     }
+}
+
+#[test]
+fn pending_manual_turn_cannot_replay_the_previous_track_for_a_single_row() {
+    use crate::{MediaOpenIntent, StepAction, sidebar_pages::PlaylistVirtualRow};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    for plugin in [false, true] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let mut app = queue_model(&mut rig);
+        let source = MediaUri::Local("source.mp3".into());
+        app.playback.session_mut().uri = Some(source.clone());
+        app.finish_media_open();
+        if plugin {
+            app.queue_visit_entry(visit, &first, false);
+            start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 }, true);
+        } else {
+            let http = MediaUri::HttpUrl("https://example.org/probe".into());
+            assert!(app.push_queue_item(QueueItem::new(http.clone(), "B", Kind::Audio)));
+            start_http_probe(&mut app, &http, MediaOpenIntent::ManualQueue);
+        }
+        assert_eq!(app.playback.session().uri.as_ref(), Some(&source));
+        // Hardware keys can bypass the disabled Previous/Next buttons.
+        for delta in [-1, 1] {
+            assert!(!app.can_step_media(delta));
+            let action = app.step_media(delta, true, Instant::now());
+            assert!(
+                matches!(action, StepAction::Noop),
+                "plugin={plugin}: {action:?}"
+            );
+        }
+        if plugin {
+            wait_for_queued_open(&mut app);
+        } else {
+            app.catalog.cancel_remote_load();
+            app.playback.commit_media_open_generation();
+            app.playback.session_mut().uri = Some(app.catalog.queue().get(0).unwrap().uri.clone());
+            app.playback.session_mut().loaded = false;
+            app.finish_media_open();
+        }
+        assert!(matches!(
+            app.step_media(1, true, Instant::now()),
+            StepAction::Noop
+        ));
+        confirm_queued_open(&mut app);
+        for delta in [-1, 1] {
+            assert!(matches!(
+                app.step_media(delta, true, Instant::now()),
+                StepAction::ReplayCurrent
+            ));
+        }
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
+fn pending_manual_turn_follows_plugin_and_http_selections_without_consuming_the_cut_in() {
+    use crate::{MediaOpenIntent, StepAction, sidebar_pages::PlaylistVirtualRow};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    let (_server, mut rig, visit, first) = group_visit();
+    let (mut app, _) = start_cut_in(&mut rig, visit, &first);
+    let http = MediaUri::HttpUrl("https://example.org/probe".into());
+    let local = MediaUri::Local("D.mp3".into());
+    for uri in [&http, &local] {
+        assert!(app.push_queue_item(QueueItem::new(uri.clone(), "Same", Kind::Audio)));
+    }
+    let cursor = app.catalog.queue().cursor().cloned();
+    start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 1 }, true);
+    for admitted in [false, true] {
+        if admitted {
+            wait_for_queued_open(&mut app);
+        }
+        assert!(app.can_step_media(1));
+        assert!(matches!(app.step_media(1, true, Instant::now()),
+            StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::ManualQueue, .. } if uri == http));
+    }
+    start_http_probe(&mut app, &http, MediaOpenIntent::ManualQueue);
+    assert!(matches!(app.step_media(1, true, Instant::now()),
+        StepAction::OpenMediaUri { uri, intent: MediaOpenIntent::ManualQueue, .. } if uri == local));
+    assert!(app.cancel_in_flight_media_loads());
+    assert_eq!(app.catalog.queue().cursor(), cursor.as_ref());
+    assert_eq!(app.catalog.queue().len(), 4);
+    assert!(app.catalog.queue_played().is_empty());
+    app.shutdown_plugins();
 }
 
 #[test]
@@ -2532,6 +2620,65 @@ fn cut_in_next_does_not_consume_a_resolving_or_failed_successor() {
 }
 
 #[test]
+fn pending_manual_turn_distinguishes_the_clicked_alias_from_the_removed_track() {
+    use crate::{MediaOpenIntent, StepAction, sidebar_pages::PlaylistVirtualRow};
+    use iris_core::{catalog::QueueItem, library::Kind, media_uri::MediaUri};
+
+    for admitted in [false, true] {
+        let (_server, mut rig, visit, first) = group_visit();
+        let (mut app, alias) = start_cut_in(&mut rig, visit, &first);
+        assert_eq!(app.remove_queue_at(0).unwrap().title, "A2");
+        app.queue_visit_entry(visit, &alias, true);
+        assert!(app.push_queue_item(QueueItem::new(
+            MediaUri::Local("C.mp3".into()),
+            "C",
+            Kind::Audio
+        )));
+        assert_eq!(app.catalog.queue().get(0).unwrap().title, "A1");
+        start_queued_plugin_row(&mut app, PlaylistVirtualRow::Queue { queue_index: 0 }, true);
+        if admitted {
+            wait_for_queued_open(&mut app);
+        }
+        for removed in [false, true] {
+            if removed {
+                // B | C A2. Neither the original A2 gap at zero nor the new
+                // alias at the tail is where the clicked A1 was removed.
+                assert!(app.move_queue_slot(0, 1));
+                assert_eq!(app.remove_queue_at(1).unwrap().title, "A1");
+                app.queue_visit_entry(visit, &first, false);
+                assert_eq!(app.catalog.queue().get(2).unwrap().title, "A2");
+            }
+            let neighbors = if removed { ["C", "B"] } else { ["B", "C"] };
+            for (delta, expected) in [1, -1].into_iter().zip(neighbors) {
+                assert!(app.can_step_media(delta));
+                let action = app.step_media(delta, true, Instant::now());
+                assert!(
+                    matches!(&action, StepAction::OpenMediaUri {
+                    title: Some(title), intent: MediaOpenIntent::ManualQueue, ..
+                } if title == expected),
+                    "admitted={admitted} removed={removed} delta={delta}: {action:?}"
+                );
+            }
+        }
+        assert!(app.catalog.queue_played().is_empty());
+        assert_eq!(app.catalog.queue().len(), 3);
+        // Starting C releases the plugin decoder. Cancelling C must return
+        // to the original cut-in at gap zero, not the dropped A1 at gap one.
+        app.cancel_in_flight_media_loads();
+        assert!(app.advance_plugin_media().0);
+        app.begin_local_uri_open(
+            MediaUri::Local("C.mp3".into()),
+            MediaOpenIntent::ManualQueue,
+        );
+        assert!(app.cancel_in_flight_media_loads());
+        assert!(matches!(app.step_media(1, true, Instant::now()),
+            StepAction::OpenMediaUri { title: Some(title), .. } if title == "B"));
+        assert_eq!(app.catalog.queue_played()[0].item.title, "A2");
+        app.shutdown_plugins();
+    }
+}
+
+#[test]
 fn explicit_play_next_after_removal_opens_the_requested_alias_before_the_successor() {
     use crate::catalog::StepAction;
     use crate::sidebar_pages::PlaylistVirtualRow;
@@ -3144,7 +3291,7 @@ fn manual_http_probe_keeps_the_selected_occurrence_across_queue_edits() {
             "B",
             Kind::Audio,
         ));
-        start_http_probe(&mut app, &a, true);
+        start_http_probe(&mut app, &a, crate::MediaOpenIntent::ManualQueue);
         assert!(app.move_queue_slot(0, 1));
         if removed {
             assert_eq!(app.remove_queue_at(1).unwrap().title, "A2");
@@ -3207,7 +3354,7 @@ fn history_replay_without_a_live_row_does_not_claim_an_alias_added_later() {
             let key = app.playlist_view().row_key(history).unwrap();
             let Some(crate::StepAction::OpenMediaUri {
                 uri,
-                replay: Some(target),
+                intent: crate::MediaOpenIntent::Replay(target),
                 ..
             }) = app.replay_queue_item(&key, Instant::now())
             else {
@@ -3267,7 +3414,7 @@ fn loaded_uses_admission_privacy_for_plugin_and_http_history_and_progress() {
                 );
                 wait_for_queued_open(&mut app);
             } else {
-                start_http_probe(&mut app, &uri, true);
+                start_http_probe(&mut app, &uri, crate::MediaOpenIntent::ManualQueue);
                 app.catalog.cancel_remote_load();
                 app.playback.commit_media_open_generation();
                 app.playback.session_mut().uri = Some(uri.clone());

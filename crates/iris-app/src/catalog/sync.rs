@@ -19,7 +19,7 @@ use super::{
     CatalogController, CatalogItems, CatalogPage, CatalogRows, DirParent, FilterGap, PhotoFilter,
     PlaySourceOrigin, StepAction, favorite_record_key,
 };
-use crate::playback::SessionPort;
+use crate::playback::{MediaOpenIntent, SessionPort};
 use crate::plugins::{ActiveSource, PluginController};
 
 #[derive(Clone, Copy, Debug)]
@@ -1285,6 +1285,14 @@ impl CatalogController {
         Some((self.photos_from(next).next()?, None))
     }
 
+    pub(crate) fn photo_turn_intent(&self, current: &MediaUri) -> MediaOpenIntent {
+        if self.opening_manual_queue(current) {
+            MediaOpenIntent::ManualQueue
+        } else {
+            MediaOpenIntent::Select
+        }
+    }
+
     /// A photo-only step never consumes a pending queue insertion or changes the user's filter.
     /// Use the in-flight URI for rapid key repeats, which can be ahead of the displayed selection.
     pub(crate) fn photo_step_target(&self, current: &MediaUri, delta: isize) -> Option<StepAction> {
@@ -1296,7 +1304,7 @@ impl CatalogController {
         if queued || current.is_local() || current.is_archive() {
             let (uri, title) = self.photo_neighbor(current, dir, queued)?;
             return Some(StepAction::OpenMediaUri {
-                replay: None,
+                intent: self.photo_turn_intent(current),
                 uri: uri.clone(),
                 title: title.map(str::to_owned),
             });

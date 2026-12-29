@@ -17,7 +17,7 @@ use iris_core::settings::Settings;
 use super::{
     CatalogController, NativeOpen, NativePreparation, PlaySourceOrigin, ReturnSource, SourceOrigin,
 };
-use crate::playback::QueueReplay;
+use crate::playback::{MediaOpenIntent, QueueReplay};
 use crate::plugins::{
     ActiveSource, PluginBatchOutcome, PluginContext, PluginController, PluginPlaylistStep,
     SessionPort, SourceBrowseParams, remote_search_query,
@@ -94,7 +94,7 @@ pub enum StepAction {
     OpenMediaUri {
         uri: MediaUri,
         title: Option<String>,
-        replay: Option<QueueReplay>,
+        intent: MediaOpenIntent,
     },
     OpenCatalogItem(CatalogItem),
     PluginPlaylist(PluginBatchOutcome),
@@ -226,9 +226,7 @@ pub fn can_step_queue(
     delta: isize,
 ) -> bool {
     match current {
-        Some(current) => queue
-            .step_with_order(current, delta, true)
-            .is_some_and(|next| &next.uri != current || queue.current_position(current).is_none()),
+        Some(current) => queue.can_advance(current, delta),
         None => !queue.is_empty(),
     }
 }
@@ -754,11 +752,11 @@ impl CatalogController {
         self.queue.prepare_selection(None);
     }
 
-    /// Bind the choice to this preparation or HTTP probe, never to a later request.
+    /// Bind the choice to this preparation, HTTP probe or plugin resolve.
     pub(crate) fn prepare_native_queue_item(&mut self, uri: Option<&MediaUri>, manual: bool) {
-        self.jobs.native_preparation = uri.map(|uri| {
+        self.jobs.native_preparation = uri.map(|_| {
             if manual {
-                NativePreparation::ManualQueue(uri.clone())
+                NativePreparation::ManualQueue
             } else {
                 NativePreparation::Automatic
             }
@@ -774,6 +772,14 @@ impl CatalogController {
     pub(crate) fn clear_native_open(&mut self) {
         self.clear_native_preparation();
         self.discard_opening_native();
+    }
+
+    pub(crate) fn admit_queue_selection(&mut self, uri: Option<&MediaUri>) {
+        self.discard_opening_native();
+        if uri.is_some() && self.preparing_manual_queue() == uri {
+            self.queue.admit_selection();
+        }
+        self.clear_native_preparation();
     }
 
     pub(crate) fn admit_native(&mut self, generation: u64, uri: MediaUri, item: NativeOpen) {
@@ -798,9 +804,8 @@ impl CatalogController {
     }
 
     pub(crate) fn discard_opening_native(&mut self) {
-        if self.jobs.opening_native.take().is_some() {
-            self.queue.finish_admission(None);
-        }
+        self.jobs.opening_native = None;
+        self.queue.finish_admission(None);
     }
 
     pub(crate) fn confirm_manual_queue(&mut self, uri: &MediaUri) {
@@ -814,12 +819,17 @@ impl CatalogController {
             Some(NativePreparation::Directory(target)) if target == uri)
     }
 
+    pub(crate) fn preparing_manual_queue(&self) -> Option<&MediaUri> {
+        match &self.jobs.native_preparation {
+            Some(NativePreparation::ManualQueue) => self.queue.preparing_selection(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn opening_manual_queue(&self, uri: &MediaUri) -> bool {
         match &self.jobs.native_preparation {
-            Some(NativePreparation::ManualQueue(target)) => target == uri,
-            Some(_) => false,
-            None => matches!(self.opening_native(),
-                Some((_, target, NativeOpen::ManualQueue)) if target == uri),
+            Some(_) => self.preparing_manual_queue() == Some(uri),
+            None => self.queue.admitted_selection() == Some(uri),
         }
     }
 
@@ -846,12 +856,10 @@ impl CatalogController {
         uri: &MediaUri,
         replay: Option<QueueReplay>,
     ) -> NativeOpen {
-        self.discard_opening_native();
         if replay.is_some() {
             return NativeOpen::Queue(replay);
         }
-        if self.opening_manual_queue(uri) {
-            self.queue.admit_selection();
+        if self.preparing_manual_queue() == Some(uri) {
             return NativeOpen::ManualQueue;
         }
         if self.preparing_source(uri) || self.explicitly_selected(uri) {
@@ -948,11 +956,16 @@ impl CatalogController {
                 } else if self.queue_return.is_none() {
                     if matches!(uri, MediaUri::Plugin { .. }) {
                         // An alias inserted during resolve has its own retained entry.
-                        if self.queue_metadata.get(&uri) == entry.as_ref() {
-                            self.queue.select(Some(uri));
-                        } else if !self.queue.select_removed(&uri) {
-                            self.select_playlist_source(uri);
-                            return;
+                        if self.queue_metadata.get(&uri) == entry.as_ref()
+                            || self.queue.admitted_gap(&uri)
+                        {
+                            self.queue.finish_admission(Some(&uri));
+                        } else {
+                            self.queue.finish_admission(None);
+                            if !self.queue.select_removed(&uri) {
+                                self.select_playlist_source(uri);
+                                return;
+                            }
                         }
                     } else if self.queue.cursor() != Some(&uri) && self.queue.contains(&uri) {
                         self.queue.select(Some(uri));
@@ -1170,12 +1183,14 @@ impl CatalogController {
                 match next_q {
                     Some(q)
                         if current == Some(&q.uri)
-                            && self.queue.current_position(&q.uri).is_some() =>
+                            && self.queue.turn_position(&q.uri).is_some() =>
                     {
                         StepAction::ReplayCurrent
                     }
+                    // A turn already routed through the manual list must keep
+                    // that choice even if the preceding click never loads.
                     Some(q) => StepAction::OpenMediaUri {
-                        replay: None,
+                        intent: MediaOpenIntent::ManualQueue,
                         uri: q.uri,
                         title: Some(q.title),
                     },
@@ -1375,7 +1390,7 @@ impl CatalogController {
                 .cloned()
                 .map_or(StepAction::EndOfList, StepAction::OpenCatalogItem),
             ReturnSource::Standalone => StepAction::OpenMediaUri {
-                replay: None,
+                intent: MediaOpenIntent::Select,
                 title: self.store.recent_title(&back.anchor).map(str::to_owned),
                 uri: back.anchor,
             },
@@ -1419,7 +1434,7 @@ impl CatalogController {
             return Some(StepAction::OpenMediaUri {
                 uri,
                 title,
-                replay: Some(replay),
+                intent: MediaOpenIntent::Replay(replay),
             });
         };
         let (intent, folder) = self.queue_intent(plugins, &uri, Some(replay), false);
@@ -1483,7 +1498,7 @@ impl CatalogController {
             self.queue.select(Some(item.uri.clone()));
         }
         StepAction::OpenMediaUri {
-            replay: None,
+            intent: MediaOpenIntent::Select,
             uri: item.uri,
             title: Some(item.title),
         }
@@ -1635,7 +1650,7 @@ impl CatalogController {
             self.selected_source = None;
         }
         StepAction::OpenMediaUri {
-            replay: None,
+            intent: MediaOpenIntent::Select,
             uri: first.uri,
             title: Some(first.title),
         }

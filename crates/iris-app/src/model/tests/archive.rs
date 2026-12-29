@@ -7,7 +7,7 @@ use std::io::Write;
 
 use super::*;
 use crate::{
-    BookmarkAction, DirParent, DirRow, LocalOpenIntent, MediaOpenCommit, resolve_queue_paths,
+    BookmarkAction, DirParent, DirRow, MediaOpenCommit, MediaOpenIntent, resolve_queue_paths,
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::{prepare, prepare_archive};
@@ -124,7 +124,7 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     assert!(matches!(
         app.photo_step_target(1),
         Some(StepAction::OpenMediaUri {
-            replay: None,
+            intent: MediaOpenIntent::Select,
             uri,
             title: None,
         }) if uri == page1_uri
@@ -132,7 +132,7 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
     assert!(matches!(
         app.photo_step_target(-1),
         Some(StepAction::OpenMediaUri {
-            replay: None,
+            intent: MediaOpenIntent::Select,
             uri,
             title: None,
         }) if uri == page10_uri
@@ -158,7 +158,7 @@ fn archive_photo_browsing_natural_order_filmstrip_bookmarks_queue_and_read_only_
         .catalog()
         .cached_archive_scan(&archive_path)
         .expect("cached ArchiveDirectory available");
-    let gen2 = app.begin_local_uri_open(page1_uri.clone(), LocalOpenIntent::Select);
+    let gen2 = app.begin_local_uri_open(page1_uri.clone(), MediaOpenIntent::Select);
     assert_eq!(app.selected_photo_index(), Some(1));
     let mut prep2 = prepare_archive(&archive_path, Some("page_1.png"), Some(cached)).unwrap();
     assert!(prep2.select_native_photo((16, 10)));
@@ -253,7 +253,7 @@ fn archive_staged_media_cleans_up_private_temp_dir_on_switch_stop_and_shutdown()
 
     let gen1 = app.begin_local_uri_open(
         MediaUri::archive(&zip_path, "ep01.mp4"),
-        LocalOpenIntent::Select,
+        MediaOpenIntent::Select,
     );
     let _ = app.commit_prepared_local_open(gen1, Ok(prepared_video), Instant::now());
 
@@ -263,7 +263,7 @@ fn archive_staged_media_cleans_up_private_temp_dir_on_switch_stop_and_shutdown()
     assert!(prepared_photo.select_native_photo((16, 10)));
     let gen2 = app.begin_local_uri_open(
         MediaUri::archive(&zip_path, "cover.png"),
-        LocalOpenIntent::Select,
+        MediaOpenIntent::Select,
     );
     let commit2 = app.commit_prepared_local_open(gen2, Ok(prepared_photo), Instant::now());
     assert!(matches!(commit2, MediaOpenCommit::Opened { .. }));
@@ -285,7 +285,7 @@ fn archive_staged_media_cleans_up_private_temp_dir_on_switch_stop_and_shutdown()
     assert!(staged_audio_root.exists());
     let gen3 = app.begin_local_uri_open(
         MediaUri::archive(&zip_path, "ep02.mp3"),
-        LocalOpenIntent::Select,
+        MediaOpenIntent::Select,
     );
     let _ = app.commit_prepared_local_open(gen3, Ok(prepared_audio), Instant::now());
 

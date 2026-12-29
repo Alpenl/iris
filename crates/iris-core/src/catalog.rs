@@ -584,8 +584,7 @@ impl RemovalGaps {
 fn resolve_step_slot(
     len: usize,
     cur_slot: Option<usize>,
-    removed: &RemovalGaps,
-    current: &MediaUri,
+    gap: Option<usize>,
     delta: isize,
     wrap: bool,
 ) -> Option<usize> {
@@ -596,7 +595,7 @@ fn resolve_step_slot(
         (slot, delta)
     } else if delta == 0 {
         return None;
-    } else if let Some(slot) = removed.get(current) {
+    } else if let Some(slot) = gap {
         (slot, delta - isize::from(delta > 0))
     } else {
         return Some(if delta < 0 { len - 1 } else { 0 });
@@ -807,12 +806,24 @@ impl PlayQueue {
         self.removed_shuffle.pending[PREPARING] = None;
     }
 
+    pub fn preparing_selection(&self) -> Option<&MediaUri> {
+        self.pending[PREPARING].as_ref()
+    }
+
     /// Reserve the prepared occurrence until the decoder confirms or fails.
     /// The current cursor and its removal gap remain in effect meanwhile.
     pub fn admit_selection(&mut self) {
         self.pending[ADMITTED] = self.pending[PREPARING].take();
         self.removed.pending[ADMITTED] = self.removed.pending[PREPARING].take();
         self.removed_shuffle.pending[ADMITTED] = self.removed_shuffle.pending[PREPARING].take();
+    }
+
+    pub fn admitted_selection(&self) -> Option<&MediaUri> {
+        self.pending[ADMITTED].as_ref()
+    }
+
+    pub fn admitted_gap(&self, uri: &MediaUri) -> bool {
+        self.admitted_selection() == Some(uri) && self.removed.pending[ADMITTED].is_some()
     }
 
     /// Immediately select the prepared row for opens that reserve the cursor at admission.
@@ -1262,12 +1273,42 @@ impl PlayQueue {
         let target = resolve_step_slot(
             self.items.len(),
             self.current_position(current),
-            &self.removed,
-            current,
+            self.removed.get(current),
             delta,
             wrap,
         )?;
         self.items.get(target)
+    }
+
+    /// A new selection can share a URI with the removed playing row. A turn
+    /// follows the selected occurrence, while history still follows the cursor.
+    fn turn_origin(&self, uri: &MediaUri) -> (Option<usize>, Option<usize>) {
+        let gaps = if self.order == QueueOrder::Shuffle {
+            &self.removed_shuffle
+        } else {
+            &self.removed
+        };
+        if let Some(stage) = self
+            .pending
+            .iter()
+            .position(|row| row.as_ref() == Some(uri))
+        {
+            if self.removed.pending[stage].is_some() {
+                return (None, Some(gaps.pending[stage].unwrap_or(0)));
+            }
+            return (self.position_of(uri), None);
+        }
+        (self.current_position(uri), gaps.get(uri))
+    }
+
+    pub fn turn_position(&self, uri: &MediaUri) -> Option<usize> {
+        self.turn_origin(uri).0
+    }
+
+    pub fn can_advance(&self, uri: &MediaUri, delta: isize) -> bool {
+        let (base, gap) = self.turn_origin(uri);
+        let slot = base.and_then(|index| self.slot_of(index));
+        resolve_step_slot(self.len(), slot, gap, delta, true).is_some_and(|next| Some(next) != slot)
     }
 
     /// Steps relative to `current` honoring [`Self::order`] and mutating the shuffle round on wrap:
@@ -1282,42 +1323,31 @@ impl PlayQueue {
         delta: isize,
         wrap: bool,
     ) -> Option<&QueueItem> {
-        match self.order {
-            QueueOrder::Sequential => self.step(current, delta, wrap),
-            QueueOrder::RepeatAll => self.step(current, delta, true),
-            QueueOrder::Shuffle => {
-                let len = self.items.len();
-                if len == 0 || delta == 0 {
-                    return None;
-                }
-                let cur_base = self.current_position(current);
-                let cur_slot = cur_base.and_then(|base| self.shuffle_plan.slot(base));
-                if let Some(target_slot) =
-                    resolve_step_slot(len, cur_slot, &self.removed_shuffle, current, delta, false)
-                {
-                    return self
-                        .shuffle_plan
-                        .get(target_slot)
-                        .and_then(|&ix| self.items.get(ix));
-                }
-                if !wrap {
-                    return None;
-                }
-                if len == 1 {
-                    return self.items.first();
-                }
-                self.invalidate_rows();
-                self.shuffle_seed = self.shuffle_seed.wrapping_add(1);
-                self.removed_shuffle = RemovalGaps::default();
-                self.shuffle_plan = ShuffleOrder::next(len, self.shuffle_seed, cur_base, delta);
-                let target_base = if delta < 0 {
-                    *self.shuffle_plan.last()?
-                } else {
-                    *self.shuffle_plan.first()?
-                };
-                self.items.get(target_base)
-            }
+        let (base, gap) = self.turn_origin(current);
+        let slot = base.and_then(|index| self.slot_of(index));
+        let shuffled = self.order == QueueOrder::Shuffle;
+        if shuffled && delta == 0 {
+            return None;
         }
+        let wrap_round = self.order == QueueOrder::RepeatAll || (wrap && !shuffled);
+        if let Some(target) = resolve_step_slot(self.len(), slot, gap, delta, wrap_round) {
+            return self.get(if shuffled {
+                *self.shuffle_plan.get(target)?
+            } else {
+                target
+            });
+        }
+        if !shuffled || !wrap || self.is_empty() {
+            return None;
+        }
+        if self.len() == 1 {
+            return self.items.first();
+        }
+        self.invalidate_rows();
+        self.shuffle_seed = self.shuffle_seed.wrapping_add(1);
+        self.removed_shuffle = RemovalGaps::default();
+        self.shuffle_plan = ShuffleOrder::next(self.len(), self.shuffle_seed, base, delta);
+        self.first_for_step(delta)
     }
 
     /// Walk this playback order at most once without consuming a shuffle round.
@@ -1332,16 +1362,10 @@ impl PlayQueue {
     ) -> impl Iterator<Item = &'q QueueItem> {
         let dir = delta.signum();
         let plan = self.shuffle_order();
-        let slot = self
-            .current_position(current)
-            .and_then(|ix| self.slot_of(ix));
-        let removed = if plan.is_some() {
-            &self.removed_shuffle
-        } else {
-            &self.removed
-        };
+        let (base, gap) = self.turn_origin(current);
+        let slot = base.and_then(|ix| self.slot_of(ix));
         let len = slots.map_or(self.len(), <[usize]>::len);
-        let first = resolve_step_slot(self.len(), slot, removed, current, dir, wrap)
+        let first = resolve_step_slot(self.len(), slot, gap, dir, wrap)
             .filter(|_| dir != 0)
             .and_then(|start| match slots {
                 None => Some(start),
@@ -1379,8 +1403,13 @@ impl PlayQueue {
                 let cur_slot = self
                     .current_position(current)
                     .and_then(|base| plan.slot(base));
-                let target_slot =
-                    resolve_step_slot(len, cur_slot, &self.removed_shuffle, current, delta, wrap)?;
+                let target_slot = resolve_step_slot(
+                    len,
+                    cur_slot,
+                    self.removed_shuffle.get(current),
+                    delta,
+                    wrap,
+                )?;
                 plan.get(target_slot).and_then(|&ix| self.items.get(ix))
             }
         }
@@ -2051,6 +2080,9 @@ mod tests {
             queue.push(d.clone());
             queue.push(a.clone());
             // B follows the playing occurrence, C the decoder's, D the new request's.
+            assert!(queue.can_advance(&a.uri, 1));
+            assert_eq!(queue.advance_with_order(&a.uri, 1, false), Some(&d));
+            assert_eq!(queue.walk_ordered(&a.uri, -1, false, None).next(), Some(&c));
             let mut failed = queue.clone();
             assert!(!failed.finish_admission(None));
             assert_eq!(failed.step_with_order(&a.uri, 1, false), Some(&b));
@@ -2059,6 +2091,8 @@ mod tests {
 
             queue.prepare_selection(None);
             assert_eq!(queue.step_with_order(&a.uri, 1, false), Some(&b));
+            assert_eq!(queue.advance_with_order(&a.uri, 1, false), Some(&c));
+            assert_eq!(queue.walk_ordered(&a.uri, -1, false, None).next(), Some(&b));
             assert!(queue.finish_admission(Some(&a.uri)));
             assert_eq!(queue.current_position(&a.uri), None);
             assert_eq!(queue.step_with_order(&a.uri, 1, false), Some(&c));

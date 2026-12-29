@@ -34,6 +34,14 @@ impl<S: SessionPort> AppModel<S> {
     /// `AppModel`: reloads bookmarks, repairs removed plugin themes, and rebuilds directory
     /// rows exactly once so UI shells never re-run domain reconciliation or duplicate rebuilds.
     pub(super) fn reconcile_plugin_outcome(&mut self, out: &mut PluginBatchOutcome) {
+        // Replacing a scoped stream can release its decoder without a Loaded
+        // or Error event. Its queue position expires with that admission.
+        if let Some(uri @ iris_core::media_uri::MediaUri::Plugin { .. }) =
+            self.catalog.queue().admitted_selection()
+            && self.plugins.opening_origin(uri).is_none()
+        {
+            self.catalog.discard_opening_native();
+        }
         if matches!(
             out.playback_mutation,
             Some(PluginPlaybackMutation::Paused | PluginPlaybackMutation::Stopped)
@@ -288,13 +296,19 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (Option<u64>, Option<Option<NowPlayingSnapshot>>) {
         match effect {
             PluginSideEffect::MediaResolveStarted => {
-                self.catalog.clear_native_preparation();
+                // Activation can hand the same request to a freshly woken
+                // resolver. Keep its exact row even if that row was removed.
+                let uri = self.plugins.pending_manual_queue_uri();
+                if uri.is_none() || self.catalog.preparing_manual_queue() != uri.as_ref() {
+                    self.catalog.prepare_native_queue_item(uri.as_ref(), true);
+                }
                 self.catalog.cancel_remote_load();
                 let generation = self.playback.begin_plugin_resolve();
                 let np = self.playback.poll_now_playing(true, now);
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
+                self.catalog.clear_native_preparation();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -305,6 +319,7 @@ impl<S: SessionPort> AppModel<S> {
                 (None, None)
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
+                self.catalog.clear_native_preparation();
                 self.catalog.cancel_remote_load();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);

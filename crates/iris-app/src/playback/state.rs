@@ -426,17 +426,18 @@ pub struct QueueReplay {
     pub(crate) previous: bool,
 }
 
-/// A surface rejection changes the renderer of an existing photograph.
-/// Only a user selection can change history, stream ownership or the album.
+/// A turn that replaces a pending manual selection inherits its queue origin.
+/// Only a confirmed selection can change history, stream ownership or the album.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalOpenIntent {
+pub enum MediaOpenIntent {
     Select,
     ManualQueue,
     Replay(QueueReplay),
+    /// A surface rejection only changes the renderer of an existing local photograph.
     PhotoFallback,
 }
 
-impl LocalOpenIntent {
+impl MediaOpenIntent {
     pub(crate) fn replay(self) -> Option<QueueReplay> {
         match self {
             Self::Replay(target) => Some(target),
@@ -454,7 +455,7 @@ pub(super) struct MediaLoadState {
     /// for the still-playing file.
     pub(super) committed_generation: u64,
     /// The preparation owns its intent until cancellation or admission.
-    pub(super) pending_local: Option<(MediaUri, LocalOpenIntent)>,
+    pub(super) pending_local: Option<(MediaUri, MediaOpenIntent)>,
     /// Failed preparation is a navigation anchor, never the playing identity.
     pub(super) failed_photo: Option<MediaUri>,
     pub(super) loading_visible: bool,
@@ -813,7 +814,7 @@ impl<S> PlaybackOrchestrator<S> {
         self.pending_local_open().map(|(uri, _)| uri)
     }
 
-    pub(crate) fn pending_local_open(&self) -> Option<&(MediaUri, LocalOpenIntent)> {
+    pub(crate) fn pending_local_open(&self) -> Option<&(MediaUri, MediaOpenIntent)> {
         self.load.pending_local.as_ref()
     }
 

@@ -49,8 +49,8 @@ pub use model::{
     debug_json_rect, debug_json_string, parse_debug_filter,
 };
 pub use playback::{
-    CompletedScreenshot, EofOutcome, EqChannel, HOLD_RIGHT_SPEED_BOOST_DELAY, LocalOpenIntent,
-    MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitle, PendingSubtitles,
+    CompletedScreenshot, EofOutcome, EqChannel, HOLD_RIGHT_SPEED_BOOST_DELAY, MediaKeyInput,
+    MediaKeyOutcome, MediaOpenIntent, NowPlayingSnapshot, PendingSubtitle, PendingSubtitles,
     PlaybackActionOutcome, PlaybackClaimState, PlaybackController, PlaybackDomainChanges,
     PlaybackEventReport, PlaybackOrchestrator, PlaybackView, PlayerProgress, QueueReplay,
     ReadableSubtitleTrack, SessionPort, SlideshowContext, SlideshowInterval, SlideshowState,

@@ -684,29 +684,63 @@ impl PluginController {
         target: &super::CatalogEntryTarget,
         start: Option<iris_api::v2::source::PlaybackStart>,
     ) -> bool {
-        self.pending_entry_intent().is_some_and(|intent| {
+        self.pending_entry().is_some_and(|(_, _, _, intent)| {
             intent.start == start
                 && matches!(&intent.origin,
                 super::PlaybackOrigin::Selection { visit: Some(v), .. } if v.as_ref() == target)
         })
     }
 
-    fn pending_entry_intent(&self) -> Option<&super::ResolveIntent> {
+    pub(crate) fn pending_manual_queue_uri(&self) -> Option<MediaUri> {
+        let (plugin_id, source_id, entry_id, intent) = self.pending_entry()?;
+        matches!(
+            intent.origin,
+            super::PlaybackOrigin::Queue {
+                interrupted: false,
+                replay: None,
+                ..
+            }
+        )
+        .then(|| MediaUri::Plugin {
+            plugin_id: plugin_id.to_owned(),
+            source_id: source_id.to_owned(),
+            entry_id: entry_id.to_owned(),
+        })
+    }
+
+    fn pending_entry(&self) -> Option<(&str, &str, &str, &super::ResolveIntent)> {
         self.browse
             .pending_resolve
             .as_ref()
-            .map(|r| &r.intent)
+            .map(|r| {
+                (
+                    r.plugin_id.as_str(),
+                    r.source_id.as_str(),
+                    r.entry_id.as_str(),
+                    &r.intent,
+                )
+            })
             .or_else(|| {
                 self.pending_intents.iter().find_map(|p| match &p.kind {
-                    PendingIntentKind::ResolveEntry { intent, .. } => Some(intent.as_ref()),
+                    PendingIntentKind::ResolveEntry {
+                        source_id,
+                        entry_id,
+                        intent,
+                        ..
+                    } => Some((
+                        p.plugin_id.as_str(),
+                        source_id.as_str(),
+                        entry_id.as_str(),
+                        intent.as_ref(),
+                    )),
                     _ => None,
                 })
             })
     }
 
     pub(super) fn awaiting_variant_handoff(&self) -> bool {
-        self.pending_entry_intent()
-            .is_some_and(super::ResolveIntent::awaiting_handoff)
+        self.pending_entry()
+            .is_some_and(|(_, _, _, intent)| intent.awaiting_handoff())
     }
 
     pub(super) fn has_pending_resolve_intent(&self) -> bool {

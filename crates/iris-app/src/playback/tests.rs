@@ -742,20 +742,20 @@ fn photo_repeats_skip_stale_preparation_without_delaying_first_or_mixed_opens() 
     let first = ctrl.begin_local_load(Some("b.jpg".into()));
     assert!(ctrl.should_coalesce_photo_uri(&next));
     assert!(!ctrl.should_coalesce_photo_uri(&video));
-    let last = ctrl.begin_uri_load(Some(next.clone()), super::LocalOpenIntent::Select);
+    let last = ctrl.begin_uri_load(Some(next.clone()), super::MediaOpenIntent::Select);
     assert!(ctrl.pending_uri_for(first).is_none());
     assert_eq!(ctrl.pending_uri_for(last), Some(&next));
     assert!(!ctrl.accept_prepared_load(first));
     assert_eq!(ctrl.pending_uri_for(last), Some(&next));
     let page = MediaUri::archive("book.cbz", "page.jpg");
     assert!(ctrl.should_coalesce_photo_uri(&page));
-    let archive = ctrl.begin_uri_load(Some(page.clone()), super::LocalOpenIntent::Select);
+    let archive = ctrl.begin_uri_load(Some(page.clone()), super::MediaOpenIntent::Select);
     assert!(ctrl.pending_uri_for(last).is_none());
     assert!(ctrl.accept_prepared_local_load(last).is_none());
     assert_eq!(ctrl.pending_uri_for(archive), Some(&page));
     assert_eq!(
         ctrl.accept_prepared_local_load(archive),
-        Some(super::LocalOpenIntent::Select)
+        Some(super::MediaOpenIntent::Select)
     );
     assert!(ctrl.pending_uri_for(archive).is_none());
     ctrl.session_mut().loaded = false;
@@ -766,7 +766,7 @@ fn photo_repeats_skip_stale_preparation_without_delaying_first_or_mixed_opens() 
     ctrl.session_mut().kind = Some(Kind::Video);
     ctrl.session_mut().local_path = Some(video.as_local_path().unwrap().to_owned());
     assert!(!ctrl.should_coalesce_photo_uri(&next));
-    let cancelled = ctrl.begin_uri_load(Some(next.clone()), super::LocalOpenIntent::Select);
+    let cancelled = ctrl.begin_uri_load(Some(next.clone()), super::MediaOpenIntent::Select);
     assert!(ctrl.cancel_in_flight_load(false));
     assert!(ctrl.pending_uri_for(cancelled).is_none());
 }

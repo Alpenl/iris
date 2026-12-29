@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Task, Window};
 use iris_app::{
-    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
+    EofOutcome, MediaOpenCommit, MediaOpenIntent, NowPlayingSnapshot, OpenMediaBatchAction,
     PendingSubtitle, StoreFlushIntent, SubtitleFlushOutcome,
 };
 use iris_core::library::Kind;
@@ -592,7 +592,7 @@ impl WindowShell {
             OpenMediaBatchAction::None => {}
             OpenMediaBatchAction::Document(path) => self.open_document(path, cx),
             OpenMediaBatchAction::SinglePath(path) => {
-                self.start_local_open(path.into(), LocalOpenIntent::Select, opening, cx)
+                self.start_local_open(path.into(), MediaOpenIntent::Select, opening, cx)
             }
             OpenMediaBatchAction::MultiQueue(paths) => self.open_multi_queue(paths, cx),
         }
@@ -716,7 +716,7 @@ impl WindowShell {
     ) {
         self.start_local_open(
             MediaUri::archive(archive, entry),
-            LocalOpenIntent::Select,
+            MediaOpenIntent::Select,
             None,
             cx,
         );
@@ -725,7 +725,7 @@ impl WindowShell {
     /// Switch the active photo to mpv if the GPU surface rejected its native plane.
     pub(super) fn fallback_photo_to_mpv(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.playback_view().current().map(Path::to_owned) {
-            self.start_local_open(path.into(), LocalOpenIntent::PhotoFallback, None, cx);
+            self.start_local_open(path.into(), MediaOpenIntent::PhotoFallback, None, cx);
         }
     }
 
@@ -733,12 +733,12 @@ impl WindowShell {
     pub(super) fn start_local_open(
         &mut self,
         uri: MediaUri,
-        intent: LocalOpenIntent,
+        intent: MediaOpenIntent,
         opening: Option<(LaunchDecode, Task<LocalOpen>)>,
         cx: &mut Context<Self>,
     ) {
         self.end_photo_peek(None, cx);
-        let selecting = intent != LocalOpenIntent::PhotoFallback;
+        let selecting = intent != MediaOpenIntent::PhotoFallback;
         let coalesce = selecting && self.playback().should_coalesce_photo_uri(&uri);
         if self.settings().privacy_mode {
             platform::clear_os_recent_documents();

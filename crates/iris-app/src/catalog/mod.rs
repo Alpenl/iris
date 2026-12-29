@@ -394,7 +394,7 @@ struct CatalogJobs {
 enum NativePreparation {
     Automatic,
     Directory(MediaUri),
-    ManualQueue(MediaUri),
+    ManualQueue,
 }
 
 /// A plain open identifies an activity but leaves queue membership free to
