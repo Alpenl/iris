@@ -1,5 +1,6 @@
 """Check the public directory and release archives with the staged Iris binary."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +24,12 @@ validate_plugin_id = runpy.run_path(str(legacy_snapshot.ROOT / "scripts/iris-plu
 REGISTRY_FIELDS = {"schema_version", "updated_at", "entries"}
 ENTRY_FIELDS = {"id", "name", "name_en", "summary", "summary_en", "kind", "github_spec", "author", "tags",
                 "homepage", "min_iris_version", "api_version", "permissions_hint", "dependencies"}
+
+
+class SourceChanged(ValueError):
+    def __init__(self, plugin_id):
+        self.plugin_id = plugin_id
+        super().__init__(f"{plugin_id}: source changed, requires independent handoff review")
 
 
 def fetch(url, limit):
@@ -59,7 +66,7 @@ def source(entry):
     return pid, repo
 
 
-def release_asset(pid, sums):
+def release_asset(pid, sums, *, frozen=None):
     """Match the local catalog's single version plus optional identical alias."""
     if len(sums) > SUMS_LIMIT:
         raise ValueError(f"{pid}: oversized SHA256SUMS")
@@ -92,7 +99,29 @@ def release_asset(pid, sums):
             alias = digest
     if selected is None or alias not in (None, selected[0]):
         raise ValueError(f"{pid}: missing or ambiguous release in SHA256SUMS")
+    if frozen is not None:
+        digest, _, release = selected
+        tag = frozen["tag"]
+        if not isinstance(tag, str) or not tag.startswith("v"):
+            raise ValueError(f"{pid}: invalid frozen release tag")
+        if version(release) < version(tag[1:]):
+            raise ValueError(f"{pid}: latest release v{release} older than frozen {tag}")
+        if tag == f"v{release}" and (
+                digest != frozen["sha256"] or hashlib.sha256(sums).hexdigest() != frozen["sums_sha256"]):
+            raise ValueError(f"{pid}: checksum or SHA256SUMS differs from the frozen release for v{release}")
     return selected
+
+
+@contextmanager
+def staged_archive(directory, name, data):
+    """Keep checks separate from a caller's cached versions, even on rejection."""
+    if Path(name).name != name or not name.endswith(".irisplugin"):
+        raise ValueError("Invalid staging filename")
+    with tempfile.TemporaryDirectory(dir=directory, prefix="iris-community-") as tmp:
+        archive = Path(tmp) / name
+        with archive.open("xb") as stream:
+            stream.write(data)
+        yield archive
 
 
 def check_entry(entry, binary, host_version, directory, *, frozen=None):
@@ -114,19 +143,16 @@ def check_entry(entry, binary, host_version, directory, *, frozen=None):
         raise ValueError(f"{pid} requires a newer Iris")
     base = f"https://github.com/{repo}/releases/latest/download"
     sums = fetch(f"{base}/SHA256SUMS", SUMS_LIMIT)
-    digest, name, release = release_asset(pid, sums)
+    digest, name, release = release_asset(pid, sums, frozen=frozen)
     original = frozen is not None and frozen["tag"] == f"v{release}"
-    if original and (digest != frozen["sha256"] or hashlib.sha256(sums).hexdigest() != frozen["sums_sha256"]):
-        raise ValueError(f"{pid}: checksum or SHA256SUMS differs from the frozen release for v{release}")
     data = fetch(f"{base}/{name}", 64 << 20)
     if original and len(data) != frozen["size"]:
         raise ValueError(f"{pid}: archive size differs from the frozen release for v{release}")
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{pid}: SHA256SUMS mismatch")
-    archive = directory / name
-    archive.write_bytes(data)
-    result = subprocess.run([str(binary), "--check-plugin-archive", str(archive)],
-                            stdout=subprocess.PIPE, timeout=90)
+    with staged_archive(directory, name, data) as archive:
+        result = subprocess.run([str(binary), "--check-plugin-archive", str(archive)],
+                                stdout=subprocess.PIPE, timeout=90)
     report = parse_evidence_json(result.stdout)
     if result.returncode or report["ok"] is not True or (report["plugin_id"], report["version"]) != (pid, release):
         raise ValueError(f"{pid}: host rejected release or identity mismatch: {report!r}")
@@ -179,7 +205,7 @@ def committed_directory(raw, pins):
         raise ValueError("Community pins differ from the frozen registry")
     for pid, repo in prior.items():
         if staged[pid].lower() != repo.lower():
-            raise ValueError(f"{pid}: source changed, requires independent handoff review")
+            raise SourceChanged(pid)
     return candidate
 
 

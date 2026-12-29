@@ -237,6 +237,48 @@ fn regrant_reload_and_removed_registration_cannot_commit_old_results() {
 }
 
 #[test]
+fn worker_exit_wakes_all_its_io_before_the_next_owner_tick() {
+    let (index, owner, _) = setup();
+    let mut session = Session::enabled(owner.clone(), VIEW);
+    let mut neighbor = Session::enabled(owner.clone(), VIEW);
+    let access = user(Capability::ReadState);
+    let issue = |session: &mut Session| {
+        session
+            .grant(&index, Requester::User, access, later())
+            .unwrap();
+        session.bind(&index, access).unwrap()
+    };
+    let binding = issue(&mut session);
+    let other = issue(&mut neighbor);
+    let begin = |session: &mut Session, binding: &Binding| {
+        session
+            .begin(&index, binding, VIEW, access, later())
+            .unwrap()
+    };
+    let abandoned = begin(&mut session, &binding);
+    let running = begin(&mut session, &binding);
+    let queued = begin(&mut session, &binding);
+    let sibling = begin(&mut neighbor, &other);
+    let reader = running.cancel_token().child().unwrap();
+    assert!(session.cancel(&abandoned));
+    assert!(!reader.is_cancelled());
+    assert!(!running.worker().is_cancelled());
+    // The owner cannot tick while waiting for the background worker to exit.
+    // A transport already blocked in I/O only observes the operation token.
+    running.worker().cancel();
+    assert!(
+        reader.is_cancelled(),
+        "blocked I/O retained after worker exit"
+    );
+    assert!(running.cancel_token().is_cancelled());
+    assert!(queued.cancel_token().is_cancelled());
+    assert!(!sibling.cancel_token().is_cancelled());
+    assert!(neighbor.is_active());
+    session.expire();
+    assert!(!session.is_enabled(&owner));
+}
+
+#[test]
 fn one_timeout_cannot_stop_its_neighbor_and_recursive_commands_are_denied() {
     let (index, registration, mut bad) = setup();
     let mut good = Runtime::enabled(registration, VIEW);
@@ -369,6 +411,167 @@ fn duplicate_subscriptions_coalesce_ticks_but_keep_a_redacted_snapshot() {
 }
 
 #[test]
+fn alternating_signals_fit_between_discrete_events_and_keep_the_latest_state() {
+    let (index, _, mut runtime) = setup();
+    let read = grant(&mut runtime, &index, Capability::ReadState);
+    activate(&mut runtime, &index, &read);
+    let ticket = runtime
+        .subscribe(&index, VIEW, &read, read.access(), GEN, later())
+        .unwrap();
+    for pass in 1..=2 {
+        for n in 0..1000 {
+            let position = f64::from(pass * 1000 + n);
+            runtime
+                .publish(
+                    &index,
+                    VIEW,
+                    &HostEvent::StateChanged {
+                        generation: GEN,
+                        snapshot: PlaybackSnapshot {
+                            position,
+                            duration: 3000.,
+                            buffering: n % 2 == 1,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .unwrap();
+            runtime
+                .publish(
+                    &index,
+                    VIEW,
+                    &HostEvent::Tick {
+                        generation: GEN,
+                        position: position + 0.5,
+                        duration: 3000.,
+                        paused: false,
+                    },
+                )
+                .unwrap();
+        }
+        runtime
+            .publish(
+                &index,
+                VIEW,
+                &HostEvent::Seeked {
+                    generation: GEN,
+                    position: f64::from(pass),
+                },
+            )
+            .unwrap();
+    }
+    let snapshot = runtime.snapshot(&index, VIEW, &ticket).unwrap().unwrap();
+    assert_eq!(snapshot.position, 2.);
+    assert!(snapshot.buffering);
+    let mut next = || runtime.next_event(&index, VIEW, &ticket).unwrap();
+    for pass in 1..=2 {
+        let last = f64::from(pass * 1000 + 999);
+        assert!(
+            matches!(next(),Some(HostEvent::StateChanged { snapshot,.. }) if snapshot.position == last)
+        );
+        assert!(matches!(next(),Some(HostEvent::Tick { position,.. }) if position == last + 0.5));
+        assert!(
+            matches!(next(),Some(HostEvent::Seeked {position,..}) if position == f64::from(pass))
+        );
+    }
+    assert!(next().is_none());
+}
+
+#[test]
+fn a_full_queue_cannot_leave_a_closed_media_snapshot_live() {
+    let (index, _, mut runtime) = setup();
+    let read = grant(&mut runtime, &index, Capability::ReadState);
+    activate(&mut runtime, &index, &read);
+    let ticket = runtime
+        .subscribe(&index, VIEW, &read, read.access(), GEN, later())
+        .unwrap();
+    let state = HostEvent::StateChanged {
+        generation: GEN,
+        snapshot: PlaybackSnapshot::default(),
+    };
+    runtime.publish(&index, VIEW, &state).unwrap();
+    for n in 1..COMMAND_LIMIT {
+        runtime
+            .publish(
+                &index,
+                VIEW,
+                &HostEvent::Seeked {
+                    generation: GEN,
+                    position: n as f64,
+                },
+            )
+            .unwrap();
+    }
+    let close = HostEvent::MediaClosed { generation: GEN };
+    assert_eq!(
+        runtime.publish(&index, VIEW, &close),
+        Err(ErrorCode::Backpressure)
+    );
+    assert!(runtime.snapshot(&index, VIEW, &ticket).unwrap().is_none());
+    assert_eq!(
+        runtime.publish(&index, VIEW, &state),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert!(matches!(
+        runtime.next_event(&index, VIEW, &ticket),
+        Ok(Some(HostEvent::StateChanged { .. }))
+    ));
+    runtime.publish(&index, VIEW, &close).unwrap();
+    assert!(
+        runtime
+            .subscribe(&index, VIEW, &read, read.access(), GEN, later())
+            .is_err()
+    );
+    for n in 1..COMMAND_LIMIT {
+        assert!(matches!(
+            runtime.next_event(&index, VIEW, &ticket),
+            Ok(Some(HostEvent::Seeked {position,..})) if position == n as f64
+        ));
+    }
+    assert!(matches!(
+        runtime.next_event(&index, VIEW, &ticket),
+        Ok(Some(HostEvent::MediaClosed { .. }))
+    ));
+    assert!(runtime.next_event(&index, VIEW, &ticket).unwrap().is_none());
+    assert_eq!(ticket.check(), Err(ErrorCode::Cancelled));
+}
+
+#[test]
+fn an_unrequested_close_retires_the_feed_without_broadcasting_a_close_event() {
+    let declaration = META.replace(",\"media_closed\"", "");
+    let mut index = ManifestIndex::default();
+    let owner = index.register(declaration.as_bytes()).unwrap();
+    let mut runtime = Runtime::enabled(owner, VIEW);
+    let read = grant(&mut runtime, &index, Capability::ReadState);
+    activate(&mut runtime, &index, &read);
+    let ticket = runtime
+        .subscribe(&index, VIEW, &read, read.access(), GEN, later())
+        .unwrap();
+    let state = HostEvent::StateChanged {
+        generation: GEN,
+        snapshot: PlaybackSnapshot::default(),
+    };
+    runtime.publish(&index, VIEW, &state).unwrap();
+    let stale = Generation {
+        media: Id(100),
+        ..GEN
+    };
+    assert!(
+        runtime
+            .publish(&index, VIEW, &HostEvent::MediaClosed { generation: stale })
+            .is_err()
+    );
+    assert!(ticket.check().is_ok());
+    assert_eq!(
+        runtime.publish(&index, VIEW, &HostEvent::MediaClosed { generation: GEN }),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(ticket.check(), Err(ErrorCode::Cancelled));
+    assert!(runtime.next_event(&index, VIEW, &ticket).is_err());
+    assert!(runtime.session().is_active());
+}
+
+#[test]
 fn discrete_events_signal_backpressure_and_older_seeks_never_reenter() {
     let (index, _, mut runtime) = setup();
     let read = grant(&mut runtime, &index, Capability::ReadState);
@@ -489,6 +692,53 @@ fn withdrawing_one_grant_during_a_call_preserves_other_grants() {
         Err(ErrorCode::Denied)
     );
     assert!(worker.same_token(&activate(&mut runtime, &index, &state)));
+}
+
+#[test]
+fn sustained_export_backpressure_preserves_sequence_and_reload_discards_a_preview() {
+    let (index, _, mut runtime) = setup();
+    let media = grant(&mut runtime, &index, Capability::MediaEnhance);
+    let reply = job(&mut runtime, &index, &media).exchange(|job, _| {
+        let mut export = job.chunks(ChunkMode::Export)?;
+        export.offer(0, &0_u64.to_le_bytes())?;
+        for n in 1..=1024_u64 {
+            let bytes = n.to_le_bytes();
+            for _ in 0..4 {
+                assert_eq!(export.offer(n, &bytes), Err(ErrorCode::Backpressure));
+            }
+            assert_eq!(
+                export.take()?,
+                Some((n - 1, (n - 1).to_le_bytes().to_vec()))
+            );
+            export.offer(n, &bytes)?;
+        }
+        assert_eq!(
+            export.take()?,
+            Some((1024, 1024_u64.to_le_bytes().to_vec()))
+        );
+        assert!(export.take()?.is_none());
+        Ok(EMPTY.to_vec())
+    });
+    runtime
+        .finish(&index, reply, VIEW, media.access(), |_| ())
+        .unwrap();
+    let late = job(&mut runtime, &index, &media).exchange(|job, _| {
+        let mut preview = job.chunks(ChunkMode::Preview)?;
+        preview.offer(19, b"old frame")?;
+        runtime.reload(VIEW);
+        assert_eq!(preview.take(), Err(ErrorCode::Cancelled));
+        assert_eq!(preview.offer(20, b"old source"), Err(ErrorCode::Cancelled));
+        Ok(EMPTY.to_vec())
+    });
+    let fresh = grant(&mut runtime, &index, Capability::MediaEnhance);
+    assert!(
+        runtime
+            .finish(&index, late, VIEW, fresh.access(), |_| panic!(
+                "late preview"
+            ))
+            .is_err()
+    );
+    assert!(!runtime.session().is_active());
 }
 
 #[test]

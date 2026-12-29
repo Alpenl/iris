@@ -12,7 +12,25 @@ pub(super) struct Feed {
     generation: Generation,
     snapshot: Option<PlaybackSnapshot>,
     queue: VecDeque<HostEvent<()>>,
-    closed: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    // The media is already gone. The producer must retry the exact close
+    // after the consumer makes room, without losing earlier discrete events.
+    Closing,
+    Closed,
+}
+
+fn signal(event: &HostEvent<()>) -> Option<Generation> {
+    match event {
+        HostEvent::Tick { generation, .. } | HostEvent::StateChanged { generation, .. } => {
+            Some(*generation)
+        }
+        _ => None,
+    }
 }
 
 /// Issued to one consumer. Reopening an identical scope creates a new lease,
@@ -41,6 +59,23 @@ impl Subscription {
 }
 
 impl Feed {
+    /// Within one uninterrupted generation, retain the last timing and state
+    /// in arrival order. Never replace a seek, a close, or an earlier segment.
+    fn coalesce(&mut self, event: &HostEvent<()>) {
+        let Some(generation) = signal(event) else {
+            return;
+        };
+        let replaced = self
+            .queue
+            .iter()
+            .rev()
+            .take_while(|old| signal(old) == Some(generation))
+            .position(|old| std::mem::discriminant(old) == std::mem::discriminant(event));
+        if let Some(distance) = replaced {
+            self.queue.remove(self.queue.len() - 1 - distance);
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
         !self.lease.worker().is_cancelled()
             && !self.lease.cancel_token().is_cancelled()
@@ -74,7 +109,10 @@ impl Runtime {
             return Err(ErrorCode::Denied);
         }
         if let Some(feed) = &self.feed {
-            return if feed.binding.same_grant(binding) && feed.generation == generation {
+            return if feed.phase == Phase::Open
+                && feed.binding.same_grant(binding)
+                && feed.generation == generation
+            {
                 Ok(Subscription(feed.lease.clone()))
             } else {
                 Err(ErrorCode::StaleHandle)
@@ -90,7 +128,7 @@ impl Runtime {
             generation,
             snapshot: None,
             queue: VecDeque::new(),
-            closed: false,
+            phase: Phase::Open,
         });
         Ok(ticket)
     }
@@ -136,7 +174,9 @@ impl Runtime {
         let feed = self.playback(index, current)?;
         let manifest = index.get(&registration).ok_or(ErrorCode::StaleHandle)?;
         let opted_in = |name: &str| manifest.subscribe_events.iter().any(|kind| kind == name);
-        if feed.closed {
+        let retry_close = feed.phase == Phase::Closing
+            && matches!(event, HostEvent::MediaClosed { generation } if *generation == feed.generation);
+        if feed.phase != Phase::Open && !retry_close {
             return Err(ErrorCode::StaleHandle);
         }
         let (generation, event) = match event {
@@ -200,7 +240,7 @@ impl Runtime {
                     generation: *generation,
                 },
             ),
-            HostEvent::MediaClosed { generation } if opted_in("media_closed") => (
+            HostEvent::MediaClosed { generation } => (
                 *generation,
                 HostEvent::MediaClosed {
                     generation: *generation,
@@ -214,18 +254,20 @@ impl Runtime {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        // Only adjacent high-frequency signals may be replaced. Never
-        // reorder across a discrete event or drop an unconsumed completion.
-        if matches!(
-            (&event, feed.queue.back()),
-            (HostEvent::Tick { .. }, Some(HostEvent::Tick { .. }))
-                | (
-                    HostEvent::StateChanged { .. },
-                    Some(HostEvent::StateChanged { .. })
-                )
-        ) {
-            feed.queue.pop_back();
-        } else if feed.queue.len() >= COMMAND_LIMIT {
+        if matches!(event, HostEvent::MediaClosed { .. }) {
+            // A subscription controls notification delivery only. It cannot
+            // keep a snapshot alive after this exact media has closed.
+            feed.snapshot = None;
+            if !opted_in("media_closed") {
+                feed.lease.cancel_token().cancel();
+                self.prune();
+                return Err(ErrorCode::Denied);
+            }
+            feed.generation = generation;
+            feed.phase = Phase::Closing;
+        }
+        feed.coalesce(&event);
+        if feed.queue.len() >= COMMAND_LIMIT {
             return Err(ErrorCode::Backpressure);
         }
         feed.generation = generation;
@@ -248,10 +290,7 @@ impl Runtime {
                     snapshot.position = *position;
                 }
             }
-            HostEvent::MediaClosed { .. } => {
-                feed.closed = true;
-                feed.snapshot = None;
-            }
+            HostEvent::MediaClosed { .. } => feed.phase = Phase::Closed,
             _ => {}
         }
         feed.queue.push_back(event);
@@ -266,10 +305,15 @@ impl Runtime {
         current: Scope,
         subscription: &Subscription,
     ) -> Result<Option<HostEvent<()>>, ErrorCode> {
-        Ok(self
-            .consumer(index, current, subscription)?
-            .queue
-            .pop_front())
+        let feed = self.consumer(index, current, subscription)?;
+        let event = feed.queue.pop_front();
+        // The consumer may still be validating the final event. Only retire
+        // when it asks for the next one, or on an explicit cancellation.
+        if event.is_none() && feed.phase == Phase::Closed {
+            feed.lease.cancel_token().cancel();
+            self.prune();
+        }
+        Ok(event)
     }
 
     pub fn snapshot(

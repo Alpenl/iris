@@ -306,7 +306,9 @@ impl Session {
         let call = Call {
             binding: binding.clone(),
             deadline,
-            cancel: CancelToken::new(),
+            // A background shutdown cannot wait for the owning UI to poll
+            // the session. Interrupt blocked readers as well as the guest.
+            cancel: worker.child().map_err(|_| ErrorCode::Cancelled)?,
             worker: worker.clone(),
             starts_worker,
         };

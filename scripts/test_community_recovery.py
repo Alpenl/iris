@@ -1,4 +1,5 @@
 """Offline history and partial delivery exercises. No writer or registry client."""
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -78,6 +79,41 @@ class CommunityRecoveryTests(unittest.TestCase):
         self.assertEqual(set(first), {entry["id"] for entry in old["entries"]})
         self.assertEqual(first[original["id"]]["repository"], original["github_spec"])
         self.assertEqual({item["reason"] for item in review}, {"id_changed", "source_changed"})
+
+    def test_refused_transfer_requires_intact_original_and_pin(self):
+        raw = community.BASELINE.read_bytes()
+        directory = json.loads(raw)
+        _, pins = legacy_snapshot.inputs()
+        entry = directory["entries"][-1]
+        pid = entry["id"]
+        pin = pins["community"][pid]
+        original = b"private rehearsal only"
+        name = f"{pid}-{pin['tag']}.irisplugin"
+        pin["sha256"] = sha256(original).hexdigest()
+        refusal = history["refusal_trial"]
+        self.enterContext(patch.object(legacy_snapshot, "git", return_value=raw))
+        self.enterContext(patch.object(community, "fetch", side_effect=AssertionError("offline")))
+        result = refusal(directory, entry, pins, name, original)
+        self.assertTrue(result["changed_owner_rejected"] and result["retained_copy_unchanged"])
+        with self.assertRaisesRegex(ValueError, "previous package"):
+            refusal(directory, entry, pins, name, original + b"changed")
+        # An unrelated failure (e.g. history unavailable) is not proof that
+        # an attempted source transfer was checked and rejected.
+        with patch.object(legacy_snapshot, "git", return_value=None):
+            with self.assertRaisesRegex(ValueError, "frozen registry"):
+                refusal(directory, entry, pins, name, original)
+
+        stage = community.staged_archive
+
+        @contextmanager
+        def change_after_refusal(root, name, data):
+            with stage(root, name, data) as candidate:
+                yield candidate
+            (root / "fixture.json").write_bytes(b'{"pinned":false}')
+
+        with patch.object(community, "staged_archive", change_after_refusal):
+            with self.assertRaisesRegex(ValueError, "retained package or settings"):
+                refusal(directory, entry, pins, name, original)
 
     def test_sdk_partial_delivery_needs_both_fresh_index_and_independent_consumer(self):
         # The reference and dependency graph are real. Registry responses

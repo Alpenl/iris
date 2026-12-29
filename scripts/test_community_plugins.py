@@ -160,6 +160,44 @@ class CommunityReleaseTests(unittest.TestCase):
                 community.check_entry(dict(entry, min_iris_version=minimum), Path("iris"), "0.0.67", self.root)
         self.fetch.assert_not_called()
 
+    def test_older_latest_is_not_an_authorized_rollback(self):
+        entry = json.loads(self.original)["entries"][-1]
+        pin = legacy_snapshot.inputs()[1]["community"][entry["id"]]
+        self.fetch.return_value = ("a" * 64 + f"  {entry['id']}-v0.0.9.irisplugin\n").encode()
+        with self.assertRaisesRegex(ValueError, "older than frozen"):
+            community.check_entry(entry, Path("iris"), "0.0.67", self.root, frozen=pin)
+        self.fetch.assert_called_once()
+
+    def test_failed_host_check_preserves_existing_archive_and_selection(self):
+        pid = "sample.reader"
+        entry = dict(id=pid, github_spec="owner/reader", api_version="0.0.3")
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("plugin.json", json.dumps(dict(id=pid, version="0.0.1", api_version="0.0.3")))
+        data = stream.getvalue()
+        name = f"{pid}-v0.0.1.irisplugin"
+        sums = f"{sha256(data).hexdigest()}  {name}\n".encode()
+        # A maintainer may reuse an output directory. A matching name there
+        # must never become scratch space, even if linked to a retained package.
+        prior = self.root / "package.irisplugin"
+        prior.write_bytes(b"previous selected bytes")
+        (self.root / name).hardlink_to(prior)
+        (self.root / "selected.json").write_bytes(b'{"pinned":true,"enabled":false}')
+
+        def snapshot():
+            return {p.name: (p.stat().st_ino, p.read_bytes()) for p in self.root.iterdir()}
+
+        before = snapshot()
+        for failure in (subprocess.CompletedProcess([], 1, b'{"ok":false}'),
+                        subprocess.TimeoutExpired("iris", 90)):
+            self.fetch.side_effect = [sums, data]
+            with self.subTest(error=type(failure).__name__), patch.object(
+                    community.subprocess, "run", side_effect=[failure]) as host:
+                with self.assertRaises((ValueError, subprocess.TimeoutExpired)):
+                    community.check_entry(entry, Path("iris"), "0.0.67", self.root)
+                self.assertEqual(snapshot(), before)
+                self.assertFalse(Path(host.call_args.args[0][-1]).exists())
+
     def test_frozen_tag_keeps_its_bytes_but_a_new_release_can_be_checked(self):
         pid = "community.demo"
         entry = {"id": pid, "github_spec": "owner/demo", "api_version": "0.0.3"}

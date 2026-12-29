@@ -2,6 +2,7 @@
 //! or executed. The profile's one writer changes a small selection record last.
 //! Installation grants no capability and creates no enabled session.
 mod archive;
+mod bundled;
 mod store;
 
 use crate::manifest::{Installation, ManifestError, ManifestIndex, Registration};
@@ -11,6 +12,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::{fmt, io, path::PathBuf, sync::Arc, time::SystemTime};
 
+pub(crate) use bundled::inspect_bundled_archive;
 pub use store::InstallStore;
 pub(crate) use store::read_local;
 

@@ -56,29 +56,47 @@ impl Fixture {
         let root = root.canonicalize().unwrap();
         fs::create_dir(root.join("store")).unwrap();
         let store = InstallStore::open(&root.join("store"), ProfileMode::Normal).unwrap();
+        assert!(store.selections().unwrap().is_empty());
+        let trust = LocalTrust::default();
+        let package = Self::install_to(&root, &store, &trust, ID, &module, manifest);
+        let mut index = ManifestIndex::default();
+        let owner = index.register_installed(&package).unwrap();
+        let selection = store.selected(ID).unwrap().unwrap();
+        Self {
+            root,
+            installation: (store, selection, trust),
+            index,
+            owner,
+        }
+    }
+
+    fn install_to(
+        root: &std::path::Path,
+        store: &InstallStore,
+        trust: &LocalTrust,
+        id: &str,
+        module: &[u8],
+        manifest: &[u8],
+    ) -> crate::install::InstalledPackage {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, data) in [
-            ("plugin.json", manifest),
-            ("plugin.wasm", module.as_slice()),
-        ] {
+        for (name, data) in [("plugin.json", manifest), ("plugin.wasm", module)] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(data).unwrap();
         }
         let archive = zip.finish().unwrap().into_inner();
         let sha = digest(&SHA256, &archive);
-        let name = format!("{ID}-v0.0.1.irisplugin");
+        let name = format!("{id}-v0.0.1.irisplugin");
         let path = root.join(&name);
         fs::write(&path, archive).unwrap();
         let sums = format!("{}  {name}\n", hex_encode(sha.as_ref())).into_bytes();
         let key = Ed25519KeyPair::from_seed_unchecked(&[43; 32]).unwrap();
-        let trust = LocalTrust::default();
         let now = SystemTime::now();
         trust
             .approve(
                 LocalApproval {
                     public_key: key.public_key().as_ref().try_into().unwrap(),
                     repository: "demo/notifications".into(),
-                    plugin_id: ID.into(),
+                    plugin_id: id.into(),
                     version: "0.0.1".into(),
                     sha256: sha.as_ref().try_into().unwrap(),
                     host_version: env!("CARGO_PKG_VERSION").into(),
@@ -90,18 +108,9 @@ impl Fixture {
                 key.sign(&sums).as_ref(),
             )
             .unwrap();
-        let package = store
-            .install(store.review(&path, &trust).unwrap(), &trust)
-            .unwrap();
-        let mut index = ManifestIndex::default();
-        let owner = index.register_installed(&package).unwrap();
-        let selection = store.selected(ID).unwrap().unwrap();
-        Self {
-            root,
-            installation: (store, selection, trust),
-            index,
-            owner,
-        }
+        store
+            .install(store.review(&path, trust).unwrap(), trust)
+            .unwrap()
     }
 
     fn session(&self, scope: Scope) -> (Session, Binding) {
@@ -177,6 +186,71 @@ fn wait(mut pending: Pending) -> Receipt {
     let result = pending.recv.recv_blocking().unwrap();
     pending.received = true;
     result
+}
+
+#[test]
+fn a_hundred_verified_archives_scan_without_starting_their_guests() {
+    let mut runner = Runner::default();
+    let mut fixture = Fixture::install(test_module(TOAST));
+    let (store, _, trust) = &fixture.installation;
+    // Instantiation would immediately trap, even before an event callback.
+    let dormant = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (func $init unreachable) (start $init)
+            (func (export "iris_abi_version") (result i32) i32.const 2)
+            (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "iris_dealloc") (param i32 i32))
+            (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0))"#,
+    )
+    .unwrap();
+    for n in 1..100 {
+        let id = format!("demo.sleep{n}");
+        let manifest = std::str::from_utf8(META).unwrap().replace(ID, &id);
+        Fixture::install_to(
+            &fixture.root,
+            store,
+            trust,
+            &id,
+            &dormant,
+            manifest.as_bytes(),
+        );
+    }
+    fixture.index = ManifestIndex::default();
+    let records = store.selections().unwrap();
+    assert_eq!(records.len(), 100);
+    for selected in records {
+        let package = store.current(selected.id(), trust).unwrap().unwrap();
+        assert!(package.matches_selection(&selected));
+        let declaration = package.into_declaration();
+        let owner = declaration.register(&mut fixture.index, trust).unwrap();
+        if owner.id() == ID {
+            fixture.owner = owner;
+        }
+    }
+    assert_eq!(fixture.index.declarations().len(), 100);
+    let (mut session, binding) = fixture.session(WINDOW);
+    assert!(runner.lanes.is_empty());
+    assert!(!session.is_active());
+    let pending = fixture
+        .send(&mut runner, &mut session, &binding, WINDOW)
+        .unwrap();
+    let ready = wait(pending).unwrap();
+    assert_eq!(
+        fixture.finish(ready, &mut session, WINDOW),
+        Ok("Ready".into())
+    );
+    assert_eq!(runner.lanes.len(), 1);
+    let pending = fixture
+        .send(&mut runner, &mut session, &binding, WINDOW)
+        .unwrap();
+    let io = pending.cancel_token().child().unwrap();
+    let late = wait(pending).unwrap();
+    assert!(!io.is_cancelled());
+    runner.shutdown().unwrap();
+    assert!(io.is_cancelled());
+    assert!(!session.is_active());
+    assert!(fixture.finish(late, &mut session, WINDOW).is_err());
 }
 
 #[test]

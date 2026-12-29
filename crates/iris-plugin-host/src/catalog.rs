@@ -1,5 +1,6 @@
 //! Read-only local community directory and author update previews. The directory
 //! controls discovery only. Dropping an entry never alters a local installation.
+pub mod bundled;
 mod release;
 mod revocations;
 mod trust;

@@ -24,11 +24,15 @@ pub(super) struct Inspected {
 }
 
 pub(super) fn inspect(bytes: &[u8]) -> Result<Inspected, InstallError> {
+    inspect_files(unpack(bytes, ENTRY_LIMIT)?)
+}
+
+pub(super) fn unpack(bytes: &[u8], entry_limit: usize) -> Result<Files, InstallError> {
     use InstallError::{Archive, Limit, UnsafePath};
     if bytes.len() > PACKAGE_LIMIT {
         return Err(Limit);
     }
-    let count = directory::entry_count(bytes, ENTRY_LIMIT).ok_or(Archive)?;
+    let count = directory::entry_count(bytes, entry_limit.min(ENTRY_LIMIT)).ok_or(Archive)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| Archive)?;
     if archive.len() != count {
         return Err(Archive);
@@ -94,6 +98,11 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Inspected, InstallError> {
             }
         }
     }
+    Ok(files)
+}
+
+pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError> {
+    use InstallError::Archive;
     let raw = files.remove("plugin.json").ok_or(Archive)?;
     let manifest = parse_manifest(&raw).map_err(InstallError::Manifest)?;
     if manifest.entry.is_some() != files.contains_key("plugin.wasm") {
