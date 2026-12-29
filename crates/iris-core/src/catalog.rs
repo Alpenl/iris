@@ -1285,16 +1285,17 @@ impl PlayQueue {
     /// Find the next or previous distinct photo in one pass through the current order.
     /// Like manual navigation, this wraps. It does not reshuffle or consume queued entries.
     pub fn step_photo(&self, current: &MediaUri, delta: isize) -> Option<&QueueItem> {
-        self.step_photo_matching(current, delta, true, |_| true)
+        self.step_photo_matching(current, delta, true, None)
     }
 
-    /// Retain order and removal anchors. Test the base row index even in shuffle order.
+    /// A filter contains ascending slots in this revision's playback order.
+    /// Resolve removal gaps before restricting the search to selected slots.
     pub fn step_photo_matching(
         &self,
         current: &MediaUri,
         delta: isize,
         wrap: bool,
-        matches: impl Fn(usize) -> bool,
+        slots: Option<&[usize]>,
     ) -> Option<&QueueItem> {
         let dir = delta.signum();
         if dir == 0 {
@@ -1309,22 +1310,24 @@ impl PlayQueue {
         } else {
             &self.removed
         };
-        let len = self.len();
-        let mut slot = resolve_step_slot(len, slot, removed, current, dir, wrap)?;
-        let count = if wrap {
-            len
-        } else if dir > 0 {
-            len - slot
-        } else {
-            slot + 1
+        let start = resolve_step_slot(self.len(), slot, removed, current, dir, wrap)?;
+        let len = slots.map_or(self.len(), <[usize]>::len);
+        let mut pos = match slots {
+            None => start,
+            Some(s) if dir > 0 => step_index(len, s.partition_point(|&i| i < start), 0, wrap)?,
+            Some(s) => step_index(len, s.partition_point(|&i| i <= start), -1, wrap)?,
         };
-        for _ in 0..count {
-            let index = plan.map_or(slot, |order| order[slot]);
-            let item = &self.items[index];
-            if item.kind == Kind::Photo && &item.uri != current && matches(index) {
+        for _ in 0..len {
+            let slot = slots.map_or(pos, |s| s[pos]);
+            let index = match plan {
+                Some(order) => *order.get(slot)?,
+                None => slot,
+            };
+            let item = self.items.get(index)?;
+            if item.kind == Kind::Photo && &item.uri != current {
                 return Some(item);
             }
-            slot = (slot as isize + dir).rem_euclid(len as isize) as usize;
+            pos = step_index(len, pos, dir, wrap)?;
         }
         None
     }
@@ -1584,12 +1587,35 @@ mod tests {
     fn photo_step_matches_ordered_walk_including_removed_slots_and_restored_queues() {
         let uri = |n: usize| MediaUri::Local(PathBuf::from(format!("/gallery/{n}")));
         let check = |queue: &PlayQueue, current: &MediaUri| {
+            let order = queue.shuffle_order();
+            let matches = |item: &QueueItem| item.kind == Kind::Photo && item.uri != uri(4);
+            let slots: Vec<_> = (0..queue.len())
+                .filter(|&i| matches(&queue.items()[order.map_or(i, |plan| plan[i])]))
+                .collect();
             for dir in [-1, 1] {
-                let expected = (1..=queue.len()).find_map(|distance| {
-                    let item = queue.step_with_order(current, dir * distance as isize, true)?;
-                    (item.kind == Kind::Photo && &item.uri != current).then_some(item)
-                });
-                assert_eq!(queue.step_photo(current, dir), expected);
+                for wrap in [false, true] {
+                    let walk = |filter: bool| {
+                        (1..=queue.len()).find_map(|distance| {
+                            let delta = dir * distance as isize;
+                            let item = if order.is_some() {
+                                queue.step_with_order(current, delta, wrap)?
+                            } else {
+                                queue.step(current, delta, wrap)?
+                            };
+                            (item.kind == Kind::Photo
+                                && &item.uri != current
+                                && (!filter || matches(item)))
+                            .then_some(item)
+                        })
+                    };
+                    assert_eq!(
+                        queue.step_photo_matching(current, dir, wrap, Some(&slots)),
+                        walk(true)
+                    );
+                    if wrap {
+                        assert_eq!(queue.step_photo(current, dir), walk(false));
+                    }
+                }
             }
         };
         for order in [
