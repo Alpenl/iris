@@ -20,12 +20,15 @@ use gpui::{
 use iris_api::{PluginModal, RemoteResource};
 
 use super::WindowShell;
+use super::draft::Dialog;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
+use super::kit::text_buffer::{TextInputBuffers, format_slider_value};
 use super::kit::{
     Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, text_label, tip, vstack,
 };
 use super::state::InlinePluginForm;
 use super::views::model_listener;
+use super::window_manager::draft_close::Closing;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
 use overlay::resolve_overlay_color;
 use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
@@ -384,6 +387,72 @@ pub(in crate::ui) fn connected_green(t: ThemeTokens) -> Rgba {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OpenIn {
+    Browser,
+    Iris(fn(&url::Url)),
+}
+
+fn web_link(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port() != Some(0))
+    .then_some(url)
+}
+
+fn link_host(target: &url::Url) -> &str {
+    &target[url::Position::BeforeHost..url::Position::AfterPort]
+}
+
+impl WindowShell {
+    // Use the parsed URL for both the security decision and the actual open.
+    // A plugin-supplied label, path or query must never supply the host.
+    fn confirm_plugin_link(
+        &mut self,
+        pid: &str,
+        target: url::Url,
+        destination: OpenIn,
+        current: impl Fn(&WindowShell) -> bool + 'static,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.prompt_covers_forms() || !current(self) {
+            return;
+        }
+        let loc = self.ui_locale();
+        let plugin = self.plugins().display_name(pid);
+        let host = link_host(&target);
+        let title = match (destination, loc.is_zh()) {
+            (OpenIn::Browser, true) => format!("在浏览器里打开 {host}"),
+            (OpenIn::Browser, false) => format!("Open {host} in your browser"),
+            (OpenIn::Iris(_), true) => format!("在 Iris 内打开 {host}"),
+            (OpenIn::Iris(_), false) => format!("Open {host} in Iris"),
+        };
+        let message = if loc.is_zh() {
+            format!("这是「{plugin}」给的链接。")
+        } else {
+            format!("This link was provided by “{plugin}”.")
+        };
+        let dialog = Dialog::new(
+            loc,
+            title,
+            message,
+            loc.pick("打开", "Open"),
+            move |s, _, cx| {
+                if !s.prompt_covers_forms() && current(s) {
+                    match destination {
+                        OpenIn::Browser => cx.open_url(target.as_str()),
+                        OpenIn::Iris(open) => open(&target),
+                    }
+                }
+            },
+        );
+        self.show_draft_dialog(dialog, cx);
+    }
+}
+
 // A rendered click can arrive after a plugin refreshed or replaced its form.
 fn matches_submission(
     active: Option<(&str, &PluginModal, u64)>,
@@ -398,13 +467,124 @@ fn matches_submission(
     })
 }
 
+// Only ordinary modal fields are removed by clear_modal_fields. Independent
+// TextArea drafts keep their own revision, export and receipt lifecycle.
+fn form_changed(inputs: &TextInputBuffers, prefix: &str, widgets: &[iris_api::Widget]) -> bool {
+    use iris_api::{TextAreaContent, Widget};
+    widgets.iter().any(|widget| {
+        let changed = |id: &str, initial: &str| {
+            inputs
+                .form_fields
+                .get(&format!("{prefix}{id}"))
+                .is_some_and(|f| f.text() != initial)
+        };
+        match widget {
+            Widget::Row { children, .. }
+            | Widget::Column { children, .. }
+            | Widget::Card { children, .. } => form_changed(inputs, prefix, children),
+            Widget::Input { id, value, .. }
+            | Widget::Select {
+                id,
+                selected: value,
+                ..
+            }
+            | Widget::Document {
+                id,
+                content: TextAreaContent::Form { value },
+                ..
+            } => changed(id, value),
+            Widget::Toggle { id, checked, .. } => {
+                changed(id, if *checked { "true" } else { "false" })
+            }
+            Widget::Slider {
+                id, value, step, ..
+            } => changed(id, &format_slider_value(*value, *step)),
+            _ => false,
+        }
+    })
+}
+
+impl WindowShell {
+    pub(super) fn edited_plugin_form(&self) -> Option<u64> {
+        let (pid, modal, session) = self.plugins().window().active_modal_session()?;
+        let prefix = format!("modal:{pid}:{}:", modal.id);
+        (self.text_inputs.is_current_modal(session)
+            && form_changed(&self.text_inputs, &prefix, &modal.widgets))
+        .then_some(session)
+    }
+
+    pub(super) fn guard_plugin_form_close(
+        &mut self,
+        intent: Option<&Closing>,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let Some(session) = self.edited_plugin_form() else {
+            return false;
+        };
+        let loc = self.ui_locale();
+        let intent = intent.cloned();
+        let dialog = Dialog::new(
+            loc,
+            loc.pick("不保存这次输入？", "Discard your changes?"),
+            loc.pick(
+                "关掉后，这次改过的表单内容会丢失。",
+                "Closing this form will discard your changes.",
+            ),
+            loc.pick("不保存", "Don’t Save"),
+            move |s, w, cx| {
+                // The presentation can change or end while the prompt is open.
+                // Keep the host session only, never a copy of form credentials.
+                if s.prompt_covers_forms() || s.edited_plugin_form() != Some(session) {
+                    return;
+                }
+                s.cancel_active_plugin_modal(Some(w), cx);
+                if let Some(intent) = intent {
+                    intent.resume(s, cx);
+                }
+            },
+        )
+        .destructive(loc);
+        self.show_draft_dialog(dialog, cx);
+        true
+    }
+
+    pub(super) fn guard_plugin_form_escape(
+        &mut self,
+        held: bool,
+        window: &Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let visible = match self.top_overlay_layer() {
+            Some(super::state::ActiveOverlayLayer::FloatingPluginModal) => {
+                self.is_player_window(window)
+            }
+            None => self.is_active_plugin_modal_inline() && self.inline_form_tabs_here(window),
+            _ => false,
+        };
+        if !visible
+            || (self.text_inputs.form_focused_here(window)
+                && self
+                    .text_inputs
+                    .active_form_key()
+                    .and_then(|key| self.text_inputs.form_fields.get(key))
+                    .is_some_and(|f| f.marked_range.is_some()))
+        {
+            return false;
+        }
+        held || self.guard_plugin_form_close(None, cx)
+    }
+}
+
 fn submit_callback(session: u64, action: Option<String>) -> ModalCallback<WindowShell> {
     Rc::new(move |this, w, cx| {
-        if matches_submission(
-            this.plugins().window().active_modal_session(),
-            session,
-            action.as_deref(),
-        ) {
+        if !this.prompt_covers_forms()
+            && !this.plugins().modal().is_submitting(session)
+            && matches_submission(
+                this.plugins().window().active_modal_session(),
+                session,
+                action.as_deref(),
+            )
+        {
             this.submit_active_plugin_modal(action.clone(), w, cx);
         }
     })
@@ -418,6 +598,8 @@ fn cancel_callback(session: Option<u64>) -> ModalCallback<WindowShell> {
             .active_modal_session()
             .map(|(_, _, current)| current)
             == session
+            && !this.prompt_covers_forms()
+            && !this.guard_plugin_form_close(None, cx)
         {
             this.cancel_active_plugin_modal(Some(w), cx);
         }
@@ -798,6 +980,61 @@ pub(in crate::ui) fn render_plugin_modal(
 #[cfg(test)]
 mod tests {
     use super::resolve_modal_dimensions;
+
+    #[test]
+    fn link_confirmation_uses_the_resolved_host_and_port_only() {
+        use super::{link_host, web_link};
+        let target =
+            web_link("https://EXAMPLE.org:8443/other.com?token=hidden#example.net").unwrap();
+        assert_eq!(link_host(&target), "example.org:8443");
+        assert_eq!(
+            link_host(&web_link("http://[::1]:8080/path").unwrap()),
+            "[::1]:8080"
+        );
+        assert_eq!(
+            link_host(&web_link("https://bücher.example/").unwrap()),
+            "xn--bcher-kva.example"
+        );
+        for bad in [
+            "file:///tmp/a",
+            "javascript:void(0)",
+            "https://trusted.example@other.example/",
+            "https://example.org:0/",
+        ] {
+            assert!(web_link(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn discarding_a_form_checks_only_its_own_edits_and_never_exports_secrets() {
+        use super::{TextInputBuffers, form_changed};
+        use crate::ui::kit::text_buffer::TextInputState;
+        let fields = [iris_api::Widget::Input {
+            id: "password".into(),
+            label: None,
+            value: String::new(),
+            placeholder: String::new(),
+            secret: true,
+            action_id: None,
+            visible_when: None,
+        }];
+        let mut inputs = TextInputBuffers::default();
+        let key = "modal:p:login:password";
+        let field = TextInputState::default();
+        field.mark_secret();
+        inputs.form_fields.insert(key.into(), field);
+        assert!(!form_changed(&inputs, "modal:p:login:", &fields));
+        inputs
+            .form_fields
+            .get_mut(key)
+            .unwrap()
+            .insert_paste("edited");
+        assert!(form_changed(&inputs, "modal:p:login:", &fields));
+        assert!(!form_changed(&inputs, "modal:q:login:", &fields));
+        assert!(inputs.pending_drafts().next().is_none());
+        inputs.form_fields.get_mut(key).unwrap().clear();
+        assert!(!form_changed(&inputs, "modal:p:login:", &fields));
+    }
 
     #[test]
     fn modal_clicks_follow_declared_action_identity_across_refresh() {

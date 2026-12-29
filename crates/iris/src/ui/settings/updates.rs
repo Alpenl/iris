@@ -122,19 +122,34 @@ pub(super) fn render_update_section(
             staged,
             replacement,
         } => {
-            if replacement.can_replace_in_place() {
+            // The updater owns the single in-flight handoff. Revalidate both
+            // the payload and the requested action before entering its draft guard.
+            let expected = staged.clone();
+            let restart = replacement.can_replace_in_place();
+            let apply = model_listener(model, move |this, _: &gpui::ClickEvent, _, cx| {
+                if let UpdaterState::ReadyToRestart {
+                    staged,
+                    replacement,
+                    ..
+                } = this.app.updater_state()
+                    && *staged == expected
+                    && replacement.can_replace_in_place() == restart
+                {
+                    this.apply_ready_update_and_restart(cx);
+                }
+            });
+            if restart {
                 (
                     s_str::update_ready_restart_desc(loc, &info.version, staged.used_delta),
                     Button::text(
                         "upd-restart-btn",
-                        s_str::update_restart_btn(loc),
+                        loc.pick("重启并更新", "Restart and update"),
                         ButtonVariant::Primary,
                         ButtonSize::Md,
                         t,
                     )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.apply_ready_update_and_restart(cx);
-                    })),
+                    .tooltip(super::super::kit::tip(s_str::update_restart_btn(loc), None))
+                    .on_click(apply),
                 )
             } else {
                 let localized_reason = replacement
@@ -153,9 +168,7 @@ pub(super) fn render_update_section(
                         ButtonSize::Md,
                         t,
                     )
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.apply_ready_update_and_restart(cx);
-                    })),
+                    .on_click(apply),
                 )
             }
         }

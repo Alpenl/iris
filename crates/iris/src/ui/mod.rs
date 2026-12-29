@@ -34,6 +34,7 @@ mod debug_cmd;
 mod devtools_mock;
 mod dialogs;
 mod document_viewer;
+mod draft;
 mod events;
 mod focus;
 mod info;
@@ -268,6 +269,7 @@ pub(in crate::ui) struct WindowShell {
     catalog_ui: CatalogUiState,
     overlays: OverlayState,
     text_inputs: TextInputHub,
+    draft_dialog: Option<draft::Dialog>,
     panels: panels::PanelWorkspace,
     chrome: WindowChromeState,
     plugin_ui: plugin_runtime::PluginUiState,
@@ -810,7 +812,7 @@ impl WindowShell {
         window.on_window_should_close(cx, move |window, cx| {
             weak_for_close
                 .update(cx, |this, cx| {
-                    if this.defer_close_for_drafts(window, cx) {
+                    if this.defer_close_for_drafts(cx) {
                         return false;
                     }
                     this.prepare_window_close(window, cx);
@@ -1064,6 +1066,7 @@ impl WindowShell {
             catalog_ui,
             overlays: OverlayState::default(),
             text_inputs,
+            draft_dialog: None,
             chrome: WindowChromeState::new(
                 now,
                 initial_scale,
@@ -2079,7 +2082,7 @@ impl WindowShell {
     /// Captures final window geometry/mode, runs graceful
     /// shutdown and closes only this window. GPUI reports the actual removal.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.defer_close_for_drafts(window, cx) {
+        if !self.defer_close_for_drafts(cx) {
             self.prepare_window_close(window, cx);
             window.remove_window();
         }
