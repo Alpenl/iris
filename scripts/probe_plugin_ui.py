@@ -2,7 +2,9 @@
 import argparse
 import os
 from pathlib import Path
+import select
 import shutil
+import time
 import subprocess
 import sys
 import tempfile
@@ -105,25 +107,61 @@ def jsx(*, omit_label=False) -> dict:
     return validate_panel(sample(panel=True, omit_label=omit_label))
 
 
-def validate_native(status: int, output: str, diagnostics: str = "") -> None:
-    if status or "plugin-ui failed:" in diagnostics:
+def validate_native(status: int, output: str, diagnostics: str = "", *, scripted=False) -> None:
+    if status or "plugin-ui failed:" in diagnostics or "plugin-ui failed:" in output:
         raise RuntimeError(f"native panel probe failed (exit {status})")
     events = [line.removeprefix("plugin-ui: ") for line in output.splitlines() if line.startswith("plugin-ui: ")]
-    if events != ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired", "closed"]:
+    expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired", "closed"]
+    if scripted:
+        expected.insert(2, "activate probe.mark")
+    if events != expected:
         raise RuntimeError(f"native window evidence missing, duplicated or out of sequence (exit {status})")
 
 
-def native(binary: Path, panel: dict) -> None:
+def request(child, entry):
+    """One bounded test request. Never pass code or ambient authority to the window."""
+    started = time.monotonic()
+    prefix = b""
+    while len(prefix) < 8192:
+        remaining = max(0, 10 - (time.monotonic() - started))
+        if not select.select([child.stdout], [], [], remaining)[0]:
+            break
+        part = os.read(child.stdout.fileno(), 8192 - len(prefix))
+        if not part:
+            break
+        prefix += part
+        lines = prefix.split(b"\n")[:-1]
+        events = [s for s in lines if s.startswith(b"plugin-ui: ")]
+        if len(events) >= 3:
+            if events != [b"plugin-ui: layout", b"plugin-ui: tab", b"plugin-ui: activate " + entry.encode()]:
+                raise RuntimeError("unexpected script activation")
+            reply = activate(entry, allowed=True)
+            if not reply:
+                raise RuntimeError("missing script command")
+            return prefix, reply.encode()
+    raise RuntimeError("no activation from the focused button")
+
+
+def native(binary: Path, panel: dict, entry=None) -> None:
     button = panel["button"]
     with tempfile.TemporaryDirectory(prefix="iris-panel-") as temp:
         home = Path(temp).resolve()
-        result = subprocess.run([binary, *panel["layout"], button["id"], button["label"], button["command"]],
-                                cwd=home, env=environment(home), capture_output=True, timeout=15,
-                                encoding="utf-8", errors="replace")
-        for line in (result.stdout + "\n" + result.stderr).splitlines():
-            if line.startswith(("plugin-ui: ", "plugin-ui failed: ")):
-                print(line)
-        validate_native(result.returncode, result.stdout, result.stderr)
+        args = [binary, *panel["layout"], button["id"], button["label"], button["command"]]
+        if entry:
+            args.append(entry)
+        with subprocess.Popen(args, cwd=home, env=environment(home), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, stdin=subprocess.PIPE) as child:
+            try:
+                prefix, reply = request(child, entry) if entry else (b"", b"")
+                tail, _ = child.communicate(input=reply, timeout=15)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+            output = (prefix + tail).decode("utf-8", errors="replace")
+            for line in output.splitlines():
+                if line.startswith(("plugin-ui: ", "plugin-ui failed: ")):
+                    print(line)
+            validate_native(child.returncode, output, scripted=entry is not None)
 
 
 def run(binary: Path) -> None:
@@ -134,9 +172,9 @@ def run(binary: Path) -> None:
     print("Configuration without a script worker")
     native(binary, config)
     command = command_id()
-    if activate(command, allowed=False) is not None or activate(command, allowed=True) != config["button"]["command"]:
-        raise RuntimeError("script activation did not follow the grant")
-    print("Single-file command denied, then activated once")
+    if activate(command, allowed=False) is not None:
+        raise RuntimeError("denied command started a script")
+    print("Single-file header scanned and activation denied")
     panel = jsx()
     if panel != config:
         raise RuntimeError("compiled JSX and configuration differ")
@@ -148,8 +186,8 @@ def run(binary: Path) -> None:
     else:
         raise RuntimeError("unnamed button was accepted")
     print("Compiled JSX, missing name rejected")
-    native(binary, panel)
-    print("Verified configuration, JS command and JSX on one GPUI button path")
+    native(binary, panel, command)
+    print("Verified config and JSX buttons, including one key-triggered JS command")
 
 
 if __name__ == "__main__":

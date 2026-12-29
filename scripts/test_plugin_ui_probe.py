@@ -2,7 +2,7 @@
 from copy import deepcopy
 import shutil
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import probe_plugin_ui as probe
@@ -48,6 +48,37 @@ class PluginUiTests(unittest.TestCase):
         self.assertEqual(probe.jsx(), EXPECTED)
         with self.assertRaisesRegex(ValueError, "accessible name"):
             probe.jsx(omit_label=True)
+
+    def test_script_runs_only_in_response_to_the_focused_button(self):
+        expected = ["layout", "tab", "activate probe.mark", "keyboard", "assistive",
+                    "denied", "restored", "retired", "closed"]
+        def transcript(events):
+            return "".join("plugin-ui: " + e + "\n" for e in events)
+        probe.validate_native(0, transcript(expected), scripted=True)
+        with self.assertRaises(RuntimeError):
+            probe.validate_native(0, transcript(expected))
+        for bad in (expected[:2] + expected[3:], [expected[2]] + expected[:2] + expected[3:],
+                    expected[:3] + expected[2:], expected[:2] + ["activate other"] + expected[3:]):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                probe.validate_native(0, transcript(bad), scripted=True)
+        with patch.object(probe, "sample", return_value=["another.command"]):
+            with self.assertRaises(RuntimeError):
+                probe.activate("probe.mark", allowed=True)
+        with patch.object(probe, "sample", return_value=["bookmark.add", "bookmark.add"]):
+            with self.assertRaises(RuntimeError):
+                probe.activate("probe.mark", allowed=True)
+
+    def test_invalid_button_requests_never_launch_js(self):
+        child = Mock()
+        for events in (["activate probe.mark"], ["layout", "tab", "activate other"],
+                       ["tab", "layout", "activate probe.mark"],
+                       ["layout", "tab", "activate probe.mark", "activate probe.mark"]):
+            data = "".join(f"plugin-ui: {event}\n" for event in events).encode()
+            with self.subTest(events=events), patch.object(probe.select, "select", return_value=([1], [], [])), \
+                    patch.object(probe.os, "read", side_effect=[data, b""]), patch.object(probe, "activate") as activate:
+                with self.assertRaises(RuntimeError):
+                    probe.request(child, "probe.mark")
+                activate.assert_not_called()
 
     def test_only_complete_native_evidence_counts(self):
         expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired", "closed"]

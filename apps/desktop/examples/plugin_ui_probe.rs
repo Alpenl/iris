@@ -40,13 +40,20 @@ mod native {
     struct Sample {
         layout: Vec<Slot>,
         label: SharedString,
+        command: String,
+        script: Option<String>,
     }
 
     impl Sample {
         fn read() -> Result<Self, &'static str> {
             let args: Vec<_> = std::env::args().skip(1).collect();
-            let [a, b, c, id, label, command] = args.as_slice() else {
+            let [a, b, c, id, label, command, extra @ ..] = args.as_slice() else {
                 return Err("expected a three-slot workspace and one command");
+            };
+            let script = match extra {
+                [] => None,
+                [name] if name == "probe.mark" => Some(name.clone()),
+                _ => return Err("unexpected script entry"),
             };
             if id != "mark"
                 || command != "bookmark.add"
@@ -72,6 +79,8 @@ mod native {
             Ok(Self {
                 layout,
                 label: label.clone().into(),
+                command: command.clone(),
+                script,
             })
         }
     }
@@ -85,25 +94,70 @@ mod native {
         mounted: Option<Rc<()>>,
         granted: bool,
         pending: Option<Weak<()>>,
+        activating: bool,
         bookmarks: usize,
         denied: usize,
         expired: usize,
     }
 
     impl Workspace {
+        fn is_current(&self, source: &Weak<()>) -> bool {
+            self.mounted
+                .as_ref()
+                .is_some_and(|live| Weak::ptr_eq(source, &Rc::downgrade(live)))
+        }
+
+        // Only the experiment driver has the JS fixture. One focused key
+        // asks it to activate. Never execute a script or wait on the UI thread.
+        fn press(&mut self, source: &Weak<()>, cx: &mut Context<Self>) {
+            use std::io::{Read, Write};
+            if self.activating {
+                eprintln!("plugin-ui failed: duplicate activation");
+                return;
+            }
+            if self.granted
+                && self.is_current(source)
+                && let Some(entry) = self.sample.script.take()
+            {
+                self.activating = true;
+                let origin = source.clone();
+                let response = cx.background_executor().spawn(async move {
+                    println!("plugin-ui: activate {entry}");
+                    std::io::stdout().flush()?;
+                    let mut command = String::new();
+                    std::io::stdin()
+                        .lock()
+                        .take(128)
+                        .read_to_string(&mut command)?;
+                    Ok::<_, std::io::Error>(command)
+                });
+                cx.spawn(async move |view, cx| {
+                    let command = response.await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.activating = false;
+                        if command.is_ok_and(|name| name == view.sample.command) {
+                            view.bookmark(&origin);
+                        } else {
+                            eprintln!("plugin-ui failed: unexpected script reply");
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else {
+                self.bookmark(source);
+            }
+        }
+
         // An action already in flight can retain its weak ticket after the same
         // display ID has been mounted again. A ticket never owns the view.
         fn bookmark(&mut self, source: &Weak<()>) {
-            if !self
-                .mounted
-                .as_ref()
-                .is_some_and(|live| Weak::ptr_eq(source, &Rc::downgrade(live)))
-            {
+            if !self.is_current(source) {
                 self.expired += 1;
             } else if !self.granted {
                 self.denied += 1;
             } else {
-                self.pending = Some(source.clone());
+                self.pending.get_or_insert_with(|| source.clone());
                 self.bookmarks += 1;
             }
         }
@@ -153,7 +207,7 @@ mod native {
                             }
                             Slot::Mark => {
                                 if let Some(owner) = &source {
-                                    view.bookmark(owner)
+                                    view.press(owner, cx)
                                 }
                             }
                         }
@@ -254,6 +308,7 @@ mod native {
                     ax::send_key("space", window, cx)?;
                     Keyboard
                 }
+                Keyboard if view.activating && view.bookmarks == 0 => Keyboard,
                 Keyboard if view.bookmarks == 1 && view.mark.is_focused(window) => {
                     println!("plugin-ui: keyboard");
                     if !ax::press(window, "mark")? {
@@ -340,6 +395,7 @@ mod native {
                         mounted: Some(Rc::new(())),
                         granted: true,
                         pending: None,
+                        activating: false,
                         bookmarks: 0,
                         denied: 0,
                         expired: 0,
