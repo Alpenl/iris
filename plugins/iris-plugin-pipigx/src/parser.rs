@@ -275,10 +275,198 @@ fn validate_media_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Parse the recommendation endpoint's data.list into playable posts.
+/// Feed items may contain text-only cards, images, videos, or mixed albums.
+pub fn parse_recommend_response(raw: &Value) -> Result<Vec<ParsedPost>, String> {
+    let list = raw
+        .pointer("/data/list")
+        .and_then(Value::as_array)
+        .or_else(|| raw.pointer("/list").and_then(Value::as_array))
+        .ok_or_else(|| api_error(raw).unwrap_or_else(|| "推荐接口没有返回内容列表".to_owned()))?;
+
+    let mut posts = Vec::new();
+    for item in list {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("_id"))
+            .or_else(|| item.get("pid"))
+            .map(value_as_id)
+            .unwrap_or_default();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+
+        let text = item
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let author = item
+            .pointer("/member/name")
+            .or_else(|| item.pointer("/member/nickname"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let imgs = item.get("imgs").and_then(Value::as_array);
+        let videos = item.get("videos");
+        let mut media = Vec::new();
+
+        if let Some(imgs) = imgs {
+            for img in imgs {
+                let media_id = img.get("id").map(value_as_id).unwrap_or_default();
+                if media_id.is_empty() || !media_id.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let is_video = img.get("video").is_some_and(|v| {
+                    v.as_bool() == Some(true)
+                        || v.as_i64() == Some(1)
+                        || v.as_str() == Some("1")
+                        || v.is_object()
+                }) || img.get("type").and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("video"));
+
+                if is_video {
+                    let Some(video) = video_for_id(videos, &media_id) else {
+                        continue;
+                    };
+                    let url = ["urlsrc", "url", "urlext", "h5url", "urlwm"]
+                        .iter()
+                        .find_map(|key| video.get(*key).and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            video.pointer("/qualities/0/urls/0/url").and_then(Value::as_str)
+                        });
+                    let Some(url) = url else { continue };
+                    if validate_feed_media_url(url).is_err() {
+                        continue;
+                    }
+                    let cover = video
+                        .get("cover_urls")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .filter(|s| validate_feed_media_url(s).is_ok())
+                        .map(str::to_owned)
+                        .or_else(|| cover_url(&media_id));
+                    media.push(MediaItem {
+                        kind: MediaKind::Video,
+                        id: media_id,
+                        url: url.to_owned(),
+                        cover,
+                    });
+                } else if let Some(url) = image_url(img, &media_id) {
+                    if validate_feed_media_url(&url).is_ok() {
+                        media.push(MediaItem {
+                            kind: MediaKind::Image,
+                            id: media_id,
+                            url,
+                            cover: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !media.is_empty() {
+            let title = if text.is_empty() {
+                format!("皮皮搞笑 · {id}")
+            } else {
+                text.chars().take(100).collect()
+            };
+            posts.push(ParsedPost {
+                id,
+                title,
+                author,
+                text,
+                media,
+            });
+        }
+    }
+
+    if posts.is_empty() {
+        return Err("推荐列表中暂时没有可播放的视频或图片".to_owned());
+    }
+    Ok(posts)
+}
+
+fn validate_feed_media_url(raw: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|_| "媒体地址格式无效".to_owned())?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let trusted = host == "ippzone.com"
+        || host.ends_with(".ippzone.com")
+        || host == "pipigx.com"
+        || host.ends_with(".pipigx.com")
+        || host == "szsttkj.com"
+        || host.ends_with(".szsttkj.com");
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !trusted
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("拒绝不可信的媒体地址".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MediaKind, extract_post_identity, parse_share_response};
     use iris_plugin_sdk::serde_json::json;
+
+    #[test]
+    fn parses_recommend_feed_posts_with_video_and_images() {
+        let data = json!({
+            "ret": 1,
+            "data": { "list": [
+                {
+                    "id": 905987639842,
+                    "content": "一张图片",
+                    "member": { "name": "皮友A" },
+                    "imgs": [{
+                        "id": 2540171207,
+                        "video": 0,
+                        "urls": {
+                            "origin": { "urls": ["http://file.ippzone.com/img/view/id/2540171207/sz/src"] }
+                        }
+                    }],
+                    "c_type": 1
+                },
+                {
+                    "id": 906054757772,
+                    "content": "一个视频",
+                    "member": { "name": "皮友B" },
+                    "imgs": [{ "id": 2540185755, "video": 1 }],
+                    "videos": {
+                        "2540185755": {
+                            "url": "http://video03.szsttkj.com/video/test",
+                            "urlsrc": "http://video03.szsttkj.com/video/test",
+                            "cover_urls": ["http://file.ippzone.com/img/frame/id/2540185755"]
+                        }
+                    },
+                    "c_type": 1
+                },
+                { "id": 123, "content": "纯文字帖子", "imgs": [], "c_type": 1 }
+            ]}
+        });
+        let posts = super::parse_recommend_response(&data).unwrap();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].media[0].kind, MediaKind::Image);
+        assert_eq!(posts[1].media[0].kind, MediaKind::Video);
+        assert_eq!(posts[1].media[0].url, "http://video03.szsttkj.com/video/test");
+        assert_eq!(posts[1].author.as_deref(), Some("皮友B"));
+    }
+
+    #[test]
+    fn rejects_untrusted_recommendation_media_hosts() {
+        let data = json!({
+            "data": { "list": [{
+                "id": 123,
+                "imgs": [{ "id": 456, "url": "https://attacker.example/video.mp4" }]
+            }]}
+        });
+        assert!(super::parse_recommend_response(&data).is_err());
+    }
 
     #[test]
     fn parses_the_real_pipi_spacey_share_link_even_with_clipboard_wrappers() {
