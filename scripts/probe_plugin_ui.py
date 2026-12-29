@@ -15,6 +15,7 @@ else:
     from run_evidence import parse_evidence_json
 
 SAMPLES = Path(__file__).resolve().parents[1] / "tests/probes/plugin_ui"
+DELAY_STEPS = {"revoke": ["revoked"], "remount": ["revoked", "restored", "remounted"]}
 
 
 def validate_panel(panel: dict) -> dict:
@@ -107,21 +108,27 @@ def jsx(*, omit_label=False) -> dict:
     return validate_panel(sample(panel=True, omit_label=omit_label))
 
 
-def validate_native(status: int, output: str, diagnostics: str = "", *, scripted=False) -> None:
+def validate_native(status: int, output: str, diagnostics: str = "", *, scripted=False, delay=None) -> None:
     if status or "plugin-ui failed:" in diagnostics or "plugin-ui failed:" in output:
         raise RuntimeError(f"native panel probe failed (exit {status})")
     events = [line.removeprefix("plugin-ui: ") for line in output.splitlines() if line.startswith("plugin-ui: ")]
     expected = ["layout", "tab", "keyboard", "assistive", "denied", "restored", "retired", "closed"]
-    if scripted:
+    if delay is not None:
+        if not scripted or delay not in DELAY_STEPS:
+            raise RuntimeError("unexpected late reply test")
+        reason = "reply denied" if delay == "revoke" else "reply expired"
+        expected = ["layout", "tab", "activate probe.mark", *DELAY_STEPS[delay], reason, "fresh", "closed"]
+    elif scripted:
         expected.insert(2, "activate probe.mark")
     if events != expected:
         raise RuntimeError(f"native window evidence missing, duplicated or out of sequence (exit {status})")
 
 
-def request(child, entry):
-    """One bounded test request. Never pass code or ambient authority to the window."""
+def expect_events(child, expected):
+    """Wait for a fixed checkpoint. The window must still be waiting for our input."""
     started = time.monotonic()
     prefix = b""
+    expected = [b"plugin-ui: " + step.encode() for step in expected]
     while len(prefix) < 8192:
         remaining = max(0, 10 - (time.monotonic() - started))
         if not select.select([child.stdout], [], [], remaining)[0]:
@@ -130,29 +137,46 @@ def request(child, entry):
         if not part:
             break
         prefix += part
-        lines = prefix.split(b"\n")[:-1]
-        events = [s for s in lines if s.startswith(b"plugin-ui: ")]
-        if len(events) >= 3:
-            if events != [b"plugin-ui: layout", b"plugin-ui: tab", b"plugin-ui: activate " + entry.encode()]:
-                raise RuntimeError("unexpected script activation")
-            reply = activate(entry, allowed=True)
-            if not reply:
-                raise RuntimeError("missing script command")
-            return prefix, reply.encode()
-    raise RuntimeError("no activation from the focused button")
+        lines = prefix.split(b"\n")
+        events = [s for s in lines[:-1] if s.startswith(b"plugin-ui: ")]
+        if b"plugin-ui failed:" in prefix or events != expected[:len(events)]:
+            raise RuntimeError("unexpected native panel events")
+        if events == expected:
+            if lines[-1] or child.poll() is not None or select.select([child.stdout], [], [], 0)[0]:
+                raise RuntimeError("extra output or closed window at native checkpoint")
+            return prefix
+    raise RuntimeError("missing native panel checkpoint")
 
 
-def native(binary: Path, panel: dict, entry=None) -> None:
+def request(child, entry, *, delay=None):
+    """One bounded test request. Never pass code or ambient authority to the window."""
+    if delay is not None and delay not in DELAY_STEPS:
+        raise RuntimeError("unexpected late reply test")
+    prefix = expect_events(child, ["layout", "tab", "activate " + entry])
+    reply = activate(entry, allowed=True)
+    if not reply:
+        raise RuntimeError("missing script command")
+    if delay is not None:
+        # JS has run. Hold the real command here until the window changes state.
+        child.stdin.write(b"!")
+        child.stdin.flush()
+        prefix += expect_events(child, DELAY_STEPS[delay])
+    return prefix, reply.encode()
+
+
+def native(binary: Path, panel: dict, entry=None, *, delay=None) -> None:
     button = panel["button"]
     with tempfile.TemporaryDirectory(prefix="iris-panel-") as temp:
         home = Path(temp).resolve()
         args = [binary, *panel["layout"], button["id"], button["label"], button["command"]]
         if entry:
             args.append(entry)
+        if delay is not None:
+            args.append(delay)
         with subprocess.Popen(args, cwd=home, env=environment(home), stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, stdin=subprocess.PIPE) as child:
             try:
-                prefix, reply = request(child, entry) if entry else (b"", b"")
+                prefix, reply = request(child, entry, delay=delay) if entry else (b"", b"")
                 tail, _ = child.communicate(input=reply, timeout=15)
             finally:
                 if child.poll() is None:
@@ -161,7 +185,7 @@ def native(binary: Path, panel: dict, entry=None) -> None:
             for line in output.splitlines():
                 if line.startswith(("plugin-ui: ", "plugin-ui failed: ")):
                     print(line)
-            validate_native(child.returncode, output, scripted=entry is not None)
+            validate_native(child.returncode, output, scripted=entry is not None, delay=delay)
 
 
 def run(binary: Path) -> None:
@@ -187,7 +211,10 @@ def run(binary: Path) -> None:
         raise RuntimeError("unnamed button was accepted")
     print("Compiled JSX, missing name rejected")
     native(binary, panel, command)
-    print("Verified config and JSX buttons, including one key-triggered JS command")
+    for delay in ("revoke", "remount"):
+        print(f"Withholding a key-triggered JS reply until {delay}")
+        native(binary, panel, command, delay=delay)
+    print("Verified config and JSX buttons, one successful JS command and two rejected late replies")
 
 
 if __name__ == "__main__":

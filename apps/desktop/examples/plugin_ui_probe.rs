@@ -26,6 +26,7 @@ mod native {
     };
     use std::{
         cell::Cell,
+        io::{Read, Write},
         rc::{Rc, Weak},
         time::{Duration, Instant},
     };
@@ -37,11 +38,18 @@ mod native {
         Mark,
     }
 
+    #[derive(Clone, Copy)]
+    enum Delay {
+        Revoke,
+        Remount,
+    }
+
     struct Sample {
         layout: Vec<Slot>,
         label: SharedString,
         command: String,
         script: Option<String>,
+        delay: Option<Delay>,
     }
 
     impl Sample {
@@ -50,9 +58,17 @@ mod native {
             let [a, b, c, id, label, command, extra @ ..] = args.as_slice() else {
                 return Err("expected a three-slot workspace and one command");
             };
-            let script = match extra {
-                [] => None,
-                [name] if name == "probe.mark" => Some(name.clone()),
+            let (script, delay) = match extra {
+                [] => (None, None),
+                [name, mode @ ..] if name == "probe.mark" => {
+                    let delay = match mode {
+                        [] => None,
+                        [s] if s == "revoke" => Some(Delay::Revoke),
+                        [s] if s == "remount" => Some(Delay::Remount),
+                        _ => return Err("unexpected reply test"),
+                    };
+                    (Some(name.clone()), delay)
+                }
                 _ => return Err("unexpected script entry"),
             };
             if id != "mark"
@@ -81,6 +97,7 @@ mod native {
                 label: label.clone().into(),
                 command: command.clone(),
                 script,
+                delay,
             })
         }
     }
@@ -94,6 +111,7 @@ mod native {
         mounted: Option<Rc<()>>,
         granted: bool,
         pending: Option<Weak<()>>,
+        signal: Option<async_channel::Sender<()>>,
         activating: bool,
         bookmarks: usize,
         denied: usize,
@@ -110,7 +128,6 @@ mod native {
         // Only the experiment driver has the JS fixture. One focused key
         // asks it to activate. Never execute a script or wait on the UI thread.
         fn press(&mut self, source: &Weak<()>, cx: &mut Context<Self>) {
-            use std::io::{Read, Write};
             if self.activating {
                 eprintln!("plugin-ui failed: duplicate activation");
                 return;
@@ -121,14 +138,22 @@ mod native {
             {
                 self.activating = true;
                 let origin = source.clone();
+                let signal = self.signal.take();
                 let response = cx.background_executor().spawn(async move {
                     println!("plugin-ui: activate {entry}");
                     std::io::stdout().flush()?;
+                    let mut input = std::io::stdin().lock();
+                    // In the two late-reply runs the driver confirms JS has
+                    // finished, but keeps the command until the UI is ready.
+                    if let Some(signal) = signal {
+                        let mut marker = [0];
+                        input.read_exact(&mut marker)?;
+                        if marker != *b"!" || signal.try_send(()).is_err() {
+                            return Err(std::io::Error::other("missing pending reply"));
+                        }
+                    }
                     let mut command = String::new();
-                    std::io::stdin()
-                        .lock()
-                        .take(128)
-                        .read_to_string(&mut command)?;
+                    input.take(128).read_to_string(&mut command)?;
                     Ok::<_, std::io::Error>(command)
                 });
                 cx.spawn(async move |view, cx| {
@@ -239,10 +264,13 @@ mod native {
         Default,
         Reopened,
         Retired,
+        Late,
+        Fresh,
     }
 
     struct Probe {
         root: Entity<Workspace>,
+        waiting: async_channel::Receiver<()>,
         step: Step,
         deadline: Instant,
         success: Rc<Cell<bool>>,
@@ -308,7 +336,24 @@ mod native {
                     ax::send_key("space", window, cx)?;
                     Keyboard
                 }
-                Keyboard if view.activating && view.bookmarks == 0 => Keyboard,
+                Keyboard if view.activating && view.bookmarks == 0 => {
+                    if self.waiting.try_recv().is_err() {
+                        return Ok(Some(Keyboard));
+                    }
+                    if !view.granted || !view.mark.is_focused(window) {
+                        return Err("script started without permission or focus");
+                    }
+                    let delay = view.sample.delay.ok_or("unexpected pending reply")?;
+                    self.root.update(cx, |view, _| view.granted = false);
+                    println!("plugin-ui: revoked");
+                    match delay {
+                        Delay::Revoke => Late,
+                        Delay::Remount => {
+                            ax::send_key("shift-tab", window, cx)?;
+                            Return
+                        }
+                    }
+                }
                 Keyboard if view.bookmarks == 1 && view.mark.is_focused(window) => {
                     println!("plugin-ui: keyboard");
                     if !ax::press(window, "mark")? {
@@ -354,6 +399,15 @@ mod native {
                     Reopened
                 }
                 Reopened if !named(window)? => Reopened,
+                Reopened
+                    if matches!(view.sample.delay, Some(Delay::Remount))
+                        && view.activating
+                        && view.granted
+                        && (view.bookmarks, view.expired, view.denied) == (0, 0, 0) =>
+                {
+                    println!("plugin-ui: remounted");
+                    Late
+                }
                 Reopened if view.expired == 1 && view.bookmarks == 2 => {
                     if !ax::press(window, "mark")? {
                         return Err("new button is inert");
@@ -365,8 +419,35 @@ mod native {
                     println!("plugin-ui: retired");
                     return Ok(None);
                 }
+                Late if view.activating => Late,
+                Late if view.mounted.is_some() && view.bookmarks == 0 => {
+                    match (view.sample.delay, view.granted, view.denied, view.expired) {
+                        (Some(Delay::Revoke), false, 1, 0) => {
+                            println!("plugin-ui: reply denied");
+                            self.root.update(cx, |view, _| view.granted = true);
+                        }
+                        (Some(Delay::Remount), true, 0, 1) => {
+                            println!("plugin-ui: reply expired");
+                        }
+                        _ => return Err("wrong late reply verdict"),
+                    }
+                    if !ax::press(window, "mark")? {
+                        return Err("live button is inert after late reply");
+                    }
+                    Fresh
+                }
+                Fresh if view.bookmarks == 0 => Fresh,
+                Fresh if view.bookmarks == 1 && view.denied + view.expired == 1 => {
+                    println!("plugin-ui: fresh");
+                    return Ok(None);
+                }
                 _ => return Err("unexpected focus, permission or activation count"),
             };
+            if matches!(next, Late) && !matches!(self.step, Late) {
+                std::io::stdout()
+                    .flush()
+                    .map_err(|_| "reply checkpoint failed")?;
+            }
             Ok(Some(next))
         }
     }
@@ -386,7 +467,9 @@ mod native {
                 let open = cx.open_window(options, move |window, cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
+                    let (signal, waiting) = async_channel::bounded(1);
                     let root = cx.new(|cx| Workspace {
+                        signal: sample.delay.map(|_| signal),
                         sample,
                         root: focus,
                         close: cx.focus_handle().tab_stop(true),
@@ -402,6 +485,7 @@ mod native {
                     });
                     Probe {
                         root: root.clone(),
+                        waiting,
                         step: Step::Layout,
                         deadline: Instant::now() + Duration::from_secs(6),
                         success,
