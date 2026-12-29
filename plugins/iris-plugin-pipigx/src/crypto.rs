@@ -93,9 +93,12 @@ fn encode_aes128_cbc(
     let prefix_len = 16 - (plain.len() % 16);
     let mut prefix = vec![0u8; prefix_len];
     let mut iv = [0u8; 16];
+    let mut native_iv_random = [0u8; 15];
     host.random(&mut prefix)?;
-    host.random(&mut iv)?;
+    host.random(&mut native_iv_random)?;
+    iv[0] = native_iv_random[0];
     iv[1] = prefix_len as u8;
+    iv[2..].copy_from_slice(&native_iv_random[1..]);
 
     let mut framed = Vec::with_capacity(prefix_len + plain.len());
     framed.extend_from_slice(&prefix);
@@ -139,7 +142,7 @@ fn decode_aes128_cbc(
     if !gzip {
         return Ok(payload.to_vec());
     }
-    let mut decoder = GzDecoder::new(payload);
+    let decoder = GzDecoder::new(payload);
     let mut output = Vec::new();
     decoder
         .take(MAX_GZIP_BYTES as u64 + 1)
@@ -153,7 +156,7 @@ fn decode_aes128_cbc(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_aes128_cbc, encode_aes128_cbc};
+    use super::{decode_aes128_cbc, encode_aes128_cbc, CryptoSession, STANDARD};
     use iris_plugin_sdk::{
         api::v2::{ErrorCode, Id, task::Task},
         client::Host,
@@ -190,6 +193,17 @@ mod tests {
             assert_eq!(encrypted[1], (16 - (len % 16)) as u8);
             assert_eq!(decode_aes128_cbc(&key, &encrypted, false).unwrap(), plain);
         }
+    }
+
+    #[test]
+    fn protocol_header_uses_cat_prefix_and_rsa_2048_envelope() {
+        let mut host = DeterministicHost(31);
+        let session = CryptoSession::new(&mut host).unwrap();
+        assert!(session.protocol_header().starts_with("cat-"));
+        let encrypted_key = STANDARD
+            .decode(&session.protocol_header()[4..])
+            .unwrap();
+        assert_eq!(encrypted_key.len(), 256);
     }
 
     #[test]
