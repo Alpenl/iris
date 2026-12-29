@@ -113,6 +113,17 @@ impl WindowShell {
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn selected_chapter_index(&self) -> Option<usize> {
+        let PopoverAction::SelectChapter(target) = self.live_popover_selection()?.action else {
+            return None;
+        };
+        target.resolve(
+            self.playback().committed_generation(),
+            &self.playback_view().state().chapters,
+        )
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn photo_width_menu_index(&self) -> Option<usize> {
         if self.overlays.popover != Some(PopoverKind::PhotoZoom) {
             return None;

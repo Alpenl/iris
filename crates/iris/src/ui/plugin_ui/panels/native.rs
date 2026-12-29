@@ -12,6 +12,7 @@ type RectProbe = Rc<std::cell::Cell<[f32; 4]>>;
 pub(super) struct NativeBounds {
     pub(super) header: RectProbe,
     pub(super) tab: RectProbe,
+    pub(super) more: RectProbe,
     pub(super) detach: RectProbe,
 }
 
@@ -72,9 +73,9 @@ impl WindowShell {
             };
             let bounds = self.panels.bounds(*mode);
             panels.push(format!(
-                r#"{{"panel":"{}","mode":"{placement}","edge":"{}","width":{},"height":{},"collapsed":{},"active":{},"header":{:?},"tab":{:?},"detach":{:?}}}"#,
+                r#"{{"panel":"{}","mode":"{placement}","edge":"{}","width":{},"height":{},"collapsed":{},"active":{},"header":{:?},"tab":{:?},"more":{:?},"detach":{:?}}}"#,
                 key.token(), edge_key(layout.edge), layout.width, layout.height,
-                layout.collapsed, deck.active(*key), bounds.header.get(), bounds.tab.get(), bounds.detach.get()
+                layout.collapsed, deck.active(*key), bounds.header.get(), bounds.tab.get(), bounds.more.get(), bounds.detach.get()
             ));
         }
         panels.join(",")

@@ -971,6 +971,7 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
             bounds.header.set([0.; 4]);
             bounds.tab.set([0.; 4]);
         }
+        bounds.more.set([0.; 4]);
         bounds.detach.set([0.; 4]);
     }
     let (_, rects) = shell.panel_geometry(window, cx);
@@ -1420,6 +1421,11 @@ fn panel_body(
             options
         },
     );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let more = match id {
+        Native(mode) => native::measure(more, &shell.panels.bounds(mode).more),
+        Mounted(_) => more,
+    };
     header = header.child(more);
     header = if detached {
         header.child(

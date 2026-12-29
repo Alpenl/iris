@@ -1267,6 +1267,24 @@ fn render_queue_row(
             )
         });
     let row = if ctx.guard.is_none() {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let row = {
+            let probes = ctx.m.chrome.probes.queue_rows.clone();
+            row.child(
+                gpui::canvas(
+                    move |rect, window, _| {
+                        let visible = rect.intersect(&window.content_mask().bounds);
+                        if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                            probes.borrow_mut().insert(slot, visible);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+        };
         super::queue::queue_row(row, ctx.model, ctx.m, title.clone(), &key, t)
     } else {
         row

@@ -593,10 +593,16 @@ fn render_row(
             },
         );
     #[cfg(any(debug_assertions, feature = "devtools"))]
-    let base = if let PopoverAction::OpenPopover(kind) = state.action {
-        // More is the only place to reach some submenus. Record the row that actually
-        // opens each one so a window test can click it even when the list is scrolled.
-        let slot = model.read(cx).chrome.probes.popover_slot(kind);
+    let slot = match state.action {
+        PopoverAction::OpenPopover(kind) => Some(model.read(cx).chrome.probes.popover_slot(kind)),
+        PopoverAction::ToggleSection(super::PopoverSection::Chapters) => {
+            Some(model.read(cx).chrome.probes.chapters_menu.clone())
+        }
+        _ => None,
+    };
+    // Record the actual visible opener, including submenus inside a scrolling list.
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let base = if let Some(slot) = slot {
         base.relative().child(
             gpui::canvas(
                 move |bounds, window, _| {

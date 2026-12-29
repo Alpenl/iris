@@ -197,6 +197,13 @@ def video_rect(session):
     return json.loads(match[1]) if match else None
 
 
+def queue_y(session, slot, fraction=0.5):
+    """Use the row painted for this queue slot, including any headings or preview."""
+    row = wait(lambda: interaction(session)["queue_rows"].get(str(slot)), bool,
+               f"visible queue row {slot}")
+    return round(row["y"] + row["h"] * fraction)
+
+
 def check_playlist_end(session, x, last, queue, expected):
     """Observe one loaded row from the paused seek through natural keep-open EOF."""
     saved = json.loads(queue.read_text(encoding="utf-8"))
@@ -210,7 +217,7 @@ def check_playlist_end(session, x, last, queue, expected):
             return state["committed_generation"]
         return None
 
-    check(reply(session, f"double-click {x} 256") != "failed", "double-click last row")
+    check(reply(session, f"double-click {x} {queue_y(session, len(expected) - 1)}") != "failed", "double-click last row")
     generation = wait(opened, lambda g: g is not None, "new load of last queue row")
 
     def same_row():
@@ -278,9 +285,10 @@ def check_playlist_drop(session, movie):
     x = int(rect[0] / 2)
     queue = session.private_dir / "queue.json"
     expected = []
-    # Blank space appends. The first queue row follows Now Playing and the queue heading.
-    for name, y, index in (("first clip.mp4", 315, 0), ("second clip.mp4", 224, 0),
-                           ("third clip.mp4", 272, 2)):
+    # Exercise blank space, the upper half of the first row and the lower half of the last.
+    for name, index in (("first clip.mp4", 0), ("second clip.mp4", 0), ("third clip.mp4", 2)):
+        y = 315 if not expected else (queue_y(session, 0, .25) if index == 0
+                                      else queue_y(session, len(expected) - 1, .75))
         path = session.private_dir / name
         shutil.copyfile(movie, path)
         for phase in ("start", "move", "submit"):
@@ -294,11 +302,12 @@ def check_playlist_drop(session, movie):
         check(session.get_prop("pause") == "yes", "playlist drop interrupted playback")
         saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
         check(saved == expected, f"unexpected queue order {saved}")
-    # Auto-continue source section starts collapsed so users only see their manual queue.
-    check(not interaction(session)["playlist_upcoming_expanded"],
-          "auto-continue source list should start collapsed")
+    check(interaction(session)["playlist_upcoming_expanded"],
+          "Up Next should start expanded behind the manual queue")
     # Move the first row after the last row and back, without playing it.
-    for start, end, offset in ((224, 304, -1), (296, 224, 1)):
+    for source, dest, fraction, offset in ((0, 2, .75, -1), (2, 0, .25, 1)):
+        start = queue_y(session, source)
+        end = queue_y(session, dest, fraction)
         # File resolution updates the queue before GPUI paints its new row keys.
         # Enter the source row and wait for its hit targets before pressing.
         before = session.query_ui_json()["renders"]
@@ -327,7 +336,8 @@ def check_playlist_drop(session, movie):
         return [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
 
     wait(saved_titles, lambda titles: titles == expected + extras, "extra queue entries")
-    for action, y in (("click", 288), ("shift-click", 352), ("toggle-click", 288)):
+    for action, slot in (("click", 2), ("shift-click", 4), ("toggle-click", 2)):
+        y = queue_y(session, slot)
         check(reply(session, f"{action} {x} {y}") != "failed", action)
         time.sleep(0.15)
     key(session, "delete")
@@ -336,10 +346,10 @@ def check_playlist_drop(session, movie):
     check(session.get_prop("pause") == "yes", "multiselect interrupted playback")
     # Wait for fresh row keys after the persisted queue changes.
     before = session.query_ui_json()["renders"]
-    session.move_mouse(x, 224)
+    session.move_mouse(x, queue_y(session, 0))
     wait(session.query_ui_json, lambda row: row["renders"] > before, "painted after bulk removal")
     # Single-click selects a manual queue row and decodes its first frame without playing it.
-    reply(session, f"click {x} 224")
+    reply(session, f"click {x} {queue_y(session, 0)}")
     wait(lambda: interaction(session),
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "single-click playlist selection and first-frame preview")
@@ -367,8 +377,7 @@ def check_playlist_drop(session, movie):
     last = session.private_dir / expected[-1]
     completion = check_playlist_end(session, x, last, queue, expected)
     # Deleting the currently playing last row works cleanly and retreats selection to the previous item.
-    # NowPlaying section collapses once the manual queue owns playback, so row 1 ("third clip.mp4") is at y=192.
-    reply(session, f"click {x} 192")
+    reply(session, f"click {x} {queue_y(session, 1)}")
     wait(lambda: interaction(session),
          lambda s: s["playlist_selected_slot"] == 1 and s["playlist_preview_ready"],
          "select currently playing last queue row")
@@ -380,7 +389,7 @@ def check_playlist_drop(session, movie):
          lambda s: s["playlist_selected_slot"] == 0 and s["playlist_preview_ready"],
          "selection retreated to previous row after deleting last row")
     return {"queue": expected, "windows": 1, "manual_eof": completion, "single_click_preview": True,
-            "multiselect": True, "delete_hotkey": True, "delete_playing_last": True, "upcoming_collapsed": True}
+            "multiselect": True, "delete_hotkey": True, "delete_playing_last": True, "upcoming_expanded": True}
 
 
 def check_search_focus(session):
@@ -1042,14 +1051,16 @@ def check_detached_form(session):
     def type_key(stroke):
         check(reply(session, target + "key " + stroke) == "key true", "detached input " + stroke)
 
-    x, y, w, h = wait(files, lambda p: p and p["header"][2], "Files panel")["header"]
-    reply(session, f"click {x+w-88} {y+h/2}")
+    x, y, w, h = wait(files, lambda p: p and p["more"][2], "Files panel menu")["more"]
+    reply(session, f"click {x+w/2} {y+h/2}")
     x, y, w, h = wait(files, lambda p: p["detach"][2], "detach action")["detach"]
     reply(session, f"click {x+w/2} {y+h/2}")
     x, y, w, h = wait(files, lambda p: p and p["mode"] == "window" and p["header"][1] < 8,
                       "detached Files")["header"]
     source = wait(child, lambda c: c["active"] and c["add"], "detached provider")
     click(session, source["add"], target=target)
+    click(session, wait(child, lambda c: c["provider"], "detached WebDAV option")["provider"],
+          target=target)
     first = wait(child, lambda c: c["inline"] and c["field"], "detached form")
     type_key("tab")
     wait(child, lambda c: c["field"] and c["field"]["y"] > first["field"]["y"],
@@ -1083,6 +1094,7 @@ def check_inline_focus(session):
     """Exercise a real inline plugin form without submitting it or inspecting any field text."""
     start = open_source_list(session)
     click(session, start["add_source"])
+    click(session, wait(lambda: interaction(session)["provider"], bool, "WebDAV menu item"))
 
     def field(expected=None):
         state = wait(lambda: interaction(session), lambda s: (
@@ -2287,9 +2299,18 @@ def check_timed_commands(session, chapters):
         key(session, "tab")
     session.reveal_dock()
     click(session, wait(lambda: session.query_ui_json()["bounds"]["more_menu"], bool, "More"))
+    click(session, wait(lambda: interaction(session)["chapters_menu"], bool, "Chapters in More"))
     last = (chapters - 1) / 2
+    key(session, "end")
+    # Commands below the expanded chapter list stay reachable through the same keyboard.
+    for _ in range(30):
+        if interaction(session)["selected_chapter"] == chapters - 1:
+            break
+        key(session, "up")
+    else:
+        raise AssertionError("last chapter not reachable from More")
     for strokes, seconds in [
-        (["end"], last),
+        ([], last),
         ([f"{MOD}-p", *"marktest", "down", "down"], 63),
         ([f"{MOD}-p", *"chaptest", "up"], last),
     ]:
@@ -2453,7 +2474,18 @@ def check_photo_shortcuts(binary, log):
             session.open_and_wait(still)
             picture(still)
             key(session, "shift-g")
-            wait(gallery, lambda g: g["open"] and g["cursor"] == 0, "gallery opened")
+            grid = wait(gallery, lambda g: g["open"] and g["cursor"] == 0 and g["loaded"] >= 2,
+                        "gallery thumbnails")
+            x, y, width, _ = grid["bounds"]
+            target_x = x + 1.5 * width / grid["columns"]
+            target_y = y + grid["row_height"] * 0.45
+            reply(session, f"right-click {target_x} {target_y}")
+            wait(gallery, lambda g: g["cursor"] == 1, "menu selects the second photo")
+            wait(lambda: interaction(session), lambda r: r["context_menu_scene"]
+                 and r["photo_committed_index"] == 0, "gallery menu did not replace playback")
+            key(session, "escape")
+            key(session, "left")
+            wait(gallery, lambda g: g["cursor"] == 0, "move back to first card")
             session.send_key("shift-g")
             check(gallery()["open"], "gallery shortcut escaped the grid")
             key(session, "right")

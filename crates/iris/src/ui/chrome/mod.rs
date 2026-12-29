@@ -661,6 +661,13 @@ pub(super) struct LayoutProbes {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) add_source: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) provider: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) chapters_menu: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(super) queue_rows:
+        Rc<std::cell::RefCell<std::collections::BTreeMap<usize, Bounds<Pixels>>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) photo_sort: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) dock_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -698,6 +705,9 @@ impl LayoutProbes {
             self.directory_covers.borrow_mut().clear();
             self.photo_buttons.borrow_mut().clear();
             self.add_source.set(None);
+            self.provider.set(None);
+            self.chapters_menu.set(None);
+            self.queue_rows.borrow_mut().clear();
             self.photo_sort.set(None);
             self.dialog_submit.set(None);
             self.toolbar_buttons.borrow_mut().clear();

@@ -390,14 +390,23 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
     let add = Button::compact_icon("locations-add", Icon::Plus, t)
         .tooltip(tip(loc.pick("添加位置", "Add Location"), None));
     let add = menu::popup(model, Menu::Add, add, cx, || {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let single = providers.len() == 1;
         let provider_buttons = providers.into_iter().map(|(pid, spec)| {
             let short_name = spec.display_short_name().to_owned();
             let cmd = spec.add_command_id;
             let label = format_add_provider_label(loc, &short_name);
             let add = menu::item(stable_home_row_id("src-provider-add", &pid), label, t);
-            add.on_click(model_listener(model, move |this, _, w, cx| {
+            let add = add.on_click(model_listener(model, move |this, _, w, cx| {
+                this.panels.menu = None;
                 this.open_inline_source_add(&pid, &cmd, short_name.clone(), w, cx);
-            }))
+            }));
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            if single {
+                return crate::ui::controls::anchor_wrap(m.chrome.probes.provider.clone(), add)
+                    .into_any_element();
+            }
+            add
         });
         vstack(0.)
             .child(

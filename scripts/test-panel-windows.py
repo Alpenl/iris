@@ -236,7 +236,7 @@ def native_panels(s, movie):
         # Select the other tab and return, without changing wide placements.
         other = "playlist" if name == "files" else "files"
         tabs = {k: p["tab"] for k, p in panels().items()}
-        assert tabs["files"][0] < tabs["playlist"][0], tabs
+        assert tabs["playlist"][0] < tabs["files"][0], tabs
         for selected in (other, name):
             tx, ty, tw, th = tabs[selected]
             click(tx + tw / 2, ty + th / 2)
@@ -247,10 +247,7 @@ def native_panels(s, movie):
         drag(name, (10, 320) if name == "files" else (1192, 320), "float")
         frame(name, edge="left" if name == "files" else "right")
     assert all(p["active"] for p in panels().values())
-    # Local auto-continue rows start collapsed. Expose both fixture videos
-    # before using End in the detached window with an empty manual queue.
-    x, y, w, h = frame("playlist")
-    click(x + w / 2, y + h + 196)
+    # Up Next is initially expanded even without a manual queue.
     wait(lambda: driver["interaction"](s), lambda u: u["playlist_upcoming_expanded"],
          "visible playlist source rows")
     detach("files")

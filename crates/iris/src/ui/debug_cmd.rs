@@ -792,17 +792,30 @@ impl WindowShell {
 
     pub(super) fn debug_panel_input(&self, window: &Window) {
         eprintln!(
-            r#"[iris/control] panel-window {{"active":{},"inline":{},"field":{},"chars":{},"add":{}}}"#,
+            r#"[iris/control] panel-window {{"active":{},"inline":{},"field":{},"chars":{},"add":{},"provider":{}}}"#,
             window.is_window_active(),
             self.is_active_plugin_modal_inline(),
             json_bounds(self.text_inputs.focused_form_bounds(window)),
             self.debug_focused_chars(window),
             json_bounds(self.chrome.probes.add_source.get()),
+            json_bounds(self.chrome.probes.provider.get()),
         );
     }
 
     fn debug_dump_interaction(&self, window: &Window) {
         let focused_chars = self.debug_focused_chars(window);
+        let queue_rows = self
+            .chrome
+            .probes
+            .queue_rows
+            .borrow()
+            .iter()
+            .map(|(slot, rect)| format!(r#""{slot}":{}"#, json_bounds(Some(*rect))))
+            .collect::<Vec<_>>()
+            .join(",");
+        let selected_chapter = self
+            .selected_chapter_index()
+            .map_or_else(|| "null".to_owned(), |ix| ix.to_string());
         let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
         let image = self.active().image;
         let width_index = self
@@ -902,7 +915,7 @@ impl WindowShell {
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"window_bounds\":{},\"viewport_focus\":{},",
                 "\"search_focus\":{},\"search_row_selected\":{},\"overlay_focus\":{},\"form_focus\":{},",
-                "\"active\":{},\"add_source\":{},\"focused_form\":{},\"focused_chars\":{},",
+                "\"active\":{},\"add_source\":{},\"provider\":{},\"queue_rows\":{{{}}},\"chapters_menu\":{},\"selected_chapter\":{},\"focused_form\":{},\"focused_chars\":{},",
                 "\"dialog_open\":{},\"dialog_submit\":{},\"context_menu_scene\":{},",
                 "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
                 "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
@@ -933,6 +946,10 @@ impl WindowShell {
             self.text_inputs.form_focus.is_focused(window),
             window.is_window_active(),
             json_bounds(self.chrome.probes.add_source.get()),
+            json_bounds(self.chrome.probes.provider.get()),
+            queue_rows,
+            json_bounds(self.chrome.probes.chapters_menu.get()),
+            selected_chapter,
             json_bounds(self.text_inputs.focused_form_bounds(window)),
             focused_chars,
             self.overlays.dialog.is_some(),
