@@ -156,6 +156,7 @@ fn decode_aes128_cbc(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use super::{decode_aes128_cbc, encode_aes128_cbc, CryptoSession, STANDARD};
     use iris_plugin_sdk::{
         api::v2::{ErrorCode, Id, task::Task},
