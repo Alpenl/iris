@@ -29,7 +29,6 @@ import plistlib
 import posixpath
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tarfile
@@ -44,6 +43,7 @@ os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "scripts")]
 import macos_identity
 import thumbnails
+from next_install_layout import windows_imports, windows_system_library
 from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
 from plugin_runtime import verify_runtime_receipt
 from rebuild import VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, verify_notices, verify_vendor_archive
@@ -376,75 +376,12 @@ def save_checkpoint(path, state):
 
 def imports_pe(path):
     """Read PE32+ imports using only ranges backed by file data."""
-    data = path.read_bytes()
-
-    def malformed():
-        raise RuntimeError(f"Malformed Windows x64 PE: {path}")
-
-    if len(data) < 64 or data[:2] != b"MZ":
-        malformed()
-    pe = struct.unpack_from("<I", data, 0x3c)[0]
-    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
-        malformed()
-    machine, count = struct.unpack_from("<HH", data, pe + 4)
-    size = struct.unpack_from("<H", data, pe + 20)[0]
-    optional = pe + 24
-    table = optional + size
-    if machine != 0x8664 or size < 112 or table + count * 40 > len(data):
-        malformed()
-    if struct.unpack_from("<H", data, optional)[0] != 0x20b:
-        malformed()
-    directory_count = struct.unpack_from("<I", data, optional + 108)[0]
-    if directory_count > (size - 112) // 8:
-        malformed()
-    sections = [struct.unpack_from("<IIII", data, table + i * 40 + 8) for i in range(count)]
-
-    def file_span(rva, length):
-        for virtual_size, virtual_address, raw_size, raw_offset in sections:
-            delta = rva - virtual_address
-            if 0 <= delta < max(virtual_size, raw_size):
-                limit = min(raw_offset + raw_size, len(data))
-                start = raw_offset + delta
-                if not raw_offset or start + length > limit:
-                    malformed()
-                return start, limit
-        malformed()
-
-    names = []
-    for index, width in ((1, 20), (13, 32)):
-        if index >= directory_count:
-            continue
-        rva, length = struct.unpack_from("<II", data, optional + 112 + index * 8)
-        if not rva and not length:
-            continue
-        if not rva or length < width:
-            malformed()
-        start, _ = file_span(rva, length)
-        for pos in range(start, start + length - width + 1, width):
-            values = struct.unpack_from("<" + "I" * (width // 4), data, pos)
-            if not any(values):
-                break
-            if index == 13 and not values[0] & 1:
-                raise RuntimeError("Unsupported VA-based delay import")
-            name_rva = values[3] if index == 1 else values[1]
-            name_start, end = file_span(name_rva, 1)
-            nul = data.find(b"\0", name_start, end)
-            if nul <= name_start or not data[name_start:nul].isascii():
-                malformed()
-            names.append(data[name_start:nul].decode("ascii"))
-        else:
-            malformed()
-    return names
+    with path.open("rb") as source:
+        return windows_imports(source, path)
 
 
 def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False, standalone_executables=()):
     available = {p.name.lower(): p for p in prefix.rglob("*.dll")}
-    # OS components only. Third party runtimes must come from our checksum manifest.
-    system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
-    # The Windows photo renderer calls GetStandardColorSpaceProfileW from mscms.dll.
-    # GPUI's AccessKit backend calls UiaReturnRawElementProvider from UIAutomationCore.dll.
-    # The desktop executable imports CoIncrementMTAUsage from Windows COM.
-    system.update({"bcryptprimitives", "combase", "icuuc", "mscms", "uiautomationcore", "ktmw32"})
     queue = [executable]
     seen = set()
     graph = {}
@@ -469,7 +406,7 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
             elif debug_executable and binary == executable and key == "vcruntime140.dll":
                 # Only the CI debug host links the dynamic CRT. Packages use +crt-static.
                 continue
-            elif key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
+            elif not windows_system_library(key):
                 raise RuntimeError(f"Unapproved external DLL {dep} imported by {binary}; refusing host fallback")
     for standalone in standalone_executables:
         standalone = Path(standalone)
@@ -486,7 +423,7 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
                 )
             if debug_executable and key == "vcruntime140.dll":
                 continue
-            if key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
+            if not windows_system_library(key):
                 raise RuntimeError(
                     f"Unapproved external DLL {dep} imported by {standalone}; refusing host fallback"
                 )

@@ -9,8 +9,8 @@ use crate::ui::{
     kit::{Appearance, command_button},
 };
 use gpui::{
-    Context, Div, KeyDownEvent, Role, ScrollHandle, StyledText, Window, div, prelude::*, px, rgb,
-    rgba,
+    Context, Div, HighlightStyle, KeyDownEvent, Role, ScrollHandle, StyledText, Window, div,
+    prelude::*, px, rgb, rgba,
 };
 use iris_base::text::hex_encode;
 use iris_plugin_host::{
@@ -48,6 +48,11 @@ impl Picker {
             if let Some(page) = active.page.as_ref()
                 && !self.reading.busy
             {
+                if self.reading.find_field().is_some() {
+                    self.reading.actions(&mut actions, false);
+                    actions.rotate_left(1);
+                    return actions;
+                }
                 actions.extend(
                     [Action::PreviousPage, Action::NextPage]
                         .into_iter()
@@ -110,6 +115,12 @@ impl Picker {
                 .map(|action| (action, cx.focus_handle()))
                 .collect(),
         );
+        if let Some(field) = self.reading.find_field() {
+            let target = field.read(cx).focus.clone();
+            window.focus(&target, cx);
+            cx.notify();
+            return;
+        }
         let selected = self
             .controls
             .iter()
@@ -225,26 +236,80 @@ impl Desktop {
         let Some(picker) = &self.viewer_picker else {
             return;
         };
+        if picker.reading.find_field().is_some() && !self.viewer_current(picker, cx) {
+            if let Some(picker) = &mut self.viewer_picker {
+                picker.stop(CHANGED, window, cx);
+            }
+            return;
+        }
         let stroke = &event.keystroke;
+        let controls = picker.controls.clone();
+        let field = picker.reading.find_field().map(|input| input.read(cx));
+        if field.is_some_and(|input| input.draft.mark.is_some()) {
+            return;
+        }
+        if !event.is_held
+            && stroke.key == "f"
+            && stroke.modifiers == gpui::Modifiers::secondary_key(cx)
+        {
+            if let Some(input) = field {
+                let target = input.focus.clone();
+                window.focus(&target, cx);
+            } else {
+                self.viewer_action(&controls, Action::Read(Control::Find), window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if stroke.modifiers.platform || stroke.modifiers.control || stroke.modifiers.alt {
             return;
         }
-        let controls = picker.controls.clone();
+        let editing = field.is_some_and(|input| input.focus.is_focused(window));
+        if stroke.key == "f6"
+            && let Some(input) = field
+        {
+            let target = if editing {
+                picker.document.clone()
+            } else {
+                input.focus.clone()
+            };
+            window.focus(&target, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         match stroke.key.as_str() {
+            "escape" if !event.is_held && field.is_some() => {
+                self.viewer_action(&controls, Action::Read(Control::CloseFind), window, cx);
+            }
             "escape" if !event.is_held => self.viewer_action(&controls, Action::Back, window, cx),
+            "enter" | "f3"
+                if !event.is_held && field.is_some() && (editing || stroke.key == "f3") =>
+            {
+                let control = if stroke.modifiers.shift {
+                    Control::FindPrevious
+                } else {
+                    Control::FindNext
+                };
+                self.viewer_action(&controls, Action::Read(control), window, cx);
+            }
             "tab" | "f6" => {
                 let chain = picker
                     .showing_page()
                     .then_some(&picker.document)
                     .into_iter()
+                    .chain(field.map(|input| &input.focus))
                     .chain(controls.iter().map(|(_, focus)| focus))
                     .collect::<Vec<_>>();
                 let count = chain.len();
                 let current = chain.iter().position(|focus| focus.is_focused(window));
                 let step = if stroke.modifiers.shift { count - 1 } else { 1 };
                 let next = current.map_or(0, |row| (row + step) % count);
-                window.focus(chain[next], cx);
+                let target = chain[next].clone();
+                window.focus(&target, cx);
             }
+            _ if editing => return,
             key @ ("left" | "right") if controls.iter().any(|(a, _)| *a == Action::Next) => {
                 let action = if key == "left" {
                     Action::Previous
@@ -342,15 +407,55 @@ impl Desktop {
         }
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 20.).clamp(260., 720.);
-        let height = (f32::from(size.height) - if document { 280. } else { 180. }).clamp(64., 600.);
-        let literal = StyledText::new(text.clone());
-        let layout = literal.layout().clone();
-        let source = picker
+        let page = picker
             .active
             .as_ref()
             .filter(|_| document)
-            .and_then(|active| active.page.as_ref())
-            .and_then(|page| picker.reading.source_range(page));
+            .and_then(|active| active.page.as_ref());
+        let field = page.and_then(|_| picker.reading.find_field()).cloned();
+        let reserve = if field.is_some() {
+            342.
+        } else if document {
+            280.
+        } else {
+            180.
+        };
+        let height = (f32::from(size.height) - reserve).clamp(64., 600.);
+        let feedback = page.and_then(|page| {
+            picker
+                .reading
+                .find_feedback(page, text.len(), self.appearance, cx)
+        });
+        let status = field.as_ref().map(|_| {
+            feedback.as_ref().map_or_else(
+                || {
+                    self.appearance
+                        .label(
+                            "仅查找本页正文 · F6 切换查找框和正文",
+                            "Current page text only · F6 switches between find and text",
+                        )
+                        .to_owned()
+                },
+                |(message, _)| message.clone(),
+            )
+        });
+        let description = status.clone().unwrap_or_else(|| self.appearance.label(
+            "左右键逐段阅读，加减键调整字号，翻页键滚动一屏。读取其他页面须另行允许。",
+            "Use Left and Right for passages, plus and minus for size, and Page Up and Page Down for scrolling. Other pages require permission.",
+        ).to_owned());
+        let mut literal = StyledText::new(text.clone());
+        if let Some((_, Some(range))) = &feedback {
+            literal = literal.with_highlights([(
+                range.clone(),
+                HighlightStyle {
+                    background_color: Some(rgb(ACCENT).into()),
+                    color: Some(rgb(0x101113).into()),
+                    ..Default::default()
+                },
+            )]);
+        }
+        let layout = literal.layout().clone();
+        let source = page.and_then(|page| picker.reading.source_range(page));
         let scroll = picker.scroll.clone();
         let viewport = picker.reading.viewport.clone();
         let dialog = div()
@@ -371,6 +476,22 @@ impl Desktop {
             .bg(rgb(0x191a1d))
             .text_color(rgb(TEXT))
             .child(div().text_size(px(16.)).child(heading))
+            .when_some(field, |card, input| {
+                card.child(div().id(("viewer-find", input.entity_id())).child(input))
+            })
+            .when_some(status, |card, message| {
+                card.child(
+                    div()
+                        .id("viewer-find-result")
+                        .accessibility_id("viewer-find-result")
+                        .role(Role::Status)
+                        .a11y_synthetic_children(|tree| {
+                            tree.parent_node().set_live(accesskit::Live::Polite)
+                        })
+                        .aria_label(message.clone())
+                        .child(message),
+                )
+            })
             .child(
                 div()
                     .on_children_prepainted(move |_, window, _| {
@@ -384,11 +505,8 @@ impl Desktop {
                         body.when_some(picker.reading.size(), |b, size| b.text_size(px(size)))
                             .track_focus(&picker.document)
                             .role(Role::Document)
-                            .aria_label("查看器正文")
-                            .aria_description(self.appearance.label(
-                                "左右键逐段阅读，加减键调整字号，翻页键滚动一屏。读取其他页面须另行允许。",
-                                "Use Left and Right for passages, plus and minus for size, and Page Up and Page Down for scrolling. Other pages require permission.",
-                            ))
+                            .aria_label(self.appearance.label("查看器正文", "Viewer text"))
+                            .aria_description(description)
                             .aria_value(text.clone())
                             .border_1()
                             .border_color(rgb(LINE))

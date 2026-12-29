@@ -50,6 +50,20 @@ class FeedTraceTests(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(RuntimeError):
                 validate(27, original.replace(old, new, 1))
 
+    def test_sort_keeps_the_keyboard_target_visible_before_down(self):
+        script = probe["helper"]()
+        path = script.split("    Move-Row 35 64\n", 1)[1].split("    Move-Row 36 1\n", 1)[0]
+        self.assertEqual([step.strip() for step in path.splitlines() if step.strip()], [
+            "Invoke-Feed 'sort'", "Read-Order 64 63", "Move-Row 40 63",
+            "Invoke-Feed 'sort'", "Read-Order 63 64", "Move-Row 40 64",
+        ])
+        original = "\n".join(trace())
+        for old, new in (("visible order 64 63", "visible order 63 64"),
+                         ("row 0 63 False", "row 0 64 False")):
+            self.assertIn(old, original)
+            with self.assertRaises(RuntimeError):
+                validate(27, original.replace(old, new, 1))
+
     def test_collapse_waits_for_the_button_before_the_image_is_checked(self):
         script = probe["helper"]()
         close = script.split("    Set-FeedExpanded $false\n", 1)[1].split("    Send-IrisKey 34", 1)[0]

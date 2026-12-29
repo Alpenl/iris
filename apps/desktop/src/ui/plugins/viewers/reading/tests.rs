@@ -113,6 +113,95 @@ fn display(text: &str) -> ViewerResult {
 }
 
 #[test]
+fn find_reveals_exact_offsets_in_a_passage_and_reports_the_character_index() {
+    let text = "起点\n云·云\n云";
+    let page = display(text);
+    let mut view = State::default();
+    view.load(text);
+    view.turn(Control::Start);
+    let find::Outcome::Found(hit) = find::locate(text, "云", 10, false) else {
+        panic!()
+    };
+    view.reveal_hit(hit);
+    assert_eq!(view.sections.index(), Some(1));
+    assert_eq!(view.viewport.anchor().unwrap().byte, 12);
+    let zh = Appearance::default();
+    let mut en = zh;
+    assert!(en.apply(Change::Language));
+    let label = view.hit_label(text, hit, zh).unwrap();
+    assert!(label.contains("第 2 / 3 处") && label.contains("第 2 段，第 3 个字符"));
+    assert!(
+        view.hit_label(text, hit, en)
+            .unwrap()
+            .contains("Passage 2, character 3")
+    );
+    let visible = view.visible("云", "1", &page, zh).unwrap();
+    let target = hit
+        .in_literal(view.source_range(&page).unwrap(), visible.len())
+        .unwrap();
+    assert_eq!(target.start, visible.rfind('云').unwrap());
+    let combined = "e\u{301}🐚云";
+    view.load(combined);
+    let find::Outcome::Found(hit) = find::locate(combined, "云", 0, false) else {
+        panic!()
+    };
+    assert!(
+        view.hit_label(combined, hit, zh)
+            .unwrap()
+            .contains("第 3 个字符")
+    );
+    view.load("");
+    assert!(view.viewport.anchor().is_none());
+    assert!(view.sections.index().is_none());
+    assert!(view.find_field().is_none());
+    let mut controls = vec![];
+    view.actions(&mut controls, false);
+    assert!(controls.is_empty());
+}
+
+#[test]
+fn find_reveals_a_match_across_a_forced_split_and_never_supplies_guest_navigation() {
+    let text = format!("{}叶子", "甲".repeat(511));
+    let mut view = State::default();
+    view.load(&text);
+    view.turn(Control::Start);
+    let find::Outcome::Found(hit) = find::locate(&text, "叶子", 0, false) else {
+        panic!()
+    };
+    view.reveal_hit(hit);
+    assert_eq!(view.sections.index(), None);
+    assert_eq!(view.viewport.anchor().unwrap().byte, 511 * 3);
+    let page = display(&text);
+    let visible = view
+        .visible("test", "1", &page, Appearance::default())
+        .unwrap();
+    let target = hit
+        .in_literal(view.source_range(&page).unwrap(), visible.len())
+        .unwrap();
+    assert_eq!(&visible[target], "叶子");
+    let mut actions = vec![];
+    view.actions(&mut actions, false);
+    assert!(actions.contains(&Action::Read(Control::Find)));
+    for control in [
+        Control::Find,
+        Control::FindNext,
+        Control::FindPrevious,
+        Control::CloseFind,
+    ] {
+        assert!(Action::Read(control).locator(Some(&page)).is_err());
+    }
+    let padding = format!("{}叶", " ".repeat(512));
+    view.load(&padding);
+    let find::Outcome::Found(hit) = find::locate(&padding, " 叶", 0, false) else {
+        panic!()
+    };
+    assert!(
+        view.hit_label(&padding, hit, Appearance::default())
+            .is_some()
+    );
+}
+
+#[test]
 fn resizing_keeps_the_selected_original_and_full_text_is_still_available() {
     let text = "序言\r\n\r\n第一章\n想保留的段落\u{2028}收尾";
     let page = display(text);

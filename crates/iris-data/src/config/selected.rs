@@ -7,7 +7,10 @@ use crate::{
     db::{self, DbError},
     profile::single_file,
 };
-use iris_base::fs_util::{self, FileStamp, new_file::NewFile};
+use iris_base::fs_util::{
+    self, FileStamp,
+    new_file::{NewFile, content_sha256},
+};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -53,6 +56,96 @@ impl Snapshot {
     }
 }
 
+fn backup_scope(config: &Config<'_>) -> Result<(u64, usize)> {
+    let raw = config.file.bytes().ok_or(DbError::Invalid)?;
+    let source_bytes = raw.len() as u64;
+    let document = ImDocument::parse(std::str::from_utf8(raw).map_err(|_| DbError::Corrupt)?)
+        .map_err(|_| DbError::Corrupt)?;
+    let known = config
+        .preferences
+        .changes()
+        .iter()
+        .filter(|change| document.as_table().contains_key(change.field().0))
+        .count();
+    if known == 0 {
+        return Err(DbError::Unsupported);
+    }
+    let omitted = document.as_table().len() - known;
+    Ok((source_bytes, omitted))
+}
+
+/// Metadata only. The source bytes, profile borrow and destination handles
+/// never have to cross the wait for a user's choice of backup directory.
+pub struct PreferenceBackup {
+    session: u64,
+    stamp: FileStamp,
+    digest: [u8; 32],
+    write_bytes: u64,
+    omitted: usize,
+}
+
+impl PreferenceBackup {
+    pub const FILE: &'static str = BACKUP;
+
+    pub fn review(profile: &Profile) -> Result<Self> {
+        let config = Config::open(profile)?;
+        let (_, omitted) = backup_scope(&config)?;
+        let (raw, stamp) = config.file.baseline.as_ref().ok_or(DbError::Invalid)?;
+        let write_bytes = config.backup_bytes()?.len() as u64;
+        config.file.verify()?;
+        Ok(Self {
+            session: profile.session_id(),
+            stamp: *stamp,
+            digest: content_sha256(raw),
+            write_bytes,
+            omitted,
+        })
+    }
+
+    pub fn write_bytes(&self) -> u64 {
+        self.write_bytes
+    }
+
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+
+    /// Only the original live session can complete the reviewed backup.
+    /// The caller rechecks the picker grant and cancellation until publish.
+    pub fn save(
+        self,
+        profile: &Profile,
+        directory: &Path,
+        allowed: impl Fn() -> bool,
+    ) -> Result<()> {
+        if profile.session_id() != self.session || !allowed() {
+            return Err(DbError::Stale);
+        }
+        let plan = PreferenceCopy::backup(profile, directory)?;
+        if plan.already_matches()
+            || plan.config.stamp() != Some(self.stamp)
+            || plan.config.file.bytes().map(content_sha256) != Some(self.digest)
+            || plan.write_bytes != self.write_bytes
+            || plan.omitted != self.omitted
+        {
+            return Err(DbError::Stale);
+        }
+        if directory.read_dir()?.next().transpose()?.is_some() {
+            return Err(DbError::Conflict);
+        }
+        // Before staging the folder must still be empty. During publish
+        // PendingFile verifies the sole entry is our own unchanged stage.
+        plan.confirm_if(|staged| {
+            let Ok(mut entries) = directory.read_dir() else {
+                return false;
+            };
+            (!staged || matches!(entries.next(), Some(Ok(_))))
+                && entries.next().is_none()
+                && allowed()
+        })
+    }
+}
+
 enum Step {
     WriteBackup(NewFile, Vec<u8>),
     RestoreMissing(Preferences),
@@ -75,20 +168,7 @@ impl<'p> PreferenceCopy<'p> {
     /// unrecognized configuration must not turn into a backup of defaults.
     pub fn backup(profile: &'p Profile, directory: &Path) -> Result<Self> {
         let config = Config::open(profile)?;
-        let raw = config.file.bytes().ok_or(DbError::Invalid)?;
-        let source_bytes = raw.len() as u64;
-        let document = ImDocument::parse(std::str::from_utf8(raw).map_err(|_| DbError::Corrupt)?)
-            .map_err(|_| DbError::Corrupt)?;
-        let known = config
-            .preferences
-            .changes()
-            .iter()
-            .filter(|change| document.as_table().contains_key(change.field().0))
-            .count();
-        if known == 0 {
-            return Err(DbError::Unsupported);
-        }
-        let omitted = document.as_table().len() - known;
+        let (source_bytes, omitted) = backup_scope(&config)?;
         let selected = Snapshot::open(profile, directory)?;
         let (step, write_bytes) = if let Some((bytes, _)) = &selected.file {
             if decode_backup(bytes, profile.id())? != config.preferences {
@@ -160,6 +240,10 @@ impl<'p> PreferenceCopy<'p> {
     }
 
     pub fn confirm(self) -> Result<()> {
+        self.confirm_if(|_| true)
+    }
+
+    fn confirm_if(self, allowed: impl Fn(bool) -> bool) -> Result<()> {
         let Self {
             mut config,
             selected,
@@ -174,12 +258,17 @@ impl<'p> PreferenceCopy<'p> {
             Step::WriteBackup(target, bytes) => {
                 let _guard = profile.publish_guard()?;
                 target.check().map_err(|_| DbError::Stale)?;
+                if !allowed(false) {
+                    return Err(DbError::Stale);
+                }
                 let mut pending = target.stage(bytes.len() as u64, None)?;
                 pending.append(&bytes)?;
                 let mut stale = false;
                 pending
                     .publish(|| {
-                        stale = config.file.verify().is_err() || selected.verify(profile).is_err();
+                        stale = config.file.verify().is_err()
+                            || selected.verify(profile).is_err()
+                            || !allowed(true);
                         !stale
                     })
                     .map_err(|e| if stale { DbError::Stale } else { e.into() })?;

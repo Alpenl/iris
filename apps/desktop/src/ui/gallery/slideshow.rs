@@ -181,9 +181,17 @@ impl Desktop {
             cx.notify();
             return true;
         }
-        let Some(slot) = self.gallery.rows.target() else {
+        let Some(mut slot) = self.gallery.rows.target() else {
             return false;
         };
+        // The playing photo can be hidden by a mark filter. Only an
+        // explicit start may move playback to the visible selection.
+        if self.gallery.marks.active() && self.gallery.rows.photo_at_slot(slot).is_none() {
+            let Some(selected) = self.gallery.rows.selected() else {
+                return false;
+            };
+            slot = selected.slot;
+        }
         self.begin_slideshow(slot, shuffle, window, cx);
         true
     }
@@ -204,7 +212,10 @@ impl Desktop {
             cx.notify();
             return;
         };
-        let photos = self.inputs.gallery_photos(&self.player, anchor);
+        let mut photos = self.inputs.gallery_photos(&self.player, anchor);
+        if self.gallery.marks.active() {
+            self.gallery.rows.retain_visible_photos(&mut photos);
+        }
         let Some(sequence) = Sequence::new(photos, span, start, shuffle) else {
             self.message = Some(self.appearance.label(
                 "请在同一目录或队列中选择至少两张照片",

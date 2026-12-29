@@ -69,6 +69,9 @@ impl Save {
     }
 
     pub fn controls(&self, add: &mut impl FnMut(Action)) {
+        if matches!(&self.stage, Stage::Pair(jobs, _) if jobs.keeping()) {
+            return;
+        }
         if !matches!(
             self.stage,
             Stage::Cancelling | Stage::Keeping | Stage::Discarding
@@ -80,6 +83,7 @@ impl Save {
             Stage::Ready { .. } if self.slot.as_ref().and_then(Slot::saved).is_some() => {
                 if self.restore_matches {
                     add(Action::RestoreSave);
+                    add(Action::Pair(PairAction::AddRestore));
                 }
                 add(Action::ReviewDiscard);
             }
@@ -87,9 +91,13 @@ impl Save {
                 add(Action::ConfirmSave);
                 add(Action::Pair(PairAction::Add));
             }
-            Stage::PairReady(_) => {
+            Stage::PairReady(ref review) => {
                 add(Action::Pair(PairAction::Remove));
-                add(Action::Pair(PairAction::Confirm));
+                add(Action::Pair(if review.restoring() {
+                    PairAction::Restore
+                } else {
+                    PairAction::Confirm
+                }));
             }
             Stage::Pair(ref jobs, _) => jobs.controls(add),
             Stage::Writing { can_pause: true } => add(Action::PauseSave),
@@ -110,8 +118,18 @@ impl Save {
     pub fn description(&self, total: u64) -> String {
         let label = match self.stage {
             Stage::Picking => "请选择文件名和保存位置",
+            Stage::Adding if self.restore_matches => {
+                return "在另一个文件夹重新选择第二个断点的原文件名。取消选择将返回首个断点。"
+                    .into();
+            }
             Stage::Adding => {
                 return "请在另一个文件夹选择第二个新文件。取消选择可返回原目标。".into();
+            }
+            Stage::PairReady(ref review) if review.restoring() => {
+                let [first, second] = review.confirmed(self.slot.as_ref());
+                return format!(
+                    "每份 {total} 字节。目标 1 已保留 {first} 字节，目标 2 已保留 {second} 字节。确认后将核对两份临时文件与来源版本，只下载各自缺少的部分。核对失败不会接管断点。"
+                );
             }
             Stage::PairReady(_) => {
                 return format!(
@@ -140,7 +158,7 @@ impl Save {
                         return "此位置有其他来源或版本的断点，无法恢复。请选择原文件，或丢弃断点后重新下载。".to_owned();
                     }
                     return format!(
-                        "此位置有上次保留的 {} 字节，当前文件共 {total} 字节。确认恢复会重新核对来源、版本和临时文件。丢弃只清除此断点。",
+                        "此位置有上次保留的 {} 字节，当前文件共 {total} 字节。可以单独恢复，也可以再选同一版本的第二个断点。确认后核对来源、版本和临时文件。丢弃只清除此断点。",
                         receipt.confirmed()
                     );
                 }

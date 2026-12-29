@@ -56,7 +56,11 @@ impl Sections {
     }
 
     pub fn span(&self) -> Option<Range<usize>> {
-        self.spans.get(self.current?).cloned()
+        self.range(self.current?)
+    }
+
+    pub fn range(&self, index: usize) -> Option<Range<usize>> {
+        self.spans.get(index).cloned()
     }
 
     /// At paragraph separators, resume with the next nonblank passage.

@@ -1,7 +1,7 @@
 //! Profile-owned history. A selection stays a document ID and revision, even
 //! for imported Markdown with no matching media or installed extension.
 use super::super::{AppendTarget, NoteTarget, Target, work};
-use super::lines;
+use super::{frames, lines};
 use iris_app::resume::{References, TimeLink};
 use iris_base::{
     rt::CancelToken,
@@ -87,6 +87,7 @@ pub(super) struct Document {
     pub target: NoteTarget,
     pub copy: bool,
     pub links: Vec<(usize, TimeLink)>,
+    pub frames: Vec<frames::Reference>,
     body: Body,
 }
 
@@ -99,6 +100,12 @@ enum Body {
 
 impl Document {
     fn saved(note: Note) -> Self {
+        let index = References::lines(note.markdown());
+        let frames = index
+            .frames
+            .into_iter()
+            .map(|(line, label, digest)| frames::Reference::new(line, label, digest))
+            .collect();
         Self {
             selection: Selection {
                 key: Key::Saved(note.id()),
@@ -106,7 +113,8 @@ impl Document {
             },
             target: note.target(),
             copy: note.conflict_of().is_some(),
-            links: References::timed_lines(note.markdown()),
+            links: index.times,
+            frames,
             body: Body::Saved(Arc::new(note)),
         }
     }
@@ -141,6 +149,7 @@ impl Document {
                     target: draft.target(),
                     copy: false,
                     links: References::timed_lines(&draft.markdown),
+                    frames: Vec::new(),
                     body: Body::Draft(draft.markdown),
                 })
             }
@@ -272,6 +281,7 @@ pub(super) enum Request {
     List(String),
     Return(Citation),
     Seek(Citation),
+    Frame(frames::Location),
     Undo(Undo),
     Select(usize, Key),
     Write(Edit, String),
@@ -284,6 +294,7 @@ pub(super) enum Reply {
     Loaded(History),
     Returned(History, Option<usize>),
     Seek(Citation, Duration),
+    Frame(frames::Location, frames::Decoded),
     Selected(usize, Document),
     Saved(Document),
     Exported(Vec<FrameIssue>),
@@ -488,6 +499,25 @@ pub(super) fn run(
             let position = link.resolve(db, &doc)?;
             check(stop)?;
             Ok(Reply::Seek(link, position))
+        }
+        Request::Frame(location) => {
+            let note = verified(db, location.selection)?;
+            check(stop)?;
+            let decoded = match note.frame_image(db, location.index) {
+                Ok(Some(mut pixels)) => {
+                    check(stop)?;
+                    // The atlas consumes BGRA. Conversion stays on this worker.
+                    for pixel in pixels.pixels_mut() {
+                        pixel.0.swap(0, 2);
+                    }
+                    frames::Decoded::Image(pixels)
+                }
+                Ok(None) => frames::Decoded::Missing,
+                Err(DbError::Corrupt) => frames::Decoded::Damaged,
+                Err(e) => return Err(e),
+            };
+            check(stop)?;
+            Ok(Reply::Frame(location, decoded))
         }
         Request::Undo(undo) => {
             let current = Document::read(db, undo.selection.key)?;

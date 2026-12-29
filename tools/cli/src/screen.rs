@@ -23,18 +23,76 @@ pub struct Screen {
     pub sample_seek_target_seconds: Option<f64>,
     #[serde(skip)]
     identity: String,
-    #[serde(skip)]
-    permissions: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub permissions: BTreeSet<String>,
 }
 
 fn blocked(field: &str) -> Diagnostic {
-    Diagnostic::new(
-        MANIFEST,
-        field,
-        "IRIS-PLUGIN-001",
-        "offline preview refuses an executable, external scope or permission change",
-        "Keep the last valid declaration. Review identity and permissions separately.",
-    )
+    let (reason, hint) = match field {
+        "id" => (
+            "the plugin ID changed during preview",
+            "Preview a different plugin in a new session.",
+        ),
+        "permissions" => (
+            "a requested permission is outside the offline preview",
+            "Use check to inspect the requested permissions. Preview grants no access.",
+        ),
+        "network" | "url_patterns" => (
+            "the offline preview cannot use network declarations",
+            "Use check to inspect the package without contacting a service.",
+        ),
+        "local_files" => (
+            "the offline preview cannot open declared local files",
+            "Use check to inspect the package without reading those files.",
+        ),
+        _ => (
+            "the offline preview cannot resolve another plugin or a delivery contract",
+            "Use check to inspect the declared dependencies and contracts.",
+        ),
+    };
+    Diagnostic::new(MANIFEST, field, "IRIS-PLUGIN-001", reason, hint)
+}
+
+/// Keep the archive's explanation and the live preview on the same policy.
+pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diagnostic> {
+    let mut requested = BTreeSet::new();
+    if !wire["entry"].is_null() {
+        return Err(crate::package::preview_entry());
+    }
+    if wire["network"].as_object().is_some_and(|obj| {
+        obj.values()
+            .any(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    }) {
+        return Err(blocked("network"));
+    }
+    for field in [
+        "local_files",
+        "url_patterns",
+        "dependencies",
+        "delivery_contracts",
+    ] {
+        if wire[field].as_array().is_some_and(|a| !a.is_empty()) {
+            return Err(blocked(field));
+        }
+    }
+    if let Some(permissions) = wire["permissions"].as_array() {
+        for value in permissions.iter().filter_map(Value::as_str) {
+            if !matches!(
+                value,
+                "read_state"
+                    | "control_playback"
+                    | "ui_theme"
+                    | "ui_status"
+                    | "ui_sidebar"
+                    | "ui_modal"
+                    | "ui_overlay"
+            ) {
+                return Err(blocked("permissions"));
+            }
+            requested.insert(value.into());
+        }
+    }
+    Ok(requested)
 }
 
 fn text(value: &str) -> String {
@@ -129,42 +187,7 @@ impl Screen {
         if wire["layout"].is_array() {
             screen.panel(wire);
         } else if kind == Template::Config {
-            if !wire["entry"].is_null() {
-                return Err(blocked("entry"));
-            }
-            if wire["network"].as_object().is_some_and(|obj| {
-                obj.values()
-                    .any(|v| v.as_array().is_none_or(|a| !a.is_empty()))
-            }) {
-                return Err(blocked("network"));
-            }
-            for field in [
-                "local_files",
-                "url_patterns",
-                "dependencies",
-                "delivery_contracts",
-            ] {
-                if wire[field].as_array().is_some_and(|a| !a.is_empty()) {
-                    return Err(blocked(field));
-                }
-            }
-            if let Some(permissions) = wire["permissions"].as_array() {
-                for value in permissions.iter().filter_map(Value::as_str) {
-                    if !matches!(
-                        value,
-                        "read_state"
-                            | "control_playback"
-                            | "ui_theme"
-                            | "ui_status"
-                            | "ui_sidebar"
-                            | "ui_modal"
-                            | "ui_overlay"
-                    ) {
-                        return Err(blocked("permissions"));
-                    }
-                    screen.permissions.insert(value.into());
-                }
-            }
+            screen.permissions = preview_permissions(wire)?;
             if let Some(preset) = wire["preset"]["name"].as_str() {
                 screen.add("preset", "preset", preset);
             }
@@ -216,7 +239,13 @@ impl Screen {
             return Err(blocked("id"));
         }
         if !self.permissions.is_subset(&last.permissions) {
-            return Err(blocked("permissions"));
+            return Err(Diagnostic::new(
+                MANIFEST,
+                "permissions",
+                "IRIS-PLUGIN-001",
+                "the new revision requests additional permissions",
+                "The previous preview is still active. Review the added permissions before starting a new session.",
+            ));
         }
         if let Some(id) = &last.focus
             && let Some(previous) = last.controls.iter().find(|c| &c.id == id)

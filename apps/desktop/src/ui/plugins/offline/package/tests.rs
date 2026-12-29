@@ -33,6 +33,28 @@ fn approval_times_are_unambiguous_at_calendar_boundaries() {
     }
 }
 
+#[test]
+fn update_distinguishes_removed_permissions_and_changes_to_existing_access() {
+    let mut changes = catalog::Changes {
+        added_permissions: vec![],
+        network_changed: false,
+        local_files_changed: false,
+        subtitle_transfer_changed: false,
+        dependencies_changed: false,
+    };
+    let before = [Capability::ReadState, Capability::Notifications];
+    assert!(update_summary(&changes, &before, &before).contains("未变化"));
+    changes.network_changed = true;
+    changes.local_files_changed = true;
+    changes.subtitle_transfer_changed = true;
+    changes.dependencies_changed = true;
+    let summary = update_summary(&changes, &before, &[Capability::ReadState]);
+    assert!(summary.contains("移除权限 · 发送通知"));
+    assert!(summary.contains("声明变化 · 网络访问、本地文件、字幕传输、可选依赖"));
+    assert!(!summary.contains("读取播放状态"));
+    assert!(!summary.contains("未变化"));
+}
+
 struct Case {
     profile: Profile,
     _directory: tempfile::TempDir,
@@ -213,6 +235,8 @@ fn picker_cannot_use_package_keys_directory_hints_or_another_profile() {
         assert!(summary.contains(label));
     }
     assert!(!summary.contains(case.release.to_str().unwrap()));
+    assert!(!summary.contains("新增权限"));
+    assert!(!summary.contains("变化未知"));
     let other = Case::new();
     assert_eq!(
         review.apply(&other.profile, &CancelToken::new()),
@@ -340,7 +364,18 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
     case.apply(case.review(BASE_VERSION).unwrap());
     case.approve(UPDATE_VERSION);
     let pending = case.review(UPDATE_VERSION).unwrap();
-    assert!(pending.summary().contains("读取播放状态"));
+    let summary = pending.summary();
+    assert!(summary.contains("从 0.0.1 更新"));
+    assert!(!summary.contains("移除权限"));
+    assert!(!summary.contains("变化未知"));
+    assert!(
+        summary
+            .lines()
+            .any(|line| line == "新增权限 · 读取播放状态")
+    );
+    assert!(summary.lines().any(|line| line.starts_with("声明权限 · ")
+        && line.contains("发送通知")
+        && line.contains("读取播放状态")));
     drop(pending);
     case.scan();
     assert_eq!(
@@ -350,6 +385,23 @@ fn declining_added_permissions_keeps_the_old_version_and_blocks_survive_reopenin
             .version(),
         BASE_VERSION
     );
+    // A missing installation cannot serve as an empty permission baseline.
+    let archived = case
+        .profile
+        .root()
+        .unwrap()
+        .join("plugins")
+        .join(hex_encode(&BASE_SHA))
+        .join("package.irisplugin");
+    let held = case.release.join("held.irisplugin");
+    fs::rename(&archived, &held).unwrap();
+    let summary = case.review(UPDATE_VERSION).unwrap().summary();
+    assert!(summary.contains("权限和依赖变化未知"));
+    assert!(summary.contains("读取播放状态"));
+    assert!(!summary.contains("新增权限"));
+    assert!(!summary.contains("未变化"));
+    assert!(!summary.contains(case.profile.root().unwrap().to_str().unwrap()));
+    fs::rename(&held, &archived).unwrap();
     case.apply(case.review(UPDATE_VERSION).unwrap());
     assert!(
         case.page()

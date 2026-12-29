@@ -719,6 +719,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_clock_change_retires_only_the_affected_windows_pending_read() {
+        let mut player = iris_app::Player::default();
+        let load = player.open("local.wav".into()).unwrap().id();
+        let original = iris_app::State {
+            duration: Some(Duration::from_secs(90)),
+            ..Default::default()
+        };
+        assert!(player.observe(load, original));
+        let approved = learning_duration(player.state()).unwrap();
+        let mut center = PluginCenter::for_profile(ProfileMode::Normal);
+        let ((first, delayed), (peer, other)) = center
+            .edit(|index, sessions| {
+                let owner = index
+                    .register(include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../tests/fixtures/learning/notebook/plugin.json"
+                    )))
+                    .unwrap();
+                let mut start = |window| {
+                    let scope = Scope::normal(7, window, 1, 12);
+                    let access = Access::local(Capability::ReadState, Requester::User, 12, 3);
+                    let until = Instant::now() + Duration::from_secs(30);
+                    let (lease, mut session) =
+                        Lease::issue(index, &owner, scope, until, [access]).unwrap();
+                    let binding = session.bind(index, access).unwrap();
+                    let call = session
+                        .begin(index, &binding, scope, access, until)
+                        .unwrap();
+                    sessions.push(session);
+                    (lease.id, call)
+                };
+                (start(3), start(4))
+            })
+            .unwrap();
+
+        // The same decoder and LoadId can lose the reviewed clock. Waiting
+        // until the next action would miss this temporary invalidation.
+        let still = iris_app::State {
+            still_image: true,
+            ..original
+        };
+        assert!(player.observe(load, still));
+        assert_eq!(player.state().duration, None);
+        assert_eq!(learning_duration(player.state()), None);
+        assert!(center.release_activation(&first));
+        assert!(player.observe(load, original));
+        assert_eq!(learning_duration(player.state()), Some(approved));
+        assert!(delayed.cancel_token().is_cancelled());
+        assert!(delayed.worker().is_cancelled());
+        assert!(!center.release_activation(&first));
+        assert!(!other.cancel_token().is_cancelled());
+        assert!(center.release_activation(&peer));
+        assert!(other.cancel_token().is_cancelled());
+    }
+
+    #[test]
     fn a_learning_panel_is_limited_by_both_the_approval_and_the_media_clock() {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
         assert!(approval_window(wall - Duration::from_secs(1), wall).is_err());

@@ -1,4 +1,4 @@
-use super::{Capability, Command, DENIED, Desktop, Mode, Outcome, Panel};
+use super::{Capability, Command, DENIED, Desktop, Mode, Outcome, Panel, transcript};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, Role, Window, div, prelude::*, px, relative,
@@ -22,6 +22,7 @@ pub(super) enum Button {
     Confirm,
     Reject,
     Subtitle,
+    Transcript(transcript::Control),
     Frame,
     Analyze,
     Play,
@@ -45,6 +46,7 @@ impl Button {
             Confirm => "study-confirm",
             Reject => "study-reject",
             Subtitle => "study-subtitle",
+            Transcript(action) => action.strings().0,
             Frame => "study-frame",
             Analyze => "study-analyze",
             Play => "study-play",
@@ -70,6 +72,7 @@ impl Button {
             Confirm => "确认追加一次",
             Reject => "取消追加",
             Subtitle => "摘录当前字幕",
+            Transcript(action) => action.strings().1,
             Frame => "插入暂停帧",
             Analyze => "分析当前位置起 15 秒响度",
             Play if mode == Mode::Highlight(Command::NextHighlight) => "跳到下一个高能点",
@@ -95,6 +98,26 @@ impl Controls {
     }
     pub(super) fn has(&self, button: Button) -> bool {
         self.0.iter().any(|(k, _)| *k == button)
+    }
+
+    pub(super) fn focus_transcript(
+        &self,
+        action: transcript::Control,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        use transcript::Control::{Earlier, Follow, Pin};
+        let next = match action {
+            Pin => Follow,
+            Follow => Pin,
+            _ => action,
+        };
+        if let Some((_, focus)) = [next, action, Earlier]
+            .into_iter()
+            .find_map(|a| self.0.iter().find(|(b, _)| *b == Transcript(a)))
+        {
+            window.focus(focus, cx);
+        }
     }
 }
 
@@ -161,6 +184,12 @@ impl Desktop {
                 mode,
                 Mode::Highlight(Command::NextHighlight | Command::PlayHighlights)
             ) {
+                buttons.extend(
+                    panel
+                        .transcript_controls(&entry)
+                        .into_iter()
+                        .map(Transcript),
+                );
                 buttons.push(Reload);
                 if let Some(catalog) = &panel.catalog {
                     buttons.push(New);
@@ -376,11 +405,18 @@ impl Desktop {
                 }
             }
             if mode == Mode::Editor {
+                if let Some(body) = self.transcript_card(panel, entry) {
+                    card = card.child(body);
+                } else if panel.controls.has(Transcript(transcript::Control::Choose)) {
+                    card = card.child(
+                        "可选择已有的本地 SRT，按媒体时间跟随。文件仅本次使用，不改变播放字幕。",
+                    );
+                }
                 card = card.child(
                     "摘录使用当前显示的文字字幕。插帧前请暂停，硬件表面不可直接读取时保留原画面。",
                 );
                 if !entry.auth.contains(Capability::ReadSubtitleCue) {
-                    card = card.child("未授权摘录字幕。");
+                    card = card.child("未授权读取字幕，不能跟随转写或摘录字幕。");
                 }
                 if !entry.auth.contains(Capability::InsertVideoFrame) {
                     card = card.child("未授权插入视频帧。");

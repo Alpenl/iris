@@ -219,7 +219,9 @@ pub(super) fn read(
             };
             media_summary(media::inspect(&folder, db, selection)?, en)
         }
-        Topic::Recovery | Topic::Import => return Err(Issue::Folder),
+        Topic::Recovery | Topic::Import | Topic::Backup | Topic::Location => {
+            return Err(Issue::Folder);
+        }
     };
     if token.is_cancelled() {
         return Err(Issue::Cancelled);

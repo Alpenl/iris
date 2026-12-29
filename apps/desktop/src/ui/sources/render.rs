@@ -125,7 +125,7 @@ impl Panel {
                             .child(status),
                     )
                     .child(hint(if save.second_target().is_some() {
-                        "两项只能在本窗口暂停和继续。取消、关闭或断开会清理未完成的临时文件，已完成的文件保留。"
+                        "可写的持久普通资料可在所有未完成项暂停后保留允许续传的断点。关闭或断开会清理未保留的临时文件，已保存的文件不受影响。"
                     } else {
                         "仅可写的持久普通资料支持跨重启保留断点。取消、关闭或断开会清理本次未保留的临时文件。"
                     }));
@@ -273,7 +273,9 @@ impl Desktop {
                     | Action::Approve
                     | Action::Check
                     | Action::ConfirmSave
-                    | Action::Pair(super::save::PairAction::Confirm)
+                    | Action::Pair(
+                        super::save::PairAction::Confirm | super::save::PairAction::Restore
+                    )
                     | Action::ResumeSave
                     | Action::RestoreSave
             );

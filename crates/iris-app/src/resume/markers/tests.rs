@@ -69,7 +69,7 @@ fn duplicate_times_keep_distinct_ids_in_selection_and_both_exports() {
     let text = markers.markdown("Title", &chapters);
     assert_eq!(text.matches(&format!("#t=3005&media={digest}")).count(), 2);
     assert!(!text.contains("[转](evil)"));
-    let metadata = markers.ffmetadata(&chapters);
+    let metadata = markers.ffmetadata(&chapters).unwrap();
     assert!(metadata.starts_with(&format!(";FFMETADATA1\nmedia={digest}\n")));
     assert_eq!(metadata.matches("\nSTART=3005\n").count(), 2);
     assert!(metadata.contains("START=1050\nEND=3005\n"));
@@ -131,10 +131,11 @@ fn ffmetadata_preserves_tabs_and_whitespace_only_labels_as_literal_title_values(
     let first = "  甲\t乙\\\\\\#\\;\\=\\\n[CHAPTER]\\\nSTART\\=1  ";
     let second = "\t \\\n";
     assert_eq!(
-        markers.ffmetadata(&[]),
+        markers.ffmetadata(&[]).unwrap(),
         format!(";FFMETADATA1\nmedia={digest}\n{chapter}title={first}\n{chapter}title={second}\n")
     );
 }
+
 #[test]
 fn ffmetadata_does_not_append_a_continuation_to_a_final_escaped_backslash() {
     let mut markers = Markers::new(key(), &"fa".repeat(32), Duration::from_secs(5)).unwrap();
@@ -146,7 +147,42 @@ fn ffmetadata_does_not_append_a_continuation_to_a_final_escaped_backslash() {
             color: None,
         }));
     }
-    let output = markers.ffmetadata(&[]);
-    assert!(output.contains("title=甲\\\\\n\n[CHAPTER]\n"));
+    let before = markers.items().to_vec();
+    assert!(markers.ffmetadata(&[]).is_none());
+    assert_eq!(markers.items(), before);
+    let document = markers.markdown("导出", &[]);
+    assert_eq!(document.matches("#t=100&media=").count(), 2);
+    assert!(document.contains("甲\\\\\n"));
+    assert!(document.ends_with("乙\\\\\\\\\n"));
+
+    assert!(markers.remove("a"));
+    let output = markers
+        .ffmetadata(&[(0, "甲\\ "), (5001, "out of range")])
+        .unwrap();
+    assert!(output.contains("title=甲\\\\ \n\n[CHAPTER]\n"));
     assert!(output.ends_with("title=乙\\\\\\\\"));
+    assert_eq!(output.matches("[CHAPTER]").count(), 2);
+    // A later chapter (including a tie) makes the same marker nonfinal.
+    assert!(markers.ffmetadata(&[(100, "")]).is_none());
+    assert!(markers.ffmetadata(&[(101, "")]).is_none());
+}
+
+#[test]
+fn ffmetadata_checks_the_actual_encoded_title_after_filtering_and_sorting() {
+    let markers = Markers::new(key(), &"09".repeat(32), Duration::from_secs(3)).unwrap();
+    for suffix in ["\\", "\\\\", "\\\u{202e}"] {
+        let unsafe_title = format!("早{suffix}");
+        assert!(
+            markers
+                .ffmetadata(&[(2000, "末"), (1000, &unsafe_title)])
+                .is_none()
+        );
+    }
+    let output = markers
+        .ffmetadata(&[(3000, "末\\"), (1000, "换行\\\n"), (2000, "制表\\\t")])
+        .unwrap();
+    assert_eq!(output.matches("[CHAPTER]").count(), 3);
+    assert!(output.contains("title=换行\\\\\\\n\n\n[CHAPTER]\n"));
+    assert!(output.contains("title=制表\\\\\t\n\n[CHAPTER]\n"));
+    assert!(output.ends_with("title=末\\\\"));
 }

@@ -4,6 +4,7 @@ use iris_data::{Profile, ProfileMode, annotations::Draft, db::Database};
 use std::{fs, io::Cursor};
 
 mod export;
+mod frames;
 mod references;
 
 fn call(db: &mut Database<'_>, request: Request) -> Result<Reply, DbError> {

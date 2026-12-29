@@ -157,8 +157,9 @@ class Session(unittest.TestCase):
                 self.assertEqual(env[key], str(cwd))
             self.assertEqual(set(streams.values()), {subprocess.DEVNULL})
             player = MagicMock(pid=90 + len(self.players))
-            player.wait.return_value = 0
-            player.poll.return_value = None if fault == "timeout" else 0
+            code = {"exit": 1, "crash": 0xC0000005}.get(fault, 0) if stage == "peer" else 0
+            player.wait.return_value = code
+            player.poll.return_value = None if fault == "timeout" else code
             self.players.append(player)
             return player
 
@@ -173,9 +174,9 @@ class Session(unittest.TestCase):
                 raise subprocess.TimeoutExpired("sensitive-sample", timeout)
             if fault == "draft":
                 (self.fixture / "iris-next/feedback-draft.json").write_text("sensitive-sample")
-            if fault == "leak":
+            if fault == "leak" or (fault == "crash" and stage == "peer"):
                 (cwd / "iris-next-dev-leak").mkdir()
-            if fault == "peer" and stage == "peer":
+            if fault in ("peer", "crash") and stage == "peer":
                 return "sensitive-sample"
             return "\n".join(transcript(stage, self.players[-1].pid))
 
@@ -204,6 +205,21 @@ class Session(unittest.TestCase):
             if fault == "timeout":
                 self.players[-1].kill.assert_called_once_with()
                 self.players[-1].wait.assert_called_once_with(timeout=5)
+
+    def test_nonzero_peer_exit_reports_only_status_and_stops_before_off(self):
+        for fault, flags in (
+            ("exit", "exit=0x00000001 observations_match=True temporary_profile_left=False"),
+            ("crash", "exit=0xC0000005 observations_match=False temporary_profile_left=True"),
+        ):
+            with self.subTest(fault=fault):
+                with self.assertRaises(RuntimeError) as error:
+                    self.exercise(fault)
+                expected = f"peer diagnostics UIA failed (Iris did not close normally {flags})"
+                self.assertEqual(str(error.exception), expected)
+                self.assertEqual(self.events, ["exercise", "peer"])
+                self.players[-1].wait.assert_called_once_with(timeout=3)
+                self.players[-1].kill.assert_not_called()
+                self.assertFalse(self.root.exists())
 
     def test_non_windows_fails_before_inspecting_any_profile(self):
         with patch.object(probe.sys, "platform", "darwin"), patch.object(tempfile, "TemporaryDirectory") as temp:

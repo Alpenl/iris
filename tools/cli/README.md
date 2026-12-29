@@ -102,6 +102,23 @@ iris-cli test --expect-position 5 --sha256 "$REVIEWED_SHA256" candidate/demo.rev
 
 本地结果始终显示 `UNVERIFIED`、`publishable=false` 和 `signed=false`。它不执行作者代码、安装或发布。正式交付还须由对应版本的独立校验器检查同一归档并经过审核。
 
+### 更新前对照两份本地包
+
+从独立复核记录取得旧包和候选包各自的归档摘要。把两个本地文件放在当前目录并分别命名为 `previous.irisplugin`、`candidate.irisplugin`。文件名不参与插件身份判断。
+
+```sh
+iris-cli check --against previous.irisplugin --against-sha256 "$PREVIOUS_SHA256" \
+  --sha256 "$CANDIDATE_SHA256" candidate.irisplugin
+```
+
+两份原件都按单包规则在内存中检查。缺少任一摘要是用法错误。归档损坏、摘要不符或插件 ID 不同会停止比较，旧包错误的 `field` 以 `against.` 开头。顶层仍是候选包的静态检查结果，`comparison` 列出变化。
+
+- `permissions.added` 和 `permissions.removed` 是新增和移除的请求。`grants: []` 表示工具未授权。即使权限列表相同，也要查看 `scope_fields_changed` 中的网络、文件、订阅等声明变化。这里只列字段名，不打印具体地址或文件路径。
+- `contributions` 按种类和标识列出新增、移除和声明已变的命令、面板、依赖等。`previous.minimum_api` 对照顶层 `minimum_api`。`previous_api_satisfies_candidate` 只判断旧包要求的最低 API 能否满足新声明，不证明旧宿主实际运行成功。
+- `same_version_different_bytes=true` 表示同一版本换了归档内容，须单独复核。静态检查成功不证明来源连续、签名有效或允许更新。Wasm 和资产内容仍需独立检查。
+
+单包 `check` 也会给出 `contributions` 和 `preview_blocker`。例如声明 `annotations` 的配置包可能通过检查，但 `preview_blocker.field` 会指出 `permissions`，终端预览会拒绝它。`preview_blocker=null` 仅表示声明未触发预览限制。允许预览时，`--plain` 会列出请求的权限并注明未授权。
+
 ### 使用独立构建目录中的 Wasm
 
 对清单已声明 `"entry": "plugin.wasm"` 的工程，可直接选择构建结果，保留原项目目录。以下示例使用影音纪要的旧工程。请将 `WASM_SHA256` 设为独立核对过的该模块摘要，`ARCHIVE_SHA256` 设为打包后另行核对的归档摘要。
@@ -129,6 +146,10 @@ python3 -B tools/cli/tests/legacy_pack.py --cli /opt/bin/iris-cli \
 查看器实验使用[独立 Rust 起步工程](templates/viewer.md)。请从可信的 SDK 提供方取得已导出的 `viewer-starter` 目录、匹配的 `iris-cli` 和离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。`iris-cli create` 的配置和脚本模板不生成 Wasm。
 
 在副本目录中，先运行 `iris-cli check --sdk-reference reference` 和 `iris-cli lint .`。按工程内的 `README.md` 运行离线测试、构建 Wasm 并复制为 `plugin.wasm`，再运行 `iris-cli check .` 与 `iris-cli pack --out candidate .`。起步示例通过文件首部识别无扩展名的两行文本。它不覆盖冻结后由独立作者选择的未知格式。
+
+## 在主仓外构建媒体笔记和高能片段
+
+维护者运行 `python3 -B tools/cli/sdk_reference.py --export-learning learning`，目标可以是新目录或已有空目录。把整个目录交给作者，按其中的 [README](templates/learning.md) 离线构建。两个示例保留各自的源码、清单与依赖锁，共用随附的公开 SDK 和校验器源码。另需预先安装编译工具和锁定的第三方依赖。示例不代表官方发行或安装授权。
 
 ## 在主仓外对照 SDK
 
@@ -182,8 +203,9 @@ python3 -B tools/cli/sdk_reference.py --export-example example-consumer
 cargo test --offline --locked --manifest-path example-consumer/Cargo.toml --lib
 python3 -B tools/cli/sdk_reference.py --export-viewer viewer-starter
 python3 -B tools/cli/tests/test_viewer_starter.py
+python3 -B tools/cli/tests/test_learning_starter.py
 ```
 
-各导出目标都必须是不存在的新目录。`--emit` 生成参考，`--export-example` 生成独立 Rust 测试工程。`--export-viewer` 提取同一套公开 SDK、锁定依赖和查看器示例，生成可编辑的插件工程。最后一条测试独立目录结构、依赖锁和保护已有文件的行为。导出不调用 Cargo。构建需要本机已备齐锁中的依赖。运行 `tests/offline.py` 时还会把相同命令样本交给 TypeScript 检查，并验证误用毫秒的反例。
+上面三个导出命令要求目标目录尚不存在。`--emit` 生成参考，`--export-example` 生成独立 Rust 测试工程。`--export-viewer` 提取同一套公开 SDK、锁定依赖和查看器示例，生成可编辑的插件工程。最后两条测试独立目录结构、依赖锁和保护已有文件的行为。导出不调用 Cargo。构建需要本机已备齐锁中的依赖。运行 `tests/offline.py` 时还会把相同命令样本交给 TypeScript 检查，并验证误用毫秒的反例。
 
 原始 0.0.3 清单来自 Iris v0.0.43。0.0.9 示例使用时间笔记插件。异步任务的取消与定位完成分别验证。源码摘要用于标记需要复核的改动，静态检查的 `runtime_tested` 始终为 `false`。旧版二进制重放、真实播放器的事件时机、迁移通知与紧急停用审批仍需独立验证。

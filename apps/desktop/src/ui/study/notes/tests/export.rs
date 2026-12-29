@@ -1,3 +1,4 @@
+use super::super::frames::{self, Decoded, Location};
 use super::{CancelToken, DbError, Reply, Request, call, destination, source};
 use crate::ui::study::NoteTarget;
 use iris_data::{
@@ -128,6 +129,25 @@ fn a_partial_export_distinguishes_bad_frames_keeps_valid_ones_and_leaves_the_not
     assert_eq!(issues.len(), 2);
     assert!(issues.contains(&FrameIssue::Damaged(damaged.clone())));
     assert!(issues.contains(&FrameIssue::Missing(missing.clone())));
+    let (first, rows) = frames::omitted(&original, &issues, true).unwrap();
+    assert_eq!(first.index, 1);
+    assert_eq!(rows, "Frame 2 · Line 5\nFrame 3 · Line 6\nFrame 4 · Line 7");
+    assert!(matches!(
+        call(&mut db,Request::Frame(first)),
+        Ok(Reply::Frame(at, Decoded::Damaged)) if at == first
+    ));
+    for i in [2, 3] {
+        let missing = Location::at(&original, i).unwrap();
+        assert!(matches!(
+            call(&mut db,Request::Frame(missing)),
+            Ok(Reply::Frame(at,Decoded::Missing)) if at == missing
+        ));
+    }
+    let good_frame = Location::at(&original, 0).unwrap();
+    assert!(matches!(
+        call(&mut db, Request::Frame(good_frame)),
+        Ok(Reply::Frame(at,Decoded::Image(pixels))) if at==good_frame && pixels.dimensions()==(7,6)
+    ));
     let (summary, list) = super::super::export::report(&issues, false);
     assert!(summary.contains("缺失 1") && summary.contains("损坏 1"));
     assert!(list.contains(&format!("缺失 · attachment:{missing}")));

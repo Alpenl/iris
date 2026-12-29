@@ -28,7 +28,7 @@ mod readers;
 
 const TOTAL: u64 = MAX_READ_BYTES as u64 + 4;
 
-fn persistent(parent: &Path, expected: Option<u64>) -> ProfileWorker {
+pub(super) fn persistent(parent: &Path, expected: Option<u64>) -> ProfileWorker {
     let location = if expected.is_some() {
         Location::Reopen {
             parent: parent.to_owned(),
@@ -52,7 +52,7 @@ fn persistent(parent: &Path, expected: Option<u64>) -> ProfileWorker {
     writer
 }
 
-fn load(client: ProfileClient, path: &Path) -> Slot {
+pub(super) fn load(client: ProfileClient, path: &Path) -> Slot {
     block_on(Slot::load(
         client,
         &NewFile::selected(path).unwrap(),
@@ -131,7 +131,12 @@ fn retain(client: ProfileClient, path: &Path) -> TcpListener {
     server
 }
 
-fn run(file: Selection, path: &Path, slot: Slot, start: Start) -> Result<Outcome, DownloadError> {
+pub(super) fn run(
+    file: Selection,
+    path: &Path,
+    slot: Slot,
+    start: Start,
+) -> Result<Outcome, DownloadError> {
     run_at(file, NewFile::selected(path).unwrap(), slot, start)
 }
 

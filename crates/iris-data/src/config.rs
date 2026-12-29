@@ -1,7 +1,7 @@
 //! Preference edits are applied to the current document. Only explicitly
 //! changed values are replaced. Device state never enters a preference backup.
 mod selected;
-pub use selected::PreferenceCopy;
+pub use selected::{PreferenceBackup, PreferenceCopy};
 
 use crate::{Profile, profile::next_session};
 use iris_base::{

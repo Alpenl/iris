@@ -105,6 +105,27 @@ FEED = r"""
         Read-Row 0 $n $draft
     }
 
+    function Read-Order($first, $next) {
+        # A sort preserves the selection. Wait for the new physical order,
+        # not just the same accessible name from the previous frame.
+        $null = Wait-Iris "feed-order-$first-$next" {
+            $list = Find-IrisNode 'feed-view-0'
+            if (!$list -or $list.Current.ControlType -ne $types::List) { return }
+            $item = Find-IrisNode "feed-0-row-$first" $list
+            $neighbor = Find-IrisNode "feed-0-row-$next" $list
+            if (!$item -or !$neighbor -or $neighbor.Current.ControlType -ne $types::ListItem) { return }
+            $bounds = $list.Current.BoundingRectangle
+            $a = $item.Current.BoundingRectangle
+            $b = $neighbor.Current.BoundingRectangle
+            $a.Width -gt 0 -and $a.Height -gt 0 -and $b.Height -gt 0 -and
+                $a.Top -ge ($bounds.Top - 2) -and $a.Bottom -le ($bounds.Bottom + 2) -and
+                [Math]::Abs($a.Bottom - $b.Top) -le 2 -and
+                !$neighbor.GetCurrentPattern($choice).Current.IsSelected
+        }
+        [Console]::WriteLine(('{0} visible order {1} {2}' -f $player.Id, $first, $next))
+        Read-Row 0 $first
+    }
+
     function Edit-Row($n, $expected, $replacement) {
         Invoke-Feed 'draft'
         $field = Wait-Iris 'draft-field' {
@@ -178,6 +199,12 @@ FEED = r"""
     # same selected item and actual native focus before posting any key.
     Read-Row 0 1
     Move-Row 35 64
+    Invoke-Feed 'sort'
+    Read-Order 64 63
+    Move-Row 40 63
+    Invoke-Feed 'sort'
+    Read-Order 63 64
+    Move-Row 40 64
     Move-Row 36 1
     Edit-Row 1 '' '首帖'
     Read-Row 0 1 $true
@@ -260,6 +287,12 @@ dialog ControlType.Window 原生合成信息流 background=hidden
 row 0 1 False
 feed-status ControlType.StatusBar 已加载更多条目 observed
 row 0 1 False
+row 0 64 False
+visible order 64 63
+row 0 64 False
+row 0 63 False
+visible order 63 64
+row 0 63 False
 row 0 64 False
 row 0 1 False
 text 首帖

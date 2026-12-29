@@ -149,6 +149,7 @@ pub struct Rows {
     source: Vec<Row>,
     visible: Vec<usize>,
     pub filter: Filter,
+    pub source_has_photos: bool,
     pub has_photos: bool,
     pub photo_count: usize,
     pub compact: bool,
@@ -298,14 +299,34 @@ impl Rows {
         self.cursor.unwrap_or_default() as f32 * self.height()
     }
 
-    fn project(&mut self) {
+    pub fn photos(&self) -> impl Iterator<Item = Row> + '_ {
+        self.source.iter().copied().filter(|row| row.photo)
+    }
+
+    /// Preserve shuffle and queue order without expanding the visible selection.
+    pub fn retain_visible_photos(&self, order: &mut Vec<usize>) {
+        let slots: HashSet<_> = self
+            .visible
+            .iter()
+            .map(|&i| self.source[i])
+            .filter(|row| row.photo)
+            .map(|row| row.slot)
+            .collect();
+        order.retain(|slot| slots.contains(slot));
+    }
+
+    fn project(&mut self, matching: Option<&HashSet<u64>>) {
         self.visible = self
             .source
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
-                (self.filter == Filter::All || row.photo == (self.filter == Filter::Photos))
-                    .then_some(i)
+                let visible = match self.filter {
+                    Filter::All => true,
+                    Filter::Media => !row.photo,
+                    Filter::Photos => row.photo && matching.is_none_or(|ids| ids.contains(&row.id)),
+                };
+                visible.then_some(i)
             })
             .collect();
         self.photo_count = self
@@ -321,10 +342,20 @@ impl Rows {
     }
 
     pub fn filter_to(&mut self, next: Filter, top: f32) -> f32 {
+        self.refine(next, top, None)
+    }
+
+    pub fn filter_marked(&mut self, matching: &HashSet<u64>, top: f32) -> f32 {
+        self.refine(Filter::Photos, top, Some(matching))
+    }
+
+    fn refine(&mut self, next: Filter, top: f32, matching: Option<&HashSet<u64>>) -> f32 {
         let anchor = self.anchor(top);
-        self.anchors[self.filter as usize] = anchor;
+        if anchor.is_some() {
+            self.anchors[self.filter as usize] = anchor;
+        }
         self.filter = next;
-        self.project();
+        self.project(matching);
         self.position(self.anchors[next as usize].or(anchor))
     }
 
@@ -379,8 +410,9 @@ impl Rows {
                 .or_else(|| next.first())
                 .map(|r| r.id);
         }
+        self.source_has_photos = next.iter().any(|row| row.photo);
         self.source = next;
-        self.project();
+        self.project(None);
         Some(self.position(self.anchors[self.filter as usize]))
     }
 }

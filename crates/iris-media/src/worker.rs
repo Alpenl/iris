@@ -22,11 +22,20 @@ use transport::Receipts;
 
 #[cfg(test)]
 fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
-    open_with_sink::<true>(levels)
+    open_with_sink::<true>(levels, None)
 }
 
-fn open_with_sink<const TIMED_NULL: bool>(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
+fn open_with_sink<const TIMED_NULL: bool>(
+    levels: AudioLevels,
+    resume: Option<Duration>,
+) -> iris_mpv::Result<Mpv> {
     let mut client = super::local::local_client()?;
+    if let Some(position) = resume {
+        // Set both before loadfile. Never play from zero while waiting for a seek.
+        client.set_option("pause", "yes")?;
+        client.set_option("hr-seek", "yes")?;
+        client.set_option("start", &format!("{:.6}", position.as_secs_f64()))?;
+    }
     client.set_option("ab-loop-count", "inf")?;
     client.set_option("audio-pitch-correction", "yes")?;
     client.set_option("mute", if levels.muted { "yes" } else { "no" })?;
@@ -482,7 +491,9 @@ pub(super) fn run<const TIMED_NULL: bool>(
     if shared.stop.is_cancelled() {
         return Ok(());
     }
-    if let Some(image) = still::load(file, &shared.stop)? {
+    if let Some(resume) = &shared.resume {
+        resume.verify()?;
+    } else if let Some(image) = still::load(file, &shared.stop)? {
         return image.present(id, file, levels, shared, commands, notify);
     }
     if shared.stop.is_cancelled() {
@@ -492,7 +503,13 @@ pub(super) fn run<const TIMED_NULL: bool>(
     if let Some(grant) = super::preview::Grant::capture(file) {
         let _ = shared.preview_source.set(grant);
     }
-    let client = Arc::new(open_with_sink::<TIMED_NULL>(levels).map_err(|_| Error::Decoder)?);
+    let client = Arc::new(
+        open_with_sink::<TIMED_NULL>(
+            levels,
+            shared.resume.as_ref().map(|resume| resume.position()),
+        )
+        .map_err(|_| Error::Decoder)?,
+    );
     pump(id, path, levels, shared, commands, |_| notify(), client)
 }
 
@@ -514,6 +531,10 @@ fn pump(
     let software = renderer.software();
     if shared.stop.is_cancelled() {
         return Ok(());
+    }
+    let mut recovery = shared.resume.as_ref();
+    if let Some(resume) = recovery {
+        resume.verify()?;
     }
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
@@ -583,6 +604,18 @@ fn pump(
         // Unpublished receipts must not spin the pump while audio is down.
         let completed = receipts.finished.len() > prior;
         if let Some(update) = current.update(id, before, frame, video, &mut receipts.finished) {
+            if let Some(resume) = recovery.take() {
+                resume.verify()?;
+                if !update.state.paused
+                    || update.state.ended
+                    || !update.state.can_step_frames
+                    || update.state.position.abs_diff(resume.position())
+                        > Duration::from_millis(250)
+                    || !matches!(update.frame, Some(Frame::Bgra { .. }))
+                {
+                    return Err(Error::Render);
+                }
+            }
             shared.publish(Ok(update));
             notify(&current);
         }

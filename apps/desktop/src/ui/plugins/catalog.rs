@@ -6,7 +6,7 @@ mod inventory;
 #[path = "viewers/runtime.rs"]
 mod viewer_runtime;
 pub(super) use contributions::{Lease, Offer, Purpose};
-pub(super) use inventory::{Scan, discover};
+pub(super) use inventory::{Scan, ScanRequest, discover};
 
 use iris_plugin_host::{
     Capability, ProfileMode,

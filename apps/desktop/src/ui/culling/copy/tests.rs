@@ -68,10 +68,7 @@ fn replacement_revocation_and_a_late_collision_never_publish_or_rename() {
     assert_eq!(folder.read_dir().unwrap().count(), 3);
 }
 
-#[test]
-fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+fn planned_batch(root: &Path) -> Batch {
     let folder = root.join("copies");
     fs::create_dir(&folder).unwrap();
     let mut anchor = None;
@@ -88,14 +85,22 @@ fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
             digest: DIGEST,
         }
     });
-    let mut batch = Batch {
+    Batch {
         anchor: anchor.unwrap(),
-        folder: folder.clone(),
+        folder,
         files: files.into(),
         completed: 0,
         renamed: 0,
         bytes: 9,
-    };
+    }
+}
+
+#[test]
+fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut batch = planned_batch(&root);
+    let folder = batch.folder.clone();
     fs::write(folder.join("b.jpg"), b"late").unwrap();
     assert_eq!(
         batch.publish(|| true).unwrap_err().kind(),
@@ -187,4 +192,85 @@ fn retry_neither_retargets_a_replaced_source_nor_accepts_a_substituted_directory
         assert_eq!(fs::read(source).unwrap(), b"abc");
         assert!(!folder.join("photo (2).jpg").exists());
     }
+}
+
+#[test]
+fn a_late_directory_keeps_the_remaining_review_and_its_own_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut batch = planned_batch(&root);
+    let folder = batch.folder.clone();
+    let occupant = folder.join("b.jpg");
+    fs::create_dir(&occupant).unwrap();
+    fs::write(occupant.join("prior"), b"keep").unwrap();
+
+    let failure = batch.publish(|| true).unwrap_err();
+    assert_eq!(batch.completed, 1);
+    let status = batch.retry_status(failure.kind(), || true).unwrap();
+    for hint in ["已复制 1 张", "b.jpg", "按 R", "剩余 2 张"] {
+        assert!(status.contains(hint), "{status}");
+    }
+    assert!(batch.retry_status(failure.kind(), || false).is_none());
+    batch = batch.replan(|| true).unwrap();
+    assert_eq!(batch.pending()[0].name, "b (2).jpg");
+    assert_eq!(batch.pending()[1].name, "c.jpg");
+    assert_eq!(folder.read_dir().unwrap().count(), 2);
+    assert!(!folder.join("b (2).jpg").exists());
+    batch.publish(|| true).unwrap();
+    assert_eq!(batch.completed, 3);
+    assert_eq!(folder.read_dir().unwrap().count(), 4);
+    assert_eq!(fs::read(occupant.join("prior")).unwrap(), b"keep");
+    for name in ["a.jpg", "b (2).jpg", "c.jpg"] {
+        assert_eq!(fs::read(folder.join(name)).unwrap(), b"abc");
+    }
+    assert!(!folder.join("a (2).jpg").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_dangling_link_is_an_occupied_leaf_and_never_a_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut batch = planned_batch(&root);
+    let link = batch.folder.join("b.jpg");
+    let missing = root.join("missing");
+    std::os::unix::fs::symlink(&missing, &link).unwrap();
+    let failure = batch.publish(|| true).unwrap_err();
+    assert!(batch.retry_status(failure.kind(), || true).is_some());
+    let mut retry = batch.replan(|| true).unwrap();
+    assert_eq!(retry.pending()[0].name, "b (2).jpg");
+    retry.publish(|| true).unwrap();
+    assert_eq!(fs::read_link(link).unwrap(), missing);
+    assert!(!missing.exists());
+    assert_eq!(fs::read(retry.folder.join("b (2).jpg")).unwrap(), b"abc");
+}
+
+#[test]
+fn storage_retry_does_not_revive_cancelled_changed_or_unrelated_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let batch = planned_batch(&root);
+    // Query the existing space guard without reserving or writing any bytes.
+    let full = batch.anchor.check_space(u64::MAX).unwrap_err().kind();
+    assert_eq!(full, io::ErrorKind::StorageFull);
+    for kind in [full, io::ErrorKind::QuotaExceeded] {
+        let status = batch.retry_status(kind, || true).unwrap();
+        for hint in ["空间", "a.jpg", "按 R", "剩余 3 张"] {
+            assert!(status.contains(hint), "{status}");
+        }
+        assert!(batch.retry_status(kind, || false).is_none());
+    }
+    for kind in [
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::IsADirectory,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::PermissionDenied,
+    ] {
+        assert!(batch.retry_status(kind, || true).is_none());
+    }
+    fs::rename(root.join("a.jpg"), root.join("before.jpg")).unwrap();
+    fs::write(root.join("a.jpg"), b"abc").unwrap();
+    assert!(batch.retry_status(full, || true).is_none());
+    assert_eq!(batch.folder.read_dir().unwrap().count(), 0);
 }

@@ -1,5 +1,5 @@
-//! Explicit offline commands. A running window may inspect a selected source
-//! through its existing profile worker. Only the offline commands can publish.
+//! Imports, repairs and restores require offline confirmation. A running
+//! window can preview old data or save a new copy of its saved preferences.
 mod command;
 mod inventory;
 mod media;

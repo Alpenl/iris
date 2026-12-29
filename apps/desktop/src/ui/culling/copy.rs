@@ -263,6 +263,37 @@ impl Batch {
         Ok(())
     }
 
+    /// A non-regular leaf arriving after review is reported differently
+    /// across platforms. Check just its directory entry. Never open the
+    /// occupant, traverse a link or reinterpret an unrelated I/O failure.
+    fn retry_status(&self, kind: io::ErrorKind, allowed: impl Fn() -> bool) -> Option<String> {
+        let output = self.pending().first()?;
+        if !allowed()
+            || !output.current()
+            || startup::resolve_local(&self.folder).as_ref() != Some(&self.folder)
+        {
+            return None;
+        }
+        let reason = match kind {
+            io::ErrorKind::AlreadyExists => "名称已被占用或目标已更改。",
+            io::ErrorKind::IsADirectory | io::ErrorKind::InvalidInput
+                if self.folder.join(&output.name).symlink_metadata().is_ok() =>
+            {
+                "目标中已有同名项目。"
+            }
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                "目标空间或配额不足，请先腾出空间。"
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "已复制 {} 张。在「{}」处停止。{reason}按 R 核对剩余 {} 张，确认后继续。",
+            self.completed,
+            output.name,
+            self.pending().len()
+        ))
+    }
+
     /// The previous anchor may already have been published. Each sibling
     /// must still belong to that very directory, even if its name was reused.
     fn replan(mut self, allowed: impl Fn() -> bool) -> Result<Self, &'static str> {
@@ -362,19 +393,21 @@ impl Plan {
         let result = self.batch.publish(|| job.check().is_ok());
         let done = self.batch.completed;
         if let Err(error) = result {
+            if let Some(status) = self
+                .batch
+                .retry_status(error.kind(), || job.check().is_ok())
+            {
+                return Ok(Publication {
+                    status,
+                    retry: Some(Retry(self)),
+                });
+            }
             let stopped = &self.batch.files[done].name;
-            let conflict = error.kind() == io::ErrorKind::AlreadyExists && job.check().is_ok();
-            let status = if conflict {
-                format!(
-                    "已复制 {done} 张。「{stopped}」已被占用或目标已更改。按 R 重新核对剩余 {} 张的文件名。",
-                    self.batch.pending().len()
-                )
-            } else {
-                format!("已复制 {done} 张。在「{stopped}」处停止，请核对目标文件夹后重新确认。")
-            };
             return Ok(Publication {
-                status,
-                retry: conflict.then_some(Retry(self)),
+                status: format!(
+                    "已复制 {done} 张。在「{stopped}」处停止，请核对原件和目标文件夹后重新确认。"
+                ),
+                retry: None,
             });
         }
         Ok(Publication {

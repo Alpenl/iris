@@ -38,9 +38,26 @@ pub(in crate::ui::plugins) struct Scan {
     scope: Option<(u64, u64)>,
     store: Option<InstallStore>,
     records: Vec<(SelectedRelease, Option<InstalledDeclaration>)>,
+    #[cfg(test)]
+    pub(in crate::ui::plugins) reopens: usize,
+}
+
+fn approved(trust: &LocalTrust, selected: &SelectedRelease) -> bool {
+    trust
+        .verify(selected.id(), selected.version())
+        .is_ok_and(|release| {
+            release.sha256 == selected.sha256() && &release.source == selected.source()
+        })
 }
 
 impl ScanRequest {
+    pub(in crate::ui::plugins) fn missing_scan(&self) -> Option<Scan> {
+        self.store.is_none().then(|| Scan {
+            scope: Some(self.scope),
+            ..Scan::default()
+        })
+    }
+
     /// This runs on the profile writer. Never create a directory on open or
     /// convey the profile path to the view. Reuse the store's owner each time.
     pub(in crate::ui::plugins) fn open(mut self, root: &Path) -> Result<Self, InstallError> {
@@ -65,34 +82,39 @@ impl ScanRequest {
         if cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
-        let Some(store) = self.store else {
-            return Ok(Scan {
-                scope: Some(self.scope),
-                ..Scan::default()
-            });
+        let mut scan = Scan {
+            scope: Some(self.scope),
+            store: self.store,
+            ..Scan::default()
+        };
+        let Some(store) = &scan.store else {
+            return Ok(scan);
         };
         // A selection or restored approval must never supersede a local block.
-        self.trust.restore_revocations(&store)?;
-        let mut records = Vec::new();
+        self.trust.restore_revocations(store)?;
         for record in store.selections()? {
             if cancel.is_cancelled() {
                 return Err(InstallError::Stale);
             }
-            // A record and its self-asserted publisher are not proof. Avoid even
-            // reading the archive when no author material has been provisioned.
+            // selections() already read each record. Only a matching local
+            // decision warrants a fresh record, stamp and archive check.
+            if !approved(&self.trust, &record) {
+                scan.records.push((record, None));
+                continue;
+            }
+            #[cfg(test)]
+            {
+                scan.reopens += 1;
+            }
             let checked = store
                 .current(record.id(), &self.trust)
                 .ok()
                 .flatten()
                 .filter(|package| package.matches_selection(&record))
                 .map(|package| package.into_declaration());
-            records.push((record, checked));
+            scan.records.push((record, checked));
         }
-        Ok(Scan {
-            scope: Some(self.scope),
-            store: Some(store),
-            records,
-        })
+        Ok(scan)
     }
 }
 
@@ -158,14 +180,7 @@ impl Inventory {
         self.records
             .get(&owner.id().to_ascii_lowercase())
             .filter(|row| row.owner.as_ref() == Some(owner))
-            .is_none_or(|row| {
-                let selected = &row.selection;
-                self.trust
-                    .verify(selected.id(), selected.version())
-                    .is_ok_and(|release| {
-                        release.sha256 == selected.sha256() && &release.source == selected.source()
-                    })
-            })
+            .is_none_or(|row| approved(&self.trust, &row.selection))
     }
 
     pub(super) fn surface(&self, owner: &Registration) -> Option<&Surface> {

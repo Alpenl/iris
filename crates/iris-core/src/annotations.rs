@@ -295,6 +295,15 @@ pub struct References<'a> {
     pub times: Vec<TimeLink>,
 }
 
+/// Document order matters for previews: a repeated asset can illustrate
+/// multiple passages. Line numbers count from zero, as in str::lines.
+#[derive(Default)]
+pub struct ReferenceLines<'a> {
+    pub times: Vec<(usize, TimeLink)>,
+    /// Source line, original image label and validated attachment digest.
+    pub frames: Vec<(usize, &'a str, &'a str)>,
+}
+
 impl<'a> References<'a> {
     pub fn read(source: &'a str) -> Self {
         Self::parse(source, None)
@@ -303,12 +312,16 @@ impl<'a> References<'a> {
     /// Same occurrences as read(), with zero-based source lines as counted
     /// by str::lines. A repeated timestamp can refer to another passage.
     pub fn timed_lines(source: &'a str) -> Vec<(usize, TimeLink)> {
-        let mut lines = Vec::new();
+        Self::lines(source).times
+    }
+
+    pub fn lines(source: &'a str) -> ReferenceLines<'a> {
+        let mut lines = ReferenceLines::default();
         Self::parse(source, Some(&mut lines));
         lines
     }
 
-    fn parse(source: &'a str, mut timed: Option<&mut Vec<(usize, TimeLink)>>) -> Self {
+    fn parse(source: &'a str, mut indexed: Option<&mut ReferenceLines<'a>>) -> Self {
         let mut row = 0;
         let mut refs = Self {
             source,
@@ -334,10 +347,7 @@ impl<'a> References<'a> {
                 let first = trimmed.as_bytes()[0];
                 fence = Some((first, trimmed.bytes().take_while(|c| *c == first).count()));
             } else {
-                refs.inline(line, offset);
-                if let Some(times) = &mut timed {
-                    times.extend(refs.times.drain(..).map(|link| (row, link)));
-                }
+                refs.inline(line, offset, row, indexed.as_deref_mut());
             }
             row += usize::from(line.ends_with('\n'));
             offset += line.len();
@@ -345,7 +355,13 @@ impl<'a> References<'a> {
         refs
     }
 
-    fn inline(&mut self, line: &'a str, offset: usize) {
+    fn inline(
+        &mut self,
+        line: &'a str,
+        offset: usize,
+        row: usize,
+        mut indexed: Option<&mut ReferenceLines<'a>>,
+    ) {
         let bytes = line.as_bytes();
         let mut labels = Vec::new();
         let mut code = 0;
@@ -371,10 +387,10 @@ impl<'a> References<'a> {
                     continue;
                 }
                 b'!' if bytes.get(i + 1) == Some(&b'[') => {
-                    labels.push(true);
+                    labels.push(Some(i + 2));
                     i += 1;
                 }
-                b'[' => labels.push(false),
+                b'[' => labels.push(None),
                 b']' if bytes.get(i + 1) == Some(&b'(') => {
                     let Some(image) = labels.pop() else {
                         i += 1;
@@ -387,16 +403,24 @@ impl<'a> References<'a> {
                         .split_ascii_whitespace()
                         .next()
                         .unwrap_or_default();
-                    if image {
+                    if let Some(label_start) = image {
                         if let Some(digest) =
                             dest.strip_prefix("attachment:").filter(|v| valid_digest(v))
                             && rest.starts_with(dest)
                         {
-                            self.images
-                                .push((offset + start..offset + start + dest.len(), digest));
+                            if let Some(lines) = &mut indexed {
+                                lines.frames.push((row, &line[label_start..i], digest));
+                            } else {
+                                self.images
+                                    .push((offset + start..offset + start + dest.len(), digest));
+                            }
                         }
                     } else if let Some(link) = TimeLink::parse(dest) {
-                        self.times.push(link);
+                        if let Some(lines) = &mut indexed {
+                            lines.times.push((row, link));
+                        } else {
+                            self.times.push(link);
+                        }
                     }
                     i = start + end;
                 }
@@ -561,6 +585,36 @@ mod tests {
             NoteTarget::Unmatched(digest.clone())
                 .seek(&tagged, key(), &digest, duration)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn preview_keeps_occurrences_but_export_keeps_one_asset_per_digest() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let text = format!(
+            "正文 🍀\r\n    ![literal](attachment:{a})\r\n![甲](attachment:{b}) ![乙](attachment:{a}) [t](#t=42)\r\n~~~\n![skip](attachment:{a})\n~~~\n![重[复]](attachment:{b})\n`![skip](attachment:{a})` ![外部](https://example.invalid/f.jpg)"
+        );
+        let located = References::lines(&text);
+        assert_eq!(
+            located.frames,
+            vec![
+                (2, "甲", b.as_str()),
+                (2, "乙", a.as_str()),
+                (6, "重[复]", b.as_str())
+            ]
+        );
+        assert_eq!(located.times[0].0, 2);
+        let refs = References::read(&text);
+        assert_eq!(refs.frames().collect::<Vec<_>>(), [a.as_str(), b.as_str()]);
+        assert_eq!(refs.portable().matches("attachments/").count(), 3);
+        assert_eq!(
+            refs.times,
+            located
+                .times
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>()
         );
     }
 

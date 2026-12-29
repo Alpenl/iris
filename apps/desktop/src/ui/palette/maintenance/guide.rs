@@ -25,26 +25,26 @@ impl Access {
     pub fn tip(self, en: bool) -> &'static str {
         match (self, en) {
             (Self::Standard, false) => {
-                "先关闭旧版，再选择旧资料文件夹。此处只预览，导入与恢复须退出 Iris 后另行确认。"
+                "可查看资料位置、备份已保存的偏好。预览旧资料前请关闭旧版。导入与恢复须退出 Iris 后另行确认。"
             }
             (Self::Standard, true) => {
-                "Close the old app and choose its profile folder to preview. Quit Iris before importing or restoring."
+                "View your profile location or back up saved preferences. Close the old app before previewing. Quit Iris to import or restore."
             }
             (Self::Temporary, false) => {
-                "退出时会清除临时资料。请先导出作品。使用指定的普通资料才能预览。"
+                "退出时会清除临时资料。请先导出作品。预览与备份请使用指定的普通资料。"
             }
             (Self::Temporary, true) => {
-                "Temporary data is cleared on exit. Export your work first. Preview requires a regular saved profile."
+                "Temporary data is cleared on exit. Export your work first. Use a regular saved profile for previews and backups."
             }
             (Self::Portable, false) => {
-                "便携资料不支持此维护流程。请保留便携原件，另选普通资料进行预览。"
+                "便携资料在程序旁的 iris-next-portable 目录。请保留原件，另选普通资料进行维护。"
             }
             (Self::Portable, true) => {
-                "Keep the portable originals. Preview and recovery require a separate regular profile."
+                "Portable data lives in iris-next-portable beside the app. Keep the originals. Maintenance requires a separate regular profile."
             }
-            (Self::Restricted, false) => "此窗口只显示说明。请在已指定普通资料的主窗口预览。",
+            (Self::Restricted, false) => "此窗口只显示说明。请在已指定普通资料的主窗口维护资料。",
             (Self::Restricted, true) => {
-                "Instructions only. Preview from the main window of a regular saved profile."
+                "Instructions only. Use the main window of a regular saved profile for maintenance."
             }
         }
     }
@@ -54,22 +54,50 @@ impl Access {
 pub(crate) enum Topic {
     Import,
     Recovery,
+    Location,
+    Backup,
     Preferences,
     Favorites,
     Queue,
 }
 
 impl Topic {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Import,
         Self::Recovery,
+        Self::Location,
+        Self::Backup,
         Self::Preferences,
         Self::Favorites,
         Self::Queue,
     ];
 
-    pub fn preview(self) -> bool {
-        matches!(self, Self::Preferences | Self::Favorites | Self::Queue)
+    pub fn needs_profile(self) -> bool {
+        !matches!(self, Self::Import | Self::Recovery)
+    }
+
+    pub fn aliases(self) -> &'static str {
+        match self {
+            Self::Location => "view profile location folder parent 资料目录 父目录",
+            Self::Backup => "back up saved preferences backup settings 备份偏好 备份设置",
+            Self::Recovery => {
+                "how to back up repair and restore backup recovery settings preferences 恢复偏好 恢复设置 还原 资料备份"
+            }
+            _ => self.title(true),
+        }
+    }
+
+    pub fn hint(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Location, false) => "显示本机路径",
+            (Self::Location, true) => "Shows local paths",
+            (Self::Backup, false) => "核对后另存",
+            (Self::Backup, true) => "Review first",
+            (Self::Import | Self::Recovery, false) => "操作说明",
+            (Self::Import | Self::Recovery, true) => "Instructions",
+            (_, false) => "只读预览",
+            (_, true) => "Read only",
+        }
     }
 
     pub fn title(self, en: bool) -> &'static str {
@@ -78,6 +106,10 @@ impl Topic {
             (Self::Import, true) => "How to import a legacy profile",
             (Self::Recovery, false) => "如何备份、修补与恢复",
             (Self::Recovery, true) => "How to back up, repair and restore",
+            (Self::Location, false) => "查看当前资料位置",
+            (Self::Location, true) => "View profile location",
+            (Self::Backup, false) => "备份已保存的偏好…",
+            (Self::Backup, true) => "Back up saved preferences…",
             (Self::Preferences, false) => "预览旧版偏好…",
             (Self::Preferences, true) => "Preview preferences…",
             (Self::Favorites, false) => "预览旧版收藏…",
@@ -91,6 +123,8 @@ impl Topic {
         match self {
             Self::Import => "maintenance-import-guide",
             Self::Recovery => "maintenance-recovery-guide",
+            Self::Location => "maintenance-location",
+            Self::Backup => "maintenance-backup-preferences",
             Self::Preferences => "maintenance-preview-preferences",
             Self::Favorites => "maintenance-preview-favorites",
             Self::Queue => "maintenance-preview-queue",
@@ -115,11 +149,11 @@ impl Topic {
                 if en {
                     "Keep the originals and the current profile identity. Replace PARENT with the parent of iris-next and BACKUP with a separate backup folder. Use existing local folders and absolute paths. Run one command in a terminal.\n\n\
                  Back up the library and original works to an empty folder. Keep media separately. For preferences, replace PREFS with another local folder's absolute path. The separate copy includes supported preferences and a profile identifier. It excludes accounts, permissions and device settings. Restore only if this profile's settings are missing.\n\n\
-                 Repair fills in missing originals for matching records. Restore is only for a missing database in its original profile. Never remove the current database to force a restore. If two versions differ, keep both and stop."
+                 Repair fills in missing originals for matching records. Restore the library only if the original database is missing. Never remove existing settings or the database to force a restore. Keep both versions if they differ."
                 } else {
                     "保留原件和当前资料身份。把 PARENT 换成包含 iris-next 的父目录，BACKUP 换成独立备份目录。两处都要用已存在的本地绝对路径。在终端中每次只运行一条命令。\n\n\
                  用空目录备份资料库和作品原件，媒体另存。备份偏好时把 PREFS 换成另一个本地目录的绝对路径。偏好副本只含支持的偏好和资料标识，不含账号、授权和设备设置。仅在原资料的设置已缺失时恢复偏好。\n\n\
-                 修补只补回记录匹配的缺失原件。恢复只用于原资料中数据库已缺失的情况。切勿为恢复而删除现有数据库。两边内容有差异时，保留双方并停止操作。"
+                 修补只补回记录匹配的缺失原件。仅在数据库已缺失时恢复资料库。切勿为恢复而删除已有设置或数据库。两边内容有差异时，保留双方并停止操作。"
                 },
                 RECOVERY,
             ),
@@ -152,6 +186,20 @@ const RECOVERY: &str = "iris --profile-dir \"PARENT\" --backup-profile \"BACKUP\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_backup_and_location_have_distinct_actions_and_never_offer_live_restore() {
+        let ids = Topic::ALL.map(Topic::id);
+        assert!(ids.contains(&"maintenance-backup-preferences"));
+        assert!(ids.contains(&"maintenance-location"));
+        assert!(!ids.iter().any(|id| id.starts_with("maintenance-restore-")));
+        assert!(Topic::Backup.aliases().contains("备份偏好"));
+        assert!(Topic::Recovery.aliases().contains("恢复设置"));
+        assert!(Topic::Location.aliases().contains("profile location"));
+        for (index, id) in ids.iter().enumerate() {
+            assert!(!ids[..index].contains(id));
+        }
+    }
 
     #[test]
     fn only_an_explicit_nonportable_session_on_its_primary_window_can_preview() {
@@ -189,7 +237,8 @@ mod tests {
                 assert!(!topic.title(en).is_empty());
                 assert!(topic.id().starts_with("maintenance-"));
                 let text = topic.instructions(en);
-                assert_eq!(text.is_none(), topic.preview());
+                assert_eq!(text.is_none(), topic.needs_profile());
+                assert!(!topic.hint(en).is_empty());
                 if let Some(text) = text {
                     assert!(text.starts_with(if en {
                         "Save or export"

@@ -104,7 +104,12 @@ fn stale_owners_cancellation_and_unsafe_sources_stop_before_display() {
             Err(Issue::Changed)
         );
     }
-    for guide in [Topic::Import, Topic::Recovery] {
+    for guide in [
+        Topic::Import,
+        Topic::Recovery,
+        Topic::Location,
+        Topic::Backup,
+    ] {
         assert_eq!(
             read(&db, owner, &old, guide, &token, false),
             Err(Issue::Folder)

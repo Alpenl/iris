@@ -180,11 +180,21 @@ impl Desktop {
         }
         let token = CancelToken::new();
         state.pending = Some(token.clone());
+        let session = profile.session_id();
         let job = cx
             .background_executor()
             .spawn(book.run(profile, token.clone(), seen, edit));
         cx.spawn_in(window, async move |weak, cx| {
             let result = job.await;
+            // A committed change remains visible to other windows even if
+            // this editor closed while waiting for the profile writer.
+            if edit != Edit::Read
+                && let Ok(saved) = &result
+            {
+                gpui::AsyncApp::update(cx, |cx| {
+                    Desktop::gallery_marks_changed(cx, session, saved.media());
+                });
+            }
             let _ = weak.update_in(cx, |view, window, cx| {
                 if !view.study.marks.owns(&token) {
                     return;

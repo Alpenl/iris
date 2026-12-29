@@ -174,6 +174,27 @@ impl Player {
         Some(request)
     }
 
+    /// Recover an interrupted local video without selecting a new occurrence.
+    /// Selection would discard pending inserts. Their grants must still be
+    /// resolved as usual when playback reaches them.
+    pub fn recover_local(&mut self, batch: &LocalBatch, row: usize) -> Option<OpenRequest> {
+        if self.phase() != Phase::Failed
+            || !self.follows_batch(batch)
+            || self.queue.playback.waiting()
+            || self.queue_row() != Some(row)
+            || self.queue_target() != Some(row)
+        {
+            return None;
+        }
+        let path = self
+            .queue
+            .entries
+            .get(self.queue.cursor)?
+            .destination
+            .local()?;
+        self.begin(path)
+    }
+
     /// Current queue permutation in occurrence order. Callers must first
     /// verify that the displayed browser still owns this queue.
     pub fn queue_order(&self) -> impl ExactSizeIterator<Item = usize> {

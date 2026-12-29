@@ -63,7 +63,7 @@ pub(super) struct Menu {
     pub normal: bool,
     pub reference: Option<ReferenceMode>,
     pub profile: bool,
-    pub legacy_preview: bool,
+    pub profile_maintenance: bool,
     #[cfg(feature = "devtools")]
     pub trial: bool,
     pub local_recording: Option<bool>,
@@ -79,8 +79,8 @@ impl Menu {
                 self.normal && self.profile && self.reference != Some(ReferenceMode::Preview)
             }
             Item::Notes => self.normal && self.profile,
-            Item::Maintenance(topic) if topic.preview() => {
-                self.normal && self.profile && self.reference.is_none() && self.legacy_preview
+            Item::Maintenance(topic) if topic.needs_profile() => {
+                self.normal && self.profile && self.reference.is_none() && self.profile_maintenance
             }
             Item::Sources => self.normal,
             #[cfg(feature = "devtools")]
@@ -210,7 +210,7 @@ impl Item {
                     Page::AccountTrial => "offline account exercise 模拟账号",
                     Page::Guide => "help getting started tutorial 引导",
                     Page::Maintenance => {
-                        "import and recovery backup restore repair legacy profile queue favorites preferences 维护 导入旧资料 旧资料迁入 资料备份 修补 还原 恢复 收藏 播放队列 偏好 旧版笔记"
+                        "import and recovery backup back up restore repair legacy profile location folder queue favorites preferences settings 维护 导入旧资料 旧资料迁入 资料备份 修补 还原 恢复 收藏 播放队列 偏好 旧版笔记 资料位置 资料目录 备份偏好 备份设置 恢复偏好 恢复设置"
                     }
                     Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
                     Page::Keys(scope) => match scope {
@@ -259,7 +259,7 @@ impl Item {
             ),
             #[cfg(feature = "devtools")]
             Self::Trial(choice) => (choice.names().0.into(), choice.names().1),
-            Self::Maintenance(topic) => (topic.title(false).into(), topic.title(true)),
+            Self::Maintenance(topic) => (topic.title(false).into(), topic.aliases()),
             Self::Feedback => (
                 "离线反馈".into(),
                 "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数",
@@ -401,8 +401,7 @@ pub(super) fn candidate(
                 format!("仅{}", content_name(scope))
             }
         }
-        (_, Item::Maintenance(topic)) if topic.preview() => a.label("只读预览", "Read only").into(),
-        (_, Item::Maintenance(_)) => a.label("操作说明", "Instructions").into(),
+        (_, Item::Maintenance(topic)) => topic.hint(a.english()).into(),
         (_, Item::Page(_)) => "›".into(),
         (_, Item::Adjust(setting)) => a.value(setting).into(),
         (_, Item::Playback(_)) => a.label("保存到资料", "Save to profile").into(),

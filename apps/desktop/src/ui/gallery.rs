@@ -14,6 +14,7 @@ mod collection;
 mod filmstrip;
 mod lists;
 mod local;
+mod marks;
 mod panel;
 mod previews;
 mod resize;
@@ -69,6 +70,7 @@ const CONTROLS: [Command; 12] = [
 
 struct Panel {
     controls: [FocusHandle; CONTROLS.len()],
+    mark_buttons: [FocusHandle; 3],
     slide_buttons: [FocusHandle; 4],
     list: FocusHandle,
     grip: FocusHandle,
@@ -81,6 +83,7 @@ impl Panel {
         self.list.is_focused(window)
             || self.grip.is_focused(window)
             || self.controls.iter().any(|h| h.is_focused(window))
+            || self.mark_buttons.iter().any(|h| h.is_focused(window))
             || self.slide_buttons.iter().any(|h| h.is_focused(window))
     }
 }
@@ -95,6 +98,7 @@ pub(super) struct Gallery {
     resume_button: Option<usize>,
     mount: Mount,
     rows: Rows,
+    marks: marks::State,
     slides: slideshow::Slideshow,
     source: Option<local::Source>,
     source_stamps: crate::library::PreviewStamps,
@@ -119,6 +123,7 @@ impl Gallery {
             resume_button: None,
             mount: Mount::default(),
             rows: Rows::default(),
+            marks: marks::State::default(),
             slides: slideshow::Slideshow::default(),
             source: None,
             source_stamps: Default::default(),
@@ -189,6 +194,7 @@ impl Gallery {
     ) {
         self.lists.view = None;
         self.collection = None;
+        self.marks = marks::State::default();
         self.slides.reset_span();
         self.previews.clear(window);
         if let Some(strip) = self.strip.as_mut() {
@@ -351,6 +357,7 @@ impl Desktop {
         }
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         let panel = Panel {
+            mark_buttons: std::array::from_fn(|_| tab(17)),
             controls: CONTROLS.map(|command| {
                 tab(match command {
                     Command::Density | Command::Side | Command::Close => 16,
@@ -490,7 +497,7 @@ impl Desktop {
             _ => {}
         }
         if matches!(command, Command::Lists | Command::Collection | Command::Add)
-            || matches!(command, Command::Filter(next) if next != self.gallery.rows.filter)
+            || matches!(command, Command::Filter(next) if next != self.gallery.rows.filter || self.gallery.marks.active())
         {
             self.stop_slideshow(window, cx);
         }
@@ -525,7 +532,8 @@ impl Desktop {
                 gallery.restore(y);
             }
             Command::Filter(filter) => {
-                if filter != gallery.rows.filter {
+                if filter != gallery.rows.filter || gallery.marks.active() {
+                    gallery.marks = marks::State::default();
                     gallery.slides.reset_span();
                     gallery.refresh_slideshow_buttons(window, cx);
                 }

@@ -26,7 +26,7 @@ mod worker;
 
 pub use geometry::{VideoAspect, VideoLayout};
 pub use landmarks::TimelineInfo;
-pub use preview::Thumbnail;
+pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail};
 pub use worker::color::SourceColor;
 pub use worker::still::thumbnail;
 pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
@@ -98,6 +98,7 @@ struct Shared {
     // channel, deferred work and all unconsumed receipts together.
     outstanding: AtomicUsize,
     output: VideoOutput,
+    resume: Option<SoftwareResume>,
     subtitle_input: worker::subtitles::SubtitleInput,
     latest: Mutex<Option<Delivery>>,
     stop: CancelToken,
@@ -110,6 +111,7 @@ impl Shared {
     fn new(output: VideoOutput) -> Self {
         Self {
             output,
+            resume: None,
             subtitle_input: Default::default(),
             outstanding: AtomicUsize::new(0),
             latest: Mutex::new(None),
@@ -209,7 +211,7 @@ impl Playback {
         output: VideoOutput,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_inner::<false>(id, path, levels, output, notify)
+        Self::start_inner::<false>(id, path, levels, output, None, notify)
     }
 
     /// Exercise real demux, decoding and time on builders without a device.
@@ -220,7 +222,7 @@ impl Playback {
         path: PathBuf,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_inner::<true>(id, path, 0.into(), VideoOutput::Software, notify)
+        Self::start_inner::<true>(id, path, 0.into(), VideoOutput::Software, None, notify)
     }
 
     fn start_inner<const TIMED_NULL: bool>(
@@ -228,12 +230,16 @@ impl Playback {
         path: PathBuf,
         levels: AudioLevels,
         output: VideoOutput,
+        resume: Option<SoftwareResume>,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
         if !path.is_absolute() || path.to_str().is_none() {
             return Err(Error::Open);
         }
-        let shared = Arc::new(Shared::new(output));
+        let shared = Arc::new(Shared {
+            resume,
+            ..Shared::new(output)
+        });
         let inner = Arc::clone(&shared);
         let (commands, incoming) = sync_channel(COMMAND_LIMIT);
         let thread = spawn_thread(ThreadRole::MpvEventPump, move || {

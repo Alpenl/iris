@@ -1,6 +1,8 @@
 //! The player has already routed modal input and modified shortcuts.
 pub(super) mod color;
 mod decode;
+mod recovery;
+pub(super) use recovery::Recovery;
 
 pub(super) use decode::{DecodeChoice, Decoding, actual};
 use iris_app::{Action, VideoAction};

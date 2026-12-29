@@ -16,6 +16,8 @@
 
 ## 离线构建和反例
 
+需要脱离主仓开发时，先在仓库根目录运行 `python3 -B tools/cli/sdk_reference.py --export-learning learning`，再把整个目录移到仓库外。按导出目录中的 [README](../../../../tools/cli/templates/learning.md) 构建 `highlights/`，不用执行下面的仓内步骤。
+
 在仓库根目录运行。使用已准备好的 Rust 1.100.0、`wasm32-unknown-unknown` 目标和离线依赖缓存。此工程有独立锁文件，引用仓库内的公开 SDK 0.0.10，清单要求 API 0.0.9、协议和 ABI 2。
 
 ```sh

@@ -80,5 +80,66 @@ fn real_preview_decodes_a_different_frame_without_moving_the_paused_player() {
         confirmed.paused
             && confirmed.position.abs_diff(paused.position) < Duration::from_millis(80)
     );
+
+    let original = dir.path().join("video.mkv");
+    assert!(
+        playback
+            .software_probe(&dir.path().join("other.mkv"), target)
+            .is_none()
+    );
+    let candidate = playback.software_probe(&original, target).unwrap();
+    let stale = playback.software_probe(&original, target).unwrap();
+    playback.shutdown().unwrap();
+    let checked = candidate.check(&CancelToken::new()).unwrap();
+    let next = session.begin().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let resumed = checked
+        .start(next, original.clone(), 50.into(), move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    let first = resumed.take().unwrap().unwrap();
+    assert_eq!(first.id, next);
+    assert!(first.state.paused && first.state.can_step_frames);
+    assert!(first.state.position.abs_diff(target) <= Duration::from_millis(100));
+    assert!(matches!(first.frame, Some(Frame::Bgra { .. })));
+    resumed.shutdown().unwrap();
+
+    fs::write(&original, b"not the selected revision").unwrap();
+    assert!(stale.check(&CancelToken::new()).is_none());
+}
+
+#[test]
+fn recovery_cannot_start_a_replaced_original_or_reuse_its_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.mkv");
+    fs::write(&path, crate::timeline::CLIP).unwrap();
+    let source = Grant::capture(&path).unwrap();
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let offer = || {
+        SoftwareResume(SoftwareProbe {
+            source: source.clone(),
+            load: id,
+            position: Duration::from_millis(3100),
+        })
+    };
+    assert!(offer().start(id, path.clone(), 50.into(), || {}).is_err());
+    let next = session.begin().unwrap();
+    assert!(
+        offer()
+            .start(next, dir.path().join("other.mkv"), 50.into(), || {})
+            .is_err()
+    );
+    fs::write(&path, b"changed").unwrap();
+    let (send, wake) = mpsc::sync_channel(1);
+    let playback = offer()
+        .start(next, path, 50.into(), move || {
+            let _ = send.try_send(());
+        })
+        .unwrap();
+    wake.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(matches!(playback.take(), Some(Err(Error::Open))));
     playback.shutdown().unwrap();
 }

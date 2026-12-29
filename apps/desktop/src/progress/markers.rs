@@ -1,7 +1,7 @@
 //! Marker revisions are independent of the playback checkpoint. A late
 //! writer cannot overwrite another window's additions or a different cut.
 mod export;
-pub(crate) use export::Format;
+pub(crate) use export::{Format, RenderError};
 
 use super::{Tracking, profile_error, valid};
 use crate::profile::ProfileClient;

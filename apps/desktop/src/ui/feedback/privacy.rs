@@ -22,6 +22,40 @@ pub(super) fn inspect(
     (Some(local.recording), diagnostics.preview_local(show))
 }
 
+/// Consume only the counts reviewed in this window. The caller remounts
+/// the current counts even on rejection, with a fresh set of actions.
+pub(super) fn clear_reviewed(
+    mode: Mode,
+    diagnostics: &mut Diagnostics,
+    reviewed: Option<LocalPreview>,
+    a: Appearance,
+) -> &'static str {
+    let Some(local) = local_status(mode, diagnostics) else {
+        return a.label(
+            "本窗口没有可清空的错误计数。",
+            "There are no error counts to clear in this window.",
+        );
+    };
+    if !reviewed.is_some_and(|ticket| diagnostics.current_local(&ticket)) {
+        return a.label(
+            "错误计数已变化，本次未清空。请重新核对当前计数。",
+            "The error counts changed. Nothing was cleared. Review the latest counts.",
+        );
+    }
+    diagnostics.clear_local();
+    if local.recording {
+        a.label(
+            "已清空本窗口的错误计数，仍会记录新错误。已复制或导出的内容不受影响。",
+            "Counts cleared. This window still counts new errors. Copies and exported files are unchanged.",
+        )
+    } else {
+        a.label(
+            "已清空本窗口的错误计数，记录仍暂停。已复制或导出的内容不受影响。",
+            "Counts cleared. Error counting is still paused. Copies and exported files are unchanged.",
+        )
+    }
+}
+
 pub(super) fn change_recording(
     mode: Mode,
     diagnostics: &mut Diagnostics,
@@ -91,7 +125,9 @@ pub(super) fn document(services: [Status; 2], a: Appearance) -> String {
              For example, version {} on {}, one file opened and one first frame in under a second.\n\
              Automatic error reports include only the category, code and count, such as {} {} 1.\n\n\
              Turning off a report clears its pending data. Turning it on again never resends old data.\n\
-             Local error counts and manual feedback are independent of both reports. Private windows keep no counts. Safe mode pauses automatic reporting.",
+             Local error counts and manual feedback are independent of both reports. Private windows keep no counts. Safe mode pauses automatic reporting.\n\n\
+             In Local diagnostics, pausing keeps existing counts. Choosing “Clear error counts” keeps your recording setting and leaves copies and exported files unchanged.\n\
+             Feedback only includes counts if you choose “Attach error summary”. You can choose “Remove error summary” in the editor without clearing the local counts.",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             example.category(),
@@ -106,13 +142,18 @@ pub(super) fn document(services: [Status; 2], a: Appearance) -> String {
          例如版本 {}，平台 {}，打开 1 次，首帧用时低于 1 秒的有 1 次。\n\
          自动错误摘要只含错误类别、代码和次数，例如 {} {} 1。\n\n\
          关闭其中一项会清除该项待发内容，重新开启不会补报。\n\
-         本机错误计数和手动反馈独立于两项上报。隐私窗口不记录，安全模式暂停自动上报。",
+         本机错误计数和手动反馈独立于两项上报。隐私窗口不记录，安全模式暂停自动上报。\n\n\
+         返回“本机诊断”可暂停记录，已有计数会保留。“清空错误计数”不会改变记录开关，也不会删除已复制或导出的内容。\n\
+         只有选择“附上以上错误摘要”才会将计数加入反馈。在编辑页选择“移除错误摘要”会保留本机计数。",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         example.category(),
         example.code()
     )
 }
+
+#[cfg(test)]
+mod clear_tests;
 
 #[cfg(test)]
 mod tests {
@@ -260,7 +301,8 @@ mod tests {
                 let before = [Channel::Usage, Channel::Errors].map(|ch| d.preview(ch, |_| {}));
                 let (_, ticket) = inspect(Mode::Normal, &d, |s| assert_eq!(s, "video surface 1\n"));
                 change_recording(Mode::Normal, &mut d, false, Appearance::default());
-                d.clear_local();
+                let (_, selected) = inspect(Mode::Normal, &d, |_| {});
+                clear_reviewed(Mode::Normal, &mut d, selected, Appearance::default());
                 assert!(!ticket.unwrap().live());
                 assert_eq!(services(Mode::Normal, &d), states);
                 let [statistics, faults] = before;

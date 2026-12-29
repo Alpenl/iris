@@ -605,7 +605,11 @@ impl Desktop {
             return None;
         }
         let title = item.path().map(startup::file_title).unwrap_or_default();
-        let status = if viewers {
+        let recovery = self.software_offer(row);
+        let status = if recovery.is_some() {
+            a.label("可恢复画面，恢复后暂停", "Restore video and stay paused")
+                .to_owned()
+        } else if viewers {
             a.label("未知格式", "Unknown format").to_owned()
         } else if retry {
             a.label("打开失败", "Open failed").to_owned()
@@ -683,6 +687,28 @@ impl Desktop {
             bar.when(items.len() > 1, |bar| {
                 bar.child(button(InputAction::Previous))
                     .child(button(InputAction::Next))
+            })
+            .when_some(recovery, |bar, (id, focus, label)| {
+                let recovery = command_button(
+                    "input-restore-video",
+                    label.clone(),
+                    focus,
+                    cx,
+                    move |view, window, cx| {
+                        if view.inputs.current(revision) && view.inputs.navigation.row == row {
+                            view.recover_video(id, row, window, cx);
+                        }
+                    },
+                )
+                .flex_none()
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgba(0))
+                .px(px(5.))
+                .hover(|s| s.bg(rgb(colors.hover)))
+                .focus_visible(|s| s.border_color(rgb(colors.accent)))
+                .child(label);
+                bar.child(recovery)
             })
             .when(can_select, |bar| bar.child(button(InputAction::Play))),
         )

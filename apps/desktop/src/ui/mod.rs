@@ -81,6 +81,7 @@ pub(crate) struct Desktop {
     seek_trial: Option<seek_probe::Trial>,
     pub(crate) retiring: Option<Shutdown>,
     pub(crate) video: platform::Video,
+    recovery: Option<video::Recovery>,
     decoding: video::Decoding,
     colors: video::color::Colors,
     photo: photo::Photo,
@@ -199,6 +200,7 @@ impl Desktop {
             seek_trial: None,
             retiring: None,
             video,
+            recovery: None,
             decoding: video::Decoding::default(),
             colors: video::color::Colors::default(),
             photo: photo::Photo::default(),
@@ -246,9 +248,12 @@ impl Desktop {
     }
 
     fn modal_open(&self) -> bool {
+        self.study.is_open() || self.non_study_modal_open()
+    }
+
+    fn non_study_modal_open(&self) -> bool {
         self.jump.is_some()
             || self.culling.is_open()
-            || self.study.is_open()
             || self.details.is_open()
             || self.marker_panel_open()
             || self.document.is_some()
@@ -265,6 +270,13 @@ impl Desktop {
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
+        if !self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.starting(&self.player))
+        {
+            self.recovery = None;
+        }
         let source = self.source_playback.take().map(sources::Playing::retire);
         self.release_contributions(cx);
         self.retire_study();
@@ -485,15 +497,19 @@ impl Desktop {
         let (notify, wake) = async_channel::bounded(1);
         let mut levels = request.levels();
         levels.muted |= self.reference_mode().preview();
-        match Playback::start_with_output(
-            id,
-            request.path().to_owned(),
-            levels,
-            self.video.output(),
-            move || {
-                let _ = notify.try_send(());
-            },
-        ) {
+        let notify = move || {
+            let _ = notify.try_send(());
+        };
+        let path = request.path().to_owned();
+        let opened = if let Some(recovery) = self.recovery.as_mut() {
+            recovery
+                .take(id)
+                .ok_or(Error::Open)
+                .and_then(|ticket| ticket.start(id, path, levels, notify))
+        } else {
+            Playback::start_with_output(id, path, levels, self.video.output(), notify)
+        };
+        match opened {
             Ok(media) => {
                 media.set_visible(window.is_visible());
                 self.media = Some(media);
@@ -526,6 +542,10 @@ impl Desktop {
             return;
         }
         self.finish_progress(cx);
+        let restoring = self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.starting(&self.player));
         if self.player.failed(id) {
             self.transport_retired(id, cx);
             self.diagnostics
@@ -538,7 +558,14 @@ impl Desktop {
             self.jump = None;
             self.video.clear(window);
             self.placement_media(window, cx);
-            self.message = Some("无法播放此文件，请检查文件是否完整或选择其他文件");
+            self.message = Some(if restoring {
+                self.appearance.label(
+                    "无法恢复中断位置，请重新选择原文件。",
+                    "Could not restore the interrupted video. Select the original file again.",
+                )
+            } else {
+                "无法播放此文件，请检查文件是否完整或选择其他文件"
+            });
             if !self.modal_open()
                 && !self.gallery.focused(window)
                 && !self.gallery.slideshow_focused(window)
@@ -591,6 +618,12 @@ impl Desktop {
             return;
         }
         if previous_phase == Phase::Opening {
+            if self.recovery.take().is_some() && self.message.is_none() {
+                self.message = Some(self.appearance.label(
+                    "已在中断处暂停，按空格继续播放。",
+                    "Paused at the interruption. Press Space to continue.",
+                ));
+            }
             self.diagnostics
                 .record_usage(iris_app::diagnostics::Metric::Open);
         }
@@ -609,11 +642,15 @@ impl Desktop {
         self.observe_video_controls(id, &update.receipts, window, cx);
         self.observe_subtitles(id, update.subtitles, window, cx);
         self.study_tick(&update.receipts, cx);
+        self.transcript_tick(&update.receipts, window, cx);
         if self.player.state().duration != previous_duration {
             if previous_duration.is_none() {
                 // The mounted clock and slider need fresh focus and AX identities.
                 self.timeline = controls::Timeline::new(window, cx);
             } else {
+                // A load can lose its approved clock and later regain the
+                // same duration. Retire invalid leases on the first change.
+                self.check_contributions(window, cx);
                 self.timeline.clear();
             }
         }
@@ -690,31 +727,30 @@ impl Desktop {
         cx.notify();
     }
 
-    fn surface_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.media.as_ref().map(Playback::id) else {
-            return;
-        };
-        if !self.player.is_current(id) {
-            return;
-        }
-        self.failed(id, window, cx);
-        // Never silently restart a file at a different position. The next
-        // explicit open in this window will use software output.
-        self.video.disable_surface(window);
-        self.message = Some("原生视频输出已中断，请重新打开文件以使用软件输出");
+    pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
+        let _ = self.perform_with_link(action, None, cx);
     }
 
-    pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
+    fn perform_with_link(
+        &mut self,
+        action: Action,
+        link: Option<study::TranscriptLink<'_>>,
+        cx: &mut Context<Self>,
+    ) -> Option<iris_app::Command> {
         let action = windows::configured_action(self.mode, action, self.player.state(), cx);
         let state = self.player.state();
         if self.player.phase() == Phase::Closed
             || (state.still_image && !(state.can_toggle_animation() && action == Action::Toggle))
             || (matches!(action, Action::VideoAdjust(_)) && !self.permits_color(action))
+            || link
+                .as_ref()
+                .is_some_and(|click| !click.permits(self, action, cx))
         {
-            return;
+            return None;
         }
         if self.modal_open() || self.choosing {
             match action {
+                Action::Seek(_) if link.is_some() => {}
                 // The queue consumes EOF once. Keep its automatic loop running
                 // while a dialog owns input. The play button sends Toggle.
                 Action::Replay if self.player.phase() == Phase::Ended => {}
@@ -726,7 +762,7 @@ impl Desktop {
                     if self.audio_output.is_open() => {}
                 Action::VolumeBoost(_) | Action::AudioDelayMs(_)
                     if self.audio_controls.is_open() => {}
-                _ => return,
+                _ => return None,
             }
         }
         if matches!(
@@ -789,6 +825,8 @@ impl Desktop {
             }
             self.message = (!accepted).then_some("操作暂不可用，请重试");
             cx.notify();
+            return sent.filter(|_| accepted);
         }
+        None
     }
 }

@@ -117,6 +117,69 @@ impl Playback {
     }
 }
 
+/// A probe can outlive shutdown of the failed renderer, but never changes
+/// the input or takes an audio device. Call check off the foreground thread.
+pub struct SoftwareProbe {
+    source: Grant,
+    load: LoadId,
+    position: Duration,
+}
+
+/// Produced only by a real, paused software decode at the selected position.
+pub struct SoftwareResume(SoftwareProbe);
+
+impl Playback {
+    pub fn software_probe(&self, path: &Path, position: Duration) -> Option<SoftwareProbe> {
+        let source = self.shared.preview_source.get()?;
+        if source.path != path || position.is_zero() || self.shared.stop.is_cancelled() {
+            return None;
+        }
+        Some(SoftwareProbe {
+            source: source.clone(),
+            load: self.id,
+            position,
+        })
+    }
+}
+
+impl SoftwareProbe {
+    pub fn check(self, cancel: &CancelToken) -> Option<SoftwareResume> {
+        let _slot = Slot::acquire().ok()?;
+        let frame = decode(&self.source, self.load, self.position, || {
+            !cancel.is_cancelled()
+        })?;
+        // A decoder which silently starts at the beginning cannot promise
+        // position recovery. Allow only a nearby video frame.
+        (frame.at.abs_diff(self.position) <= Duration::from_millis(250) && !cancel.is_cancelled())
+            .then_some(SoftwareResume(self))
+    }
+}
+
+impl SoftwareResume {
+    /// Reopen on a fresh media worker. File checks must run on the worker
+    /// again, since the user may have left the offer on screen indefinitely.
+    pub fn start(
+        self,
+        id: LoadId,
+        path: PathBuf,
+        levels: iris_core::AudioLevels,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Playback, Error> {
+        if self.0.load == id || self.0.source.path != path {
+            return Err(Error::Open);
+        }
+        Playback::start_inner::<false>(id, path, levels, VideoOutput::Software, Some(self), notify)
+    }
+
+    pub(super) fn position(&self) -> Duration {
+        self.0.position
+    }
+
+    pub(super) fn verify(&self) -> Result<(), Error> {
+        self.0.source.valid().then_some(()).ok_or(Error::Open)
+    }
+}
+
 fn open(at: Duration) -> iris_mpv::Result<Arc<Mpv>> {
     let mut client = super::local::local_client()?;
     for (name, value) in [

@@ -1,10 +1,12 @@
-"""Offline reference for the published seek samples and experimental viewer candidate."""
+"""Offline SDK reference and standalone author projects."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import re
 import runpy
+import stat
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +15,7 @@ API = Path("crates/iris-api")
 SDK = Path("crates/iris-plugin-sdk")
 EXAMPLE = Path("examples/plugins/notebook")
 VIEWER = SDK / "examples/viewer"
+LEARNING = Path("tests/fixtures/learning")
 CURRENT = "0.0.10"
 PLAYBACK = "0.0.9"
 LEGACY = "0.0.3"
@@ -430,6 +433,95 @@ def verify(root: Path, snapshot: Path) -> dict[str, bytes]:
     return expected
 
 
+def learning_files(root: Path, tools: dict) -> dict[str, bytes]:
+    """Only the two author projects, never a local build or a user's work tree."""
+    baseline = tomllib.loads(read(root, SDK / "tests/fixtures/rust/Cargo.lock").decode())
+    public = [p for p in baseline["package"] if p["name"] != "iris-v2-contract-guest"]
+    files = {"README.md": read(root, "tools/cli/templates/learning.md", size_limit=16384)}
+    for name, sources in (("notebook", ("src/lib.rs",)), ("highlights", ("src/lib.rs", "src/tests.rs"))):
+        project = LEARNING / name
+        crate = f"studio-{name}"
+        plugin = read(root, project / "plugin.json", size_limit=65536)
+        info = json.loads(plugin.decode(), object_pairs_hook=tools["_unique_object"],
+                          parse_constant=tools["_reject_json_constant"])
+        tools["validate_manifest"](info)
+        require((info["id"], info["version"], info["api_version"], info["entry"])
+                == (f"studio.{name}", "0.0.1", PLAYBACK, "plugin.wasm"),
+                project / "plugin.json", "id", "unexpected learning project identity or API")
+        # Moving the SDK must not turn it into a guest workspace member. Cargo
+        # would then include its dev dependencies and invalidate the guest lock.
+        path = project / "Cargo.toml"
+        data = read(root, path, size_limit=16384)
+        manifest = tomllib.loads(data.decode())
+        package = manifest["package"]
+        original = "../../../../crates/iris-plugin-sdk"
+        require(set(manifest) == {"package", "lib", "dependencies", "workspace", "profile"}
+                and set(package) == {"name", "version", "edition", "rust-version", "publish"}
+                and package["name"] == crate and package["version"] == info["version"]
+                and package["publish"] is False and manifest["workspace"] == {}
+                and manifest["lib"] == {"crate-type": ["cdylib"]}
+                and manifest["dependencies"] == {"iris-plugin-sdk": {"path": original, "version": f"={CURRENT}"}}
+                and data.count(original.encode()) == 1,
+                path, "dependencies", "expected a standalone project using only the pinned public SDK")
+        lock_path = project / "Cargo.lock"
+        lock = read(root, lock_path, size_limit=65536)
+        locked = tomllib.loads(lock.decode())
+        guest = {"name": crate, "version": info["version"], "dependencies": ["iris-plugin-sdk"]}
+        require(locked["version"] == baseline["version"]
+                and [p for p in locked["package"] if p["name"] == crate] == [guest]
+                and [p for p in locked["package"] if p["name"] != crate] == public,
+                lock_path, "package", "restore the project's original offline dependency lock")
+        files[f"{name}/Cargo.toml"] = data.replace(original.encode(), b"../vendor/iris-plugin-sdk")
+        files[f"{name}/Cargo.lock"] = lock
+        files[f"{name}/plugin.json"] = plugin
+        for source in sources:
+            files[f"{name}/{source}"] = read(root, project / source, size_limit=65536)
+    return files
+
+
+def export_learning(target: Path, artifacts: dict[str, bytes]):
+    """Prepare the complete public bundle before touching a new or empty directory."""
+    # For an explicit "." the staging directory must still be a sibling.
+    target = target.absolute()
+
+    def check_empty():
+        try:
+            metadata = target.lstat()
+        except FileNotFoundError:
+            return
+        require(stat.S_ISDIR(metadata.st_mode)
+                and not getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and not any(target.iterdir()), "destination", "path", "choose a new or empty unlinked directory")
+
+    check_empty()
+    tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
+    files = learning_files(ROOT, tools)
+    files.update({f"reference/{key}": data for key, data in artifacts.items()})
+    # Reuse the validator's virtual workspace, license files and independent
+    # registry pins. Do not export workflows, signing tools or a parent checkout.
+    with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+        tools["_scaffold_config_validator"](Path(scratch), ROOT / SDK)
+        bundle = Path(scratch) / ".github/validator"
+        for name, data in files.items():
+            path = bundle / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as file:
+                file.write(data)
+        check_empty()
+        if not target.exists():
+            bundle.rename(target)
+            return
+        # Preserve the caller's existing empty directory and never overwrite
+        # a competing writer's file. Create parents before their children.
+        for item in sorted(bundle.rglob("*")):
+            output = target / item.relative_to(bundle)
+            if item.is_dir():
+                output.mkdir()
+            else:
+                with output.open("xb") as file:
+                    file.write(item.read_bytes())
+
+
 def export(target: Path, artifacts: dict[str, bytes], *, consumer=False, viewer=False):
     """Always create a new destination. Never update the baseline in place."""
     target.mkdir()
@@ -478,11 +570,15 @@ def main() -> int:
     group.add_argument("--emit", type=Path, help="generate into a new directory for review")
     group.add_argument("--export-example", type=Path, help="create a new locked offline SDK test project")
     group.add_argument("--export-viewer", type=Path, help="create an editable offline Wasm viewer with SDK tests")
+    group.add_argument("--export-learning", type=Path, metavar="DIR",
+                       help="export both learning plugins and the SDK to a new or empty directory")
     args = parser.parse_args()
     try:
         artifacts = generate(ROOT) if args.emit else verify(ROOT, args.snapshot or ROOT / FIXTURES)
         target = args.emit or args.export_example or args.export_viewer
-        if target:
+        if args.export_learning:
+            export_learning(args.export_learning, artifacts)
+        elif target:
             export(target, artifacts, consumer=args.export_example is not None, viewer=args.export_viewer is not None)
     except Drift as error:
         print(json.dumps({"ok": False, "diagnostics": [error.issue]}))
@@ -491,9 +587,11 @@ def main() -> int:
         print(json.dumps({"ok": False, "diagnostics": [{"code": "IRIS-PLUGIN-003",
                           "field": "reference", "reason": type(error).__name__}]}))
         return 1
+    scope = "viewer_project" if args.export_viewer else "generated" if args.emit else "reference_drift"
     print(json.dumps({"ok": True, "files": len(artifacts), "api_versions": [LEGACY, PLAYBACK, CURRENT],
-                      "scope": "viewer_project" if args.export_viewer else "generated" if args.emit else "reference_drift",
-                      "consumer_created": bool(args.export_example or args.export_viewer), "runtime_tested": False}))
+                      "scope": "learning_projects" if args.export_learning else scope,
+                      "consumer_created": bool(args.export_example or args.export_viewer or args.export_learning),
+                      "runtime_tested": False}))
     return 0
 
 

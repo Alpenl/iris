@@ -133,7 +133,9 @@ impl Markers {
         format!("[{}]({link})", stamp(position_ms))
     }
 
-    pub fn ffmetadata(&self, chapters: &[(u64, &str)]) -> String {
+    /// None means a nonfinal title would continue into the record separator
+    /// on FFmpeg readback. Never truncate a label or silently omit a point.
+    pub fn ffmetadata(&self, chapters: &[(u64, &str)]) -> Option<String> {
         let mut points: Vec<_> = self
             .sorted
             .iter()
@@ -174,14 +176,18 @@ impl Markers {
                 }
                 out.push(ch);
             }
-            // The FFmpeg reader continues a line even after a doubled final
-            // backslash. At EOF, omit the optional newline in this case.
-            // Between records keep the blank line to protect the next header.
-            if i + 1 < points.len() || !out.ends_with('\\') {
+            // Check after filtering and chronological ordering, including
+            // equal-time chapters. FFmpeg consumes a line ending even after a
+            // doubled backslash. Only EOF can terminate that title intact.
+            if out.ends_with('\\') {
+                if i + 1 < points.len() {
+                    return None;
+                }
+            } else {
                 out.push('\n');
             }
         }
-        out
+        Some(out)
     }
 }
 

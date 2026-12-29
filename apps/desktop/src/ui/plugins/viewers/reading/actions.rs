@@ -29,6 +29,10 @@ impl Desktop {
         }
         let a = self.appearance;
         match control {
+            Find | FindNext | FindPrevious | CloseFind => {
+                picker.find_action(control, a, window, cx);
+                return;
+            }
             Start | Full | Previous | Next | Smaller | Larger => {
                 picker.reading.turn(control);
                 if matches!(control, Smaller | Larger) {

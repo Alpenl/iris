@@ -1,5 +1,6 @@
 //! Synthetic DAV requests through the production command queue and both
-//! real stages. No UI, credentials, persistent profile or external service.
+//! real stages. Profiles use temporary roots. No UI, credentials or external service.
+mod restart;
 use super::*;
 use crate::ui::sources::session::tests::{
     exchange_bytes, exchange_series, listener,
@@ -34,14 +35,32 @@ fn assert_outputs(paths: &[PathBuf; 2], expected: [Option<&[u8]>; 2]) {
 }
 
 fn pair(size: u64) -> (Running, async_channel::Receiver<[Op; 2]>) {
+    controller(size, [0; 2])
+}
+
+fn controller(size: u64, confirmed: [u64; 2]) -> (Running, async_channel::Receiver<[Op; 2]>) {
     let (commands, control) = async_channel::bounded(1);
-    (Running::new("second".into(), size, commands), control)
+    (
+        Running::new("second".into(), size, confirmed, commands),
+        control,
+    )
 }
 
 fn drive(
     file: Selection,
     paths: &[PathBuf; 2],
+    jobs: (Running, async_channel::Receiver<[Op; 2]>),
+    after: impl FnMut(usize, &mut Running),
+) -> Vec<[Progress; 2]> {
+    drive_checked(file, paths, jobs, Start::New, [None, None], after)
+}
+
+fn drive_checked(
+    file: Selection,
+    paths: &[PathBuf; 2],
     (mut jobs, commands): (Running, async_channel::Receiver<[Op; 2]>),
+    start: Start,
+    slots: [Option<Slot>; 2],
     mut after: impl FnMut(usize, &mut Running),
 ) -> Vec<[Progress; 2]> {
     let targets = paths
@@ -53,7 +72,7 @@ fn drive(
     block_on(async {
         let task = async move {
             if let Err(error) =
-                worker::run(file, targets, [None, None], owners, commands, &notify).await
+                worker::run(file, targets, start, slots, owners, commands, &notify).await
             {
                 notify.send(Err(error)).await.unwrap();
             }

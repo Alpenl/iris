@@ -9,8 +9,10 @@ mod panel;
 mod playback;
 #[cfg(test)]
 mod tests;
+mod transcript;
 #[cfg(test)]
 mod transcription;
+pub(super) use transcript::Link as TranscriptLink;
 mod work;
 
 use super::{
@@ -83,6 +85,7 @@ struct Panel {
     receipt: Option<Receipt>,
     key: Option<Review<Registration>>,
     discard: bool,
+    transcript: Option<transcript::Document>,
 }
 
 struct Approval {
@@ -247,6 +250,7 @@ impl Desktop {
             receipt: None,
             key: None,
             discard: false,
+            transcript: None,
         });
         if matches!(
             entry.mode,
@@ -503,10 +507,18 @@ impl Desktop {
                         } else {
                             "已保存到所选笔记。"
                         };
+                        if panel
+                            .catalog
+                            .as_ref()
+                            .is_some_and(|old| old.digest != catalog.digest)
+                        {
+                            panel.transcript = None;
+                        }
                         panel.catalog = Some(catalog);
                         status
                     }
                     Err(error) => {
+                        panel.transcript = None;
                         panel.catalog = None;
                         if outcome == Outcome::Completed && !reading {
                             "已保存，列表刷新失败，请重新读取。"

@@ -136,32 +136,64 @@ impl Slot {
     /// A claim retires the old receipt before the next GET. An abandoned
     /// probe leaves it untouched. Two windows cannot take the same revision.
     pub async fn replace(&mut self, receipt: Option<FileCheckpoint>) -> Result<(), DownloadError> {
-        if self.saved.is_some() == receipt.is_some() {
-            return Err(UNAVAILABLE);
+        let owner = self.token.clone();
+        Self::replace_checked([self], [receipt], [owner]).await
+    }
+
+    /// One existing receipt per destination, even for a joint decision.
+    /// The same writer must accept every reviewed revision or none of them.
+    pub async fn replace_checked<const N: usize>(
+        slots: [&mut Self; N],
+        receipts: [Option<FileCheckpoint>; N],
+        owners: [CancelToken; N],
+    ) -> Result<(), DownloadError> {
+        let first = slots.first().ok_or(UNAVAILABLE)?;
+        let profile = first.client.profile_id();
+        let session = first.client.session_id();
+        let mut records = Vec::with_capacity(N);
+        let mut saved = Vec::with_capacity(N);
+        for (slot, receipt) in slots.iter().zip(receipts) {
+            if slot.client.session_id() != session || slot.saved.is_some() == receipt.is_some() {
+                return Err(UNAVAILABLE);
+            }
+            let guard = slot.guard(profile)?;
+            let stored = Stored {
+                format: FORMAT,
+                profile,
+                receipt,
+            };
+            let value = serde_json::to_vec(&stored).map_err(|_| UNAVAILABLE)?;
+            records.push((slot.key.clone(), slot.revision, value, guard, slot.expires));
+            saved.push(stored.receipt);
         }
-        let stored = Stored {
-            format: FORMAT,
-            profile: self.client.profile_id(),
-            receipt,
-        };
-        let value = serde_json::to_vec(&stored).map_err(|_| UNAVAILABLE)?;
-        let key = self.key.clone();
-        let expected = self.revision;
-        let revision = self
+        let revision = first
             .run(move |db| {
-                db.commit(
-                    db.session_id(),
-                    &[Change {
+                let changes = records
+                    .iter()
+                    .map(|(key, expected, value, ..)| Change {
                         collection: Collection::Queue,
-                        key: &key,
-                        expected,
-                        value: &value,
-                    }],
-                )
+                        key,
+                        expected: *expected,
+                        value,
+                    })
+                    .collect::<Vec<_>>();
+                db.commit_checked(session, &changes, || {
+                    let now = Instant::now();
+                    if owners.iter().any(CancelToken::is_cancelled)
+                        || records
+                            .iter()
+                            .any(|(.., guard, expires)| guard.is_cancelled() || now >= *expires)
+                    {
+                        return Err(DbError::Stale);
+                    }
+                    Ok(())
+                })
             })
             .await?;
-        self.revision = Some(revision);
-        self.saved = stored.receipt;
+        for (slot, receipt) in slots.into_iter().zip(saved) {
+            slot.revision = Some(revision);
+            slot.saved = receipt;
+        }
         Ok(())
     }
 }

@@ -2,13 +2,17 @@
 //! open its private installation store. Neither route gives authority to run.
 use super::{
     Action, Desktop, Filters, Page,
-    catalog::{Item, Scan, discover},
+    catalog::{Item, Scan, ScanRequest, discover},
     profile,
 };
+use crate::profile::ProfileClient;
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::Phase;
 use iris_base::rt::CancelToken;
-use iris_plugin_host::ProfileMode;
+use iris_plugin_host::{ProfileMode, install::InstallError};
+
+#[cfg(test)]
+mod tests;
 
 pub(super) struct Loading {
     pub(super) cancel: CancelToken,
@@ -29,6 +33,42 @@ enum Loaded {
 
 const UNAVAILABLE: &str = "无法核验安装记录，相关插件已暂停。";
 const CANCELLED: &str = "已取消选择。";
+
+enum Opened {
+    Empty(Scan),
+    Check(ScanRequest),
+}
+
+async fn open_store(
+    client: &ProfileClient,
+    request: ScanRequest,
+    cancel: &CancelToken,
+) -> Result<Opened, &'static str> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED);
+    }
+    let guard = cancel.clone();
+    let pending = client
+        .submit(move |db| {
+            if guard.is_cancelled() {
+                return Err(InstallError::Stale);
+            }
+            let request = request.open(db.profile().root()?)?;
+            // An absent store has no records or revocations to inspect. Return
+            // its profile scope immediately. Even an empty existing directory
+            // must still go through the background worker.
+            Ok(match request.missing_scan() {
+                Some(empty) => Opened::Empty(empty),
+                None => Opened::Check(request),
+            })
+        })
+        .map_err(|_| UNAVAILABLE)?;
+    let opened = pending.recv().await.map_err(|_| UNAVAILABLE)?;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED);
+    }
+    opened.map_err(|_| UNAVAILABLE)
+}
 
 impl Desktop {
     pub(super) fn read_plugins(
@@ -102,19 +142,16 @@ impl Desktop {
                 };
                 Loaded::Directory(result)
             } else if let (Some(client), Some(request)) = (client, request) {
-                let opened = client.submit(move |db| request.open(db.profile().root()?));
-                let scan = match opened {
-                    Ok(pending) => match pending.recv().await {
-                        Ok(Ok(request)) if !cancel.is_cancelled() => {
-                            let guard = cancel.clone();
-                            cx.background_executor()
-                                .spawn(async move { request.read(&guard) })
-                                .await
-                                .map_err(|_| UNAVAILABLE)
-                        }
-                        _ => Err(UNAVAILABLE),
-                    },
-                    Err(_) => Err(UNAVAILABLE),
+                let scan = match open_store(&client, request, &cancel).await {
+                    Ok(Opened::Empty(scan)) => Ok(scan),
+                    Ok(Opened::Check(request)) => {
+                        let guard = cancel.clone();
+                        cx.background_executor()
+                            .spawn(async move { request.read(&guard) })
+                            .await
+                            .map_err(|_| UNAVAILABLE)
+                    }
+                    Err(problem) => Err(problem),
                 };
                 Loaded::Store(scan, notice)
             } else {

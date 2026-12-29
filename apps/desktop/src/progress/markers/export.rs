@@ -20,6 +20,12 @@ pub(crate) enum Format {
     Ffmetadata,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderError {
+    Unavailable,
+    TitleContinuation,
+}
+
 impl Format {
     pub(crate) fn file_name(self) -> &'static str {
         match self {
@@ -74,11 +80,14 @@ impl Row {
         player: &Player,
         selected: Option<&str>,
         chapters: &[Duration],
-    ) -> Option<String> {
+    ) -> Result<String, RenderError> {
         // Decode the exact record checked at commit. A caller cannot pair a
         // recent revision with an old marker list from the same cut.
-        let items = self.decode(self.target, player)?;
-        let mut export = Markers::new(self.target.media, &self.digest, self.duration)?;
+        let items = self
+            .decode(self.target, player)
+            .ok_or(RenderError::Unavailable)?;
+        let mut export = Markers::new(self.target.media, &self.digest, self.duration)
+            .ok_or(RenderError::Unavailable)?;
         for (index, item) in items.items().iter().enumerate() {
             if selected.is_some_and(|id| item.id != id) {
                 continue;
@@ -89,7 +98,7 @@ impl Row {
                 mark.label = format!("Marker {}", index + 1);
             }
             if !export.insert(mark) {
-                return None;
+                return Err(RenderError::Unavailable);
             }
         }
         let chapters: Vec<_> = chapters
@@ -98,12 +107,14 @@ impl Row {
             .filter_map(|time| Some((u64::try_from(time.as_millis()).ok()?, "")))
             .collect();
         if export.items().is_empty() && chapters.is_empty() {
-            return None;
+            return Err(RenderError::Unavailable);
         }
-        Some(match format {
-            Format::Markdown => export.markdown("Media Markers", &chapters),
-            Format::Ffmetadata => export.ffmetadata(&chapters),
-        })
+        match format {
+            Format::Markdown => Ok(export.markdown("Media Markers", &chapters)),
+            Format::Ffmetadata => export
+                .ffmetadata(&chapters)
+                .ok_or(RenderError::TitleContinuation),
+        }
     }
 }
 

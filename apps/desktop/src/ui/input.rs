@@ -29,6 +29,9 @@ pub(super) enum Purpose {
     PlaylistName {
         english: bool,
     },
+    ViewerSearch {
+        english: bool,
+    },
     NoteSearch {
         english: bool,
     },
@@ -315,6 +318,21 @@ impl Render for SingleLine {
                 },
                 "playlist-name-hint",
                 "playlist-name-text",
+            ),
+            Purpose::ViewerSearch { english } => (
+                "viewer-find-field",
+                if english {
+                    "Find in this page's text"
+                } else {
+                    "查找本页正文"
+                },
+                if english {
+                    "Exact text, up to 240 bytes · Enter next · Shift+Enter previous · Esc close"
+                } else {
+                    "精确查找，最多 240 字节 · 回车下一处 · Shift+回车上一处 · Esc 关闭"
+                },
+                "viewer-find-hint",
+                "viewer-find-text",
             ),
             Purpose::NoteSearch { english } => (
                 "notes-search-field",

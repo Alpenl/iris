@@ -1,11 +1,14 @@
 //! Local V2 author archives. Pin optional independent approvals to the bytes
 //! inspected in memory. There is no extraction, signing or delivery to a host.
 mod envelope;
+mod review;
+
+pub(super) use review::check;
 
 use crate::{
     Diagnostic, MANIFEST, PLUGIN_API_VERSION,
     author::Source,
-    input::{self, InputError, Template, WasmInput},
+    input::{self, InputError, PinnedFile, Template},
     package::{self, Display, Files},
     starter,
 };
@@ -92,7 +95,7 @@ struct Inventory {
 impl Inventory {
     /// The author chooses the build artifact. Never discover it from Cargo
     /// settings or overwrite a module already present in the source tree.
-    fn add_wasm(&mut self, module: &WasmInput) -> Result<(), Diagnostic> {
+    fn add_wasm(&mut self, module: &PinnedFile) -> Result<(), Diagnostic> {
         let entry = "plugin.wasm";
         if self.files.contains_key(entry) {
             return Err(reject("wasm", "the project already contains plugin.wasm"));
@@ -306,6 +309,8 @@ fn verify(
         "ok":true, "scope":"local_v2_archive", "api_version":PLUGIN_API_VERSION,
         "id":wire["id"], "version":wire["version"], "minimum_api":wire["api_version"],
         "wasm_check":wasm_check,
+        "contributions":review::contributions(&wire).into_keys().collect::<Vec<_>>(),
+        "preview_blocker":crate::screen::preview_permissions(&wire).err(),
         "permissions":wire.get("permissions").cloned().unwrap_or_else(||json!([])),
         "sha256":hash, "digest_matched":expected.is_some(), "size":data.len(), "entries":files.len(),
         "verification":"UNVERIFIED", "publishable":false, "signed":false,
@@ -368,7 +373,11 @@ fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Resu
     result
 }
 
-pub(super) fn pack(path: &Path, out: &Path, wasm: Option<&WasmInput>) -> Result<Value, Diagnostic> {
+pub(super) fn pack(
+    path: &Path,
+    out: &Path,
+    wasm: Option<&PinnedFile>,
+) -> Result<Value, Diagnostic> {
     let source = Source::resolve(path)?;
     if source.kind != Template::Config {
         return Err(reject(

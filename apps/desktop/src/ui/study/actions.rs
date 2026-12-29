@@ -30,7 +30,8 @@ impl Desktop {
         let Some(panel) = self.study.panel.as_ref() else {
             return;
         };
-        if !super::foreground(window)
+        if self.choosing
+            || !super::foreground(window)
             || !Rc::ptr_eq(controls, &panel.controls)
             || !controls.has(action)
         {
@@ -131,6 +132,10 @@ impl Desktop {
             }
             Confirm => {
                 self.confirm_study(entry, window, cx);
+                return;
+            }
+            Transcript(action) => {
+                self.transcript_action(entry, action, window, cx);
                 return;
             }
             Subtitle | Frame => {

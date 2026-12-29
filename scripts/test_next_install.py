@@ -11,6 +11,7 @@ import shlex
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -24,18 +25,41 @@ else:
 
 
 def header(target):
-    """Only enough bytes to exercise the native architecture check."""
+    """Inert headers for each target's native checks."""
     data = bytearray(512)
     if target.startswith("windows"):
-        data[:2] = b"MZ"
-        struct.pack_into("<I", data, 60, 128)
-        struct.pack_into("<4sHH12xHHH", data, 128, b"PE\0\0", 0x8664, 1, 240, 2, 0x20b)
+        return windows_image("libmpv-2.dll", "KERNEL32.dll")
     elif target.startswith("macos"):
         machine = 0x100000c if target.endswith("arm64") else 0x1000007
         struct.pack_into("<IIII", data, 0, 0xfeedfacf, machine, 0, 2)
     else:
         data[:7] = b"\x7fELF\x02\x01\x01"
         struct.pack_into("<HHI", data, 16, 3, 62, 1)
+    return bytes(data)
+
+
+def windows_image(*imports, dll=False, delay=False, raw_offset=512):
+    """Inert x64 headers and one import section. Never loaded as code."""
+    data = bytearray(raw_offset + 512)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 128)
+    struct.pack_into("<4sHH12xHHH", data, 128, b"PE\0\0", 0x8664, 1, 240, 2, 0x20b)
+    optional = 128 + 24
+    if dll:
+        struct.pack_into("<H", data, 128 + 22, 0x2002)
+    struct.pack_into("<I", data, optional + 108, 16)
+    struct.pack_into("<8sIIII", data, optional + 240, b".rdata", 512, 4096, 512, raw_offset)
+    if imports:
+        index, width = (13, 32) if delay else (1, 20)
+        struct.pack_into("<II", data, optional + 112 + 8 * index, 4096, width * (len(imports) + 1))
+        for i, name in enumerate(imports):
+            row = raw_offset + i * width
+            entry = 192 + i * 64
+            if delay:
+                struct.pack_into("<II", data, row, 1, 4096 + entry)
+            else:
+                struct.pack_into("<I", data, row + 12, 4096 + entry)
+            data[raw_offset + entry:raw_offset + entry + len(name)] = name.encode("ascii")
     return bytes(data)
 
 
@@ -51,13 +75,10 @@ class _Fixture(unittest.TestCase):
         identity = install.identity(target, form, channel, open_with=open_with)
         manifest = dict(schema=1, version="0.0.68", commit="a1" * 20, build=7,
                         identity=identity, files={})
-        for name, data in [(identity["executable"], header(target)),
-                           (identity["compliance"] + "/LICENSE", b"fixture notice")]:
-            path = self.payload / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            manifest["files"][name] = dict(size=len(data), sha256=sha256(data).hexdigest(),
-                                           executable=name == identity["executable"])
+        self.add(manifest, identity["executable"], header(target))
+        self.add(manifest, identity["compliance"] + "/LICENSE", b"fixture notice")
+        if target.startswith("windows"):
+            self.add(manifest, "libmpv-2.dll", windows_image("USER32.dll", dll=True))
         return manifest
 
     def stage(self, manifest):
@@ -68,8 +89,96 @@ class _Fixture(unittest.TestCase):
         self.assertEqual(result, install.verify(self.out, digest))
         return result, digest
 
+    def add(self, manifest, name, data):
+        path = self.payload / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        manifest["files"][name] = dict(size=len(data), sha256=sha256(data).hexdigest(),
+                                       executable=name == manifest["identity"]["executable"])
+
 
 class NextInstallTests(_Fixture):
+    def test_missing_colocated_media_runtime_cannot_fall_back_to_the_builder(self):
+        for form in ("windows-setup", "windows-zip"):
+            manifest = self.source(form=form)
+            self.add(manifest, "iris.exe", windows_image("KERNEL32.dll", "mpv-2.dll", raw_offset=65536))
+            self.add(manifest, "other/mpv-2.dll", windows_image(dll=True))
+            # Even an adjacent unlisted developer copy cannot help the installed program.
+            (self.payload / "mpv-2.dll").write_bytes(windows_image(dll=True))
+            with self.subTest(form=form), self.assertRaisesRegex(ValueError, "missing.*DLL"):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+
+    def test_another_working_directory_cannot_supply_a_missing_indirect_dll(self):
+        elsewhere = self.root / "other 工作 #"
+        elsewhere.mkdir()
+        (elsewhere / "codec.dll").write_bytes(windows_image(dll=True))
+        manifest = self.source(form="windows-zip")
+        self.add(manifest, "iris.exe", windows_image("LibMPV-2.DLL", "KERNEL32.DLL", raw_offset=65536))
+        self.add(manifest, "libmpv-2.dll", windows_image("Codec.DLL", delay=True, dll=True))
+
+        def command(action):
+            raw = install.encode(manifest)
+            self.build.write_bytes(raw)
+            args = [sys.executable, "-E", "-S", "-B", str(Path(install.__file__).resolve()), action,
+                    "--output", str(self.out), "--sha256", sha256(raw).hexdigest()]
+            if action == "stage":
+                args.extend(["--payload", str(self.payload), "--build-json", str(self.build)])
+            return subprocess.run(args, cwd=elsewhere, capture_output=True, timeout=20)
+
+        error = command("stage")
+        self.assertEqual(error.returncode, 2)
+        self.assertIn(b"missing colocated Windows DLL", error.stderr)
+        self.assertNotIn(self.root.name.encode(), error.stderr)
+        self.assertFalse(self.out.exists())
+        # Case-insensitive names, SDK cycles, delay imports and OS API sets.
+        codec = windows_image("LIBMPV-2.dll", "api-ms-win-core-file-l1-2-0.dll", dll=True)
+        self.add(manifest, "codec.dll", codec)
+        for action in ("stage", "verify"):
+            result = command(action)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["version"], manifest["version"])
+        with zipfile.ZipFile(next(self.out.glob("*.zip"))) as package:
+            self.assertEqual(package.read("Iris Next Dev/codec.dll"), codec)
+            binding = json.loads(package.read("Iris Next Dev/compliance/next-install.json"))
+            self.assertEqual(binding["version"], manifest["version"])
+            self.assertEqual(binding["build"], manifest["build"])
+        self.assertEqual((elsewhere / "codec.dll").read_bytes(), windows_image(dll=True))
+
+    def test_bad_images_and_out_of_range_imports_are_not_packaged(self):
+        delayed = bytearray(windows_image("libmpv-2.dll", delay=True))
+        struct.pack_into("<I", delayed, 512, 0)  # unsupported VA-based descriptor
+        unbacked = bytearray(windows_image("libmpv-2.dll"))
+        struct.pack_into("<I", unbacked, 512 + 12, 4096 + 512)  # one past section
+        unterminated = bytearray(windows_image("libmpv-2.dll"))
+        struct.pack_into("<I", unterminated, 128 + 24 + 112 + 8 + 4, 20)
+        for replacement in (windows_image(), windows_image("kernel32.dll"), delayed, unbacked,
+                            unterminated, windows_image("libmpv-2.dll", r"sub\codec.dll")):
+            manifest = self.source()
+            self.add(manifest, "iris.exe", replacement)
+            with self.subTest(case=sha256(replacement).hexdigest()), self.assertRaises(ValueError):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+        arm = bytearray(windows_image(dll=True))
+        struct.pack_into("<H", arm, 128 + 4, 0xaa64)
+        for dll in (windows_image(), arm, windows_image("missing.dll", dll=True)):
+            manifest = self.source()
+            self.add(manifest, "libmpv-2.dll", dll)
+            with self.subTest(dll=sha256(dll).hexdigest()), self.assertRaises(ValueError):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+
+    def test_packaging_cannot_claim_the_real_portable_profile_or_restart_marker(self):
+        for name in ("iris-next-portable", "IRIS-NEXT-PORTABLE/profile.id", "iris-next/profile.lock",
+                     "restart.fixture"):
+            manifest = self.source()
+            self.add(manifest, name, b"local data")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "unsafe or private"):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+            self.assertEqual((self.payload / name).read_bytes(), b"local data")
+            (self.payload / name).unlink()
+
     def test_unpacked_input_keeps_its_original_modification_time(self):
         self.build.write_bytes(b"pinned")
         archived = 946684800123456700
@@ -254,6 +363,7 @@ class NextInstallTests(_Fixture):
         self.assertIn("PrivilegesRequired=lowest\n", setup)
         self.assertIn("DefaultDirName={localappdata}\\Programs\\Iris Next Dev\n", setup)
         self.assertIn('Source: "payload\\Iris Next Dev\\iris.exe"', setup)
+        self.assertIn('Source: "payload\\Iris Next Dev\\libmpv-2.dll"; DestDir: "{app}"', setup)
         self.assertIn("DirExists(Destination)", setup)
         self.assertIn("FileExists(ExpandConstant('{group}\\Iris Next Dev.lnk'))", setup)
         self.assertIn("function InitializeUninstall(): Boolean;", setup)
@@ -289,7 +399,7 @@ class NextInstallTests(_Fixture):
         setup = path.read_text(encoding="utf-8-sig")
         self.assertIn("UsePreviousTasks=no", setup)
         self.assertEqual(setup.count("Flags: unchecked"), 2)
-        self.assertEqual(setup.count("if not InstalledFileMatches("), 3)
+        self.assertEqual(setup.count("if not InstalledFileMatches("), 4)
         for row in manifest["files"].values():
             self.assertIn(row["sha256"], setup)
         self.assertIn('"""{app}\\iris.exe"" -- ""%1"""', setup)
@@ -378,6 +488,7 @@ class NextInstallTests(_Fixture):
                 "Iris Next Preview/compliance/LICENSE",
                 "Iris Next Preview/compliance/next-install.json",
                 "Iris Next Preview/iris.exe",
+                "Iris Next Preview/libmpv-2.dll",
             ])
         self.assertFalse((self.out / "windows.iss").exists())
         self.out = self.root / "again"
@@ -558,7 +669,7 @@ class NextInstallTests(_Fixture):
         with patch.object(os, "link", side_effect=OSError(unsupported, "no hard links")):
             _, digest = self.stage(manifest)
             report = install.rehearse([(self.out, digest)], self.root / "z")
-        self.assertEqual(report["removed_files"], 3)
+        self.assertEqual(report["removed_files"], 4)
         install.verify(self.out, digest)
 
     @unittest.skipIf(os.name == "nt", "ordinary Windows accounts may lack symlink privilege")
@@ -789,7 +900,7 @@ class NextRehearsalTests(_Fixture):
         self.assertTrue(report["portable"])
         self.assertEqual(report["verified_copies"], 4)
         self.assertEqual(report["after_retirement"], 3)
-        self.assertEqual(report["removed_files"], 12)
+        self.assertEqual(report["removed_files"], 16)
         self.assertEqual([row["build"] for row in report["channels"]["dev"]], [7, 8])
         for channel, releases in report["channels"].items():
             for release in releases:
@@ -1222,7 +1333,9 @@ class NextRehearsalTests(_Fixture):
         unlink = Path.unlink
 
         def deny_removal(path, *args, **kwargs):
-            if path.is_relative_to(scratch / "EXTRACT"):
+            # The adjacent private staging directory also unlinks each
+            # published file on POSIX. Deny removal only after handoff.
+            if path.is_relative_to(scratch / "EXTRACT/Iris Next Dev"):
                 raise PermissionError("locked")
             return unlink(path, *args, **kwargs)
 
@@ -1230,11 +1343,13 @@ class NextRehearsalTests(_Fixture):
             install.rehearse([candidate], scratch)
         self.assertFalse((scratch / "rehearsal.json").exists())
         self.assertTrue((scratch / "EXTRACT/Iris Next Dev/iris.exe").is_file())
+        self.assertTrue((scratch / "EXTRACT/Iris Next Dev/libmpv-2.dll").is_file())
+        self.assertTrue((scratch / "EXTRACT/Iris Next Dev/compliance/next-install.json").is_file())
         install.verify(*candidate)
         with self.assertRaises(ValueError):
             install.rehearse([candidate], scratch)
         result = install.rehearse([candidate], self.root / "retry")
-        self.assertEqual(result["removed_files"], 3)
+        self.assertEqual(result["removed_files"], 4)
 
     def test_handoff_refuses_a_preexisting_install_destination(self):
         originals = [self.candidate("dev"), self.candidate("stable")]

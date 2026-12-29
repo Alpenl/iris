@@ -1,6 +1,6 @@
 use super::{
     Action, Citation, Context, Desktop, Edit, FocusHandle, Notes, Page, Request, Window,
-    foreground, lines,
+    foreground, frames, lines,
 };
 use gpui::{KeyDownEvent, px};
 
@@ -92,6 +92,12 @@ impl Desktop {
             Back | Discard | Keep => {
                 d.discard = action == Back && d.dirty(cx);
                 if !d.discard && action != Keep {
+                    if d.page == Page::Frame {
+                        d.leave_frame();
+                        d.document = cx.focus_handle();
+                        d.show("", window, cx);
+                        return;
+                    }
                     if d.page == Page::Issues {
                         d.issues.clear();
                         d.document = cx.focus_handle();
@@ -139,6 +145,60 @@ impl Desktop {
             Append => {
                 let Some(to) = selected else { return };
                 d.editing(Page::Edit(Edit::Append(to)), "", window, cx);
+                return;
+            }
+            Frames | PreviousFrame | NextFrame => {
+                let Some(doc) = d.history.document.as_ref() else {
+                    return;
+                };
+                let location = if action == Frames {
+                    let line = if let Page::Lines(line) = d.page {
+                        Some(line)
+                    } else {
+                        None
+                    };
+                    frames::Location::first(doc, d.frame_at, line)
+                } else {
+                    d.frame_at
+                        .and_then(|at| at.adjacent(doc, action == NextFrame))
+                };
+                let Some(at) = location else { return };
+                if action == Frames {
+                    d.frame_from = match d.page {
+                        Page::Issues => frames::Origin::Issues(at),
+                        Page::Lines(line) => frames::Origin::Line(line),
+                        _ => frames::Origin::Browse,
+                    };
+                }
+                d.frame_at = Some(at);
+                d.frame = None;
+                d.page = Page::Frame;
+                d.scroll = gpui::ScrollHandle::new();
+                Some(Request::Frame(at))
+            }
+            FrameLine => {
+                let Some(reference) = d
+                    .history
+                    .document
+                    .as_ref()
+                    .and_then(|doc| d.frame_at?.current(doc))
+                else {
+                    return;
+                };
+                d.page = Page::Lines(reference.line);
+                d.issues.clear();
+                d.scroll = gpui::ScrollHandle::new();
+                d.document = cx.focus_handle();
+                d.show("", window, cx);
+                return;
+            }
+            Zoom(scale) => {
+                let Some(frames::Preview::Image(picture)) = &mut d.frame else {
+                    return;
+                };
+                picture.scale = scale;
+                d.scroll = gpui::ScrollHandle::new();
+                d.show("", window, cx);
                 return;
             }
             Links | PreviousLink | NextLink => {
@@ -318,8 +378,32 @@ impl Desktop {
                     } else {
                         Action::PreviousLink
                     }),
+                    Page::Frame if matches!(&d.frame, Some(frames::Preview::Image(p)) if p.scale != frames::Scale::Fit) =>
+                    {
+                        let mut offset = d.scroll.offset();
+                        offset.x += if next { -px(48.) } else { px(48.) };
+                        d.scroll.set_offset(offset);
+                        cx.notify();
+                        None
+                    }
+                    Page::Frame => Some(if next {
+                        Action::NextFrame
+                    } else {
+                        Action::PreviousFrame
+                    }),
                     _ => return,
                 }
+            }
+            "enter"
+                if !event.is_held
+                    && d.page == Page::Frame
+                    && d.preview()
+                    && d.document.is_focused(window) =>
+            {
+                Some(match &d.frame {
+                    Some(frames::Preview::Image(p)) => Action::Zoom(p.scale.next()),
+                    _ => Action::FrameLine,
+                })
             }
             "enter"
                 if !event.is_held

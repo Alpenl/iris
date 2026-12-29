@@ -1,6 +1,7 @@
 //! A picker is not a grant to copy a different row. While the picker or
 //! profile queue is active only dismissal remains available.
 use super::{Button, Context, Desktop, Format, Window};
+use crate::progress::markers::RenderError;
 use gpui::ClipboardItem;
 use iris_base::{fs_util::new_file::PendingFile, rt::CancelToken};
 use iris_data::db::DbError;
@@ -47,11 +48,21 @@ impl Desktop {
                 let Some(id) = selected else { return };
                 Some(id)
             };
-            let Some(text) = row.render(format, &self.player, scope, &panel.chapters) else {
-                self.markers_changed(window, cx);
-                return;
-            };
-            Delivery::Copy(text)
+            match row.render(format, &self.player, scope, &panel.chapters) {
+                Ok(text) => Delivery::Copy(text),
+                Err(RenderError::Unavailable) => {
+                    self.markers_changed(window, cx);
+                    return;
+                }
+                Err(RenderError::TitleContinuation) => {
+                    let message = self.appearance.label(
+                        "部分标题以反斜线结尾，FFmpeg 可能多读一个换行。未复制或保存。请将范围切到“选中标记”逐枚原样导出，或用 Markdown 导出全部。",
+                        "FFmpeg may add a line break after a trailing backslash. Nothing copied or saved. Set Scope to Selected for exact titles one at a time, or choose Markdown for all.",
+                    );
+                    self.marker_status(message, window, cx);
+                    return;
+                }
+            }
         };
 
         let Some(panel) = self.timeline.notes.panel.as_mut() else {

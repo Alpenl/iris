@@ -8,7 +8,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
     ScrollEvent, TouchPhase, Window, div, point, prelude::*, px, rgb, rgba,
 };
-use iris_app::LoadId;
+use iris_app::{LoadId, shortcuts::Command};
 use iris_media::Frame;
 
 mod geometry;
@@ -193,23 +193,22 @@ impl Desktop {
                 }
             };
         let [w, h] = frame.source;
-        let (label, help) = if let Some((sensor_w, sensor_h)) = self.details.embedded_sensor {
-            (
-                format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素"),
-                "按住 Z 临时切换预览像素与全图。放大后用上下键平移，按住 Shift 横移。",
-            )
+        let label = if let Some((sensor_w, sensor_h)) = self.details.embedded_sensor {
+            format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素")
         } else {
-            (
-                format!("图片，{w} × {h} 像素"),
-                "按住 Z 临时切换原图与全图。放大后用上下键平移，按住 Shift 横移。",
-            )
+            format!("图片，{w} × {h} 像素")
         };
+        let help = super::shortcuts::photo_help(
+            &self.keymap,
+            self.details.embedded_sensor.is_some(),
+            self.appearance,
+        );
         let mut area = div()
             .id(&frame.identity)
             .accessibility_id("photo-image")
             .role(Role::Image)
             .aria_label(label)
-            .aria_description(help)
+            .when_some(help, |v, text| v.aria_description(text))
             .absolute()
             .inset_0()
             .overflow_hidden()
@@ -332,14 +331,45 @@ impl Desktop {
         let id = frame.id;
         let view = self.photo.view;
         let buttons = [
-            ("photo-out", "−", "缩小", "-", Zoom(-0.25, None)),
-            ("photo-in", "+", "放大", "=", Zoom(0.25, None)),
-            ("photo-fit", "适窗", "适应窗口", "0", Fit),
-            ("photo-actual", "1:1", "切换实际大小", "Alt+I", Actual(None)),
-            ("photo-width", "适宽", "适应宽度，从顶部阅读", "", Width),
-            ("photo-keep", "保持视图", "翻页保持缩放和位置", "K", Keep),
+            (
+                "photo-out",
+                "−",
+                "缩小",
+                Some(Command::ZoomOut),
+                Zoom(-0.25, None),
+            ),
+            (
+                "photo-in",
+                "+",
+                "放大",
+                Some(Command::ZoomIn),
+                Zoom(0.25, None),
+            ),
+            (
+                "photo-fit",
+                "适窗",
+                "适应窗口",
+                Some(Command::FitImage),
+                Fit,
+            ),
+            (
+                "photo-actual",
+                "1:1",
+                "切换实际大小",
+                Some(Command::ToggleImageSize),
+                Actual(None),
+            ),
+            ("photo-width", "适宽", "适应宽度，从顶部阅读", None, Width),
+            (
+                "photo-keep",
+                "保持视图",
+                "翻页保持缩放和位置",
+                Some(Command::PhotoKeepView),
+                Keep,
+            ),
         ];
-        for ((name, caption, label, key, change), focus) in buttons.into_iter().zip(&frame.buttons)
+        for ((name, caption, label, command, change), focus) in
+            buttons.into_iter().zip(&frame.buttons)
         {
             let selected = match change {
                 Fit => Some(view.fits()),
@@ -352,7 +382,9 @@ impl Desktop {
             let button = command_button(name, label, focus, cx, move |view, window, cx| {
                 view.change_photo(id, change, window, cx);
             })
-            .when(!key.is_empty(), |v| v.aria_keyshortcuts(key))
+            .when_some(command.filter(|_| enabled), |v, command| {
+                self.with_shortcut_hint(v, command)
+            })
             .when_some(selected, |v, selected| {
                 v.aria_toggled(selected.into())
                     .when(selected, |v| v.text_color(rgb(ACCENT)).bg(rgb(HOVER)))

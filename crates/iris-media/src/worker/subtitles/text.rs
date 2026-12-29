@@ -17,6 +17,7 @@ pub struct SubtitleTrack {
     pub(super) bytes: usize,
     pub(super) starts: Vec<i64>,
     pub(super) plain: Option<Arc<str>>,
+    complete_subrip: bool,
     changes: Vec<(i64, Option<usize>)>,
     cues: Vec<Cue>,
 }
@@ -41,6 +42,7 @@ impl SubtitleTrack {
         if has_disallowed_multiline_char(text) || text.lines().any(|line| line.len() > MAX_LINE) {
             return None;
         }
+        let mut complete_subrip = false;
         let cues = match extension.to_ascii_lowercase().as_str() {
             "txt" => {
                 let words = text.trim();
@@ -68,12 +70,17 @@ impl SubtitleTrack {
                     bytes: source.len(),
                     plain: Some(words.replace("\r\n", "\n").into()),
                     starts: Vec::new(),
+                    complete_subrip,
                     cues: Vec::new(),
                     changes: Vec::new(),
                 });
             }
-            "srt" => timed_blocks(text, false)?,
-            "vtt" => timed_blocks(text, true)?,
+            "srt" | "vtt" => {
+                let subrip = extension.eq_ignore_ascii_case("srt");
+                let (cues, complete) = timed_blocks(text, !subrip)?;
+                complete_subrip = subrip && complete;
+                cues
+            }
             "ass" | "ssa" => ass::dialogues(text)?,
             "lrc" => lrc::lyrics(text)?,
             _ => return None,
@@ -116,6 +123,7 @@ impl SubtitleTrack {
                 .max(cues.iter().map(|cue| cue.text.len()).sum()),
             starts,
             plain: None,
+            complete_subrip,
             changes,
             cues,
         })
@@ -123,6 +131,23 @@ impl SubtitleTrack {
 
     pub(super) fn cue_count(&self) -> usize {
         self.cues.len()
+    }
+
+    /// Only an unabridged SubRip track may supply text for a study excerpt.
+    pub fn subrip_cues(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = (std::ops::Range<i64>, Arc<str>)>> {
+        self.complete_subrip.then(|| {
+            self.cues
+                .iter()
+                .map(|cue| (cue.start..cue.end, Arc::clone(&cue.text)))
+        })
+    }
+
+    /// Index into subrip_cues at the original millisecond offset. Reuse the
+    /// player's overlap and gap decisions even when seeking backwards.
+    pub fn visible_subrip_cue(&self, millis: i64) -> Option<usize> {
+        self.complete_subrip.then_some(self.visible(millis)?.1)
     }
 
     fn state(&self, millis: i64) -> Option<(i64, Option<usize>)> {
@@ -226,7 +251,8 @@ fn timestamp(raw: &str, kind: Clock) -> Option<i64> {
     Some(((hours * 60 + mins) * 60 + secs) * 1000 + millis)
 }
 
-fn timed_blocks(text: &str, vtt: bool) -> Option<Vec<Cue>> {
+fn timed_blocks(text: &str, vtt: bool) -> Option<(Vec<Cue>, bool)> {
+    let mut complete = true;
     let mut lines = text.trim().lines().map(str::trim);
     let mut cues = Vec::new();
     let clock = if vtt {
@@ -257,6 +283,8 @@ fn timed_blocks(text: &str, vtt: bool) -> Option<Vec<Cue>> {
         let mut body = String::new();
         for line in lines.by_ref().take_while(|line| !line.is_empty()) {
             if body.len() >= MAX_DISPLAY {
+                // Keep the bounded playback preview, but never quote it.
+                complete = false;
                 continue;
             }
             if !body.is_empty() {
@@ -278,7 +306,8 @@ fn timed_blocks(text: &str, vtt: bool) -> Option<Vec<Cue>> {
                 }
             }
         }
+        complete &= body.trim().len() <= MAX_DISPLAY;
         push(&mut cues, start, end, &body)?;
     }
-    Some(cues)
+    Some((cues, complete))
 }

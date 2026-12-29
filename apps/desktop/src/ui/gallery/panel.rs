@@ -2,7 +2,7 @@ use super::*;
 use gpui::{Toggled, relative};
 use std::ops::Range;
 
-fn chrome(button: Stateful<Div>) -> Stateful<Div> {
+pub(super) fn chrome(button: Stateful<Div>) -> Stateful<Div> {
     button
         .flex_none()
         .h(px(26.))
@@ -353,6 +353,8 @@ impl Desktop {
             let owner = self.gallery.mount.clone();
             let message = if stale {
                 a.label("目录已变化，请重新载入", "Reload the changed directory")
+            } else if self.gallery.marks.active() {
+                self.gallery.marks.empty_label(a)
             } else {
                 a.label("没有符合条件的项目", "No matching items")
             };
@@ -510,6 +512,13 @@ impl Desktop {
                     .justify_between()
                     .children((3..7).map(|index| self.gallery_control(panel, index, cx))),
             )
+            .when(self.mark_filters_available(), |el| {
+                el.child(
+                    line()
+                        .justify_between()
+                        .children(self.mark_controls(panel, cx)),
+                )
+            })
             .when(gallery.rows.moved, |el| {
                 let note = if gallery.rows.len() == 0 {
                     a.label("原项目已移除", "The item was removed")

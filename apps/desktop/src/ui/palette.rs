@@ -198,7 +198,7 @@ impl Desktop {
             normal: self.mode == crate::startup::Mode::Normal,
             reference: self.reference.map(|_| self.reference_mode()),
             profile: self.profile.is_some(),
-            legacy_preview: self.can_preview_legacy(cx),
+            profile_maintenance: self.can_maintain_profile(cx),
             #[cfg(feature = "devtools")]
             trial: self.is_dev_profile(cx),
             local_recording: super::account::local_status(self.mode, &self.diagnostics)

@@ -17,6 +17,47 @@ fn directory() -> Rows {
 }
 
 #[test]
+fn photo_marks_project_existing_occurrences_without_changing_playback_or_losing_a_hidden_selection()
+{
+    let mut rows = directory();
+    assert!(rows.select(14));
+    let chosen = rows.selected().unwrap();
+    let neighbor = rows.at(16).unwrap();
+    let video = rows.at(15).unwrap();
+    let other = rows.at(32).unwrap();
+    let matching = HashSet::from([other.id, video.id, chosen.id, neighbor.id]);
+    rows.filter_marked(&matching, 14. * 56.);
+    assert_eq!(rows.selected(), Some(chosen));
+    assert_eq!(rows.photo_count, 3);
+    assert_eq!(rows.at(1), Some(neighbor));
+    assert_eq!(rows.at(2), Some(other));
+    assert_eq!(rows.target(), Some(0));
+    let mut show = vec![32, 6, 14, 15, 16, 24];
+    rows.retain_visible_photos(&mut show);
+    assert_eq!(show, [32, 14, 16]);
+
+    // Reject, undo, redo. A projection change must not turn the closest
+    // remaining row into the user's explicit choice.
+    rows.filter_marked(&HashSet::from([neighbor.id]), 0.);
+    assert_eq!(rows.selected(), Some(neighbor));
+    rows.filter_marked(&HashSet::new(), 0.);
+    assert_eq!(rows.len(), 0);
+    assert!(!rows.has_photos);
+    assert!(rows.selected().is_none());
+    assert_eq!(rows.navigate("down", 200.), None);
+    assert!(!Pick::Enter.accepts(&Mount::default(), &rows, 0, chosen));
+    assert_eq!(rows.strip_range(800.), 0..0);
+    rows.filter_marked(&matching, 0.);
+    assert_eq!(rows.selected(), Some(chosen));
+    rows.filter_marked(&HashSet::from([neighbor.id]), 0.);
+    assert!(rows.select(0));
+    rows.filter_to(Filter::All, 0.);
+    assert_eq!(rows.len(), 398);
+    assert_eq!(rows.selected(), Some(neighbor));
+    assert_eq!(rows.target(), Some(0));
+}
+
+#[test]
 fn offscreen_nodes_cannot_select_or_open_but_an_immediate_end_enter_is_valid() {
     let mount = Mount::default();
     let mut rows = directory();

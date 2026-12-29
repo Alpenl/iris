@@ -29,6 +29,16 @@ fn contract(field: &str, reason: &'static str) -> Diagnostic {
     )
 }
 
+pub(super) fn preview_entry() -> Diagnostic {
+    Diagnostic::new(
+        MANIFEST,
+        "entry",
+        "IRIS-PLUGIN-001",
+        "preview accepts declarative packages only",
+        "Use check to inspect the declared Wasm entry without executing it.",
+    )
+}
+
 fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
     if is_reserved_official_id(&manifest.id) || !is_valid_id(&manifest.id) {
         return Err(contract("id", "invalid or reserved author identifier"));
@@ -440,10 +450,7 @@ fn inspect_source(
         })?;
     validate(&manifest)?;
     if display.is_some() && manifest.entry.is_some() {
-        return Err(contract(
-            "entry",
-            "preview accepts declarative packages only",
-        ));
+        return Err(preview_entry());
     }
     let mut project = Project {
         root,

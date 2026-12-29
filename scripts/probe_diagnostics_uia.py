@@ -331,9 +331,19 @@ def expected(stage):
     return [*rows, "nodes removed"]
 
 
-def validate(pid, stage, output):
-    if output.splitlines() != [f"{pid} {row}" for row in expected(stage)]:
+def validate(pid, stage, output, *, exit_code=0, temporary_profile_left=False):
+    matches = output.splitlines() == [f"{pid} {row}" for row in expected(stage)]
+    if exit_code:
+        # UIA nodes can disappear even when the process crashes during teardown.
+        # Report only the Windows process status and two closed observations.
+        raise RuntimeError(
+            f"Iris did not close normally exit=0x{exit_code & 0xffffffff:08X} "
+            f"observations_match={matches} temporary_profile_left={temporary_profile_left}"
+        )
+    if not matches:
         raise RuntimeError("unexpected diagnostics UIA observations")
+    if temporary_profile_left:
+        raise RuntimeError("unreleased temporary profile")
 
 
 def window(binary, root, env, fixture, stage):
@@ -348,11 +358,9 @@ def window(binary, root, env, fixture, stage):
     try:
         probe = dict(env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_M2="1", **packets())
         output = profile._command(command, root, probe, 90)
-        if player.wait(timeout=3):
-            raise RuntimeError("Iris did not close normally")
-        validate(player.pid, stage, output)
-        if any(root.glob("iris-next-dev-*")):
-            raise RuntimeError("unreleased temporary profile")
+        exit_code = player.wait(timeout=3)
+        validate(player.pid, stage, output, exit_code=exit_code,
+                 temporary_profile_left=any(root.glob("iris-next-dev-*")))
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{stage} diagnostics player timed out") from None
     except RuntimeError as error:

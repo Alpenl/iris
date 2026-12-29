@@ -1,6 +1,7 @@
 use super::{
     COMPARE, Content, Context, Desktop, KeyDownEvent, Panel, PhotoRatingFilter, Rc, Status, Window,
-    command_button, viewport::Direction,
+    command_button,
+    viewport::{Direction, Frame, Side},
 };
 use crate::{startup::file_title, ui::kit::Appearance};
 use gpui::{
@@ -11,11 +12,13 @@ use iris_plugin_host::culling::{ColorLabel, PhotoColorFilter};
 
 const PAGE: usize = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Close,
     Step(bool),
     Zoom(bool),
+    Link,
+    SwitchPane,
     Pan(Direction),
     Fit,
     Rate(u8),
@@ -34,6 +37,18 @@ pub(super) enum Action {
 }
 
 impl Action {
+    fn resume_focus(self, side: Option<Side>, zoom: f32) -> Option<Self> {
+        use Action::*;
+        match self {
+            Fit => Some(Zoom(true)),
+            Pan(_) if zoom == 1. => Some(Zoom(true)),
+            SwitchPane if side.is_none() => Some(Link),
+            Filter | Color | Rejects | Page(_) | Zoom(_) | Link | SwitchPane | Step(_) | Pan(_)
+            | Reload => Some(self),
+            _ => None,
+        }
+    }
+
     fn id(self) -> String {
         let name = match self {
             Self::Close => "close",
@@ -41,6 +56,8 @@ impl Action {
             Self::Step(true) => "next",
             Self::Zoom(false) => "zoom-out",
             Self::Zoom(true) => "zoom-in",
+            Self::Link => "link-zoom",
+            Self::SwitchPane => "switch-pane",
             Self::Pan(Direction::Left) => "pan-left",
             Self::Pan(Direction::Right) => "pan-right",
             Self::Pan(Direction::Up) => "pan-up",
@@ -135,11 +152,24 @@ impl Panel {
             Action::Step(true) => a.label("下一张", "Next"),
             Action::Zoom(false) => a.label("缩小", "Zoom out"),
             Action::Zoom(true) => a.label("放大", "Zoom in"),
+            Action::Link => match self.views.active() {
+                None => a.label("分开缩放", "Unlink zoom"),
+                Some(Side::Left) => a.label("按左图联动", "Link to left"),
+                Some(Side::Right) => a.label("按右图联动", "Link to right"),
+            },
+            Action::SwitchPane => match self.views.active() {
+                Some(Side::Left) => a.label("调整右图", "Adjust right"),
+                _ => a.label("调整左图", "Adjust left"),
+            },
             Action::Pan(Direction::Left) => a.label("向左查看", "Look left"),
             Action::Pan(Direction::Right) => a.label("向右查看", "Look right"),
             Action::Pan(Direction::Up) => a.label("向上查看", "Look up"),
             Action::Pan(Direction::Down) => a.label("向下查看", "Look down"),
-            Action::Fit => a.label("适应窗口", "Fit both"),
+            Action::Fit => match self.views.active() {
+                None => a.label("适应窗口", "Fit both"),
+                Some(Side::Left) => a.label("左图适窗", "Fit left"),
+                Some(Side::Right) => a.label("右图适窗", "Fit right"),
+            },
             Action::Replay(redo) => {
                 let verb = if redo {
                     a.label("重做评分", "Redo rating")
@@ -199,10 +229,10 @@ impl Panel {
     }
 
     fn images(&self, a: Appearance) -> Div {
-        let zoom = self.album.zoom();
-        let pan = self.pan;
+        let [pinned, candidate] = self.views.frames(&self.album);
         let pane = |id: &'static str,
                     label: String,
+                    Frame { pan, zoom }: Frame,
                     image: Option<std::sync::Arc<gpui::RenderImage>>| {
             let body = div()
                 .id(id)
@@ -275,8 +305,18 @@ impl Panel {
             .flex_1()
             .min_h(px(100.))
             .gap(px(6.))
-            .child(pane("photo-compare-left", left, Some(self.left.clone())))
-            .child(pane("photo-compare-right", right, self.image.clone()))
+            .child(pane(
+                "photo-compare-left",
+                left,
+                pinned,
+                Some(self.left.clone()),
+            ))
+            .child(pane(
+                "photo-compare-right",
+                right,
+                candidate,
+                self.image.clone(),
+            ))
     }
 }
 
@@ -306,7 +346,10 @@ impl Desktop {
             if panel.album.photos().len() > 2 {
                 actions.extend([Step(false), Step(true)]);
             }
-            actions.extend([Zoom(false), Zoom(true)]);
+            actions.extend([Zoom(false), Zoom(true), Link]);
+            if panel.views.active().is_some() {
+                actions.push(SwitchPane);
+            }
             if panel.album.zoom() > 1. {
                 actions.push(Fit);
                 actions.extend(
@@ -341,13 +384,7 @@ impl Desktop {
             .0
             .iter()
             .find(|(_, handle)| handle.is_focused(window))
-            .map(|(key, _)| if *key == Fit { Zoom(true) } else { *key })
-            .filter(|key| {
-                matches!(
-                    key,
-                    Filter | Color | Rejects | Page(_) | Zoom(_) | Step(_) | Pan(_) | Reload
-                )
-            });
+            .and_then(|(key, _)| key.resume_focus(panel.views.active(), panel.album.zoom()));
         // The temporary close-only controls retire stale clicks while the worker
         // runs. Restore navigation focus afterwards, never focus a write.
         let prior = if panel.pending.is_some() {
@@ -405,26 +442,23 @@ impl Desktop {
                 }
                 return;
             }
+            Link => panel.views.toggle_link(&panel.album),
+            SwitchPane => panel.views.switch_side(&mut panel.album),
             Zoom(increase) => {
                 let was_fit = panel.album.zoom() == 1.;
                 panel.album.magnify(increase);
-                panel.pan.constrain(panel.album.zoom());
+                panel.views.pan.constrain(panel.album.zoom());
                 if was_fit == (panel.album.zoom() == 1.) {
                     cx.notify();
                     return;
                 }
             }
             Pan(direction) => {
-                panel.pan.step(direction, panel.album.zoom());
+                panel.views.pan.step(direction, panel.album.zoom());
                 cx.notify();
                 return;
             }
-            Fit => {
-                while panel.album.zoom() > 1. {
-                    panel.album.magnify(false);
-                }
-                panel.pan = Default::default();
-            }
+            Fit => panel.views.fit(&mut panel.album),
             Filter => {
                 panel.filter.rating = match panel.filter.rating {
                     PhotoRatingFilter::AtLeast(n) if n < 5 => PhotoRatingFilter::AtLeast(n + 1),
@@ -609,13 +643,33 @@ impl Desktop {
                 _ => a.label("未绑定快捷键", "No shortcut").to_owned(),
             };
             let zoom = panel.album.zoom();
-            let mut info = format!(
-                "{} {:.0}% · {state}",
-                a.label("并排比较 · 同步缩放", "Compare · Linked zoom"),
-                zoom * 100.
-            );
+            let mut info = if let Some(side) = panel.views.active() {
+                let [left, right] = panel.views.frames(&panel.album);
+                let target = match side {
+                    Side::Left => a.label("正在调整左图", "Adjusting left"),
+                    Side::Right => a.label("正在调整右图", "Adjusting right"),
+                };
+                format!(
+                    "{target} · {} {:.0}% · {} {:.0}% · {state}",
+                    a.label("左图", "Left"),
+                    left.zoom * 100.,
+                    a.label("右图", "Right"),
+                    right.zoom * 100.,
+                )
+            } else {
+                format!(
+                    "{} {:.0}% · {state}",
+                    a.label("并排比较 · 同步缩放", "Compare · Linked zoom"),
+                    zoom * 100.
+                )
+            };
+            if panel.views.active() == Some(Side::Left) && panel.marks.is_some() {
+                info.push_str(
+                    a.label(" · 数字键给右图评分", " · Number keys rate the right photo"),
+                );
+            }
             if zoom > 1. {
-                let [x, y] = panel.pan.center().map(|n| n * 100.);
+                let [x, y] = panel.views.pan.center().map(|n| n * 100.);
                 let hint = a.label(
                     "Shift + 方向键平移，Home 复位",
                     "Shift + arrows to pan, Home to fit",
@@ -628,6 +682,9 @@ impl Desktop {
                         .id("comparison-view")
                         .role(Role::Status)
                         .accessibility_id("photo-compare-view")
+                        .a11y_synthetic_children(|tree| {
+                            tree.parent_node().set_live(accesskit::Live::Polite)
+                        })
                         .aria_label(info.clone())
                         .child(info),
                 )
@@ -658,7 +715,11 @@ impl Desktop {
             if !live && action != Action::Close {
                 continue;
             }
-            let caption = panel.caption(action, a);
+            let mut caption = panel.caption(action, a);
+            let active = panel.views.active();
+            if active.is_some() && matches!(action, Action::Step(_) | Action::Rate(_)) {
+                caption = format!("{} · {caption}", a.label("右图", "Right"));
+            }
             let mount = panel.controls.clone();
             let button = command_button(
                 action.id(),
@@ -677,6 +738,12 @@ impl Desktop {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(colors.hover)))
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            .when_some(active.filter(|_| matches!(action, Action::Zoom(_) | Action::Pan(_))), |el, side| {
+                el.aria_description(match side {
+                    Side::Left => a.label("只调整左图", "Left photo only"),
+                    Side::Right => a.label("只调整右图", "Right photo only"),
+                })
+            })
             .when(action == Action::Commit, |el| el.text_color(rgb(colors.accent)))
             .when(matches!(action, Action::Rate(n) if panel.marks.is_some_and(|m| m.value().rating() == n)), |el| {
                 el.bg(rgb(colors.selected)).aria_description(a.label("当前值", "Current"))
@@ -698,5 +765,33 @@ impl Desktop {
                 .occlude()
                 .child(dialog.child(buttons)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action::*, Direction, Side};
+
+    #[test]
+    fn focus_after_fit_or_relink_stays_on_navigation_and_never_on_a_write() {
+        let left = Some(Side::Left);
+        assert_eq!(Link.resume_focus(left, 2.), Some(Link));
+        assert_eq!(SwitchPane.resume_focus(left, 1.), Some(SwitchPane));
+        assert_eq!(SwitchPane.resume_focus(None, 2.), Some(Link));
+        assert_eq!(Fit.resume_focus(left, 1.), Some(Zoom(true)));
+        let pan = Pan(Direction::Right);
+        assert_eq!(pan.resume_focus(left, 1.), Some(Zoom(true)));
+        assert_eq!(pan.resume_focus(left, 4.), Some(pan));
+        for action in [
+            Rate(0),
+            Rate(5),
+            Replay(false),
+            Replay(true),
+            Pick,
+            Commit,
+            Retry,
+        ] {
+            assert!(action.resume_focus(left, 2.).is_none());
+        }
     }
 }

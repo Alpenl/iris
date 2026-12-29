@@ -19,7 +19,7 @@ use iris_plugin_host::{
 };
 use std::{fs, time::Duration};
 
-const STUDY: &[u8] = include_bytes!(concat!(
+pub(super) const STUDY: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/plugins/study/plugin.json"
 ));
@@ -32,7 +32,7 @@ const MINUTES: &[u8] = br#"{
         "contract":{"id":"notes.append","version":1}}]
 }"#;
 
-fn with_library(test: impl FnOnce(&mut Database<'_>, Target)) {
+pub(super) fn with_library(test: impl FnOnce(&mut Database<'_>, Target)) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let dir = root.join("media");
@@ -58,11 +58,14 @@ fn with_library(test: impl FnOnce(&mut Database<'_>, Target)) {
     assert_eq!(fs::read(path).unwrap(), b"fixture");
 }
 
-fn expires() -> Instant {
+pub(super) fn expires() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
 
-fn approved(target: Target, editor: bool) -> (ManifestIndex, Session, Contribution, Guard) {
+pub(super) fn approved(
+    target: Target,
+    editor: bool,
+) -> (ManifestIndex, Session, Contribution, Guard) {
     let mut index = ManifestIndex::default();
     let owner = index
         .register(if editor { STUDY } else { MINUTES })
@@ -99,7 +102,7 @@ fn approved(target: Target, editor: bool) -> (ManifestIndex, Session, Contributi
     (index, session, entry, guard)
 }
 
-fn row(reply: work::Reply) -> AppendTarget {
+pub(super) fn row(reply: work::Reply) -> AppendTarget {
     assert_eq!(reply.outcome, Outcome::Completed);
     reply.result.unwrap().row().unwrap().target
 }

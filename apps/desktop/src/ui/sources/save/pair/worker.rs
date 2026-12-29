@@ -1,6 +1,8 @@
 //! One background task for two explicitly reviewed outputs. Wait between
 //! rounds for foreground acknowledgement. Never wait on a paused member.
-use super::{Selection, Slot};
+mod restore;
+
+use super::{Selection, Slot, Start};
 use async_channel::{Receiver, Sender};
 use iris_app::{
     download::{Download, DownloadError, DownloadStep, PausedDownload},
@@ -16,6 +18,7 @@ pub(super) enum Op {
     Continue,
     Pause,
     Resume,
+    Keep,
     Cancel,
 }
 
@@ -23,6 +26,7 @@ pub(super) enum Op {
 pub(super) enum Status {
     Writing(bool),
     Paused(Option<DownloadError>),
+    Retained,
     Finished(Result<()>),
 }
 
@@ -30,6 +34,13 @@ pub(super) enum Status {
 pub(super) struct Progress {
     pub confirmed: u64,
     pub status: Status,
+    pub can_retain: bool,
+}
+
+impl Progress {
+    pub fn finished(self) -> bool {
+        matches!(self.status, Status::Retained | Status::Finished(_))
+    }
 }
 
 type Result<T> = std::result::Result<T, DownloadError>;
@@ -38,6 +49,7 @@ enum Step {
     Waiting(NewFile),
     Active(Download),
     Paused(PausedDownload, Option<DownloadError>),
+    Retained,
     Finished(Result<()>),
 }
 
@@ -56,18 +68,21 @@ impl Item {
         }
     }
 
-    fn progress(&self, total: u64) -> Progress {
+    fn progress(&self, total: u64, persistent: bool) -> Progress {
         let status = match &self.step {
             Step::Waiting(_) => Status::Paused(Some(DownloadError::WaitingForSpace)),
             Step::Active(job) => Status::Writing(
                 job.can_pause() && total.saturating_sub(self.confirmed) > MAX_READ_BYTES as u64,
             ),
             Step::Paused(_, reason) => Status::Paused(*reason),
+            Step::Retained => Status::Retained,
             Step::Finished(result) => Status::Finished(*result),
         };
         Progress {
             confirmed: self.confirmed,
             status,
+            can_retain: persistent
+                && matches!(&self.step, Step::Paused(job, _) if job.can_retain()),
         }
     }
 
@@ -165,30 +180,48 @@ fn advance([left, right]: &mut [Item; 2], turn: &mut usize) {
 pub(super) async fn run(
     file: Selection,
     [first, second]: [NewFile; 2],
-    slots: [Option<Slot>; 2],
+    start: Start,
+    mut slots: [Option<Slot>; 2],
     [a, b]: [CancelToken; 2],
     commands: Receiver<[Op; 2]>,
     events: &Sender<Result<[Progress; 2]>>,
 ) -> Result<()> {
+    let persistent = slots[0].is_some();
+    if persistent != slots[1].is_some()
+        || start == Start::Discard
+        || (start == Start::Restore && !persistent)
+    {
+        return Err(DownloadError::CheckpointUnavailable);
+    }
+    let mut guards = Vec::new();
+    for slot in slots.iter().flatten() {
+        if slot.saved().is_some() != (start == Start::Restore) {
+            return Err(DownloadError::CheckpointUnavailable);
+        }
+        guards.push(slot.guard(file.source.profile_id())?);
+        slot.check().await?;
+    }
     let wake = commands.clone();
     let _withdrawal = file.source.on_revoke(move || {
         wake.close();
-    })?;
-    if slots[0].is_some() != slots[1].is_some() {
-        return Err(DownloadError::CheckpointUnavailable);
-    }
-    for slot in slots.iter().flatten() {
-        if slot.saved().is_some() {
-            return Err(DownloadError::CheckpointUnavailable);
+        for token in &guards {
+            token.cancel();
         }
-        slot.guard(file.source.profile_id())?;
-        slot.check().await?;
+    })?;
+    if commands.is_closed() {
+        return Err(ReadError::Revoked.into());
     }
     if !first.different_directory(&second)? {
         return Err(DownloadError::Output(std::io::ErrorKind::AlreadyExists));
     }
-    let mut items = [Item::new(first, a), Item::new(second, b)];
-    let mut turn = 0;
+    let mut items = if start == Start::Restore {
+        restore::reopen(&file, [first, second], &mut slots, [a, b]).await?
+    } else {
+        [Item::new(first, a), Item::new(second, b)]
+    };
+    // Reversing the picker order must not split a shared tail. Give
+    // the shorter prefix the first turn, then alternate as usual.
+    let mut turn = usize::from(items[0].confirmed > items[1].confirmed);
     let mut ops = [Op::Resume; 2];
     let mut starting = true;
     loop {
@@ -198,33 +231,42 @@ pub(super) async fn run(
         if Instant::now() >= file.expires {
             return Err(ReadError::Expired.into());
         }
-        for ((item, slot), op) in items.iter_mut().zip(&slots).zip(ops) {
-            if !starting
-                && op == Op::Resume
-                && !matches!(item.step, Step::Finished(_))
-                && let Some(slot) = slot
-                && let Err(error) = slot.check().await
-            {
-                item.step = Step::Finished(Err(error));
-                continue;
+        if ops == [Op::Keep; 2] {
+            if let Err(error) = restore::retain(&mut items, &mut slots).await {
+                // The writer may be busy or another window may have won.
+                // Keep both in-session stages until the user decides.
+                for item in &mut items {
+                    if let Step::Paused(_, reason) = &mut item.step {
+                        *reason = Some(error);
+                    }
+                }
             }
-            item.apply(&file, op);
-        }
-        // Acknowledge a pause, cancellation or resumed prefix before
-        // blocking on a sibling's next request.
-        if starting || ops == [Op::Continue; 2] {
-            advance(&mut items, &mut turn);
+        } else {
+            for ((item, slot), op) in items.iter_mut().zip(&slots).zip(ops) {
+                if !starting
+                    && op == Op::Resume
+                    && !matches!(item.step, Step::Finished(_))
+                    && let Some(slot) = slot
+                    && let Err(error) = slot.check().await
+                {
+                    item.step = Step::Finished(Err(error));
+                    continue;
+                }
+                item.apply(&file, op);
+            }
+            // Acknowledge a pause, cancellation or resumed prefix before
+            // blocking on a sibling's next request.
+            if starting || ops == [Op::Continue; 2] {
+                advance(&mut items, &mut turn);
+            }
         }
         starting = false;
-        let report = items.each_ref().map(|i| i.progress(file.size));
+        let report = items.each_ref().map(|i| i.progress(file.size, persistent));
         events
             .send(Ok(report))
             .await
             .map_err(|_| DownloadError::Closed)?;
-        if report
-            .iter()
-            .all(|p| matches!(p.status, Status::Finished(_)))
-        {
+        if report.iter().all(|p| p.finished()) {
             return Ok(());
         }
         ops = commands.recv().await.map_err(|_| ReadError::Revoked)?;

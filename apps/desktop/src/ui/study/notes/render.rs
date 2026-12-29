@@ -1,5 +1,5 @@
 use super::super::NoteTarget;
-use super::{Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, lines, source};
+use super::{Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, frames, lines, source};
 use crate::ui::controls::command_button;
 use gpui::{AnyElement, Role, div, prelude::*, px, relative, rgb, rgba};
 
@@ -24,6 +24,13 @@ impl Action {
             Links => ("notes-links", "查看时间链接", "View time links"),
             PreviousLink => ("notes-link-previous", "上一个链接", "Previous link"),
             NextLink => ("notes-link-next", "下一个链接", "Next link"),
+            Frames => ("notes-frames", "查看帧图", "View frames"),
+            PreviousFrame => ("notes-frame-previous", "上一张", "Previous frame"),
+            NextFrame => ("notes-frame-next", "下一张", "Next frame"),
+            FrameLine => ("notes-frame-line", "查看原文行", "Go to source line"),
+            Zoom(frames::Scale::Fit) => ("notes-frame-fit", "适应窗口", "Fit"),
+            Zoom(frames::Scale::Actual) => ("notes-frame-actual", "缩放至 100%", "Zoom to 100%"),
+            Zoom(frames::Scale::Double) => ("notes-frame-double", "缩放至 200%", "Zoom to 200%"),
             Jump => ("notes-link-jump", "关闭笔记并跳转", "Close notes and seek"),
             Quote => ("notes-link-quote", "引用此时间写批注", "Annotate this time"),
             Undo => ("notes-undo", "撤销刚才的追加…", "Undo last append…"),
@@ -56,6 +63,7 @@ impl Notes {
             Page::Issues => a.label("未能导出的附件", "Attachments omitted from the ZIP"),
             Page::Lines(_) => a.label("选择要编辑的行", "Select a line to edit"),
             Page::Links(_) => a.label("回看笔记中的时间链接", "Review time links"),
+            Page::Frame => a.label("已保存的帧图", "Saved frames"),
             Page::Undo => a.label("仅撤销下面这段追加？", "Undo only the addition below?"),
             Page::Edit(Edit::Quote(_)) => a.label(
                 "在笔记末尾追加时间与批注",
@@ -121,6 +129,30 @@ impl Notes {
             .child(div().text_size(px(a.metrics().text + 4.)).child(title));
         if self.page == Page::Issues {
             card = card.child(self.body("notes-export-issues", title.into(), self.issues.clone()));
+        } else if self.page == Page::Frame
+            && let (Some(doc), Some(at), Some(frame)) =
+                (&self.history.document, self.frame_at, &self.frame)
+            && let Some(reference) = at.current(doc)
+        {
+            let label = reference.description(a, at.index, doc.frames.len());
+            card = match frame {
+                frames::Preview::Image(image) => {
+                    card.child(image.render(a, label, &self.document, &self.scroll))
+                }
+                frames::Preview::Missing | frames::Preview::Damaged => {
+                    let reason = if matches!(frame, frames::Preview::Missing) {
+                        a.label("找不到这张帧图。", "This frame is missing.")
+                    } else {
+                        a.label("这张帧图已损坏。", "This frame is damaged.")
+                    };
+                    let hint =
+                        a.label("回车查看原文行。", "Press Enter to review the source line.");
+                    let body = format!("{reason} {hint}\nattachment:{}", reference.digest);
+                    let accessible = format!("{label} · {reason}");
+                    card.child(label)
+                        .child(self.body("notes-frame-issue", accessible, body))
+                }
+            };
         } else if self.preview()
             && let Some(excerpt) = &self.excerpt
         {
@@ -249,7 +281,10 @@ impl Notes {
         let mut row = div().flex().flex_wrap().gap(px(7.));
         for (action, focus) in &self.controls {
             let origin = focus.clone();
-            let (id, label) = action.label(a);
+            let (id, mut label) = action.label(a);
+            if *action == Action::Frames && self.page == Page::Issues {
+                label = a.label("定位首个未导出项", "Locate first omission");
+            }
             row = row.child(
                 command_button(id, label, focus, cx, move |view, window, cx| {
                     view.notes_action(&origin, window, cx)

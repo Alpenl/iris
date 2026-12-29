@@ -2,7 +2,7 @@
 //! of the most recent key press, pointer preview or pending seek.
 use super::{ACCENT, Desktop, HOVER, SECONDARY, TEXT, command_button, time_label};
 use gpui::{Context, Div, KeyDownEvent, Role, Window, div, prelude::*, px, relative, rgb, rgba};
-use iris_app::{AbLoop, Action, LoadId, Phase, Player, State};
+use iris_app::{AbLoop, Action, LoadId, Phase, Player, State, shortcuts::Command};
 
 fn shortcut(key: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
     match (key, shift, control, alt) {
@@ -162,12 +162,15 @@ impl Desktop {
                 std::array::from_fn(|_| cx.focus_handle().tab_index(3))
             });
         let handles = handles.read(cx);
-        let button = |index: usize,
-                      action: Action,
-                      id: &'static str,
-                      name: &'static str,
-                      keys: &'static str| {
+        let button = |index: usize, action: Action, id: &'static str, name: &'static str| {
             let reason = disabled_reason(state, action);
+            let command = match action {
+                Action::PrevChapter => Some(Command::PrevChapter),
+                Action::NextChapter => Some(Command::NextChapter),
+                Action::CycleAbLoop => Some(Command::CycleAbLoop),
+                Action::ClearAbLoop => Some(Command::ClearAbLoop),
+                _ => None,
+            };
             let enabled = reason.is_none();
             let focus = handles[index].clone().tab_stop(enabled);
             let expected = matches!(action, Action::CycleAbLoop | Action::ClearAbLoop)
@@ -177,7 +180,9 @@ impl Desktop {
                     view.navigate(owner, action, cx);
                 }
             })
-            .aria_keyshortcuts(keys)
+            .when_some(command.filter(|_| enabled), |v, command| {
+                self.with_shortcut_hint(v, command)
+            })
             .h(px(18.))
             .flex_none()
             .flex()
@@ -214,24 +219,12 @@ impl Desktop {
                 } else {
                     (format!("第 {n} 章，共 {count} 章"), format!("{n}/{count}"))
                 };
-                let previous = button(
-                    0,
-                    Action::PrevChapter,
-                    "prev-chapter",
-                    "上一章节",
-                    "Shift+[",
-                )
-                .w(px(20.))
-                .child("‹");
-                let next = button(
-                    1,
-                    Action::NextChapter,
-                    "next-chapter",
-                    "下一章节",
-                    "Shift+]",
-                )
-                .w(px(20.))
-                .child("›");
+                let previous = button(0, Action::PrevChapter, "prev-chapter", "上一章节")
+                    .w(px(20.))
+                    .child("‹");
+                let next = button(1, Action::NextChapter, "next-chapter", "下一章节")
+                    .w(px(20.))
+                    .child("›");
                 let position = div()
                     .id("chapter-position")
                     .accessibility_id("chapter-position")
@@ -252,10 +245,10 @@ impl Desktop {
                 state.duration.is_some() || state.ab_loop != AbLoop::Off,
                 |v| {
                     let interval = state.ab_loop;
-                    let (name, keys) = match interval {
-                        AbLoop::Off => ("设置 A 点", "Control+Shift+L"),
-                        AbLoop::Start(_) => ("设置 B 点", "Control+Shift+L"),
-                        AbLoop::Range { .. } => ("清除 A-B 循环", "Control+Alt+Shift+L"),
+                    let name = match interval {
+                        AbLoop::Off => "设置 A 点",
+                        AbLoop::Start(_) => "设置 B 点",
+                        AbLoop::Range { .. } => "清除 A-B 循环",
                     };
                     let action = primary(interval);
                     let full = caption(interval, false);
@@ -264,13 +257,8 @@ impl Desktop {
                     } else {
                         full.clone()
                     };
-                    let control = button(2, action, "ab-loop-action", name, keys)
+                    let control = button(2, action, "ab-loop-action", name)
                         .aria_value(full.clone())
-                        .when(disabled_reason(state, action).is_none(), |button| {
-                            button.aria_description(
-                                "Ctrl+Shift+L 设置或调整端点，Ctrl+Alt+Shift+L 清除区间",
-                            )
-                        })
                         .max_w(px(if compact { 58. } else { 190. }))
                         .px(px(3.))
                         .child(div().min_w_0().truncate().child(shown));

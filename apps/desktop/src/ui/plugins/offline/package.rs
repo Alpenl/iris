@@ -5,7 +5,8 @@ use crate::ui::plugins::presentation::permission_name;
 use iris_base::{rt::CancelToken, semver::parse_semver, text::hex_encode};
 use iris_data::Profile;
 use iris_plugin_host::{
-    catalog::LocalTrust,
+    Capability,
+    catalog::{self, LocalTrust},
     install::{
         InstallError, InstallReview, InstallStore, ReleaseVerifier, SelectedRelease,
         VerifiedRelease,
@@ -62,10 +63,37 @@ impl Source {
         {
             return Err(InstallError::Stale);
         }
+        // Compare on the picker worker. A selection record alone cannot tell us
+        // what the prior package declared or whether it is still trusted.
+        let changes = match &prior {
+            None => String::new(),
+            Some(selected) => match self.store.current(selected.id(), &self.trust) {
+                Ok(Some(old)) if old.matches_selection(selected) => update_summary(
+                    &catalog::changes(&package, &old)?,
+                    &old.manifest().permissions,
+                    &package.manifest().permissions,
+                ),
+                Ok(_) | Err(InstallError::Stale) => return Err(InstallError::Stale),
+                // A damaged or revoked old package must not block its replacement.
+                Err(_) => {
+                    if self
+                        .store
+                        .selected(selected.id())?
+                        .is_none_or(|now| !now.same_selection(selected))
+                    {
+                        return Err(InstallError::Stale);
+                    }
+                    "无法核验当前版本，权限和依赖变化未知。请逐项核对新版本声明。\n".to_owned()
+                }
+            },
+        };
+        if cancel.is_cancelled() {
+            return Err(InstallError::Stale);
+        }
         Ok(Review {
             source: self,
             prior,
-            operation: Operation::Install(Box::new(package), window),
+            operation: Operation::Install(Box::new(package), window, changes),
         })
     }
 
@@ -86,7 +114,7 @@ pub(super) enum Management {
 }
 
 enum Operation {
-    Install(Box<InstallReview>, Window),
+    Install(Box<InstallReview>, Window, String),
     Manage(Management),
 }
 
@@ -125,8 +153,8 @@ impl Review {
 
     pub(super) fn labels(&self) -> (&'static str, &'static str) {
         match &self.operation {
-            Operation::Install(_, _) if self.prior.is_some() => ("核对离线更新", "仅更新，不授权"),
-            Operation::Install(_, _) => ("核对离线安装", "仅安装，不授权"),
+            Operation::Install(..) if self.prior.is_some() => ("核对离线更新", "仅更新，不授权"),
+            Operation::Install(..) => ("核对离线安装", "仅安装，不授权"),
             Operation::Manage(Management::Pin)
                 if self.prior().is_some_and(SelectedRelease::pinned) =>
             {
@@ -139,8 +167,8 @@ impl Review {
     }
 
     pub(super) fn summary(&self) -> String {
-        if let Operation::Install(package, window) = &self.operation {
-            return installation_summary(package, *window);
+        if let Operation::Install(package, window, changes) = &self.operation {
+            return installation_summary(package, *window, changes);
         }
         let Some(active) = self.prior() else {
             return super::STALE.to_owned();
@@ -156,7 +184,7 @@ impl Review {
             Operation::Manage(Management::Revoke) => {
                 "在此资料中永久阻止该版本安装、运行或回退。保留安装记录和用户作品，可另行卸载。"
             }
-            Operation::Install(_, _) => return super::STALE.to_owned(),
+            Operation::Install(..) => return super::STALE.to_owned(),
         };
         // An unverified selection may contain an arbitrary publisher or version.
         // Never display those labels as authority, even on a removal prompt.
@@ -200,7 +228,7 @@ impl Review {
         } = self;
         source.check(profile, cancel)?;
         let store = &source.store;
-        if let Operation::Install(package, window) = operation {
+        if let Operation::Install(package, window, _) = operation {
             source.trust.restore_revocations(store)?;
             store.install(
                 *package,
@@ -239,7 +267,7 @@ impl Review {
                 source.trust.persist_revocations(store)?;
                 Ok("已撤销此版本的信任，重启后仍会阻止安装和运行。")
             }
-            Operation::Install(_, _) => Err(InstallError::Stale),
+            Operation::Install(..) => Err(InstallError::Stale),
         }
     }
 }
@@ -311,23 +339,67 @@ pub(super) fn utc(time: SystemTime) -> String {
     )
 }
 
-fn installation_summary(package: &InstallReview, (approved, until): Window) -> String {
+fn permission_list(permissions: &[Capability]) -> String {
+    if permissions.is_empty() {
+        return "无".to_owned();
+    }
+    permissions
+        .iter()
+        .map(|&cap| permission_name(cap))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn update_summary(
+    changes: &catalog::Changes,
+    before: &[Capability],
+    after: &[Capability],
+) -> String {
+    let mut lines = Vec::new();
+    if !changes.added_permissions.is_empty() {
+        lines.push(format!(
+            "新增权限 · {}",
+            permission_list(&changes.added_permissions)
+        ));
+    }
+    let removed: Vec<_> = before
+        .iter()
+        .copied()
+        .filter(|cap| !after.contains(cap))
+        .collect();
+    if !removed.is_empty() {
+        lines.push(format!("移除权限 · {}", permission_list(&removed)));
+    }
+    let fields: Vec<_> = [
+        (changes.network_changed, "网络访问"),
+        (changes.local_files_changed, "本地文件"),
+        (changes.subtitle_transfer_changed, "字幕传输"),
+        (changes.dependencies_changed, "可选依赖"),
+    ]
+    .into_iter()
+    .filter_map(|(changed, name)| changed.then_some(name))
+    .collect();
+    if !fields.is_empty() {
+        lines.push(format!("声明变化 · {}", fields.join("、")));
+    }
+    if lines.is_empty() {
+        return "权限、网络访问、本地文件、字幕传输和可选依赖声明未变化。\n".to_owned();
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+fn installation_summary(
+    package: &InstallReview,
+    (approved, until): Window,
+    changes: &str,
+) -> String {
     let manifest = package.manifest();
     let source = package.source();
     let operation = package.prior_version().map_or_else(
         || "安装".to_owned(),
         |prior| format!("从 {prior} 更新，停止已有功能并收回本次授权"),
     );
-    let permissions = if manifest.permissions.is_empty() {
-        "无".to_owned()
-    } else {
-        manifest
-            .permissions
-            .iter()
-            .map(|&cap| permission_name(cap))
-            .collect::<Vec<_>>()
-            .join("、")
-    };
+    let permissions = permission_list(&manifest.permissions);
     let dependencies = if manifest.dependencies.is_empty() {
         "无".to_owned()
     } else {
@@ -339,7 +411,7 @@ fn installation_summary(package: &InstallReview, (approved, until): Window) -> S
             .join("、")
     };
     format!(
-        "{operation} · {} {} · {} 字节\n社区来源 · {}\n公钥 SHA-256 · {}\n包 SHA-256 · {}\n\
+        "{operation} · {} {} · {} 字节\n{changes}社区来源 · {}\n公钥 SHA-256 · {}\n包 SHA-256 · {}\n\
          宿主 {} · 仅限本资料的此版本及摘要\n审批时间 {} · 到期时间 {}\n\
          已核验本地签名记录，未联网查询最新撤销状态。\n声明权限 · {permissions}\n\
          可选依赖 · {dependencies}。不会自动安装依赖。\n安装不会运行插件。启用和授权须另行确认。",

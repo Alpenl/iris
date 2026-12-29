@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
+import struct
 from string import Template
 
 CHANNELS = {"stable": "Iris Next", "preview": "Iris Next Preview", "dev": "Iris Next Dev"}
@@ -13,6 +14,90 @@ FORMS = {
     "linux-x86_64": ("linux-appimage", "linux-extracted"),
 }
 RESOURCES = Path(__file__).resolve().parents[2] / "Resources"
+
+# Shared with package.windows_dependencies. External runtimes must come from
+# the checked inventory, never the working directory or the builder's PATH.
+WINDOWS_SYSTEM = frozenset("""
+    advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12
+    d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase
+    mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc
+    oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization
+    ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool
+    wintrust ws2_32 wtsapi32 bcryptprimitives combase icuuc mscms uiautomationcore ktmw32
+""".split())
+
+
+def windows_system_library(key):
+    return key.removesuffix(".dll") in WINDOWS_SYSTEM or key.startswith(("api-ms-win-", "ext-ms-win-"))
+
+
+def windows_imports(source, label):
+    """Read PE32+ direct and delay imports from file-backed ranges on one open handle."""
+    size = source.seek(0, 2)
+
+    def malformed():
+        raise RuntimeError(f"Malformed Windows x64 PE: {label}")
+
+    def fields(offset, fmt):
+        length = struct.calcsize(fmt)
+        if offset + length > size:
+            malformed()
+        source.seek(offset)
+        data = source.read(length)
+        if len(data) != length:
+            malformed()
+        return struct.unpack(fmt, data)
+
+    magic, pe = fields(0, "<2s58xI")
+    ident, machine, count, optional_size = fields(pe, "<4sHH12xH")
+    optional = pe + 24
+    table = optional + optional_size
+    if (magic != b"MZ" or ident != b"PE\0\0" or machine != 0x8664 or optional_size < 112
+            or table + count * 40 > size):
+        malformed()
+    kind, directories = fields(optional, "<H106xI")
+    if kind != 0x20b or directories > (optional_size - 112) // 8:
+        malformed()
+    sections = [fields(table + i * 40 + 8, "<IIII") for i in range(count)]
+
+    def file_span(rva, length):
+        for virtual_size, address, raw_size, offset in sections:
+            delta = rva - address
+            if 0 <= delta < max(virtual_size, raw_size):
+                limit = min(offset + raw_size, size)
+                start = offset + delta
+                if not offset or start + length > limit:
+                    malformed()
+                return start, limit
+        malformed()
+
+    names = []
+    for index, width in ((1, 20), (13, 32)):
+        if index >= directories:
+            continue
+        rva, length = fields(optional + 112 + index * 8, "<II")
+        if not rva and not length:
+            continue
+        if not rva or length < width:
+            malformed()
+        start, _ = file_span(rva, length)
+        for pos in range(start, start + length - width + 1, width):
+            values = fields(pos, "<" + "I" * (width // 4))
+            if not any(values):
+                break
+            if index == 13 and not values[0] & 1:
+                raise RuntimeError("Unsupported VA-based delay import")
+            name_start, end = file_span(values[3] if index == 1 else values[1], 1)
+            source.seek(name_start)
+            name, nul, _ = source.read(min(256, end - name_start)).partition(b"\0")
+            if not name or not nul or not name.isascii():
+                malformed()
+            names.append(name.decode("ascii"))
+        else:
+            malformed()
+    return names
+
+
 # Suggestions only. Do not claim a whole media class, a plugin package, or
 # a URL scheme. Each type has to work with the normal desktop open handler.
 OPEN_WITH = {

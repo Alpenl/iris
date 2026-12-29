@@ -34,7 +34,7 @@ fn only_explicit_creator_pack_and_formatter_actions_can_write() {
                 path: "a b".into(),
                 deno: None,
                 output: None,
-                wasm: None,
+                companion: None,
                 sha256: None,
             })
         );
@@ -45,7 +45,7 @@ fn only_explicit_creator_pack_and_formatter_actions_can_write() {
                 path: "--test.js".into(),
                 deno: None,
                 output: None,
-                wasm: None,
+                companion: None,
                 sha256: None,
             })
         );
@@ -116,8 +116,8 @@ fn external_entry_requires_a_separate_local_module_and_digest_for_pack_only() {
     assert_eq!(request.mode, Mode::Pack);
     assert_eq!(request.sha256, None);
     assert_eq!(
-        request.wasm,
-        Some(WasmInput {
+        request.companion,
+        Some(PinnedFile {
             path: wasm.into(),
             sha256: digest.to_lowercase()
         })
@@ -246,5 +246,57 @@ fn a_single_script_carries_one_static_header_and_a_real_entry() {
         "const s = 'export function activate() {}'",
     ] {
         assert!(!exports(bad, "activate"), "{bad:?}");
+    }
+}
+
+#[test]
+fn comparing_requires_two_local_archives_and_two_independent_digests() {
+    let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
+    let old = "AB".repeat(32);
+    let new = "cd".repeat(32);
+    let args = [
+        "check",
+        "--against",
+        "previous version.irisplugin",
+        "--against-sha256",
+        &old,
+        "--sha256",
+        &new,
+        "--",
+        "-candidate.irisplugin",
+    ];
+    let request = parse(&args).unwrap();
+    assert_eq!(request.mode, Mode::Check);
+    assert_eq!(request.sha256, Some(new.clone()));
+    assert_eq!(
+        request.companion,
+        Some(PinnedFile {
+            path: "previous version.irisplugin".into(),
+            sha256: old.to_ascii_lowercase()
+        })
+    );
+    for (i, value) in [
+        (0, "pack"),
+        (0, "lint"),
+        (0, "preview"),
+        (2, "project"),
+        (2, "--other.irisplugin"),
+        (2, "//share/remote.irisplugin"),
+        (2, "https://example.invalid/old.irisplugin"),
+        (4, "bad"),
+        (6, "bad"),
+        (8, "plugin.json"),
+    ] {
+        let mut bad = args;
+        bad[i] = value;
+        assert!(parse(&bad).is_none(), "{bad:?}");
+    }
+    for i in [1, 3, 5] {
+        let mut missing = args.to_vec();
+        missing.drain(i..i + 2);
+        assert!(parse(&missing).is_none(), "{missing:?}");
+        let mut repeated = args.to_vec();
+        repeated.splice(i..i, args[i..i + 2].iter().copied());
+        assert!(parse(&repeated).is_none(), "{repeated:?}");
     }
 }

@@ -37,10 +37,12 @@ import zipfile
 if __package__:
     from .next_install_layout import (
         CHANNELS, FORMS, OPEN_WITH, artifact_stem, desktop_entry, encode, generated, identity, locations, record,
+        windows_imports, windows_system_library,
     )
 else:
     from next_install_layout import (
         CHANNELS, FORMS, OPEN_WITH, artifact_stem, desktop_entry, encode, generated, identity, locations, record,
+        windows_imports, windows_system_library,
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -53,7 +55,8 @@ MAX_FILES = 8192
 WINDOWS_LENGTH_ERROR = "Windows path too long, choose a shorter local directory"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RESERVED = {"con", "prn", "aux", "nul", "clock$", *[f"{p}{i}" for p in ("com", "lpt") for i in range(10)]}
-PRIVATE = {"portable_data", "settings.conf", "credential_index.json", "latest.json",
+PRIVATE = {"portable_data", "iris-next", "iris-next-portable", "restart.fixture",
+           "settings.conf", "credential_index.json", "latest.json",
            "latest.json.sig", "iris-instance.lock", "iris-updater.exe", "update-signing.pub",
            "_codesignature", "iris.app"}
 
@@ -178,7 +181,7 @@ def _stream(source, expected, sink=None):
     return header
 
 
-def _native(data, item):
+def _native(data, item, *, dll=False):
     """Check the selected architecture without loading or executing any input."""
     platform = item["platform"]
     if platform == "windows":
@@ -188,7 +191,7 @@ def _native(data, item):
         magic, cpu, sections, optional, flags, kind = struct.unpack_from("<4sHH12xHHH", data, offset)
         valid = (magic == b"PE\0\0" and cpu == 0x8664 and 0 < sections <= 96 and optional >= 112
                  and offset + 24 + optional + sections * 40 <= len(data)
-                 and flags & 2 and not flags & 0x2000 and kind == 0x20b)
+                 and flags & 2 and bool(flags & 0x2000) == dll and kind == 0x20b)
     elif platform == "macos":
         machine = 0x100000c if item["arch"] == "arm64" else 0x1000007
         valid = (len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe"
@@ -197,6 +200,39 @@ def _native(data, item):
         valid = (len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01"
                  and struct.unpack_from("<HHI", data, 16) in ((2, 62, 1), (3, 62, 1)))
     require(valid, "wrong executable architecture or type")
+
+
+def _check_player(payload, item, files):
+    player = item["executable"]
+    if item["platform"] != "windows":
+        _native(_transfer(payload / player, files[player]), item)
+        return
+    # Inspect the exact files that the installed loader will need. Resolve
+    # names against pinned siblings only, never turn an import into a path.
+    siblings = {name.lower(): name for name in files if "/" not in name and name.lower().endswith(".dll")}
+    pending, seen = [player], {player}
+    while pending:
+        name = pending.pop()
+        entry = files[name]
+        with _open(payload / name, entry["size"]) as source:
+            _native(_stream(source, entry), item, dll=name != player)
+            try:
+                imports = windows_imports(source, "package member")
+            except RuntimeError as exc:
+                raise ValueError("invalid Windows import table") from exc
+        keys = {dep.lower() for dep in imports}
+        if name == player:
+            # crates/iris-mpv/build.rs always links the shared media runtime.
+            require(any(re.fullmatch(r"(?:lib)?mpv(?:-[0-9]+)?\.dll", key) for key in keys),
+                    "missing media DLL import")
+        for key in keys:
+            require("/" not in key and "\\" not in key and ":" not in key, "invalid Windows DLL name")
+            dependency = siblings.get(key)
+            if dependency is None:
+                require(windows_system_library(key), "missing colocated Windows DLL")
+            elif dependency not in seen:
+                seen.add(dependency)
+                pending.append(dependency)
 
 
 def _check_name(name):
@@ -374,8 +410,7 @@ def _assemble(folder, build, additions, extras, source):
             _write(payload / name, data, executable)
         for name, data in extras.items():
             _write(folder / name, data)
-    executable = item["executable"]
-    _native(_transfer(payload / executable, files[executable]), item)
+    _check_player(payload, item, files)
     records = {f"payload/{item['root']}/{name}": details for name, details in files.items()}
     records.update({name: record(data) for name, data in extras.items()})
     if item["install_type"] == "windows-zip":

@@ -185,7 +185,7 @@ fn scan(center: &mut PluginCenter, root: &Path) {
     center.reconcile(scan);
 }
 
-fn installed(root: &Path) -> (PluginCenter, LocalTrust) {
+pub(in crate::ui::plugins) fn installed(root: &Path) -> (PluginCenter, LocalTrust) {
     let trust = LocalTrust::default();
     let now = SystemTime::now();
     let scope = LocalApproval {

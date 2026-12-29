@@ -28,6 +28,7 @@ pub(super) enum Intent {
     Resume(crate::progress::Resolution),
     Transfer(Transfer),
     Maintenance,
+    MaintenanceAction(Option<Box<super::maintenance::Choice>>),
 }
 
 pub(super) struct Prompt {
@@ -93,7 +94,10 @@ impl Desktop {
             source,
             apply: matches!(
                 intent,
-                Intent::Review(_) | Intent::FolderSkip(_) | Intent::Resume(_)
+                Intent::Review(_)
+                    | Intent::FolderSkip(_)
+                    | Intent::Resume(_)
+                    | Intent::MaintenanceAction(Some(_))
             )
             .then(|| cx.focus_handle()),
             intent,
@@ -180,7 +184,10 @@ impl Desktop {
         };
         let commit = prompt.apply.as_ref() == Some(origin);
         if commit
-            && matches!(prompt.intent, Intent::FolderSkip(_) | Intent::Resume(_))
+            && matches!(
+                prompt.intent,
+                Intent::FolderSkip(_) | Intent::Resume(_) | Intent::MaintenanceAction(_)
+            )
             && !window.is_window_active()
         {
             return;
@@ -189,6 +196,18 @@ impl Desktop {
             return;
         }
         if !self.verify_palette(window, cx) {
+            return;
+        }
+        if commit
+            && let Some(Intent::MaintenanceAction(choice)) = self
+                .palette
+                .as_mut()
+                .and_then(|panel| panel.prompt.as_mut())
+                .map(|prompt| &mut prompt.intent)
+        {
+            if let Some(choice) = choice.take() {
+                self.apply_maintenance(*choice, window, cx);
+            }
             return;
         }
         self.end_prompt(commit, None, window, cx);
@@ -346,7 +365,9 @@ impl Desktop {
             .gap(px(12.))
             .child(prompt.title)
             .when(prompt.apply.is_some(), |v| {
-                let hint = if matches!(prompt.intent, Intent::Resume(_)) {
+                let hint = if matches!(prompt.intent, Intent::MaintenanceAction(_)) {
+                    a.label("上下键滚动，Tab 移至操作按钮，Esc 取消。", "Use ↑ or ↓ to scroll, Tab for actions, Esc to cancel.")
+                } else if matches!(prompt.intent, Intent::Resume(_)) {
                     a.label(
                         "Tab 移至确认按钮。同一资料中本片的续播位置会更新。",
                         "Tab to Apply. This updates the resume position for this media in the current profile.",
@@ -399,7 +420,10 @@ impl Desktop {
                     ))
                     .when_some(prompt.apply.as_ref(), |v, focus| {
                         v.child(
-                            button("palette-apply", a.label("确认应用", "Apply"), focus)
+                            button("palette-apply", match &prompt.intent {
+                                Intent::MaintenanceAction(Some(choice)) => choice.label(a.english()),
+                                _ => a.label("确认应用", "Apply"),
+                            }, focus)
                                 .text_color(rgb(colors.accent)),
                         )
                     }),

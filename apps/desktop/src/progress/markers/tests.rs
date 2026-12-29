@@ -75,15 +75,15 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
             assert_eq!(parsed.items().len(), pass * 2);
             if pass == 0 {
                 for format in [Format::Markdown, Format::Ffmetadata] {
-                    assert!(row.render(format, &player, None, &[]).is_none());
-                    assert!(
-                        row.render(format, &player, Some("gone"), &[Duration::ZERO])
-                            .is_none()
+                    assert_eq!(
+                        row.render(format, &player, None, &[]),
+                        Err(RenderError::Unavailable)
                     );
-                    assert!(
-                        row.render(format, &player, None, &[Duration::ZERO])
-                            .is_some()
+                    assert_eq!(
+                        row.render(format, &player, Some("gone"), &[Duration::ZERO]),
+                        Err(RenderError::Unavailable)
                     );
+                    assert!(row.render(format, &player, None, &[Duration::ZERO]).is_ok());
                 }
                 let (_, write) = tracker.add_marker(&player, target, &row).unwrap();
                 let written = write.await.unwrap();
@@ -241,9 +241,9 @@ async fn check_marker_exports(access: &Access<'_>, player: &Player, target: Targ
         assert!(ff.contains(&format!("title=Marker {number}\n")));
         assert_eq!(ff.matches("[CHAPTER]").count(), 1);
     }
-    assert!(
-        row.render(Format::Markdown, player, Some("gone"), &[])
-            .is_none()
+    assert_eq!(
+        row.render(Format::Markdown, player, Some("gone"), &[]),
+        Err(RenderError::Unavailable)
     );
     let chapters = [Duration::from_millis(2000)];
     let all = row
@@ -359,4 +359,61 @@ async fn check_saved_label(access: &Access<'_>, player: &Player, target: Target,
     }
     let current = access.load_markers(player, target).unwrap().await.unwrap();
     assert_eq!(current.record, saved.record);
+    check_ambiguous_batch(access, player, target, &current).await;
+}
+
+async fn check_ambiguous_batch(access: &Access<'_>, player: &Player, target: Target, row: &Row) {
+    // Same frame as the existing marks. The ID sorts before them.
+    let id = "edge";
+    let mut all = row.decode(target, player).unwrap();
+    assert!(target.add_marker(
+        player,
+        &row.digest,
+        &mut all,
+        id.into(),
+        "原文\\".into(),
+        None
+    ));
+    let count = all.items().len();
+    access
+        .commit_markers(player, target, row, all)
+        .unwrap()
+        .await
+        .unwrap();
+    let snapshot = access.load_markers(player, target).unwrap().await.unwrap();
+    assert_eq!(
+        snapshot.render(Format::Ffmetadata, player, None, &[]),
+        Err(RenderError::TitleContinuation)
+    );
+    let markdown = snapshot
+        .render(Format::Markdown, player, None, &[])
+        .unwrap();
+    assert_eq!(markdown.matches("#t=7810&media=").count(), count);
+    assert!(markdown.contains("原文\\\\\n"));
+    let single = snapshot
+        .render(
+            Format::Ffmetadata,
+            player,
+            Some(id),
+            &[Duration::from_secs(9)],
+        )
+        .unwrap();
+    assert_eq!(single.matches("[CHAPTER]").count(), 1);
+    assert!(single.ends_with("title=原文\\\\"));
+    let directory = TempDir::new().unwrap();
+    let output = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("single.ffmetadata");
+    let token = iris_base::rt::CancelToken::new();
+    let stage = Format::Ffmetadata.stage(&output, &single, &token).unwrap();
+    access
+        .finish_markers(player, target, &snapshot, token, Some(stage))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), single.as_bytes());
+    let current = access.load_markers(player, target).unwrap().await.unwrap();
+    assert_eq!(current.record, snapshot.record);
 }

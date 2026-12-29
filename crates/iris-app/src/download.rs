@@ -120,6 +120,21 @@ impl Download {
             .is_some_and(|(binding, size)| receipt.matches(target, binding, size))
     }
 
+    /// Bind this output's cancellation before rehashing its stored bytes.
+    /// Only this reader is interrupted. A sibling's grant is independent.
+    pub fn reopen_cancellable(
+        mode: ProfileMode,
+        reader: ReadHandle,
+        target: NewFile,
+        receipt: &FileCheckpoint,
+        owner: &CancelToken,
+    ) -> Result<ReopenedDownload, DownloadError> {
+        owner
+            .link(&reader.cancellation())
+            .map_err(|_| ReadError::Revoked)?;
+        Self::reopen(mode, reader, target, receipt)
+    }
+
     /// The picker and the anonymous HTTP resource have both been selected
     /// again. A matching receipt is evidence of bytes, never authorization.
     /// Do not publish or append until the owning profile has claimed it.

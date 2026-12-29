@@ -91,6 +91,23 @@ const BUTTONS: [Button; 17] = [
 ];
 
 impl Reading {
+    fn edit(&mut self, edit: Edit) -> Result<(), Error> {
+        self.source
+            .edit(self.source.version(), edit, &mut self.views)?;
+        // Reversing puts the old first visible row *below* the cursor.
+        // The active list gets keyboard focus back. Keep that occurrence
+        // mounted, without scrolling the other pane away from its anchor.
+        if edit == Edit::Reverse {
+            let view = &mut self.views[self.active];
+            if let Some(index) = self.source.index(view.selected())
+                && view.top(&self.source).is_none_or(|(top, _)| top != index)
+            {
+                view.remember_top(&self.source, index, 0.);
+            }
+        }
+        Ok(())
+    }
+
     // Resolve after the edit: removing a row can move the active descendant
     // and switching panes can change which list is visible.
     fn list_focus_after(&self, action: Button) -> Option<usize> {
@@ -180,10 +197,7 @@ impl Panel {
         } else {
             None
         };
-        if let Err(error) = read
-            .source
-            .edit(read.source.version(), edit, &mut read.views)
-        {
+        if let Err(error) = read.edit(edit) {
             self.status = Some(if error == Error::Limit {
                 appearance.label(
                     "已达到示例列表的数量限制",
@@ -581,6 +595,48 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_keeps_keyboard_target_visible_and_preserves_the_other_anchor() {
+        for active in 0..2 {
+            let source = Feed::new(3, 5);
+            let mut r = Reading {
+                views: [View::new(&source), View::new(&source)],
+                source,
+                split: true,
+                active,
+            };
+            r.edit(Edit::More).unwrap();
+            // End selects the last repost, several rows below the viewport's top.
+            let other = 1 - active;
+            r.views[other].remember_top(&r.source, 5, 7.5);
+            r.views[active].remember_top(&r.source, 58, 12.);
+            r.views[active].select(r.source.rows()[63]);
+            r.views[active].next_attachment(&r.source);
+            let target = r.views[active].locator(&r.source).unwrap();
+            assert_eq!(target.occurrence, 64);
+            assert_eq!(target.post, r.source.rows()[56].post);
+
+            r.edit(Edit::Reverse).unwrap();
+            assert_eq!(r.list_focus_after(Button::Sort), Some(active));
+            assert_eq!(r.views[active].top(&r.source), Some((0, 0.)));
+            assert_eq!(r.views[active].selected(), 64);
+            assert_eq!(
+                r.views[active].locator(&r.source).unwrap().attachment,
+                target.attachment
+            );
+            assert_eq!(r.views[other].top(&r.source), Some((58, 7.5)));
+
+            // An incremental update must not reset an inset. Nor should a
+            // second reverse when the selected row is already the anchor.
+            r.views[active].remember_top(&r.source, 0, 11.);
+            r.edit(Edit::Prepend).unwrap();
+            assert_eq!(r.views[active].top(&r.source), Some((1, 11.)));
+            r.edit(Edit::Reverse).unwrap();
+            assert_eq!(r.views[active].top(&r.source), Some((63, 11.)));
+            assert_eq!(r.views[other].top(&r.source), Some((5, 7.5)));
+        }
+    }
 
     #[test]
     fn list_commands_return_focus_to_the_surviving_selection_in_the_active_pane() {

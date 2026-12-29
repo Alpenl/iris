@@ -496,24 +496,14 @@ impl Desktop {
                 }
             }
             ClearErrors => {
-                dialog.status = if dialog
-                    .inspected
-                    .as_ref()
-                    .is_some_and(|p| self.diagnostics.current_local(p))
-                {
-                    self.diagnostics.clear_local();
-                    a.label(
-                        "已清空本窗口的本机错误计数。",
-                        "Cleared the local error counts for this window.",
-                    )
-                } else {
-                    a.label(
-                        "错误摘要已变化，未清空。请重新查看。",
-                        "The error counts changed. Nothing was cleared. Review them again.",
-                    )
-                };
+                dialog.status = privacy::clear_reviewed(
+                    self.mode,
+                    &mut self.diagnostics,
+                    dialog.inspected.take(),
+                    a,
+                );
                 dialog.errors = None;
-                dialog.edit(window);
+                dialog.inspect_errors(&self.diagnostics);
             }
             Review => dialog.prepare_review(&self.diagnostics, cx),
             Copy | Export => {

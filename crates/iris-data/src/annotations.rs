@@ -1032,6 +1032,10 @@ fn publish_immutable(
 }
 
 pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
+    decode_frame(expected, bytes).map(drop)
+}
+
+fn decode_frame(expected: &str, bytes: &[u8]) -> Result<image::DynamicImage> {
     if bytes.len() > IMAGE_LIMIT {
         return Err(DbError::Limit);
     }
@@ -1045,8 +1049,7 @@ pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
     limits.max_image_height = Some(1000);
     limits.max_alloc = Some(16 << 20);
     reader.limits(limits);
-    reader.decode().map_err(|_| DbError::Corrupt)?;
-    Ok(())
+    reader.decode().map_err(|_| DbError::Corrupt)
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -1055,7 +1058,16 @@ pub enum FrameIssue {
     Damaged(String),
 }
 
+struct VerifiedFrame {
+    bytes: Vec<u8>,
+    pixels: image::DynamicImage,
+}
+
 fn frame_bytes(root: &Path, card: &Card, digest: &str) -> Result<Option<Vec<u8>>> {
+    Ok(read_frame(root, card, digest)?.map(|frame| frame.bytes))
+}
+
+fn read_frame(root: &Path, card: &Card, digest: &str) -> Result<Option<VerifiedFrame>> {
     let path = root.join(card.frame_name(digest));
     if crate::profile::single_file(&path)
         .map_err(|_| DbError::Corrupt)?
@@ -1068,10 +1080,9 @@ fn frame_bytes(root: &Path, card: &Card, digest: &str) -> Result<Option<Vec<u8>>
             io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
             _ => DbError::from(err),
         })?;
-    if let Some(bytes) = &bytes {
-        verify_jpeg(digest, bytes)?;
-    }
-    Ok(bytes)
+    let Some(bytes) = bytes else { return Ok(None) };
+    let pixels = decode_frame(digest, &bytes)?;
+    Ok(Some(VerifiedFrame { bytes, pixels }))
 }
 
 fn export_destination(db: &Database<'_>, path: &Path) -> Result<PathBuf> {
@@ -1112,6 +1123,15 @@ impl Note {
             return Err(DbError::Invalid);
         }
         frame_bytes(&works(db)?, &self.doc.card, digest)
+    }
+
+    /// Decode one saved occurrence. No caller-supplied path or digest can
+    /// select another note's attachment. Verify the same revision as export.
+    pub fn frame_image(&self, db: &Database<'_>, index: usize) -> Result<Option<image::RgbaImage>> {
+        self.verify(db)?;
+        let lines = References::lines(&self.markdown);
+        let (_, _, digest) = lines.frames.get(index).ok_or(DbError::Invalid)?;
+        Ok(read_frame(&works(db)?, &self.doc.card, digest)?.map(|frame| frame.pixels.into_rgba8()))
     }
 
     /// Called only for an explicit destination. The portable Markdown uses

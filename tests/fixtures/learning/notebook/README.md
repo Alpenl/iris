@@ -10,59 +10,9 @@
 
 ## 离线构建
 
-需要 Rust 1.100、已安装的 `wasm32-unknown-unknown` 目标、本机已准备好的锁定依赖、`iris-cli` 和 SDK 0.0.10 的 `validate-manifest`。清单只用 API 0.0.9 已有的能力，协议和 ABI 均为 2。
+需要 Rust 1.100.0、已安装的 `wasm32-unknown-unknown` 目标、本机已准备好的锁定依赖和 `iris-cli`。可从随附的 SDK 0.0.10 源码构建 `validate-manifest`。清单只用 API 0.0.9 已有的能力，协议和 ABI 均为 2。
 
-维护者从仓库根目录导出一次。将 `OUT` 设为尚不存在的仓外绝对路径。下面只重定位导出副本中的 SDK，保留原有笔记工程、锁和源码。
-
-```sh
-(
-set -eu
-python3 -B tools/cli/sdk_reference.py --export-example "$OUT"
-python3 -B - "$OUT" <<'PY'
-from pathlib import Path
-import shutil, sys
-root = Path(sys.argv[1])
-manifest = root / "Cargo.toml"
-text = manifest.read_text(encoding="utf-8")
-if text.count("vendor/iris-plugin-sdk") != 1:
-    raise SystemExit("请检查 SDK 导出目录结构")
-(root / "vendor").rename(root / "crates")
-manifest.write_text(text.replace("vendor/iris-plugin-sdk", "crates/iris-plugin-sdk"), encoding="utf-8")
-project = Path("tests/fixtures/learning/notebook")
-for name in ("Cargo.toml", "Cargo.lock", "plugin.json", "src/lib.rs", "README.md"):
-    out = root / project / name
-    out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(project / name, out)
-PY
-)
-```
-
-作者可带走整个导出目录。以下命令只在该目录内工作。每个副本使用全新的构建目录。只要锁文件或所需依赖缺失就停止，保留诊断。
-
-```sh
-(
-set -eu
-cd -P "$OUT"
-guest=tests/fixtures/learning/notebook
-mkdir build
-iris-cli lint "$guest"
-cargo test --offline --locked --lib --manifest-path "$guest/Cargo.toml" --target-dir "$PWD/build"
-CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s' \
-  "--remap-path-prefix=$PWD=/notebook" \
-  "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-  "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup")" \
-  cargo build --offline --locked --release --target wasm32-unknown-unknown \
-    --manifest-path "$guest/Cargo.toml" --target-dir "$PWD/build"
-mkdir input
-cp "$guest/plugin.json" input/
-cp build/wasm32-unknown-unknown/release/studio_notebook.wasm input/plugin.wasm
-validate-manifest --dir input
-iris-cli check input
-iris-cli pack --out candidate input
-)
-```
-
-另行复核候选归档后，在导出目录运行 `iris-cli check --sha256 "$REVIEWED_SHA256" candidate/studio.notebook-v0.0.1.irisplugin`。本地包仍为 `UNVERIFIED`。CLI 只检查 Wasm 版本头，终端预览会拒绝此类包。
+在仓库根目录运行 `python3 -B tools/cli/sdk_reference.py --export-learning learning`。将整个 `learning/` 目录移到仓库外，按导出目录中的 [README](../../../../tools/cli/templates/learning.md) 运行离线构建和回读命令。媒体笔记的源文件在 `notebook/`，生成的归档名为 `studio.notebook-v0.0.1.irisplugin`。
 
 ## 复核边界
 

@@ -1,7 +1,9 @@
-//! A read-only palette surface. Folder selection and the resulting report
-//! belong to one window and profile session, never to a future import.
+//! Explicit, window-local maintenance. Only a reviewed new preference copy
+//! can be published here. Imports and restores remain offline operations.
+mod backup;
 mod guide;
 mod inspect;
+mod local;
 
 use super::{
     Desktop, Page,
@@ -13,6 +15,7 @@ use guide::Access;
 pub(super) use guide::Topic;
 use inspect::Issue;
 use iris_base::rt::CancelToken;
+pub(super) use local::Choice;
 
 impl Desktop {
     fn maintenance_access(&self, cx: &App) -> Access {
@@ -28,8 +31,16 @@ impl Desktop {
         self.maintenance_access(cx).tip(self.appearance.english())
     }
 
-    pub(super) fn can_preview_legacy(&self, cx: &App) -> bool {
+    pub(super) fn can_maintain_profile(&self, cx: &App) -> bool {
         self.maintenance_access(cx) == Access::Standard
+    }
+
+    fn maintenance_owner(&self, owner: (u64, u64), cx: &App) -> bool {
+        self.can_maintain_profile(cx)
+            && self
+                .profile
+                .as_ref()
+                .is_some_and(|client| owner == (client.profile_id(), client.session_id()))
     }
 
     fn preview_current(
@@ -42,12 +53,7 @@ impl Desktop {
         if !self.still_picking(token, window, cx) {
             return false;
         }
-        if self.can_preview_legacy(cx)
-            && self
-                .profile
-                .as_ref()
-                .is_some_and(|client| owner == (client.profile_id(), client.session_id()))
-        {
+        if self.maintenance_owner(owner, cx) {
             return true;
         }
         let text = Issue::Changed.text(self.appearance.english());
@@ -71,12 +77,25 @@ impl Desktop {
         let english = self.appearance.english();
         let title = topic.title(english);
         if let Some(body) = topic.instructions(english) {
-            self.present_prompt(title, body, Intent::Maintenance, window, cx);
+            let intent = if self.maintenance_access(cx) == Access::Restricted {
+                Intent::Maintenance
+            } else {
+                Choice::CopyGuide(topic).intent()
+            };
+            self.present_prompt(title, body, intent, window, cx);
             return;
         }
-        let Some(client) = self.profile.clone().filter(|_| self.can_preview_legacy(cx)) else {
+        let Some(client) = self
+            .profile
+            .clone()
+            .filter(|_| self.can_maintain_profile(cx))
+        else {
             return;
         };
+        if matches!(topic, Topic::Location | Topic::Backup) {
+            self.review_local_profile(topic, client, window, cx);
+            return;
+        }
         let owner = (client.profile_id(), client.session_id());
         let token = CancelToken::new();
         let body = self.appearance.label(
@@ -151,11 +170,22 @@ mod tests {
         let standard = Menu {
             normal: true,
             profile: true,
-            legacy_preview: true,
+            profile_maintenance: true,
             ..Menu::default()
         };
         let entries = Topic::ALL.map(Item::Maintenance);
         assert_eq!(rows(standard, Page::Maintenance, ""), entries);
+        for (query, topic) in [
+            ("备份偏好", Topic::Backup),
+            ("profile location", Topic::Location),
+            ("资料目录", Topic::Location),
+            ("恢复设置", Topic::Recovery),
+        ] {
+            assert_eq!(
+                rows(standard, Page::Maintenance, query),
+                [Item::Maintenance(topic)]
+            );
+        }
         for other in [
             Menu::default(),
             Menu {
@@ -175,14 +205,22 @@ mod tests {
                 ..standard
             },
             Menu {
-                legacy_preview: false,
+                profile_maintenance: false,
                 ..standard
             },
         ] {
             assert!(rows(other, Page::Settings, "").contains(&Item::Page(Page::Guide)));
             assert!(rows(other, Page::Guide, "").contains(&Item::Page(Page::Maintenance)));
             for page in [Page::Commands, Page::Settings] {
-                for query in ["backup 旧资料", "导入旧资料", "Import and recovery"] {
+                for query in [
+                    "backup 旧资料",
+                    "导入旧资料",
+                    "Import and recovery",
+                    "资料位置",
+                    "备份偏好",
+                    "恢复设置",
+                    "profile location",
+                ] {
                     assert_eq!(rows(other, page, query), [Item::Page(Page::Maintenance)]);
                 }
             }

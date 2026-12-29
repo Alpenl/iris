@@ -215,6 +215,18 @@ fn publish(
                 )?;
             }
             let screen = &frame.screen;
+            if !screen.permissions.is_empty() {
+                let names = screen
+                    .permissions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                writeln!(
+                    output,
+                    "Requested permissions · {} · none granted",
+                    names.join(", ")
+                )?;
+            }
             writeln!(
                 output,
                 "{} · sample window {} · {} s",

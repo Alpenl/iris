@@ -42,6 +42,10 @@ fn discarding_requires_a_distinct_confirmation_and_default_focus_stays_on_cancel
         assert!(!initial.contains(&Action::Pair(PairAction::Add)));
         assert!(!initial.contains(&Action::DiscardSave));
         assert_eq!(initial.contains(&Action::RestoreSave), matches);
+        assert_eq!(
+            initial.contains(&Action::Pair(PairAction::AddRestore)),
+            matches
+        );
         assert!(save.take_target(Start::New).is_none());
         assert!(save.take_target(Start::Discard).is_none());
         if !matches {

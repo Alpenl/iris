@@ -1,8 +1,10 @@
 //! Only the already displayed, validated page is available here. Paragraph
 //! navigation does not run a guest and cannot manufacture a page key.
 mod actions;
+mod find;
 mod navigation;
 mod paragraph;
+mod search;
 pub(super) mod storage;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,10 @@ pub(super) enum Control {
     Locate,
     Forget,
     Annotate,
+    Find,
+    FindNext,
+    FindPrevious,
+    CloseFind,
 }
 
 impl Control {
@@ -47,6 +53,10 @@ impl Control {
             Next => ("viewer-reading-next", "下一段", "Next passage"),
             Smaller => ("viewer-reading-smaller", "缩小字号", "Smaller text"),
             Larger => ("viewer-reading-larger", "放大字号", "Larger text"),
+            Find => ("viewer-find", "查找本页", "Find on this page"),
+            FindNext => ("viewer-find-next", "下一处", "Next match"),
+            FindPrevious => ("viewer-find-previous", "上一处", "Previous match"),
+            CloseFind => ("viewer-find-close", "关闭查找", "Close find"),
             Save if remembered => (
                 "viewer-reading-save",
                 "替换本机书签与字号",
@@ -95,6 +105,7 @@ enum Bookmarks {
 #[derive(Default)]
 pub(super) struct State {
     sections: Sections,
+    search: Option<search::Search>,
     visits: Visits,
     changed: bool,
     pub(super) viewport: viewport::Viewport,
@@ -118,6 +129,7 @@ impl State {
     }
 
     fn reset_page(&mut self, text: &str) {
+        self.search = None;
         self.sections.reset(text);
         self.changed = false;
         self.viewport = viewport::Viewport::default();
@@ -215,6 +227,12 @@ impl State {
             return;
         }
         let mut add = |control| actions.push(Action::Read(control));
+        if self.search.is_some() {
+            add(FindNext);
+            add(FindPrevious);
+            add(CloseFind);
+            return;
+        }
         if let Some(i) = self.sections.index() {
             add(Full);
             if i > 0 {
@@ -235,6 +253,7 @@ impl State {
             add(Start);
         }
         if self.sections.count() != 0 {
+            add(Find);
             if self.sections.size() > 12. {
                 add(Smaller);
             }

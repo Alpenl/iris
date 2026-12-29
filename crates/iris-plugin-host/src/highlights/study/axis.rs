@@ -10,6 +10,17 @@ pub struct SourceClock {
 }
 
 impl SourceClock {
+    /// SubRip already stores elapsed milliseconds. A published cue is
+    /// independent of the cursor and playback speed of its producing job.
+    pub fn subrip_interval(pts: Range<i64>, duration_ms: u64) -> Option<Range<u64>> {
+        Self {
+            zero_pts: 0,
+            numerator: 1,
+            denominator: 1000,
+        }
+        .interval(pts.start, pts, duration_ms, None)
+    }
+
     /// Floor both ends of each half-open interval using the same origin.
     /// Adjacent boundaries therefore stay identical across a restart.
     pub(super) fn position(self, pts: i64) -> Option<u64> {

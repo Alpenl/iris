@@ -2,6 +2,7 @@
 //! Only the current preview is rendered. No document is sent to a plugin.
 mod actions;
 mod export;
+mod frames;
 mod lines;
 mod render;
 mod source;
@@ -38,6 +39,11 @@ enum Action {
     Links,
     PreviousLink,
     NextLink,
+    Frames,
+    PreviousFrame,
+    NextFrame,
+    FrameLine,
+    Zoom(frames::Scale),
     Jump,
     Quote,
     Undo,
@@ -60,6 +66,7 @@ enum Page {
     Search,
     Lines(usize),
     Links(usize),
+    Frame,
     Undo,
     Edit(Edit),
     Picking(Selection),
@@ -74,6 +81,9 @@ pub(super) struct Notes {
     dialog: FocusHandle,
     _window: [Subscription; 2],
     history: History,
+    frame_at: Option<frames::Location>,
+    frame_from: frames::Origin,
+    frame: Option<frames::Preview>,
     excerpt: Option<String>,
     page: Page,
     field: Entity<SingleLine>,
@@ -143,7 +153,36 @@ impl Notes {
             Page::Search => vec![Back, Find],
             Page::Edit(_) if self.conflict => vec![Back, SaveCopy, Copy, Save],
             Page::Edit(_) => vec![Back, Save, Copy],
-            Page::Lines(_) => vec![Back, PreviousLine, NextLine, Change],
+            Page::Lines(line) => {
+                let mut actions = vec![Back, PreviousLine, NextLine, Change];
+                if self.history.document.as_ref().is_some_and(|doc| {
+                    frames::Location::first(doc, self.frame_at, Some(line)).is_some()
+                }) {
+                    actions.push(Frames);
+                }
+                actions
+            }
+            Page::Frame => {
+                let mut actions = vec![Back, FrameLine];
+                if self
+                    .history
+                    .document
+                    .as_ref()
+                    .is_some_and(|doc| doc.frames.len() > 1)
+                {
+                    actions.extend([PreviousFrame, NextFrame]);
+                }
+                if let Some(frames::Preview::Image(image)) = &self.frame {
+                    use frames::Scale::*;
+                    actions.extend(
+                        [Fit, Actual, Double]
+                            .into_iter()
+                            .filter(|s| *s != image.scale)
+                            .map(Zoom),
+                    );
+                }
+                actions
+            }
             Page::Links(index) => {
                 let mut actions = vec![Back];
                 if self
@@ -167,6 +206,7 @@ impl Notes {
             }
             Page::Undo => vec![Back, ConfirmUndo],
             Page::Confirm(_) => vec![Back, Confirm],
+            Page::Issues if self.frame_at.is_some() => vec![Back, Frames],
             Page::Picking(_) | Page::Issues => vec![Back],
             Page::Browse => {
                 let mut actions = vec![Close, History, Search, New];
@@ -180,6 +220,9 @@ impl Notes {
                     actions.push(Append);
                     if !doc.links.is_empty() {
                         actions.push(Links);
+                    }
+                    if !doc.frames.is_empty() {
+                        actions.push(Frames);
                     }
                     if self
                         .history
@@ -205,6 +248,9 @@ impl Notes {
     }
 
     fn mount(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        if self.page != Page::Frame {
+            self.frame = None;
+        }
         self.controls = self
             .actions()
             .into_iter()
@@ -215,7 +261,12 @@ impl Notes {
         } else if self.preview()
             && matches!(
                 self.page,
-                Page::Browse | Page::Interrupted | Page::Issues | Page::Lines(_) | Page::Links(_)
+                Page::Browse
+                    | Page::Interrupted
+                    | Page::Issues
+                    | Page::Lines(_)
+                    | Page::Links(_)
+                    | Page::Frame
             )
         {
             self.document.clone()
@@ -231,10 +282,27 @@ impl Notes {
         self.mount(window, cx);
     }
 
+    fn leave_frame(&mut self) {
+        if self.page != Page::Frame {
+            return;
+        }
+        self.frame = None;
+        self.scroll = ScrollHandle::new();
+        self.page = match self.frame_from {
+            frames::Origin::Browse => Page::Browse,
+            frames::Origin::Line(line) => Page::Lines(line),
+            frames::Origin::Issues(first) => {
+                self.frame_at = Some(first);
+                Page::Issues
+            }
+        };
+    }
+
     fn stop(&mut self) {
         if let Some(token) = self.pending.take() {
             token.cancel();
         }
+        self.leave_frame();
         if matches!(self.page, Page::Picking(_) | Page::Confirm(_) | Page::Undo) {
             self.page = Page::Browse;
         }
@@ -247,7 +315,10 @@ impl Notes {
         if matches!(self.page, Page::Picking(_)) {
             return;
         }
-        if self.pending.is_some() || self.destination.is_some() || self.page == Page::Undo {
+        if self.pending.is_some()
+            || self.destination.is_some()
+            || matches!(self.page, Page::Undo | Page::Frame)
+        {
             self.stop();
             self.status = self
                 .appearance
@@ -386,6 +457,25 @@ impl Notes {
                 "播放目标已更换，未跳转。",
                 "The playback target changed. No seek was sent.",
             ),
+            Ok(Reply::Frame(at, decoded)) => {
+                if self.page == Page::Frame
+                    && self.frame_at == Some(at)
+                    && self
+                        .history
+                        .document
+                        .as_ref()
+                        .is_some_and(|doc| at.current(doc).is_some())
+                {
+                    self.frame = Some(decoded.mount(window, cx));
+                    next_page = Page::Frame;
+                    ""
+                } else {
+                    a.label(
+                        "笔记已更换，请重新选择帧图。",
+                        "The note changed. Select the frame again.",
+                    )
+                }
+            }
             Ok(Reply::Saved(doc)) => {
                 let new_copy = doc.copy
                     && self
@@ -439,7 +529,13 @@ impl Notes {
                 "Exported original, portable Markdown and attachments.",
             ),
             Ok(Reply::Exported(issues)) => {
-                let (message, list) = export::report(&issues, a.english());
+                let (message, mut list) = export::report(&issues, a.english());
+                self.frame_at = self.history.document.as_ref().and_then(|doc| {
+                    let (first, rows) = frames::omitted(doc, &issues, a.english())?;
+                    list.push_str("\n\n");
+                    list.push_str(&rows);
+                    Some(first)
+                });
                 self.issues = list;
                 self.page = Page::Issues;
                 self.document = cx.focus_handle();
@@ -448,6 +544,7 @@ impl Notes {
                 return;
             }
             Err(e) => {
+                self.leave_frame();
                 let exporting = matches!(self.page, Page::Confirm(_));
                 if exporting {
                     self.page = Page::Browse;
@@ -593,6 +690,9 @@ impl Desktop {
             dialog: cx.focus_handle(),
             _window: Self::watch_study_window(window, cx),
             history: History::default(),
+            frame_at: None,
+            frame_from: frames::Origin::Browse,
+            frame: None,
             excerpt: None,
             page: Page::Browse,
             field: cx.new(|cx| {
@@ -639,12 +739,31 @@ impl Desktop {
         }
         let changed = match &request {
             Request::Write(Edit::New(Some(target)), _) => media != Some(*target),
+            Request::Frame(at) => {
+                d.frame_at != Some(*at)
+                    || d.history
+                        .document
+                        .as_ref()
+                        .is_none_or(|doc| at.current(doc).is_none())
+            }
             Request::Write(Edit::Quote(link), _) | Request::Seek(link) => {
                 cut != Some(link.cut) || d.selection() != Some(link.selection)
             }
             _ => false,
         };
         if changed {
+            if d.page == Page::Frame {
+                d.leave_frame();
+                d.show(
+                    self.appearance.label(
+                        "笔记已更换，请重新选择帧图。",
+                        "The note changed. Select the frame again.",
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
             d.show(
                 self.appearance.label(
                     "当前媒体已改变，请重新选择。",
@@ -662,6 +781,7 @@ impl Desktop {
         let worker = token.clone();
         let returning = matches!(request, Request::Return(_));
         let Ok(job) = profile.submit(move |db| source::run(db, owner, &worker, request)) else {
+            d.leave_frame();
             if matches!(d.page, Page::Confirm(_)) {
                 d.page = Page::Browse;
             }

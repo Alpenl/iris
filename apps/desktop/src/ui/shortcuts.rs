@@ -1,16 +1,18 @@
 //! Translate physical GPUI events after modal/composition routing and before
 //! the player's local controls. No raw fallback for an unbound shortcut.
 mod dispatch;
+mod hints;
 mod pointer;
 mod profile;
 
 use super::Desktop;
 use dispatch::Decision;
 pub(super) use dispatch::WindowKeys;
-use gpui::{Context, KeyDownEvent, KeyUpEvent, Keystroke, Window};
+use gpui::{Context, Div, KeyDownEvent, KeyUpEvent, Keystroke, Stateful, Window, prelude::*};
+pub(super) use hints::photo_help;
 use iris_app::{
     LoadId, Phase,
-    shortcuts::{Chord, Content, Focus},
+    shortcuts::{Chord, Command, Content, Focus},
 };
 pub use profile::{FileError, export_for_json, export_json, preview_for_json, preview_json};
 
@@ -20,6 +22,25 @@ fn physical(stroke: &Keystroke) -> Option<Chord> {
 }
 
 impl Desktop {
+    /// AccessKit Windows exposes the description as UIA FullDescription.
+    /// Keep the name stable and also set the dedicated shortcut property.
+    pub(super) fn with_shortcut_hint(
+        &self,
+        button: Stateful<Div>,
+        command: Command,
+    ) -> Stateful<Div> {
+        let hint = hints::button(
+            &self.keymap,
+            self.shortcut_content(),
+            command,
+            self.appearance,
+            |other| self.command_available(other, self.command_owner()),
+        );
+        button
+            .when_some(hint.shortcut, |v, keys| v.aria_keyshortcuts(keys))
+            .when_some(hint.description, |v, text| v.aria_description(text))
+    }
+
     /// None means that dispatch is complete, including when the editor or a
     /// focused GPUI button should keep the event. Some goes to local handlers.
     pub(super) fn shortcut_down(
