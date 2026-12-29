@@ -3,11 +3,17 @@
 use crate::db::{Database, DbError};
 use iris_base::{
     bounded_json,
-    fs_util::{FileStamp, atomic_write_private_checked, read_stamped_file_bounded},
+    fs_util::{
+        FileStamp, atomic_write_private_checked, new_file::NewFile, read_stamped_file_bounded,
+    },
     text::has_control_or_bidi,
 };
 use serde::{Deserialize, Serialize};
-use std::io::{self, Cursor, ErrorKind, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Cursor, ErrorKind, Write},
+    path::Path,
+};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 const FILE: &str = "feedback-draft.json";
@@ -23,12 +29,20 @@ struct Stored {
     author: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Revision {
     profile: u64,
     session: u64,
     generation: u64,
     stamp: Option<FileStamp>,
+}
+
+impl Revision {
+    /// Order notifications within this profile session only. A generation
+    /// alone is not a comparison token for a replace or a restore.
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
 }
 
 pub struct Draft {
@@ -138,14 +152,41 @@ pub fn replace(
     })
 }
 
-/// Package the already normalized screenshot and the exact reviewed text
-/// as a single offline artifact. No profile identifier or source names.
-pub fn archive(text: &str, screenshot: &[u8]) -> io::Result<Vec<u8>> {
-    if text.is_empty()
-        || text.len() > MAX_DRAFT_BYTES
-        || screenshot.len() > SCREENSHOT_BYTES
-        || !screenshot.starts_with(b"\x89PNG\r\n\x1a\n")
-    {
+/// Write just the reviewed snapshot to a fresh file in the selected folder.
+/// No profile, receipt, attachment path or automatic report queue is involved.
+pub fn export(
+    folder: &Path,
+    text: &str,
+    screenshot: Option<&[u8]>,
+    mut allowed: impl FnMut() -> bool,
+) -> io::Result<()> {
+    if !allowed() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    if text.is_empty() || text.len() > MAX_DRAFT_BYTES {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let name = if screenshot.is_some() {
+        "iris-feedback.zip"
+    } else {
+        "iris-feedback.txt"
+    };
+    let output = NewFile::selected(&folder.join(name))?;
+    let bytes = match screenshot {
+        Some(png) => Cow::Owned(archive(text, png)?),
+        None => Cow::Borrowed(text.as_bytes()),
+    };
+    if !allowed() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    let mut pending = output.stage(bytes.len() as u64, None)?;
+    pending.append(&bytes)?;
+    pending.publish(allowed)?;
+    Ok(())
+}
+
+fn archive(text: &str, screenshot: &[u8]) -> io::Result<Vec<u8>> {
+    if screenshot.len() > SCREENSHOT_BYTES || !screenshot.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(ErrorKind::InvalidInput.into());
     }
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
@@ -263,22 +304,92 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"{invalid");
     }
 
+    // A synthetic 1 × 1 opaque RGBA PNG. No path or metadata.
+    const PIXEL: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 144, 183, 175, 255,
+        15, 0, 3, 59, 1, 221, 36, 178, 204, 120, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
     #[test]
-    fn portable_zip_contains_only_the_two_reviewed_entries() {
-        use std::io::Read;
-        let text = "测试内容\n\n本机错误摘要\nplayer open 1\n";
-        let bytes = b"\x89PNG\r\n\x1a\nreviewed";
-        let mut zip = zip::ZipArchive::new(Cursor::new(archive(text, bytes).unwrap())).unwrap();
+    fn a_published_zip_contains_exactly_the_reviewed_files_and_no_source_names() {
+        use std::{fs, io::Read};
+        let destination = TempDir::new().unwrap();
+        let text = "  测试内容 🎬  \n\n本机错误摘要\nplayer open 1\n";
+        export(destination.path(), text, Some(PIXEL), || true).unwrap();
+        let target = destination.path().join("iris-feedback.zip");
+        let mut zip = zip::ZipArchive::new(fs::File::open(&target).unwrap()).unwrap();
         assert_eq!(zip.len(), 2);
         for (name, expected) in [
             ("iris-feedback.txt", text.as_bytes()),
-            ("screenshot.png", bytes.as_slice()),
+            ("screenshot.png", PIXEL),
         ] {
+            let entry = zip.by_name(name).unwrap();
+            assert_eq!(entry.compression(), CompressionMethod::Stored);
+            assert_eq!(entry.size(), expected.len() as u64);
             let mut body = Vec::new();
-            zip.by_name(name).unwrap().read_to_end(&mut body).unwrap();
+            entry
+                .take((expected.len() + 1) as u64)
+                .read_to_end(&mut body)
+                .unwrap();
             assert_eq!(body, expected);
         }
-        assert!(archive(text, &vec![0; SCREENSHOT_BYTES + 1]).is_err());
-        assert!(archive(text, b"synthetic").is_err());
+        drop(zip);
+        let before = fs::read(&target).unwrap();
+        let error = export(destination.path(), "其他窗口", Some(PIXEL), || true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(before, fs::read(target).unwrap());
+        assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn malformed_and_oversized_attachments_never_fall_back_to_text_delivery() {
+        let dir = TempDir::new().unwrap();
+        let mut excess = PIXEL.to_vec();
+        excess.resize(SCREENSHOT_BYTES + 1, 0);
+        for picture in [excess.as_slice(), b"synthetic", b""] {
+            let error =
+                export(dir.path(), "仅随确认的截图导出", Some(picture), || true).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancel_or_a_new_owner_after_staging_never_publishes_our_bytes() {
+        use std::fs;
+        for screenshot in [None, Some(PIXEL)] {
+            let file = if screenshot.is_some() {
+                "iris-feedback.zip"
+            } else {
+                "iris-feedback.txt"
+            };
+            for cancel in [true, false] {
+                let dir = TempDir::new().unwrap();
+                let target = dir.path().join(file);
+                let mut staged = false;
+                let error = export(dir.path(), "等待发布的文字", screenshot, || {
+                    if !staged && fs::read_dir(dir.path()).unwrap().next().is_some() {
+                        staged = true;
+                        assert!(!target.exists());
+                        if cancel {
+                            return false;
+                        }
+                        fs::write(&target, b"other publisher").unwrap();
+                    }
+                    true
+                })
+                .unwrap_err();
+                assert!(staged);
+                if cancel {
+                    assert_eq!(error.kind(), ErrorKind::Interrupted);
+                    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+                } else {
+                    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                    assert_eq!(fs::read(target).unwrap(), b"other publisher");
+                    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+                }
+            }
+        }
     }
 }

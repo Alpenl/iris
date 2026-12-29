@@ -30,13 +30,11 @@ impl Desktop {
         binding: &Configuration,
         cx: &Context<Self>,
     ) -> bool {
+        let center = self.plugin_owner().read(cx);
         profile(self.mode) == ProfileMode::Normal
             && self.player.phase() != Phase::Closed
-            && self
-                .plugin_owner()
-                .read(cx)
-                .matches_profile(self.plugin_scope())
-            && self.plugin_owner().read(cx).live_configuration(binding)
+            && center.matches_profile(self.plugin_scope())
+            && center.live_configuration(binding)
     }
 
     pub(in crate::ui) fn remove_configuration(
@@ -119,7 +117,7 @@ impl Desktop {
                 &page.snapshot,
                 &review.plan,
                 self.appearance.colors(),
-                review.profile.map_or(0, |p| p.0),
+                review.profile,
                 consent,
             );
             if result.is_ok() {

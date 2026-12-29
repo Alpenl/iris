@@ -21,7 +21,6 @@ use iris_app::{
     diagnostics::{Diagnostics, LocalPreview},
 };
 use iris_base::rt::CancelToken;
-use iris_data::feedback::Draft;
 use picture::Picture;
 use std::sync::Arc;
 
@@ -43,7 +42,7 @@ struct Owner {
 
 struct Job {
     token: CancelToken,
-    writing: bool,
+    command: Command,
 }
 
 impl Drop for Job {
@@ -57,8 +56,8 @@ pub(super) struct Feedback {
     prior: gpui::WeakFocusHandle,
     prior_load: Option<iris_app::LoadId>,
     field: Entity<SingleLine>,
-    saved: Option<Draft>,
-    review: Option<Arc<FeedbackPreview>>,
+    drafts: jobs::Drafts,
+    review: Option<Arc<export::Review>>,
     picture: Option<Picture>,
     pending_picture: bool,
     enlarged: bool,
@@ -78,16 +77,19 @@ impl Feedback {
         if self.owner.profile.is_none() {
             return Storage::Off;
         }
-        match &self.saved {
-            Some(saved) if saved.text().is_some() => Storage::Written,
-            Some(_) => Storage::Empty,
-            None => Storage::Retry,
-        }
+        self.drafts.storage()
     }
 
     fn mount(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         self.document = cx.focus_handle();
         self.scroll = ScrollHandle::new();
+        self.rebuild_actions(cx);
+        let focus = self.primary(cx).clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn rebuild_actions(&mut self, cx: &mut Context<Desktop>) {
         self.buttons = flow::choices(
             self.page,
             self.storage(),
@@ -99,9 +101,6 @@ impl Feedback {
         .into_iter()
         .map(|cmd| (cmd, cx.focus_handle()))
         .collect();
-        let focus = self.primary(cx).clone();
-        window.focus(&focus, cx);
-        cx.notify();
     }
 
     fn primary<'a>(&'a self, cx: &'a gpui::App) -> &'a FocusHandle {
@@ -153,12 +152,13 @@ impl Feedback {
             self.status = "错误摘要已变化，请重新查看并选择。";
             return;
         }
-        self.review = Some(Arc::new(report));
+        let png = self.picture.as_ref().map(|p| p.png.clone());
+        self.review = Some(Arc::new(export::Review::new(report, png)));
         self.page = Page::Review;
     }
 
     fn restore(&mut self, cx: &mut Context<Desktop>, window: &mut Window) {
-        let Some(body) = self.saved.as_ref().and_then(Draft::text) else {
+        let Some(body) = self.drafts.shown() else {
             return;
         };
         let field = cx.new(|cx| {
@@ -206,7 +206,7 @@ impl Desktop {
                 .downgrade(),
             prior_load: self.command_owner(),
             field: cx.new(|cx| SingleLine::new(Purpose::Feedback, cx)),
-            saved: None,
+            drafts: jobs::Drafts::default(),
             review: None,
             picture: None,
             pending_picture: false,
@@ -272,6 +272,9 @@ impl Desktop {
         }
         dialog.status = "";
         match command {
+            Back if dialog.page == Page::Draft && dialog.review.is_some() => {
+                dialog.page = Page::Review;
+            }
             Back => dialog.edit(window),
             Help => dialog.page = Page::Help,
             Source | Release | Security | Plugins => {
@@ -281,22 +284,19 @@ impl Desktop {
                 }
             }
             Cancel => {
-                let writing = dialog.work.take().is_some_and(|job| job.writing);
-                dialog.status = if writing {
-                    "已请求停止写入，请重新读取草稿以核对结果。"
-                } else if dialog.page == Page::Review {
-                    "已请求取消导出，请核对所选文件夹。"
-                } else {
-                    "已取消。"
+                dialog.status = match dialog.work.take().map(|job| job.command) {
+                    Some(Save | Replace | Delete) => {
+                        dialog.drafts.forget();
+                        dialog.edit(window);
+                        "已请求停止写入，请重新读取草稿以核对结果。"
+                    }
+                    Some(Export) => "已请求取消导出，请核对所选文件夹。",
+                    _ => "已取消。",
                 };
-                if writing {
-                    dialog.saved = None;
-                    dialog.edit(window);
-                }
             }
-            Retry | Save | Replace | Delete => self.draft_job(&mut dialog, command, window, cx),
-            ShowDraft => dialog.page = Page::Draft,
-            Restore => dialog.restore(cx, window),
+            Retry | ShowDraft | Restore | Save | Replace | Delete => {
+                self.draft_job(&mut dialog, command, window, cx);
+            }
             Pick => self.pick_picture(&mut dialog, window, cx),
             Inspect => {
                 dialog.enlarged = false;
@@ -333,6 +333,20 @@ impl Desktop {
                 dialog.errors = None;
                 dialog.status = "已移除错误摘要。";
             }
+            CopyErrors => {
+                let copied = dialog
+                    .inspected
+                    .take()
+                    .and_then(|ticket| self.diagnostics.export_local(ticket, str::to_owned));
+                if let Some(text) = copied {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    dialog.inspected = self.diagnostics.preview_local(|_| {});
+                    dialog.status = "已复制所示错误计数，未添加到反馈。";
+                } else {
+                    dialog.edit(window);
+                    dialog.status = "错误摘要已变化，未复制。请重新查看。";
+                }
+            }
             ClearErrors => {
                 dialog.status = if dialog
                     .inspected
@@ -352,14 +366,16 @@ impl Desktop {
                 if dialog
                     .review
                     .as_ref()
-                    .is_none_or(|r| !r.current(&self.diagnostics))
+                    .is_none_or(|r| !r.report.current(&self.diagnostics))
                 {
                     dialog.edit(window);
                     dialog.errors = None;
                     dialog.status = "错误摘要已失效，请重新预览。";
                 } else if command == Copy {
-                    if let Some(report) = &dialog.review {
-                        cx.write_to_clipboard(ClipboardItem::new_string(report.text().to_owned()));
+                    if let Some(review) = &dialog.review {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            review.report.text().to_owned(),
+                        ));
                         dialog.status = "已复制预览中的文字。";
                     }
                 } else {
@@ -427,9 +443,13 @@ impl Desktop {
             }
             "c" if current
                 && (modifiers.platform || modifiers.control)
-                && dialog.page == Page::Review =>
+                && matches!(dialog.page, Page::Review | Page::Errors) =>
             {
-                Some(Command::Copy)
+                Some(if dialog.page == Page::Errors {
+                    Command::CopyErrors
+                } else {
+                    Command::Copy
+                })
             }
             name if current && plain && dialog.page != Page::Edit => {
                 let mut offset = dialog.scroll.offset();

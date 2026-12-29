@@ -43,6 +43,9 @@ enum Action {
     ConfirmSave,
     PauseSave,
     ResumeSave,
+    KeepSave,
+    RestoreSave,
+    DiscardSave,
     CancelSave,
     Row(usize),
     Up,
@@ -290,22 +293,28 @@ impl Desktop {
             | Action::ConfirmSave
             | Action::PauseSave
             | Action::ResumeSave
+            | Action::KeepSave
+            | Action::RestoreSave
+            | Action::DiscardSave
             | Action::CancelSave => {
-                panel.save_action(action, window, cx);
+                panel.save_action(action, self.profile.clone(), window, cx);
                 return;
             }
             Action::Open => {
                 let (Some(session), Some(index)) = (&mut panel.session, panel.selected) else {
                     return;
                 };
-                if !self.pdf_engine.available() {
-                    panel.notice = Some("缺少已验证的离线 PDF 组件，未读取文件。仍可另存。");
-                    cx.notify();
+                let Some(item) = session.rows().get(index) else {
                     return;
-                }
-                if matches!(session.rows().get(index).map(|e|&e.target), Some(Target::File{size:Some(n),..}) if *n>crate::platform::pdf::MAX_INPUT_BYTES)
-                {
-                    panel.notice = Some("文件超过离线 PDF 组件的 64 MiB 上限。仍可另存。");
+                };
+                let Target::File {
+                    size: Some(size), ..
+                } = &item.target
+                else {
+                    return;
+                };
+                if let Some(reason) = Self::pdf_selection_error(&item.name, *size, cx) {
+                    panel.notice = Some(reason);
                     cx.notify();
                     return;
                 }

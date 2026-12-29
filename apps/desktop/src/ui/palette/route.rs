@@ -28,6 +28,7 @@ pub(super) enum Operation {
     Filmstrip,
     Subtitle,
     Marker,
+    Screenshot,
     Jump,
     Quit,
 }
@@ -84,6 +85,7 @@ impl Target {
             ToggleSubs | CycleSub | SubSeekPrev | SubSeekNext | SubDelayBack | SubDelayForward
             | SubDelayReset | LoadSubtitle => Operation::Subtitle,
             TogglePause => Perform(Action::Toggle),
+            TakeScreenshot if video => Operation::Screenshot,
             JumpToTime if timed => Operation::Jump,
             AddTimeMarker | PrevTimeMarker | NextTimeMarker if timed => Operation::Marker,
             SeekBack if timed => Perform(Action::SeekBy(-5)),
@@ -162,6 +164,7 @@ mod tests {
             OpenPrev,
             CycleAudio,
             PhotoTrash,
+            TakeScreenshot,
             ToggleStatsHud,
         ] {
             assert!(idle.plan(cmd, &player, 5).is_none());
@@ -172,6 +175,7 @@ mod tests {
             content: Content::Video,
         };
         assert!(video.plan(TogglePause, &player, 5).is_none());
+        assert!(video.plan(TakeScreenshot, &player, 5).is_none());
         let mut state = State {
             duration: Some(Duration::from_secs(42)),
             chapter: Some(Chapter {
@@ -183,6 +187,15 @@ mod tests {
         };
         assert!(player.observe(id, state));
         assert!(video.plan(PhotoTrash, &player, 5).is_none());
+        assert!(matches!(
+            video.plan(TakeScreenshot, &player, 5),
+            Some(Operation::Screenshot)
+        ));
+        let audio = Target {
+            content: Content::Audio,
+            ..video
+        };
+        assert!(audio.plan(TakeScreenshot, &player, 5).is_none());
         assert!(matches!(
             video.plan(ToggleStatsHud, &player, 5),
             Some(Operation::Stats)
@@ -219,6 +232,7 @@ mod tests {
         player.open("sample".into()).unwrap();
         assert!(video.plan(CycleAspect, &player, 5).is_none());
         assert!(video.plan(AddTimeMarker, &player, 5).is_none());
+        assert!(video.plan(TakeScreenshot, &player, 5).is_none());
     }
 
     #[test]
@@ -258,6 +272,7 @@ mod tests {
             Some(Operation::Filmstrip)
         ));
         assert!(photo.plan(LoadSubtitle, &player, 1).is_none());
+        assert!(photo.plan(TakeScreenshot, &player, 1).is_none());
         assert!(photo.plan(AddTimeMarker, &player, 1).is_none());
         assert!(photo.plan(TogglePause, &player, 1).is_none());
         assert!(photo.plan(CycleAspect, &player, 1).is_none());

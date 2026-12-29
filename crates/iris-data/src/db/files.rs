@@ -61,7 +61,7 @@ impl<'p> Lease<'p> {
 
 // This store uses DELETE journaling. Unknown journals, links and WAL files
 // must survive for explicit recovery, even when the main file is missing.
-fn reject_sidecars(path: &Path) -> Result<(), DbError> {
+pub(super) fn reject_sidecars(path: &Path) -> Result<(), DbError> {
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -90,7 +90,7 @@ fn connect(path: &Path, access: OpenFlags) -> Result<Connection, DbError> {
     Ok(conn)
 }
 
-fn read_only(path: &Path) -> Result<(Connection, FileStamp), DbError> {
+pub(super) fn read_only(path: &Path) -> Result<(Connection, FileStamp), DbError> {
     // A read-only SQLite handle can still initialize a WAL shared-memory
     // file. Check the header before allowing SQLite to open the candidate.
     let (mut file, stamp) = fs_util::open_stamped_file(path)?.ok_or(DbError::Storage)?;
@@ -184,6 +184,7 @@ fn install(
     lease: &Lease<'_>,
     source: Option<&Path>,
     original: Option<&FileStamp>,
+    validate: impl Fn() -> Result<(), DbError>,
 ) -> Result<FileStamp, DbError> {
     let profile = lease.profile.id();
     let path = lease.path()?;
@@ -200,6 +201,7 @@ fn install(
     };
 
     let check = || {
+        validate()?;
         if let Some((source, stamp)) = &baseline {
             reject_sidecars(source)?;
             FileStamp::verify(source, Some(stamp)).map_err(|_| DbError::Stale)?;
@@ -249,19 +251,21 @@ pub(super) fn existing(profile: &Profile, inspect: bool) -> Result<Database<'_>,
         conn,
         lease,
         stamp: Some(stamp),
+        read_only: inspect,
     })
 }
 
 pub(super) fn open<'p>(
     profile: &'p Profile,
     restore: Option<&Path>,
+    validate: impl Fn() -> Result<(), DbError>,
 ) -> Result<Database<'p>, DbError> {
     let _guard = profile.publish_guard()?;
     let lease = Lease::acquire(profile)?;
     let path = lease.path()?;
     reject_sidecars(&path)?;
     let stamp = if FileStamp::read(&path)?.is_none() {
-        install(&lease, restore, None)?
+        install(&lease, restore, None, validate)?
     } else {
         if restore.is_some() {
             return Err(DbError::Conflict);
@@ -277,7 +281,7 @@ pub(super) fn open<'p>(
             drop(reader);
             lease.check(&original)?;
             backup.keep().map_err(|e| e.error)?;
-            install(&lease, Some(&path), Some(&original))?
+            install(&lease, Some(&path), Some(&original), || Ok(()))?
         }
     };
     lease.check(&stamp)?;
@@ -287,5 +291,6 @@ pub(super) fn open<'p>(
         conn,
         lease,
         stamp: Some(stamp),
+        read_only: false,
     })
 }

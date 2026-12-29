@@ -14,7 +14,9 @@ pub(crate) enum Storage {
     Off,
     Retry,
     Empty,
+    /// The writer found a draft but the user has not seen this revision.
     Written,
+    Reviewed,
 }
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum Command {
@@ -43,6 +45,7 @@ pub(crate) enum Command {
     IncludeErrors,
     DetachErrors,
     ClearErrors,
+    CopyErrors,
 }
 
 pub(crate) fn choices(
@@ -63,7 +66,7 @@ pub(crate) fn choices(
             controls.push(Help);
             match storage {
                 Storage::Retry => controls.push(Retry),
-                Storage::Written => controls.push(ShowDraft),
+                Storage::Written | Storage::Reviewed => controls.push(ShowDraft),
                 _ => {}
             }
             if attached {
@@ -74,19 +77,20 @@ pub(crate) fn choices(
             controls.push(if summary { DetachErrors } else { InspectErrors });
             controls.push(Review);
         }
-        Page::Draft if storage == Storage::Written => controls.extend([Delete, Restore]),
+        Page::Draft if storage == Storage::Reviewed => controls.extend([Delete, Restore]),
         Page::Draft => {}
         Page::Review => {
             controls.push(Copy);
             match storage {
                 Storage::Empty => controls.push(Save),
-                Storage::Written => controls.push(Replace),
+                Storage::Written => controls.push(ShowDraft),
+                Storage::Reviewed => controls.push(Replace),
                 _ => {}
             }
             controls.push(Export);
         }
         Page::Picture => controls.extend([Zoom, Keep]),
-        Page::Errors if errors => controls.extend([ClearErrors, IncludeErrors]),
+        Page::Errors if errors => controls.extend([ClearErrors, CopyErrors, IncludeErrors]),
         Page::Errors => {}
         Page::Help => controls.extend([Source, Release, Plugins, Security]),
     }
@@ -135,11 +139,11 @@ mod tests {
         );
         assert!(!edit.contains(&Pick));
         assert_eq!(
-            choices(Page::Draft, Storage::Written, true, false, false, false),
+            choices(Page::Draft, Storage::Reviewed, true, false, false, false),
             [Back, Delete, Restore]
         );
         assert_eq!(
-            choices(Page::Review, Storage::Written, true, false, false, false),
+            choices(Page::Review, Storage::Reviewed, true, false, false, false),
             [Back, Copy, Replace, Export]
         );
         for page in [
@@ -155,6 +159,47 @@ mod tests {
                 [Cancel]
             );
         }
+    }
+
+    #[test]
+    fn discovering_a_peers_draft_cannot_grant_overwrite_or_restore() {
+        for page in [Page::Edit, Page::Review] {
+            let actions = choices(page, Storage::Written, false, false, false, false);
+            assert!(actions.contains(&ShowDraft));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Replace | Save | Delete | Restore))
+            );
+        }
+        assert_eq!(
+            choices(Page::Review, Storage::Written, true, true, false, false),
+            [Back, Copy, ShowDraft, Export]
+        );
+        assert_eq!(
+            choices(Page::Draft, Storage::Written, false, false, false, false),
+            [Back]
+        );
+    }
+
+    #[test]
+    fn stale_draft_actions_disappear_but_review_and_local_copy_remain_independent() {
+        assert_eq!(
+            choices(Page::Draft, Storage::Retry, false, false, true, false),
+            [Back]
+        );
+        assert_eq!(
+            choices(Page::Review, Storage::Retry, true, true, false, false),
+            [Back, Copy, Export]
+        );
+        assert_eq!(
+            choices(Page::Errors, Storage::Off, false, false, true, false),
+            [Back, ClearErrors, CopyErrors, IncludeErrors]
+        );
+        assert_eq!(
+            choices(Page::Errors, Storage::Off, true, true, false, false),
+            [Back]
+        );
     }
 
     #[test]

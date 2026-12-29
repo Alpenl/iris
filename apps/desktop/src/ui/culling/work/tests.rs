@@ -184,7 +184,23 @@ fn compare_rate_filter_confirm_and_reopen_after_disabling() {
             .unwrap();
         let plan = review.prepare(output.clone(), job.clone()).unwrap();
         session.disable();
-        assert!(plan.publish(client, photos, filter, job).await.is_err());
+        assert!(job.check().is_err());
+        assert!(
+            plan.publish(client.clone(), photos.clone(), filter, job)
+                .await
+                .is_err()
+        );
+        assert_eq!(output.read_dir().unwrap().count(), 2);
+
+        // A byte-for-byte replacement must not inherit a selection from
+        // the previously indexed object, even with a newly authorized session.
+        let (_next_index, _next_session, next_job) = authorized(left);
+        let review = copy::Review::selected(client, photos, filter, next_job.clone())
+            .await
+            .unwrap();
+        fs::rename(source.join("b.jpg"), root.join("previous.jpg")).unwrap();
+        fs::write(source.join("b.jpg"), IMAGE).unwrap();
+        assert!(review.prepare(output.clone(), next_job).is_err());
         assert_eq!(output.read_dir().unwrap().count(), 2);
         worker.shutdown().unwrap();
         let reopened = ProfileWorker::start(root, ProfileMode::Normal)

@@ -52,6 +52,10 @@ impl Backend {
         !self.host.revocation().is_cancelled()
     }
 
+    pub(super) fn window_token(&self) -> Option<iris_base::rt::CancelToken> {
+        self.host.revocation().child().ok()
+    }
+
     fn reserve(&self) -> Result<Slot<'_>, Error> {
         self.in_use
             .try_update(Ordering::AcqRel, Ordering::Acquire, |busy| {

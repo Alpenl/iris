@@ -49,6 +49,7 @@ impl Desktop {
             Operation::Filmstrip if !self.filmstrip_available() => None,
             Operation::Subtitle if !self.subtitle_command_available(command) => None,
             Operation::Marker if !self.marker_available(command) => None,
+            Operation::Screenshot if !self.screenshot_available() => None,
             Operation::Stats if !self.stats_available() => None,
             Operation::Trash if !self.photo_trash_available() => None,
             _ => Some(operation),
@@ -71,6 +72,14 @@ impl Desktop {
         }
         if command == Command::PhotoCompare {
             return owner.is_some() && self.begin_culling(window, cx);
+        }
+        if matches!(
+            command,
+            Command::NextHighlight | Command::PlayHighlights | Command::NoteHighlight
+        ) {
+            return owner.is_some()
+                && command.applies(self.shortcut_content())
+                && self.study_command(command, window, cx);
         }
         let Some(operation) = self.plan_command(command, owner) else {
             return false;
@@ -114,6 +123,7 @@ impl Desktop {
             Operation::Filmstrip => self.toggle_filmstrip(window, cx),
             Operation::Subtitle => self.subtitle_command(command, window, cx),
             Operation::Marker => self.marker_command(command, cx),
+            Operation::Screenshot => self.begin_screenshot(window, cx),
             Operation::Stats => self.toggle_stats(cx),
             Operation::Trash => self.begin_photo_trash(window, cx),
             Operation::Jump => self.begin_jump(window, cx),

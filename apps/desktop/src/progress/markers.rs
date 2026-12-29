@@ -9,7 +9,7 @@ use iris_app::{
 };
 use iris_data::{
     db::{Change, Collection, Database, DbError, Record},
-    library::LibraryIndex,
+    library::{IndexError, LibraryIndex},
 };
 use std::{sync::atomic::AtomicBool, time::Duration};
 
@@ -47,8 +47,12 @@ fn digest(
     if !valid(db, target, active) {
         return Err(DbError::Stale);
     }
-    let library = LibraryIndex::open(db).map_err(|_| DbError::Storage)?;
-    target.marker_digest(library.view()).ok_or(DbError::Stale)
+    let entry = LibraryIndex::entry(db, target.media).map_err(|error| match error {
+        IndexError::Database(e) => e,
+        IndexError::Library(_) => DbError::Stale,
+        IndexError::File(_) => DbError::Storage,
+    })?;
+    target.marker_digest(&entry).ok_or(DbError::Stale)
 }
 
 impl Access<'_> {

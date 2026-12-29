@@ -136,6 +136,39 @@ fn independent_bookmark_edits_merge_but_label_conflicts_require_a_choice() {
         .unwrap();
 }
 
+#[test]
+fn concurrent_bookmark_locators_are_kept_as_whole_handles() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _active = login(&mut a, 10, now);
+    let compare = conflict(&a, Category::Bookmark, Value::Bookmark, now);
+    let row = &compare.review(&a, now).unwrap().rows[0];
+    let key = row.key();
+    let wrong = Resolution::Combined {
+        change: id(13),
+        value: Value::NamedList(id(12)),
+    };
+    assert!(matches!(
+        compare.merge(
+            &mut a,
+            stamp(4),
+            stamp(8),
+            now,
+            &[(key, wrong)],
+            |_| panic!()
+        ),
+        Err(PreviewError::InconsistentRecord)
+    ));
+    let compare = conflict(&a, Category::Bookmark, Value::Bookmark, now);
+    compare
+        .merge(&mut a, stamp(4), stamp(8), now, &[], |rows| {
+            assert!(rows[0].local.record.value == Some(Value::Bookmark(id(8))));
+            assert!(rows[0].alternate.unwrap().record.value == Some(Value::Bookmark(id(9))));
+            Some(id(5))
+        })
+        .unwrap();
+}
+
 fn playlist(name: &str, order: &[(u64, &str)]) -> Playlist {
     let profile = ProfileId(local().profile.get());
     let media = MediaKey {
@@ -199,6 +232,40 @@ fn repeated_media_survive_renames_and_delete_edit_never_drops_an_occurrence() {
     assert_eq!(ready.last_row(), 3);
     assert_eq!(ready.version().revision, 5);
 
+    let remote = playlist("C", &[(1, "remote"), (2, "edited")]);
+    let load = |key: Id| {
+        if key == id(8) {
+            Some(&local)
+        } else {
+            Some(&remote)
+        }
+    };
+    let fields = row.playlist_fields((id(2), &base), load, |_| None).unwrap();
+    assert_eq!(fields.unresolved, [Field::ListName, Field::Title(RowId(1))]);
+    assert!(matches!(
+        row.playlist_fields((id(5), &base), load, |_| panic!()),
+        Err(PreviewError::Stale)
+    ));
+    assert!(fields.merged.is_none());
+    let ready = row
+        .playlist_fields((id(2), &base), load, |field| {
+            Some(if field == Field::ListName {
+                Side::Remote
+            } else {
+                Side::Local
+            })
+        })
+        .unwrap()
+        .merged
+        .unwrap();
+    assert_eq!(ready.name(), "C");
+    assert_eq!(ready.rows().len(), 2);
+    assert!(ready.rows()[0].track.media == ready.rows()[1].track.media);
+    assert_eq!(ready.rows()[0].track.title.as_deref(), Some("local"));
+    assert_eq!(ready.rows()[1].track.title.as_deref(), Some("edited"));
+    assert_eq!(ready.last_row(), 3);
+    assert_eq!(ready.version().revision, 5);
+
     let deleted = playlist("A", &[(2, "two")]);
     let fields = row
         .playlist_fields(
@@ -226,4 +293,20 @@ fn repeated_media_survive_renames_and_delete_edit_never_drops_an_occurrence() {
         .unwrap();
     assert_eq!(fields.unresolved, [Field::Order]);
     assert!(fields.merged.is_none());
+    let choice = (
+        row.key(),
+        Resolution::Combined {
+            value: Value::NamedList(id(12)),
+            change: id(13),
+        },
+    );
+    compare
+        .merge(&mut a, stamp(4), stamp(8), now, &[choice], |rows| {
+            assert!(rows[0].local.record.value == Some(Value::NamedList(id(12))));
+            assert_eq!(rows[0].local.base, Some(id(6)));
+            assert_eq!(rows[0].local.change, Some(id(13)));
+            assert!(rows[0].alternate.is_none());
+            Some(id(5))
+        })
+        .unwrap();
 }

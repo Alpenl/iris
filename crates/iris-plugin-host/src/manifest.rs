@@ -4,6 +4,7 @@ use iris_api::{
     v2::{Capability, MESSAGE_LIMIT, Manifest},
 };
 use iris_base::bounded_json::{self, BoundedJsonError};
+use iris_base::fs_util::FileStamp;
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +49,32 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
 
 /// A handle to exactly one registration. Reinstalling the same ID and version,
 /// or looking them up in a different index, cannot resurrect earlier grants.
-#[derive(Clone, Debug)]
-pub struct Registration(Arc<str>);
+#[derive(Clone)]
+pub struct Registration(Arc<str>, Option<Arc<Installation>>);
+
+/// The inert declaration path has no installation identity. An executable
+/// command must originate from this store and this reviewed revision.
+pub(crate) struct Installation {
+    pub(crate) store: Arc<()>,
+    pub(crate) record: FileStamp,
+    pub(crate) digest: [u8; 32],
+}
+
+impl fmt::Debug for Registration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Registration").field(&self.0).finish()
+    }
+}
 
 impl Registration {
+    pub(crate) fn installed(&self, owner: &Arc<()>, record: FileStamp, digest: [u8; 32]) -> bool {
+        self.1.as_ref().is_some_and(|identity| {
+            Arc::ptr_eq(&identity.store, owner)
+                && identity.record == record
+                && identity.digest == digest
+        })
+    }
+
     pub fn id(&self) -> &str {
         &self.0
     }
@@ -109,17 +132,22 @@ impl ManifestIndex {
         if iris_api::is_reserved_official_id(&manifest.id) {
             return Err(ManifestError::ReservedId);
         }
-        self.insert(manifest)
+        self.insert(manifest, None)
     }
 
-    pub(crate) fn insert(&mut self, manifest: Manifest) -> Result<Registration, ManifestError> {
+    pub(crate) fn insert(
+        &mut self,
+        manifest: Manifest,
+        installation: Option<Installation>,
+    ) -> Result<Registration, ManifestError> {
         // Package names can collide on a case-insensitive installation volume.
         // Preserve the exact declared ID in every outward-facing handle.
         let key = manifest.id.to_ascii_lowercase();
         let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(key) else {
             return Err(ManifestError::DuplicateId);
         };
-        let registration = Registration(Arc::from(manifest.id.as_str()));
+        let registration =
+            Registration(Arc::from(manifest.id.as_str()), installation.map(Arc::new));
         slot.insert(Entry {
             registration: registration.clone(),
             manifest,

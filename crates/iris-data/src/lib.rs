@@ -1,6 +1,7 @@
 //! Local storage. Only an explicitly selected, writable Next profile may publish data.
 
 pub mod annotations;
+pub mod backup;
 pub mod config;
 pub mod db;
 pub mod feedback;

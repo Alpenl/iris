@@ -1792,6 +1792,126 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             self.assertEqual(entry["notice_basis"], "upstream-files")
             self.assertEqual((dest / "rust-licenses/rsqlite-vfs-0.2.0/LICENSE").read_bytes(), notice)
 
+    def test_wasmtime_members_keep_declarations_and_require_the_matching_llvm_license(self):
+        import rebuild
+
+        self.assertLessEqual(package.WASMTIME_LICENSE_MEMBERS.keys(), package.METADATA_LICENSE_CRATES)
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        license_id = "Apache-2.0 WITH LLVM-exception"
+        wasm = dict(name="wasmtime", version="51.0.2", source=source, license=license_id,
+                    license_file=None, repository="https://github.com/bytecodealliance/wasmtime")
+        core = dict(name="wasmtime-internal-core", version="51.0.2", source=source,
+                    license=license_id, license_file=None)
+        notice = b"fixture Apache terms and LLVM exception\n"
+        lock = b'[[package]]\nname="wasmtime-internal-core"\nversion="51.0.2"\n'
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "cargo-vendor-config.toml").touch()
+            records = {}
+
+            def stage(row, files):
+                base = row["name"] + "-" + row["version"]
+                crate = root / "rust-vendor" / base
+                manifest = "[package]\n" + "".join(
+                    f'{key} = {json.dumps(row[key])}\n' for key in ("name", "version", "license"))
+                checks = {}
+                for name, body in {**files, "Cargo.toml": manifest.encode()}.items():
+                    path = crate / name
+                    path.parent.mkdir(exist_ok=True, parents=True)
+                    path.write_bytes(body)
+                    checks[name] = package.sha(path)
+                (crate / ".cargo-checksum.json").write_text(json.dumps({"files": checks}))
+                records[base] = (row, checks)
+
+            def collect(member=core, sibling=wasm):
+                rows = [member] + ([sibling] if sibling else [])
+                result = subprocess.CompletedProcess([], 0, json.dumps({"packages": rows}))
+                with patch.object(package.subprocess, "run", return_value=result):
+                    package.rust_notices(root, {}, root / "checkpoint.json", {"vendor": True})
+
+            stage(core, {})
+            stage(wasm, {"LICENSE": notice, "NOTICE.txt": b"upstream attribution",
+                         "src/runtime/vm/gc/enabled/copying.rs": b"// garbage collector"})
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                collect()
+            with patch.object(package, "WASMTIME_LICENSE_SHA256", hashlib.sha256(notice).hexdigest()):
+                for change in (dict(sibling=None), dict(sibling=dict(wasm, repository="https://example.invalid")),
+                               dict(sibling=dict(wasm, license="Apache-2.0")),
+                               dict(sibling=dict(wasm, source="git+file:///other")),
+                               dict(member=dict(core, repository="https://example.invalid")),
+                               dict(sibling=dict(wasm, version="51.0.1")), dict(member=dict(core, license="Apache-2.0")),
+                               dict(member=dict(core, source="git+file:///other"))):
+                    with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "Wasmtime"):
+                        collect(**change)
+                collect()
+                raw = (root / "rust-license-manifest.json").read_bytes()
+                entry, main = json.loads(raw)
+                self.assertEqual(entry["notices"], ["Cargo.toml", "LICENSE"])
+                self.assertEqual(entry["notice_basis"], "upstream-files")
+                self.assertEqual(main["notices"], ["LICENSE", "NOTICE.txt"])
+                self.assertEqual((root / "rust-licenses/wasmtime-internal-core-51.0.2/LICENSE").read_bytes(), notice)
+                notices = package.tree_hashes(root / "rust-licenses")
+                rebuild.verify_notices(raw, lock, records, {}, notices)
+                forged = dict(entry, notices=["Cargo.toml"], notice_basis="published-SPDX-declaration")
+                with self.assertRaisesRegex(ValueError, "license file list"):
+                    rebuild.verify_notices(json.dumps([forged, main]), lock, records, {}, notices)
+                records["wasmtime-51.0.2"][1]["LICENSE"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "shared upstream license"):
+                    rebuild.verify_notices(raw, lock, records, {}, notices)
+
+    def test_wasmtime_gc_modules_are_kept_out_of_the_license_inventory(self):
+        sources = {"src/runtime/vm/gc/enabled/copying.rs", "src/gc/copying.rs", "src/func_environ/gc/copying.rs"}
+        sources.update({"src/copying.rs", "src/tests/copying.rs", "nested/NOTICE.RS", "src/license.rs"})
+        notices = {"COPYING", "LICENSE", "NOTICE", "LICENSE-Apache-2.0_WITH_LLVM-exception",
+                   "nested/NOTICE.txt", "COPYING.LIB", "src/COPYING", "license.spdx"}
+        self.assertEqual(package.license_files(sources | notices), notices)
+
+    def test_objc2_foundation_copying_modules_cannot_replace_published_declarations(self):
+        import rebuild
+
+        versions = ("0.2.2", "0.3.2")
+        self.assertLessEqual({f"objc2-foundation@{version}" for version in versions},
+                             package.resolve_metadata_licenses())
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "cargo-vendor-config.toml").touch()
+            records = {}
+            rows = []
+            for version in versions:
+                row = dict(name="objc2-foundation", version=version, source=rebuild.REGISTRY, license="MIT",
+                           repository="https://github.com/madsmtm/objc2", license_file=None)
+                rows.append(row)
+                slug = f"objc2-foundation-{version}"
+                crate = root / "rust-vendor" / slug
+                (crate / "src/tests").mkdir(parents=True)
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "objc2-foundation"\nversion = "{version}"\nlicense = "MIT"\n')
+                (crate / "src/copying.rs").write_text("pub trait NSCopying {}")
+                (crate / "src/tests/copying.rs").write_text("#[test] fn copy() {}")
+                files = package.tree_hashes(crate)
+                (crate / ".cargo-checksum.json").write_text(json.dumps({"files": files}))
+                records[slug] = (row, files)
+
+            result = subprocess.CompletedProcess([], 0, json.dumps({"packages": rows}))
+            with patch.object(package.subprocess, "run", return_value=result):
+                package.rust_notices(root, {}, root / "checkpoint.json", {"vendor": True})
+            raw = (root / "rust-license-manifest.json").read_bytes()
+            notices = package.tree_hashes(root / "rust-licenses")
+            self.assertEqual(notices, {f"{slug}/Cargo.toml": files["Cargo.toml"]
+                                       for slug, (_, files) in records.items()})
+            lock = (package.ROOT / "Cargo.lock").read_bytes()
+            # Only the two registry crates are present in the synthetic vendor tree.
+            rebuild.verify_notices(raw, lock, records, {}, notices)
+            old = json.loads(raw)
+            wrong = {}
+            for entry in old:
+                self.assertEqual(entry["notice_basis"], "published-SPDX-declaration")
+                slug = f"objc2-foundation-{entry['version']}"
+                entry.update(notice_basis="upstream-files", notices=["src/copying.rs", "src/tests/copying.rs"])
+                wrong.update({f"{slug}/{name}": records[slug][1][name] for name in entry["notices"]})
+            with self.assertRaisesRegex(ValueError, "Rust license file list"):
+                rebuild.verify_notices(json.dumps(old), lock, records, {}, wrong)
+
     def test_metadata_licenses_require_the_verified_manifest_to_match(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -4827,6 +4947,18 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             checkpoint_path.write_text(json.dumps(checkpoint))
             with self.assertRaisesRegex(ValueError, "Rust license inventory"):
                 package.reuse_rust(tampered_prior, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
+
+            # These two files are copied outside rust-licenses and also need an independent source digest.
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                altered = tmp / f"wrong-{name}"
+                shutil.copytree(rust_out, altered)
+                (altered / "unsigned/compliance" / name).write_bytes(b"replacement terms")
+                checkpoint_path = altered / "package-checkpoint.json"
+                checkpoint = json.loads(checkpoint_path.read_bytes())
+                checkpoint["prepared"] = package.tree_hashes(altered / "unsigned")
+                checkpoint_path.write_text(json.dumps(checkpoint))
+                with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "Iris license"):
+                    package.reuse_rust(altered, {"identity": {"application": dict(app_hashes)}}, notices, archive_dir)
 
             # Tampering archive contents AND recomputing tree_hashes/rust_source still fails verify_vendor_archive.
             tampered_tar = tmp / "tampered-tar"

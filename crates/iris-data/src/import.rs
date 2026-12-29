@@ -1,8 +1,9 @@
-//! Explicit, read-only import of a narrow subset of legacy preferences.
+//! Explicit, read-only import of legacy preferences and selected native notes.
 //!
 //! No discovery, automatic migration, permission transfer or fallback.
 //! The caller must already own a normal Next profile. Existing preferences
 //! that differ require a separate target and are never merged or overwritten.
+pub mod notes;
 mod parse;
 mod source;
 
@@ -30,15 +31,26 @@ pub enum ImportError {
     Conflict,
     Expired,
     Target(io::ErrorKind),
+    Database(crate::db::DbError),
 }
 
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "legacy preferences {self:?}")
+        write!(f, "legacy import {self:?}")
     }
 }
 
 impl std::error::Error for ImportError {}
+
+impl From<crate::db::DbError> for ImportError {
+    fn from(error: crate::db::DbError) -> Self {
+        match error {
+            crate::db::DbError::Conflict => Self::Conflict,
+            crate::db::DbError::Stale => Self::TargetChanged,
+            other => Self::Database(other),
+        }
+    }
+}
 
 impl From<io::Error> for ImportError {
     fn from(err: io::Error) -> Self {
@@ -114,7 +126,7 @@ impl Preview {
     }
 
     pub fn source(&self) -> &Path {
-        &self.source.root
+        &self.source.identity.root
     }
 
     pub fn source_bytes(&self) -> u64 {
@@ -180,7 +192,10 @@ impl Preview {
         {
             return Err(ImportError::SourceChanged);
         }
-        let mut config = Config::open(target)?;
+        let mut config = Config::open(target).map_err(|err| match err.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => ImportError::TargetChanged,
+            _ => ImportError::from(err),
+        })?;
         if config.stamp() != self.target || config.preferences() != &self.current {
             return Err(ImportError::TargetChanged);
         }

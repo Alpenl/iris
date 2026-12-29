@@ -61,6 +61,10 @@ impl Subtitles {
     pub(super) fn lyric_gap(&self) -> f32 {
         self.layout.spacing()
     }
+
+    pub(super) fn follow_primary(&self) -> bool {
+        self.layout.follow
+    }
 }
 
 impl Desktop {
@@ -100,7 +104,7 @@ impl Desktop {
         }
     }
 
-    fn attach_subtitle(
+    pub(super) fn attach_subtitle(
         &mut self,
         id: LoadId,
         slot: SubtitleSlot,

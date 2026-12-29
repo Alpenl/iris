@@ -21,7 +21,7 @@ use url::Host;
 
 mod identity;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 

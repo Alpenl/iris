@@ -258,6 +258,8 @@ pub struct TimedSocket {
     idle_timeout: Duration,
     last_read_timeout: Option<Duration>,
     last_write_timeout: Option<Duration>,
+    #[cfg(windows)]
+    read_cancel: Option<HttpCancel>,
 }
 
 impl TimedSocket {
@@ -273,6 +275,8 @@ impl TimedSocket {
             idle_timeout,
             last_read_timeout: Some(initial_timeout),
             last_write_timeout: Some(initial_timeout),
+            #[cfg(windows)]
+            read_cancel: None,
         }
     }
 
@@ -336,6 +340,58 @@ impl TimedSocket {
         Ok(())
     }
 
+    // Winsock shutdown on the registered duplicate does not reliably wake
+    // a synchronous recv already pending on the original socket. Wait for
+    // readability before entering recv, without changing the shared mode,
+    // resetting the idle budget, or retrying a failed read.
+    #[cfg(windows)]
+    fn wait_readable(&self, cancel: &HttpCancel) -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
+        };
+
+        let idle_end = Instant::now() + self.idle_timeout;
+        let end = self
+            .deadline
+            .map_or(idle_end, |deadline| deadline.min(idle_end));
+        let mut descriptor = WSAPOLLFD {
+            fd: self.tcp.as_raw_socket() as SOCKET,
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        loop {
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // This only bounds the cancellation check interval. The original
+            // per-read idle limit and the request deadline both remain fixed.
+            let millis = left.as_millis().clamp(1, 100) as i32;
+            // SAFETY: the descriptor is writable, the socket outlives the
+            // call, and only this reader consumes data from the connection.
+            let ready = unsafe { WSAPoll(&mut descriptor, 1, millis) };
+            if ready < 0 {
+                // SAFETY: read the calling thread's error immediately.
+                return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+            }
+            if ready != 0 {
+                if cancel.is_cancelled() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                if Instant::now() >= end {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                // Read from the original stream even for hangup/error so the
+                // caller gets the actual data, EOF, or native socket error.
+                return Ok(());
+            }
+        }
+    }
+
     pub(super) fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.sync_read_timeout()?;
         self.tcp.peek(buf)
@@ -344,7 +400,14 @@ impl TimedSocket {
 
 impl Read for TimedSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         self.sync_read_timeout()?;
+        #[cfg(windows)]
+        if let Some(cancel) = &self.read_cancel {
+            self.wait_readable(cancel)?;
+        }
         self.tcp.read(buf)
     }
 }
@@ -402,10 +465,17 @@ impl Transport {
                     return false;
                 }
                 let mut byte = [0u8; 1];
+                // A reuse probe deliberately performs a nonblocking read.
+                #[cfg(windows)]
+                let cancel = tls.sock.read_cancel.take();
                 let alive = matches!(
                     tls.read(&mut byte),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock
                 );
+                #[cfg(windows)]
+                {
+                    tls.sock.read_cancel = cancel;
+                }
                 if alive && tls.sock.tcp.set_nonblocking(false).is_err() {
                     return false;
                 }
@@ -759,6 +829,12 @@ fn connect_authorized_with_resolver(
         sock.set_write_timeout(Some(timeout))?;
         (TimedSocket::new(sock, deadline, idle_timeout, timeout), reg)
     };
+    // The request token belongs to the (possibly shared) transfer. Using
+    // the policy's source token would miss the last reader's withdrawal.
+    #[cfg(windows)]
+    if scope.policy.is_some() {
+        tcp.read_cancel = Some(cancel.clone());
+    }
     if options.negotiate_tls && matches!(url.scheme(), "https" | "wss") {
         let sni = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad SNI: {host}"))?;
         let mut conn = rustls::ClientConnection::new(tls_config()?, sni)?;
@@ -899,6 +975,92 @@ mod tests {
         cancel.cancel();
         assert!(!matches!(result.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(n) if n > 0));
         worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    fn windows_read_pair(idle: Duration) -> (TimedSocket, TcpStream) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(idle)).unwrap();
+        (TimedSocket::new(client, None, idle, idle), peer)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_cancellation_stops_an_idle_request_without_socket_shutdown() {
+        use std::{io::Write, sync::mpsc};
+        let (mut socket, mut peer) = windows_read_pair(Duration::from_secs(8));
+        let cancel = HttpCancel::default();
+        // Deliberately omit socket registration. Even when a duplicated
+        // handle does not wake recv, the transfer token must wake the reader.
+        socket.read_cancel = Some(cancel.clone());
+        std::thread::scope(|scope| {
+            let (started, ready) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            let reader = scope.spawn(move || {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                started.send(byte).unwrap();
+                done.send(socket.read(&mut byte)).unwrap();
+                socket
+            });
+            peer.write_all(b"x").unwrap();
+            assert_eq!(ready.recv_timeout(Duration::from_secs(2)).unwrap(), [b'x']);
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            cancel.cancel();
+            let error = result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+            let mut socket = reader.join().unwrap();
+            assert_eq!(socket.read(&mut []).unwrap(), 0);
+            // Cancellation must not change the socket's blocking mode or
+            // consume bytes on behalf of the caller.
+            socket.read_cancel = None;
+            peer.write_all(b"y").unwrap();
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b'y']);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_wait_keeps_the_idle_limit_and_absolute_deadline() {
+        let short = Duration::from_millis(250);
+        let long = Duration::from_secs(8);
+        for (idle, absolute) in [(short, long), (long, short)] {
+            let (mut socket, _peer) = windows_read_pair(idle);
+            socket.read_cancel = Some(HttpCancel::default());
+            let start = Instant::now();
+            socket.deadline = Some(start + absolute);
+            let error = socket.read(&mut [0]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= short);
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_forwards_payload_and_eof_with_or_without_a_request_token() {
+        use std::io::Write;
+        for token in [None, Some(HttpCancel::default())] {
+            let (mut socket, mut peer) = windows_read_pair(Duration::from_secs(2));
+            socket.read_cancel = token;
+            assert_eq!(socket.read(&mut []).unwrap(), 0);
+            peer.write_all(b"data").unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut bytes = [0; 4];
+            socket.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"data");
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

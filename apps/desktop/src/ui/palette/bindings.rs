@@ -1,25 +1,38 @@
 //! Consent is bound to a Keymap preview, including displaced shortcuts.
-use super::catalog::{content_name, scheme_name};
+use super::catalog::{content_label, scheme_name};
+use crate::ui::kit::Appearance;
 use iris_app::shortcuts::{Blocker, Command, Content, Keymap, Preview};
 
-pub(super) fn review(current: &Keymap, preview: &Preview) -> String {
+pub(super) fn review(current: &Keymap, preview: &Preview, a: Appearance) -> String {
     let candidate = preview.candidate();
-    let mut lines = vec![format!(
-        "方案  {} → {}   ·   {} 项冲突",
-        scheme_name(current.scheme()),
-        scheme_name(candidate.scheme()),
-        preview.conflicts().len()
-    )];
+    let old_scheme = scheme_name(current.scheme());
+    let new_scheme = scheme_name(candidate.scheme());
+    let count = preview.conflicts().len();
+    let mut lines = vec![if a.english() {
+        let noun = if count == 1 { "conflict" } else { "conflicts" };
+        format!("Scheme  {old_scheme} → {new_scheme}   ·   {count} {noun}")
+    } else {
+        format!("方案  {old_scheme} → {new_scheme}   ·   {count} 项冲突")
+    }];
+    let command = |cmd: Command| a.label(cmd.zh(), cmd.en());
     for conflict in preview.conflicts() {
         let reason = match conflict.with {
-            Blocker::Host(_) => "系统或界面保留".to_owned(),
+            Blocker::Host(_) => a
+                .label("系统或界面保留", "Reserved by the system or interface")
+                .to_owned(),
+            Blocker::Command(other) if a.english() => format!("Used by {}", other.en()),
             Blocker::Command(other) => format!("由「{}」使用", other.zh()),
-            Blocker::Ambiguous => "重复绑定，暂不执行".to_owned(),
+            Blocker::Ambiguous => a
+                .label(
+                    "重复绑定，暂不执行",
+                    "Duplicate shortcut, currently inactive",
+                )
+                .to_owned(),
         };
         lines.push(format!(
             "{} · {}    {}    {reason}",
-            content_name(conflict.content),
-            conflict.command.zh(),
+            content_label(conflict.content, a),
+            command(conflict.command),
             conflict.key
         ));
     }
@@ -30,23 +43,27 @@ pub(super) fn review(current: &Keymap, preview: &Preview) -> String {
             if old != new {
                 let describe = |keys: Vec<String>| {
                     if keys.is_empty() {
-                        "无".into()
+                        a.label("无", "None").into()
                     } else {
-                        keys.join("、")
+                        keys.join(a.label("、", ", "))
                     }
                 };
                 lines.push(format!(
                     "{} · {}    {} → {}",
-                    content_name(scope),
-                    cmd.zh(),
+                    content_label(scope, a),
+                    command(cmd),
                     describe(old),
                     describe(new)
                 ));
             } else if current.recorded(cmd, scope) != candidate.recorded(cmd, scope) {
                 lines.push(format!(
-                    "{} · {}    已记录的按键有变，生效键位不变",
-                    content_name(scope),
-                    cmd.zh()
+                    "{} · {}    {}",
+                    content_label(scope, a),
+                    command(cmd),
+                    a.label(
+                        "已记录的按键有变，生效键位不变",
+                        "Stored keys changed. Active shortcuts stay the same."
+                    )
                 ));
             }
         }
@@ -63,10 +80,17 @@ mod tests {
     fn proposal_reports_navigation_conflicts_without_installing_anything() {
         let current = Keymap::default();
         let candidate = current.switch(Scheme::PotPlayer);
-        let summary = review(&current, &candidate);
+        let summary = review(&current, &candidate, Appearance::default());
         assert!(summary.contains("PotPlayer"));
         assert!(summary.contains("媒体详情") && summary.contains("tab"));
         assert!(summary.contains("切换画面比例") && summary.contains("f6"));
+        let mut a = Appearance::default();
+        a.apply(crate::ui::kit::Change::Language);
+        let localized = review(&current, &candidate, a);
+        assert!(localized.contains(ToggleInfo.en()) && localized.contains("tab"));
+        assert!(localized.contains(CycleAspect.en()) && localized.contains("f6"));
+        assert!(localized.contains("Reserved by the system or interface"));
+        assert!(!localized.contains("冲突"));
         assert_eq!(current.scheme(), Scheme::Iris);
     }
 
@@ -81,7 +105,7 @@ mod tests {
         }
         let reset = current.edit(TogglePause, Video, Edit::Reset).unwrap();
         let obsolete = current.switch(Scheme::Iina);
-        let summary = review(&current, &reset);
+        let summary = review(&current, &reset, Appearance::default());
         assert!(summary.contains("视频") && summary.contains(TogglePause.zh()));
         current.confirm(reset).unwrap();
         assert_eq!(current.recorded(TogglePause, Video), ["space"]);

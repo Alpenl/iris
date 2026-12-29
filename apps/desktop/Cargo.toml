@@ -34,7 +34,7 @@ objc = "0.2"
 block2 = { version = "0.6.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Media", "Win32_System_WinRT"] }
 windows-core = "=0.62.2"
 gpui_platform_windows = { workspace = true, features = ["d3d11"] }
 raw-window-handle = "0.6"

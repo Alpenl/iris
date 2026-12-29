@@ -1,0 +1,221 @@
+use super::super::NoteTarget;
+use super::{Action, Appearance, Context, Desktop, Edit, Key, Notes, Page, lines};
+use crate::ui::controls::command_button;
+use gpui::{AnyElement, Role, div, prelude::*, px, relative, rgb, rgba};
+
+impl Action {
+    fn label(self, a: Appearance) -> (&'static str, &'static str) {
+        use Action::*;
+        let (id, zh, en) = match self {
+            Close => ("notes-close", "关闭", "Close"),
+            Copy => ("notes-copy", "复制本次输入", "Copy this input"),
+            Stop => ("notes-stop", "取消操作", "Cancel operation"),
+            Back => ("notes-back", "返回", "Back"),
+            Keep => ("notes-keep", "继续编辑", "Keep editing"),
+            Discard => ("notes-discard", "放弃本次输入", "Discard input"),
+            Previous => ("notes-previous", "上一份", "Previous"),
+            Next => ("notes-next", "下一份", "Next"),
+            History => ("notes-history", "全部历史与草稿", "History and drafts"),
+            Search => ("notes-search", "搜索笔记", "Search notes"),
+            Find => ("notes-find", "搜索已保存笔记", "Search saved notes"),
+            New => ("notes-new", "新建通用笔记", "New general note"),
+            Media => ("notes-media", "为当前媒体新建", "New media note"),
+            Append => ("notes-append", "追加一段", "Append paragraph"),
+            Lines => ("notes-lines", "选择要编辑的行", "Select a line to edit"),
+            PreviousLine => ("notes-previous-line", "上一行", "Previous line"),
+            NextLine => ("notes-next-line", "下一行", "Next line"),
+            Change => ("notes-change", "编辑这一行", "Edit this line"),
+            Save => ("notes-save", "保存作品", "Save note"),
+            Recover => ("notes-recover", "保存此草稿为作品", "Save this draft"),
+            Export => ("notes-export", "导出 ZIP…", "Export ZIP…"),
+            Confirm => ("notes-confirm", "确认导出本次修订", "Export this revision"),
+        };
+        (id, a.label(zh, en))
+    }
+}
+
+impl Notes {
+    fn title(&self) -> &'static str {
+        let a = self.appearance;
+        if self.discard {
+            return a.label("放弃未保存的输入？", "Discard unsaved input?");
+        }
+        match self.page {
+            Page::Browse => a.label("本机笔记与导出", "Local notes and export"),
+            Page::Interrupted => a.label("已保留本次输入", "Retained note input"),
+            Page::Search => a.label("搜索已保存笔记的正文", "Search saved note text"),
+            Page::Picking(_) | Page::Confirm(_) => a.label("导出所选笔记", "Export selected note"),
+            Page::Lines(_) => a.label("选择要编辑的行", "Select a line to edit"),
+            Page::Edit(Edit::New(None)) => a.label("新建通用笔记", "New general note"),
+            Page::Edit(Edit::New(Some(_))) => {
+                a.label("为当前媒体新建笔记", "New note for current media")
+            }
+            Page::Edit(Edit::Line(..)) => a.label("修改所选行", "Edit selected line"),
+            Page::Edit(_) => a.label("在末尾追加一段", "Append paragraph"),
+        }
+    }
+
+    fn body(&self, id: &'static str, label: String, body: String) -> AnyElement {
+        let p = self.appearance.colors();
+        let text = gpui::SharedString::from(body);
+        div()
+            .id(&self.document)
+            .track_focus(&self.document)
+            .role(Role::Document)
+            .accessibility_id(id)
+            .aria_label(label)
+            .aria_value(text.clone())
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .h(px(150.))
+            .flex_none()
+            .p(px(8.))
+            .border_1()
+            .border_color(rgb(p.line))
+            .focus_visible(|s| s.border_color(rgb(p.accent)))
+            .bg(rgb(p.window))
+            .child(text)
+            .into_any_element()
+    }
+
+    pub(in crate::ui::study) fn render(&self, cx: &Context<Desktop>) -> AnyElement {
+        let a = self.appearance;
+        let p = a.colors();
+        let title = self.title();
+        let mut card = div()
+            .id(&self.dialog)
+            .role(Role::Dialog)
+            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
+            .accessibility_id("notes-dialog")
+            .aria_label(title)
+            .w(relative(0.92))
+            .max_w(px(620.))
+            .max_h(relative(0.96))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded_lg()
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.text))
+            .text_size(px(a.metrics().text))
+            .child(div().text_size(px(a.metrics().text + 4.)).child(title));
+        if self.preview() && self.page == Page::Interrupted {
+            let body = self.field.read(cx).draft.text.clone();
+            card = card.child(self.body("notes-retained", title.into(), body));
+        } else if self.preview()
+            && let Some(doc) = &self.history.document
+        {
+            let category = if matches!(doc.selection.key, Key::Draft(_)) {
+                a.label("草稿", "Draft")
+            } else if doc.copy {
+                a.label("冲突副本", "Conflict copy")
+            } else {
+                match &doc.target {
+                    NoteTarget::General => a.label("通用笔记", "General note"),
+                    NoteTarget::Media(key) if self.media.is_some_and(|t| t.media == *key) => {
+                        a.label("当前媒体笔记", "Current media note")
+                    }
+                    NoteTarget::Media(_) => a.label("媒体笔记", "Media note"),
+                    NoteTarget::Unmatched(_) => {
+                        a.label("未关联媒体的旧笔记", "Unmatched imported note")
+                    }
+                }
+            };
+            let mut label = format!(
+                "{category}  {} / {} · {} {}",
+                self.history.at + 1,
+                self.history.rows.len(),
+                a.label("修订", "Revision"),
+                doc.selection.revision
+            );
+            let raw = match self.page {
+                Page::Lines(i) | Page::Edit(Edit::Line(_, i)) => {
+                    label.push_str(&format!(
+                        " · {} {} / {}",
+                        a.label("行", "Line"),
+                        i + 1,
+                        lines::count(&doc.body)
+                    ));
+                    lines::get(&doc.body, i).unwrap_or_default()
+                }
+                _ => &doc.body,
+            };
+            let body = if raw.is_empty() {
+                a.label("（空白）", "(Empty)")
+            } else {
+                raw
+            };
+            card = card.child(label.clone()).child(self.body(
+                "notes-document",
+                label,
+                body.to_owned(),
+            ));
+        }
+        if self.history.unavailable != 0 && self.page == Page::Browse {
+            let n = self.history.unavailable;
+            card = card.child(if a.english() {
+                format!("{n} unreadable or unlinked entries. Originals are untouched.")
+            } else {
+                format!("{n} 份记录暂时无法读取或关联，已保留原件。")
+            });
+        }
+        if self.field() {
+            card = card.child(self.field.clone());
+        } else if self.discard {
+            card = card.child(self.field.read(cx).draft.text.clone());
+        }
+        if let Some(output) = &self.destination {
+            let label = output.path.display().to_string();
+            card = card.child(
+                div()
+                    .id("notes-destination")
+                    .role(Role::Document)
+                    .accessibility_id("notes-destination")
+                    .aria_label(a.label("导出目标", "Export destination"))
+                    .aria_value(label.clone())
+                    .child(label),
+            );
+        }
+        let mut row = div().flex().flex_wrap().gap(px(7.));
+        for (action, focus) in &self.controls {
+            let origin = focus.clone();
+            let (id, label) = action.label(a);
+            row = row.child(
+                command_button(id, label, focus, cx, move |view, window, cx| {
+                    view.notes_action(&origin, window, cx)
+                })
+                .border_1()
+                .border_color(rgb(p.line))
+                .px(px(9.))
+                .py(px(6.))
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .focus_visible(|s| s.border_color(rgb(p.accent)))
+                .child(label),
+            );
+        }
+        if !self.status.is_empty() {
+            card = card.child(
+                div()
+                    .id("notes-status")
+                    .role(Role::Status)
+                    .accessibility_id("notes-status")
+                    .aria_label(self.status.clone())
+                    .text_color(rgb(p.muted))
+                    .child(self.status.clone()),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(p.scrim))
+            .child(card.child(row))
+            .into_any_element()
+    }
+}

@@ -2,7 +2,7 @@
 //! steps on a managed worker. No private queue, stored URL, or background retry.
 use crate::resources::{MAX_READ_BYTES, ReadError, ReadHandle, ReadPurpose};
 use iris_base::{
-    fs_util::new_file::{NewFile, PendingFile},
+    fs_util::new_file::{FileCheckpoint, NewFile, PendingFile},
     rt::{CancelCallbackRegistration, CancelToken},
 };
 use iris_core::ProfileMode;
@@ -15,6 +15,7 @@ pub enum DownloadError {
     WaitingForSpace,
     Output(io::ErrorKind),
     NotResumable,
+    CheckpointUnavailable,
     Closed,
 }
 
@@ -26,6 +27,7 @@ impl fmt::Display for DownloadError {
             Self::WaitingForSpace => f.write_str("insufficient disk space"),
             Self::Output(kind) => write!(f, "cannot verify or save download ({kind})"),
             Self::NotResumable => f.write_str("download requires a fresh start"),
+            Self::CheckpointUnavailable => f.write_str("download checkpoint unavailable"),
             Self::Closed => f.write_str("download already closed"),
         }
     }
@@ -67,6 +69,7 @@ pub struct Download {
 struct Transfer {
     reader: ReadHandle,
     file: PendingFile,
+    resumed: bool,
 }
 
 /// An in-session checkpoint. Dropping it discards the unpublished file.
@@ -98,7 +101,56 @@ impl Download {
         require_download(mode, &reader)?;
         let file = target.stage(reader.size(), expected_sha256)?;
         reader.check()?;
-        Ok(Self::active(Transfer { reader, file }))
+        Ok(Self::active(Transfer {
+            reader,
+            file,
+            resumed: false,
+        }))
+    }
+
+    /// Presentation only. No read permission is minted to decide whether
+    /// the explicit resume action is relevant to this selection.
+    pub fn matches_checkpoint(
+        source: &crate::resources::ReadSource,
+        target: &NewFile,
+        receipt: &FileCheckpoint,
+    ) -> bool {
+        source
+            .resume_candidate()
+            .is_some_and(|(binding, size)| receipt.matches(target, binding, size))
+    }
+
+    /// The picker and the anonymous HTTP resource have both been selected
+    /// again. A matching receipt is evidence of bytes, never authorization.
+    /// Do not publish or append until the owning profile has claimed it.
+    pub fn reopen(
+        mode: ProfileMode,
+        reader: ReadHandle,
+        target: NewFile,
+        receipt: &FileCheckpoint,
+    ) -> Result<ReopenedDownload, DownloadError> {
+        require_download(mode, &reader)?;
+        let binding = reader.resume_binding().ok_or(DownloadError::NotResumable)?;
+        if !receipt.matches(&target, binding, reader.size()) {
+            return Err(ReadError::Changed.into());
+        }
+        let file = target.reopen(receipt, binding, reader.size(), || {
+            reader.check().is_ok() && reader.cacheable()
+        });
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => {
+                reader.check()?;
+                return Err(error.into());
+            }
+        };
+        let pending = ReopenedDownload(Some(Transfer {
+            reader,
+            file,
+            resumed: true,
+        }));
+        pending.check()?;
+        Ok(pending)
     }
 
     fn active(transfer: Transfer) -> Self {
@@ -190,6 +242,9 @@ impl Download {
 impl Transfer {
     fn next_range(&self) -> Result<(u64, usize), DownloadError> {
         self.reader.check()?;
+        if self.resumed && !self.reader.cacheable() {
+            return Err(DownloadError::NotResumable);
+        }
         self.file.check()?;
         let offset = self.file.confirmed();
         let remaining = self
@@ -218,6 +273,9 @@ impl Transfer {
                 return Err(ReadError::InvalidResponse.into());
             }
             reader.check()?;
+            if self.resumed && !reader.cacheable() {
+                return Err(DownloadError::NotResumable);
+            }
             file.append(bytes)?;
             reader.check()?;
         }
@@ -227,10 +285,14 @@ impl Transfer {
                 total: reader.size(),
             });
         }
-        let sha256 = match file.publish(|| reader.check().is_ok()) {
+        let valid = || reader.check().is_ok() && (!self.resumed || reader.cacheable());
+        let sha256 = match file.publish(valid) {
             Ok(hash) => hash,
             Err(error) => {
                 reader.check()?;
+                if self.resumed && !reader.cacheable() {
+                    return Err(DownloadError::NotResumable);
+                }
                 return Err(error.into());
             }
         };
@@ -241,9 +303,65 @@ impl Transfer {
     }
 }
 
+/// A verified local prefix still owned by the previous receipt. Dropping a
+/// probe before SQLite accepts the claim leaves the original stage in place.
+pub struct ReopenedDownload(Option<Transfer>);
+
+impl Drop for ReopenedDownload {
+    fn drop(&mut self) {
+        if let Some(transfer) = self.0.take() {
+            transfer.file.leave_checkpoint();
+        }
+    }
+}
+
+impl ReopenedDownload {
+    pub fn check(&self) -> Result<(), DownloadError> {
+        let transfer = self.0.as_ref().ok_or(DownloadError::Closed)?;
+        transfer.reader.check()?;
+        if !transfer.reader.cacheable() {
+            return Err(DownloadError::NotResumable);
+        }
+        Ok(())
+    }
+
+    /// The owning profile has atomically retired the old receipt. Ordinary
+    /// cancellation and any subsequent failure must now discard this prefix.
+    pub fn claim(mut self) -> Result<Download, DownloadError> {
+        let transfer = self.0.take().ok_or(DownloadError::Closed)?;
+        transfer.reader.check()?;
+        if !transfer.reader.cacheable() {
+            return Err(DownloadError::NotResumable);
+        }
+        Ok(Download::active(transfer))
+    }
+}
+
 impl PausedDownload {
     pub fn confirmed(&self) -> u64 {
         self.0.file.confirmed()
+    }
+
+    pub fn can_retain(&self) -> bool {
+        (1..self.0.reader.size()).contains(&self.confirmed())
+            && self.0.reader.resume_binding().is_some()
+    }
+
+    /// Rehash before the host writes an explicitly requested local record.
+    /// The paused reader has already relinquished its own request token.
+    pub fn checkpoint(&mut self) -> Result<FileCheckpoint, DownloadError> {
+        let reader = &self.0.reader;
+        let binding = reader.resume_binding().ok_or(DownloadError::NotResumable)?;
+        let receipt = self.0.file.checkpoint(binding, || reader.may_retain());
+        if !self.can_retain() {
+            return Err(DownloadError::NotResumable);
+        }
+        Ok(receipt?)
+    }
+
+    /// Call only when the corresponding durable receipt has committed.
+    pub fn leave_checkpoint(self) {
+        self.0.file.leave_checkpoint();
     }
 
     /// A fresh grant from the very same login, object, revision and byte
@@ -273,6 +391,7 @@ impl PausedDownload {
             return Err(DownloadError::NotResumable);
         }
         verified?;
+        self.0.resumed = self.confirmed() != 0;
         self.0.reader = reader;
         Ok(Download::active(self.0))
     }
@@ -598,6 +717,26 @@ mod tests {
             grant(&source, ReadPurpose::Download, 0..SIZE),
         );
         assert_eq!(result.err(), Some(DownloadError::NotResumable));
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_resumed_prefix_stops_before_the_next_request_if_another_reader_forbids_reuse() {
+        let root = tempdir().unwrap();
+        let source = source(ID);
+        let mut task = start(&source, &root.path().join("chosen"));
+        assert_eq!(task.advance(), more());
+        let paused = task.pause().unwrap();
+        // Bytes are adequate for in-session pause, but have no durable origin.
+        assert!(!paused.can_retain());
+        let mut resumed = paused
+            .resume(
+                ProfileMode::Normal,
+                grant(&source, ReadPurpose::Download, 0..SIZE),
+            )
+            .unwrap();
+        let _source = source.no_store();
+        assert_eq!(resumed.advance(), Err(DownloadError::NotResumable));
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
     }
 

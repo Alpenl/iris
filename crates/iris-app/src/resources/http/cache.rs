@@ -47,6 +47,10 @@ impl Cache {
                 && reader.check().is_ok()
                 && block.approved == reader.range()
                 && block.purpose == reader.purpose()
+                // A resumed save always obtains a new grant. Its first new
+                // range must revalidate at the origin even if another active
+                // save has just read those bytes.
+                && (block.purpose != ReadPurpose::Download || block.owner.same_token(&reader.cancel))
                 && request.start >= block.start
                 && request.end - block.start <= block.bytes.len() as u64
             {
@@ -144,6 +148,10 @@ mod tests {
         a.revoke();
         assert!(cache.0.lock().unwrap().block.is_none());
         assert!(b.check().is_ok());
+        cache.remember(&save, &ticket, 2, b"cde", expires);
+        assert!(cache.lookup(&save, &(2..5)).1.is_some());
+        let fresh = create(ReadPurpose::Download, 0..8);
+        assert!(cache.lookup(&fresh, &(2..5)).1.is_none());
     }
 
     #[test]

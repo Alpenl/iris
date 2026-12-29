@@ -2,19 +2,20 @@
 //! of startup modes, GPUI and the window layout file.
 use crate::{
     profile::{Finish, Location, ProfileClient, ProfileWorker, SubmitError},
-    startup::{Mode, Scope},
+    startup::{Mode, ProfileAction, Scope},
     ui::{Layout, LayoutState},
 };
 use iris_data::{
     Profile, ProfileMode,
     config::{Config, Preferences},
+    db::DbError,
 };
 
 #[derive(Default)]
 struct Settings {
     layout: Option<LayoutState>,
     preferences: Option<Preferences>,
-    #[cfg(feature = "devtools")]
+    #[cfg(any(test, feature = "devtools"))]
     base: Option<iris_data::config::Revision>,
 }
 
@@ -29,7 +30,7 @@ fn prepare<'p>(
     };
     let mut state = Settings {
         preferences: Some(config.preferences().clone()),
-        #[cfg(feature = "devtools")]
+        #[cfg(any(test, feature = "devtools"))]
         base: Some(config.revision()),
         ..Settings::default()
     };
@@ -51,10 +52,11 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) async fn activate(scope: Scope) -> Result<Self, &'static str> {
+        let persistent = scope.persistent.is_some();
         #[cfg(feature = "devtools")]
-        let explicit = scope.fixture.is_some();
+        let explicit = persistent || scope.fixture.is_some();
         #[cfg(not(feature = "devtools"))]
-        let explicit = false;
+        let explicit = persistent;
         let mut session = Self {
             worker: None,
             scope,
@@ -63,34 +65,71 @@ impl Session {
         let Some(parent) = session.scope.profile_parent() else {
             if explicit {
                 session.finish()?;
-                return Err("temporary profile ownership changed");
+                return Err("selected profile ownership changed");
             }
             return Ok(session);
         };
-        #[cfg(feature = "devtools")]
-        let location = match session
-            .scope
-            .fixture
-            .as_ref()
-            .and_then(|f| f.expected.map(|id| (f, id)))
-        {
-            Some((fixture, id)) => Location::Reopen {
-                parent,
-                id,
-                inspect: fixture.action == crate::startup::Operation::Inspect,
-            },
-            None => Location::Temporary(parent),
+        let location = if let Some(selected) = &session.scope.persistent {
+            let portable = selected.portable;
+            match selected.action {
+                ProfileAction::Initialize => Location::Create { parent, portable },
+                action => Location::Reopen {
+                    parent,
+                    portable,
+                    expected: None,
+                    inspect: action == ProfileAction::Verify,
+                },
+            }
+        } else {
+            #[cfg(feature = "devtools")]
+            if let Some(fixture) = &session.scope.fixture
+                && let Some(id) = fixture.expected
+            {
+                Location::Reopen {
+                    parent,
+                    portable: false,
+                    expected: Some(id),
+                    inspect: fixture.action == crate::startup::Operation::Inspect,
+                }
+            } else {
+                Location::Temporary(parent)
+            }
+            #[cfg(not(feature = "devtools"))]
+            Location::Temporary(parent)
         };
-        #[cfg(not(feature = "devtools"))]
-        let location = Location::Temporary(parent);
         match ProfileWorker::start_with(location, ProfileMode::Normal, prepare).await {
             Ok((worker, settings)) => {
                 session.worker = Some(worker);
+                if persistent && settings.layout.is_none() {
+                    session.finish()?;
+                    return Err("selected profile preferences or layout cannot be read");
+                }
                 session.settings = settings;
             }
             Err(error) if explicit => {
+                let initializing = session
+                    .scope
+                    .persistent
+                    .as_ref()
+                    .is_some_and(|p| p.action == ProfileAction::Initialize);
                 session.finish()?;
                 return Err(match error {
+                    SubmitError::Busy if persistent => "selected profile already in use",
+                    SubmitError::Storage(DbError::ReadOnly) if persistent => {
+                        "selected profile is read-only or requires recovery"
+                    }
+                    SubmitError::Storage(DbError::Unsupported) if persistent => {
+                        "selected profile uses an unsupported database format"
+                    }
+                    SubmitError::Storage(DbError::Corrupt | DbError::Stale) if persistent => {
+                        "selected profile is damaged or incomplete"
+                    }
+                    _ if initializing => {
+                        "cannot initialize profile. Choose a writable location without an existing profile"
+                    }
+                    _ if persistent => {
+                        "cannot reopen selected profile. Use --init-profile only for a new location"
+                    }
                     SubmitError::Busy => "temporary profile already in use",
                     _ => "temporary profile cannot be reopened",
                 });
@@ -100,12 +139,32 @@ impl Session {
         Ok(session)
     }
 
+    pub(super) fn maintenance(&self) -> bool {
+        self.scope
+            .persistent
+            .as_ref()
+            .is_some_and(|p| p.action != ProfileAction::Window)
+    }
+
+    /// Initialization and verification take the normal writer lease and
+    /// validate the same data as a window. Report success only after join.
+    pub(super) fn finish_maintenance(self) -> Result<(), &'static str> {
+        let action = self.scope.persistent.as_ref().map(|p| p.action);
+        self.finish()?;
+        match action {
+            Some(ProfileAction::Initialize) => println!("iris-next: profile initialized"),
+            Some(ProfileAction::Verify) => println!("iris-next: profile verified"),
+            _ => return Err("missing profile operation"),
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "devtools")]
     pub(super) fn scope(&self) -> &Scope {
         &self.scope
     }
 
-    #[cfg(feature = "devtools")]
+    #[cfg(any(test, feature = "devtools"))]
     pub(super) fn preferences(&self) -> Option<(iris_data::config::Revision, Preferences)> {
         self.settings.layout.as_ref()?;
         Some((self.settings.base?, self.settings.preferences.clone()?))
@@ -141,7 +200,7 @@ impl Session {
         if released {
             Ok(())
         } else {
-            Err("temporary profile shutdown failed")
+            Err("profile shutdown failed")
         }
     }
 }
@@ -151,6 +210,114 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use std::fs;
+
+    fn selected(parent: &std::path::Path, command: Option<&str>) -> Scope {
+        let args = [
+            std::ffi::OsString::from("--profile-dir"),
+            parent.as_os_str().to_owned(),
+        ];
+        let (launch, selection) = crate::startup::parse_with_profile(
+            args.into_iter()
+                .chain(command.map(std::ffi::OsString::from)),
+        )
+        .unwrap();
+        Scope::acquire(launch.mode)
+            .unwrap()
+            .select(selection, &launch.paths)
+            .unwrap()
+    }
+
+    #[test]
+    fn selected_windows_keep_their_database_across_scope_cleanup_and_reject_a_second_owner() {
+        use iris_data::config::Change::ResumePlayback;
+        use iris_data::db::{Change, Collection};
+        let sandbox = tempfile::tempdir().unwrap();
+        let parent = sandbox.path().canonicalize().unwrap();
+        let open = |action| block_on(Session::activate(selected(&parent, action)));
+        assert!(open(None).is_err());
+        assert!(open(Some("--verify-profile")).is_err());
+        assert_eq!(parent.read_dir().unwrap().count(), 0);
+        let init = open(Some("--init-profile")).unwrap();
+        assert!(init.maintenance());
+        let id = init.client().unwrap().profile_id();
+        let temporary = init.scope.temporary_root();
+        init.finish_maintenance().unwrap();
+        assert!(!temporary.exists());
+        assert!(open(Some("--init-profile")).is_err());
+        let first = open(None).unwrap();
+        assert!(!first.maintenance());
+        let client = first.client().unwrap();
+        assert_eq!(client.profile_id(), id);
+        assert!(first.resume_playback());
+        let (base, _) = first.preferences().unwrap();
+        let edit = client
+            .edit_preferences(base, vec![ResumePlayback(false)])
+            .unwrap();
+        assert!(!block_on(edit.recv()).unwrap().unwrap().1.resume_playback);
+        assert_eq!(open(None).err(), Some("selected profile already in use"));
+        assert_eq!(
+            open(Some("--verify-profile")).err(),
+            Some("selected profile already in use")
+        );
+        let write = |db: &mut iris_data::db::Database<'_>| {
+            db.commit(
+                db.session_id(),
+                &[Change {
+                    collection: Collection::Queue,
+                    key: "selected",
+                    expected: None,
+                    value: b"saved",
+                }],
+            )
+        };
+        assert_eq!(
+            block_on(client.submit(write).unwrap().recv()).unwrap(),
+            Ok(1)
+        );
+        first.finish().unwrap();
+        let verify = open(Some("--verify-profile")).unwrap();
+        assert!(!verify.resume_playback());
+        let (base, _) = verify.preferences().unwrap();
+        let denied = verify
+            .client()
+            .unwrap()
+            .edit_preferences(base, vec![ResumePlayback(true)])
+            .unwrap();
+        assert_eq!(
+            block_on(denied.recv()).unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            block_on(verify.client().unwrap().submit(write).unwrap().recv()).unwrap(),
+            Err(DbError::ReadOnly)
+        );
+        verify.finish_maintenance().unwrap();
+        let second = open(None).unwrap();
+        assert!(!second.resume_playback());
+        let reopened = second.client().unwrap();
+        assert_eq!(reopened.profile_id(), id);
+        assert_ne!(client.session_id(), reopened.session_id());
+        let read = reopened
+            .submit(|db| db.get(Collection::Queue, "selected"))
+            .unwrap();
+        assert_eq!(
+            block_on(read.recv()).unwrap().unwrap().unwrap().value,
+            b"saved"
+        );
+        second.finish().unwrap();
+        let data = parent.join("iris-next");
+        let settings = data.join("settings.toml");
+        let saved = fs::read(&settings).unwrap();
+        fs::write(&settings, b"[broken").unwrap();
+        assert!(open(None).is_err());
+        assert!(open(Some("--verify-profile")).is_err());
+        assert_eq!(fs::read(&settings).unwrap(), b"[broken");
+        fs::write(&settings, saved).unwrap();
+        let database = data.join("library.sqlite3");
+        fs::rename(&database, parent.join("saved.sqlite3")).unwrap();
+        assert!(open(None).is_err());
+        assert!(!database.exists());
+    }
 
     #[test]
     fn normal_windows_share_one_temporary_database_per_launch() {

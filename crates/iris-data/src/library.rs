@@ -348,6 +348,35 @@ pub struct LibraryIndex {
 }
 
 impl LibraryIndex {
+    /// Recheck one already-selected revision on the profile writer. Never use
+    /// a stored path as a file grant or this point lookup as a full index.
+    pub fn entry(db: &Database<'_>, key: MediaKey) -> Result<Entry, IndexError> {
+        let profile = ProfileId(db.profile_id());
+        if key.profile != profile || key.content.0 == 0 {
+            return Err(LibraryError::Stale.into());
+        }
+        let head = db
+            .get(Collection::Library, HEADER)?
+            .ok_or(LibraryError::Stale)?;
+        let header: Header = serde_json::from_slice(&head.value).map_err(|_| DbError::Corrupt)?;
+        if header.profile != profile.0 || head.revision == 0 || head.revision > db.revision()? {
+            return Err(DbError::Corrupt.into());
+        }
+        let name = format!("{ITEMS}{}", key.content.0);
+        let record = db
+            .get(Collection::Library, &name)?
+            .ok_or(LibraryError::Stale)?;
+        if header.count == 0 || record.revision == 0 || record.revision > head.revision {
+            return Err(DbError::Corrupt.into());
+        }
+        let stored: StoredEntry =
+            serde_json::from_slice(&record.value).map_err(|_| DbError::Corrupt)?;
+        let entry = stored.into_entry(profile, key.content)?;
+        // Use the same local title/path and remote identity checks as open.
+        let single = Library::restore(profile, [entry]).map_err(|_| DbError::Corrupt)?;
+        single.get(key).cloned().ok_or(LibraryError::Stale.into())
+    }
+
     pub fn open(db: &Database<'_>) -> Result<Self, IndexError> {
         let profile = ProfileId(db.profile_id());
         let header = db.get(Collection::Library, HEADER)?;
@@ -638,5 +667,124 @@ impl LibraryIndex {
         mark: Mark,
     ) -> Result<(), IndexError> {
         self.update(db, base, None, |library| Ok(library.mark(key, mark)?))
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+    use crate::{Profile, ProfileMode};
+
+    #[test]
+    fn single_lookup_rejects_another_profile_revision_and_corrupt_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let key = MediaKey {
+            profile: ProfileId(db.profile_id()),
+            content: ContentId(1),
+            revision: ContentRevision(1),
+        };
+        let header = serde_json::to_vec(&Header {
+            profile: key.profile.0,
+            count: 1,
+        })
+        .unwrap();
+        let mut entry = StoredEntry {
+            revision: 1,
+            title: "track.mkv".into(),
+            location: StoredLocation::Local {
+                path: temp.path().join("track.mkv"),
+                object: None,
+                digest: [5; 32],
+                captured: None,
+            },
+            available: true,
+            favorite: false,
+            bookmarked: false,
+            last_opened: None,
+        };
+        let session = db.session_id();
+        let collection = Collection::Library;
+        let name = "entry/1";
+        let original = serde_json::to_vec(&entry).unwrap();
+        let first = db
+            .commit(
+                session,
+                &[
+                    Change {
+                        collection,
+                        key: HEADER,
+                        value: &header,
+                        expected: None,
+                    },
+                    Change {
+                        collection,
+                        key: name,
+                        value: &original,
+                        expected: None,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(LibraryIndex::entry(&db, key).unwrap().key, key);
+        for stale in [
+            MediaKey {
+                profile: ProfileId(key.profile.0 ^ 1),
+                ..key
+            },
+            MediaKey {
+                revision: ContentRevision(2),
+                ..key
+            },
+            MediaKey {
+                content: ContentId(2),
+                ..key
+            },
+        ] {
+            assert!(matches!(
+                LibraryIndex::entry(&db, stale),
+                Err(IndexError::Library(LibraryError::Stale))
+            ));
+        }
+        // Even valid JSON cannot supersede the collection header.
+        let orphan = db
+            .commit(
+                session,
+                &[Change {
+                    collection,
+                    key: name,
+                    value: &original,
+                    expected: Some(first),
+                }],
+            )
+            .unwrap();
+        let broken = |db: &Database<'_>| {
+            matches!(
+                LibraryIndex::entry(db, key),
+                Err(IndexError::Database(DbError::Corrupt))
+            )
+        };
+        assert!(broken(&db));
+        entry.title = "wrong.mkv".into();
+        db.commit(
+            session,
+            &[
+                Change {
+                    collection,
+                    key: HEADER,
+                    value: &header,
+                    expected: Some(first),
+                },
+                Change {
+                    collection,
+                    key: name,
+                    value: &serde_json::to_vec(&entry).unwrap(),
+                    expected: Some(orphan),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(broken(&db));
     }
 }

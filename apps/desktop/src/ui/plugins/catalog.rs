@@ -1,7 +1,9 @@
 //! One center per profile. Panels retain only public IDs, derived labels and
 //! capabilities, never file names, descriptions, account data or network rules.
 mod configuration;
+mod contributions;
 mod inventory;
+pub(super) use contributions::{Lease, Offer, Purpose};
 pub(super) use inventory::{Scan, discover};
 
 use iris_plugin_host::{
@@ -19,6 +21,7 @@ pub(in crate::ui) struct PluginCenter {
     mode: ProfileMode,
     index: ManifestIndex,
     sessions: Vec<Session>,
+    runner: iris_plugin_host::runner::Runner,
     installed: inventory::Inventory,
     next_view: u64,
     #[cfg(any(test, feature = "devtools"))]
@@ -196,6 +199,7 @@ impl Item {
 #[derive(Clone)]
 pub(super) struct Snapshot {
     pub items: Vec<Item>,
+    pub offers: Vec<Offer>,
     pub directory: Option<Rc<[Item]>>,
     pub examples: bool,
     pub filters: Filters,
@@ -259,6 +263,7 @@ impl PluginCenter {
             mode,
             index: ManifestIndex::default(),
             sessions: Vec::new(),
+            runner: Default::default(),
             installed: if mode == ProfileMode::Normal {
                 inventory::Inventory::new(trust)
             } else {
@@ -269,6 +274,10 @@ impl PluginCenter {
             examples: None,
             revision: Rc::new(()),
         }
+    }
+
+    pub(in crate::ui) fn take_runner(&mut self) -> iris_plugin_host::runner::Runner {
+        std::mem::take(&mut self.runner)
     }
 
     pub(in crate::ui) fn inspect<R>(
@@ -352,6 +361,7 @@ impl PluginCenter {
         };
         let mut result = Snapshot {
             items: Vec::new(),
+            offers: Vec::new(),
             directory: None,
             examples: self.is_example_center(),
             filters,
@@ -431,6 +441,7 @@ impl PluginCenter {
             .iter()
             .position(|item| preferred == Some(&item.owner))
             .unwrap_or(0);
+        result.offers = self.offers(&result);
         result
     }
 

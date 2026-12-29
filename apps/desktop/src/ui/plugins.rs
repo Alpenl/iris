@@ -1,8 +1,12 @@
 //! A window owns its panel and focus. A normal profile shares one GPUI entity
-//! for metadata and sessions across its windows. No plugin is run by this UI.
+//! for metadata and sessions across its windows. Explicit previews run on
+//! the host's worker and can return only validated notifications.
 mod activation;
 mod catalog;
+mod learning;
 mod loading;
+#[cfg(feature = "devtools")]
+mod offline;
 mod presentation;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, kit::command_button};
@@ -14,6 +18,7 @@ use gpui::{
 };
 use iris_app::Phase;
 use iris_plugin_host::ProfileMode;
+pub(super) use learning::Contributions;
 use std::rc::Rc;
 
 fn profile(mode: Mode) -> ProfileMode {
@@ -40,6 +45,9 @@ pub(super) struct Panel {
     page: Rc<Page>,
     _updates: Subscription,
     loading: Option<loading::Loading>,
+    // Retained accessibility actions keep the page, never a pending archive.
+    #[cfg(feature = "devtools")]
+    install: Option<offline::Confirmation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,9 +56,19 @@ enum Action {
     Refresh,
     Browse,
     Preview,
+    ReviewRun,
+    NextRun,
+    Optional(iris_plugin_host::Capability),
+    ApproveRun,
     Confirm(bool),
     #[cfg(feature = "devtools")]
     Examples,
+    #[cfg(feature = "devtools")]
+    ReviewInstall,
+    #[cfg(feature = "devtools")]
+    ApproveInstall,
+    #[cfg(feature = "devtools")]
+    RevokeInstall,
     Tag,
     Status,
     Previous,
@@ -63,6 +81,8 @@ enum Action {
 struct Page {
     snapshot: Snapshot,
     review: Option<activation::Review>,
+    run: Option<learning::Review>,
+    notification: Option<(String, bool)>,
     handles: Vec<(Action, FocusHandle)>,
     list: ScrollHandle,
     permissions: ScrollHandle,
@@ -70,7 +90,12 @@ struct Page {
 }
 
 impl Page {
-    fn new(snapshot: Snapshot, message: Option<&'static str>, cx: &Context<Desktop>) -> Rc<Self> {
+    fn new(
+        snapshot: Snapshot,
+        message: Option<&'static str>,
+        #[cfg(feature = "devtools")] fixture: bool,
+        cx: &Context<Desktop>,
+    ) -> Rc<Self> {
         let mut handles = Vec::new();
         let mut add = |action| handles.push((action, cx.focus_handle()));
         if snapshot.allows_local() {
@@ -82,6 +107,13 @@ impl Page {
         }
         add(Action::Refresh);
         add(Action::Close);
+        #[cfg(feature = "devtools")]
+        if offline::available(fixture, &snapshot) {
+            add(Action::ReviewInstall);
+            if !snapshot.offers.is_empty() {
+                add(Action::RevokeInstall);
+            }
+        }
         if snapshot.can_filter() {
             add(Action::Tag);
             add(Action::Status);
@@ -96,6 +128,9 @@ impl Page {
         if let Some(item) = snapshot.current() {
             if item.configurable {
                 add(Action::Preview);
+            }
+            if !snapshot.offers.is_empty() {
+                add(Action::ReviewRun);
             }
             if item.can_disable() {
                 add(Action::Change(Change::Disable));
@@ -112,6 +147,8 @@ impl Page {
         Rc::new(Self {
             snapshot,
             review: None,
+            run: None,
+            notification: None,
             handles,
             list: ScrollHandle::new(),
             permissions: ScrollHandle::new(),
@@ -135,7 +172,81 @@ impl Page {
         Rc::new(Self {
             snapshot,
             review: Some(review),
+            run: None,
+            notification: None,
             handles,
+            list: ScrollHandle::new(),
+            permissions: ScrollHandle::new(),
+            message: None,
+        })
+    }
+
+    fn reviewing(&self) -> bool {
+        #[cfg(feature = "devtools")]
+        if self.has(Action::ApproveInstall) {
+            return true;
+        }
+        self.review.is_some() || self.run.is_some() || self.notification.is_some()
+    }
+
+    #[cfg(feature = "devtools")]
+    fn has(&self, action: Action) -> bool {
+        self.handles
+            .iter()
+            .any(|(candidate, _)| *candidate == action)
+    }
+
+    fn review_run(snapshot: Snapshot, review: learning::Review, cx: &Context<Desktop>) -> Rc<Self> {
+        let mut actions = vec![Action::Refresh, Action::Close];
+        if snapshot.offers.len() > 1 {
+            actions.push(Action::NextRun);
+        }
+        if review.blocked.is_none() {
+            actions.extend(
+                review
+                    .offer
+                    .optional
+                    .iter()
+                    .filter(|cap| review.supports(**cap))
+                    .copied()
+                    .map(Action::Optional),
+            );
+            actions.push(Action::ApproveRun);
+        }
+        Self::run_page(snapshot, Some(review), None, actions, cx)
+    }
+
+    fn notification(
+        snapshot: Snapshot,
+        label: String,
+        running: bool,
+        cx: &Context<Desktop>,
+    ) -> Rc<Self> {
+        Self::run_page(
+            snapshot,
+            None,
+            Some((label, running)),
+            vec![Action::Refresh, Action::Close],
+            cx,
+        )
+    }
+
+    fn run_page(
+        snapshot: Snapshot,
+        run: Option<learning::Review>,
+        notification: Option<(String, bool)>,
+        actions: Vec<Action>,
+        cx: &Context<Desktop>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            snapshot,
+            review: None,
+            run,
+            notification,
+            handles: actions
+                .into_iter()
+                .map(|a| (a, cx.focus_handle()))
+                .collect(),
             list: ScrollHandle::new(),
             permissions: ScrollHandle::new(),
             message: None,
@@ -188,7 +299,13 @@ impl Desktop {
             self.plugin_owner()
                 .read(cx)
                 .snapshot(profile(self.mode), Filters::default(), None);
-        let page = Page::new(snapshot, None, cx);
+        let page = Page::new(
+            snapshot,
+            None,
+            #[cfg(feature = "devtools")]
+            self.is_dev_profile(cx),
+            cx,
+        );
         page.focus(
             if page.snapshot.can_filter() {
                 Action::Tag
@@ -205,6 +322,10 @@ impl Desktop {
                     .current(profile(view.mode), &panel.page.snapshot)
             {
                 panel.loading = None;
+                #[cfg(feature = "devtools")]
+                {
+                    panel.install = None;
+                }
                 panel.page.focus(Action::Refresh, window, cx);
                 cx.notify();
             }
@@ -214,8 +335,10 @@ impl Desktop {
             page,
             _updates: updates,
             loading: None,
+            #[cfg(feature = "devtools")]
+            install: None,
         });
-        self.read_plugins(false, window, cx);
+        self.read_plugins(false, None, window, cx);
         cx.notify();
     }
 
@@ -233,6 +356,9 @@ impl Desktop {
                 .is_some_and(|panel| Rc::ptr_eq(&panel.page, page))
         {
             return;
+        }
+        if matches!(action, Action::Close | Action::Refresh) && page.notification.is_some() {
+            self.cancel_preview_run(cx);
         }
         if action == Action::Close {
             if let Some(panel) = self.plugins.take() {
@@ -269,13 +395,35 @@ impl Desktop {
                     }
                 }
                 Action::Browse => {
-                    self.read_plugins(true, window, cx);
+                    self.read_plugins(true, None, window, cx);
                     return;
+                }
+                #[cfg(feature = "devtools")]
+                Action::ReviewInstall | Action::ApproveInstall | Action::RevokeInstall => {
+                    match self.offline_action(page, action, window, cx) {
+                        Ok(()) => return,
+                        Err(problem) => message = Some(problem),
+                    }
+                    focus = Action::Refresh;
                 }
                 Action::Preview => match self.preview_configuration(page, window, cx) {
                     Ok(()) => return,
                     Err(problem) => message = Some(problem),
                 },
+                Action::ReviewRun | Action::NextRun | Action::Optional(_) => {
+                    match self.review_action(page, action, window, cx) {
+                        Ok(()) => return,
+                        Err(problem) => message = Some(problem),
+                    }
+                    focus = Action::Refresh;
+                }
+                Action::ApproveRun => {
+                    match self.confirm_run(page, window, cx) {
+                        Ok(()) => return,
+                        Err(problem) => message = Some(problem),
+                    }
+                    focus = Action::Refresh;
+                }
                 Action::Confirm(consent) => {
                     match self.confirm_configuration(page, consent, window, cx) {
                         Ok(()) => return,
@@ -285,7 +433,10 @@ impl Desktop {
                 }
                 #[cfg(feature = "devtools")]
                 Action::Examples => match self.toggle_plugin_examples(page, window, cx) {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        self.check_contributions(window, cx);
+                        return;
+                    }
                     Err(problem) => message = Some(problem),
                 },
                 Action::Tag => filters.tag = filters.tag.next(directory.is_some()),
@@ -312,6 +463,7 @@ impl Desktop {
                     });
                     if changed {
                         self.check_workspace(window, cx);
+                        self.check_contributions(window, cx);
                     }
                     message = Some(match (changed, change) {
                         (true, Change::Disable) => "此资料的所有窗口已停用该插件。",
@@ -331,13 +483,23 @@ impl Desktop {
         }
         // Every changed target gets a new native node. Retained accessibility
         // actions continue to carry the previous page and fail the check above.
-        let next = Page::new(snapshot, message, cx);
+        let next = Page::new(
+            snapshot,
+            message,
+            #[cfg(feature = "devtools")]
+            self.is_dev_profile(cx),
+            cx,
+        );
         next.focus(focus, window, cx);
         if let Some(panel) = self.plugins.as_mut() {
+            #[cfg(feature = "devtools")]
+            {
+                panel.install = None;
+            }
             panel.page = next;
         }
-        if action == Action::Refresh && page.review.is_none() {
-            self.read_plugins(false, window, cx);
+        if action == Action::Refresh && !page.reviewing() {
+            self.read_plugins(false, None, window, cx);
         }
         cx.notify();
     }
@@ -369,7 +531,7 @@ impl Desktop {
             return;
         }
         let permissions = live
-            && page.review.is_none()
+            && !page.reviewing()
             && page
                 .snapshot
                 .current()
@@ -396,7 +558,7 @@ impl Desktop {
                 page.focus(handles[next].0, window, cx);
             }
             key @ ("pageup" | "pagedown" | "home" | "end" | "up" | "down")
-                if live && page.review.is_some() =>
+                if live && page.reviewing() =>
             {
                 let mut offset = page.list.offset();
                 match key {
@@ -424,7 +586,7 @@ impl Desktop {
                 page.permissions.set_offset(offset);
                 cx.notify();
             }
-            "up" | "down" if live && page.review.is_none() && page.snapshot.current().is_some() => {
+            "up" | "down" if live && !page.reviewing() && page.snapshot.current().is_some() => {
                 let count = page.snapshot.items.len();
                 let step = if stroke.key == "up" { count - 1 } else { 1 };
                 let next = (page.snapshot.selected + step) % count;

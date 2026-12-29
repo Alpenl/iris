@@ -1,6 +1,7 @@
 //! Resolve a media operation once. A late event can only reach the exact
 //! player that owned the LoadId when the event was accepted.
 use super::Desktop;
+use crate::{platform::media_keys::Event, startup::Mode, ui::media_keys::Keys};
 use futures::channel::oneshot;
 use gpui::{App, Context, Global, KeyDownEvent, WeakEntity, Window};
 use iris_app::{
@@ -21,6 +22,7 @@ type Pause = (Command, oneshot::Receiver<bool>);
 #[derive(Default)]
 pub(in crate::ui) struct MediaTargets {
     stops: bool,
+    keys: Keys,
     targets: TransportTargets,
     owners: Vec<Owner>,
     waiting: Vec<(Command, oneshot::Sender<bool>)>,
@@ -29,8 +31,35 @@ pub(in crate::ui) struct MediaTargets {
 impl Global for MediaTargets {}
 
 impl MediaTargets {
+    pub(in crate::ui) fn install(mode: Mode, cx: &mut App) {
+        if cx.try_global::<Self>().is_some() {
+            return;
+        }
+        let keys = Keys::install(
+            mode,
+            cx,
+            |event, cx| {
+                let state = cx.global::<Self>();
+                if !state.stops && state.keys.accepts(event, &state.targets) {
+                    Desktop::dispatch_command(cx, Some(event));
+                }
+            },
+            |cx, id| {
+                let state = cx.try_global::<Self>()?;
+                let owner = state.owner(id)?;
+                (!state.stops && state.targets.target() == Some(id))
+                    .then_some((owner.view, owner.session))
+            },
+        );
+        cx.set_global(Self {
+            keys,
+            ..Self::default()
+        });
+    }
+
     pub(in crate::ui) fn quit(&mut self) {
         self.stops = true;
+        self.keys = Keys::default();
         self.owners.clear();
         self.waiting.clear();
         self.targets = TransportTargets::default();
@@ -41,6 +70,7 @@ impl MediaTargets {
     }
 
     fn wake(&mut self, id: LoadId) {
+        self.keys.update(&self.targets);
         if let Some(index) = self
             .waiting
             .iter()
@@ -107,6 +137,7 @@ impl MediaTargets {
                 }
                 let (sender, received) = oneshot::channel();
                 state.waiting.push((command, sender));
+                state.keys.update(&state.targets);
                 Ok(Some((command, received)))
             })
             .map_err(|_| ())?
@@ -134,6 +165,8 @@ impl MediaTargets {
                 }
             });
         }
+        let state = cx.global_mut::<Self>();
+        state.keys.update(&state.targets);
     }
 }
 
@@ -152,6 +185,7 @@ impl Desktop {
         state.retire(id);
         state.owners.push(owner);
         state.targets.selected(id);
+        state.keys.update(&state.targets);
     }
 
     pub(in crate::ui) fn transport_selected(
@@ -264,9 +298,9 @@ impl Desktop {
         receipts: &[Receipt],
         cx: &mut Context<Self>,
     ) {
-        cx.global_mut::<MediaTargets>()
-            .targets
-            .observe(id, phase, receipts);
+        let state = cx.global_mut::<MediaTargets>();
+        state.targets.observe(id, phase, receipts);
+        state.wake(id);
     }
 
     fn toggle_source(&mut self, id: LoadId) -> Option<Command> {
@@ -284,7 +318,9 @@ impl Desktop {
             return;
         }
         if let Some(command) = self.toggle_source(id) {
-            cx.global_mut::<MediaTargets>().targets.resuming(command);
+            let state = cx.global_mut::<MediaTargets>();
+            state.targets.resuming(command);
+            state.keys.update(&state.targets);
         } else {
             self.message = Some(self.appearance.label(
                 "未能恢复原播放，请手动继续",
@@ -305,6 +341,7 @@ impl Desktop {
         if can_pause && self.player.phase() == Phase::Playing && !self.player.state().still_image {
             if let Some(command) = self.toggle_source(id) {
                 state.targets.excluded(command);
+                state.keys.update(&state.targets);
             } else {
                 self.message = Some(self.appearance.label(
                     "未能暂停此窗口的播放",
@@ -321,28 +358,47 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !matches!(
-            event.keystroke.key.as_str(),
-            "mediaplaypause" | "media-play-pause"
-        ) {
+        let Some(state) = cx.try_global::<MediaTargets>() else {
             return false;
-        }
+        };
+        let Some(dispatch) =
+            state
+                .keys
+                .local(event.keystroke.key.as_str(), event.is_held, &state.targets)
+        else {
+            return false;
+        };
         window.prevent_default();
         cx.stop_propagation();
-        if !event.is_held {
+        if dispatch && self.mode.reports_selection() {
             Self::dispatch_transport(cx);
         }
         true
     }
 
     pub(super) fn dispatch_transport(cx: &mut App) {
-        let state = cx.global::<MediaTargets>();
+        Self::dispatch_command(cx, None);
+    }
+
+    fn dispatch_command(cx: &mut App, event: Option<Event>) {
+        let Some(state) = cx.try_global::<MediaTargets>() else {
+            return;
+        };
         let expected = state.selection();
+        let playing = state.targets.playing_target();
         let Some(owner) = state.targets.target().and_then(|id| state.owner(id)) else {
             return;
         };
         cx.defer(move |cx| {
-            if cx.global::<MediaTargets>().selection() != expected {
+            let Some(state) = cx.try_global::<MediaTargets>() else {
+                return;
+            };
+            if state.stops
+                || state.selection() != expected
+                || state.targets.playing_target() != playing
+                || state.targets.transitioning(owner.id)
+                || event.is_some_and(|event| !state.keys.accepts(event, &state.targets))
+            {
                 return;
             }
             let _ = owner.view.update(cx, |host, cx| {

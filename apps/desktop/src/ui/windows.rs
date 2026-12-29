@@ -38,6 +38,8 @@ struct Windows {
     quitting: bool,
     cleanup_failed: bool,
     profile: Option<ProfileClient>,
+    #[cfg(feature = "devtools")]
+    fixture_session: Option<(u64, u64)>,
     history: Option<Rc<RefCell<History>>>,
     plugin_center: Option<Entity<PluginCenter>>,
     // Native destruction can remove the GPUI root before the close observer
@@ -46,6 +48,22 @@ struct Windows {
 }
 
 impl Global for Windows {}
+
+#[cfg(feature = "devtools")]
+impl Desktop {
+    /// Explicit, script-created fixtures only. A normal ephemeral launch,
+    /// a private window or a diagnostic invocation cannot enable this path.
+    pub(in crate::ui) fn is_dev_profile(&self, cx: &App) -> bool {
+        self.mode == startup::Mode::Normal
+            && self.profile.as_ref().is_some_and(|client| {
+                cx.try_global::<Windows>().is_some_and(|windows| {
+                    !windows.quitting
+                        && windows.fixture_session
+                            == Some((client.profile_id(), client.session_id()))
+                })
+            })
+    }
+}
 
 pub fn launch(
     scope: startup::Scope,
@@ -60,6 +78,9 @@ pub fn launch(
     let associations = associations && scope.fixture.is_none();
     // Storage runs on the writer before the platform event loop starts.
     let mut session = futures::executor::block_on(session::Session::activate(scope))?;
+    if session.maintenance() {
+        return session.finish_maintenance();
+    }
     #[cfg(feature = "devtools")]
     if session
         .scope()
@@ -72,6 +93,16 @@ pub fn launch(
         return result;
     }
     let profile = session.client();
+    #[cfg(feature = "devtools")]
+    let fixture_session = session
+        .scope()
+        .fixture
+        .as_ref()
+        .filter(|f| f.action == startup::Operation::Window)
+        .and_then(|f| f.expected)
+        .zip(profile.as_ref())
+        .filter(|(expected, client)| *expected == client.profile_id())
+        .map(|(id, client)| (id, client.session_id()));
     let playback = session.playback();
     let history = profile
         .clone()
@@ -118,12 +149,14 @@ pub fn launch(
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             cx.set_global(layout.unwrap_or_default());
-            cx.set_global(super::feed::MediaTargets::default());
+            super::feed::MediaTargets::install(mode, cx);
             let plugin_center =
                 (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
             cx.set_global(Windows {
                 playback,
                 profile,
+                #[cfg(feature = "devtools")]
+                fixture_session,
                 history,
                 plugin_center,
                 ..Windows::default()
@@ -148,13 +181,16 @@ pub fn launch(
                 let failed = windows.cleanup_failed;
                 let history = windows.history.take();
                 windows.profile = None;
-                windows.plugin_center = None;
+                let plugins = windows.plugin_center.take();
                 let owners = std::mem::take(&mut windows.owners);
                 let tasks: Vec<_> = owners
                     .into_values()
                     .filter_map(|owner| owner.update(cx, Desktop::shutdown))
                     .collect();
                 let executor = cx.background_executor().clone();
+                let runner =
+                    plugins.map(|center| center.update(cx, |center, _| center.take_runner()));
+                let stopped = runner.map(|runner| executor.spawn(async move { runner.shutdown() }));
                 let finish = finish.clone();
                 let cleanup = Rc::clone(&cleanup);
                 let prior = cleanup.replace(Err("session cleanup failed"));
@@ -163,8 +199,12 @@ pub fn launch(
                     // Final checkpoints retain their authorization until the
                     // last window's progress and playback tasks have finished.
                     drop(history);
+                    let plugins_stopped = match stopped {
+                        Some(task) => task.await.is_ok(),
+                        None => true,
+                    };
                     let cleaned = executor.spawn(async move { finish() }).await.is_ok();
-                    if !failed && released && cleaned {
+                    if !failed && released && plugins_stopped && cleaned {
                         cleanup.set(prior);
                         #[cfg(feature = "devtools")]
                         if probe.is_some() {
@@ -180,6 +220,8 @@ pub fn launch(
                 if !batch.items().is_empty() {
                     #[cfg(feature = "devtools")]
                     let trial = probe.zip(batch.playback().map(PathBuf::from));
+                    #[cfg(feature = "devtools")]
+                    Desktop::probe_capture(root, window, cx);
                     root.update(cx, |view, cx| {
                         #[cfg(feature = "devtools")]
                         if trial.is_some() && platform::simulate("software") {

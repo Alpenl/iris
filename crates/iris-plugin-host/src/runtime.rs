@@ -107,32 +107,15 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Invocation, ErrorCode> {
         self.expire(index);
-        if actual.requester != Requester::User
-            || !matches!(
-                actual.capability,
-                Capability::ReadState | Capability::Notifications | Capability::MediaEnhance
-            )
-        {
-            return Err(ErrorCode::Denied);
-        }
-        let manifest = index
-            .get(&self.registration)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let command = manifest
-            .commands
-            .iter()
-            .find(|c| c.id == id)
-            .ok_or(ErrorCode::Unsupported)?;
-        let call = self
-            .session
-            .begin(index, binding, current, actual, deadline)?;
-        Ok(Invocation {
-            call,
-            id: command.id.clone(),
-            capability: actual.capability,
-            dispatched: false,
-            opened_chunks: false,
-        })
+        Invocation::begin(
+            &mut self.session,
+            index,
+            (&self.registration, id),
+            binding,
+            current,
+            actual,
+            deadline,
+        )
     }
 
     /// Consume a reply exactly once. The callback handles only the local,
@@ -145,33 +128,104 @@ impl Runtime {
         actual: Access,
         apply: impl FnOnce(&[HostCommand]) -> T,
     ) -> Result<T, ErrorCode> {
-        if index.get(&self.registration).is_none() {
-            self.disable();
-            return Err(ErrorCode::StaleHandle);
-        }
-        let call = &result.invocation.call;
-        let applied = self.session.execute(index, call, current, actual, || {
-            result.reply.map(|commands| apply(&commands))
-        });
-        if result.transport_fault && (applied.is_ok() || matches!(applied, Err(ErrorCode::Timeout)))
-        {
-            self.fault(call.worker());
-        }
-        applied?
+        let applied = result.finish(index, &mut self.session, current, actual, apply);
+        self.prune();
+        applied
     }
 }
 
 /// Move to a managed worker. Dropping an abandoned job also cancels its
 /// reservation so the next host timer tick can recover its pending slot.
 pub struct Invocation {
+    registration: Registration,
+    scope: Scope,
+    declaration: ring::digest::Digest,
+    binding: Binding,
     call: Call,
     id: String,
     capability: Capability,
+    assigned: bool,
     dispatched: bool,
     opened_chunks: bool,
 }
 
+fn fingerprint(manifest: &iris_api::v2::Manifest) -> Result<ring::digest::Digest, ErrorCode> {
+    let bytes =
+        bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)?;
+    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes))
+}
+
 impl Invocation {
+    // Both Runtime and the desktop use the caller's existing grant holder.
+    pub(crate) fn begin(
+        session: &mut Session,
+        index: &ManifestIndex,
+        command: (&Registration, &str),
+        binding: &Binding,
+        current: Scope,
+        actual: Access,
+        deadline: Instant,
+    ) -> Result<Self, ErrorCode> {
+        if actual.requester != Requester::User
+            || !matches!(
+                actual.capability,
+                Capability::ReadState | Capability::Notifications | Capability::MediaEnhance
+            )
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let (registration, id) = command;
+        let manifest = index.get(registration).ok_or(ErrorCode::StaleHandle)?;
+        if !session.is_enabled(registration) {
+            return Err(ErrorCode::Denied);
+        }
+        let command = manifest
+            .commands
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or(ErrorCode::Unsupported)?;
+        let declaration = fingerprint(manifest)?;
+        let call = session.begin(index, binding, current, actual, deadline)?;
+        Ok(Self {
+            registration: registration.clone(),
+            scope: current,
+            declaration,
+            binding: binding.clone(),
+            call,
+            id: command.id.clone(),
+            capability: actual.capability,
+            assigned: false,
+            dispatched: false,
+            opened_chunks: false,
+        })
+    }
+
+    /// A managed worker has accepted this invocation. Dropping the first
+    /// queued operation now cancels only that operation, not its neighbors.
+    pub(crate) fn assigned(&mut self) {
+        self.assigned = true;
+    }
+
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    pub(crate) fn registration(&self) -> &Registration {
+        &self.registration
+    }
+
+    pub(crate) fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    pub(crate) fn capability(&self) -> Capability {
+        self.capability
+    }
+
+    pub(crate) fn manifest_matches(&self, manifest: &iris_api::v2::Manifest) -> bool {
+        fingerprint(manifest).is_ok_and(|digest| digest.as_ref() == self.declaration.as_ref())
+    }
+
     pub fn call(&self) -> &Call {
         &self.call
     }
@@ -207,7 +261,10 @@ impl Invocation {
         let transport_fault = self.dispatched
             && matches!(
                 &response,
-                Err(ErrorCode::Timeout | ErrorCode::IoError | ErrorCode::Internal)
+                Err(ErrorCode::Timeout
+                    | ErrorCode::IoError
+                    | ErrorCode::Internal
+                    | ErrorCode::QuotaExceeded)
             );
         let reply = response.and_then(|bytes| decode(&bytes, self.capability));
         Completion {
@@ -221,7 +278,7 @@ impl Invocation {
 impl Drop for Invocation {
     fn drop(&mut self) {
         self.call.cancel_token().cancel();
-        if self.call.starts_worker() && !self.dispatched {
+        if self.call.starts_worker() && !self.assigned && !self.dispatched {
             self.call.worker().cancel();
         }
     }
@@ -231,6 +288,41 @@ pub struct Completion {
     invocation: Invocation,
     reply: Result<Vec<HostCommand>, ErrorCode>,
     transport_fault: bool,
+}
+
+impl Completion {
+    pub(crate) fn transport_error(&self) -> Option<ErrorCode> {
+        if self.transport_fault {
+            self.reply.as_ref().err().copied()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn finish<T>(
+        self,
+        index: &ManifestIndex,
+        session: &mut Session,
+        current: Scope,
+        actual: Access,
+        apply: impl FnOnce(&[HostCommand]) -> T,
+    ) -> Result<T, ErrorCode> {
+        let owner = self.invocation.registration();
+        if index.get(owner).is_none() {
+            if session.is_enabled(owner) {
+                session.disable();
+            }
+            return Err(ErrorCode::StaleHandle);
+        }
+        let call = &self.invocation.call;
+        let applied = session.execute(index, call, current, actual, || {
+            self.reply.map(|commands| apply(&commands))
+        });
+        if self.transport_fault && (applied.is_ok() || matches!(applied, Err(ErrorCode::Timeout))) {
+            session.fault(call.worker());
+        }
+        applied?
+    }
 }
 
 fn decode(bytes: &[u8], capability: Capability) -> Result<Vec<HostCommand>, ErrorCode> {

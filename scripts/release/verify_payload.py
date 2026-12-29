@@ -19,6 +19,13 @@ import rebuild
 import thumbnails
 
 
+# The verifier uses these Git paths independently of the packager's filesystem walk.
+SOURCE_DIRECTORIES = {
+    "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
+    "apps", "build", "contracts", "sdk", "tools", "plugins/bundled",
+}
+
+
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -127,10 +134,12 @@ def required_inputs(manifest: dict) -> set[str]:
         "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py",
         "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
         "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
+        "Resources/PluginRollback.json",
         "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
         *("scripts/release/" + f for f in (
             "REBUILD.md", "rebuild.py", "verify_payload.py", "package.py", "package_manifest.py",
             "macos_identity.py", "thumbnails.py", "plugin_runtime.py", "windows-installer.iss",
+            "community_plugins.py", "plugin_rollback.py", "sign-latest-manifest.py", "verify_upgrade.py",
             "build-delta.py", "check-release-gate.py", "install-inno.ps1",
             "build-media.py", "verify-media.py", "fetch-media-sdk.py", "sources.lock.json",
             "media-sdk-prebuilt.lock.json", "fixtures/audio-switch.m4a", "fixtures/audio-switch.mka",
@@ -150,19 +159,44 @@ def required_inputs(manifest: dict) -> set[str]:
     required.update((Path(m) / "Cargo.toml").as_posix() for m in manifest["workspace"]["members"]
                     if not any(c in m for c in "*?["))
     for member, names in {
-        "apps/desktop": ("src/main.rs", "build.rs", "app.ico", "app.manifest"),
+        "apps/desktop": (
+            "src/main.rs", "build.rs", "app.ico", "app.manifest",
+            *(f"native/thumbnails/{name}" for name in (
+                "control.cpp", "windows.cpp", "macos.mm", "registration.hpp", "decode.hpp", "IrisThumbnails.entitlements")),
+        ),
         "tools/cli": ("src/main.rs", "src/author_lint.js", "templates/.deno-version", "templates/deno.lock"),
         "crates/iris-data": ("src/lib.rs",),
-        "crates/iris-plugin-host": ("src/lib.rs",),
+        "crates/iris-plugin-host": (
+            "src/lib.rs", "src/wasm.rs", "src/wasm/guest.rs", "src/wasm/imports.rs", "src/wasm/memory.rs",
+            "src/wasm/tests.rs", "tests/wasm.rs",
+        ),
         "crates/iris-mpv": ("src/lib.rs", "build.rs"),
-        "crates/iris-updater": ("src/lib.rs", "src/bin/iris-updater.rs"),
+        "crates/iris-updater": ("src/lib.rs", "src/bin/iris-updater.rs", "src/manifest.rs",
+                                 "tests/support/previous_client.rs"),
     }.items():
         if member in manifest["workspace"]["members"]:
             required.update(f"{member}/{name}" for name in names)
+    if "crates/iris-plugin-host" in manifest["workspace"]["members"]:
+        # The installation and Pulley replays open the original archives by path.
+        required.update(f"Resources/Plugins/{name}" for name in
+                        ("index.json", "iris.guides.irisplugin", "iris.webdav.irisplugin"))
+    if "apps/desktop" in manifest["workspace"]["members"]:
+        required.update(("Resources/Iris.entitlements", "Resources/dmg/template.dmg"))
+        required.update(f"Resources/Fonts/{name}" for name in (
+            "IBMPlexMono-Regular.ttf", "IBMPlexMono-Medium.ttf", "IBMPlexMono-OFL.txt",
+            "SpaceGrotesk-VariableFont_wght.ttf", "SpaceGrotesk-OFL.txt",
+        ))
     for patches in manifest.get("patch", {}).values():
         for dependency in patches.values():
             if isinstance(dependency, dict) and "path" in dependency:
-                required.add((Path(dependency["path"]) / "Cargo.toml").as_posix())
+                patch = Path(dependency["path"])
+                required.add((patch / "Cargo.toml").as_posix())
+                if patch.as_posix() == "third_party/gpui_renderer_d3d11":
+                    required.update((patch / name).as_posix() for name in (
+                        "build.rs", "src/gpui_renderer_d3d11.rs", "src/directx_renderer.rs",
+                        "src/directx_devices.rs", "src/directx_atlas.rs", "src/shaders.hlsl",
+                        "IRIS_PATCH.md", "LICENSE-APACHE", "NOTICE",
+                    ))
     return required
 
 
@@ -171,14 +205,10 @@ def source_manifest(root: Path) -> dict:
     manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     required = required_inputs(manifest)
     members = manifest["workspace"]["members"]
-    directories = {
-        "crates", "Resources", "scripts/release", "third_party", "examples/plugins/shared",
-        "apps", "build", "contracts", "sdk", "tools", "plugins/bundled",
-    }
-    paths = required | set(members) | {f":(icase){d}" for d in directories}
+    paths = required | set(members) | {f":(icase){d}" for d in SOURCE_DIRECTORIES}
     tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z", "--", *sorted(paths)], cwd=root)
     names = set(tracked.decode("utf-8").split("\0")) - {""}
-    for directory in directories:
+    for directory in SOURCE_DIRECTORIES:
         prefix = directory + "/"
         if any(n.casefold().startswith(prefix.casefold()) and not n.startswith(prefix) for n in names):
             raise ValueError(f"Wrong case in Git, expected {prefix}")
@@ -232,6 +262,15 @@ def verify_sources(dist: Path, stem: str, expected: dict, media_lock: bytes) -> 
     required = {f"{stem}.{s}": sha256(dist / f"{stem}.{s}") for s in suffixes}
     require_same("source archive references", required, actual)
     lock = verify_app_source(dist / f"{stem}.iris-corresponding-source.tar.gz", expected)
+    # These are copied separately from rust-licenses, including for deferred builds.
+    texts = {name: expected[name] for name in ("LICENSE-MIT", "LICENSE-APACHE")}
+    texts.update({"font-licenses/" + Path(name).name: digest for name, digest in expected.items()
+                  if Path(name).parent.as_posix() == "Resources/Fonts" and name.endswith("-OFL.txt")})
+    require_same("Iris and font licenses", texts, {
+        name.removeprefix(relative): digest for name, (digest, _) in payload.items()
+        if name in (relative + "LICENSE-MIT", relative + "LICENSE-APACHE")
+        or name.startswith(relative + "font-licenses/")
+    })
     vendor = rebuild.verify_vendor_archive(dist / f"{stem}.rust-corresponding-source.tar.gz", lock)
     if tomllib.loads(vendor_config.decode()) != tomllib.loads(rebuild.VENDOR_CONFIG):
         raise ValueError("embedded Cargo source configuration must use the local rust-vendor directory")

@@ -152,7 +152,7 @@ impl Panel {
         .into()
     }
 
-    fn images(&self, view: &Desktop) -> Div {
+    fn images(&self) -> Div {
         let zoom = self.album.zoom();
         let offset = relative((1. - zoom) / 2.);
         let canvas = || {
@@ -193,6 +193,11 @@ impl Panel {
                 right.push_str(" · 弃片");
             }
         }
+        let pinned = canvas().child(
+            img(self.left.clone())
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        );
         let reference = canvas().when_some(self.image.clone(), |el, image| {
             el.child(img(image).size_full().object_fit(ObjectFit::Contain))
         });
@@ -201,7 +206,7 @@ impl Panel {
             .flex_1()
             .min_h(px(80.))
             .gap(px(6.))
-            .child(pane(left, view.video.compose(canvas())))
+            .child(pane(left, pinned))
             .child(pane(right, reference))
     }
 }
@@ -282,6 +287,9 @@ impl Desktop {
         }
         if !self.culling_live(cx) {
             self.revoke_culling(window, cx);
+            return;
+        }
+        if !window.is_window_active() || !window.is_visible() {
             return;
         }
         let panel = self.culling.panel.as_mut().expect("visible controls");
@@ -444,7 +452,7 @@ impl Desktop {
                     "并排比较 · 同步缩放 {:.0}% · {state}",
                     panel.album.zoom() * 100.
                 ))
-                .child(panel.images(self));
+                .child(panel.images());
         }
         if live {
             dialog = dialog.child(

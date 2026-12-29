@@ -2,6 +2,7 @@
 //! queue. The window holds a single outstanding read or edit for this cut.
 use super::{Desktop, scale};
 use crate::progress::markers::{Access, Read, Row};
+use futures::FutureExt;
 use gpui::{Context, Task};
 use iris_app::{
     Action,
@@ -15,12 +16,13 @@ type Cut = (Target, Duration);
 
 #[derive(Default)]
 pub(super) struct Notes {
+    mount: Rc<()>,
     cut: Option<Cut>,
     row: Option<Row>,
     items: Option<Rc<Markers>>,
     pending: bool,
     pressed: Option<String>,
-    _task: Option<Task<()>>,
+    _read: Option<Task<bool>>,
 }
 
 impl Desktop {
@@ -120,10 +122,15 @@ impl Desktop {
 
     fn read_markers(&mut self, cut: Cut, work: Read, saving: bool, cx: &mut Context<Self>) {
         self.timeline.notes.pending = true;
-        self.timeline.notes._task = Some(cx.spawn(async move |weak, cx| {
+        let mount = self.timeline.notes.mount.clone();
+        let receipt = cx.spawn(async move |weak, cx| {
             let result = work.await;
+            let success = result.is_ok();
             let _ = weak.update(cx, |view, cx| {
-                if view.marker_cut() != Some(cut) || view.timeline.notes.cut != Some(cut) {
+                if view.marker_cut() != Some(cut)
+                    || view.timeline.notes.cut != Some(cut)
+                    || !Rc::ptr_eq(&mount, &view.timeline.notes.mount)
+                {
                     return;
                 }
                 let a = view.appearance;
@@ -171,7 +178,32 @@ impl Desktop {
                 }
                 cx.notify();
             });
-        }));
+            success
+        });
+        if !saving {
+            self.timeline.notes._read = Some(receipt);
+            return;
+        }
+        // Keep an explicit edit alive across a rapid close or replacement.
+        // The callback above may only update the originally mounted cut.
+        let earlier = self.retiring.take();
+        self.retiring = Some(
+            cx.spawn(async move |weak, cx| {
+                let saved = receipt.await;
+                if let Some(done) = earlier {
+                    done.await?;
+                }
+                if !saved
+                    && weak
+                        .update(cx, |view, _| view.player.phase() == iris_app::Phase::Closed)
+                        .unwrap_or(true)
+                {
+                    return Err(iris_media::Error::Worker);
+                }
+                Ok(())
+            })
+            .shared(),
+        );
     }
 
     pub(super) fn refresh_markers(&mut self, cx: &mut Context<Self>) {

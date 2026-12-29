@@ -16,6 +16,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod checkpoint;
+pub use checkpoint::{FileCheckpoint, checkpoint_digest};
+
 /// One destination selected by the host. No directory creation or overwrite rights.
 pub struct NewFile {
     directory: File,
@@ -189,7 +192,9 @@ impl NewFile {
         Ok(())
     }
 
-    fn check(&self) -> io::Result<()> {
+    /// Recheck an existing picker decision without creating a file. A caller
+    /// with its own no-clobber publisher must repeat this before publishing.
+    pub fn check(&self) -> io::Result<()> {
         self.check_directory()?;
         FileStamp::verify(&self.path, None)
     }
@@ -223,11 +228,17 @@ impl NewFile {
         Ok(available.into())
     }
 
-    pub fn stage(self, size: u64, expected_sha256: Option<[u8; 32]>) -> io::Result<PendingFile> {
+    /// Non-consuming space and conflict check for an explicit wait/retry.
+    pub fn check_space(&self, size: u64) -> io::Result<()> {
         self.check()?;
         if self.available()? < size.into() {
             return Err(ErrorKind::StorageFull.into());
         }
+        Ok(())
+    }
+
+    pub fn stage(self, size: u64, expected_sha256: Option<[u8; 32]>) -> io::Result<PendingFile> {
+        self.check_space(size)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".iris-").suffix(".part").rand_bytes(16);
         #[cfg(unix)]
@@ -274,17 +285,24 @@ fn single_link(file: &File) -> io::Result<bool> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the open handle and caller-owned structure outlive the call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.nNumberOfLinks == 1)
+        Ok(windows_info(file)?.nNumberOfLinks == 1)
     }
+}
+
+#[cfg(windows)]
+fn windows_info(
+    file: &File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open handle and caller-owned structure outlive the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
 }
 
 impl PendingFile {
@@ -342,31 +360,16 @@ impl PendingFile {
         self.verified(allowed).map(drop)
     }
 
-    fn verified(&mut self, mut allowed: impl FnMut() -> bool) -> io::Result<([u8; 32], FileStamp)> {
+    fn verified(&mut self, allowed: impl FnMut() -> bool) -> io::Result<([u8; 32], FileStamp)> {
         self.check()?;
         let file = self
             .file
             .as_mut()
             .ok_or(ErrorKind::BrokenPipe)?
             .as_file_mut();
-        let before = FileStamp::from_file(file, &file.metadata()?)?;
-        let mut digest = Context::new(&SHA256);
-        let mut scratch = [0; 64 * 1024];
-        file.rewind()?;
-        let mut remaining = self.confirmed;
-        while remaining > 0 {
-            if !allowed() {
-                return Err(ErrorKind::Interrupted.into());
-            }
-            let n = remaining.min(scratch.len() as u64) as usize;
-            file.read_exact(&mut scratch[..n])?;
-            digest.update(&scratch[..n]);
-            remaining -= n as u64;
-        }
+        let (digest, before) = checkpoint::digest_prefix(file, self.confirmed, allowed)?;
         let actual = digest.finish();
-        if actual.as_ref() != self.digest.clone().finish().as_ref()
-            || FileStamp::from_file(file, &file.metadata()?)? != before
-        {
+        if actual.as_ref() != self.digest.clone().finish().as_ref() {
             return Err(ErrorKind::InvalidData.into());
         }
         self.check()?;

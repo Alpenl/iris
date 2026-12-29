@@ -3,13 +3,14 @@
 use super::Desktop;
 use crate::ui::kit::command_button;
 use gpui::{Context, Role, Window, div, prelude::*, px, rgb};
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 impl Desktop {
     pub(in crate::ui) fn workspace_bar(
         &self,
         window: &Window,
         cx: &Context<Self>,
+        time_label: fn(Duration) -> String,
     ) -> Option<impl IntoElement + use<>> {
         let active = self.workspace.active.as_ref()?;
         if !active.current() || !self.configuration_current(&active.binding, cx) {
@@ -104,7 +105,33 @@ impl Desktop {
                 );
             }
             let owner = self.command_owner();
-            for (i, &command) in surface.commands.iter().enumerate() {
+            let state = self.player.state();
+            for i in 0..=surface.commands.len() {
+                if surface.position == Some(i) || surface.duration == Some(i) {
+                    let mut labels = Vec::new();
+                    if surface.position == Some(i) {
+                        labels.push(format!(
+                            "{}  {}",
+                            appearance.label("位置", "Position"),
+                            time_label(state.position)
+                        ));
+                    }
+                    if surface.duration == Some(i) {
+                        let duration = state.duration.map_or_else(|| "—".to_string(), time_label);
+                        labels.push(format!(
+                            "{}  {duration}",
+                            appearance.label("时长", "Duration")
+                        ));
+                    }
+                    body = body.child(
+                        div()
+                            .text_color(rgb(colors.muted))
+                            .child(labels.join(" / ")),
+                    );
+                }
+                let Some(&command) = surface.commands.get(i) else {
+                    break;
+                };
                 let name = appearance.label(command.zh(), command.en());
                 if !self.command_available(command, owner) {
                     body = body.child(

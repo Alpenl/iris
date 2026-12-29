@@ -164,10 +164,14 @@ type Ready<T> = (u64, u64, T);
 
 pub(crate) enum Location {
     Temporary(PathBuf),
-    #[cfg(feature = "devtools")]
+    Create {
+        parent: PathBuf,
+        portable: bool,
+    },
     Reopen {
         parent: PathBuf,
-        id: u64,
+        portable: bool,
+        expected: Option<u64>,
         inspect: bool,
     },
 }
@@ -180,20 +184,24 @@ impl From<PathBuf> for Location {
 
 impl Location {
     fn profile(&self) -> io::Result<Profile> {
-        let parent = match self {
-            Self::Temporary(parent) => parent,
-            #[cfg(feature = "devtools")]
-            Self::Reopen { parent, .. } => parent,
-        };
-        Profile::open(parent, ProfileMode::Normal)
+        match self {
+            Self::Temporary(parent) => Profile::open(parent, ProfileMode::Normal),
+            Self::Create { parent, portable } => {
+                Profile::create(parent, ProfileMode::Normal, *portable)
+            }
+            Self::Reopen {
+                parent, portable, ..
+            } => Profile::reopen(parent, ProfileMode::Normal, *portable),
+        }
     }
 
     fn database<'p>(&self, profile: &'p Profile) -> Result<Database<'p>, DbError> {
         match self {
-            Self::Temporary(_) => Database::open(profile),
-            #[cfg(feature = "devtools")]
-            Self::Reopen { id, inspect, .. } => {
-                if *id != profile.id() {
+            Self::Temporary(_) | Self::Create { .. } => Database::open(profile),
+            Self::Reopen {
+                expected, inspect, ..
+            } => {
+                if expected.is_some_and(|id| id != profile.id()) {
                     return Err(DbError::Stale);
                 }
                 if *inspect {
@@ -315,7 +323,6 @@ fn serve<T>(
     let (state, finish) = prepare(&profile, config.as_ref());
     // An inspector receives the snapshot only. Its clients have no edit
     // handle, and even the shutdown callback cannot publish device state.
-    #[cfg(feature = "devtools")]
     let finish = if matches!(parent, Location::Reopen { inspect: true, .. }) {
         config = None;
         None

@@ -161,6 +161,7 @@ impl Desktop {
         if let Some(request) = self.inputs.navigation.accept(batch, &mut self.player) {
             self.queue_action(QueueAction::Open(request), window, cx);
         } else {
+            self.check_contributions(window, cx);
             if focused {
                 window.focus(&self.open_focus, cx);
             }
@@ -201,6 +202,7 @@ impl Desktop {
             window.focus(&self.open_focus, cx);
         }
         self.inputs.remount(cx);
+        self.check_contributions(window, cx);
         cx.notify();
     }
 

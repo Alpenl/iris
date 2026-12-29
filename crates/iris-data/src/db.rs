@@ -11,7 +11,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-const FILE: &str = "library.sqlite3";
+pub(crate) const FILE: &str = "library.sqlite3";
 const RECORD_BYTES: usize = 16 * 1024 * 1024;
 const BATCH_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_ROWS: usize = 65_536;
@@ -106,12 +106,13 @@ pub struct Database<'p> {
     conn: Connection,
     lease: files::Lease<'p>,
     stamp: Option<FileStamp>,
+    read_only: bool,
 }
 
 impl<'p> Database<'p> {
     /// Existing data must pass a read-only inspection before any write.
     pub fn open(profile: &'p Profile) -> Result<Self, DbError> {
-        files::open(profile, None)
+        files::open(profile, None, || Ok(()))
     }
 
     /// Reopen a known current profile. Neither recreate a missing database
@@ -129,15 +130,43 @@ impl<'p> Database<'p> {
     /// Restore only into an absent database of the same profile. Never
     /// overwrite an edited database, even when its contents are unreadable.
     pub fn restore(profile: &'p Profile, source: &Path) -> Result<Self, DbError> {
-        files::open(profile, Some(source))
+        Self::restore_checked(profile, source, || Ok(()))
+    }
+
+    pub(crate) fn restore_checked(
+        profile: &'p Profile,
+        source: &Path,
+        validate: impl Fn() -> Result<(), DbError>,
+    ) -> Result<Self, DbError> {
+        files::open(profile, Some(source), validate)
     }
 
     /// Publish a verified SQLite-only backup to a new absolute path outside
     /// the active profile. Returns the revision captured in the snapshot.
     pub fn backup(&self, destination: &Path) -> Result<u64, DbError> {
+        self.backup_checked(destination, || Ok(()))
+    }
+
+    pub(crate) fn backup_checked(
+        &self,
+        destination: &Path,
+        validate: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<u64, DbError> {
         let _guard = self.profile().publish_guard()?;
         self.check()?;
-        files::snapshot(&self.conn, destination, self.profile(), || self.check())
+        files::snapshot(&self.conn, destination, self.profile(), || {
+            validate()?;
+            self.check()
+        })
+    }
+
+    pub(crate) fn visit_works(
+        &self,
+        visit: impl FnMut(Collection, &str, Record) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        self.check()?;
+        visit_works(&self.conn, visit)?;
+        self.check()
     }
 
     pub fn profile(&self) -> &'p Profile {
@@ -154,6 +183,14 @@ impl<'p> Database<'p> {
 
     fn check(&self) -> Result<(), DbError> {
         self.lease.check(self.stamp.as_ref().ok_or(DbError::Stale)?)
+    }
+
+    pub(crate) fn writable_stamp(&self) -> Result<FileStamp, DbError> {
+        self.check()?;
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        self.stamp.ok_or(DbError::Stale)
     }
 
     pub fn revision(&self) -> Result<u64, DbError> {
@@ -264,6 +301,15 @@ impl<'p> Database<'p> {
     /// Each touched record gets the returned revision. A previous session
     /// cannot update a reopened profile, even when key revisions still match.
     pub fn commit(&mut self, session: u64, changes: &[Change<'_>]) -> Result<u64, DbError> {
+        self.commit_checked(session, changes, || Ok(()))
+    }
+
+    pub(crate) fn commit_checked(
+        &mut self,
+        session: u64,
+        changes: &[Change<'_>],
+        preflight: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<u64, DbError> {
         if session != self.session_id() {
             return Err(DbError::Stale);
         }
@@ -273,6 +319,7 @@ impl<'p> Database<'p> {
         let lease = &self.lease;
         let stamp = self.stamp.ok_or(DbError::Stale)?;
         let result = schema::commit(&mut self.conn, lease.profile.id(), changes, || {
+            preflight()?;
             lease.check_identity(&stamp)
         });
         // A rollback can also touch the file after dirty pages spill. Report
@@ -284,6 +331,54 @@ impl<'p> Database<'p> {
             .filter(|new| new.object_id() == stamp.object_id());
         result
     }
+}
+
+pub(crate) fn check_snapshot(path: &Path, stamp: FileStamp) -> Result<(), DbError> {
+    files::reject_sidecars(path)?;
+    FileStamp::verify(path, Some(&stamp)).map_err(|_| DbError::Stale)
+}
+
+pub(crate) fn require_absent(profile: &Profile) -> Result<(), DbError> {
+    let path = profile.checked_file(FILE)?;
+    files::reject_sidecars(&path)?;
+    if FileStamp::read(&path)?.is_some() {
+        return Err(DbError::Conflict);
+    }
+    Ok(())
+}
+
+// A backup is never opened as a second writable profile. Apply the same
+// schema, journal and identity checks as restore before inspecting any work.
+pub(crate) fn inspect_backup(
+    profile: &Profile,
+    source: &Path,
+    visit: impl FnMut(Collection, &str, Record) -> Result<(), DbError>,
+) -> Result<(FileStamp, u64), DbError> {
+    let (reader, stamp) = files::read_only(source)?;
+    let (_, revision) = schema::inspect(&reader, profile.id())?;
+    visit_works(&reader, visit)?;
+    check_snapshot(source, stamp)?;
+    Ok((stamp, revision))
+}
+
+fn visit_works(
+    conn: &Connection,
+    mut visit: impl FnMut(Collection, &str, Record) -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    let mut query =
+        conn.prepare("SELECT key,revision,value FROM records WHERE collection=?1 ORDER BY key")?;
+    for collection in [Collection::Notes, Collection::NoteDrafts] {
+        let mut rows = query.query([collection as i64])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0).map_err(|_| DbError::Corrupt)?;
+            let record = Record {
+                revision: from_sql_int(row.get(1)?)?,
+                value: row.get(2)?,
+            };
+            visit(collection, &key, record)?;
+        }
+    }
+    Ok(())
 }
 
 fn sql_int(value: u64) -> Result<i64, DbError> {

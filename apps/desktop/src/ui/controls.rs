@@ -463,6 +463,10 @@ impl Desktop {
                 self.culling_key(key, window, cx);
                 return;
             }
+            if self.study.is_open() {
+                self.study_key(key, window, cx);
+                return;
+            }
             if self.details.is_open() {
                 self.details_key(key, window, cx);
                 return;
@@ -755,7 +759,8 @@ impl Render for Desktop {
         } else if self.show_lyrics() {
             self.lyrics_stage(stage, window, cx)
         } else {
-            self.video.compose(stage)
+            self.video
+                .compose_capture(stage, self.capture_cues(window, a.font()))
         };
         let stage = stage
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
@@ -947,7 +952,9 @@ impl Render for Desktop {
                             cx,
                         )))
                     })
-                    .when_some(self.workspace_bar(window, cx), |v, bar| v.child(bar)),
+                    .when_some(self.workspace_bar(window, cx, time_label), |v, bar| {
+                        v.child(bar)
+                    }),
             )
             .when_some(self.speed.menu.as_ref(), |v, menu| {
                 v.child(self.speed_menu(menu, cx))
@@ -956,6 +963,7 @@ impl Render for Desktop {
             .when_some(self.output_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.subtitle_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.culling_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.study_panel(cx), |v, panel| v.child(panel))
             .when_some(self.details_overlay(cx), |v, overlay| v.child(overlay))
             .when_some(self.sources_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.document_overlay(window, cx), |v, panel| v.child(panel))

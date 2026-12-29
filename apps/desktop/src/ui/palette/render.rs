@@ -42,6 +42,7 @@ impl Desktop {
             Item::Page(Page::Editor(_, cmd)) => format!("binding-{}", cmd.id()),
             Item::Scheme(scheme) => format!("scheme-{}", scheme.id()),
             Item::Feedback => "palette-feedback".into(),
+            Item::Notes => "palette-notes".into(),
             Item::Plugins => "palette-plugins".into(),
             Item::Sources => "palette-sources".into(),
             Item::Feed => "palette-feed".into(),
@@ -203,14 +204,9 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let viewport = window.viewport_size();
         let a = self.appearance;
-        // Confirmation screens use the built-in foreground until the editor
-        // itself has moved to the shared palette.
-        let p = if panel.prompt.is_some() {
-            kit::Appearance::default()
-        } else {
-            a
-        }
-        .colors();
+        // Confirmation stays on the host theme even if a workspace
+        // temporarily overrides the main window's colors.
+        let p = a.colors();
         let bounds = kit::panel_bounds(viewport.width.into(), viewport.height.into());
         let origin = panel.back.clone();
         let (title, content) = match &panel.prompt {

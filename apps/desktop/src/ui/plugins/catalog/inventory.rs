@@ -173,8 +173,20 @@ impl Inventory {
 
     pub(super) fn detail(&self, owner: &Registration) -> Option<String> {
         let record = self.records.get(&owner.id().to_ascii_lowercase())?;
-        (record.owner.as_ref() == Some(owner))
-            .then(|| version_label(record.selection.version(), record.selection.pinned()))
+        if record.owner.as_ref() != Some(owner) {
+            return None;
+        }
+        // Group the digest to allow wrapping inside narrow confirmation pages.
+        use std::fmt::Write;
+        let mut label = version_label(record.selection.version(), record.selection.pinned());
+        label.push_str(" · SHA-256");
+        for group in record.selection.sha256().as_chunks::<8>().0 {
+            label.push(' ');
+            for byte in group {
+                write!(label, "{byte:02x}").ok()?;
+            }
+        }
+        Some(label)
     }
 
     pub(super) fn unverified(&self) -> impl Iterator<Item = Item> {
@@ -201,8 +213,77 @@ impl Inventory {
 }
 
 impl PluginCenter {
+    #[cfg(feature = "devtools")]
+    pub(in crate::ui::plugins) fn fixture_installer(
+        &self,
+        scope: (u64, u64),
+        snapshot: &super::Snapshot,
+    ) -> Option<(Option<InstallStore>, LocalTrust)> {
+        if self.is_example_center()
+            || snapshot.directory.is_some()
+            || !self.matches_profile(Some(scope))
+            || !self.current(ProfileMode::Normal, snapshot)
+        {
+            return None;
+        }
+        Some((self.installed.store.clone(), self.installed.trust.clone()))
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(in crate::ui::plugins) fn revoke_fixture(
+        &mut self,
+        scope: (u64, u64),
+        snapshot: &super::Snapshot,
+    ) -> bool {
+        if self.fixture_installer(scope, snapshot).is_none() {
+            return false;
+        }
+        let Some((_, selected, trust)) = snapshot
+            .current()
+            .and_then(|item| item.owner.registration())
+            .and_then(|owner| self.installation(scope, owner))
+        else {
+            return false;
+        };
+        trust.revoke_version(selected.id(), selected.version());
+        // Invalidate all windows and cancel affected workers before returning.
+        // The selection, retained bytes and any user work stay on disk.
+        self.edit(|_, _| ()).is_some()
+    }
+
+    /// A background runner must re-open the selected release, compare its
+    /// record stamp and recheck authorization before invoking any command.
+    pub(in crate::ui) fn installation(
+        &self,
+        scope: (u64, u64),
+        owner: &Registration,
+    ) -> Option<(InstallStore, SelectedRelease, LocalTrust)> {
+        if self.mode != ProfileMode::Normal
+            || self.is_example_center()
+            || self.installed.scope() != Some(scope)
+            || self.index.get(owner)?.entry.is_none()
+            || !self.installed.authorized(owner)
+        {
+            return None;
+        }
+        let record = self
+            .installed
+            .records
+            .get(&owner.id().to_ascii_lowercase())?;
+        if record.owner.as_ref() != Some(owner) {
+            return None;
+        }
+        Some((
+            self.installed.store.clone()?,
+            record.selection.clone(),
+            self.installed.trust.clone(),
+        ))
+    }
+
     pub(in crate::ui::plugins) fn scan_request(&self, scope: (u64, u64)) -> Option<ScanRequest> {
-        if self.mode != ProfileMode::Normal || self.installed.scope.is_some_and(|old| old != scope)
+        if self.mode != ProfileMode::Normal
+            || self.is_example_center()
+            || self.installed.scope.is_some_and(|old| old != scope)
         {
             return None;
         }
@@ -216,7 +297,7 @@ impl PluginCenter {
     /// A delayed scan must be rejected by the calling panel before reaching
     /// here. Unchanged, still-verified selections retain their registration.
     pub(in crate::ui::plugins) fn reconcile(&mut self, scan: Scan) -> bool {
-        if self.mode != ProfileMode::Normal {
+        if self.mode != ProfileMode::Normal || self.is_example_center() {
             return false;
         }
         if let Some(scope) = scan.scope {

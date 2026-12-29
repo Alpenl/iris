@@ -1,6 +1,6 @@
 //! Isolated synthetic exchange through the shipping HTTP, WebDAV and byte
 //! reader. No system DNS, credentials, user files, plugins or renderer.
-mod save;
+pub(in crate::ui::sources) mod save;
 use super::*;
 use iris_app::{
     document::{DocumentError, DocumentView, PageTarget},
@@ -11,7 +11,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
 };
 
-fn listener() -> (TcpListener, Review) {
+pub(in crate::ui::sources) fn listener() -> (TcpListener, Review) {
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     server.set_nonblocking(true).unwrap();
     let addr = server.local_addr().unwrap();
@@ -20,10 +20,20 @@ fn listener() -> (TcpListener, Review) {
     (server, review)
 }
 
-fn exchange<T: Send>(
+pub(in crate::ui::sources) fn exchange<T: Send>(
     server: &TcpListener,
     path: &str,
     response: &str,
+    run: impl FnOnce() -> T + Send,
+) -> T {
+    exchange_when(server, path, response, || {}, run)
+}
+
+fn exchange_when<T: Send>(
+    server: &TcpListener,
+    path: &str,
+    response: &str,
+    on_request: impl FnOnce(),
     run: impl FnOnce() -> T + Send,
 ) -> T {
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -70,7 +80,17 @@ fn exchange<T: Send>(
             assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
         }
         drop(reader);
-        socket.write_all(response.as_bytes()).unwrap();
+        on_request();
+        if response.is_empty() {
+            // Keep the peer open. The last reader's cancellation must wake
+            // the blocked request without a timeout or server-side EOF.
+            while !client.is_finished() {
+                assert!(Instant::now() < expires);
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+        } else {
+            socket.write_all(response.as_bytes()).unwrap();
+        }
         drop(socket);
         client.join().unwrap()
     });

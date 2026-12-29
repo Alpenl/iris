@@ -2,6 +2,7 @@
 //! or native frame handle survives in this dialog.
 mod access;
 mod actions;
+mod capture;
 mod export;
 mod photo;
 mod report;
@@ -39,6 +40,7 @@ pub(super) struct Details {
     photo: Option<Photo>,
     stats: stats::Received,
     show_stats: bool,
+    capture: capture::Options,
     captions: Captions,
     dialog: Option<Dialog>,
 }
@@ -104,6 +106,7 @@ struct Dialog {
     close: FocusHandle,
     buttons: Vec<(Action, FocusHandle)>,
     confirming: bool,
+    saved_size: Option<(u32, u32)>,
     scroll: ScrollHandle,
     status: &'static str,
     busy: bool,
@@ -144,15 +147,25 @@ impl Desktop {
                 source.size_bytes()
             ));
         }
-        let buttons = Action::choices(
+        let screenshot = self.screenshot_available();
+        let mut choices = Action::choices(
             normal,
             photo.is_some(),
             HAS_SYSTEM_ACTIONS,
             photo.is_some_and(Photo::can_set_wallpaper),
-        )
-        .into_iter()
-        .map(|action| (action, cx.focus_handle()))
-        .collect();
+        );
+        if screenshot {
+            choices.extend([
+                Action::CaptureFormat,
+                Action::CaptureCaptions,
+                Action::SaveFrame,
+                Action::CopyFrame,
+            ]);
+        }
+        let buttons = choices
+            .into_iter()
+            .map(|action| (action, cx.focus_handle()))
+            .collect();
         let dialog = Dialog {
             access,
             body: body.into(),
@@ -161,9 +174,12 @@ impl Desktop {
             close: cx.focus_handle(),
             buttons,
             confirming: false,
+            saved_size: None,
             scroll: ScrollHandle::new(),
             status: if !normal {
                 READ_ONLY
+            } else if screenshot {
+                "截图取点击时的画面。字幕开关只影响 Iris 叠加的字幕。"
             } else if photo.is_some() && !HAS_SYSTEM_ACTIONS {
                 "此平台仅支持复制预览像素和另存，不支持文件剪贴板、壁纸和回收站。"
             } else if photo.is_some() {
@@ -221,6 +237,7 @@ impl Desktop {
         else {
             return;
         };
+        dialog.saved_size = None;
         if action == Action::Copy {
             cx.write_to_clipboard(ClipboardItem::new_string(dialog.body.to_string()));
             dialog.status = "已复制媒体详情";
@@ -229,6 +246,11 @@ impl Desktop {
             dialog.status = "请选择新建 Iris.txt 的文件夹";
             let body = dialog.body.clone();
             self.export_details(token.clone(), body, window, cx);
+        } else if matches!(
+            action,
+            Action::SaveFrame | Action::CopyFrame | Action::CaptureFormat | Action::CaptureCaptions
+        ) {
+            self.frame_action(action, token.clone(), window, cx);
         } else {
             self.photo_action(action, token.clone(), window, cx);
         }
@@ -311,7 +333,7 @@ impl Desktop {
             {
                 ("details-cancel", "取消")
             } else {
-                action.label()
+                self.details.capture.label(action)
             };
             let busy = dialog.busy && action != Action::Close;
             let token = dialog.access.token.clone();
@@ -359,7 +381,11 @@ impl Desktop {
             .border_color(rgb(LINE))
             .focus_visible(|v| v.border_color(rgb(ACCENT)))
             .child(text);
-        let status = if normal { dialog.status } else { READ_ONLY };
+        let status = match (normal, dialog.saved_size) {
+            (false, _) => READ_ONLY.to_owned(),
+            (true, Some((w, h))) => format!("{} · {w} × {h} px", dialog.status),
+            _ => dialog.status.to_owned(),
+        };
         let row = || div().flex().flex_wrap().justify_end().gap(px(6.));
         let mut actions = Vec::new();
         let mut first = row().child(button(Action::Close, &dialog.close));
@@ -400,7 +426,7 @@ impl Desktop {
                 div()
                     .id("details-status")
                     .role(Role::Status)
-                    .aria_label(status)
+                    .aria_label(status.clone())
                     .text_color(rgb(SECONDARY))
                     .text_size(px(12.))
                     .child(status),

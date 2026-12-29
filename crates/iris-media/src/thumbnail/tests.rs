@@ -17,6 +17,30 @@ fn alpha_pair() -> Vec<u8> {
 }
 
 #[test]
+fn shared_probe_preserves_media_fallback_but_a_gallery_request_cannot_play_a_movie() {
+    for ext in ["PNG", "jpg", "JPEG", "jpe", "JfIf", "WebP"] {
+        assert!(supported_extension(OsStr::new(ext)));
+    }
+    for ext in ["mp4", "mjpeg", "png.old", ""] {
+        assert!(!supported_extension(OsStr::new(ext)));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("motion.jpg");
+    let stop = CancelToken::new();
+    for data in [b"abc".as_slice(), &[JPEG, JPEG].concat()] {
+        fs::write(&path, data).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let stamp = FileStamp::from_file(&file, &file.metadata().unwrap()).unwrap();
+        assert!(
+            read_pixels(&mut file, stamp, &stop, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(load(&path, None, &stop), Err(Error::Open)));
+    }
+}
+
+#[test]
 fn png_real_decode_preserves_straight_alpha_and_revalidates_cache_hits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tile.png");

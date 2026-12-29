@@ -247,7 +247,88 @@ fn redirects_and_overlong_or_truncated_bodies_never_deliver_a_prefix() {
         b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 1-3/5\r\n\r\nPDF-",
         b"HTTP/1.1 206 OK\r\nETag: \"v1\"\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nPD",
     ] {
-        assert!(exchange(reply, false).0.is_err());
+        let (result, sibling) = exchange(reply, false);
+        assert!(result.is_err());
+        if matches!(result, Err(ReadError::InvalidResponse | ReadError::Denied)) {
+            assert_eq!(sibling.check(), Err(ReadError::Revoked));
+        }
     }
     assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn restart_needs_an_ordinary_profile_anonymous_endpoint_and_exact_representation() {
+    let url = "https://fixture.invalid/object";
+    let scope = HttpDestination::Public;
+    let normal = ResourceId { account: 0, ..ID };
+    let get = |id, selection| {
+        let source = ReadSource::from_http(id, selection).unwrap();
+        source
+            .grant(ReadPurpose::Download, 0..5, expires())
+            .unwrap()
+            .resume_binding()
+    };
+    let binding = get(normal, http(url, scope)).unwrap();
+    assert_eq!(
+        get(
+            ResourceId {
+                source: 16,
+                object: 17,
+                revision: 18,
+                ..normal
+            },
+            http(url, scope)
+        ),
+        Some(binding)
+    );
+    for (identity, selection) in [
+        (ID, http(url, scope)),
+        (
+            ResourceId {
+                profile: 0,
+                ..normal
+            },
+            http(url, scope),
+        ),
+        (
+            normal,
+            http("https://fixture.invalid/object?ephemeral=1", scope),
+        ),
+        (
+            normal,
+            HttpSelection {
+                authorization: Some("Bearer synthetic"),
+                ..http(url, scope)
+            },
+        ),
+    ] {
+        assert_eq!(get(identity, selection), None);
+    }
+    for (identity, selection) in [
+        (
+            ResourceId {
+                profile: 2,
+                ..normal
+            },
+            http(url, scope),
+        ),
+        (
+            ResourceId {
+                representation: 9,
+                ..normal
+            },
+            http(url, scope),
+        ),
+        (normal, http("https://fixture.invalid/other", scope)),
+        (normal, http("https://fixture.invalid:8443/object", scope)),
+        (
+            normal,
+            HttpSelection {
+                etag: "\"v2\"",
+                ..http(url, scope)
+            },
+        ),
+    ] {
+        assert_ne!(get(identity, selection), Some(binding));
+    }
 }

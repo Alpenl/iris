@@ -5,7 +5,6 @@ use gpui::{
     rgb, rgba,
 };
 use iris_app::diagnostics::{Channel, Status};
-use iris_data::feedback::Draft;
 
 const SOURCE: &str = "https://github.com/Alpenl/iris";
 const RELEASES: &str = "https://github.com/Alpenl/iris/releases";
@@ -56,6 +55,7 @@ impl Command {
             IncludeErrors => ("feedback-include-errors", "附上以上错误摘要"),
             DetachErrors => ("feedback-detach-errors", "移除错误摘要"),
             ClearErrors => ("feedback-clear-errors", "清空错误计数"),
+            CopyErrors => ("feedback-copy-errors", "复制错误计数"),
         }
     }
 }
@@ -106,7 +106,7 @@ impl Desktop {
             .aria_label(title)
             .aria_value(body.clone())
             .track_scroll(&d.scroll)
-            .overflow_y_scroll()
+            .overflow_scroll()
             .h(px(120.))
             .p(px(7.))
             .bg(rgb(0x101113))
@@ -124,7 +124,7 @@ impl Desktop {
                 let hint = if d.storage() == Storage::Off {
                     "仅保留在本窗口。关闭后清除本次文字与截图。"
                 } else {
-                    "预览后可保存文字草稿。关闭时丢弃未保存的修改与截图。"
+                    "预览后可手动保存文字草稿。关闭会丢弃未保存的内容，临时资料退出时清除。"
                 };
                 (
                     "帮助与离线反馈",
@@ -140,7 +140,7 @@ impl Desktop {
             }
             Page::Help => {
                 let help = format!(
-                    "Iris {}\n源码与公开问题  {SOURCE}\n发行说明  {RELEASES}\n插件组织  {PLUGINS}\n安全问题请私密报告  {SECURITY}\n插件自身的问题请联系发布者。公开问题中请勿粘贴私密报告。",
+                    "Iris {}\nGitHub 源码与公开问题\n{SOURCE}\n{SOURCE}/issues\n发行说明  {RELEASES}\n插件组织  {PLUGINS}\n安全问题请私密报告  {SECURITY}\n插件自身的问题请联系发布者。公开问题中请勿粘贴私密报告。",
                     env!("CARGO_PKG_VERSION")
                 );
                 (
@@ -151,12 +151,7 @@ impl Desktop {
                 )
             }
             Page::Draft => {
-                let body = d
-                    .saved
-                    .as_ref()
-                    .and_then(Draft::text)
-                    .unwrap_or_default()
-                    .to_owned();
+                let body = d.drafts.shown().unwrap_or_default().to_owned();
                 (
                     "本机文字草稿",
                     content
@@ -219,7 +214,7 @@ impl Desktop {
                 let body = d
                     .review
                     .as_ref()
-                    .map_or_else(String::new, |preview| preview.text().to_owned());
+                    .map_or_else(String::new, |review| review.report.text().to_owned());
                 let hint = if d.picture.is_some() {
                     "导出 iris-feedback.zip，内含以上文字和截图。"
                 } else {
@@ -245,8 +240,12 @@ impl Desktop {
                         })
                         .child(hint)
                         .when(
-                            matches!(d.storage(), Storage::Empty | Storage::Written),
-                            |v| v.child("保存草稿仅保留填写的文字，不保存截图和错误摘要。"),
+                            d.storage() == Storage::Written,
+                            |v| v.child("已存在文字草稿。请先查看，返回预览后可选择替换。"),
+                        )
+                        .when(
+                            matches!(d.storage(), Storage::Empty | Storage::Reviewed),
+                            |v| v.child("草稿只保存填写的文字。临时资料退出时清除，截图和错误摘要仅随导出保存。"),
                         ),
                 )
             }

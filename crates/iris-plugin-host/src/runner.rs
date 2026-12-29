@@ -1,0 +1,289 @@
+//! Lazy, bounded notification previews for locally reviewed, signed releases.
+//! The in-process interpreter is never an entry point for arbitrary packages,
+//! network or local media access. A command keeps the existing UI session.
+mod lane;
+#[cfg(test)]
+mod tests;
+use crate::{
+    Capability,
+    catalog::LocalTrust,
+    grants::{Access, Binding, Requester, Scope},
+    install::{InstallStore, SelectedRelease, verified_release},
+    manifest::{ManifestIndex, Registration},
+    runtime::{Completion, Invocation},
+    session::{Session, SessionId},
+};
+pub use iris_api::v2::{ErrorCode, HostCommand};
+use iris_base::rt::{CancelToken, Deadline};
+use lane::Lane;
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+const LANES: usize = 4;
+const CAPACITY: usize = 8;
+const MAX_TIME: Duration = Duration::from_secs(10);
+
+pub type Installation = (InstallStore, SelectedRelease, LocalTrust);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    PreviewNotifications,
+}
+
+pub struct Command<'a> {
+    pub owner: &'a Registration,
+    pub id: &'a str,
+    pub binding: &'a Binding,
+    pub scope: Scope,
+    pub access: Access,
+    pub deadline: Instant,
+    pub mode: Mode,
+}
+
+fn trusted(selection: &SelectedRelease, trust: &LocalTrust) -> Result<(), ErrorCode> {
+    let release = verified_release(
+        trust,
+        selection.id(),
+        selection.version(),
+        selection.sha256(),
+    )
+    .map_err(|_| ErrorCode::Denied)?;
+    if &release.source != selection.source() {
+        return Err(ErrorCode::Denied);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Runner {
+    lanes: Vec<Lane>,
+}
+
+impl Runner {
+    pub fn supports(mode: Mode, access: Access) -> bool {
+        matches!(mode, Mode::PreviewNotifications)
+            && access.requester == Requester::User
+            && access.capability == Capability::Notifications
+    }
+
+    pub fn submit(
+        &mut self,
+        index: &ManifestIndex,
+        session: &mut Session,
+        installation: Installation,
+        request: Command<'_>,
+    ) -> Result<Pending, ErrorCode> {
+        let Command {
+            owner,
+            id,
+            binding,
+            scope,
+            access,
+            deadline,
+            mode,
+        } = request;
+        session.expire();
+        if !Self::supports(mode, access)
+            || !session.is_enabled(owner)
+            || !session.holds(index, access, binding)
+            || !matches!(scope, Scope::Normal { .. })
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let (store, selected, trust) = &installation;
+        let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
+        if !store.owns_selection(selected)
+            || !selected.matches_registration(owner)
+            || selected.version() != manifest.version
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        trusted(selected, trust)?;
+        self.lanes.retain(|lane| !lane.finished());
+        let existing = self.lanes.iter().position(|lane| lane.owns(session));
+        match existing {
+            Some(i) => self.lanes[i].check(selected)?,
+            None if self.lanes.len() >= LANES => return Err(ErrorCode::Backpressure),
+            _ => {}
+        }
+        let mut invocation = Invocation::begin(
+            session,
+            index,
+            (owner, id),
+            binding,
+            scope,
+            access,
+            Deadline::at(deadline).min_duration(MAX_TIME).instant(),
+        )?;
+        let identity = session.identity();
+        let worker = invocation.call().worker().clone();
+        let cancel = invocation.call().cancel_token().clone();
+        let lane = match existing {
+            Some(i) => &self.lanes[i],
+            None => {
+                self.lanes.push(Lane::start(
+                    identity.clone(),
+                    selected.clone(),
+                    worker.clone(),
+                )?);
+                self.lanes.last().ok_or(ErrorCode::Internal)?
+            }
+        };
+        invocation.assigned();
+        let (send, recv) = async_channel::bounded(1);
+        let ticket = Arc::new(Ticket {
+            deadline: invocation.call().deadline(),
+            worker,
+            cancel: cancel.clone(),
+            send: Mutex::new(Some(send)),
+        });
+        lane.push(Job {
+            identity,
+            installation,
+            invocation,
+            ticket,
+            mode,
+        })?;
+        Ok(Pending {
+            recv,
+            cancel,
+            received: false,
+        })
+    }
+
+    /// Join only from a background executor or after the UI loop ends.
+    pub fn shutdown(mut self) -> Result<(), ErrorCode> {
+        self.stop();
+        let mut result = Ok(());
+        for lane in self.lanes.drain(..) {
+            if lane.join().is_err() {
+                result = Err(ErrorCode::Internal);
+            }
+        }
+        result
+    }
+
+    fn stop(&self) {
+        for lane in &self.lanes {
+            lane.stop();
+        }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+type Receipt = Result<Ready, ErrorCode>;
+
+struct Ticket {
+    deadline: Deadline,
+    worker: CancelToken,
+    cancel: CancelToken,
+    send: Mutex<Option<async_channel::Sender<Receipt>>>,
+}
+
+impl Ticket {
+    fn respond(&self, reply: Receipt) {
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(send) = send {
+            let _ = send.try_send(reply);
+        }
+    }
+
+    fn fault(&self, error: ErrorCode) {
+        // Reserve this receipt before cancellation wakes other waiters.
+        let send = self
+            .send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.worker.cancel();
+        if let Some(send) = send {
+            let _ = send.try_send(Err(error));
+        }
+    }
+
+    fn check(&self) -> Result<(), ErrorCode> {
+        if self.deadline.is_expired() {
+            Err(ErrorCode::Timeout)
+        } else if self.worker.is_cancelled() || self.cancel.is_cancelled() {
+            Err(ErrorCode::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Job {
+    identity: SessionId,
+    installation: Installation,
+    invocation: Invocation,
+    ticket: Arc<Ticket>,
+    mode: Mode,
+}
+
+#[must_use = "dropping the pending command cancels it"]
+pub struct Pending {
+    recv: async_channel::Receiver<Receipt>,
+    cancel: CancelToken,
+    received: bool,
+}
+
+impl Pending {
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    pub async fn recv(mut self) -> Receipt {
+        let result = self.recv.recv().await.map_err(|_| ErrorCode::Internal)?;
+        self.received = true;
+        result
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.received {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// A result carries no permission to apply itself. The owner must supply
+/// the current selection, session and window again, in one UI update.
+#[must_use]
+pub struct Ready {
+    identity: SessionId,
+    selected: SelectedRelease,
+    trust: LocalTrust,
+    completion: Completion,
+    ticket: Arc<Ticket>,
+}
+
+impl Ready {
+    pub fn finish<T>(
+        self,
+        index: &ManifestIndex,
+        session: &mut Session,
+        current: &SelectedRelease,
+        scope: Scope,
+        access: Access,
+        apply: impl FnOnce(&[HostCommand]) -> T,
+    ) -> Result<T, ErrorCode> {
+        if !self.identity.belongs_to(session) || !self.selected.same_selection(current) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        trusted(current, &self.trust)?;
+        self.ticket.check()?;
+        self.completion.finish(index, session, scope, access, apply)
+    }
+}

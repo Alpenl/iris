@@ -351,3 +351,186 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
         .unwrap();
     assert_eq!(a.pending_count(now), Some(0));
 }
+
+#[test]
+fn successful_delivery_fences_a_second_preview_of_the_same_change() {
+    use crate::account::sync::{Cost, Quota};
+    let now = Instant::now();
+    let mut a = profile();
+    let _active = login(&mut a, 10, now);
+    let left = [LocalRow {
+        record: favorite(true),
+        base: None,
+        change: Some(id(11)),
+    }];
+    let original = compare(&a, &left, &[], now).unwrap();
+    let stale = compare(&a, &left, &[], now).unwrap();
+    let costs = [Cost {
+        change: id(11),
+        previous: 0,
+        next: 40,
+    }];
+    let batch = original
+        .confirm_pending(
+            &mut a,
+            at(4),
+            at(8),
+            now,
+            Quota {
+                used: 60,
+                limit: 100,
+            },
+            &costs,
+        )
+        .unwrap();
+    let (delivery, ack) = batch
+        .dispatch(&a, at(4), at(8), now, |_, ids| ids.to_vec())
+        .unwrap();
+    delivery
+        .acknowledge(&mut a, at(4), at(8), now, ack, |ids| ids == [id(11)])
+        .unwrap();
+    assert!(stale.review(&a, now).is_none());
+    assert!(matches!(
+        stale.confirm_pending(
+            &mut a,
+            at(4),
+            at(8),
+            now,
+            Quota {
+                used: 60,
+                limit: 100
+            },
+            &costs
+        ),
+        Err(PreviewError::Stale)
+    ));
+    assert_eq!(a.pending_count(now), Some(0));
+}
+
+#[test]
+fn accepting_a_snapshot_rejects_a_late_full_pull_even_with_no_overlapping_keys() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _active = login(&mut a, 10, now);
+    let older = |a: &Account| {
+        preview(
+            a,
+            a.lease(Authority::Iris(space(10)), now).unwrap(),
+            CATEGORIES,
+            Snapshot {
+                stamp: at(5),
+                rows: &[],
+                coverage: Coverage::Full,
+            },
+            Snapshot {
+                stamp: at(7),
+                rows: &[],
+                coverage: Coverage::Full,
+            },
+            now,
+        )
+    };
+    let newer = compare(
+        &a,
+        &[],
+        &[RemoteRow {
+            record: favorite(false),
+            revision: id(8),
+        }],
+        now,
+    )
+    .unwrap();
+    let late = older(&a).unwrap();
+    newer
+        .merge(&mut a, at(4), at(8), now, &[], |rows| {
+            assert!(rows[0].local.record == favorite(false));
+            assert_eq!(rows[0].local.base, Some(id(8)));
+            Some(id(5))
+        })
+        .unwrap();
+    assert!(late.review(&a, now).is_none());
+    assert!(matches!(older(&a), Err(PreviewError::Stale)));
+    assert!(matches!(
+        compare(
+            &a,
+            &[],
+            &[RemoteRow {
+                record: favorite(true),
+                revision: id(9)
+            }],
+            now
+        ),
+        Err(PreviewError::Stale)
+    ));
+}
+
+#[test]
+fn resolving_a_parked_edit_clears_only_the_committed_change() {
+    use crate::account::sync::{Cost, Quota};
+    let now = Instant::now();
+    let mut a = profile();
+    let _active = login(&mut a, 10, now);
+    let edits = [
+        LocalRow {
+            record: favorite(true),
+            base: None,
+            change: Some(id(3)),
+        },
+        LocalRow {
+            record: progress(1, 60_000),
+            base: None,
+            change: Some(id(4)),
+        },
+    ];
+    let offered = compare(&a, &edits, &[], now).unwrap();
+    let costs = [3, 4].map(|n| Cost {
+        change: id(n),
+        previous: 0,
+        next: 2,
+    });
+    let approved = offered
+        .confirm_pending(
+            &mut a,
+            at(4),
+            at(8),
+            now,
+            Quota {
+                used: u64::MAX - 3,
+                limit: u64::MAX,
+            },
+            &costs,
+        )
+        .unwrap();
+    let (pending, reply) = approved
+        .dispatch(&a, at(4), at(8), now, |_, ids| {
+            assert_eq!(ids, [id(3)]);
+            ids.to_vec()
+        })
+        .unwrap();
+    assert_eq!(a.pending_count(now), Some(2));
+    let remote = [RemoteRow {
+        record: progress(2, 5_000),
+        revision: id(6),
+    }];
+    let decisions = [(edits[1].record.key, Resolution::Remote)];
+    let plan = compare(&a, &edits, &remote, now).unwrap();
+    assert!(matches!(
+        plan.merge(&mut a, at(4), at(8), now, &decisions, |_| None),
+        Err(PreviewError::CommitFailed)
+    ));
+    assert_eq!(a.pending_count(now), Some(2));
+    let plan = compare(&a, &edits, &remote, now).unwrap();
+    plan.merge(&mut a, at(4), at(8), now, &decisions, |rows| {
+        assert!(rows[0].local == edits[0]);
+        assert_eq!(rows[1].local.change, None);
+        assert!(rows[1].local.record == remote[0].record);
+        Some(id(5))
+    })
+    .unwrap();
+    assert_eq!(a.pending_count(now), Some(1));
+    assert!(matches!(
+        pending.acknowledge(&mut a, at(4), at(8), now, reply, |_| panic!()),
+        Err(PreviewError::Stale)
+    ));
+    assert_eq!(a.pending_count(now), Some(1));
+}

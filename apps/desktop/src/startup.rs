@@ -5,19 +5,21 @@ pub(crate) use launch::{Launch, Mode};
 pub(crate) use local::resolve as resolve_local;
 pub use local::{Selection, check_inputs, recheck_media};
 #[cfg(feature = "devtools")]
-pub(crate) use profile::{Operation, parse as parse_with_profile};
+pub(crate) use profile::Operation;
+pub(crate) use profile::{Action as ProfileAction, parse as parse_with_profile};
 
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse};
 use std::{env, fs::File};
 use tempfile::TempDir;
 
-/// Development sessions never discover an installed profile or service.
-/// Each invocation reserves its own directory, even if an older instance is running.
+/// Every launch owns a temporary session. Long-lived user data is opt-in
+/// and always outside the directory removed by finish().
 pub struct Scope {
     pub(crate) mode: Mode,
     owner: File,
     stamp: FileStamp,
     directory: TempDir,
+    pub(crate) persistent: Option<profile::Persistent>,
     #[cfg(feature = "devtools")]
     pub(crate) fixture: Option<profile::Fixture>,
 }
@@ -51,6 +53,7 @@ impl Scope {
             stamp,
             owner,
             directory,
+            persistent: None,
             #[cfg(feature = "devtools")]
             fixture: None,
         };

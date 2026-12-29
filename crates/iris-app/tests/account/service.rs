@@ -27,10 +27,20 @@ impl Mailbox {
 }
 
 pub fn isolated(test: impl FnOnce(&Mailbox)) -> Report {
+    with_github_owner(Some(space(11)), test)
+}
+
+/// These two authenticated subjects share an address. Only the service
+/// knows whether the GitHub subject is already bound to an Iris identity.
+pub fn with_github_owner(github: Option<Space>, test: impl FnOnce(&Mailbox)) -> Report {
     let (tx, rx) = sync_channel::<Operation>(4);
     thread::scope(|scope| {
         let task = scope.spawn(move || {
-            let mut service = Server::default();
+            let mut service = Server {
+                google: Some(space(10)),
+                github,
+                ..Server::default()
+            };
             for operation in rx {
                 service.report.requests += 1;
                 operation(&mut service);
@@ -51,6 +61,8 @@ pub struct Report {
 
 #[derive(Default)]
 pub struct Server {
+    google: Option<Space>,
+    github: Option<Space>,
     issued: Vec<(Id, Authority, Id)>,
     report: Report,
 }
@@ -61,43 +73,84 @@ pub struct Receipt {
     pub ids: Vec<Id>,
 }
 
-fn principal(provider: Provider) -> (Space, &'static str) {
-    // The address is visible only at the provider. It is not an identity key.
-    match provider {
-        Provider::Google => (space(10), "same@example.invalid"),
-        Provider::GitHub => (space(11), "same@example.invalid"),
-    }
-}
-
 impl Server {
+    fn principal(&self, provider: Provider) -> (Option<Space>, &'static str) {
+        match provider {
+            Provider::Google => (self.google, "same@example.invalid"),
+            Provider::GitHub => (self.github, "same@example.invalid"),
+        }
+    }
+
+    fn edit_methods(
+        &mut self,
+        action: Action,
+        provider: Provider,
+        device: Id,
+        origin: Option<(Space, Id)>,
+    ) -> Result<Space, Error> {
+        let (space, credential) = origin.ok_or(Error::SignInRequired)?;
+        let prior = (device, Authority::Iris(space), credential);
+        if !self.issued.contains(&prior) {
+            return Err(Error::WrongTarget);
+        }
+        assert_eq!(
+            self.principal(Provider::Google).1,
+            self.principal(Provider::GitHub).1
+        );
+        let (owner, other) = match provider {
+            Provider::Google => (&mut self.google, self.github),
+            Provider::GitHub => (&mut self.github, self.google),
+        };
+        match (action, *owner) {
+            (Action::Bind(_), None) if other == Some(space) => *owner = Some(space),
+            (Action::Bind(_), Some(existing)) if existing == space => {
+                return Err(Error::AlreadyBound);
+            }
+            (Action::Bind(_), _) => return Err(Error::OwnedElsewhere),
+            (Action::Unbind(_), Some(existing)) if existing == space => {
+                if other != Some(space) {
+                    return Err(Error::LastProvider);
+                }
+                *owner = None;
+            }
+            _ => return Err(Error::NotBound),
+        }
+        self.issued.retain(|grant| *grant != prior);
+        Ok(space)
+    }
+
     pub fn exchange(
         &mut self,
         action: Action,
         device: Id,
         service: Option<Id>,
-        origin: Option<Space>,
+        origin: Option<(Space, Id)>,
         expires_at: Instant,
     ) -> Result<Reply, Error> {
         if device != id(101) && device != id(102) {
             return Err(Error::WrongTarget);
         }
         let (authority, grant) = match action {
-            Action::Login(provider) | Action::Bind(provider) => {
-                let (space, _) = principal(provider);
-                if service != Some(space.service) {
+            Action::Login(_) | Action::Bind(_) | Action::Unbind(_) => {
+                if service != Some(id(7)) {
                     return Err(Error::WrongTarget);
                 }
-                if matches!(action, Action::Bind(_)) {
-                    assert_eq!(principal(Provider::Google).1, principal(Provider::GitHub).1);
-                    if origin != Some(space) {
-                        return Err(Error::OwnedElsewhere);
+                let space = match action {
+                    Action::Login(provider) if origin.is_none() => {
+                        self.principal(provider).0.ok_or(Error::NotBound)?
                     }
-                    return Err(Error::AlreadyBound);
-                }
-                let identity = Identity {
-                    space,
-                    methods: Methods::Only(provider),
+                    Action::Bind(provider) | Action::Unbind(provider) => {
+                        self.edit_methods(action, provider, device, origin)?
+                    }
+                    _ => return Err(Error::WrongTarget),
                 };
+                let methods = match (self.google == Some(space), self.github == Some(space)) {
+                    (true, true) => Methods::Both,
+                    (true, false) => Methods::Only(Provider::Google),
+                    (false, true) => Methods::Only(Provider::GitHub),
+                    (false, false) => return Err(Error::NotBound),
+                };
+                let identity = Identity { space, methods };
                 (Authority::Iris(space), Granted::Iris(identity))
             }
             Action::Authorize(external) if service.is_none() && origin.is_none() => {

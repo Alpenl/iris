@@ -164,6 +164,18 @@ fn details(page: &Rc<Page>, cx: &Context<Desktop>) -> Div {
                 .child("启用…"),
             )
         })
+        .when(!page.snapshot.offers.is_empty(), |head| {
+            head.child(
+                button(
+                    page,
+                    Action::ReviewRun,
+                    "plugins-review-run",
+                    format!("查看 {} 的可用功能和授权", item.owner.id()),
+                    cx,
+                )
+                .child("功能…"),
+            )
+        })
         .when(item.can_disable(), |head| {
             head.child(
                 button(
@@ -248,6 +260,13 @@ fn review_panel(
 ) -> Div {
     let plan = &review.plan;
     let mut effects = vec![format!("只在此窗口启用 {}", plan.owner.id())];
+    if let Some(identity) = page
+        .snapshot
+        .current()
+        .and_then(|item| item.detail.as_ref())
+    {
+        effects.push(identity.clone());
+    }
     if review.replacing {
         effects.push("会替换当前工作区。".to_owned());
     }
@@ -320,6 +339,136 @@ fn review_panel(
         )
 }
 
+fn run_review(
+    page: &Rc<Page>,
+    review: &super::learning::Review,
+    height: f32,
+    cx: &Context<Desktop>,
+) -> Div {
+    use super::catalog::Purpose;
+    let offer = &review.offer;
+    let (purpose, scope) = match offer.purpose {
+        Purpose::Notifications => (
+            "通知预览",
+            "仅在本窗运行一次已安装的命令，最多 10 秒。只显示插件原有通知，不提供媒体内容，不保存结果或更改画面。",
+        ),
+        Purpose::Compare => (
+            "挑片入口",
+            "仅比较本次选择的同一目录内的照片。评分需单独授权，复制目标始终另行确认。",
+        ),
+        Purpose::Highlights => (
+            "本地高能片段",
+            "仅对当前影音使用本机分析，不运行插件脚本。无热度数据时保留普通进度条。",
+        ),
+        Purpose::Study => (
+            "本地学习面板",
+            "只打开本机学习面板。不会执行插件脚本或向插件发送作品。每次插入需确认目标。",
+        ),
+        Purpose::Minutes => (
+            "本地影音纪要",
+            "在本机确认向选定的笔记追加纪要，不会将笔记传给插件。",
+        ),
+    };
+    let mut effects = vec![format!(
+        "{}/{} · {purpose}",
+        review.index + 1,
+        page.snapshot.offers.len()
+    )];
+    if let Some(item) = page.snapshot.current() {
+        effects.push(item.owner.id().to_owned());
+        if let Some(id) = &item.detail {
+            effects.push(id.clone());
+        }
+    }
+    if !offer.command.is_empty() {
+        effects.push(format!("声明标识 · {}", offer.command));
+    }
+    if let Some(reason) = review.blocked {
+        effects.push(reason.to_owned());
+    } else {
+        effects.push(scope.to_owned());
+        effects.push("仅替换此窗口前一次功能授权。切换媒体或关窗时撤销。".to_owned());
+        if offer.purpose != Purpose::Notifications {
+            effects.push("授权最长一小时，可在插件中心提前撤销。".to_owned());
+        }
+        let names = offer
+            .required
+            .iter()
+            .map(|&cap| permission_name(cap))
+            .collect::<Vec<_>>()
+            .join("、");
+        effects.push(format!("必要权限 · {names}"));
+        if review.optional.contains(&Capability::ReadMediaAudio) {
+            effects.push("将读取播放状态。每次点击最多分析 15 秒本地音频，不上传。".to_owned());
+        }
+    }
+    let label = effects.join("\n");
+    let mut actions = div().flex().flex_wrap().gap(px(6.));
+    if page.snapshot.offers.len() > 1 {
+        actions = actions.child(
+            button(
+                page,
+                Action::NextRun,
+                "plugins-run-next",
+                "查看下一项功能",
+                cx,
+            )
+            .child("下一项"),
+        );
+    }
+    if review.blocked.is_none() {
+        for (i, &cap) in offer
+            .optional
+            .iter()
+            .enumerate()
+            .filter(|(_, cap)| review.supports(**cap))
+        {
+            let checked = review.optional.contains(&cap);
+            let label = format!(
+                "{} {}",
+                if checked { "✓" } else { "+" },
+                permission_name(cap)
+            );
+            actions = actions.child(
+                button(
+                    page,
+                    Action::Optional(cap),
+                    format!("plugins-run-option-{i}"),
+                    label.clone(),
+                    cx,
+                )
+                .aria_selected(checked)
+                .child(label),
+            );
+        }
+        let confirm = if offer.purpose == Purpose::Notifications {
+            "同意并预览一次"
+        } else {
+            "同意并打开"
+        };
+        actions = actions.child(
+            button(page, Action::ApproveRun, "plugins-run-approve", confirm, cx)
+                .text_color(rgb(ACCENT))
+                .child(confirm),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .id("plugins-run-effects")
+                .role(Role::Group)
+                .aria_label(label.clone())
+                .max_h(px(height))
+                .overflow_y_scroll()
+                .track_scroll(&page.list)
+                .child(label),
+        )
+        .child(actions)
+}
+
 impl Desktop {
     pub(in crate::ui) fn plugins_overlay(
         &self,
@@ -336,12 +485,22 @@ impl Desktop {
         let size = window.viewport_size();
         let width = (f32::from(size.width) - 20.).clamp(280., 680.);
         let height = (f32::from(size.height) - 174.).clamp(86., 248.);
+        #[cfg(feature = "devtools")]
+        let height = if page.has(Action::ReviewInstall) {
+            (height - 39.).max(60.)
+        } else {
+            height
+        };
         let browse = if data.directory.is_some() {
             "重新选择"
         } else {
             "本地目录"
         };
-        let title = if live && page.review.is_some() {
+        let title = if live && page.notification.is_some() {
+            "插件通知预览"
+        } else if live && page.run.is_some() {
+            "本窗功能和权限"
+        } else if live && page.review.is_some() {
             "确认工作区影响"
         } else if data.examples {
             "隔离示例"
@@ -350,8 +509,20 @@ impl Desktop {
         } else {
             "插件中心"
         };
-        let (refresh, refresh_name) = if live && page.review.is_some() {
-            ("取消", "取消启用，返回列表")
+        #[cfg(feature = "devtools")]
+        let title = if live && page.has(Action::ApproveInstall) {
+            "审核离线测试包"
+        } else {
+            title
+        };
+        let (refresh, refresh_name) = if live && let Some((_, running)) = &page.notification {
+            if *running {
+                ("取消", "取消执行并返回插件列表")
+            } else {
+                ("返回", "返回插件列表")
+            }
+        } else if live && page.reviewing() {
+            ("取消", "取消并返回插件列表")
         } else if live && data.directory.is_some() {
             ("返回", "返回安装列表")
         } else {
@@ -365,7 +536,7 @@ impl Desktop {
             .when(
                 live && data.allows_local()
                     && !data.examples
-                    && page.review.is_none()
+                    && !page.reviewing()
                     && panel.loading.is_none(),
                 |header| {
                     header.child(
@@ -382,7 +553,7 @@ impl Desktop {
             );
         #[cfg(feature = "devtools")]
         let header = header.when(
-            live && data.allows_local() && page.review.is_none() && panel.loading.is_none(),
+            live && data.allows_local() && !page.reviewing() && panel.loading.is_none(),
             |header| {
                 let label = if data.examples {
                     "退出示例"
@@ -426,7 +597,76 @@ impl Desktop {
             ));
         } else if let Some(review) = &page.review {
             dialog = dialog.child(review_panel(page, review, height, cx));
+        } else if let Some(run) = &page.run {
+            dialog = dialog.child(run_review(page, run, height, cx));
+        } else if let Some((text, _)) = &page.notification {
+            dialog = dialog.child(
+                status("plugins-notification", text.clone())
+                    .max_h(px(height))
+                    .overflow_y_scroll()
+                    .track_scroll(&page.list),
+            );
+        } else if page.reviewing() {
+            #[cfg(feature = "devtools")]
+            if let Some(confirmation) = &panel.install {
+                let summary = confirmation.summary.clone();
+                dialog = dialog
+                    .child(
+                        div()
+                            .id("plugins-install-summary")
+                            .role(Role::Group)
+                            .aria_label(summary.clone())
+                            .max_h(px(height))
+                            .overflow_y_scroll()
+                            .track_scroll(&page.list)
+                            .child(summary),
+                    )
+                    .child(
+                        button(
+                            page,
+                            Action::ApproveInstall,
+                            "plugins-install-confirm",
+                            "确认安装到本测试资料，不授权或运行",
+                            cx,
+                        )
+                        .text_color(rgb(ACCENT))
+                        .child("仅安装，不授权"),
+                    );
+            }
         } else {
+            #[cfg(feature = "devtools")]
+            if page.has(Action::ReviewInstall) {
+                dialog = dialog.child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(
+                            button(
+                                page,
+                                Action::ReviewInstall,
+                                "plugins-install-review",
+                                "核验本测试资料的离线包和独立公钥",
+                                cx,
+                            )
+                            .child("核验测试包…"),
+                        )
+                        .when(page.has(Action::RevokeInstall), |row| {
+                            row.child(
+                                button(
+                                    page,
+                                    Action::RevokeInstall,
+                                    "plugins-install-revoke",
+                                    format!(
+                                        "撤销 {} 当前测试版的信任，停止此资料全部窗口的相关调用",
+                                        data.current().map_or("", |item| item.owner.id())
+                                    ),
+                                    cx,
+                                )
+                                .child("撤销此版本信任"),
+                            )
+                        }),
+                );
+            }
             if data.can_filter() {
                 let tag = format!("标签 · {}", data.filters.tag.label());
                 let state = format!("状态 · {}", data.filters.status.label());

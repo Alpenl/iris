@@ -19,7 +19,62 @@ use std::{
 };
 
 const LIMIT: usize = 256 * 1024;
-const CANCELLED: &str = "已取消。";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue {
+    Cancelled,
+    Selection,
+    NonLocal,
+    TooLarge,
+    Scope,
+    Invalid,
+    Exists,
+    Write,
+    Read,
+}
+
+impl Issue {
+    fn label(self, a: crate::ui::kit::Appearance) -> &'static str {
+        match self {
+            Self::Cancelled => a.label("已取消。", "Cancelled."),
+            Self::Selection => a.label(
+                "无法选择文件或文件夹。",
+                "Could not select a file or folder.",
+            ),
+            Self::NonLocal => a.label("请选择本地文件或文件夹。", "Choose a local file or folder."),
+            Self::TooLarge => a.label("快捷键文件过大。", "The shortcut file is too large."),
+            Self::Scope => a.label(
+                "方案或内容类别不匹配。请使用同一方案，在对应类别下导入或导出。",
+                "Use the same scheme and select the matching content type for import or export.",
+            ),
+            Self::Invalid => a.label(
+                "快捷键文件或绑定无效，当前设置未更改。",
+                "Invalid file or shortcut. Your current settings are unchanged.",
+            ),
+            Self::Exists => a.label(
+                "文件已存在或目标已更换，请选择其他文件夹。",
+                "The file exists or the destination changed. Choose another folder.",
+            ),
+            Self::Write => a.label(
+                "无法在所选文件夹新建快捷键文件。",
+                "Could not create a shortcut file in that folder.",
+            ),
+            Self::Read => a.label(
+                "无法读取快捷键文件。请选择不超过 256 KiB 的普通 JSON 文件。",
+                "Could not read the shortcut file. Choose a regular JSON file up to 256 KiB.",
+            ),
+        }
+    }
+}
+
+impl From<FileError> for Issue {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::TooLarge => Self::TooLarge,
+            FileError::Binding(Error::Scoped) => Self::Scope,
+            _ => Self::Invalid,
+        }
+    }
+}
 
 fn name(scope: Option<Content>) -> &'static str {
     match scope {
@@ -32,13 +87,19 @@ fn name(scope: Option<Content>) -> &'static str {
     }
 }
 
-fn problem(error: FileError) -> &'static str {
-    match error {
-        FileError::TooLarge => "快捷键文件过大。",
-        FileError::Binding(Error::Scoped) => {
-            "方案或内容类别不匹配。请使用同一方案，在对应类别下导入或导出。"
-        }
-        _ => "快捷键文件或绑定无效，当前设置未更改。",
+fn import_message(scope: Option<Content>, a: crate::ui::kit::Appearance) -> String {
+    match scope {
+        Some(content) if a.english() => format!(
+            "This import replaces shortcuts for {} only.",
+            super::catalog::content_label(content, a)
+        ),
+        Some(content) => format!("导入将替换{}快捷键。", super::catalog::content_label(content, a)),
+        None => a
+            .label(
+                "完整导入将替换本窗口全部快捷键，包括单独调整的内容类别。",
+                "This replaces every shortcut in this window, including changes for individual content types.",
+            )
+            .to_owned(),
     }
 }
 
@@ -55,24 +116,23 @@ fn transfer(
     scope: Option<Content>,
     export: bool,
     token: &CancelToken,
-) -> Result<Option<Preview>, &'static str> {
+) -> Result<Option<Preview>, Issue> {
     if token.is_cancelled() {
-        return Err(CANCELLED);
+        return Err(Issue::Cancelled);
     }
     if !path.is_absolute() {
-        return Err("请选择本地文件或文件夹。");
+        return Err(Issue::NonLocal);
     }
     if export {
         let bytes = match scope {
             Some(scope) => export_for_json(map, scope),
             None => export_json(map),
-        }
-        .map_err(problem)?;
+        }?;
         save(&path.join(name(scope)), &bytes, token).map_err(|error| {
             if error.kind() == ErrorKind::AlreadyExists {
-                "文件已存在或目标已更换，请选择其他文件夹。"
+                Issue::Exists
             } else {
-                "无法在所选文件夹新建快捷键文件。"
+                Issue::Write
             }
         })?;
         Ok(None)
@@ -80,13 +140,13 @@ fn transfer(
         let bytes = read_regular_file_bounded(path, LIMIT)
             .ok()
             .flatten()
-            .ok_or("无法读取快捷键文件。请选择不超过 256 KiB 的普通 JSON 文件。")?;
+            .ok_or(Issue::Read)?;
         match scope {
             Some(scope) => preview_for_json(map, scope, &bytes),
             None => preview_json(map, &bytes),
         }
         .map(Some)
-        .map_err(problem)
+        .map_err(Issue::from)
     }
 }
 
@@ -111,15 +171,27 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let token = CancelToken::new();
+        let a = self.appearance;
         let (title, body) = if export {
             (
-                "导出快捷键",
-                format!("选择文件夹后将新建 {}，已有文件不会被覆盖。", name(scope)),
+                a.label("导出快捷键", "Export shortcuts"),
+                if a.english() {
+                    format!(
+                        "Choose a folder for {}. Existing files are never replaced.",
+                        name(scope)
+                    )
+                } else {
+                    format!("选择文件夹后将新建 {}，已有文件不会被覆盖。", name(scope))
+                },
             )
         } else {
             (
-                "导入快捷键",
-                "选择 JSON 文件后先预览，确认后才会生效。".to_owned(),
+                a.label("导入快捷键", "Import shortcuts"),
+                a.label(
+                    "选择 JSON 文件后先预览，确认后才会生效。",
+                    "Choose a JSON file. Review it before applying any changes.",
+                )
+                .to_owned(),
             )
         };
         self.present_prompt(
@@ -134,9 +206,9 @@ impl Desktop {
             directories: export,
             multiple: false,
             prompt: Some(if export {
-                format!("导出 {}", name(scope)).into()
+                format!("{} {}", a.label("导出", "Export"), name(scope)).into()
             } else {
-                "预览导入".into()
+                a.label("预览导入", "Preview import").into()
             }),
         });
         let map = self.keymap.clone();
@@ -156,34 +228,31 @@ impl Desktop {
                         .spawn(async move { transfer(&paths[0], &map, scope, export, &guard) })
                         .await
                 }
-                Ok(Ok(None)) => Err(CANCELLED),
-                _ => Err("无法选择文件或文件夹。"),
+                Ok(Ok(None)) => Err(Issue::Cancelled),
+                _ => Err(Issue::Selection),
             };
             let _ = view.update_in(cx, |view, window, cx| {
                 if !view.still_picking(&token, window, cx) {
                     return;
                 }
+                let a = view.appearance;
                 match outcome {
                     Ok(Some(preview)) => {
-                        let message = match scope {
-                            Some(content) => format!(
-                                "导入将替换{}快捷键。",
-                                super::catalog::content_name(content)
-                            ),
-                            None => "完整导入将替换本窗口全部快捷键，包括单独调整的内容类别。"
-                                .to_owned(),
-                        };
-                        let summary = super::bindings::review(&view.keymap, &preview);
+                        let message = import_message(scope, a);
+                        let summary = super::bindings::review(&view.keymap, &preview, a);
                         view.present_prompt(
-                            "预览导入",
+                            a.label("预览导入", "Preview import"),
                             format!("{message}\n{summary}"),
                             Intent::Review(preview),
                             window,
                             cx,
                         );
                     }
-                    Ok(None) => view.end_prompt(false, Some("已导出快捷键文件。"), window, cx),
-                    Err(message) => view.end_prompt(false, Some(message), window, cx),
+                    Ok(None) => {
+                        let message = a.label("已导出快捷键文件。", "Shortcuts exported.");
+                        view.end_prompt(false, Some(message), window, cx);
+                    }
+                    Err(issue) => view.end_prompt(false, Some(issue.label(a)), window, cx),
                 }
             });
         })
@@ -218,13 +287,34 @@ mod tests {
     }
 
     #[test]
+    fn preview_names_the_content_or_warns_about_all_overrides() {
+        let mut a = crate::ui::kit::Appearance::default();
+        assert!(import_message(Some(Content::Audio), a).contains("音频"));
+        assert!(import_message(None, a).contains("单独调整"));
+        a.apply(crate::ui::kit::Change::Language);
+        assert!(import_message(Some(Content::Video), a).contains("Video only"));
+        assert!(import_message(None, a).contains("individual content types"));
+        assert_eq!(Issue::from(FileError::Binding(Error::Scoped)), Issue::Scope);
+        assert_eq!(Issue::from(FileError::TooLarge), Issue::TooLarge);
+    }
+
+    #[test]
     fn oversized_import_cannot_change_active_bindings_or_echo_paths() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("private-test-shortcuts.json");
         std::fs::write(&path, vec![0; LIMIT + 1]).unwrap();
         let map = Keymap::default();
         let result = transfer(&path, &map, None, false, &CancelToken::new());
-        assert!(result.is_err_and(|msg| !msg.contains("private-test-shortcuts")));
+        let Err(issue) = result else {
+            panic!("oversized import accepted");
+        };
+        assert_eq!(issue, Issue::Read);
+        let mut a = crate::ui::kit::Appearance::default();
+        for _ in 0..2 {
+            assert!(!issue.label(a).contains("private-test-shortcuts"));
+            assert!(issue.label(a).contains("256 KiB"));
+            a.apply(crate::ui::kit::Change::Language);
+        }
         assert_eq!(map.export(), Keymap::default().export());
     }
 }

@@ -30,7 +30,10 @@ impl FeedbackPreview {
         let lower = draft.to_ascii_lowercase();
         if draft.contains(['/', '\\', '@', '\u{2028}', '\u{2029}'])
             || iris_base::text::has_control_or_bidi(draft)
-            || lower.contains("bearer ")
+            || lower
+                .split("bearer")
+                .skip(1)
+                .any(|rest| rest.starts_with(char::is_whitespace))
             || [
                 "authorization",
                 "cookie",
@@ -38,13 +41,15 @@ impl FeedbackPreview {
                 "token",
                 "api_key",
                 "api-key",
+                "api key",
+                "apikey",
             ]
             .iter()
             .any(|key| {
                 lower
                     .split(key)
                     .skip(1)
-                    .any(|rest| rest.trim_start().starts_with([':', '=']))
+                    .any(|rest| rest.trim_start().starts_with([':', '=', '：', '＝']))
             })
         {
             return Err(FeedbackError::PrivateDetails);
@@ -134,6 +139,25 @@ mod tests {
                 Some(FeedbackError::PrivateDetails)
             );
         }
+    }
+
+    #[test]
+    fn local_keyboard_punctuation_cannot_bypass_review_of_pasted_credentials() {
+        for sample in [
+            "Authorization：synthetic",
+            "API key = synthetic",
+            "apiKey=synthetic",
+            "Bearer　synthetic",
+            "Cookie＝synthetic",
+            "Token　： synthetic",
+        ] {
+            assert_eq!(
+                FeedbackPreview::new(sample).err(),
+                Some(FeedbackError::PrivateDetails)
+            );
+        }
+        let plain = "反馈：API key 输入框为空。Token 按钮没有焦点。";
+        assert_eq!(FeedbackPreview::new(plain).unwrap().author(), plain);
     }
 
     #[test]

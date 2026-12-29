@@ -1,13 +1,90 @@
-//! Explicit restart fixtures stay separate from launch-owned temporary directories.
+//! An explicit user profile is never owned by the temporary launch scope.
+//! Development fixtures have their own marker and a restricted command set.
+#[cfg(feature = "devtools")]
 mod command;
 #[cfg(feature = "devtools")]
 mod fixture;
+mod selection;
 use super::{Mode, Scope};
 #[cfg(feature = "devtools")]
-pub(crate) use command::{Operation, parse};
+pub(crate) use command::Operation;
 #[cfg(feature = "devtools")]
 pub(crate) use fixture::Fixture;
-use std::path::PathBuf;
+use iris_base::fs_util::{self, FileStamp};
+pub(crate) use selection::{Action, parse};
+use selection::{Request, Target};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+const MARKER: &str = "restart.fixture";
+const PREFIX: &str = "iris-next-restart-";
+
+pub(crate) struct Persistent {
+    parent: PathBuf,
+    pub(crate) portable: bool,
+    pub(crate) action: Action,
+}
+
+fn beside_program(exe: &Path) -> io::Result<&Path> {
+    fs_util::enclosing_macos_app_bundle(exe)
+        .unwrap_or(exe)
+        .parent()
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+fn checked_parent(path: &Path) -> io::Result<PathBuf> {
+    // A portable program can be at the root of a removable volume.
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    // Never follow an intermediate alias into a profile the user did not
+    // select. In particular, a fixture must not become a normal profile if
+    // its marker was removed or its folder was renamed.
+    for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = component.symlink_metadata()?;
+        if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    let parent = path.canonicalize()?;
+    if parent.ancestors().any(|p| {
+        p.file_name().is_some_and(|part| {
+            let name = part.to_string_lossy().to_ascii_lowercase();
+            name.starts_with(PREFIX) || name.starts_with("iris-next-dev-")
+        })
+    }) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    FileStamp::verify(&parent.join(MARKER), None)?;
+    Ok(parent)
+}
+
+impl Persistent {
+    fn select(target: Target, action: Action) -> io::Result<Self> {
+        let (parent, portable) = match target {
+            Target::Directory(path) => (checked_parent(&path)?, false),
+            Target::Portable => {
+                let exe = std::env::current_exe()?.canonicalize()?;
+                (checked_parent(beside_program(&exe)?)?, true)
+            }
+        };
+        Ok(Self {
+            parent,
+            portable,
+            action,
+        })
+    }
+}
 
 impl Scope {
     #[cfg(test)]
@@ -15,27 +92,50 @@ impl Scope {
         self.directory.path().to_owned()
     }
 
-    #[cfg(feature = "devtools")]
     pub(crate) fn select(
         mut self,
-        request: Option<command::Selection>,
+        request: Option<Request>,
         paths: &[PathBuf],
     ) -> Result<Self, &'static str> {
-        if let Some(request) = request {
-            let Some(fixture) = self.authorize(request, paths) else {
-                self.finish()?;
-                return Err("temporary profile selection rejected");
-            };
-            self.fixture = Some(fixture);
+        let Some(request) = request else {
+            return Ok(self);
+        };
+        if self.mode != Mode::Normal || self.owns_directory().is_err() || self.persistent.is_some()
+        {
+            self.finish()?;
+            return Err("profile selection rejected");
+        }
+        #[cfg(feature = "devtools")]
+        if self.fixture.is_some() {
+            self.finish()?;
+            return Err("profile already selected");
+        }
+        match request {
+            Request::Persistent(target, action) => {
+                if action != Action::Window && !paths.is_empty() {
+                    self.finish()?;
+                    return Err("profile maintenance cannot open media");
+                }
+                let Ok(profile) = Persistent::select(target, action) else {
+                    self.finish()?;
+                    return Err("selected profile parent is unavailable or unsafe");
+                };
+                self.persistent = Some(profile);
+            }
+            #[cfg(feature = "devtools")]
+            Request::Fixture(request) => {
+                let Some(fixture) = self.authorize(request, paths) else {
+                    self.finish()?;
+                    return Err("temporary profile selection rejected");
+                };
+                self.fixture = Some(fixture);
+            }
         }
         Ok(self)
     }
 
     #[cfg(feature = "devtools")]
     fn authorize(&self, request: command::Selection, paths: &[PathBuf]) -> Option<Fixture> {
-        if self.mode != Mode::Normal || self.owns_directory().is_err() {
-            return None;
-        }
         let root = self.directory.path().parent()?;
         let fixture = Fixture::select(root, request).ok()?;
         fixture.authorize(paths).ok()?;
@@ -45,6 +145,11 @@ impl Scope {
     pub(crate) fn profile_parent(&self) -> Option<PathBuf> {
         if self.mode != Mode::Normal || self.owns_directory().is_err() {
             return None;
+        }
+        if let Some(selected) = &self.persistent {
+            return checked_parent(&selected.parent)
+                .ok()
+                .filter(|path| path == &selected.parent);
         }
         #[cfg(feature = "devtools")]
         if let Some(fixture) = &self.fixture {
@@ -60,6 +165,75 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn portable_data_lives_beside_the_program_never_inside_an_app_bundle() {
+        let root = Path::new("distribution");
+        for exe in [
+            root.join("iris"),
+            root.join("Iris Next.app/Contents/MacOS/iris"),
+        ] {
+            assert_eq!(beside_program(&exe).unwrap(), root);
+        }
+    }
+
+    #[test]
+    fn selections_do_not_adopt_temporary_scopes_or_fixtures() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let request = |parent| {
+            Some(Request::Persistent(
+                Target::Directory(parent),
+                Action::Initialize,
+            ))
+        };
+        let ephemeral = Scope::acquire(Mode::Normal).unwrap();
+        let temporary = ephemeral.temporary_root();
+        assert!(checked_parent(&temporary).is_err());
+        let reserved = root.join(format!("{PREFIX}{}", "b".repeat(32)));
+        fs::create_dir(&reserved).unwrap();
+        assert!(checked_parent(&reserved).is_err());
+        fs::rename(&reserved, root.join("renamed")).unwrap();
+        let moved = root.join("renamed");
+        fs::write(moved.join(MARKER), b"owned by a test").unwrap();
+        assert!(checked_parent(&moved).is_err());
+        let safe = Scope::acquire(Mode::Safe).unwrap();
+        assert!(safe.select(request(root.clone()), &[]).is_err());
+        let selected = ephemeral.select(request(root.clone()), &[]).unwrap();
+        assert_eq!(selected.profile_parent(), Some(root.clone()));
+        assert!(selected.select(request(root.clone()), &[]).is_err());
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(moved.join(MARKER)).unwrap(), b"owned by a test");
+        assert!(!root.join("iris-next").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_selection_rejects_intermediate_links_and_rechecks_before_use() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let selected = root.join("data");
+        let nested = selected.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let scope = Scope::acquire(Mode::Normal)
+            .unwrap()
+            .select(
+                Some(Request::Persistent(
+                    Target::Directory(nested),
+                    Action::Verify,
+                )),
+                &[],
+            )
+            .unwrap();
+        let replaced = root.join("moved");
+        fs::rename(&selected, &replaced).unwrap();
+        std::os::unix::fs::symlink(&replaced, &selected).unwrap();
+        assert!(scope.profile_parent().is_none());
+        assert!(checked_parent(&selected).is_err());
+        assert!(checked_parent(&selected.join("nested")).is_err());
+        scope.finish().unwrap();
+        assert_eq!(replaced.join("nested").read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
     fn replaced_session_markers_do_not_authorize_deletion() {
         let parent = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir_in(parent.path()).unwrap();
@@ -72,6 +246,7 @@ mod tests {
                 .unwrap(),
             owner,
             directory,
+            persistent: None,
             #[cfg(feature = "devtools")]
             fixture: None,
         };

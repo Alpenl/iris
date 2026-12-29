@@ -137,11 +137,8 @@ impl Contribution {
     }
 
     fn authorizes(&self, index: &ManifestIndex, session: &Session, purpose: Use) -> bool {
-        self.binding(purpose).is_some_and(|grant| {
-            session
-                .bind(index, self.folder.access(purpose))
-                .is_ok_and(|active| active.same_grant(grant))
-        })
+        self.binding(purpose)
+            .is_some_and(|grant| session.holds(index, self.folder.access(purpose), grant))
     }
 
     fn matches(&self, index: &ManifestIndex, session: &Session, purpose: Use) -> bool {

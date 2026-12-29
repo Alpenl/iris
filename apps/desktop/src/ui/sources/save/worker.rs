@@ -1,6 +1,6 @@
 //! Only this worker owns the staging file. A pause awaits a new explicit
 //! command without blocking an executor thread or retaining a live reader.
-use super::super::session::Selection;
+use super::{super::session::Selection, checkpoint::Slot};
 use async_channel::{Receiver, Sender};
 use iris_app::{
     download::{Download, DownloadError, DownloadStep},
@@ -9,13 +9,29 @@ use iris_app::{
 use iris_base::fs_util::new_file::NewFile;
 use iris_plugin_host::ProfileMode;
 
-#[derive(Copy, Clone)]
+#[derive(Debug, Copy, Clone)]
 pub(super) enum Command {
     Continue,
     Pause,
     Resume,
+    Keep,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Start {
+    New,
+    Restore,
+    Discard,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Saved,
+    Retained,
+    Discarded,
+}
+
+#[derive(Debug)]
 pub(super) enum Update {
     More {
         confirmed: u64,
@@ -24,8 +40,9 @@ pub(super) enum Update {
     Paused {
         confirmed: u64,
         reason: Option<DownloadError>,
+        can_retain: bool,
     },
-    Finished(Result<(), DownloadError>),
+    Finished(Result<Outcome, DownloadError>),
 }
 
 async fn notify(events: &Sender<Update>, update: Update) -> Result<(), DownloadError> {
@@ -35,19 +52,83 @@ async fn notify(events: &Sender<Update>, update: Update) -> Result<(), DownloadE
 pub(super) async fn save(
     file: Selection,
     target: NewFile,
+    start: Start,
+    mut slot: Option<Slot>,
     commands: Receiver<Command>,
     events: &Sender<Update>,
-) -> Result<(), DownloadError> {
+) -> Result<Outcome, DownloadError> {
+    let writer = slot
+        .as_ref()
+        .map(|slot| slot.guard(file.source.profile_id()))
+        .transpose()?;
+    let wake = commands.clone();
+    let _withdrawal = file.source.on_revoke(move || {
+        wake.close();
+        if let Some(guard) = &writer {
+            guard.cancel();
+        }
+    })?;
     let grant = || {
         file.source
             .grant(ReadPurpose::Download, 0..file.size, file.expires)
     };
-    let mut download = Download::start(ProfileMode::Normal, grant()?, target, None)?;
+    if commands.is_closed() {
+        return Err(DownloadError::Closed);
+    }
+    let saved = slot.as_ref().and_then(Slot::saved);
+    let confirmed = match (start, saved) {
+        (Start::New, None) => 0,
+        (Start::Restore, Some(receipt)) => receipt.confirmed(),
+        (Start::Discard, Some(receipt)) => {
+            // A local discard must not mint even a short-lived download grant.
+            target.discard_checkpoint(receipt, || {
+                !commands.is_closed() && std::time::Instant::now() < file.expires
+            })?;
+            slot.as_mut()
+                .ok_or(DownloadError::CheckpointUnavailable)?
+                .replace(None)
+                .await?;
+            return Ok(Outcome::Discarded);
+        }
+        _ => return Err(DownloadError::CheckpointUnavailable),
+    };
+    let required = file.size.checked_sub(confirmed).ok_or(ReadError::Changed)?;
+    // A full disk before the first read should not throw away the selected
+    // target or issue even one request. Only an explicit resume retries it.
+    while let Err(error) = target.check_space(required) {
+        let error = DownloadError::from(error);
+        if error != DownloadError::WaitingForSpace {
+            return Err(error);
+        }
+        notify(
+            events,
+            Update::Paused {
+                confirmed,
+                reason: Some(error),
+                can_retain: false,
+            },
+        )
+        .await?;
+        if !matches!(commands.recv().await, Ok(Command::Resume)) || commands.is_closed() {
+            return Err(ReadError::Revoked.into());
+        }
+    }
+    let mut download = if let Some(receipt) = saved {
+        let probe = Download::reopen(ProfileMode::Normal, grant()?, target, receipt)?;
+        probe.check()?;
+        slot.as_mut()
+            .ok_or(DownloadError::CheckpointUnavailable)?
+            .replace(None)
+            .await?;
+        probe.claim()?
+    } else {
+        Download::start(ProfileMode::Normal, grant()?, target, None)?
+    };
     loop {
         if commands.is_closed() {
             return Err(DownloadError::Closed);
         }
-        let reason = match download.advance() {
+        let mut reason = match download.advance() {
             Ok(DownloadStep::More { confirmed, .. }) => {
                 notify(
                     events,
@@ -57,15 +138,14 @@ pub(super) async fn save(
                     },
                 )
                 .await?;
-                // The window must accept each progress receipt before
-                // the next read. A queued pause takes effect here.
+                // A queued pause takes effect before the next read.
                 match commands.recv().await {
                     Ok(Command::Continue) => continue,
                     Ok(Command::Pause) => None,
                     _ => return Err(ReadError::Revoked.into()),
                 }
             }
-            Ok(DownloadStep::Saved { .. }) => return Ok(()),
+            Ok(DownloadStep::Saved { .. }) => return Ok(Outcome::Saved),
             Err(error @ (DownloadError::WaitingForNetwork | DownloadError::WaitingForSpace)) => {
                 if !download.can_pause() {
                     return Err(DownloadError::NotResumable);
@@ -74,17 +154,34 @@ pub(super) async fn save(
             }
             Err(error) => return Err(error),
         };
-        let paused = download.pause()?;
-        notify(
-            events,
-            Update::Paused {
-                confirmed: paused.confirmed(),
-                reason,
-            },
-        )
-        .await?;
-        if !matches!(commands.recv().await, Ok(Command::Resume)) {
-            return Err(ReadError::Revoked.into());
+        let mut paused = download.pause()?;
+        loop {
+            let can_retain = slot.is_some() && paused.can_retain();
+            notify(
+                events,
+                Update::Paused {
+                    confirmed: paused.confirmed(),
+                    reason,
+                    can_retain,
+                },
+            )
+            .await?;
+            match commands.recv().await {
+                Ok(Command::Resume) if !commands.is_closed() => break,
+                Ok(Command::Keep) if can_retain && !commands.is_closed() => {
+                    let receipt = paused.checkpoint()?;
+                    let slot = slot.as_mut().ok_or(DownloadError::CheckpointUnavailable)?;
+                    if let Err(error) = slot.replace(Some(receipt)).await {
+                        // A busy writer or a competing window must not cost
+                        // this user their still valid in-session checkpoint.
+                        reason = Some(error);
+                        continue;
+                    }
+                    paused.leave_checkpoint();
+                    return Ok(Outcome::Retained);
+                }
+                _ => return Err(ReadError::Revoked.into()),
+            }
         }
         download = paused.resume(ProfileMode::Normal, grant()?)?;
     }
@@ -131,7 +228,7 @@ mod tests {
         let (send, commands) = async_channel::bounded(1);
         let (events, receive) = async_channel::bounded(1);
         let result = futures::executor::block_on(async {
-            let work = async move { save(file, target, commands, &events).await };
+            let work = async move { save(file, target, Start::New, None, commands, &events).await };
             let user = async {
                 assert!(
                     matches!(receive.recv().await,Ok(Update::More{confirmed,can_pause:true}) if confirmed==size-1)
@@ -139,13 +236,13 @@ mod tests {
                 assert!(!path.exists());
                 send.send(Command::Pause).await.unwrap();
                 assert!(
-                    matches!(receive.recv().await,Ok(Update::Paused{confirmed,reason:None}) if confirmed==size-1)
+                    matches!(receive.recv().await,Ok(Update::Paused{confirmed,reason:None,can_retain:false}) if confirmed==size-1)
                 );
                 assert!(!path.exists());
                 match after {
                     AfterPause::Disconnect => {
                         token.cancel();
-                        send.close();
+                        assert!(send.is_closed());
                     }
                     AfterPause::Cancel => {
                         send.close();
@@ -162,7 +259,7 @@ mod tests {
         let count = root.path().read_dir().unwrap().count();
         match after {
             AfterPause::Resume => {
-                assert_eq!(result, Ok(()));
+                assert_eq!(result, Ok(Outcome::Saved));
                 assert_eq!(std::fs::read(&path).unwrap(), data);
                 assert_eq!(count, 1);
             }

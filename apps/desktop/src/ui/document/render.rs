@@ -345,6 +345,17 @@ impl Desktop {
                     .child(doc.title.clone())
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
             )
+            .when(doc.review.is_some(), |v| {
+                let confirm = action(
+                    "pdf-approve",
+                    "允许读取此 PDF",
+                    &doc.approve,
+                    Self::approve_document,
+                );
+                v.child(confirm.when_some(doc.message.clone(), |button, review| {
+                    button.aria_description(review)
+                }))
+            })
             .when(doc.input.is_some(), |v| {
                 let split = if doc.panes.len() == 2 {
                     "单视图"

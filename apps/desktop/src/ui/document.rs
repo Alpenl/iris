@@ -6,15 +6,15 @@ mod render;
 mod worker;
 
 use super::Desktop;
-use crate::{platform::pdf::MAX_INPUT_BYTES, startup};
+use crate::{platform::pdf::PdfEngine, startup};
 use gpui::{
     Context, FocusHandle, KeyDownEvent, RenderImage, SharedString, Subscription, Task,
     WeakFocusHandle, Window,
 };
 use iris_app::{
     Phase,
-    document::{DocumentError, DocumentView, LocalPdf, PageTarget, PageText},
-    resources::{ReadError, ReadPurpose, ReadSource},
+    document::{DocumentError, DocumentView, PageTarget, PageText},
+    resources::{ReadError, ReadSource},
 };
 use iris_base::rt::CancelToken;
 use std::{
@@ -22,8 +22,17 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use worker::{Input, Loaded, Open};
+
+// Only the trusted installation service can supply this application global.
+// No default installation, executable search or process startup at launch.
+impl gpui::Global for PdfEngine {}
 
 pub(super) struct Document {
+    engine: Option<PdfEngine>,
+    profile: Option<(u64, u64)>,
+    review: Option<worker::Review>,
+    approve: FocusHandle,
     owner: CancelToken,
     prior: WeakFocusHandle,
     title: String,
@@ -38,25 +47,8 @@ pub(super) struct Document {
     recheck: Option<Task<()>>,
     _activation: Subscription,
     _visibility: Subscription,
-    _deadline: Option<Task<()>>,
-}
-
-#[derive(Clone)]
-enum Input {
-    Local(LocalPdf),
-    Authorized(Arc<ReadSource>, u64),
-}
-
-impl Input {
-    fn open_view(&self, expires: Instant) -> Result<DocumentView, DocumentError> {
-        match self {
-            Self::Local(local) => local.open_view(expires),
-            Self::Authorized(source, size) => {
-                let reader = source.grant(ReadPurpose::Open, 0..*size, expires)?;
-                DocumentView::open(reader)
-            }
-        }
-    }
+    _guard: Option<Task<()>>,
+    _installation: Subscription,
 }
 
 struct Pane {
@@ -82,6 +74,15 @@ enum Action {
     Play,
     Interval,
     Tick,
+}
+
+fn invalid_authority(error: DocumentError) -> bool {
+    matches!(
+        error,
+        DocumentError::Read(
+            ReadError::Changed | ReadError::Revoked | ReadError::Denied | ReadError::Expired
+        )
+    )
 }
 
 fn message(error: DocumentError) -> &'static str {
@@ -111,20 +112,59 @@ impl Drop for Document {
 }
 
 impl Document {
-    fn clear(&mut self, window: &mut Window, error: DocumentError) {
+    fn blocked(&self, profile: Option<(u64, u64)>, cx: &Context<Desktop>) -> Option<&'static str> {
+        let engine = self.engine.as_ref()?;
+        if !cx
+            .try_global::<PdfEngine>()
+            .is_some_and(|live| engine.current_in(live))
+        {
+            Some(policy::COMPONENT_CHANGED)
+        } else if self.owner.is_cancelled() || self.profile != profile {
+            Some(message(ReadError::Revoked.into()))
+        } else if Instant::now() >= self.expires {
+            Some(message(ReadError::Expired.into()))
+        } else {
+            None
+        }
+    }
+
+    fn clear(&mut self, window: &mut Window, reason: &'static str, cx: &mut Context<Desktop>) {
+        self.engine = None;
+        self.review = None;
+        self._guard = None;
         self.owner.cancel();
-        self._deadline = None;
         self.opening = None;
         self.recheck = None;
         self.input = None;
         for mut pane in self.panes.drain(..) {
             pane.release_image(window);
         }
-        self.message = Some(message(error).into());
+        self.message = Some(reason.into());
+        window.focus(&self.close, cx);
+        cx.notify();
+    }
+
+    fn start(&mut self, request: Open, window: &mut Window, cx: &mut Context<Desktop>) {
+        let profile = self.profile.map_or(0, |(id, _)| id);
+        let expires = self.expires;
+        let owner = self.owner.clone();
+        let expected = owner.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { request.run(profile, expires, &owner) });
+        self.opening = Some(cx.spawn_in(window, async move |weak, cx| {
+            let response = work.await;
+            let _ = weak.update_in(cx, |host, window, cx| {
+                host.document_loaded(&expected, response, window, cx);
+            });
+        }));
     }
 
     fn handles(&self) -> Vec<&FocusHandle> {
         let mut handles = vec![];
+        if self.review.is_some() {
+            handles.push(&self.approve);
+        }
         for pane in &self.panes {
             handles.push(&pane.body);
             if let Some(page) = pane.view.page() {
@@ -204,6 +244,27 @@ impl Pane {
 }
 
 impl Desktop {
+    fn document_profile(&self) -> Option<(u64, u64)> {
+        self.profile
+            .as_ref()
+            .map(|profile| (profile.profile_id(), profile.session_id()))
+    }
+
+    /// The browser can show the reason before minting a selection or reading
+    /// any bytes. Check again when the response reaches its owning window.
+    pub(super) fn pdf_selection_error(
+        title: &str,
+        size: u64,
+        cx: &Context<Self>,
+    ) -> Option<&'static str> {
+        policy::selection_error(
+            title,
+            size,
+            cx.try_global::<PdfEngine>()
+                .is_some_and(PdfEngine::available),
+        )
+    }
+
     pub(super) fn open_document(
         &mut self,
         path: PathBuf,
@@ -213,31 +274,24 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
-        let expires = Instant::now() + Duration::from_secs(24 * 60 * 60);
         let reason = policy::unavailable(
             &path,
             self.mode == startup::Mode::Safe,
-            self.pdf_engine.available(),
+            cx.try_global::<PdfEngine>()
+                .is_some_and(PdfEngine::available),
         );
-        let profile = self
-            .profile
-            .as_ref()
-            .map_or(0, |profile| profile.profile_id());
         self.present_document(
             startup::file_title(&path),
-            expires,
+            Instant::now() + Duration::from_secs(24 * 60 * 60),
             reason,
-            move |owner| {
-                worker::open(&path, profile, expires, owner)
-                    .map(|(local, view)| (Input::Local(local), view))
-            },
+            Open::ReviewLocal(path),
             window,
             cx,
         );
     }
 
-    /// The caller has approved exactly this complete representation for an
-    /// offline decoder. Its title, suffix and listing never authorize a read.
+    /// The browser has already obtained an explicit decision to read the
+    /// complete selected representation. Do not reuse it for a second window.
     pub(super) fn open_authorized_pdf(
         &mut self,
         title: String,
@@ -254,20 +308,12 @@ impl Desktop {
         {
             return;
         }
-        let reason = (!self.pdf_engine.available()).then_some(policy::MISSING_ENGINE);
+        let reason = Self::pdf_selection_error(&title, size, cx);
         self.present_document(
             title,
             expires,
             reason,
-            move |owner| {
-                if !(1..=MAX_INPUT_BYTES).contains(&size) {
-                    return Err(DocumentError::Size);
-                }
-                source.revoke_with(owner)?;
-                let input = Input::Authorized(Arc::new(source), size);
-                let view = input.open_view(expires)?;
-                Ok((input, view))
-            },
+            Open::Authorized(source, size),
             window,
             cx,
         );
@@ -278,7 +324,7 @@ impl Desktop {
         title: String,
         expires: Instant,
         reason: Option<&'static str>,
-        load: impl FnOnce(&CancelToken) -> Result<(Input, DocumentView), DocumentError> + Send + 'static,
+        request: Open,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -291,24 +337,53 @@ impl Desktop {
             .downgrade();
         let close = cx.focus_handle();
         window.focus(&close, cx);
-        let owner = CancelToken::new();
-        let _deadline = reason.is_none().then(|| {
+        let binding = cx
+            .try_global::<PdfEngine>()
+            .filter(|_| reason.is_none())
+            .and_then(|engine| Some((engine.clone(), engine.window_token()?)));
+        let (engine, owner, reason) = match binding {
+            Some((engine, owner)) => (Some(engine), owner, None),
+            None => (
+                None,
+                CancelToken::new(),
+                reason.or(Some(policy::MISSING_ENGINE)),
+            ),
+        };
+        let _guard = engine.as_ref().map(|_| {
+            // A removal must retire an idle page as well as an in-flight job.
+            // The callback only wakes the window, never calls GPUI off-thread.
             let token = owner.clone();
+            let (wake, event) = async_channel::bounded(1);
+            let registration = token.register_callback(Arc::new(move || {
+                let _ = wake.try_send(());
+            }));
             let timeout = cx
                 .background_executor()
                 .timer(expires.saturating_duration_since(Instant::now()));
             cx.spawn_in(window, async move |weak, cx| {
-                timeout.await;
+                if let Ok(_registration) = registration {
+                    let _ =
+                        futures::future::select(Box::pin(timeout), Box::pin(event.recv())).await;
+                }
                 let _ = weak.update_in(cx, |host, window, cx| {
                     if let Some(doc) = &mut host.document
                         && doc.owner.same_token(&token)
+                        && let Some(engine) = &doc.engine
                     {
-                        doc.clear(window, ReadError::Expired.into());
-                        window.focus(&doc.close, cx);
-                        cx.notify();
+                        let reason = if !engine.available() {
+                            policy::COMPONENT_CHANGED
+                        } else if token.is_cancelled() {
+                            message(ReadError::Revoked.into())
+                        } else {
+                            message(ReadError::Expired.into())
+                        };
+                        doc.clear(window, reason, cx);
                     }
                 });
             })
+        });
+        let _installation = cx.observe_global_in::<PdfEngine>(window, |host, window, cx| {
+            host.active_document(window, cx);
         });
         let _visibility = cx.observe_window_visibility(window, |host, visibility, _, cx| {
             if !visibility.is_visible()
@@ -325,7 +400,7 @@ impl Desktop {
         // Page jobs also recheck before reading and before accepting a result.
         let _activation = cx.observe_window_activation(window, |host, window, cx| {
             if window.is_window_active()
-                && let Some(doc) = &mut host.document
+                && let Some(doc) = host.active_document(window, cx)
                 && let Some(Input::Local(local)) = doc.input.clone()
             {
                 let token = doc.owner.clone();
@@ -338,29 +413,18 @@ impl Desktop {
                             if let Some(doc) = &mut host.document
                                 && doc.owner.same_token(&token)
                             {
-                                doc.clear(window, error);
-                                window.focus(&doc.close, cx);
-                                cx.notify();
+                                doc.clear(window, message(error), cx);
                             }
                         });
                     }
                 }));
             }
         });
-        let opening = reason.is_none().then(|| {
-            let worker_owner = owner.clone();
-            let work = cx
-                .background_executor()
-                .spawn(async move { load(&worker_owner) });
-            let expected = owner.clone();
-            cx.spawn_in(window, async move |weak, cx| {
-                let response = work.await;
-                let _ = weak.update_in(cx, |host, window, cx| {
-                    host.document_loaded(&expected, response, window, cx);
-                });
-            })
-        });
-        self.document = Some(Document {
+        let mut doc = Document {
+            engine,
+            profile: self.document_profile(),
+            review: None,
+            approve: cx.focus_handle(),
             owner,
             prior,
             title,
@@ -371,67 +435,100 @@ impl Desktop {
             input: None,
             expires,
             panes: vec![],
-            opening,
+            opening: None,
             recheck: None,
             _activation,
             _visibility,
-            _deadline,
-        });
+            _guard,
+            _installation,
+        };
+        if doc.engine.is_some() {
+            doc.start(request, window, cx);
+        }
+        self.document = Some(doc);
         cx.notify();
+    }
+
+    fn active_document(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&mut Document> {
+        let profile = self.document_profile();
+        let doc = self.document.as_mut()?;
+        doc.engine.as_ref()?;
+        if let Some(reason) = doc.blocked(profile, cx) {
+            doc.clear(window, reason, cx);
+            return None;
+        }
+        Some(doc)
+    }
+
+    fn approve_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        if let Some(doc) = self.active_document(window, cx)
+            && let Some(review) = doc.review.take()
+        {
+            window.focus(&doc.close, cx);
+            doc.message = None;
+            doc.start(Open::Approve(review), window, cx);
+            cx.notify();
+        }
     }
 
     fn document_loaded(
         &mut self,
         owner: &CancelToken,
-        loaded: Result<(Input, DocumentView), DocumentError>,
+        loaded: Result<Loaded, DocumentError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(doc) = self
-            .document
-            .as_mut()
+            .active_document(window, cx)
             .filter(|doc| doc.owner.same_token(owner) && doc.opening.is_some())
         else {
             return;
         };
         doc.opening = None;
         match loaded {
-            Ok((input, view)) => {
+            Ok(Loaded::Review(review)) => {
+                doc.message = Some(format!(
+                    "允许离线 PDF 组件读取所选文件的全部 {} 字节？仅限本窗口，不读取同目录其他文件，不上传。关闭窗口或查看器即撤销，最长 24 小时。",
+                    review.size()
+                ).into());
+                doc.review = Some(review);
+                cx.notify();
+            }
+            Ok(Loaded::Ready(input, view)) => {
                 doc.message = None;
                 doc.input = Some(input);
                 let target = doc.attach(view, window, cx);
                 self.document_action(&target, Action::Go(PageTarget::First), window, cx);
             }
             Err(error) => {
-                if matches!(
-                    error,
-                    DocumentError::Read(
-                        ReadError::Changed
-                            | ReadError::Denied
-                            | ReadError::Revoked
-                            | ReadError::Expired
-                    )
-                ) {
-                    doc.clear(window, error);
-                    window.focus(&doc.close, cx);
-                } else if error == DocumentError::Size {
-                    doc.message = Some(
-                        format!(
-                            "文件为空或超过离线 PDF 组件的 {} MiB 限制。",
-                            MAX_INPUT_BYTES >> 20
-                        )
-                        .into(),
-                    );
+                // A temporary split failure leaves the first page available.
+                let reason = if error == DocumentError::Size {
+                    policy::SIZE_LIMIT
                 } else {
-                    doc.message = Some(message(error).into());
+                    message(error)
+                };
+                if doc.input.is_none() || invalid_authority(error) {
+                    doc.clear(window, reason, cx);
+                } else {
+                    doc.message = Some(reason.into());
+                    cx.notify();
                 }
-                cx.notify();
             }
         }
     }
 
     fn split_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.document.as_mut().filter(|doc| doc.opening.is_none()) else {
+        let Some(doc) = self
+            .active_document(window, cx)
+            .filter(|doc| doc.opening.is_none())
+        else {
             return;
         };
         if doc.panes.len() == 2 {
@@ -440,18 +537,7 @@ impl Desktop {
             }
             window.focus(&doc.panes[0].body, cx);
         } else if let Some(input) = doc.input.clone() {
-            let owner = doc.owner.clone();
-            let expires = doc.expires;
-            let work = cx.background_executor().spawn(async move {
-                let view = input.open_view(expires)?;
-                Ok((input, view))
-            });
-            doc.opening = Some(cx.spawn_in(window, async move |weak, cx| {
-                let response = work.await;
-                let _ = weak.update_in(cx, |host, window, cx| {
-                    host.document_loaded(&owner, response, window, cx);
-                });
-            }));
+            doc.start(Open::Split(input), window, cx);
         }
         cx.notify();
     }
@@ -476,20 +562,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = &mut self.document else {
+        let Some(doc) = self.active_document(window, cx) else {
             return;
         };
         let Some(pane) = doc.panes.iter_mut().find(|p| p.body == *target) else {
             return;
         };
         if pane.work.is_some() {
-            return;
-        }
-        if !self.pdf_engine.available() {
-            pane.timer = None;
-            pane.view.pause();
-            doc.message = Some(policy::MISSING_ENGINE.into());
-            cx.notify();
             return;
         }
         pane.digits = Default::default();
@@ -515,7 +594,9 @@ impl Desktop {
                 pane.failure = None;
                 pane.timer = None;
                 let page = request.page();
-                let engine = self.pdf_engine.clone();
+                let Some(engine) = doc.engine.clone() else {
+                    return;
+                };
                 let work = cx
                     .background_executor()
                     .spawn(async move { worker::render(engine, request) });
@@ -530,8 +611,7 @@ impl Desktop {
             Ok(None) => pane.schedule(window, cx),
             Err(DocumentError::PageNumber) => return,
             Err(error) => {
-                doc.clear(window, error);
-                window.focus(&doc.close, cx);
+                doc.clear(window, message(error), cx);
             }
         }
         cx.notify();
@@ -545,7 +625,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = &mut self.document else {
+        let Some(doc) = self.active_document(window, cx) else {
             return;
         };
         let Some(pane) = doc.panes.iter_mut().find(|p| p.body == *target) else {
@@ -566,24 +646,11 @@ impl Desktop {
                 pane.schedule(window, cx);
             }
             Err(DocumentError::Stale) => return,
-            Err(
-                error @ DocumentError::Read(
-                    ReadError::Changed
-                    | ReadError::Revoked
-                    | ReadError::Denied
-                    | ReadError::Expired,
-                ),
-            ) => {
-                doc.clear(window, error);
-                window.focus(&doc.close, cx);
+            Err(error) if invalid_authority(error) => {
+                doc.clear(window, message(error), cx);
             }
             Err(error) => {
-                let reason = if self.pdf_engine.available() {
-                    message(error)
-                } else {
-                    policy::MISSING_ENGINE
-                };
-                pane.failure = Some((page, reason));
+                pane.failure = Some((page, message(error)));
             }
         }
         cx.notify();

@@ -176,8 +176,7 @@ impl Preview {
                 pending.remove(&id);
             }
         }
-        account.pause_sync();
-        account.outbox.latest.insert(remote.space, remote.revision);
+        account.accepted_sync(remote);
         Ok(Cursor {
             lease: self.lease,
             scope: Arc::downgrade(&account.outbox.scope),

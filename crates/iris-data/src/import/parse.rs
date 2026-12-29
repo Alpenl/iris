@@ -82,6 +82,14 @@ impl Mapping {
         let mut changes = Vec::new();
         let mut omitted = 0;
         for raw in text.lines() {
+            // lines() removed a real CRLF already. Reject stray line
+            // separators before trimming or discarding comments.
+            if raw
+                .chars()
+                .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(InvalidSource);
+            }
             let line = raw.trim_start();
             if line.is_empty() || line.starts_with('#') {
                 continue;

@@ -54,13 +54,16 @@ impl Target {
 
     /// Revalidate the exact revision on the profile writer before reading
     /// annotations or committing a change. A library path is never a grant.
-    pub fn marker_digest(self, library: &iris_core::library::Library) -> Option<String> {
+    pub fn marker_digest(self, entry: &iris_core::library::Entry) -> Option<String> {
         use iris_core::library::Location;
         use std::fmt::Write as _;
-        if self.mode != ProfileMode::Normal || self.session == 0 {
+        if self.mode != ProfileMode::Normal
+            || self.session == 0
+            || entry.key != self.media
+            || !entry.available
+        {
             return None;
         }
-        let entry = library.get(self.media).filter(|entry| entry.available)?;
         let Location::Local(file) = &entry.location else {
             return None;
         };

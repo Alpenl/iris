@@ -1,7 +1,7 @@
 //! Switching, recording, disabling and resetting all require an explicit
 //! confirmation. Never apply the first row of a review on Return in search.
 use super::{Bookmark, Desktop, Item, Page, bindings::review};
-use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, controls::command_button};
+use crate::ui::kit::{Appearance, command_button};
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*,
     px, rgb,
@@ -38,13 +38,28 @@ pub(super) struct Prompt {
     scroll: ScrollHandle,
 }
 
-fn edit_error(error: Error) -> &'static str {
+fn edit_error(a: Appearance, error: Error) -> &'static str {
     match error {
-        Error::Protected(_) => "该按键由系统或焦点导航保留，请换一个按键。",
-        Error::TooMany => "备用按键已满，请先清除不需要的绑定。",
-        Error::Unavailable => "该按键或命令暂不可用，请换一个按键。",
-        Error::Stale => "键位已变更，请重新预览。",
-        Error::Invalid | Error::Scoped => "无法使用该组合键，请重新录制。",
+        Error::Protected(_) => a.label(
+            "该按键由系统或焦点导航保留，请换一个按键。",
+            "The system or focus navigation reserves that key. Try another.",
+        ),
+        Error::TooMany => a.label(
+            "备用按键已满，请先清除不需要的绑定。",
+            "Remove a shortcut before adding another.",
+        ),
+        Error::Unavailable => a.label(
+            "该按键或命令暂不可用，请换一个按键。",
+            "This shortcut or command is unavailable. Try another key.",
+        ),
+        Error::Stale => a.label(
+            "键位已变更，请重新预览。",
+            "The shortcuts have changed. Review them again.",
+        ),
+        Error::Invalid | Error::Scoped => a.label(
+            "无法使用该组合键，请重新录制。",
+            "Invalid shortcut. Record another one.",
+        ),
     }
 }
 
@@ -86,8 +101,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let body = review(&self.keymap, &preview);
-        self.present_prompt("预览快捷键更改", body, Intent::Review(preview), window, cx);
+        let body = review(&self.keymap, &preview, self.appearance);
+        self.present_prompt(
+            self.appearance
+                .label("预览快捷键更改", "Review shortcut changes"),
+            body,
+            Intent::Review(preview),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn edit_keymap(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -98,11 +120,18 @@ impl Desktop {
             (Item::Scheme(scheme), Page::Schemes) => Ok(self.keymap.switch(scheme)),
             (Item::Record { add }, Page::Editor(scope, command)) => {
                 return self.present_prompt(
-                    "录制快捷键",
-                    format!(
-                        "按下要用于「{}」的组合键。Tab 和 F6 用于切换焦点，Esc 取消。",
-                        command.zh()
-                    ),
+                    self.appearance.label("录制快捷键", "Record shortcut"),
+                    if self.appearance.english() {
+                        format!(
+                            "Press the shortcut for {}. Tab and F6 move focus. Escape cancels.",
+                            command.en()
+                        )
+                    } else {
+                        format!(
+                            "按下要用于「{}」的组合键。Tab 和 F6 用于切换焦点，Esc 取消。",
+                            command.zh()
+                        )
+                    },
                     Intent::Record {
                         command,
                         scope,
@@ -124,7 +153,7 @@ impl Desktop {
             Ok(proposal) => self.review_keymap(proposal, window, cx),
             Err(error) => {
                 if let Some(panel) = self.palette.as_mut() {
-                    panel.status = Some(edit_error(error));
+                    panel.status = Some(edit_error(self.appearance, error));
                 }
                 cx.notify();
             }
@@ -163,9 +192,10 @@ impl Desktop {
             status = Some(match self.keymap.confirm(preview) {
                 Ok(()) => {
                     self.shortcut_keys.clear();
-                    "已应用到当前窗口。"
+                    self.appearance
+                        .label("已应用到当前窗口。", "Applied to this window.")
                 }
-                Err(error) => edit_error(error),
+                Err(error) => edit_error(self.appearance, error),
             });
         }
         if let Some(panel) = self.palette.take() {
@@ -238,7 +268,7 @@ impl Desktop {
                             if let Some(prompt) =
                                 self.palette.as_mut().and_then(|p| p.prompt.as_mut())
                             {
-                                prompt.body = edit_error(error).into();
+                                prompt.body = edit_error(self.appearance, error).into();
                             }
                             cx.notify();
                         }
@@ -265,6 +295,8 @@ impl Desktop {
     }
 
     pub(super) fn prompt_content(&self, prompt: &Prompt, cx: &Context<Self>) -> AnyElement {
+        let a = self.appearance;
+        let colors = a.colors();
         let button = |id: &'static str, label: &'static str, focus: &FocusHandle| {
             let origin = focus.clone();
             command_button(id, label, focus, cx, move |view, window, cx| {
@@ -274,9 +306,9 @@ impl Desktop {
             .py(px(5.))
             .cursor_pointer()
             .border_1()
-            .border_color(rgb(LINE))
-            .hover(|s| s.bg(rgb(HOVER)))
-            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .border_color(rgb(colors.line))
+            .hover(|s| s.bg(rgb(colors.hover)))
+            .focus_visible(|s| s.border_color(rgb(colors.accent)))
             .child(label)
         };
         div()
@@ -288,11 +320,10 @@ impl Desktop {
             .gap(px(12.))
             .child(prompt.title)
             .when(prompt.apply.is_some(), |v| {
-                v.child(
-                    div().text_color(rgb(SECONDARY)).child(
-                        "核对下方更改。上下键可滚动，Tab 移至确认按钮。更改仅用于当前窗口。",
-                    ),
-                )
+                v.child(div().text_color(rgb(colors.muted)).child(a.label(
+                    "核对下方更改。上下键可滚动，Tab 移至确认按钮。更改仅用于当前窗口。",
+                    "Use ↑ or ↓ to review. Tab to Apply. Changes affect this window only.",
+                )))
             })
             .child(
                 div()
@@ -308,8 +339,8 @@ impl Desktop {
                     .min_h_0()
                     .p(px(10.))
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                    .border_color(rgb(colors.line))
+                    .focus_visible(|s| s.border_color(rgb(colors.accent)))
                     .child(prompt.body.clone()),
             )
             .child(
@@ -318,9 +349,16 @@ impl Desktop {
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("palette-cancel", "取消", &prompt.cancel))
+                    .child(button(
+                        "palette-cancel",
+                        a.label("取消", "Cancel"),
+                        &prompt.cancel,
+                    ))
                     .when_some(prompt.apply.as_ref(), |v, focus| {
-                        v.child(button("palette-apply", "确认应用", focus).text_color(rgb(ACCENT)))
+                        v.child(
+                            button("palette-apply", a.label("确认应用", "Apply"), focus)
+                                .text_color(rgb(colors.accent)),
+                        )
                     }),
             )
             .into_any_element()

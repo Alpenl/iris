@@ -9,6 +9,7 @@ mod win32;
 #[cfg(target_os = "windows")]
 use win32 as native;
 
+pub(crate) mod capture;
 mod clipboard;
 #[cfg(any(test, target_os = "windows"))]
 mod formats;
@@ -57,13 +58,13 @@ mod native {
 
         pub(super) fn publish(
             self,
-            source: &Photo,
+            source: Option<&Photo>,
             token: &CancelToken,
             _: u64,
             _: &gpui::Window,
             cx: &mut gpui::App,
         ) -> bool {
-            if token.is_cancelled() || source.verify(token).is_err() {
+            if token.is_cancelled() || source.is_some_and(|photo| photo.verify(token).is_err()) {
                 return false;
             }
             cx.write_to_clipboard(gpui::ClipboardItem::new_image(&self.0));

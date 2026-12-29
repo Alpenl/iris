@@ -545,9 +545,21 @@ impl Account {
     /// deliveries on a user switch, but never silently unlink other services.
     #[must_use = "clear this credential locally and show remote revocation as pending until confirmed"]
     pub fn logout(&mut self) -> Option<Slot> {
+        // Cancelling an Iris login while still a guest is not a user switch.
+        // Keep the guest's independent transfers and authorization requests.
+        let Some((_, permission)) = self.signed_in.take() else {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|p| matches!(p.action, Action::Login(_)))
+            {
+                self.pending = None;
+            }
+            return None;
+        };
         self.pending = None;
         self.session = Arc::new(());
-        self.signed_in.take().map(|(_, p)| p.slot)
+        Some(permission.slot)
     }
 
     #[must_use = "clear the revoked credential in the device adapter"]

@@ -11,8 +11,8 @@ use iris_base::rt::CancelToken;
 use iris_plugin_host::ProfileMode;
 
 pub(super) struct Loading {
-    cancel: CancelToken,
-    scope: Option<(u64, u64)>,
+    pub(super) cancel: CancelToken,
+    pub(super) scope: Option<(u64, u64)>,
     pub(super) label: &'static str,
 }
 
@@ -23,7 +23,7 @@ impl Drop for Loading {
 }
 
 enum Loaded {
-    Store(Result<Scan, &'static str>),
+    Store(Result<Scan, &'static str>, Option<&'static str>),
     Directory(Result<Vec<Item>, &'static str>),
 }
 
@@ -34,6 +34,7 @@ impl Desktop {
     pub(super) fn read_plugins(
         &mut self,
         directory: bool,
+        notice: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -46,7 +47,7 @@ impl Desktop {
         let center = self.plugin_center.read(cx);
         if panel.loading.is_some()
             || panel.page.snapshot.examples
-            || panel.page.review.is_some()
+            || panel.page.reviewing()
             || !panel.page.snapshot.allows_local()
             || !center.current(ProfileMode::Normal, &panel.page.snapshot)
         {
@@ -115,7 +116,7 @@ impl Desktop {
                     },
                     Err(_) => Err(UNAVAILABLE),
                 };
-                Loaded::Store(scan)
+                Loaded::Store(scan, notice)
             } else {
                 return;
             };
@@ -135,6 +136,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "devtools")]
+        let fixture = self.is_dev_profile(cx);
         let Some(panel) = self.plugins.as_mut() else {
             return;
         };
@@ -173,7 +176,8 @@ impl Desktop {
                 preferred = None;
             }
             Loaded::Directory(Err(problem)) => message = Some(problem),
-            Loaded::Store(result) => {
+            Loaded::Store(result, notice) => {
+                message = notice;
                 let scan = result.unwrap_or_else(|problem| {
                     message = Some(problem);
                     Scan::default()
@@ -194,7 +198,13 @@ impl Desktop {
         } else {
             Action::Browse
         };
-        panel.page = Page::new(snapshot, message, cx);
+        panel.page = Page::new(
+            snapshot,
+            message,
+            #[cfg(feature = "devtools")]
+            fixture,
+            cx,
+        );
         panel.page.focus(focus, window, cx);
         cx.notify();
     }

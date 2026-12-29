@@ -1,12 +1,19 @@
 //! A single no-clobber publication. The picker grants a directory only.
 //! The bytes come exclusively from the immutable review.
-use iris_app::FeedbackPreview;
-use iris_base::{fs_util::new_file::NewFile, rt::CancelToken};
+use iris_app::{FeedbackPreview, diagnostics::Diagnostics};
+use iris_base::rt::CancelToken;
 use std::{
-    borrow::Cow,
     io::{self, ErrorKind},
-    path::Path,
+    path::{Component, Path},
+    sync::{Arc, Weak},
 };
+
+/// Bind the approved image bytes to the same snapshot as the displayed text.
+/// A folder picker must never look up a replacement image or read its path.
+pub(super) struct Review {
+    pub(super) report: FeedbackPreview,
+    png: Option<Arc<[u8]>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SaveError {
@@ -24,43 +31,42 @@ impl From<io::Error> for SaveError {
     }
 }
 
-pub(super) fn save(
-    dir: &Path,
-    preview: &FeedbackPreview,
-    screenshot: Option<&[u8]>,
-    token: &CancelToken,
-) -> Result<(), SaveError> {
-    let allowed = || !token.is_cancelled() && preview.live();
-    if !allowed() {
-        return Err(SaveError::Cancelled);
+impl Review {
+    pub(super) fn new(report: FeedbackPreview, png: Option<Arc<[u8]>>) -> Self {
+        Self { report, png }
     }
-    let name = if screenshot.is_some() {
-        "iris-feedback.zip"
-    } else {
-        "iris-feedback.txt"
-    };
-    if !dir.is_absolute() {
-        return Err(SaveError::Unavailable);
-    }
-    let folder = crate::startup::resolve_local(dir).ok_or(SaveError::Unavailable)?;
-    let output = NewFile::selected(&folder.join(name))?;
-    let bytes = match screenshot {
-        Some(png) => Cow::Owned(iris_data::feedback::archive(preview.text(), png)?),
-        None => Cow::Borrowed(preview.text().as_bytes()),
-    };
-    if !allowed() {
-        return Err(SaveError::Cancelled);
-    }
-    let mut pending = output.stage(bytes.len() as u64, None)?;
-    pending.append(&bytes)?;
-    pending.publish(allowed).map_err(|error| {
-        if allowed() {
-            SaveError::from(error)
+
+    pub(super) fn prompt(&self) -> &'static str {
+        if self.png.is_some() {
+            "新建 iris-feedback.zip"
         } else {
-            SaveError::Cancelled
+            "新建 iris-feedback.txt"
         }
-    })?;
-    Ok(())
+    }
+
+    // Native pickers can outlive cancellation, the overlay or its window.
+    pub(super) fn for_picker(self: &Arc<Self>, owner: &Diagnostics) -> Option<Weak<Self>> {
+        self.report.current(owner).then(|| Arc::downgrade(self))
+    }
+
+    pub(super) fn save(&self, dir: &Path, token: &CancelToken) -> Result<(), SaveError> {
+        let allowed = || !token.is_cancelled() && self.report.live();
+        if !allowed() {
+            return Err(SaveError::Cancelled);
+        }
+        if !dir.is_absolute() || dir.components().any(|part| part == Component::ParentDir) {
+            return Err(SaveError::Unavailable);
+        }
+        let folder = crate::startup::resolve_local(dir).ok_or(SaveError::Unavailable)?;
+        iris_data::feedback::export(&folder, self.report.text(), self.png.as_deref(), allowed)
+            .map_err(|error| {
+                if allowed() {
+                    SaveError::from(error)
+                } else {
+                    SaveError::Cancelled
+                }
+            })
+    }
 }
 
 #[cfg(test)]
@@ -68,25 +74,56 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn text(body: &str) -> Review {
+        Review::new(FeedbackPreview::new(body).unwrap(), None)
+    }
+
+    #[test]
+    fn a_pending_picker_has_no_ownership_of_the_document_or_image() {
+        use iris_app::diagnostics::{Fault, Scope};
+        let bytes: Arc<[u8]> = Arc::from(&b"synthetic image"[..]);
+        let retained = Arc::downgrade(&bytes);
+        let mut owner = Diagnostics::new(Scope::Normal);
+        owner.record_error(Fault::Open);
+        let mut report = FeedbackPreview::new("撤销").unwrap();
+        assert!(report.include_errors(&owner));
+        let review = Arc::new(Review::new(report, Some(bytes)));
+        let pending = review.for_picker(&owner).unwrap();
+        assert!(
+            review
+                .for_picker(&Diagnostics::new(Scope::Normal))
+                .is_none()
+        );
+        assert_eq!(review.prompt(), "新建 iris-feedback.zip");
+        owner.clear_local();
+        assert!(review.for_picker(&owner).is_none());
+        drop(review);
+        assert!(pending.upgrade().is_none());
+        assert!(retained.upgrade().is_none());
+        let plain = text("另一份文字");
+        assert_eq!(plain.prompt(), "新建 iris-feedback.txt");
+        assert!(pending.upgrade().is_none());
+    }
+
     #[test]
     fn only_the_preview_reaches_a_new_file_and_the_second_save_cannot_replace_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("iris-feedback.txt");
-        let preview = FeedbackPreview::new("  切换音轨后出现卡顿。  ").unwrap();
+        let preview = text("  切换音轨后出现卡顿。  ");
         assert!(!path.exists());
-        save(dir.path(), &preview, None, &CancelToken::new()).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), preview.text().as_bytes());
+        preview.save(dir.path(), &CancelToken::new()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), preview.report.text().as_bytes());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         }
-        let other = FeedbackPreview::new("另一份").unwrap();
+        let other = text("另一份");
         assert_eq!(
-            save(dir.path(), &other, None, &CancelToken::new()),
+            other.save(dir.path(), &CancelToken::new()),
             Err(SaveError::Exists)
         );
-        assert_eq!(fs::read(&path).unwrap(), preview.text().as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), preview.report.text().as_bytes());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -94,11 +131,16 @@ mod tests {
     fn invalid_selection_is_not_created_and_errors_are_path_free() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("synthetic-missing");
-        let feedback = FeedbackPreview::new("重试").unwrap();
-        assert_eq!(
-            save(&missing, &feedback, None, &CancelToken::new()),
-            Err(SaveError::Unavailable)
-        );
+        let feedback = text("重试");
+        let child = dir.path().join("subfolder");
+        fs::create_dir(&child).unwrap();
+        for invalid in [missing.as_path(), &child.join(".."), Path::new("relative")] {
+            assert_eq!(
+                feedback.save(invalid, &CancelToken::new()),
+                Err(SaveError::Unavailable)
+            );
+        }
+        assert!(!dir.path().join("iris-feedback.txt").exists());
         assert!(!missing.exists());
     }
 
@@ -110,8 +152,8 @@ mod tests {
         let target = other.path().join("would-be-created");
         let path = dir.path().join("iris-feedback.txt");
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let feedback = FeedbackPreview::new("播放").unwrap();
-        assert!(save(dir.path(), &feedback, None, &CancelToken::new()).is_err());
+        let feedback = text("播放");
+        assert!(feedback.save(dir.path(), &CancelToken::new()).is_err());
         assert!(!target.exists());
         assert!(path.is_symlink());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -125,15 +167,13 @@ mod tests {
         d.record_error(Fault::Open);
         let mut report = FeedbackPreview::new("本机问题").unwrap();
         assert!(report.include_errors(&d));
+        let review = Review::new(report, None);
         let stop = CancelToken::new();
         stop.cancel();
-        assert_eq!(
-            save(dir.path(), &report, None, &stop),
-            Err(SaveError::Cancelled)
-        );
+        assert_eq!(review.save(dir.path(), &stop), Err(SaveError::Cancelled));
         d.clear_local();
         assert_eq!(
-            save(dir.path(), &report, None, &CancelToken::new()),
+            review.save(dir.path(), &CancelToken::new()),
             Err(SaveError::Cancelled)
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);

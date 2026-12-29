@@ -3,6 +3,8 @@
 mod copy;
 mod presentation;
 mod reference;
+#[cfg(test)]
+mod tests;
 mod work;
 
 use super::{Desktop, controls::command_button};
@@ -23,7 +25,8 @@ use iris_plugin_host::{
     ProfileMode,
     culling::{Album, Contribution, Folder, Permit, PhotoFilter, PhotoRatingFilter, Use},
     grants::Scope,
-    manifest::Registration,
+    manifest::{ManifestIndex, Registration},
+    session::Session,
 };
 use presentation::{Action, Controls};
 use std::{
@@ -76,6 +79,28 @@ struct Authorized {
     entry: Contribution,
 }
 
+/// These are the choices on the confirmation page. A different command
+/// in the same installation can request exactly the same capabilities.
+pub(super) struct Approval {
+    pub(super) folder: Folder,
+    pub(super) command: String,
+    pub(super) marks: bool,
+}
+
+impl Approval {
+    pub(super) fn matches(
+        &self,
+        entry: &Contribution,
+        index: &ManifestIndex,
+        session: &Session,
+    ) -> bool {
+        let purpose = if self.marks { Use::Marks } else { Use::Compare };
+        self.command == entry.command()
+            && self.marks == entry.marks_expiry().is_some()
+            && entry.available(index, std::slice::from_ref(session), self.folder, purpose)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Culling {
     pub(super) bindings: ExtensionBindings<Registration>,
@@ -97,6 +122,7 @@ struct Panel {
     display: Arc<Permit>,
     controls: Rc<Controls>,
     album: Album,
+    left: Arc<RenderImage>,
     image: Option<Arc<RenderImage>>,
     stamp: Option<FileStamp>,
     can_mark: bool,
@@ -122,7 +148,7 @@ impl Desktop {
     /// Only the current selected row of an explicit directory grant can
     /// supply siblings. Browsing a different folder must not follow playback.
     pub(super) fn culling_folder(&self, scope: Scope) -> Option<Folder> {
-        let target = self.target?;
+        let target = self.current_progress()?;
         let profile = self.profile.as_ref()?;
         let source = self.inputs.gallery_source()?;
         let batch = self.inputs.gallery_batch();
@@ -135,11 +161,17 @@ impl Desktop {
             || source.profile() != target.media.profile
             || self.command_owner() != Some(target.load)
             || self.shortcut_content() != Content::Image
+            || self.video.bitmap().is_none()
             || source.row(slot.checked_sub(1)?)?.media() != target.media
             || source.len() + 1 != batch.items().len()
             || file_intent(item.path()?) != OpenIntent::Image
-            || !matches!(scope, Scope::Normal {profile, media, ..}
-                if profile == target.media.profile.0 && media != 0)
+            || !matches!(scope, Scope::Normal {profile, window, view, media}
+                if profile != 0 && profile == target.media.profile.0
+                    && window != 0 && view != 0 && media != 0)
+            || source.scope() == 0
+            || source.revision() == 0
+            || target.media.content.0 == 0
+            || target.media.revision.0 == 0
             || !matches!(
                 batch.items().first()?.intent(),
                 OpenIntent::Directory { truncated: false }
@@ -171,18 +203,33 @@ impl Desktop {
         Album::new(directory.path()?, folder.left, rows)
     }
 
+    /// Attach only the host contribution created by the current approval.
+    /// Neither a shortcut nor opening the panel may acquire new permissions.
+    pub(super) fn bind_culling(&mut self, entry: Contribution, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.current_progress() else {
+            return false;
+        };
+        if self.modal_open()
+            || self.choosing
+            || self.culling.selected.is_some()
+            || !self.approved_comparison(&entry, cx)
+        {
+            return false;
+        }
+        self.culling.selected = Some(Authorized { target, entry });
+        cx.notify();
+        true
+    }
+
     fn culling_entry(&self) -> Option<&Contribution> {
         let selected = self.culling.selected.as_ref()?;
-        let folder = selected.entry.folder();
-        (self.target == Some(selected.target) && self.culling_folder(folder.scope) == Some(folder))
-            .then_some(&selected.entry)
+        (self.target == Some(selected.target)).then_some(&selected.entry)
     }
 
     pub(super) fn culling_allowed(&self, purpose: Use, cx: &Context<Self>) -> bool {
         self.culling_entry().is_some_and(|entry| {
-            self.plugin_center.read(cx).inspect(|index, sessions| {
-                entry.available(index, sessions, entry.folder(), purpose)
-            }) == Some(true)
+            (purpose == Use::Compare || entry.marks_expiry().is_some())
+                && self.approved_comparison(entry, cx)
         })
     }
 
@@ -210,6 +257,9 @@ impl Desktop {
     }
 
     fn culling_permit(&self, purpose: Use, cx: &mut Context<Self>) -> Option<Arc<Permit>> {
+        if !self.culling_allowed(purpose, cx) {
+            return None;
+        }
         let entry = self.culling_entry()?;
         self.plugin_center.update(cx, |center, cx| {
             let result = center.edit(|index, sessions| {
@@ -250,7 +300,12 @@ impl Desktop {
     }
 
     pub(super) fn begin_culling(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.modal_open() || self.choosing || !self.culling_allowed(Use::Compare, cx) {
+        if self.modal_open()
+            || self.choosing
+            || !window.is_window_active()
+            || !window.is_visible()
+            || !self.culling_allowed(Use::Compare, cx)
+        {
             return false;
         }
         let Some(entry) = self.culling_entry() else {
@@ -261,13 +316,18 @@ impl Desktop {
             cx.notify();
             return false;
         };
+        // Share the current still frame. Painting a second video stage here
+        // would change the main viewport used for screenshots.
+        let Some(left) = self.video.bitmap() else {
+            return false;
+        };
         let review = self
             .culling
             .bindings
             .review(&self.keymap, COMPARE, Content::Image, entry.owner())
             .ok();
-        let can_mark = self.culling_allowed(Use::Marks, cx);
-        let marks_expiry = entry.marks_expiry().filter(|_| can_mark);
+        let marks_expiry = entry.marks_expiry();
+        let can_mark = marks_expiry.is_some();
         let Some(display) = self.culling_permit(Use::Compare, cx) else {
             return false;
         };
@@ -302,6 +362,7 @@ impl Desktop {
             display,
             controls: Controls::new([Action::Close], cx),
             album,
+            left,
             image: None,
             stamp: None,
             can_mark,
@@ -318,7 +379,18 @@ impl Desktop {
             status: String::new(),
         });
         self.load_candidate(window, cx);
-        true
+        if self.culling_live(cx)
+            && self
+                .culling
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.pending.is_some())
+        {
+            true
+        } else {
+            self.revoke_culling(window, cx);
+            false
+        }
     }
 
     fn culling_live(&self, cx: &Context<Self>) -> bool {

@@ -99,6 +99,10 @@ pub struct InstallStore {
 }
 
 impl InstallStore {
+    pub(crate) fn owns_selection(&self, selection: &SelectedRelease) -> bool {
+        Arc::ptr_eq(&self.owner, &selection.owner)
+    }
+
     /// The profile writer may reuse this handle only within its own active
     /// session and for the same canonical absolute path.
     pub fn belongs_to(&self, root: &Path) -> bool {

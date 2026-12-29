@@ -28,6 +28,13 @@ impl Account {
         self.outbox.approval = Arc::new(());
     }
 
+    // The durable local transaction changed the snapshot on which all
+    // outstanding reviews, retries and cursors were based.
+    pub(super) fn accepted_sync(&mut self, remote: Stamp) {
+        self.pause_sync();
+        self.outbox.latest.insert(remote.space, remote.revision);
+    }
+
     /// A guest or an expired session must not see a previous user's counts.
     pub fn pending_count(&self, now: Instant) -> Option<usize> {
         let space = self.identity(now)?.space;
@@ -205,6 +212,7 @@ impl Delivery {
         if pending.is_empty() {
             account.outbox.pending.remove(&local.space);
         }
+        account.accepted_sync(remote);
         Ok(())
     }
 }

@@ -1,0 +1,289 @@
+use super::{
+    Action, Context, Desktop, Edit, FocusHandle, Notes, Page, Request, Window, foreground, lines,
+};
+use gpui::{KeyDownEvent, px};
+
+impl Notes {
+    fn dirty(&self, cx: &Context<Desktop>) -> bool {
+        if self.page == Page::Interrupted {
+            return true;
+        }
+        let Page::Edit(edit) = self.page else {
+            return false;
+        };
+        let initial = match edit {
+            Edit::Line(_, index) => self
+                .history
+                .document
+                .as_ref()
+                .and_then(|doc| lines::get(&doc.body, index))
+                .unwrap_or_default(),
+            _ => "",
+        };
+        self.field.read(cx).draft.text != initial
+    }
+
+    fn escape(&self) -> Action {
+        if self.pending.is_some() {
+            Action::Stop
+        } else if self.discard {
+            Action::Keep
+        } else if self.page == Page::Browse {
+            Action::Close
+        } else {
+            Action::Back
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn notes_action(
+        &mut self,
+        origin: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Action::*;
+        let owner = self.notes_owner();
+        let current = self.current_progress();
+        let Some(d) = self.study.notes.as_mut() else {
+            return;
+        };
+        let Some(&(action, _)) = d.controls.iter().find(|(_, f)| f == origin) else {
+            return;
+        };
+        if !foreground(window) || (d.field() && d.field.read(cx).draft.mark.is_some()) {
+            return;
+        }
+        if Some(d.owner) != owner
+            || action == Close
+            || (action == Discard && d.page == Page::Interrupted)
+        {
+            let prior = d.prior.upgrade().unwrap_or_else(|| self.focus.clone());
+            self.study.notes = None;
+            window.focus(&prior, cx);
+            cx.notify();
+            return;
+        }
+        let a = d.appearance;
+        let selected = d.selection();
+        let request = match action {
+            Close => return,
+            Copy => {
+                let text = d.field.read(cx).draft.text.clone();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                d.show(a.label("已复制输入的文字。", "Input copied."), window, cx);
+                return;
+            }
+            Stop => {
+                d.stop();
+                d.show(
+                    a.label(
+                        "已取消排队操作。提交中的操作请核对结果。",
+                        "Cancelled queued work. Check any operation already committing.",
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            Back | Discard | Keep => {
+                d.discard = action == Back && d.dirty(cx);
+                if !d.discard && action != Keep {
+                    d.destination = None;
+                    d.page = Page::Browse;
+                    d.media = current;
+                }
+                d.show("", window, cx);
+                return;
+            }
+            Previous | Next => d.history.adjacent(action == Next),
+            History => {
+                d.media = current;
+                Some(Request::List(String::new()))
+            }
+            Search => {
+                d.editing(Page::Search, "", window, cx);
+                return;
+            }
+            New | Media => {
+                if action == Media && (d.media.is_none() || d.media != current) {
+                    d.show(
+                        a.label(
+                            "媒体已更换，请刷新历史。",
+                            "Media changed. Refresh History.",
+                        ),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let media = if action == Media { current } else { None };
+                d.editing(Page::Edit(Edit::New(media)), "", window, cx);
+                return;
+            }
+            Append => {
+                let Some(to) = selected else { return };
+                d.editing(Page::Edit(Edit::Append(to)), "", window, cx);
+                return;
+            }
+            Lines | PreviousLine | NextLine => {
+                let Some(doc) = &d.history.document else {
+                    return;
+                };
+                let n = lines::count(&doc.body);
+                if n == 0 {
+                    return;
+                }
+                let i = match d.page {
+                    Page::Lines(i) if action == NextLine => (i + 1) % n,
+                    Page::Lines(i) => (i + n - 1) % n,
+                    _ => 0,
+                };
+                d.page = Page::Lines(i);
+                d.scroll = gpui::ScrollHandle::new();
+                d.show("", window, cx);
+                return;
+            }
+            Change => {
+                let (Page::Lines(i), Some(doc)) = (d.page, &d.history.document) else {
+                    return;
+                };
+                let Some(initial) = lines::get(&doc.body, i).map(str::to_owned) else {
+                    return;
+                };
+                let edit = Edit::Line(doc.selection, i);
+                d.editing(Page::Edit(edit), &initial, window, cx);
+                return;
+            }
+            Recover => selected.map(|to| Request::Write(Edit::Recover(to), String::new())),
+            Find | Save => {
+                let draft = &d.field.read(cx).draft;
+                if draft.error.is_some() || draft.mark.is_some() {
+                    return;
+                }
+                let text = draft.text.clone();
+                match d.page {
+                    Page::Search => Some(Request::List(text)),
+                    Page::Edit(edit) if d.dirty(cx) => Some(Request::Write(edit, text)),
+                    _ => {
+                        d.show(a.label("内容未更改。", "No changes."), window, cx);
+                        return;
+                    }
+                }
+            }
+            Export => {
+                if let Some(to) = selected {
+                    self.choose_note_export(to, window, cx);
+                }
+                return;
+            }
+            Confirm => {
+                let Page::Confirm(to) = d.page else { return };
+                if selected != Some(to) {
+                    return;
+                }
+                d.destination.take().map(|path| Request::Export(to, path))
+            }
+        };
+        if let Some(request) = request {
+            self.submit_notes(request, window, cx);
+        }
+    }
+
+    pub(in crate::ui::study) fn notes_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.study.notes.as_ref() else {
+            return;
+        };
+        let key = &event.keystroke;
+        let mods = key.modifiers;
+        if mods.alt
+            || mods.control
+            || mods.platform
+            || !foreground(window)
+            || (d.field() && d.field.read(cx).draft.mark.is_some())
+        {
+            return;
+        }
+        let activation = match key.key.as_str() {
+            "escape" if !event.is_held => Some(d.escape()),
+            "left" | "right" if d.preview() && d.document.is_focused(window) => {
+                let next = key.key == "right";
+                match d.page {
+                    Page::Browse if d.history.rows.len() > 1 => {
+                        Some(if next { Action::Next } else { Action::Previous })
+                    }
+                    Page::Lines(_) => Some(if next {
+                        Action::NextLine
+                    } else {
+                        Action::PreviousLine
+                    }),
+                    _ => return,
+                }
+            }
+            "enter"
+                if !event.is_held
+                    && matches!(d.page, Page::Lines(_))
+                    && d.preview()
+                    && d.document.is_focused(window) =>
+            {
+                Some(Action::Change)
+            }
+            "enter" if d.field() && !event.is_held && d.field.read(cx).focus.is_focused(window) => {
+                Some(if d.page == Page::Search {
+                    Action::Find
+                } else {
+                    Action::Save
+                })
+            }
+            "tab" | "f6" => {
+                let mut order = Vec::new();
+                if d.preview() {
+                    order.push(d.document.clone());
+                }
+                if d.field() {
+                    order.push(d.field.read(cx).focus.clone());
+                }
+                order.extend(d.controls.iter().map(|(_, f)| f.clone()));
+                let n = order.len();
+                if n == 0 {
+                    return;
+                }
+                let next = order
+                    .iter()
+                    .position(|f| f.is_focused(window))
+                    .map_or(0, |i| (i + if mods.shift { n - 1 } else { 1 }) % n);
+                window.focus(&order[next], cx);
+                None
+            }
+            name if d.preview() && d.document.is_focused(window) => {
+                let mut offset = d.scroll.offset();
+                match name {
+                    "up" => offset.y += px(32.),
+                    "down" => offset.y -= px(32.),
+                    "pageup" => offset.y += px(124.),
+                    "pagedown" => offset.y -= px(124.),
+                    "home" => offset.y = px(0.),
+                    "end" => offset.y = -d.scroll.max_offset().y,
+                    _ => return,
+                }
+                d.scroll.set_offset(offset);
+                cx.notify();
+                None
+            }
+            _ => return,
+        };
+        if let Some(action) = activation
+            && let Some((_, origin)) = d.controls.iter().find(|(a, _)| *a == action)
+        {
+            self.notes_action(&origin.clone(), window, cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+}

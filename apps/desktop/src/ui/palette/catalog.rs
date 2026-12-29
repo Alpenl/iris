@@ -21,6 +21,7 @@ pub(super) enum Item {
     Audio,
     Speed,
     Feedback,
+    Notes,
     Plugins,
     Sources,
     Feed,
@@ -43,7 +44,7 @@ pub(super) struct Menu {
 impl Menu {
     pub fn permits(self, item: Item) -> bool {
         match item {
-            Item::Feed => self.normal && self.profile,
+            Item::Feed | Item::Notes => self.normal && self.profile,
             Item::Sources => self.normal,
             Item::Adjust(change) => self.appearance.supports(change),
             _ => true,
@@ -65,6 +66,10 @@ pub(super) fn content_name(content: Content) -> &'static str {
         Content::Document => "文档",
         Content::Idle => "空窗",
     }
+}
+
+pub(super) fn content_label(content: Content, a: Appearance) -> &'static str {
+    a.label(content_name(content), content_en(content))
 }
 
 fn content_en(content: Content) -> &'static str {
@@ -126,7 +131,9 @@ impl Item {
                     Page::Appearance => {
                         "appearance theme language fonts size 主题 语言 字体 字号 界面大小"
                     }
-                    Page::Account => "account guest sign in login sync 访客 登录 账户 云同步",
+                    Page::Account => {
+                        "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权"
+                    }
                     Page::Guide => "help getting started tutorial 引导",
                     Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
                     Page::Keys(scope) => match scope {
@@ -149,6 +156,10 @@ impl Item {
                 "feedback guest private 访客 问题 帮助与反馈",
             ),
             Self::Plugins => ("插件中心".into(), "plugins extensions 扩展"),
+            Self::Notes => (
+                "本机笔记与导出".into(),
+                "notes media history draft edit export 作品 随手记 媒体笔记 历史 草稿 编辑",
+            ),
             Self::Sources => ("浏览 WebDAV 来源".into(), "browse webdav source"),
             Self::Feed => ("浏览合成信息流".into(), "browse sample feed"),
             Self::Adjust(change) => (change.names().0.into(), change.names().1),
@@ -172,6 +183,7 @@ impl Item {
             Self::Speed => "Playback speed".into(),
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
+            Self::Notes => "Local notes and export".into(),
             Self::Sources => "Browse WebDAV sources".into(),
             Self::Feed => "Browse sample feed".into(),
             Self::Adjust(change) => a.title(change).into(),
@@ -227,6 +239,9 @@ fn candidate(
         (_, Item::Scheme(scheme)) if scheme == map.scheme() => {
             a.label("当前方案", "Current").into()
         }
+        (_, Item::Page(Page::Account)) => a
+            .label("访客 · 登录未启用", "Guest · Sign-in unavailable")
+            .into(),
         (_, Item::Page(Page::Schemes)) => scheme_name(map.scheme()).into(),
         (_, Item::Import(Some(scope)) | Item::Export(Some(scope))) => {
             if a.english() {
@@ -321,7 +336,7 @@ pub(super) fn results(
                     items.push(Item::Run(cmd));
                 }
             }
-            items.extend([Item::Sources, Item::Feed]);
+            items.extend([Item::Notes, Item::Sources, Item::Feed]);
             settings(&mut items);
             items.extend(
                 Command::ALL
@@ -338,6 +353,11 @@ pub(super) fn results(
                 if available(cmd) {
                     items.push(Item::Run(cmd));
                 }
+            }
+            if menu.normal {
+                // Existing local permission controls and the anonymous
+                // address review. Opening either page never signs in.
+                items.extend([Item::Plugins, Item::Sources]);
             }
             items.push(Item::Feedback);
         }
@@ -380,6 +400,33 @@ pub(super) fn results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_works_are_available_offline_without_a_plugin_or_media() {
+        for normal in [true, false] {
+            for profile in [true, false] {
+                let menu = Menu {
+                    normal,
+                    profile,
+                    ..Menu::default()
+                };
+                for query in ["媒体笔记 导出", "notes export", "草稿"] {
+                    let rows = results(
+                        menu,
+                        Page::Commands,
+                        Content::Idle,
+                        &Keymap::default(),
+                        query,
+                        |_| false,
+                    );
+                    assert_eq!(
+                        rows.iter().filter(|row| row.item == Item::Notes).count(),
+                        usize::from(normal && profile)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn bilingual_search_matches_every_term_and_preserves_displaced_bindings() {
@@ -455,6 +502,59 @@ mod tests {
             rows.iter().map(|r| r.item).collect::<Vec<_>>(),
             [Item::Run(Command::OpenFile), Item::Feedback]
         );
+    }
+
+    #[test]
+    fn guest_permissions_are_local_and_source_access_starts_at_address_review() {
+        let map = Keymap::default();
+        let menu = Menu {
+            normal: true,
+            ..Menu::default()
+        };
+        for query in ["google", "GitHub", "私库", "来源授权"] {
+            let rows = results(menu, Page::Settings, Content::Idle, &map, query, |_| false);
+            let account = rows
+                .iter()
+                .find(|row| row.item == Item::Page(Page::Account))
+                .unwrap();
+            assert!(account.hint.contains("登录未启用"));
+        }
+        for profile in [false, true] {
+            let rows = results(
+                Menu { profile, ..menu },
+                Page::Account,
+                Content::Idle,
+                &map,
+                "",
+                |_| true,
+            );
+            assert_eq!(
+                rows.into_iter().map(|row| row.item).collect::<Vec<_>>(),
+                [
+                    Item::Run(Command::OpenFile),
+                    Item::Run(Command::OpenFolder),
+                    Item::Plugins,
+                    Item::Sources,
+                    Item::Feedback
+                ]
+            );
+        }
+        let restricted = results(
+            Menu {
+                normal: false,
+                profile: true,
+                ..menu
+            },
+            Page::Account,
+            Content::Idle,
+            &map,
+            "",
+            |_| true,
+        );
+        assert!(restricted.iter().all(|row| matches!(
+            row.item,
+            Item::Run(Command::OpenFile | Command::OpenFolder) | Item::Feedback
+        )));
     }
 
     #[test]

@@ -47,7 +47,25 @@ pub(super) fn grapheme_selection(text: &str, anchor: usize, caret: usize) -> (us
     (snap(anchor, caret), snap(caret, anchor))
 }
 
+fn search_error(english: bool) -> &'static str {
+    if english {
+        "Enter a single line of up to 240 bytes."
+    } else {
+        "请输入单行搜索词，最多 240 字节"
+    }
+}
+
 impl Draft {
+    /// A localized search label must not count as an edit or reset the IME.
+    pub fn set_search_english(&mut self, english: bool) {
+        if let Purpose::Search { english: current } = &mut self.purpose {
+            *current = english;
+            if self.error.is_some() {
+                self.error = Some(search_error(english));
+            }
+        }
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }
@@ -93,11 +111,17 @@ impl Draft {
         // Never execute a truncated paste as a command, timestamp or report.
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
-            Purpose::Search => (240, "请输入单行搜索词，最多 240 字节"),
+            Purpose::Search { english } | Purpose::NoteSearch { english } => {
+                (240, search_error(english))
+            }
             Purpose::Source => (240, "请使用单行目录地址，最多 240 字节"),
-            Purpose::Feedback => (
+            Purpose::Feedback | Purpose::Study | Purpose::NoteEdit { .. } => (
                 4 * FeedbackPreview::MAX_CHARS,
-                "请使用单行文字，最多 4,000 字",
+                if matches!(self.purpose, Purpose::NoteEdit { english: true }) {
+                    "Enter a single line of up to 4,000 characters."
+                } else {
+                    "请使用单行文字，最多 4,000 字"
+                },
             ),
         };
         if text.len() > limit - (self.text.len() - target.len())
@@ -113,7 +137,10 @@ impl Draft {
             self.error = Some("目录地址不能包含账号、查询参数或片段");
             return;
         }
-        if matches!(self.purpose, Purpose::Feedback) {
+        if matches!(
+            self.purpose,
+            Purpose::Feedback | Purpose::Study | Purpose::NoteEdit { .. }
+        ) {
             // A replacement can join graphemes on either side. Validate the
             // complete result before changing the draft, selection or IME mark.
             let mut next = self.text.clone();
@@ -123,7 +150,13 @@ impl Draft {
                 return;
             }
             if next.graphemes(true).any(|g| g.len() > usize::from(u8::MAX)) {
-                self.error = Some("单个组合字符过长，请简化后重试");
+                self.error = Some(
+                    if matches!(self.purpose, Purpose::NoteEdit { english: true }) {
+                        "A combined character is too long. Simplify it and try again."
+                    } else {
+                        "单个组合字符过长，请简化后重试"
+                    },
+                );
                 return;
             }
         }
@@ -180,6 +213,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_note_fields_reject_overflow_without_losing_composition() {
+        for (purpose, count) in [
+            (Purpose::NoteEdit { english: true }, 4000),
+            (Purpose::NoteSearch { english: false }, 80),
+        ] {
+            let mut draft = Draft {
+                purpose,
+                ..Draft::default()
+            };
+            let text = "甲".repeat(count);
+            draft.edit(None, &text, true, Some(1..2));
+            assert!(draft.error.is_none());
+            let mark = draft.mark.clone();
+            let selection = draft.selection();
+            draft.edit(None, &"乙".repeat(count + 1), false, None);
+            assert!(draft.error.is_some());
+            assert_eq!(draft.text, text);
+            assert_eq!(draft.mark, mark);
+            assert_eq!(draft.selection(), selection);
+        }
+    }
+
+    #[test]
     fn source_address_never_commits_embedded_credentials_or_queries() {
         let mut draft = Draft {
             purpose: Purpose::Source,
@@ -201,9 +257,29 @@ mod tests {
     }
 
     #[test]
+    fn search_locale_changes_keep_the_mark_selection_and_validation_state() {
+        let mut draft = Draft {
+            purpose: Purpose::Search { english: false },
+            ..Draft::default()
+        };
+        draft.edit(None, "搜索", true, Some(1..2));
+        let selection = draft.selection();
+        let mark = draft.mark.clone();
+        draft.set_search_english(true);
+        draft.edit(None, "\n", false, None);
+        assert_eq!(draft.error, Some(search_error(true)));
+        draft.set_search_english(false);
+        assert_eq!(draft.error, Some(search_error(false)));
+        assert_eq!(draft.text, "搜索");
+        assert_eq!(draft.selection(), selection);
+        assert_eq!(draft.mark, mark);
+        assert!(draft.unmark());
+    }
+
+    #[test]
     fn search_rejects_pasted_controls_and_keeps_the_original_query() {
         let mut draft = Draft {
-            purpose: Purpose::Search,
+            purpose: Purpose::Search { english: false },
             ..Draft::default()
         };
         draft.edit(None, "打开 Open", false, None);

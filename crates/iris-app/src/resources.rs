@@ -31,6 +31,18 @@ struct Selected {
     cacheable: AtomicBool,
 }
 
+impl Selected {
+    fn resume_binding(&self) -> Option<[u8; 32]> {
+        if self.cancel.is_cancelled() || !self.cacheable.load(Ordering::Acquire) {
+            return None;
+        }
+        match &self.data {
+            Data::Http(remote) => remote.resume_binding(&self.id),
+            Data::Bytes(_) => None,
+        }
+    }
+}
+
 /// Trusted application side of the boundary. Never give this to a consumer.
 /// On logout, account switch, view teardown or permission withdrawal call revoke_all.
 pub struct ReadSource(Arc<Selected>);
@@ -80,6 +92,15 @@ impl ReadSource {
         }
     }
 
+    /// Check the host's selected profile before involving a durable writer.
+    pub fn profile_id(&self) -> u64 {
+        self.0.id.profile
+    }
+
+    pub(crate) fn resume_candidate(&self) -> Option<([u8; 32], u64)> {
+        Some((self.0.resume_binding()?, self.0.size))
+    }
+
     /// Commit a single explicit user decision for this consumer and purpose.
     /// One grant can perform several reads but cannot mint another grant.
     pub fn grant(
@@ -96,6 +117,19 @@ impl ReadSource {
             cancel,
             members: None,
         })
+    }
+
+    /// A paused foreground consumer may be waiting on a command rather than
+    /// a live socket. Wake it on withdrawal as well, without exposing a token
+    /// that could mint readers or cancel the granting session.
+    pub fn on_revoke(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<iris_base::rt::CancelCallbackRegistration, ReadError> {
+        self.0
+            .cancel
+            .register_callback(Arc::new(wake))
+            .map_err(|_| ReadError::Revoked)
     }
 
     pub fn revoke_all(&self) {
@@ -147,6 +181,25 @@ impl ReadHandle {
     /// Stable IDs alone do not prove the same permission domain or login.
     pub fn same_authority(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.source, &other.source)
+    }
+
+    /// A durable checkpoint is only available for anonymous, immutable HTTP
+    /// selections in a real ordinary profile. It conveys no read authority.
+    pub(crate) fn resume_binding(&self) -> Option<[u8; 32]> {
+        if !self.may_retain() {
+            return None;
+        }
+        self.source.resume_binding()
+    }
+
+    /// A pause revokes the individual request. The parent permission, expiry
+    /// and no-store decision still govern whether the file may be retained.
+    pub(crate) fn may_retain(&self) -> bool {
+        self.purpose() == ReadPurpose::Download
+            && self.members.is_none()
+            && self.cacheable()
+            && !self.source.cancel.is_cancelled()
+            && self.scope.check(Instant::now()).is_ok()
     }
 
     pub fn revoke(&self) {
@@ -223,9 +276,13 @@ impl ReadHandle {
             }
             Data::Http(remote) => remote.read(requested, self),
         };
-        // Rejected credentials or a changed revision invalidate every old reader,
-        // even if the triggering reader was cancelled while the request ran.
-        if matches!(result, Err(ReadError::Changed | ReadError::Denied)) {
+        // open_stream_once rejects a redirect with Location before returning
+        // headers. Treat that protocol failure like a changed representation:
+        // no other reader may serve a cached range for the rejected selection.
+        if matches!(
+            result,
+            Err(ReadError::Changed | ReadError::Denied | ReadError::InvalidResponse)
+        ) {
             self.source.cancel.cancel();
             return result;
         }

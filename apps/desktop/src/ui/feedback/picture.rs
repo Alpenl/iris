@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn replacing_the_picker_source_does_not_change_the_reviewed_zip_or_allow_overwrite() {
-        use super::super::export::{SaveError, save};
+        use super::super::export::{Review, SaveError};
         use iris_app::FeedbackPreview;
         use std::fs;
         let dir = tempfile::tempdir().unwrap();
@@ -153,7 +153,8 @@ mod tests {
         fs::write(&source, b"invalid replacement").unwrap();
         let report = FeedbackPreview::new("预览后的文字").unwrap();
         let snapshot = selected.png.as_ref();
-        save(dir.path(), &report, Some(snapshot), &token).unwrap();
+        let review = Review::new(report, Some(selected.png.clone()));
+        review.save(dir.path(), &token).unwrap();
         let path = dir.path().join("iris-feedback.zip");
         let bytes = fs::read(&path).unwrap();
         assert!(bytes.windows(snapshot.len()).any(|part| part == snapshot));
@@ -161,10 +162,44 @@ mod tests {
         assert!(!bytes.windows(name.len()).any(|part| part == name));
         let changed = FeedbackPreview::new("另一个报告").unwrap();
         assert_eq!(
-            save(dir.path(), &changed, Some(snapshot), &token),
+            Review::new(changed, Some(selected.png.clone())).save(dir.path(), &token),
             Err(SaveError::Exists)
         );
         assert_eq!(bytes, fs::read(path).unwrap());
+    }
+
+    #[test]
+    fn revoked_review_never_leaves_a_zip_text_fallback_or_staging_file() {
+        use super::super::export::{Review, SaveError};
+        use iris_app::{
+            FeedbackPreview,
+            diagnostics::{Diagnostics, Fault, Scope},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&[5, 6, 7, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        let snapshot = decode(&bytes, &CancelToken::new()).unwrap();
+        let mut owner = Diagnostics::new(Scope::Normal);
+        owner.record_error(Fault::Open);
+        let mut report = FeedbackPreview::new("检查这张截图").unwrap();
+        assert!(report.include_errors(&owner));
+        let review = Arc::new(Review::new(report, Some(snapshot.png)));
+        let pending = review.for_picker(&owner).unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            review.save(dir.path(), &cancelled),
+            Err(SaveError::Cancelled)
+        );
+        owner.record_error(Fault::Audio);
+        let stale = pending.upgrade().unwrap();
+        assert_eq!(
+            stale.save(dir.path(), &CancelToken::new()),
+            Err(SaveError::Cancelled)
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

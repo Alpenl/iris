@@ -174,6 +174,9 @@ pub struct Review {
     pub note: Option<AppendTarget>,
     pub contract: Option<DeliveryContract>,
     pub bytes: usize,
+    /// Display the exact staged payload. An editor may receive a late IME
+    /// update after focus leaves it, and the playback clock keeps moving.
+    pub preview: String,
 }
 
 pub struct Receipt {
@@ -235,6 +238,24 @@ pub enum Dispatch {
 }
 
 impl Deliveries {
+    /// Explicit text entered in the native control of the selected sender.
+    /// The window owns the request ID. No guest receives the input, target
+    /// or receipt of this local action.
+    pub fn review_minutes(
+        &mut self,
+        host: &Host<'_>,
+        event: Invocation,
+        target: AppendTarget,
+        text: String,
+    ) -> Result<Review, ErrorCode> {
+        let command = HostCommand::DeliverText {
+            request_id: ticket()?,
+            dependency: NOTES.to_owned(),
+            text,
+        };
+        self.request(host, event, command, Destination::general(target)?)
+    }
+
     /// Read-only query for the notes.append path. The caller supplies the
     /// currently resolvable target, without starting its worker.
     pub fn availability(
@@ -282,6 +303,27 @@ impl Deliveries {
             Payload::Note { target, .. } => (NOTES.to_owned(), Some(*target)),
             Payload::Guest { target, .. } => (target.origin.registration.id().to_owned(), None),
         };
+        let preview = match &payload {
+            Payload::Note {
+                item: Addition::Minutes(text),
+                ..
+            }
+            | Payload::Guest { text, .. } => text.clone(),
+            Payload::Note {
+                item: Addition::Highlight(at),
+                ..
+            } => {
+                let ms = at.position_ms;
+                format!(
+                    "高能点  {:02}:{:02}:{:02}.{:03}",
+                    ms / 3_600_000,
+                    ms / 60_000 % 60,
+                    ms / 1000 % 60,
+                    ms % 1000
+                )
+            }
+            _ => return Err(ErrorCode::InvalidArgument),
+        };
         let sender = event.origin.registration.clone();
         self.review = Some(Pending {
             id,
@@ -296,6 +338,7 @@ impl Deliveries {
             note,
             contract: request.map(|_| contract()),
             bytes,
+            preview,
         })
     }
 

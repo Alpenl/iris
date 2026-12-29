@@ -119,6 +119,74 @@ fn timeline(highlights: &mut Highlights, host: &mut Host<'_>, scene: Scene) {
 }
 
 #[test]
+fn native_controls_and_queued_work_do_not_survive_regrant_or_reload() {
+    use native::Authorization;
+    let mut index = ManifestIndex::default();
+    let owner = index.register(PLUGIN).unwrap();
+    let mut session = Session::enabled(owner.clone(), SCOPE);
+    let cap = Capability::UiSidebar;
+    let access = Access::local(cap, Requester::User, 17, 3);
+    let capture = |s: &Session| Authorization::capture(&index, s, &owner, SCOPE, 1, [access]);
+    assert!(capture(&session).is_err());
+    session
+        .grant(&index, Requester::User, access, later())
+        .unwrap();
+    let auth = capture(&session).unwrap();
+    assert!(auth.available(&index, std::slice::from_ref(&session)));
+    assert!(
+        auth.lease(
+            &index,
+            std::slice::from_mut(&mut session),
+            Capability::ReadState
+        )
+        .is_err()
+    );
+    let job = auth
+        .lease(&index, std::slice::from_mut(&mut session), cap)
+        .unwrap();
+    let mut service = Deliveries::default();
+    let review = auth
+        .with(
+            &index,
+            std::slice::from_mut(&mut session),
+            cap,
+            |host, grant| {
+                let event = Invocation::begin(host, grant, later())?;
+                service.review_minutes(host, event, note(), "本地纪要".into())
+            },
+        )
+        .unwrap();
+    assert_eq!(review.preview, "本地纪要");
+    assert!(job.active());
+    session.revoke(cap);
+    assert!(!job.active());
+    session
+        .grant(&index, Requester::User, access, later())
+        .unwrap();
+    assert!(!auth.available(&index, std::slice::from_ref(&session)));
+    let new = capture(&session).unwrap();
+    let receipt = new
+        .with(
+            &index,
+            std::slice::from_mut(&mut session),
+            cap,
+            |host, _| {
+                service.confirm_note(review.id, host, Some(note()), None, |_, _| {
+                    panic!("stale request")
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.outcome, Outcome::Rejected);
+    let job = new
+        .lease(&index, std::slice::from_mut(&mut session), cap)
+        .unwrap();
+    session.reload(SCOPE);
+    assert!(!job.active());
+    assert!(!new.available(&index, std::slice::from_ref(&session)));
+}
+
+#[test]
 fn seek_surface_reads_a_live_snapshot_only_while_both_contributions_are_authorized() {
     let mut index = ManifestIndex::default();
     let reg = index.register(PLUGIN).unwrap();

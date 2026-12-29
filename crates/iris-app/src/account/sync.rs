@@ -154,21 +154,22 @@ fn compare(local: Option<LocalRow>, remote: Option<RemoteRow>) -> Result<Decisio
             if same_base && a.change.is_none() {
                 return Err(PreviewError::InconsistentRecord);
             }
+            let different_sessions = matches!(
+                (a.record.value, b.record.value),
+                (Some(Value::Progress { session: left, .. }), Some(Value::Progress { session: right, .. })) if left != right
+            );
             if same_base {
                 // Includes a deliberate local choice rebased on this exact revision.
                 OfferLocal
-            } else if matches!(
-                (a.record.value, b.record.value),
-                (Some(Value::Progress { session: left, .. }), Some(Value::Progress { session: right, .. })) if left != right
-            ) {
-                // A deliberate rewatch must never lose to the larger timestamp.
-                Conflict
-            } else if a.record.value.is_none() {
-                // A stale restored live copy cannot silently undo a tombstone.
-                Conflict
-            } else if a.base.is_some() && a.change.is_none() {
+            } else if a.base.is_some()
+                && a.change.is_none()
+                && a.record.value.is_some()
+                && !different_sessions
+            {
                 TakeRemote
             } else {
+                // Preserve concurrent viewing sessions and never silently
+                // undo a tombstone when receiving a restored live copy.
                 Conflict
             }
         }

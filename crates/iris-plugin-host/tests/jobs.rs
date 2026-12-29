@@ -3,12 +3,136 @@ mod fixture;
 
 use fixture::*;
 use iris_api::v2::{Capability, DeliveryOutcome};
+use iris_base::text::hex_encode;
 use iris_core::ProfileMode;
 use iris_plugin_host::{
     grants::Requester,
-    jobs::{Counts, Dispatch, Error, Jobs, Persistence, Pressure, Priority, Visibility},
+    install::InstallStore,
+    jobs::{Counts, Dispatch, Error, Host, Jobs, Persistence, Pressure, Priority, Visibility},
+    manifest::ManifestIndex,
     session::Session,
 };
+
+#[test]
+fn a_matching_manifest_cannot_substitute_for_an_installed_registration() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.current");
+    let original = fx
+        .host()
+        .store
+        .current(owner.id(), &fx.trust)
+        .unwrap()
+        .unwrap();
+    let model = Sample::new(LOUD);
+    let mut queue = jobs();
+    let mut index = ManifestIndex::default();
+    let inert = index.register(original.manifest_bytes()).unwrap();
+    let plain = Host {
+        index: &index,
+        ..fx.host()
+    };
+    assert_eq!(
+        queue.install(&plain, &inert, model.approval(), "CC0", model.bytes()),
+        Err(Error::Denied)
+    );
+    // Both ZIPs are valid in isolation. The second local authority approved
+    // a package with the same declaration and different executable bytes.
+    let mut other = Fixture::new();
+    other.register_with_wasm(owner.id(), b"\0asm\x01\0\0\0\0\x02\x01x");
+    let changed = other
+        .host()
+        .store
+        .current(owner.id(), &other.trust)
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed.manifest_bytes(), original.manifest_bytes());
+    assert_ne!(changed.sha256(), original.sha256());
+    let swapped = Host {
+        index: &fx.index,
+        ..other.host()
+    };
+    assert_eq!(
+        queue.install(&swapped, &owner, model.approval(), "CC0", model.bytes()),
+        Err(Error::Denied)
+    );
+    fx.host().store.set_pinned(&original, true).unwrap();
+    assert_eq!(
+        queue.install(&fx.host(), &owner, model.approval(), "CC0", model.bytes()),
+        Err(Error::Denied)
+    );
+    assert_eq!(queue.bytes_in_use(), 0);
+    assert!(fx.index.remove(&owner));
+    let current = fx
+        .host()
+        .store
+        .current(owner.id(), &fx.trust)
+        .unwrap()
+        .unwrap();
+    let fresh = fx.index.register_installed(&current).unwrap();
+    model.install(&fx, &mut queue, &fresh);
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+
+    // Keep the same store, registration and selection record. Replacing only
+    // the retained archive must block a subsequent start with a fresh grant.
+    let audio = Sample::audio(100, 1);
+    let start = |queue: &mut Jobs| {
+        let request = audio.request(&fresh, 7);
+        let mut session = fx.authorize(&request);
+        queue.start(&fx.host(), &mut session, request, Persistence::Temporary)
+    };
+    start(&mut queue).unwrap();
+    assert!(queue.cancel(7));
+    let retained = fx
+        .temp
+        .join("plugins")
+        .join(hex_encode(&current.sha256()))
+        .join("package.irisplugin");
+    std::fs::write(retained, changed.archive_bytes()).unwrap();
+    assert_eq!(start(&mut queue), Err(Error::Denied));
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+}
+
+#[test]
+fn identical_archive_cannot_cross_store_or_profile_lifetimes() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.scoped");
+    let original = fx
+        .host()
+        .store
+        .current(owner.id(), &fx.trust)
+        .unwrap()
+        .unwrap();
+    let reopened = InstallStore::open(&fx.temp.join("plugins"), ProfileMode::Normal).unwrap();
+    let other = Fixture::new();
+    let copy = other.temp.join("copy.irisplugin");
+    std::fs::write(&copy, original.archive_bytes()).unwrap();
+    let destination = other.host().store;
+    let review = destination.review(&copy, &fx.trust).unwrap();
+    destination.install(review, &fx.trust).unwrap();
+
+    let model = Sample::new(LOUD);
+    let mut queue = jobs();
+    for store in [destination, &reopened] {
+        let package = store.current(owner.id(), &fx.trust).unwrap().unwrap();
+        assert_eq!(package.archive_bytes(), original.archive_bytes());
+        let stale = Host { store, ..fx.host() };
+        assert_eq!(
+            queue.install(&stale, &owner, model.approval(), "CC0", model.bytes()),
+            Err(Error::Denied)
+        );
+    }
+    assert_eq!(queue.bytes_in_use(), 0);
+    // Clones of the active handle retain the very same installation identity.
+    let active = fx.host().store.clone();
+    let current = Host {
+        store: &active,
+        ..fx.host()
+    };
+    queue
+        .install(&current, &owner, model.approval(), "CC0", model.bytes())
+        .unwrap();
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+}
 
 #[test]
 fn public_payload_shared_private_pcm_separate_old_weights_release_after_last_consumer() {

@@ -1,7 +1,5 @@
 #![cfg(feature = "devtools")]
-//! Devtools prefix only. The ordinary parser still owns mode selection
-//! and the end-of-options marker, including literal files named like flags.
-use super::super::{Launch, Mode};
+//! Only the developer build recognizes a restart fixture or its diagnostics.
 use std::{ffi::OsString, path::PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,18 +17,17 @@ pub(crate) struct Selection {
     pub(super) action: Operation,
 }
 
-pub(crate) fn parse(
-    args: impl Iterator<Item = OsString>,
-) -> Result<(Launch, Option<Selection>), &'static str> {
+pub(super) fn recognizes(flag: &str) -> bool {
+    matches!(flag, "--probe-profile" | "--dev-profile")
+}
+
+pub(super) fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Selection, &'static str> {
     const BAD: &str = "invalid temporary profile request";
-    let mut args = args.peekable();
-    let headless = match args.peek().and_then(|arg| arg.to_str()) {
-        Some("--probe-profile") => true,
-        Some("--dev-profile") => false,
-        _ => return Launch::parse(args).map(|launch| (launch, None)),
-    };
-    args.next();
+    let headless = args.next().as_deref().and_then(|arg| arg.to_str()) == Some("--probe-profile");
     let path = PathBuf::from(args.next().ok_or(BAD)?);
+    if path.as_os_str().as_encoded_bytes().starts_with(b"--") {
+        return Err(BAD);
+    }
     let action = if headless {
         let action = match args.next().as_deref().and_then(|a| a.to_str()) {
             Some("init") => Operation::Init,
@@ -47,19 +44,19 @@ pub(crate) fn parse(
     } else {
         Operation::Window
     };
-    let launch = Launch::parse(args)?;
-    if launch.mode != Mode::Normal || launch.check {
-        return Err(BAD);
-    }
-    Ok((launch, Some(Selection { path, action })))
+    Ok(Selection { path, action })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        super::Launch,
+        selection::{Request, parse as parse_launch},
+    };
     use super::*;
 
-    fn check(args: &[&str]) -> Result<(Launch, Option<Selection>), &'static str> {
-        parse(args.iter().map(OsString::from))
+    fn check(args: &[&str]) -> Result<(Launch, Option<Request>), &'static str> {
+        parse_launch(args.iter().map(OsString::from))
     }
 
     #[test]
@@ -84,12 +81,17 @@ mod tests {
     #[test]
     fn only_explicit_ordinary_windows_receive_files() {
         let (launch, selection) = check(&["--dev-profile", "dir", "--", "clip.y4m"]).unwrap();
-        let request = selection.unwrap();
+        let Some(Request::Fixture(request)) = selection else {
+            panic!("missing fixture")
+        };
         assert_eq!(request.path, PathBuf::from("dir"));
         assert_eq!(request.action, Operation::Window);
         assert_eq!(launch.paths, [PathBuf::from("clip.y4m")]);
         let (launch, selection) = check(&["--probe-profile", "dir", "import", "media"]).unwrap();
         assert!(launch.paths.is_empty());
-        assert_eq!(selection.unwrap().action, Operation::Import("media".into()));
+        let Some(Request::Fixture(request)) = selection else {
+            panic!("missing fixture")
+        };
+        assert_eq!(request.action, Operation::Import("media".into()));
     }
 }

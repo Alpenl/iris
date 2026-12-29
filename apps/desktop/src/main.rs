@@ -13,10 +13,7 @@ use std::process::ExitCode;
 
 fn run() -> Result<(), &'static str> {
     let args = std::env::args_os().skip(1);
-    #[cfg(feature = "devtools")]
     let (launch, selection) = startup::parse_with_profile(args)?;
-    #[cfg(not(feature = "devtools"))]
-    let launch = startup::Launch::parse(args)?;
     let startup::Launch {
         mode,
         check,
@@ -24,7 +21,6 @@ fn run() -> Result<(), &'static str> {
         literal,
     } = launch;
     let scope = startup::Scope::acquire(mode)?;
-    #[cfg(feature = "devtools")]
     let scope = scope.select(selection, &paths)?;
     let batch = startup::Selection::Arguments(paths, literal).prepare();
     if check {

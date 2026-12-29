@@ -18,9 +18,18 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) enum Purpose {
     #[default]
     Time,
-    Search,
+    Search {
+        english: bool,
+    },
     Source,
     Feedback,
+    Study,
+    NoteSearch {
+        english: bool,
+    },
+    NoteEdit {
+        english: bool,
+    },
 }
 
 pub(crate) struct SingleLine {
@@ -244,10 +253,18 @@ impl Render for SingleLine {
                 "time-hint",
                 "jump-text",
             ),
-            Purpose::Search => (
+            Purpose::Search { english } => (
                 "palette-search",
-                "搜索命令和设置",
-                "中英文搜索 · ↑↓ 选择 · Enter 执行 · F6 切换区域 · Esc 返回",
+                if english {
+                    "Search commands and settings"
+                } else {
+                    "搜索命令和设置"
+                },
+                if english {
+                    "Search in English or Chinese · ↑↓ Select · Enter Run · F6 Switch regions · Esc Back"
+                } else {
+                    "中英文搜索 · ↑↓ 选择 · Enter 执行 · F6 切换区域 · Esc 返回"
+                },
                 "palette-hint",
                 "palette-query",
             ),
@@ -264,6 +281,39 @@ impl Render for SingleLine {
                 "单行，最多 4,000 字。请勿填写路径、账号或凭据。",
                 "feedback-hint",
                 "feedback-text",
+            ),
+            Purpose::Study => (
+                "study-field",
+                "学习笔记",
+                "填写一段文字，最多 4,000 字。只有确认后才会写入所选笔记。",
+                "study-hint",
+                "study-text",
+            ),
+            Purpose::NoteSearch { english } => (
+                "notes-search-field",
+                if english {
+                    "Search saved notes"
+                } else {
+                    "搜索已保存笔记"
+                },
+                if english {
+                    "Enter to search, Esc to go back. Up to 240 bytes."
+                } else {
+                    "回车搜索，Esc 返回。搜索词最多 240 字节。"
+                },
+                "notes-search-hint",
+                "notes-search-text",
+            ),
+            Purpose::NoteEdit { english } => (
+                "notes-edit-field",
+                if english { "Note text" } else { "笔记文字" },
+                if english {
+                    "One line, up to 4,000 characters. Enter saves this note."
+                } else {
+                    "请输入单行文字，最多 4,000 字。按回车保存作品。"
+                },
+                "notes-edit-hint",
+                "notes-edit-text",
             ),
         };
         let message = self.draft.error.unwrap_or(hint);

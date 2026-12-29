@@ -1,28 +1,264 @@
 //! Only this ordinary profile's serialized queue can read or publish drafts.
 //! Native pickers and image work hold one cancelable dialog operation each.
-use super::{Command, Desktop, Feedback, Job, Page, export, picture};
-use gpui::{Context, PathPromptOptions, Window};
+use super::{Command, Desktop, Feedback, Job, Page, Storage, export, picture};
+use gpui::{App, AsyncApp, Context, PathPromptOptions, Window};
 use iris_app::{FeedbackPreview, Phase};
 use iris_base::rt::CancelToken;
 use iris_data::{
-    db::DbError,
-    feedback::{self, Revision},
+    db::{Database, DbError},
+    feedback::{self, Draft, Revision},
 };
+use unicode_segmentation::UnicodeSegmentation;
+
+#[cfg(test)]
+mod tests;
+
+// Finding a draft during startup or after a conflict is not permission to
+// overwrite it. Discard its body until an explicit read can display it.
+#[derive(Default)]
+enum Cached {
+    #[default]
+    Unknown,
+    Unseen,
+    Exact(Draft),
+}
+
+#[derive(Default)]
+pub(super) struct Drafts {
+    latest: u64,
+    cached: Cached,
+}
+
+impl Drafts {
+    pub(super) fn storage(&self) -> Storage {
+        match &self.cached {
+            Cached::Unknown => Storage::Retry,
+            Cached::Unseen => Storage::Written,
+            Cached::Exact(draft) if draft.text().is_some() => Storage::Reviewed,
+            Cached::Exact(_) => Storage::Empty,
+        }
+    }
+
+    pub(super) fn shown(&self) -> Option<&str> {
+        match &self.cached {
+            Cached::Exact(draft) => draft.text(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.cached = Cached::Unknown;
+    }
+
+    fn changed(&mut self, generation: u64) -> bool {
+        if self.latest >= generation {
+            return false;
+        }
+        self.latest = generation;
+        self.forget();
+        true
+    }
+
+    // GPUI may observe the writer's replies and another window's notices
+    // in either order. A late reply cannot restore an obsolete baseline.
+    fn accept(
+        &mut self,
+        saved: Draft,
+        command: Command,
+        composing: bool,
+    ) -> Result<Storage, DbError> {
+        let generation = saved.revision().generation();
+        if generation < self.latest {
+            return Err(DbError::Conflict);
+        }
+        self.latest = generation;
+        self.cached = if saved.text().is_some()
+            && (command == Command::Retry || (command == Command::ShowDraft && composing))
+        {
+            Cached::Unseen
+        } else {
+            Cached::Exact(saved)
+        };
+        Ok(self.storage())
+    }
+
+    fn request(&self, command: Command, review: Option<&FeedbackPreview>) -> Option<Request> {
+        use Command::*;
+        if matches!(command, Retry | ShowDraft) {
+            return Some(Request::Read(None));
+        }
+        let Cached::Exact(saved) = &self.cached else {
+            return None;
+        };
+        let base = saved.revision();
+        let present = saved.text().is_some();
+        match (command, present) {
+            (Restore, true) => Some(Request::Read(Some(base))),
+            (Delete, true) => Some(Request::Replace(base, None)),
+            (Save, false) | (Replace, true) => {
+                Some(Request::Replace(base, Some(review?.author().to_owned())))
+            }
+            _ => None,
+        }
+    }
+}
 
 enum Request {
-    Read,
+    Read(Option<Revision>),
     Replace(Revision, Option<String>),
 }
 
+// A previously saved line must also fit the editor's AccessKit character
+// lengths. Do not offer destructive actions on a draft we cannot restore.
+fn editable(text: &str) -> bool {
+    FeedbackPreview::new(text).is_ok()
+        && text
+            .graphemes(true)
+            .all(|g| g.len() <= usize::from(u8::MAX))
+}
+
+impl Request {
+    fn run(
+        self,
+        db: &mut Database<'_>,
+        profile: u64,
+        session: u64,
+        guard: &CancelToken,
+    ) -> Result<Draft, DbError> {
+        if guard.is_cancelled() || db.profile_id() != profile || db.session_id() != session {
+            return Err(DbError::Stale);
+        }
+        match self {
+            Self::Read(expected) => {
+                let draft = feedback::load(db, profile, session)?;
+                if expected.is_some_and(|revision| draft.revision() != revision) {
+                    return Err(DbError::Conflict);
+                }
+                if draft.text().is_some_and(|text| !editable(text)) {
+                    return Err(DbError::Corrupt);
+                }
+                Ok(draft)
+            }
+            Self::Replace(base, body) => {
+                if body.as_deref().is_some_and(|text| !editable(text)) {
+                    return Err(DbError::Invalid);
+                }
+                feedback::replace(db, base, body.as_deref(), || !guard.is_cancelled())
+            }
+        }
+    }
+}
+
 impl Feedback {
-    fn start(&mut self, status: &'static str, writing: bool) -> CancelToken {
+    fn start(&mut self, status: &'static str, command: Command) -> CancelToken {
         let token = CancelToken::new();
         self.status = status;
         self.work = Some(Job {
             token: token.clone(),
-            writing,
+            command,
         });
         token
+    }
+
+    fn draft_result(
+        &mut self,
+        command: Command,
+        result: Result<Draft, DbError>,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let composing = self.field.read(cx).draft.mark.is_some();
+        let result = result.and_then(|saved| self.drafts.accept(saved, command, composing));
+        match result {
+            Ok(storage) => match command {
+                Command::Restore => self.restore(cx, window),
+                Command::ShowDraft if storage == Storage::Empty => {
+                    self.status = "当前没有已保存的文字草稿。"
+                }
+                Command::ShowDraft if composing => {
+                    self.status = "输入完成后，请再次选择查看文字草稿。";
+                }
+                Command::ShowDraft => {
+                    self.page = Page::Draft;
+                    self.status = "";
+                }
+                Command::Retry if storage == Storage::Written => {
+                    self.status = "本机有已保存的文字草稿，可先查看再恢复。"
+                }
+                Command::Retry => self.status = "",
+                Command::Delete => {
+                    self.edit(window);
+                    self.status = "已删除本机文字草稿。";
+                }
+                _ => self.status = "已保存填写的文字。截图与错误摘要不会随草稿保存。",
+            },
+            Err(error) => {
+                self.drafts.forget();
+                if self.page == Page::Draft {
+                    self.edit(window);
+                }
+                self.status = match error {
+                    DbError::Conflict | DbError::Stale => {
+                        "草稿或资料已更换，请返回编辑后重新读取。"
+                    }
+                    DbError::Corrupt | DbError::Unsupported => {
+                        "草稿无法读取，已保留原件。仍可离线导出。"
+                    }
+                    _ => "草稿状态未确认，请返回编辑后重新读取。仍可离线导出。",
+                };
+            }
+        }
+        self.mount(window, cx);
+    }
+}
+
+// Broadcast only the revision to windows sharing the exact profile session.
+// A reader explicitly fetches the new text. Unsaved edits, documents unrelated
+// to drafts and an authorized export in progress retain their own contents.
+fn draft_changed(cx: &mut App, owner: (u64, u64), generation: u64) {
+    for handle in cx
+        .windows()
+        .into_iter()
+        .filter_map(|h| h.downcast::<Desktop>())
+    {
+        let _ = handle.update(cx, |view, window, cx| {
+            if view.player.phase() == Phase::Closed || view.feedback_owner().profile != Some(owner)
+            {
+                return;
+            }
+            let Some(dialog) = view.feedback.as_mut() else {
+                return;
+            };
+            if dialog.owner.profile != Some(owner) || !dialog.drafts.changed(generation) {
+                return;
+            }
+            let notice = "草稿已更新。请在编辑页重新读取，当前文字未改变。";
+            if dialog.page == Page::Draft {
+                dialog.work = None;
+                dialog.edit(window);
+                dialog.status = notice;
+                dialog.mount(window, cx);
+            } else if dialog.work.is_none() && matches!(dialog.page, Page::Edit | Page::Review) {
+                // Retain the active input or document, including IME and
+                // scroll state. Only a removed action needs a focus fallback.
+                let previous = dialog
+                    .buttons
+                    .iter()
+                    .find(|(_, f)| f.is_focused(window))
+                    .map(|(cmd, _)| *cmd);
+                dialog.status = notice;
+                dialog.rebuild_actions(cx);
+                if let Some(prior) = previous {
+                    let target = dialog
+                        .buttons
+                        .iter()
+                        .find(|(cmd, _)| *cmd == prior)
+                        .map_or_else(|| dialog.primary(cx).clone(), |(_, focus)| focus.clone());
+                    window.focus(&target, cx);
+                }
+                cx.notify();
+            }
+        });
     }
 }
 
@@ -60,93 +296,37 @@ impl Desktop {
         let Some((profile, session)) = dialog.owner.profile else {
             return;
         };
-        let request = match command {
-            Command::Retry => Request::Read,
-            Command::Save | Command::Replace => {
-                let (Some(saved), Some(review)) = (&dialog.saved, &dialog.review) else {
-                    return;
-                };
-                Request::Replace(saved.revision(), Some(review.author().to_owned()))
-            }
-            Command::Delete => {
-                let Some(saved) = &dialog.saved else {
-                    return;
-                };
-                Request::Replace(saved.revision(), None)
-            }
-            _ => return,
+        let review = dialog.review.as_ref().map(|r| &r.report);
+        let Some(request) = dialog.drafts.request(command, review) else {
+            return;
         };
-        let writing = command != Command::Retry;
+        let writing = matches!(&request, Request::Replace(..));
         let status = if writing {
             "正在更新本机文字草稿…"
         } else {
             "正在检查本机草稿…"
         };
-        let token = dialog.start(status, writing);
+        let token = dialog.start(status, command);
         let guard = token.clone();
-        let Ok(pending) = client.submit(move |db| {
-            if guard.is_cancelled() || db.profile_id() != profile || db.session_id() != session {
-                return Err(DbError::Stale);
-            }
-            match request {
-                Request::Read => {
-                    let draft = feedback::load(db, profile, session)?;
-                    if draft
-                        .text()
-                        .is_some_and(|text| FeedbackPreview::new(text).is_err())
-                    {
-                        return Err(DbError::Corrupt);
-                    }
-                    Ok(draft)
-                }
-                Request::Replace(base, body) => {
-                    feedback::replace(db, base, body.as_deref(), || !guard.is_cancelled())
-                }
-            }
-        }) else {
+        let Ok(pending) = client.submit(move |db| request.run(db, profile, session, &guard)) else {
             dialog.work = None;
             dialog.status = "资料队列暂不可用，可稍后重试或离线导出。";
             return;
         };
         cx.spawn_in(window, async move |view, cx| {
             let result = pending.recv().await.unwrap_or(Err(DbError::Storage));
+            let generation = result.as_ref().ok().map(|d| d.revision().generation());
             let _ = view.update_in(cx, |view, window, cx| {
                 let Some(dialog) = view.completed_feedback(&token) else {
                     return;
                 };
-                match result {
-                    Ok(saved) => {
-                        dialog.status = match command {
-                            Command::Retry if saved.text().is_some() => {
-                                "本机有已保存的文字草稿，可先查看再恢复。"
-                            }
-                            Command::Retry => "",
-                            Command::Delete => {
-                                dialog.edit(window);
-                                "已删除本机文字草稿。"
-                            }
-                            _ => "已保存填写的文字。截图与错误摘要不会随草稿保存。",
-                        };
-                        dialog.saved = Some(saved);
-                    }
-                    Err(error) => {
-                        dialog.saved = None;
-                        if dialog.page == Page::Draft {
-                            dialog.edit(window);
-                        }
-                        dialog.status = match error {
-                            DbError::Conflict | DbError::Stale => {
-                                "草稿或资料已更换，请返回编辑后重新读取。"
-                            }
-                            DbError::Corrupt | DbError::Unsupported => {
-                                "草稿无法读取，已保留原件。仍可离线导出。"
-                            }
-                            _ => "草稿状态未确认，请返回编辑后重新读取。仍可离线导出。",
-                        };
-                    }
-                }
-                dialog.mount(window, cx);
+                dialog.draft_result(command, result, window, cx);
             });
+            // A cancelled or already closed origin can still have committed
+            // before its cancellation was observed on the writer.
+            if writing && let Some(generation) = generation {
+                AsyncApp::update(cx, |cx| draft_changed(cx, (profile, session), generation));
+            }
         })
         .detach();
     }
@@ -160,7 +340,7 @@ impl Desktop {
         if dialog.picture.is_some() {
             return;
         }
-        let token = dialog.start("请选择一张不超过 2 MiB 的 PNG 截图。", false);
+        let token = dialog.start("请选择一张不超过 2 MiB 的 PNG 截图。", Command::Pick);
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -211,19 +391,17 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         use export::SaveError;
-        let Some(preview) = dialog.review.clone() else {
+        let Some(review) = &dialog.review else {
             return;
         };
-        if dialog.pending_picture || !preview.current(&self.diagnostics) {
+        if dialog.pending_picture || dialog.page != Page::Review {
             return;
         }
-        let screenshot = dialog.picture.as_ref().map(|picture| picture.png.clone());
-        let prompt = if screenshot.is_some() {
-            "新建 iris-feedback.zip"
-        } else {
-            "新建 iris-feedback.txt"
+        let Some(pending) = review.for_picker(&self.diagnostics) else {
+            return;
         };
-        let token = dialog.start("正在选择本机导出文件夹…", false);
+        let prompt = review.prompt();
+        let token = dialog.start("正在选择本机导出文件夹…", Command::Export);
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -243,14 +421,17 @@ impl Desktop {
                     match cx
                         .background_executor()
                         .spawn(async move {
-                            export::save(&paths[0], &preview, screenshot.as_deref(), &guard)
+                            pending
+                                .upgrade()
+                                .ok_or(SaveError::Cancelled)?
+                                .save(&paths[0], &guard)
                         })
                         .await
                     {
                         Ok(()) => "已导出到所选文件夹。未上传。",
                         Err(SaveError::Exists) => "目标已存在或已更换，请选择其他文件夹。",
                         Err(SaveError::Unavailable) => "无法安全导出，请选择可写的本机文件夹。",
-                        Err(SaveError::Cancelled) => "授权或预览已失效，请返回编辑后重新选择。",
+                        Err(SaveError::Cancelled) => "授权或预览已失效，未导出。请重新预览。",
                     }
                 }
                 Ok(Ok(None)) => "已取消导出。",
@@ -260,6 +441,14 @@ impl Desktop {
                 let Some(dialog) = view.completed_feedback(&token) else {
                     return;
                 };
+                if dialog
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| !review.report.live())
+                {
+                    dialog.edit(window);
+                    dialog.errors = None;
+                }
                 dialog.status = message;
                 dialog.mount(window, cx);
             });

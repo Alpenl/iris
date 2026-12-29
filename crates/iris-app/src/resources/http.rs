@@ -55,6 +55,7 @@ struct DestinationPolicy {
 
 pub(super) struct Remote {
     scope: NetworkScope,
+    destination: HttpDestination,
     headers: BTreeMap<String, String>,
     cache: cache::Cache,
 }
@@ -171,9 +172,36 @@ impl Remote {
             .collect();
         Ok(Self {
             scope,
+            destination: selection.destination,
             headers,
             cache: cache::Cache::default(),
         })
+    }
+
+    pub(super) fn resume_binding(&self, id: &super::ResourceId) -> Option<[u8; 32]> {
+        let url = self.scope.source();
+        if id.profile == 0
+            || id.account != 0
+            || self.headers.contains_key("Authorization")
+            || url.query().is_some()
+        {
+            return None;
+        }
+        // Session-local object/revision numbers are deliberately not stable.
+        // Rebind the exact anonymous DAV resource and strong validator after
+        // a new approval, without retaining a URL, validator or network grant.
+        let peer = match self.destination {
+            HttpDestination::Public => String::new(),
+            HttpDestination::ConfirmedLocal(peer) => peer.to_string(),
+        };
+        Some(iris_base::fs_util::new_file::checkpoint_digest(&[
+            b"anonymous-http-identity-v1",
+            peer.as_bytes(),
+            &id.profile.to_be_bytes(),
+            &id.representation.to_be_bytes(),
+            url.as_str().as_bytes(),
+            self.headers.get("If-Match")?.as_bytes(),
+        ]))
     }
 
     pub(super) fn clear_cache(&self) {
@@ -218,8 +246,11 @@ impl Remote {
             deadline,
         )
         .map_err(request_error)?;
+        let ttl = response::fresh_for(&stream.headers);
         if !response::may_store(&stream.headers) {
             reader.source.cacheable.store(false, Ordering::Release);
+        }
+        if ttl.is_none() {
             self.cache.clear();
         }
         response::verify(
@@ -233,11 +264,9 @@ impl Remote {
         if body.len() as u64 != len {
             return Err(ReadError::InvalidResponse);
         }
-        if let Some(ttl) = response::fresh_for(&stream.headers) {
+        if let Some(ttl) = ttl {
             self.cache
                 .remember(reader, &ticket, bytes.start, &body, started + ttl);
-        } else {
-            self.cache.clear();
         }
         Ok(body)
     }

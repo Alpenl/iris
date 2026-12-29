@@ -253,7 +253,6 @@ fn shutdown_callback_retains_the_open_profile_on_its_writer() {
     );
 }
 
-#[cfg(feature = "devtools")]
 #[test]
 fn reopening_checks_identity_and_never_falls_back_to_a_new_database() {
     let dir = TempDir::new().unwrap();
@@ -263,7 +262,8 @@ fn reopening_checks_identity_and_never_falls_back_to_a_new_database() {
         block_on(ProfileWorker::start_with(
             Location::Reopen {
                 parent: dir.path().to_owned(),
-                id,
+                portable: false,
+                expected: Some(id),
                 inspect,
             },
             ProfileMode::Normal,

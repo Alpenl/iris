@@ -4,10 +4,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import legacy_snapshot
@@ -15,6 +15,14 @@ from run_evidence import parse_evidence_json
 
 REGISTRY = "https://raw.githubusercontent.com/iris-plugins/.github/main/registry.json"
 BASELINE = Path(__file__).resolve().parents[2] / "examples/registry.json"
+REGISTRY_LIMIT = 512 << 10
+SUMS_LIMIT = 64 << 10
+validate_plugin_id = runpy.run_path(str(legacy_snapshot.ROOT / "scripts/iris-plugin.py"))["validate_plugin_id"]
+# The local catalog rejects unknown fields. A new trust decision or an
+# incomplete discovery snapshot must not be silently treated as schema 2.
+REGISTRY_FIELDS = {"schema_version", "updated_at", "entries"}
+ENTRY_FIELDS = {"id", "name", "name_en", "summary", "summary_en", "kind", "github_spec", "author", "tags",
+                "homepage", "min_iris_version", "api_version", "permissions_hint", "dependencies"}
 
 
 def fetch(url, limit):
@@ -36,13 +44,59 @@ def same_json(left, right):
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
 
-def check_entry(entry, binary, host_version, directory, *, frozen=None):
+def source(entry):
     try:
         pid, repo = entry["id"], entry["github_spec"]
     except (KeyError, TypeError) as error:
         raise ValueError("Registry entry is missing required id/github_spec") from error
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", pid) or not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII):
-        raise ValueError("Invalid plugin ID or GitHub repository")
+    validate_plugin_id(pid)
+    # Same unpinned owner/repository syntax as iris-plugin-host's local catalog.
+    owner, _, name = repo.partition("/") if isinstance(repo, str) else ("", "", "")
+    if (not re.fullmatch(r"[A-Za-z0-9-]{1,39}", owner) or "--" in owner or owner.startswith("-")
+            or owner.endswith("-") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name)
+            or name in (".", "..") or name.lower().endswith(".git")):
+        raise ValueError(f"{pid}: invalid GitHub repository")
+    return pid, repo
+
+
+def release_asset(pid, sums):
+    """Match the local catalog's single version plus optional identical alias."""
+    if len(sums) > SUMS_LIMIT:
+        raise ValueError(f"{pid}: oversized SHA256SUMS")
+    selected = alias = None
+    for line in sums.decode().split("\n"):
+        line = line.removesuffix("\r")
+        if not line:
+            continue
+        match = re.fullmatch(r"(\S+)[ \t]+\*?([^\r\n]+)", line)
+        if not match:
+            raise ValueError(f"{pid}: malformed SHA256SUMS")
+        digest, name = match.groups()
+        if not name.endswith(".irisplugin"):
+            continue
+        stem = name.removesuffix(".irisplugin")
+        candidate, _, number = stem.rpartition("-v")
+        target = candidate == pid and "0" <= number[:1] <= "9"
+        if stem != pid and not target:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"{pid}: invalid SHA256SUMS digest")
+        if target:
+            if selected is not None:
+                raise ValueError(f"{pid}: multiple versions in SHA256SUMS")
+            version(number)
+            selected = digest, name, number
+        elif alias is not None:
+            raise ValueError(f"{pid}: repeated alias in SHA256SUMS")
+        else:
+            alias = digest
+    if selected is None or alias not in (None, selected[0]):
+        raise ValueError(f"{pid}: missing or ambiguous release in SHA256SUMS")
+    return selected
+
+
+def check_entry(entry, binary, host_version, directory, *, frozen=None):
+    pid, repo = source(entry)
     api_version = entry.get("api_version")
     if not isinstance(api_version, str):
         raise ValueError(f"{pid}: registry entry must declare api_version")
@@ -59,16 +113,14 @@ def check_entry(entry, binary, host_version, directory, *, frozen=None):
     if requires_newer_iris:
         raise ValueError(f"{pid} requires a newer Iris")
     base = f"https://github.com/{repo}/releases/latest/download"
-    sums = fetch(f"{base}/SHA256SUMS", 65536).decode().splitlines()
-    matches = [m.groups() for line in sums if (m := re.fullmatch(
-        rf"([0-9a-f]{{64}})\s+\*?({re.escape(pid)}-v([0-9.]+)\.irisplugin)", line))]
-    if len(matches) != 1:
-        raise ValueError(f"{pid}: expected one versioned archive")
-    digest, name, release = matches[0]
-    version(release)
-    if frozen is not None and frozen["tag"] == f"v{release}" and digest != frozen["sha256"]:
-        raise ValueError(f"{pid}: checksum differs from the frozen release for v{release}")
+    sums = fetch(f"{base}/SHA256SUMS", SUMS_LIMIT)
+    digest, name, release = release_asset(pid, sums)
+    original = frozen is not None and frozen["tag"] == f"v{release}"
+    if original and (digest != frozen["sha256"] or hashlib.sha256(sums).hexdigest() != frozen["sums_sha256"]):
+        raise ValueError(f"{pid}: checksum or SHA256SUMS differs from the frozen release for v{release}")
     data = fetch(f"{base}/{name}", 64 << 20)
+    if original and len(data) != frozen["size"]:
+        raise ValueError(f"{pid}: archive size differs from the frozen release for v{release}")
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{pid}: SHA256SUMS mismatch")
     archive = directory / name
@@ -78,8 +130,7 @@ def check_entry(entry, binary, host_version, directory, *, frozen=None):
     report = parse_evidence_json(result.stdout)
     if result.returncode or report["ok"] is not True or (report["plugin_id"], report["version"]) != (pid, release):
         raise ValueError(f"{pid}: host rejected release or identity mismatch: {report!r}")
-    with zipfile.ZipFile(archive) as package:
-        manifest = parse_evidence_json(package.read("plugin.json"))
+    manifest, _ = legacy_snapshot.archive_manifest(data)
     if manifest.get("api_version") != api_version:
         raise ValueError(f"{pid}: registry and archive API differ")
     if not same_json(manifest.get("dependencies", []), entry.get("dependencies", [])):
@@ -87,25 +138,55 @@ def check_entry(entry, binary, host_version, directory, *, frozen=None):
     print(f"{pid} {release} API {api_version} -> {report['api_version']} OK", flush=True)
 
 
-def verified_entries(candidate, live):
-    """Test the staged schema and every live package before changing Discover."""
-    if (not isinstance(candidate, dict) or type(candidate.get("schema_version")) is not int
-            or candidate["schema_version"] != 2):
-        raise ValueError("Invalid candidate registry schema")
-    entries = candidate.get("entries")
-    if not isinstance(entries, list) or not entries:
+def directory_entries(directory, *, schemas):
+    if (not isinstance(directory, dict) or directory.keys() - REGISTRY_FIELDS
+            or type(directory.get("schema_version")) is not int or directory["schema_version"] not in schemas):
+        raise ValueError("Invalid registry schema")
+    entries = directory.get("entries")
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 256:
         raise ValueError("Empty or invalid candidate registry")
     ids = set()
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        if not isinstance(entry, dict) or entry.keys() - ENTRY_FIELDS or not isinstance(entry.get("id"), str):
             raise ValueError("Invalid registry entry or missing id")
         key = entry["id"].lower()
         if key in ids:
             raise ValueError(f"Duplicate registry entry: {key}")
         ids.add(key)
-    if (not isinstance(live, dict) or type(live.get("schema_version")) is not int
-            or not 0 < live["schema_version"] <= candidate["schema_version"]
-            or not same_json(live.get("entries"), entries)):
+    return entries
+
+
+def committed_directory(raw, pins):
+    """Require continuity before consulting any mutable author release URL."""
+    if len(raw) > REGISTRY_LIMIT:
+        raise ValueError("Oversized candidate registry")
+    candidate = parse_evidence_json(raw)
+    staged = dict(source(entry) for entry in directory_entries(candidate, schemas=(2,)))
+    missing = pins["community"].keys() - staged.keys()
+    if not pins["community"] or missing:
+        raise ValueError(f"Missing frozen community packages: {sorted(missing)}")
+
+    # The unchanged copy works in shallow and source-only checkouts. If it
+    # changes, recover the original offline from the frozen commit, never HEAD.
+    prior = staged
+    if hashlib.sha256(raw).hexdigest() != pins["registry_sha256"]:
+        raw = legacy_snapshot.git(legacy_snapshot.ROOT, "cat-file", "blob",
+                                  f'{pins["player"]["commit"]}:examples/registry.json', optional=True)
+        if not raw or hashlib.sha256(raw).hexdigest() != pins["registry_sha256"]:
+            raise ValueError("Missing or altered frozen registry, cannot verify repository continuity")
+        prior = dict(source(entry) for entry in directory_entries(parse_evidence_json(raw), schemas=(2,)))
+    if prior.keys() != pins["community"].keys():
+        raise ValueError("Community pins differ from the frozen registry")
+    for pid, repo in prior.items():
+        if staged[pid].lower() != repo.lower():
+            raise ValueError(f"{pid}: source changed, requires independent handoff review")
+    return candidate
+
+
+def verified_entries(candidate, live):
+    """Test the staged schema and every live package before changing Discover."""
+    entries = directory_entries(candidate, schemas=(2,))
+    if not same_json(directory_entries(live, schemas=(1, 2)), entries):
         raise ValueError("Candidate entries must match the entire live community directory")
     return entries
 
@@ -117,12 +198,8 @@ def main():
     args = parser.parse_args()
     _, pins = legacy_snapshot.inputs()
     frozen = pins["community"]
-    entries = verified_entries(parse_evidence_json(BASELINE.read_bytes()),
-                               parse_evidence_json(fetch(REGISTRY, 512 << 10)))
-    # The candidate and public directory can change together. Neither can retire a commitment.
-    missing = frozen.keys() - {entry["id"] for entry in entries}
-    if not frozen or missing:
-        raise ValueError(f"Missing frozen community packages: {sorted(missing)}")
+    candidate = committed_directory(BASELINE.read_bytes(), pins)
+    entries = verified_entries(candidate, parse_evidence_json(fetch(REGISTRY, REGISTRY_LIMIT)))
     with tempfile.TemporaryDirectory() as tmp:
         for entry in entries:
             check_entry(entry, args.binary.resolve(), args.version, Path(tmp), frozen=frozen.get(entry["id"]))

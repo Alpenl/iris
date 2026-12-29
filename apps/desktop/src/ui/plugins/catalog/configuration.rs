@@ -30,7 +30,9 @@ impl PluginCenter {
 
     pub(in crate::ui::plugins) fn matches_profile(&self, scope: Option<(u64, u64)>) -> bool {
         self.mode == ProfileMode::Normal
-            && (self.is_example_center() || (scope.is_some() && self.installed.scope() == scope))
+            && (self.is_example_center()
+                || (scope.is_some_and(|(id, session)| id != 0 && session != 0)
+                    && self.installed.scope() == scope))
     }
 
     pub(in crate::ui::plugins) fn proposal(
@@ -62,17 +64,17 @@ impl PluginCenter {
         snapshot: &Snapshot,
         shown: &Plan,
         base: Colors,
-        profile: u64,
+        profile: Option<(u64, u64)>,
         consent: bool,
     ) -> Result<(Configuration, Option<Instant>), &'static str> {
         let fresh = self.proposal(snapshot, base)?;
-        if fresh != *shown || self.mode != ProfileMode::Normal {
+        if fresh != *shown || !self.matches_profile(profile) {
             return Err(CHANGED);
         }
         // Each window activation has its own host scope, even when the same
         // contribution is opened twice. Static configurations receive no media.
         let view = self.next_view.checked_add(1).ok_or(CHANGED)?;
-        let scope = Scope::normal(profile, view, view, 0);
+        let scope = Scope::normal(profile.map_or(0, |(id, _)| id), view, view, 0);
         let (session, binding, deadline) = fresh.accept(&self.index, scope, consent)?;
         self.edit(|_, sessions| sessions.push(session))
             .ok_or(CHANGED)?;

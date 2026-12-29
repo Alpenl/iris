@@ -45,7 +45,7 @@ pub struct Fixture {
     pub index: ManifestIndex,
     pub trust: LocalTrust,
     store: InstallStore,
-    temp: PathBuf,
+    pub(super) temp: PathBuf,
 }
 
 impl Fixture {
@@ -76,6 +76,10 @@ impl Fixture {
     }
 
     pub fn register(&mut self, id: &str) -> Registration {
+        self.register_with_wasm(id, b"\0asm\x01\0\0\0")
+    }
+
+    pub fn register_with_wasm(&mut self, id: &str, wasm: &[u8]) -> Registration {
         let key = Ed25519KeyPair::from_seed_unchecked(&[21; 32]).unwrap();
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         zip.start_file("plugin.json", SimpleFileOptions::default())
@@ -88,7 +92,7 @@ impl Fixture {
         zip.write_all(manifest.to_string().as_bytes()).unwrap();
         zip.start_file("plugin.wasm", SimpleFileOptions::default())
             .unwrap();
-        zip.write_all(b"\0asm\x01\0\0\0").unwrap();
+        zip.write_all(wasm).unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         let sha = digest(&SHA256, &bytes);
         let name = format!("{id}-v0.0.1.irisplugin");

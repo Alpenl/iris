@@ -78,6 +78,18 @@ impl Configuration {
     }
 }
 
+/// Identifies one activation for cleanup, including after its last permission
+/// was revoked. A later reload has a different identity even in the same view.
+/// This handle cannot authorize work.
+#[derive(Clone)]
+pub struct SessionId(Arc<()>);
+
+impl SessionId {
+    pub fn belongs_to(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.0, &session.generation)
+    }
+}
+
 pub struct Session {
     generation: Arc<()>,
     registration: Registration,
@@ -88,6 +100,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn identity(&self) -> SessionId {
+        SessionId(self.generation.clone())
+    }
+
     pub fn enabled(registration: Registration, scope: Scope) -> Self {
         Self {
             generation: Arc::new(()),
@@ -217,6 +233,13 @@ impl Session {
     pub fn bind(&self, index: &ManifestIndex, access: Access) -> Result<Binding, ErrorCode> {
         self.check(index, access)?;
         self.lookup(access).cloned()
+    }
+
+    /// Revalidate the precise decision rendered by a control, without
+    /// activating a worker. Dispatch still goes through begin and execute.
+    pub fn holds(&self, index: &ManifestIndex, access: Access, binding: &Binding) -> bool {
+        self.bind(index, access)
+            .is_ok_and(|active| active.same_grant(binding))
     }
 
     fn lookup(&self, access: Access) -> Result<&Binding, ErrorCode> {

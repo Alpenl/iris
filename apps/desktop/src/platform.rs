@@ -8,6 +8,7 @@ pub(crate) mod macos_sample;
 
 #[cfg(target_os = "macos")]
 mod macos_surface;
+pub(crate) mod media_keys;
 pub(crate) mod pdf;
 pub(crate) mod photo_actions;
 mod video;
@@ -95,7 +96,10 @@ pub fn application() -> Result<Application, &'static str> {
         }
         gpui_platform_linux::current_platform(false)
     };
-    Ok(Application::with_platform(platform))
+    let fonts = gpui::Platform::text_system(&*platform);
+    let app = Application::with_platform(platform);
+    photo_actions::capture::attach_fonts(&app.text_system(), &fonts);
+    Ok(app)
 }
 
 pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") {

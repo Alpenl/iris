@@ -163,8 +163,18 @@ class RebuildTests(unittest.TestCase):
                          "tests/probes/plugin_ui/panel.jsx", "tests/probes/media/timeline.mkv", "apps/desktop/app.manifest",
                          "tools/cli/src/main.rs", "crates/iris-data/src/lib.rs", "crates/iris-plugin-host/Cargo.toml",
                          "third_party/renderer/Cargo.toml", "scripts/release/build-delta.py",
+                         "crates/iris-plugin-host/src/wasm.rs", "crates/iris-plugin-host/src/wasm/guest.rs",
+                         "crates/iris-plugin-host/src/wasm/imports.rs", "crates/iris-plugin-host/src/wasm/memory.rs",
+                         "crates/iris-plugin-host/src/wasm/tests.rs", "crates/iris-plugin-host/tests/wasm.rs",
+                         "Resources/Plugins/index.json", "Resources/Plugins/iris.guides.irisplugin",
+                         "Resources/Plugins/iris.webdav.irisplugin", "Resources/Fonts/SpaceGrotesk-OFL.txt",
+                         "Resources/Fonts/IBMPlexMono-OFL.txt", "Resources/Fonts/IBMPlexMono-Regular.ttf",
+                         "scripts/release/community_plugins.py", "scripts/release/plugin_rollback.py",
+                         "scripts/release/sign-latest-manifest.py", "Resources/PluginRollback.json",
+                         "apps/desktop/native/thumbnails/decode.hpp", "Resources/dmg/template.dmg",
                          "Resources/NextInstall/windows.iss.in"):
                 path = self.tree / name
+                self.assertTrue(path.is_file(), name)
                 data = path.read_bytes()
                 path.unlink()
                 package.source_archive(self.tree, self.iris, 0)
@@ -173,6 +183,8 @@ class RebuildTests(unittest.TestCase):
                 self.assertFalse(self.out.exists())
                 path.write_bytes(data)
             for name in (".cargo/config.toml", "docs/PLUGINS.md", "tests/fixtures/sdk/0.0.9/en.md",
+                         "scripts/unrelated.py", "examples/plugins/reading-layout/assets/local.json",
+                         "apps/desktop/target/build.o", "tools/cli/node_modules/local.js",
                          "tests/probes/feed/private.rs", "out/local.mkv"):
                 path = self.tree / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -352,24 +364,89 @@ class RebuildTests(unittest.TestCase):
 
 
 class VerifyPayload(unittest.TestCase):
+    def test_rewritten_vendor_maps_cannot_drop_wasm_build_inputs_or_license_texts(self):
+        licenses = {"LICENSE-MIT", "LICENSE-APACHE", "LICENSE-Apache-2.0_WITH_LLVM-exception"}
+        isle = {"src/prelude.isle", "src/prelude_lower.isle", "src/prelude_opt.isle",
+                "src/isa/aarch64/inst_neon.isle", "src/isa/aarch64/lower_dynamic_neon.isle",
+                *(f"src/opts/{opt}.isle" for opt in ("arithmetic", "bitops", "cprop", "extends", "icmp", "remat",
+                                                    "selects", "shifts", "skeleton", "spaceship", "spectre", "vector")),
+                *(f"src/isa/{arch}/{name}.isle" for arch in ("x64", "aarch64", "pulley_shared")
+                  for name in ("inst", "lower"))}
+        generators = {
+            "pass": "bound_var construct_and_extract conversions conversions_extern let nodebug prio_trie_bug "
+                    "recursion struct test2 test3 test4 tutorial veri_spec",
+            "fail": "bad_converters bound_var_type_mismatch converter_extractor_constructor error1 extra_parens "
+                    "impure_expression impure_rhs multi_internal_etor multi_prio recursion_cycle recursion_direct",
+            "link": "borrows convert_partial_borrows iflets multi_constructor multi_extractor test",
+            "run": "iconst let_shadowing struct_test tuple_variants",
+        }
+        cases = [("wasmtime", "51.0.2", {"src/runtime/vm/helpers.c", "LICENSE"}),
+                 ("wasmtime-internal-fiber", "51.0.2", {"src/windows.c", "LICENSE"}),
+                 ("wasmtime-internal-jit-debug", "51.0.2", {"gdbjit.c"}),
+                 ("cranelift-codegen", "0.138.2", isle | {"LICENSE"}),
+                 ("cranelift-isle", "0.138.2", {f"isle_examples/{d}/{stem}.isle" for d, stems in generators.items()
+                                                 for stem in stems.split()}),
+                 *((p, "51.0.2", {"LICENSE"}) for p in (
+                     "wasmtime-environ", "wasmtime-internal-cranelift", "wasmtime-internal-unwinder")),
+                 *((f"cranelift-{p}", "0.138.2", {"LICENSE"}) for p in (
+                     "bforest", "codegen-meta", "codegen-shared", "control", "entity", "frontend", "native")),
+                 ("wat", "1.263.0", licenses), ("wast", "263.0.0", licenses),
+                 *((p, "0.263.0", licenses) for p in ("wasm-encoder", "wasmparser", "wasmprinter"))]
+        for name, version, needed in cases:
+            prefix = f"{name}-{version}/"
+            ident = f'name="{name}"\nversion="{version}"\n'
+            lock = (f'[[package]]\n{ident}source="{rebuild.REGISTRY}"\nchecksum="{"a" * 64}"\n').encode()
+            build = {"build.rs"} if name in (
+                "wasmtime", "wasmtime-internal-cranelift", "wasmtime-internal-unwinder", "wasmtime-internal-fiber",
+                "wasmtime-internal-jit-debug", "cranelift-codegen", "cranelift-isle") else set()
+            manifest = ("[package]\n" + ident + ('build="build.rs"\n' if build else "")
+                        + '[lib]\npath="src/lib.rs"\n').encode()
+            files = needed | build | {"src/lib.rs"}
+            for missing in [None, *sorted(files)]:
+                bodies = {f: b"fixture" for f in files if f != missing}
+                bodies["Cargo.toml"] = manifest
+                digests = {f: hashlib.sha256(raw).hexdigest() for f, raw in bodies.items()}
+                bodies[".cargo-checksum.json"] = json.dumps(dict(files=digests, package="a" * 64)).encode()
+                def entries(*args):
+                    return [(prefix + f, io.BytesIO(raw)) for f, raw in bodies.items()]
+
+                with self.subTest(crate=name, missing=missing), patch.object(rebuild, "archive_files", side_effect=entries):
+                    if missing:
+                        with self.assertRaisesRegex(RuntimeError, "Missing vendored"):
+                            rebuild.verify_vendor_archive(self.root / "fixture", lock)
+                    else:
+                        # Every file and the rewritten checksum map agree, but these are fixture bytes.
+                        notices = needed & (licenses | {"LICENSE"})
+                        for changed in notices:
+                            approved = {n: digests[n] for n in notices - {changed}}
+                            with (self.subTest(changed=changed), patch.dict(rebuild.WASM_NOTICE_DIGESTS, approved),
+                                  self.assertRaisesRegex(RuntimeError, f"license digest.*{changed}")):
+                                rebuild.verify_vendor_archive(self.root / "fixture", lock)
+                        with patch.dict(rebuild.WASM_NOTICE_DIGESTS, {n: digests[n] for n in notices}):
+                            rebuild.verify_vendor_archive(self.root / "fixture", lock)
+
     def test_packaged_tools_start_without_checkout_imports_or_cargo(self):
         import package
 
         paths = {path.relative_to(package.ROOT).as_posix(): path for path in package._application_input_paths()}
+        env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}}
+        env["PATH"] = ""
         for name in payload.required_inputs({"workspace": {"members": []}}):
             if name.startswith("Resources/") or (name.startswith("scripts/") and name.endswith((".py", ".iss", ".json"))):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(paths[name].read_bytes())
         for entry in ("release/rebuild.py", "release/verify_payload.py", "release/package.py",
+                      "release/community_plugins.py", "release/plugin_rollback.py", "release/sign-latest-manifest.py",
+                      "release/verify_upgrade.py",
                       "check-windows-installer.py", "release/next_install.py"):
             with self.subTest(entry):
                 subprocess.run([sys.executable, "-E", "-S", "-B", f"scripts/{entry}", "--help"],
-                               cwd=self.root, check=True, env={**os.environ, "PATH": ""},
+                               cwd=self.root, check=True, env=env,
                                stdout=subprocess.DEVNULL)
         # Run the packaged assembly tests from the isolated subset, including templates and tree hashes.
         staged = subprocess.run([sys.executable, "-E", "-S", "-B", "scripts/test_next_install.py"],
-                                cwd=self.root, env={**os.environ, "PATH": ""}, capture_output=True)
+                                cwd=self.root, env=env, capture_output=True)
         self.assertEqual(staged.returncode, 0, staged.stderr.decode(errors="replace")[-1600:])
 
     def test_local_patch_notice_is_bound_to_its_manifest_and_contents(self):
@@ -424,6 +501,16 @@ class VerifyPayload(unittest.TestCase):
             "0.0.9/bindings.rs", "0.0.9/bindings.d.ts",
         })
 
+    def test_desktop_rebuild_requires_locked_patch_inputs_and_attribution(self):
+        import package
+
+        manifest = tomllib.loads((package.ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        required = payload.required_inputs(manifest)
+        self.assertLessEqual({f"third_party/gpui_renderer_d3d11/{relative}" for relative in (
+            "Cargo.toml", "build.rs", "src/gpui_renderer_d3d11.rs", "src/directx_renderer.rs", "src/shaders.hlsl",
+            "IRIS_PATCH.md", "LICENSE-APACHE", "NOTICE")}, required)
+        self.assertFalse(required - {p.relative_to(package.ROOT).as_posix() for p in package._application_input_paths()})
+
     def test_git_source_inventory_does_not_trust_packager(self):
         import package
 
@@ -462,6 +549,8 @@ class VerifyPayload(unittest.TestCase):
             "LICENSE-APACHE", "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
             "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
             "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
+            "scripts/release/community_plugins.py", "scripts/release/plugin_rollback.py",
+            "scripts/release/sign-latest-manifest.py", "scripts/release/verify_upgrade.py", "Resources/PluginRollback.json",
             "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
             *("scripts/release/" + f for f in (
                 "REBUILD.md", "rebuild.py", "verify_payload.py", "package.py", "package_manifest.py",
@@ -649,12 +738,19 @@ class VerifyPayload(unittest.TestCase):
         source.mkdir()
         (source / "Cargo.toml").write_bytes(b"iris")
         (source / "Cargo.lock").write_bytes(lock)
+        (source / "Resources/Fonts").mkdir(parents=True)
+        license_files = {"LICENSE-MIT": b"MIT terms", "LICENSE-APACHE": b"Apache terms",
+                         "font-licenses/IBMPlexMono-OFL.txt": b"IBM Plex OFL",
+                         "font-licenses/SpaceGrotesk-OFL.txt": b"Space Grotesk OFL"}
+        for name, body in license_files.items():
+            (source / name.replace("font-licenses/", "Resources/Fonts/")).write_bytes(body)
         package.source_archive(source, app, 0)
         expected = package.tree_hashes(source)
         record = dict(name="libsqlite3-sys", version="0.40.0", license="MIT", license_file=None,
                       notice_basis="upstream-files", notices=["LICENSE"])
 
-        def write_zip(*, config=rebuild.VENDOR_CONFIG, rows=(record,), body=b"fixture MIT notice"):
+        def write_zip(*, config=rebuild.VENDOR_CONFIG, rows=(record,), body=b"fixture MIT notice",
+                      texts=license_files):
             refs = "".join(f"{payload.sha256(p)}  {p.name}\n" for p in (media, rust, app))
             with zipfile.ZipFile(self.root / (stem + ".zip"), "w") as z:
                 z.writestr(prefix + "sources.lock.json", b"lock")
@@ -662,6 +758,8 @@ class VerifyPayload(unittest.TestCase):
                 z.writestr(prefix + "cargo-vendor-config.toml", config)
                 z.writestr(prefix + "rust-license-manifest.json", json.dumps(rows))
                 z.writestr(prefix + "rust-licenses/libsqlite3-sys-0.40.0/LICENSE", body)
+                for name, text in texts.items():
+                    z.writestr(prefix + name, text)
 
         write_zip()
         payload.verify_sources(self.root, stem, expected, b"lock")
@@ -669,6 +767,19 @@ class VerifyPayload(unittest.TestCase):
             payload.verify_sources(self.root, stem, expected, b"new")
         with self.assertRaisesRegex(ValueError, "changed=.*Cargo.toml"):
             payload.verify_sources(self.root, stem, {**expected, "Cargo.toml": "wrong"}, b"lock")
+        for name in license_files:
+            for replacement in (None, b"changed terms"):
+                changed = dict(license_files)
+                if replacement is None:
+                    del changed[name]
+                else:
+                    changed[name] = replacement
+                write_zip(texts=changed)
+                with self.subTest(name=name, replacement=replacement), self.assertRaisesRegex(ValueError, "license"):
+                    payload.verify_sources(self.root, stem, expected, b"lock")
+        write_zip(texts={**license_files, "font-licenses/untracked.txt": b"untracked"})
+        with self.assertRaisesRegex(ValueError, "license"):
+            payload.verify_sources(self.root, stem, expected, b"lock")
         for changes in (dict(config=rebuild.VENDOR_CONFIG.replace("rust-vendor", "../old")),
                         dict(rows=[dict(record, name="libsqlite3", version="sys-0.40.0")]),
                         dict(rows=[dict(record, unexpected=True)]),

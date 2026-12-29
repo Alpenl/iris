@@ -106,7 +106,7 @@ impl Payload {
 
     pub(in crate::platform::photo_actions) fn publish(
         self,
-        photo: &Photo,
+        photo: Option<&Photo>,
         token: &CancelToken,
         expected: u64,
         window: &gpui::Window,
@@ -118,7 +118,7 @@ impl Payload {
         let RawWindowHandle::Win32(owner) = handle.as_raw() else {
             return false;
         };
-        if photo.verify(token).is_err() {
+        if token.is_cancelled() || photo.is_some_and(|p| p.verify(token).is_err()) {
             return false;
         }
         // SAFETY: owner is a live window on this thread. The exclusive

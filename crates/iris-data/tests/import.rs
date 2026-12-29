@@ -226,6 +226,10 @@ fn malformed_or_ambiguous_sources_never_fall_back_to_next_defaults() {
     for bad in [
         "no-equals\n",
         "seek_step=NaN\n",
+        "seek_step=3\r\r\n",
+        "seek_step=3\u{000b}\n",
+        "seek_step=3\u{2028}\n",
+        "seek_step=3\n# x\rprivacy_mode=bad\n",
         "seek_step=1.234\n",
         "seek_step=61\n",
         "seek_step=8\nseek_step=8\n",
@@ -358,4 +362,21 @@ fn a_deliberate_second_copy_needs_an_independent_destination() {
     assert_eq!(Config::open(&second).unwrap().preferences().seek_step, 12.);
     assert_eq!(first_copy, contents(first.root().unwrap()));
     assert_eq!(updated, contents(&source));
+}
+
+#[test]
+fn a_damaged_destination_expires_consent_even_when_the_file_is_removed_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, profile) = setup(temp.path());
+    let before = contents(&source);
+    let path = profile.root().unwrap().join("settings.toml");
+    let mut plan = preview(&source, &profile).unwrap();
+    fs::write(&path, b"seek_step = [").unwrap();
+    assert_eq!(plan.confirm(&profile), Err(ImportError::TargetChanged));
+    assert_eq!(plan.status(), Status::Expired);
+    assert_eq!(fs::read(&path).unwrap(), b"seek_step = [");
+    fs::rename(&path, temp.path().join("recover.toml")).unwrap();
+    assert_eq!(plan.confirm(&profile), Err(ImportError::Expired));
+    assert!(!path.exists());
+    assert_eq!(contents(&source), before);
 }

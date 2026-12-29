@@ -66,6 +66,11 @@ impl VideoSurface {
         self.current.as_ref().map(|_| &self.view)
     }
 
+    /// Keep the completed surface immutable until a read-only capture has copied its rows.
+    pub(super) fn lease(&self) -> Option<SurfaceFrame> {
+        self.current.clone()
+    }
+
     pub(crate) fn place(&self, stage: Div, layout: VideoLayout) -> Div {
         let picture = self.picture.clone();
         stage.on_children_prepainted(move |children, _, _| {

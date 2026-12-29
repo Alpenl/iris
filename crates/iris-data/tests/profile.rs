@@ -2,6 +2,54 @@ use iris_data::{Profile, ProfileMode};
 use std::{fs, io::ErrorKind};
 
 #[test]
+fn strict_creation_and_reopen_do_not_replace_missing_data_or_recreate_locks() {
+    for portable in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let parent = scratch.path();
+        let create = || Profile::create(parent, ProfileMode::Normal, portable);
+        let reopen = || Profile::reopen(parent, ProfileMode::Normal, portable);
+        for mode in [ProfileMode::Private, ProfileMode::Safe] {
+            assert!(Profile::create(parent, mode, portable).is_err());
+            assert!(Profile::reopen(parent, mode, portable).is_err());
+        }
+        assert!(reopen().is_err());
+        assert_eq!(parent.read_dir().unwrap().count(), 0);
+        let first = create().unwrap();
+        let root = first.root().unwrap().to_owned();
+        assert_eq!(
+            root.file_name().unwrap(),
+            if portable {
+                "iris-next-portable"
+            } else {
+                "iris-next"
+            }
+        );
+        let (id, first_session) = (first.id(), first.session_id());
+        assert_eq!(reopen().err().unwrap().kind(), ErrorKind::WouldBlock);
+        drop(first);
+        assert_eq!(create().err().unwrap().kind(), ErrorKind::AlreadyExists);
+        let second = reopen().unwrap();
+        assert_eq!(second.id(), id);
+        assert_ne!(second.session_id(), first_session);
+        assert!(reopen().is_err());
+        drop(second);
+        for name in ["profile.lock", "profile.id"] {
+            let file = root.join(name);
+            let original = parent.join("saved");
+            fs::rename(&file, &original).unwrap();
+            assert!(create().is_err());
+            assert!(reopen().is_err());
+            assert!(!file.exists());
+            fs::rename(original, file).unwrap();
+            assert_eq!(reopen().unwrap().id(), id);
+        }
+        fs::rename(&root, parent.join("moved")).unwrap();
+        assert!(reopen().is_err());
+        assert!(!root.exists());
+    }
+}
+
+#[test]
 fn restricted_modes_do_not_even_touch_a_parent_or_legacy_profile() {
     let scratch = tempfile::tempdir().unwrap();
     let absent = scratch.path().join("missing");

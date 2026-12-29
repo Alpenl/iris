@@ -20,6 +20,51 @@ from package_manifest import RUST_TARGETS
 from run_evidence import parse_evidence_json
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+# Exact upstream bytes in the Cargo.lock-pinned .crate archives below. All
+# thirteen Wasmtime license files match the LLVM-exception file in wasm-tools.
+WASMTIME_LICENSE_SHA256 = "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
+WASM_NOTICE_DIGESTS = {
+    "LICENSE": WASMTIME_LICENSE_SHA256,
+    "LICENSE-Apache-2.0_WITH_LLVM-exception": WASMTIME_LICENSE_SHA256,
+    "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+    "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+}
+# The pinned runtime and code generator read these outside Cargo's Rust target
+# declarations. Retain all three upstream notices of the wasm-tools release.
+WASM_VENDOR_INPUTS = {
+    "wasmtime-51.0.2": {"src/runtime/vm/helpers.c", "LICENSE"},
+    "wasmtime-internal-fiber-51.0.2": {"src/windows.c", "LICENSE"},
+    "wasmtime-internal-jit-debug-51.0.2": {"gdbjit.c"},
+    **dict.fromkeys((f"wasmtime-{name}-51.0.2" for name in (
+        "environ", "internal-cranelift", "internal-unwinder")), frozenset({"LICENSE"})),
+    **dict.fromkeys((f"cranelift-{name}-0.138.2" for name in (
+        "bforest", "codegen-meta", "codegen-shared", "control", "entity", "frontend", "native")),
+        frozenset({"LICENSE"})),
+    # build.rs reads all four directories even when building only the library.
+    "cranelift-isle-0.138.2": {
+        f"isle_examples/{group}/{example}.isle"
+        for group, examples in {
+            "pass": ("bound_var", "construct_and_extract", "conversions", "conversions_extern", "let", "nodebug",
+                     "prio_trie_bug", "recursion", "struct", "test2", "test3", "test4", "tutorial", "veri_spec"),
+            "fail": ("bad_converters", "bound_var_type_mismatch", "converter_extractor_constructor", "error1",
+                     "extra_parens", "impure_expression", "impure_rhs", "multi_internal_etor", "multi_prio",
+                     "recursion_cycle", "recursion_direct"),
+            "link": ("borrows", "convert_partial_borrows", "iflets", "multi_constructor", "multi_extractor", "test"),
+            "run": ("iconst", "let_shadowing", "struct_test", "tuple_variants"),
+        }.items() for example in examples
+    },
+    "cranelift-codegen-0.138.2": {
+        "LICENSE", "src/prelude.isle", "src/prelude_lower.isle", "src/prelude_opt.isle",
+        "src/isa/aarch64/inst_neon.isle", "src/isa/aarch64/lower_dynamic_neon.isle",
+        *(f"src/opts/{name}.isle" for name in ("arithmetic", "bitops", "cprop", "extends", "icmp", "remat",
+                                             "selects", "shifts", "skeleton", "spaceship", "spectre", "vector")),
+        *(f"src/isa/{arch}/{name}.isle" for arch in ("x64", "aarch64", "pulley_shared")
+          for name in ("inst", "lower")),
+    },
+    **dict.fromkeys(("wat-1.263.0", "wast-263.0.0", "wasm-encoder-0.263.0", "wasmparser-0.263.0",
+                     "wasmprinter-0.263.0"),
+                    frozenset({"LICENSE-APACHE", "LICENSE-Apache-2.0_WITH_LLVM-exception", "LICENSE-MIT"})),
+}
 VENDOR_CONFIG = """[source.crates-io]
 replace-with = "vendored-sources"
 
@@ -91,6 +136,7 @@ def verify_vendor_archive(path: Path | BinaryIO, lock: bytes, *, destination: Pa
     """Bind complete versioned vendor directories to the independently verified application lock."""
     locked = locked_crates(lock)
     actual, expected, packages, manifests = {}, {}, {}, {}
+    declared = {}
     for name, stream in archive_files(path, destination):
         base, _, relative = name.partition("/")
         if base not in locked or not relative:
@@ -106,9 +152,12 @@ def verify_vendor_archive(path: Path | BinaryIO, lock: bytes, *, destination: Pa
             expected.update({base + "/" + member: digest for member, digest in files.items()})
         elif relative == "Cargo.toml":
             contents = stream.read()
-            manifest = tomllib.loads(contents.decode("utf-8")).get("package", {})
+            cargo = tomllib.loads(contents.decode("utf-8"))
+            manifest = cargo.get("package", {})
             if any(manifest.get(k) != locked[base][k] for k in ("name", "version")):
                 raise RuntimeError(f"Vendored Cargo.toml differs from Cargo.lock: {base}")
+            declared[base] = {name for name in (manifest.get("build"), cargo.get("lib", {}).get("path"))
+                              if isinstance(name, str)}
             manifests[base] = dict(manifest, source=REGISTRY)
             actual[name] = hashlib.sha256(contents).hexdigest()
         else:
@@ -120,6 +169,12 @@ def verify_vendor_archive(path: Path | BinaryIO, lock: bytes, *, destination: Pa
     # The selected rusqlite bundled feature needs the amalgamation and generated
     # bindings even if a truncated vendor tree arrives with a rewritten files map.
     for base, files in packages.items():
+        wasm_inputs = WASM_VENDOR_INPUTS.get(base, set())
+        if missing := (declared[base] | wasm_inputs) - files.keys():
+            raise RuntimeError(f"Missing vendored inputs for {base}: {sorted(missing)}")
+        for name in wasm_inputs & WASM_NOTICE_DIGESTS.keys():
+            if files[name] != WASM_NOTICE_DIGESTS[name]:
+                raise RuntimeError(f"Unexpected upstream Wasm license digest: {base}/{name}")
         if locked[base]["name"] in ("libsqlite3-sys", "sqlite-wasm-rs"):
             needed = {"build.rs", "src/lib.rs", "sqlite3/sqlite3.c", "sqlite3/sqlite3.h"}
             if locked[base]["name"] == "libsqlite3-sys":
@@ -164,14 +219,17 @@ def verify_notices(raw, lock, vendor, application, notices):
         if row["license_file"]:
             names.add(Path(row["license_file"]).as_posix())
         basis = "upstream-files"
-        if not names and base in vendor:
+        wasm_member = package.requires_wasmtime_license(manifest)
+        if base in vendor and (not names or wasm_member):
             shared = package._shared_workspace_license(manifest, (m for m, _ in vendor.values()))
             if shared:
                 sibling, digest = shared
-                if sibling not in vendor or vendor[sibling][1].get("LICENSE") != digest:
+                if "LICENSE" in names or sibling not in vendor or vendor[sibling][1].get("LICENSE") != digest:
                     raise ValueError(f"Missing shared upstream license for {base}")
                 names.add("LICENSE")
-                files = {"LICENSE": digest}
+                files = {**files, "LICENSE": digest}
+                if wasm_member:
+                    names.add("Cargo.toml")
             elif row["name"] in package.METADATA_LICENSE_CRATES and row["license"]:
                 names.add("Cargo.toml")
                 basis = "published-SPDX-declaration"
@@ -185,7 +243,7 @@ def verify_notices(raw, lock, vendor, application, notices):
 
 def restore_sources(app, app_digest, rust, rust_digest, output):
     """Only publish a restored tree once both archives pass. No Git or Cargo required."""
-    from verify_payload import required_inputs
+    from verify_payload import SOURCE_DIRECTORIES, required_inputs
 
     if output.is_symlink() or output.exists():
         raise ValueError("Use a fresh output directory")
@@ -195,10 +253,14 @@ def restore_sources(app, app_digest, rust, rust_digest, output):
             names = {name for name, _ in archive_files(iris_stream, source)}
             manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
             required = required_inputs(manifest)
+            roots = SOURCE_DIRECTORIES | set(manifest["workspace"]["members"])
+            prefixes = tuple(root + "/" for root in roots)
+            excluded = {".cargo", ".git", "rust-vendor", "target", "__pycache__", "node_modules", "iconconcepts"}
             for name in names:
                 base = name.split("/")[0].casefold()
-                if (base in (".cargo", ".git", "rust-vendor", "target", "out", "docs")
-                        or (base == "tests" and name not in required)):
+                if (base in ("out", "docs") or excluded.intersection(name.casefold().split("/"))
+                        or name.endswith((".pyc", "/.DS_Store"))
+                        or (name not in required and (base == "tests" or not name.startswith(prefixes)))):
                     raise ValueError(f"Unexpected build state or non-release file in Iris source: {name}")
             if missing := required - names:
                 raise ValueError(f"Missing required rebuild inputs: {sorted(missing)}")

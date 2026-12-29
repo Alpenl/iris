@@ -262,7 +262,7 @@ fn authorize(a: &mut Account, target: External, now: Instant) -> Lease {
     let req = a.begin(Action::Authorize(target), now, later(now)).unwrap();
     let reply = Reply {
         credential: id(31),
-        device: local().device,
+        device: req.local().device,
         expires_at: later(now),
         grant: Granted::External(target),
     };
@@ -455,6 +455,80 @@ fn revoking_one_source_does_not_release_credentials_to_a_different_recipient() {
     assert!(!a.current(&one, now));
     assert!(a.current(&two, now));
     assert!(a.device_revoked(&two, now).is_none());
+}
+
+#[test]
+fn recipients_and_profile_openings_stay_distinct_even_with_identical_handle_numbers() {
+    let now = Instant::now();
+    let mut account = profile();
+    let repo = |installation, account, repository| External::PrivateRepository {
+        installation: id(installation),
+        account: id(account),
+        repository: id(repository),
+    };
+    let media = |installation, service, account, endpoint| External::Source {
+        installation: id(installation),
+        service: id(service),
+        account: id(account),
+        endpoint: id(endpoint),
+    };
+    let recipients = [
+        repository(),
+        repo(8, 10, 11),
+        repo(9, 12, 11),
+        repo(9, 10, 13),
+        source(9),
+        media(8, 5, 10, 11),
+        media(9, 6, 10, 11),
+        media(9, 5, 12, 11),
+        media(9, 5, 10, 13),
+    ];
+    // Both helpers deliberately issue the same synthetic credential ID.
+    let iris = login(&mut account, 10, now);
+    let leases = recipients.map(|key| authorize(&mut account, key, now));
+    for (key, lease) in recipients.into_iter().zip(&leases) {
+        let target = Authority::External(key);
+        assert!(account.resolve(&iris, target, now).is_none());
+        assert!(
+            account
+                .resolve(lease, Authority::Iris(space(10)), now)
+                .is_none()
+        );
+        for other in recipients {
+            assert_eq!(
+                account
+                    .resolve(lease, Authority::External(other), now)
+                    .is_some(),
+                key == other
+            );
+        }
+    }
+    for different in [
+        Local {
+            channel: id(20),
+            ..local()
+        },
+        Local {
+            profile: id(21),
+            ..local()
+        },
+        Local {
+            device: id(22),
+            ..local()
+        },
+        local(),
+    ] {
+        let mut reopened = Account::for_profile(ProfileMode::Normal, different, id(8), Some(id(5)));
+        let target = Authority::External(repository());
+        let fresh = authorize(&mut reopened, repository(), now);
+        assert!(reopened.resolve(&leases[0], target, now).is_none());
+        assert!(account.resolve(&fresh, target, now).is_none());
+        assert!(reopened.resolve(&fresh, target, now).unwrap().local == different);
+    }
+    assert!(account.revoke(repository()).is_some());
+    assert!(!account.current(&leases[0], now));
+    assert!(leases[1..].iter().all(|lease| account.current(lease, now)));
+    assert!(account.current(&iris, now));
 }
 
 #[test]

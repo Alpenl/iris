@@ -29,8 +29,8 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, DbError>;
 const JSON_LIMIT: usize = 2 << 20; // 256 KiB Markdown, including worst-case JSON escaping.
-const IMAGE_LIMIT: usize = 4 << 20;
-const FRAME_BUDGET: usize = 128 << 20;
+pub(crate) const IMAGE_LIMIT: usize = 4 << 20;
+pub(crate) const FRAME_BUDGET: usize = 128 << 20;
 
 fn decode<T: DeserializeOwned + Serialize>(row: &Record) -> Result<T> {
     bounded_json::decode_exact(&row.value, JSON_LIMIT).map_err(|_| DbError::Corrupt)
@@ -305,7 +305,7 @@ impl NoteId {
     }
 }
 
-fn sha(bytes: &[u8]) -> String {
+pub(crate) fn sha(bytes: &[u8]) -> String {
     hex_encode(digest::digest(&digest::SHA256, bytes).as_ref())
 }
 
@@ -344,8 +344,8 @@ impl Card {
         })
     }
 
-    fn validate(&self, db: &Database<'_>) -> Result<()> {
-        if self.profile != db.profile_id()
+    fn validate(&self, profile: u64) -> Result<()> {
+        if self.profile != profile
             || self
                 .media
                 .is_some_and(|(content, revision)| content == 0 || revision == 0)
@@ -389,8 +389,12 @@ struct Document {
 
 impl Document {
     fn read(db: &Database<'_>, key: &str, record: &Record) -> Result<Self> {
+        Self::checked(db.profile_id(), key, record)
+    }
+
+    fn checked(profile: u64, key: &str, record: &Record) -> Result<Self> {
         let doc: Self = decode(record)?;
-        doc.card.validate(db)?;
+        doc.card.validate(profile)?;
         if key != doc.card.id.key() || !valid_digest(&doc.digest) {
             return Err(DbError::Corrupt);
         }
@@ -402,7 +406,18 @@ impl Document {
     }
 
     fn contents(&self, db: &Database<'_>) -> Result<String> {
+        // A preview of a damaged index must not recreate a missing directory.
+        let root = db.profile().root()?.join("works");
+        if !root
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !fs_util::is_symlink_or_reparse(&meta))
+        {
+            return Err(DbError::Corrupt);
+        }
         let path = works(db)?.join(self.file_name());
+        crate::profile::single_file(&path)
+            .map_err(|_| DbError::Corrupt)?
+            .ok_or(DbError::Corrupt)?;
         let text = fs_util::read_regular_utf8_bounded(&path, NOTE_BYTES)
             .map_err(|_| DbError::Corrupt)?
             .ok_or(DbError::Corrupt)?;
@@ -427,6 +442,10 @@ enum Checkpoint {
 
 impl Checkpoint {
     fn read(db: &Database<'_>, key: &str, row: &Record) -> Result<Self> {
+        Self::checked(db.profile_id(), key, row)
+    }
+
+    fn checked(profile: u64, key: &str, row: &Record) -> Result<Self> {
         let value: Self = decode(row)?;
         if let Self::Open {
             id,
@@ -435,13 +454,55 @@ impl Checkpoint {
             text,
         } = &value
         {
-            card.validate(db)?;
+            card.validate(profile)?;
             if id.key() != key || *base == Some(0) || text.len() > NOTE_BYTES {
                 return Err(DbError::Corrupt);
             }
         }
         Ok(value)
     }
+}
+
+// Resolve attachment ownership here, including shared frames of conflict
+// copies. The backup reader never interprets a second copy of the row format.
+pub(crate) struct WorkFiles {
+    pub note: NoteId,
+    pub markdown: Option<String>,
+    pub frames: Vec<String>,
+}
+
+pub(crate) fn work_files(
+    profile: u64,
+    collection: Collection,
+    key: &str,
+    record: &Record,
+    read_text: impl FnOnce(&str) -> Result<String>,
+) -> Result<Option<WorkFiles>> {
+    let (card, markdown, text) = match collection {
+        Collection::Notes => {
+            let doc = Document::checked(profile, key, record)?;
+            let name = doc.file_name();
+            let text = read_text(&name)?;
+            if text.len() > NOTE_BYTES || sha(text.as_bytes()) != doc.digest {
+                return Err(DbError::Corrupt);
+            }
+            (doc.card, Some(name), text)
+        }
+        Collection::NoteDrafts => match Checkpoint::checked(profile, key, record)? {
+            Checkpoint::Saved(_) => return Ok(None),
+            Checkpoint::Open { card, text, .. } => (card, None, text),
+        },
+        _ => return Err(DbError::Invalid),
+    };
+    let frames = References::read(&text)
+        .frames()
+        .map(|digest| card.frame_name(digest))
+        .collect();
+    Ok(Some(WorkFiles {
+        note: card.id,
+        markdown,
+        frames,
+    }))
 }
 
 /// Read-only snapshot. Editing opens a separate window-local draft.
@@ -548,6 +609,87 @@ impl Draft {
     }
     pub fn id(&self) -> NoteId {
         self.card.id
+    }
+
+    // The frozen client has exactly one document per stem. Reuse that
+    // identity within this destination even after a process interruption.
+    // Ordinary drafts and explicit conflict copies still get random IDs.
+    pub(crate) fn legacy_document(
+        db: &Database<'_>,
+        stem: &str,
+        markdown: String,
+        source: Option<(MediaKey, &str)>,
+    ) -> Result<Self> {
+        let mut draft = Self::import(db, stem, markdown, source)?;
+        let mut hash = digest::Context::new(&digest::SHA256);
+        hash.update(b"iris legacy note");
+        hash.update(&db.profile_id().to_be_bytes());
+        hash.update(stem.as_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.finish().as_ref()[..16]);
+        draft.card.id = NoteId(id);
+        draft.card.assets = draft.card.id;
+        Ok(draft)
+    }
+
+    pub(crate) fn existing_import(&self, db: &Database<'_>) -> Result<bool> {
+        check_session(db, self.session)?;
+        let key = self.card.id.key();
+        let Some(row) = db.get(Collection::Notes, &key)? else {
+            return Ok(false);
+        };
+        let doc = Document::read(db, &key, &row)?;
+        if doc.card != self.card || doc.contents(db)? != self.markdown {
+            return Err(DbError::Conflict);
+        }
+        Ok(true)
+    }
+
+    // The read-only original is already a recovery point. Creating an editor
+    // checkpoint here would leave a duplicate open draft after an interruption.
+    pub(crate) fn publish_import<'a>(
+        &self,
+        db: &mut Database<'_>,
+        frames: impl Iterator<Item = &'a str>,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        check_session(db, self.session)?;
+        let doc = Document {
+            card: self.card.clone(),
+            digest: sha(self.markdown.as_bytes()),
+        };
+        let index = encode(&doc)?;
+        let name = doc.file_name();
+        publish_immutable(db, &name, self.markdown.as_bytes(), None)?;
+        let root = works(db)?;
+        let mut files = Vec::new();
+        for digest in frames {
+            let path = root.join(doc.card.frame_name(digest));
+            let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
+            frame_bytes(&root, &doc.card, digest)?.ok_or(DbError::Stale)?;
+            files.push((path, stamp));
+        }
+        let path = root.join(name);
+        let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
+        doc.contents(db)?;
+        files.push((path, stamp));
+        db.commit_checked(
+            self.session,
+            &[Change {
+                collection: Collection::Notes,
+                key: &self.card.id.key(),
+                expected: None,
+                value: &index,
+            }],
+            || {
+                preflight()?;
+                for (path, stamp) in &files {
+                    fs_util::FileStamp::verify(path, Some(stamp)).map_err(|_| DbError::Stale)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     /// Saving a second recovery of the same draft never steals the first
@@ -842,9 +984,14 @@ fn publish_immutable(
     frames: Option<NoteId>,
 ) -> Result<()> {
     let _guard = db.profile().publish_guard()?;
+    db.writable_stamp()?;
     let root = works(db)?;
     let destination = root.join(name);
-    if let Some(file) = fs_util::open_regular_file(&destination)? {
+    if crate::profile::single_file(&destination)
+        .map_err(|_| DbError::Corrupt)?
+        .is_some()
+    {
+        let file = fs_util::open_regular_file(&destination)?.ok_or(DbError::Stale)?;
         return if file.metadata()?.len() == bytes.len() as u64
             && fs_util::file_matches_bytes(file, bytes)?
         {
@@ -884,7 +1031,7 @@ fn publish_immutable(
     })
 }
 
-fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
     if bytes.len() > IMAGE_LIMIT {
         return Err(DbError::Limit);
     }
@@ -910,6 +1057,12 @@ pub enum FrameIssue {
 
 fn frame_bytes(root: &Path, card: &Card, digest: &str) -> Result<Option<Vec<u8>>> {
     let path = root.join(card.frame_name(digest));
+    if crate::profile::single_file(&path)
+        .map_err(|_| DbError::Corrupt)?
+        .is_none()
+    {
+        return Ok(None);
+    }
     let bytes =
         fs_util::read_regular_file_bounded(&path, IMAGE_LIMIT).map_err(|err| match err.kind() {
             io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
@@ -964,9 +1117,27 @@ impl Note {
     /// Called only for an explicit destination. The portable Markdown uses
     /// relative links. The original is always included byte-for-byte.
     pub fn export(&self, db: &Database<'_>, path: &Path) -> Result<Vec<FrameIssue>> {
+        self.export_checked(db, path, || true)
+    }
+
+    /// The owning desktop window can lose its selection while the archive
+    /// is being assembled. Revocation drops the staging file. Recheck the
+    /// exact note, destination and caller after syncing, before publication.
+    pub fn export_checked(
+        &self,
+        db: &Database<'_>,
+        path: &Path,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
+        if !active() {
+            return Err(DbError::Stale);
+        }
         self.verify(db)?;
         let target = export_destination(db, path)?;
         let root = works(db)?;
+        if !active() {
+            return Err(DbError::Stale);
+        }
         let mut staged = NamedTempFile::new_in(target.parent().ok_or(DbError::Invalid)?)?;
         let mut zip = ZipWriter::new(staged.as_file_mut());
         let options = SimpleFileOptions::default()
@@ -985,6 +1156,9 @@ impl Note {
         let mut available = FRAME_BUDGET;
         let frames = refs.frames().collect::<Vec<_>>();
         for &digest in &frames {
+            if !active() {
+                return Err(DbError::Stale);
+            }
             match frame_bytes(&root, &self.doc.card, digest) {
                 Ok(None) => issues.push(FrameIssue::Missing(digest.to_owned())),
                 Err(DbError::Corrupt) => issues.push(FrameIssue::Damaged(digest.to_owned())),
@@ -1017,7 +1191,7 @@ impl Note {
         let _guard = db.profile().publish_guard()?;
         persist_new(staged, &target, || {
             self.verify(db)?;
-            if works(db)? != root || export_destination(db, path)? != target {
+            if works(db)? != root || export_destination(db, path)? != target || !active() {
                 return Err(DbError::Stale);
             }
             Ok(())

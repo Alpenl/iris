@@ -2,6 +2,7 @@
 //! No guest receives a note body, an attachment path or a playback handle.
 mod curve;
 pub mod delivery;
+pub mod native;
 pub mod study;
 #[cfg(test)]
 mod tests;
@@ -11,11 +12,17 @@ use crate::{
     manifest::{ManifestIndex, Registration},
     session::{Call, Session},
 };
-use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand};
+pub use iris_api::v2::{
+    Capability, DeliveryOutcome, ErrorCode, Generation, HostCommand, HostEvent, Id,
+};
 use iris_core::{
     Action,
     history::{TimeLink, valid_digest},
     library::MediaKey,
+};
+pub use iris_core::{
+    annotations::{Addition, AppendTarget, NoteTarget},
+    library::Location,
 };
 use std::time::{Duration, Instant};
 
@@ -112,14 +119,19 @@ impl Invocation {
         &self.call
     }
 
+    /// A queued local operation must check again inside the profile writer.
+    pub fn active(&self) -> bool {
+        !self.call.cancel_token().is_cancelled()
+            && !self.call.worker().is_cancelled()
+            && !self.call.deadline().is_expired()
+    }
+
     fn matches(&self, host: &Host<'_>, caps: &[Capability]) -> bool {
         host.registration == &self.origin.registration
             && self.origin.valid(host)
             && host.access == self.origin.binding.access()
             && caps.contains(&host.access.capability)
-            && !self.call.cancel_token().is_cancelled()
-            && !self.call.worker().is_cancelled()
-            && !self.call.deadline().is_expired()
+            && self.active()
     }
 
     fn finish<T>(
@@ -239,6 +251,20 @@ pub enum Playback {
 }
 
 impl Highlights {
+    pub fn stop_sequence(&mut self) {
+        self.clips = None;
+    }
+
+    pub fn has_peaks(&self) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(|a| !a.curve.peaks.is_empty())
+    }
+
+    pub fn playing(&self) -> bool {
+        self.clips.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.analysis = None;
         self.clips = None;

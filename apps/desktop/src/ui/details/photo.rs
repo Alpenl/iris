@@ -10,11 +10,12 @@ use std::{
 
 // One full-size encode at a time across windows. Each task leases the same
 // immutable preview as the compositor. No second decode of a mutable path.
-static ENCODE: LazyLock<futures::lock::Mutex<()>> = LazyLock::new(|| futures::lock::Mutex::new(()));
+pub(super) static ENCODE: LazyLock<futures::lock::Mutex<()>> =
+    LazyLock::new(|| futures::lock::Mutex::new(()));
 const FAILED: &str = "无法完成操作。请检查照片或目标是否已更改。";
 const DENIED: &str = "系统未确认回收，已保留预览。没有尝试永久删除。";
 
-fn destination(folder: &Path, name: &str) -> io::Result<NewFile> {
+pub(super) fn destination(folder: &Path, name: &str) -> io::Result<NewFile> {
     if !folder.is_absolute() {
         return Err(ErrorKind::InvalidInput.into());
     }

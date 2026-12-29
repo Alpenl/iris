@@ -110,7 +110,7 @@ impl Payload {
 
     pub(super) fn publish(
         self,
-        photo: &Photo,
+        photo: Option<&Photo>,
         token: &CancelToken,
         expected: u64,
         _: &gpui::Window,
@@ -118,7 +118,7 @@ impl Payload {
     ) -> bool {
         // SAFETY: NSArray retains its single item inside the enclosing pool.
         // NSData copies the PNG and only the explicit file path receives NSURL.
-        with_local_url(photo.path(), |url| unsafe {
+        let write = |url: Id| unsafe {
             let main: BOOL = msg_send![class!(NSThread), isMainThread];
             if main != YES {
                 return false;
@@ -143,9 +143,10 @@ impl Payload {
                     }
                     msg_send![class!(NSArray), arrayWithObject:*item]
                 }
-                Self::File => msg_send![class!(NSArray), arrayWithObject:url],
+                Self::File if !url.is_null() => msg_send![class!(NSArray), arrayWithObject:url],
+                Self::File => return false,
             };
-            if items.is_null() || photo.verify(token).is_err() {
+            if items.is_null() || photo.is_some_and(|p| p.verify(token).is_err()) {
                 return false;
             }
             let generation: isize = msg_send![board, changeCount];
@@ -155,6 +156,10 @@ impl Payload {
             let _: isize = msg_send![board, clearContents];
             let ok: BOOL = msg_send![board, writeObjects:items];
             ok == YES
-        })
+        };
+        match photo {
+            Some(photo) => with_local_url(photo.path(), write),
+            None => autoreleasepool(|| write(ptr::null_mut())),
+        }
     }
 }

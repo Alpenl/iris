@@ -74,7 +74,7 @@ impl Panel {
                             .child(status),
                     )
                     .child(hint(
-                        "仅在当前窗口和授权期内保留断点。取消、关闭或断开会丢弃未完成的文件。",
+                        "默认仅本次有效。暂停后可将断点留在普通资料中。取消、关闭或断开会清理当前未保留的临时文件。",
                     ));
             }
             return body.child(format!("所选版本共 {size} 字节。")).child(hint(
@@ -110,6 +110,9 @@ impl Panel {
             Action::ConfirmSave => "确认下载",
             Action::PauseSave => "暂停",
             Action::ResumeSave => "继续下载",
+            Action::KeepSave => "保留断点并断开",
+            Action::RestoreSave => "确认恢复下载",
+            Action::DiscardSave => "丢弃上次断点",
             Action::CancelSave => "取消另存",
             Action::Up => "上级目录",
             Action::Refresh => "刷新",
@@ -182,6 +185,7 @@ impl Desktop {
                     | Action::Check
                     | Action::ConfirmSave
                     | Action::ResumeSave
+                    | Action::RestoreSave
             );
             let button = command_button(
                 format!("source-action-{slot}"),

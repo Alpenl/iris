@@ -74,6 +74,11 @@ impl Desktop {
             Decision::Blocked if !event.is_held && content == Content::Image => {
                 self.culling_shortcut(focus, &key, window, cx);
             }
+            Decision::Blocked
+                if !event.is_held && matches!(content, Content::Video | Content::Audio) =>
+            {
+                self.study_shortcut(focus, &key, window, cx);
+            }
             Decision::Blocked => {}
         }
         window.prevent_default();

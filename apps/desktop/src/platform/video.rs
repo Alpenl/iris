@@ -1,10 +1,12 @@
 //! The GPUI window owns the presentation endpoint. The renderer may fall
 //! back during setup, so the frame actually received decides what to display.
+use super::photo_actions::capture::{Cues, Displayed, Plane, Snapshot};
 use gpui::{App, Bounds, Div, ObjectFit, RenderImage, Window, canvas, img, prelude::*, px, size};
 use iris_media::{Error, Frame, VideoAspect, VideoLayout, VideoOutput};
 use std::sync::Arc;
 
 pub(crate) struct Video {
+    shown: Displayed,
     image: Option<Arc<RenderImage>>,
     layout: Option<VideoLayout>,
     #[cfg(target_os = "macos")]
@@ -14,6 +16,7 @@ pub(crate) struct Video {
 impl Video {
     pub(crate) fn attach(_window: &mut Window, _cx: &mut App) -> Self {
         Self {
+            shown: Displayed::default(),
             image: None,
             layout: None,
             #[cfg(target_os = "macos")]
@@ -30,6 +33,11 @@ impl Video {
     }
 
     pub(crate) fn clear(&mut self, window: &mut Window) {
+        self.shown = Displayed::default();
+        self.clear_frame(window);
+    }
+
+    fn clear_frame(&mut self, window: &mut Window) {
         self.layout = None;
         #[cfg(target_os = "macos")]
         if let Some(surface) = &mut self.surface {
@@ -73,11 +81,14 @@ impl Video {
                 // GPUI expects BGRA bytes in its RGBA container.
                 let pixels =
                     image::RgbaImage::from_raw(width, height, bgra).ok_or(Error::Render)?;
-                self.clear(window);
+                self.clear_frame(window);
                 self.image = Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])));
             }
             #[cfg(target_os = "macos")]
             Frame::Surface(frame) => {
+                if let Some(old) = self.image.take() {
+                    let _ = window.drop_image(old);
+                }
                 self.surface
                     .as_mut()
                     .ok_or(Error::Surface)?
@@ -85,7 +96,27 @@ impl Video {
             }
         }
         self.layout = layout;
+        if layout.is_none() {
+            self.shown = Displayed::default();
+        }
         Ok(())
+    }
+
+    pub(crate) fn screenshot(&self, owner: iris_app::LoadId) -> Option<Snapshot> {
+        self.shown.snapshot(owner)
+    }
+
+    fn plane(&self) -> Option<Plane> {
+        #[cfg(target_os = "macos")]
+        if let Some(surface) = self.surface.as_ref().and_then(|surface| surface.lease()) {
+            return Some(Plane::Surface(surface));
+        }
+        self.bitmap().map(Plane::Software)
+    }
+
+    pub(crate) fn compose_capture(&self, stage: Div, cues: Option<Cues>) -> Div {
+        let stage = self.compose(stage);
+        self.shown.paint(stage, self.layout, self.plane(), cues)
     }
 
     pub(crate) fn compose(&self, stage: Div) -> Div {

@@ -7,6 +7,8 @@ use iris_base::{
     rt::CancelToken,
 };
 use std::{
+    ffi::OsStr,
+    fs::File,
     io::{Read, Seek},
     path::Path,
 };
@@ -24,6 +26,12 @@ pub struct Thumbnail {
 }
 
 type Decoder = fn(&[u8]) -> Result<Option<Pixels>, Error>;
+
+pub(super) fn supported_extension(ext: &OsStr) -> bool {
+    ["png", "jpg", "jpeg", "jpe", "jfif", "webp"]
+        .iter()
+        .any(|kind| ext.eq_ignore_ascii_case(kind))
+}
 
 /// Use the same signatures for playback and thumbnails. Animated images
 /// remain with the clocked backend, never decode a movie for a preview.
@@ -63,6 +71,40 @@ fn verify(path: &Path, revision: FileStamp, stop: &CancelToken) -> Result<(), Er
     FileStamp::verify(path, Some(&revision)).map_err(|_| Error::Open)
 }
 
+/// One signature probe and one bounded snapshot for the native decoder.
+/// A movie or unknown signature stays available to the clocked player.
+/// Explicit previews additionally revalidate their non-symlink grant before
+/// decoding and fail closed if no still was found.
+pub(super) fn read_pixels(
+    file: &mut File,
+    revision: FileStamp,
+    stop: &CancelToken,
+    grant: Option<&Path>,
+) -> Result<Option<Pixels>, Error> {
+    checkpoint(stop)?;
+    let mut header = [0; 12];
+    let count = revision.len().min(header.len() as u64) as usize;
+    file.read_exact(&mut header[..count])
+        .map_err(|_| Error::Open)?;
+    let Some(decode) = decoder(&header[..count]) else {
+        return Ok(None);
+    };
+    file.rewind().map_err(|_| Error::Open)?;
+    checkpoint(stop)?;
+    let bytes = read_file_bounded(file, MAX_INPUT).map_err(|err| match err.kind() {
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::OutOfMemory => Error::ImageLimit,
+        _ => Error::Open,
+    })?;
+    if let Some(path) = grant {
+        verify(path, revision, stop)?;
+    }
+    checkpoint(stop)?;
+    let pixels = decode(&bytes)?;
+    drop(bytes);
+    checkpoint(stop)?;
+    Ok(pixels)
+}
+
 /// Called only on a worker for an already granted local still. A cache hit
 /// returns Ok(None) after validating the open object's identity and revision.
 /// Unsupported, changed and oversized inputs never fall back to another codec.
@@ -87,13 +129,7 @@ fn read(
     reduce: bool,
 ) -> Result<Option<Thumbnail>, Error> {
     checkpoint(stop)?;
-    if !path.is_absolute()
-        || !path.extension().is_some_and(|ext| {
-            ["png", "jpg", "jpeg", "jpe", "jfif", "webp"]
-                .iter()
-                .any(|kind| ext.eq_ignore_ascii_case(kind))
-        })
-    {
+    if !path.is_absolute() || !path.extension().is_some_and(supported_extension) {
         return Err(Error::Open);
     }
     let mut file = open_regular_file(path)
@@ -108,18 +144,7 @@ fn read(
         verify(path, revision, stop)?;
         return Ok(None);
     }
-    let mut header = [0; 12];
-    file.read_exact(&mut header).map_err(|_| Error::Open)?;
-    let decode = decoder(&header).ok_or(Error::Open)?;
-    file.rewind().map_err(|_| Error::Open)?;
-    checkpoint(stop)?;
-    let bytes = read_file_bounded(&file, MAX_INPUT).map_err(|err| match err.kind() {
-        std::io::ErrorKind::InvalidData | std::io::ErrorKind::OutOfMemory => Error::ImageLimit,
-        _ => Error::Open,
-    })?;
-    verify(path, revision, stop)?;
-    let mut pixels = decode(&bytes)?.ok_or(Error::Open)?;
-    drop(bytes);
+    let mut pixels = read_pixels(&mut file, revision, stop, Some(path))?.ok_or(Error::Open)?;
 
     // Reduce raw channels first. Converting the full source to a second
     // full-resolution BGRA allocation is unnecessary for a 160-pixel tile.

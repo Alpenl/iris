@@ -13,10 +13,15 @@ use std::{
 const MAX_BYTES: usize = 2 << 20;
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Version {
+pub(super) struct Identity {
     pub root: PathBuf,
-    pub settings: FileStamp,
     locks: [FileStamp; 2],
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Version {
+    pub identity: Identity,
+    pub settings: FileStamp,
 }
 
 pub(super) struct Snapshot {
@@ -25,7 +30,7 @@ pub(super) struct Snapshot {
     _locks: [File; 2],
 }
 
-fn directory(selected: &Path) -> Result<PathBuf, ImportError> {
+pub(super) fn directory(selected: &Path) -> Result<PathBuf, ImportError> {
     if !selected.is_absolute() {
         return Err(Unavailable);
     }
@@ -56,7 +61,7 @@ fn open(path: &Path) -> Result<(File, FileStamp), ImportError> {
         .ok_or(Unavailable)
 }
 
-fn share(path: &Path) -> Result<(File, FileStamp), ImportError> {
+pub(super) fn share(path: &Path) -> Result<(File, FileStamp), ImportError> {
     let (file, stamp) = open(path)?;
     if !stamp.is_empty() {
         return Err(Unavailable);
@@ -68,16 +73,42 @@ fn share(path: &Path) -> Result<(File, FileStamp), ImportError> {
     Ok((file, stamp))
 }
 
-impl Snapshot {
-    pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
+impl Identity {
+    pub fn acquire(selected: &Path, target: &Path) -> Result<(Self, [File; 2]), ImportError> {
         let root = directory(selected)?;
         if root.starts_with(target) || target.starts_with(&root) {
             return Err(Unavailable);
         }
         let (instance, first) = share(&root.join(LEGACY_LOCKS[0]))?;
         let (restore, second) = share(&root.join(LEGACY_LOCKS[1]))?;
-        check_journals(&root)?;
-        let (file, settings) = open(&root.join(LEGACY_SETTINGS))?;
+        let source = Self {
+            root,
+            locks: [first, second],
+        };
+        source.verify()?;
+        Ok((source, [instance, restore]))
+    }
+
+    pub fn verify(&self) -> Result<(), ImportError> {
+        if directory(&self.root)? != self.root {
+            return Err(SourceChanged);
+        }
+        check_journals(&self.root)?;
+        for (name, stamp) in LEGACY_LOCKS.iter().zip(&self.locks) {
+            let path = self.root.join(name);
+            single_file(&path)
+                .map_err(|_| SourceChanged)?
+                .ok_or(SourceChanged)?;
+            FileStamp::verify(&path, Some(stamp)).map_err(|_| SourceChanged)?;
+        }
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
+        let (source, locks) = Identity::acquire(selected, target)?;
+        let (file, settings) = open(&source.root.join(LEGACY_SETTINGS))?;
         let bytes = fs_util::read_file_bounded(&file, MAX_BYTES).map_err(|e| {
             if e.kind() == ErrorKind::InvalidData {
                 InvalidSource
@@ -87,12 +118,11 @@ impl Snapshot {
         })?;
         let snapshot = Self {
             version: Version {
-                root,
+                identity: source,
                 settings,
-                locks: [first, second],
             },
             bytes,
-            _locks: [instance, restore],
+            _locks: locks,
         };
         snapshot.verify()?;
         Ok(snapshot)
@@ -100,16 +130,10 @@ impl Snapshot {
 
     pub fn verify(&self) -> Result<(), ImportError> {
         let version = &self.version;
-        if directory(&version.root)? != version.root {
-            return Err(SourceChanged);
-        }
-        check_journals(&version.root)?;
-        for (name, stamp) in LEGACY_LOCKS.iter().zip(&version.locks) {
-            FileStamp::verify(&version.root.join(name), Some(stamp)).map_err(|_| SourceChanged)?;
-        }
+        version.identity.verify()?;
         // Include unrecognized values when checking for edits, but never
         // expose them to the preview or persist them in Next.
-        let path = version.root.join(LEGACY_SETTINGS);
+        let path = version.identity.root.join(LEGACY_SETTINGS);
         let (file, stamp) = open(&path)?;
         if stamp != version.settings
             || !fs_util::file_matches_bytes(file, &self.bytes).map_err(|_| SourceChanged)?

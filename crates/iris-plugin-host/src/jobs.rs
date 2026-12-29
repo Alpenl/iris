@@ -63,13 +63,15 @@ impl<T: ReleaseVerifier> Host<'_, T> {
             .store
             .selected(owner.id())
             .map_err(|_| Error::Denied)?
+            .filter(|release| release.matches_registration(owner))
             .ok_or(Error::Denied)?;
         let installed = self
             .store
             .current(owner.id(), self.trust)
             .map_err(|_| Error::Denied)?
             .ok_or(Error::Denied)?;
-        if !installed.matches_selection(&selected)
+        if !installed.matches_registration(owner)
+            || !installed.matches_selection(&selected)
             || !manifest.permissions.contains(&Capability::ReadMediaAudio)
             || bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| Error::Denied)?
                 != bounded_json::encode(installed.manifest(), MESSAGE_LIMIT)

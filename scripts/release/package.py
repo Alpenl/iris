@@ -46,7 +46,7 @@ import macos_identity
 import thumbnails
 from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
 from plugin_runtime import verify_runtime_receipt
-from rebuild import VENDOR_CONFIG, verify_notices, verify_vendor_archive
+from rebuild import VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, verify_notices, verify_vendor_archive
 from run_evidence import COMMIT, source_state
 from importlib.util import spec_from_file_location, module_from_spec
 _spec = spec_from_file_location("media_recipe", Path(__file__).with_name("build-media.py"))
@@ -115,7 +115,7 @@ cranelift-isle cranelift-srcgen dispatch2 dwrote gl_generator harfrust
 jni-sys-macros khronos_api lyon_geom lyon_path mac-notification-sys
 malloc_buf ndk-sys objc-sys objc2 objc2-app-kit objc2-core-data
 objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
-objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
+objc2-core-video objc2-encode objc2-foundation objc2-io-surface objc2-metal objc2-quartz-core
 objc2-security objc2-uniform-type-identifiers objc2-user-notifications
 pathfinder_geometry pathfinder_simd profiling profiling-procmacros
 pulley-interpreter pulley-macros r-efi seahash simd_helpers spirv svg_fmt taffy
@@ -136,9 +136,44 @@ ALLOC_STDLIB_LICENSE_SHA256 = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1d
 # https://github.com/Spxg/sqlite-wasm-rs/blob/8511f047f18a7dd2543a644cd710268396e7e0bb/LICENSE
 RSQLITE_VFS_LICENSE_SHA256 = "e1c1975c3474cce31722836f101a40ffaf1cc784e4d2f38ce3e77b9712934e78"
 
+# These exact members and wasmtime 51.0.2 were published from commit
+# 64d947f7a7e9d4f7e57514242653738f63d19dce. The sibling's Cargo.lock
+# pins all twelve package checksums. Keep their SPDX declarations and
+# include the same revision's complete Apache license with LLVM exception.
+WASMTIME_LICENSE_MEMBERS = {
+    **dict.fromkeys(("cranelift-assembler-x64", "cranelift-assembler-x64-meta", "cranelift-bitset",
+                     "cranelift-isle", "cranelift-srcgen"), "0.138.2"),
+    **dict.fromkeys(("pulley-interpreter", "pulley-macros", "wasmtime-internal-component-util",
+                     "wasmtime-internal-core", "wasmtime-internal-jit-debug",
+                     "wasmtime-internal-jit-icache-coherence", "wasmtime-internal-versioned-export-macros"),
+                    "51.0.2"),
+}
+
+
+def requires_wasmtime_license(package):
+    return WASMTIME_LICENSE_MEMBERS.get(package["name"]) == package["version"]
+
 
 def _shared_workspace_license(package, packages):
     identity = (package["name"], package["version"], package["license"])
+    if requires_wasmtime_license(package):
+        repository = "https://github.com/bytecodealliance/wasmtime"
+        expected = {
+            "cranelift-assembler-x64": None, "cranelift-assembler-x64-meta": None,
+            "wasmtime-internal-core": None,
+            "cranelift-isle": repository + "/tree/main/cranelift/isle",
+            "pulley-interpreter": repository + "/tree/main/pulley",
+            "pulley-macros": repository + "/tree/main/pulley/macros",
+        }.get(package["name"], repository)
+        if (package["license"] != "Apache-2.0 WITH LLVM-exception"
+                or package["source"] != "registry+https://github.com/rust-lang/crates.io-index"
+                or package.get("repository") != expected
+                or not any(p["name"] == "wasmtime" and p["version"] == "51.0.2"
+                           and p.get("repository") == repository
+                           and all(p.get(k) == package[k] for k in ("license", "source"))
+                           for p in packages)):
+            raise RuntimeError("Wasmtime workspace license requires the matching locked upstream release")
+        return "wasmtime-51.0.2", WASMTIME_LICENSE_SHA256
     if identity == ("alloc-stdlib", "0.2.4", "BSD-3-Clause"):
         return "alloc-no-stdlib-2.0.4", ALLOC_STDLIB_LICENSE_SHA256
     if (identity == ("rsqlite-vfs", "0.2.0", "MIT")
@@ -582,7 +617,9 @@ def _verified_vendor_files(directory):
 
 
 def license_files(names):
-    return {name for name in names if re.fullmatch(
+    # copying.rs implements NSCopying in objc2-foundation and GC in Wasmtime.
+    # A crate's explicit license-file is handled separately from filename discovery.
+    return {name for name in names if not name.lower().endswith(".rs") and re.fullmatch(
         r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?", Path(name).name)}
 
 
@@ -657,20 +694,21 @@ def rust_notices(destination, env, checkpoint, state):
             for name in files
         ):
             raise RuntimeError(f"No license file for local dependency: {crate}")
-        if not files and (source := _shared_workspace_license(package, metadata["packages"])):
+        wasm_member = requires_wasmtime_license(package)
+        if (not files or wasm_member) and (source := _shared_workspace_license(package, metadata["packages"])):
             sibling, expected_digest = source
             shared = vendor / sibling / "LICENSE"
             if shared.parent.is_symlink() or shared.is_symlink() or not shared.is_file():
                 raise RuntimeError(f"Missing shared upstream license for {crate}")
             notice = shared.read_bytes()
-            if hashlib.sha256(notice).hexdigest() != expected_digest:
+            if hashlib.sha256(notice).hexdigest() != expected_digest or "LICENSE" in files:
                 raise RuntimeError(f"Shared upstream license checksum mismatch for {crate}")
             target = notices / directory.name / "LICENSE"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(notice)
             files.append(target.name)
         upstream_notice = bool(files)
-        if not files:
+        if not files or wasm_member:
             if (
                 crate not in allowed_metadata_licenses
                 or not package["license"]
@@ -682,7 +720,7 @@ def rust_notices(destination, env, checkpoint, state):
                 published = tomllib.load(manifest).get("package", {})
             if any(published.get(key) != package[key] for key in ("name", "version", "license")):
                 raise RuntimeError(f"Published crate manifest mismatch: {crate}")
-            # Preserve the actual published declaration when this version contains no notice file.
+            # Keep the published declaration even when a verified sibling supplies the license text.
             target = notices / directory.name / "Cargo.toml"
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(directory / "Cargo.toml", target)
@@ -725,6 +763,10 @@ def verify_rust_materials(archive, notices, application):
     lock = (ROOT / "Cargo.lock").read_bytes()
     if hashlib.sha256(lock).hexdigest() != application.get("Cargo.lock"):
         raise RuntimeError("Rust source lock changed during preparation")
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        path = notices / name
+        if path.is_symlink() or not path.is_file() or sha(path) != application.get(name):
+            raise RuntimeError(f"Iris license differs from the application source: {name}")
     vendor = verify_vendor_archive(archive, lock)
     if tomllib.loads((notices / "cargo-vendor-config.toml").read_text(encoding="utf-8")) != tomllib.loads(VENDOR_CONFIG):
         raise RuntimeError("Invalid Cargo vendor source configuration")

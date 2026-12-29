@@ -145,7 +145,12 @@ impl Desktop {
             focused,
         } = location;
         let field = cx.new(|cx| {
-            let mut input = SingleLine::new(Purpose::Search, cx);
+            let mut input = SingleLine::new(
+                Purpose::Search {
+                    english: self.appearance.english(),
+                },
+                cx,
+            );
             input.draft.text = query.clone();
             let end = query.len();
             input.draft.set_selection(end..end);
@@ -191,6 +196,9 @@ impl Desktop {
         query: &str,
         cx: &Context<Self>,
     ) -> Vec<Row> {
+        if !target.current(self.command_owner(), self.shortcut_content()) {
+            return Vec::new();
+        }
         results(
             self.palette_menu(),
             page,
@@ -202,18 +210,28 @@ impl Desktop {
                     target.content == iris_app::shortcuts::Content::Image
                         && self.culling_allowed(iris_plugin_host::culling::Use::Compare, cx)
                 }
+                Command::NextHighlight | Command::PlayHighlights | Command::NoteHighlight => {
+                    cmd.applies(target.content) && self.study_allowed(cmd, cx)
+                }
                 _ => self.command_available(cmd, target.owner),
             },
         )
         .into_iter()
         .map(|mut result| {
-            if let Item::Run(Command::PhotoCompare) = result.item {
+            if let Item::Run(cmd) = result.item
+                && cmd.awaits_extension()
+            {
+                let status = if cmd == Command::PhotoCompare {
+                    self.culling_status(cx)
+                } else {
+                    self.study_status(cmd, cx)
+                };
                 result.hint = catalog::extension_hint(
                     self.appearance,
                     &self.keymap,
-                    Command::PhotoCompare,
+                    cmd,
                     target.content,
-                    self.culling_status(cx),
+                    status,
                 );
             }
             Row {
@@ -311,7 +329,10 @@ impl Desktop {
         if panel.matches(self) {
             return true;
         }
-        self.message = Some("播放内容已更换，请重新打开命令面板");
+        self.message = Some(self.appearance.label(
+            "播放内容已更换，请重新打开命令面板",
+            "The media has changed. Reopen the command palette.",
+        ));
         self.dismiss_palette(window, cx);
         false
     }
@@ -357,7 +378,10 @@ impl Desktop {
             Item::Run(command) => {
                 self.dismiss_palette(window, cx);
                 if !self.execute_command(command, owner, window, cx) {
-                    self.message = Some("此命令当前不可用");
+                    self.message = Some(
+                        self.appearance
+                            .label("此命令当前不可用", "This command is no longer available."),
+                    );
                     cx.notify();
                 }
             }
@@ -372,6 +396,10 @@ impl Desktop {
             Item::Feedback => {
                 self.dismiss_palette(window, cx);
                 self.begin_feedback(window, cx);
+            }
+            Item::Notes => {
+                self.dismiss_palette(window, cx);
+                self.begin_notes(window, cx);
             }
             Item::Plugins => {
                 self.dismiss_palette(window, cx);
@@ -404,6 +432,15 @@ impl Desktop {
             cx.notify();
             return;
         };
+        if matches!(
+            change,
+            super::kit::Change::Language | super::kit::Change::Reset
+        ) {
+            panel.field.update(cx, |input, cx| {
+                input.draft.set_search_english(menu.appearance.english());
+                cx.notify();
+            });
+        }
         let refreshed = results(
             menu,
             panel.page,

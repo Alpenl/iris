@@ -23,6 +23,7 @@ mod input;
 mod jump;
 mod kit;
 mod lyrics;
+mod media_keys;
 mod output;
 mod palette;
 mod photo;
@@ -32,6 +33,7 @@ mod progress_view;
 mod shortcuts;
 mod sources;
 mod speed;
+mod study;
 mod subtitles;
 mod video;
 mod window_placement;
@@ -81,9 +83,10 @@ pub(crate) struct Desktop {
     details: details::Details,
     document: Option<document::Document>,
     sources: Option<sources::Panel>,
-    pdf_engine: platform::pdf::PdfEngine,
     gallery: gallery::Gallery,
     plugin_center: Entity<plugins::PluginCenter>,
+    contributions: plugins::Contributions,
+    study: study::Study,
     #[cfg(feature = "devtools")]
     plugin_examples: Option<Entity<plugins::PluginCenter>>,
     plugins: Option<plugins::Panel>,
@@ -187,9 +190,10 @@ impl Desktop {
             details: details::Details::default(),
             document: None,
             sources: None,
-            pdf_engine: Default::default(),
             gallery: gallery::Gallery::new(cx),
             plugin_center,
+            contributions: Default::default(),
+            study: Default::default(),
             #[cfg(feature = "devtools")]
             plugin_examples: None,
             plugins: None,
@@ -221,6 +225,7 @@ impl Desktop {
     fn modal_open(&self) -> bool {
         self.jump.is_some()
             || self.culling.is_open()
+            || self.study.is_open()
             || self.details.is_open()
             || self.document.is_some()
             || self.sources.is_some()
@@ -235,6 +240,8 @@ impl Desktop {
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
+        self.release_contributions(cx);
+        self.retire_study();
         self.details.clear();
         self.reset_progress();
         self.audio_output = output::OutputPanel::new(cx);
@@ -293,6 +300,7 @@ impl Desktop {
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revoke_culling(window, cx);
+        self.revoke_study(window, cx);
         self.close_document(window, cx);
         self.gallery.preview_visibility(false, window, cx);
         self.close_placement(window, cx);
@@ -369,6 +377,7 @@ impl Desktop {
     ) {
         self.dismiss_palette(window, cx);
         self.revoke_culling(window, cx);
+        self.revoke_study(window, cx);
         self.photo.prepare(same_album);
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
@@ -473,6 +482,7 @@ impl Desktop {
                 .record_error(iris_app::diagnostics::Fault::Open);
             self.dismiss_palette(window, cx);
             self.revoke_culling(window, cx);
+            self.revoke_study(window, cx);
             self.retire(cx);
             self.audio_controls.dismiss(window, cx);
             self.jump = None;
@@ -531,6 +541,7 @@ impl Desktop {
         self.observe_lyrics(&update);
         self.observe_output(id, &update.output, &update.receipts, window, cx);
         self.observe_subtitles(id, update.subtitles, window, cx);
+        self.study_tick(&update.receipts, cx);
         if self.player.state().duration != previous_duration {
             if previous_duration.is_none() {
                 // The mounted clock and slider need fresh focus and AX identities.
@@ -654,6 +665,7 @@ impl Desktop {
                 true
             });
             if accepted && let Some(command) = sent {
+                self.study_seek(command);
                 self.audio_output.submitted(command);
                 self.submitted_progress(command, action);
                 if action != Action::Replay {

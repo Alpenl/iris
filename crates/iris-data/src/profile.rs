@@ -22,6 +22,13 @@ const LOCK_FILE: &str = "profile.lock";
 const STANDARD: &str = "iris-next";
 const PORTABLE: &str = "iris-next-portable";
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OpenMode {
+    CreateOrOpen,
+    Create,
+    Existing,
+}
+
 /// One exclusive owner per root. A session is deliberately not persisted.
 /// The lock and immutable identity are pinned across atomic data replacements.
 pub struct Profile {
@@ -163,15 +170,32 @@ fn read_id(path: &Path) -> io::Result<(u64, FileStamp)> {
 
 impl Profile {
     pub fn open(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
-        Self::open_in(parent, mode, STANDARD)
+        Self::open_in(parent, mode, false, OpenMode::CreateOrOpen)
     }
 
     /// Explicit portable selection. No discovery or fallback if this volume fails.
     pub fn open_portable(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
-        Self::open_in(parent, mode, PORTABLE)
+        Self::open_in(parent, mode, true, OpenMode::CreateOrOpen)
     }
 
-    fn open_in(parent: &Path, mode: ProfileMode, name: &str) -> io::Result<Self> {
+    /// Only initialize a fresh root. A partial or existing profile must
+    /// never be repaired, reset or adopted by a repeated initialization.
+    pub fn create(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
+        Self::open_in(parent, mode, portable, OpenMode::Create)
+    }
+
+    /// Opening a selected profile cannot create a new root, identity or
+    /// lock. Missing data and interrupted initialization require recovery.
+    pub fn reopen(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
+        Self::open_in(parent, mode, portable, OpenMode::Existing)
+    }
+
+    fn open_in(
+        parent: &Path,
+        mode: ProfileMode,
+        portable: bool,
+        access: OpenMode,
+    ) -> io::Result<Self> {
         if mode != ProfileMode::Normal {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -199,8 +223,16 @@ impl Profile {
             return Err(ErrorKind::InvalidInput.into());
         }
         reject_legacy_files(&parent)?;
-        let root = parent.join(name);
-        let fresh = private_directory(&root)?;
+        let root = parent.join(if portable { PORTABLE } else { STANDARD });
+        let fresh = if access == OpenMode::Existing {
+            validate_directory(&root, true)?;
+            false
+        } else {
+            private_directory(&root)?
+        };
+        if !fresh && access == OpenMode::Create {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
         reject_legacy_files(&root)?;
         let identity = root.join(ID_FILE);
         let (id, identity_stamp) = if fresh {
@@ -217,7 +249,13 @@ impl Profile {
         };
         let lock_path = root.join(LOCK_FILE);
         validate_file(&lock_path)?;
-        let lock = fs_util::lock_file(&lock_path)?;
+        let lock = if access == OpenMode::Existing {
+            let lock = fs_util::open_regular_file(&lock_path)?.ok_or(ErrorKind::NotFound)?;
+            lock.try_lock()?;
+            lock
+        } else {
+            fs_util::lock_file(&lock_path)?
+        };
         let profile = Self {
             root,
             id,

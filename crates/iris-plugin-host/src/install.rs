@@ -4,7 +4,7 @@
 mod archive;
 mod store;
 
-use crate::manifest::{ManifestError, ManifestIndex, Registration};
+use crate::manifest::{Installation, ManifestError, ManifestIndex, Registration};
 use iris_api::v2::Manifest;
 use iris_base::fs_util::FileStamp;
 use ring::digest::{SHA256, digest};
@@ -232,6 +232,11 @@ pub struct SelectedRelease {
 }
 
 impl SelectedRelease {
+    pub(crate) fn matches_registration(&self, registration: &Registration) -> bool {
+        self.id() == registration.id()
+            && registration.installed(&self.owner, self.record_stamp, self.sha256)
+    }
+
     pub fn same_selection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner, &other.owner)
             && self.record_stamp == other.record_stamp
@@ -268,6 +273,19 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    pub(crate) fn installation(&self) -> Installation {
+        Installation {
+            store: self.owner.clone(),
+            record: self.record_stamp,
+            digest: self.sha256(),
+        }
+    }
+
+    pub(crate) fn matches_registration(&self, registration: &Registration) -> bool {
+        self.manifest().id == registration.id()
+            && registration.installed(&self.owner, self.record_stamp, self.sha256())
+    }
+
     /// Recheck the source before applying any asynchronous result.
     pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
         self.package.recheck(trust)
@@ -359,7 +377,14 @@ impl InstalledDeclaration {
     ) -> Result<Registration, InstallError> {
         self.verify(trust)?;
         index
-            .insert(self.manifest.clone())
+            .insert(
+                self.manifest.clone(),
+                Some(Installation {
+                    store: self.selected.owner.clone(),
+                    record: self.selected.record_stamp,
+                    digest: self.selected.sha256,
+                }),
+            )
             .map_err(InstallError::Manifest)
     }
 }

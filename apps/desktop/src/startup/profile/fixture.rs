@@ -1,15 +1,15 @@
 //! Reopen a script-owned fixture only when the process temporary directory,
 //! build version, fixture name and persistent profile ID all agree.
-use super::command::{Operation, Selection};
+use super::{
+    MARKER, PREFIX,
+    command::{Operation, Selection},
+};
 use iris_base::fs_util::{self, FileStamp};
 use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
-
-const MARKER: &str = "restart.fixture";
-const PREFIX: &str = "iris-next-restart-";
 
 pub(crate) struct Fixture {
     path: PathBuf,

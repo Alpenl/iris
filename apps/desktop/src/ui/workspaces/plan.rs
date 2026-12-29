@@ -4,7 +4,7 @@ use crate::ui::kit::{Appearance, Change, Colors};
 use iris_app::shortcuts::Command;
 use iris_plugin_host::{
     BUILTIN_THEME_IDS, Capability, FlowDirection, HostSupport, PresetThemeSpec, UiThemeSpec,
-    ViewAction, ViewNode, WorkbenchViewDoc,
+    ViewAction, ViewBinding, ViewNode, WorkbenchViewDoc,
     grants::{Access, Requester, Scope},
     manifest::{ManifestIndex, Registration},
     session::{Configuration, Session},
@@ -20,6 +20,9 @@ pub(in crate::ui) struct Surface {
     pub commands: Vec<Command>,
     pub left: bool,
     pub content: bool,
+    pub position: Option<usize>,
+    pub duration: Option<usize>,
+    pub tools: bool,
     pub gap: f32,
 }
 
@@ -39,6 +42,9 @@ impl Surface {
             left: *direction == FlowDirection::Row
                 && matches!(children.first(), Some(ViewNode::ContentPanel { .. })),
             content: false,
+            position: None,
+            duration: None,
+            tools: false,
             gap: gap.unwrap_or(6.).clamp(3., 12.),
         };
         let mut viewport = false;
@@ -55,6 +61,17 @@ impl Surface {
             }
             ViewNode::Viewport { .. } if !*viewport => *viewport = true,
             ViewNode::ContentPanel { .. } if !self.content => self.content = true,
+            // Preserve the readout's position relative to the approved host
+            // buttons. The value is painted natively and never sent to a guest.
+            ViewNode::Text {
+                bind: Some(ViewBinding::PlaybackPosition),
+                ..
+            } => self.position = Some(self.commands.len()),
+            ViewNode::Text {
+                bind: Some(ViewBinding::PlaybackDuration),
+                ..
+            } => self.duration = Some(self.commands.len()),
+            ViewNode::Slot { accept, .. } if accept == "media.tools" => self.tools = true,
             ViewNode::Button {
                 action,
                 target: None,
@@ -190,7 +207,9 @@ impl Plan {
         };
         let surface = manifest.workbench.as_ref().and(surface).cloned();
         let skipped = manifest.workbench.as_ref().is_some_and(|work| {
-            surface.is_none() || work.window.is_some() || !work.auxiliary.is_empty()
+            surface.as_ref().is_none_or(|view| view.tools)
+                || work.window.is_some()
+                || !work.auxiliary.is_empty()
         }) || preset
             .is_some_and(|p| p.playback.is_some() || p.open_source_id.is_some())
             || layout.is_some_and(|l| {
@@ -269,3 +288,6 @@ impl Plan {
         Ok((session, binding, deadline))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,601 @@
+//! The plugin center owns approval. The native panels receive only the
+//! selected, scoped contribution. A notification preview has no media grant.
+use super::{
+    Action, Desktop, Page, PluginCenter,
+    catalog::{Lease, Offer, Purpose, Snapshot},
+};
+use crate::ui::{culling::Approval, study};
+use gpui::{Context, EntityId, Subscription, Task, Window};
+use iris_app::{LoadId, Phase, resume::Target};
+use iris_base::rt::CancelToken;
+use iris_plugin_host::{
+    Capability, HostSupport, ProfileMode,
+    culling::{self, Folder},
+    grants::{Access, Requester, Scope},
+    runner::{self, Runner},
+};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+const CHANGED: &str = "媒体、插件或授权已变化，请重新选择。";
+const NO_ROUTE: &str = "当前版本不能执行这项操作。不会授予权限。";
+
+#[derive(Default)]
+pub(in crate::ui) struct Contributions {
+    window: Option<u64>,
+    media: Option<(LoadId, u64)>,
+    active: Option<Active>,
+}
+
+struct Active {
+    lease: Lease,
+    context: ContextKey,
+    comparison: Option<Approval>,
+    cancel: Option<CancelToken>,
+    _watch: Subscription,
+    _expiry: Task<()>,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        if let Some(token) = &self.cancel {
+            token.cancel();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContextKey {
+    window: EntityId,
+    profile: (u64, u64),
+    load: Option<LoadId>,
+    target: Option<Target>,
+}
+
+#[derive(Clone)]
+pub(super) struct Review {
+    pub(super) index: usize,
+    pub(super) offer: Offer,
+    pub(super) optional: Vec<Capability>,
+    pub(super) blocked: Option<&'static str>,
+    context: ContextKey,
+    scope: Scope,
+    view: u64,
+    folder: Option<Folder>,
+}
+
+enum Bound {
+    Comparison(culling::Contribution),
+    Learning(study::Contribution),
+    Preview(runner::Pending),
+}
+
+struct Started {
+    lease: Lease,
+    bound: Bound,
+}
+
+impl Review {
+    fn notification(&self) -> Access {
+        Access::local(Capability::Notifications, Requester::User, self.view, 0)
+    }
+
+    fn support(&self) -> HostSupport<'static> {
+        use Capability::*;
+        match self.offer.purpose {
+            Purpose::Notifications => HostSupport {
+                wasm: Runner::supports(runner::Mode::PreviewNotifications, self.notification()),
+                capabilities: &[Notifications],
+            },
+            // A popup permission does not mean that a Wasm command supplies
+            // a native comparison. No interpreter route for this action yet.
+            Purpose::Compare => HostSupport::default(),
+            Purpose::Highlights | Purpose::Study | Purpose::Minutes => HostSupport {
+                wasm: false,
+                capabilities: &[
+                    UiDockPanel,
+                    UiSidebar,
+                    UiToolbar,
+                    UiModal,
+                    ReadState,
+                    ControlPlayback,
+                    ReadMediaAudio,
+                    ReadSubtitleCue,
+                    InsertVideoFrame,
+                ],
+            },
+        }
+    }
+
+    pub(super) fn supports(&self, capability: Capability) -> bool {
+        self.support().capabilities.contains(&capability)
+            && !(capability == Capability::ReadState
+                && self.offer.optional.contains(&Capability::ReadMediaAudio))
+    }
+
+    fn access(&self, cap: Capability) -> Option<Access> {
+        match self.offer.purpose {
+            Purpose::Notifications => {
+                (cap == Capability::Notifications).then(|| self.notification())
+            }
+            Purpose::Compare => Some(self.folder?.access(match cap {
+                Capability::UiModal => culling::Use::Compare,
+                Capability::Annotations => culling::Use::Marks,
+                _ => return None,
+            })),
+            _ => study::access(self.scope, self.context.target?, cap),
+        }
+    }
+
+    fn decisions(&self) -> Result<Vec<Access>, &'static str> {
+        if let Some(problem) = self.blocked {
+            return Err(problem);
+        }
+        if !self.offer.supported(self.support(), &self.optional) {
+            return Err(NO_ROUTE);
+        }
+        self.offer
+            .required
+            .iter()
+            .chain(&self.optional)
+            .map(|cap| self.access(*cap).ok_or(CHANGED))
+            .collect()
+    }
+}
+
+impl Desktop {
+    fn contribution_context(&self, cx: &Context<Self>) -> Option<ContextKey> {
+        if self.mode != crate::startup::Mode::Normal
+            || self.player.phase() == Phase::Closed
+            || self.plugin_owner().entity_id() != self.plugin_center.entity_id()
+        {
+            return None;
+        }
+        let client = self.profile.as_ref()?;
+        Some(ContextKey {
+            window: cx.entity_id(),
+            profile: (client.profile_id(), client.session_id()),
+            load: self.command_owner(),
+            target: self.current_progress(),
+        })
+    }
+
+    fn review_contribution(
+        &self,
+        snapshot: &Snapshot,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Result<Review, &'static str> {
+        let context = self.contribution_context(cx).ok_or("普通资料尚未就绪。")?;
+        let offer = snapshot.offers.get(index).ok_or(CHANGED)?.clone();
+        let center = self.plugin_center.read(cx);
+        let view = center
+            .next_activation(snapshot, context.profile, &offer)
+            .ok_or(CHANGED)?;
+        let window = self.contributions.window.unwrap_or(view);
+        let media = context.load.map_or(0, |id| {
+            self.contributions
+                .media
+                .filter(|(old, _)| *old == id)
+                .map_or(view, |(_, n)| n)
+        });
+        let scope = Scope::normal(context.profile.0, window, view, media);
+        let comparison = offer.purpose == Purpose::Compare;
+        let folder = comparison.then(|| self.culling_folder(scope)).flatten();
+        let mut review = Review {
+            index,
+            offer,
+            optional: vec![],
+            blocked: None,
+            context,
+            scope,
+            view,
+            folder,
+        };
+        review.blocked = if !review.offer.supported(review.support(), &[]) {
+            Some(if comparison {
+                "照片比较缺少执行器。不会授予权限。"
+            } else {
+                NO_ROUTE
+            })
+        } else if review.offer.purpose == Purpose::Notifications {
+            None
+        } else if comparison {
+            folder
+                .is_none()
+                .then_some("请先从已授权的资料库目录打开照片。")
+        } else if context.target.is_none()
+            || context.target.map(|t| t.load) != context.load
+            || self.player.state().still_image
+        {
+            Some("请先打开资料库中的本地影音。")
+        } else if self
+            .player
+            .state()
+            .duration
+            .is_none_or(|duration| duration.as_millis() == 0)
+        {
+            Some("直播或时长不确定的媒体无法使用此功能。")
+        } else {
+            None
+        };
+        Ok(review)
+    }
+
+    pub(super) fn review_action(
+        &mut self,
+        page: &Rc<Page>,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let snapshot = &page.snapshot;
+        let mut focus = Action::Refresh;
+        let review = match action {
+            Action::ReviewRun => self.review_contribution(snapshot, 0, cx)?,
+            Action::NextRun => {
+                let previous = page.run.as_ref().ok_or(CHANGED)?;
+                focus = action;
+                self.review_contribution(
+                    snapshot,
+                    (previous.index + 1) % snapshot.offers.len(),
+                    cx,
+                )?
+            }
+
+            Action::Optional(cap) => {
+                let mut review = page.run.clone().ok_or(CHANGED)?;
+                if review.blocked.is_some()
+                    || !review.offer.optional.contains(&cap)
+                    || !review.supports(cap)
+                {
+                    return Err(CHANGED);
+                }
+                if review.optional.contains(&cap) {
+                    review.optional.retain(|selected| {
+                        *selected != cap
+                            && !(cap == Capability::ReadMediaAudio
+                                && *selected == Capability::ReadState)
+                    });
+                } else {
+                    if cap == Capability::ReadMediaAudio
+                        && review.offer.optional.contains(&Capability::ReadState)
+                        && !review.optional.contains(&Capability::ReadState)
+                    {
+                        review.optional.push(Capability::ReadState);
+                    }
+                    review.optional.push(cap);
+                }
+                focus = action;
+                review
+            }
+            _ => return Err(CHANGED),
+        };
+        let next = Page::review_run(snapshot.clone(), review, cx);
+        next.focus(focus, window, cx);
+        self.plugins.as_mut().ok_or(CHANGED)?.page = next;
+        cx.notify();
+        Ok(())
+    }
+
+    pub(in crate::ui) fn release_contributions(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.contributions.active.take() {
+            self.plugin_center.update(cx, |center, cx| {
+                if center.release_activation(&active.lease.id) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(super) fn cancel_preview_run(&mut self, cx: &mut Context<Self>) {
+        if self
+            .contributions
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cancel.is_some())
+        {
+            self.release_contributions(cx);
+        }
+    }
+
+    fn current_contribution(&self, cx: &Context<Self>) -> Option<&Active> {
+        let active = self.contributions.active.as_ref()?;
+        if active.lease.expires <= Instant::now()
+            || self.contribution_context(cx) != Some(active.context)
+            || active.comparison.as_ref().is_some_and(|review| {
+                active.lease.scope != review.folder.scope
+                    || self.culling_folder(active.lease.scope) != Some(review.folder)
+            })
+        {
+            return None;
+        }
+        self.plugin_center
+            .read(cx)
+            .installation(active.context.profile, &active.lease.owner)
+            .map(|_| active)
+    }
+
+    pub(in crate::ui) fn approved_comparison(
+        &self,
+        entry: &culling::Contribution,
+        cx: &Context<Self>,
+    ) -> bool {
+        let Some(active) = self.current_contribution(cx) else {
+            return false;
+        };
+        let Some(review) = &active.comparison else {
+            return false;
+        };
+        // Another window may have approved the very same package and folder.
+        // Check both sets of bindings on the exact session issued here.
+        self.plugin_center.read(cx).inspect(|index, sessions| {
+            sessions
+                .iter()
+                .any(|s| active.lease.matches(index, s) && review.matches(entry, index, s))
+        }) == Some(true)
+    }
+
+    pub(in crate::ui) fn check_contributions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.contributions.active.is_none()
+            || self.current_contribution(cx).is_some_and(|active| {
+                self.plugin_center.read(cx).inspect(|index, sessions| {
+                    sessions.iter().any(|s| active.lease.matches(index, s))
+                }) == Some(true)
+            })
+        {
+            return;
+        }
+        self.revoke_culling(window, cx);
+        self.revoke_study(window, cx);
+        self.release_contributions(cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_run(
+        &mut self,
+        page: &Rc<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.choosing || !window.is_window_active() || !window.is_visible() {
+            return Err(CHANGED);
+        }
+        let review = page.run.as_ref().ok_or(CHANGED)?;
+        let current = self.review_contribution(&page.snapshot, review.index, cx)?;
+        if current.scope != review.scope
+            || current.context != review.context
+            || current.offer != review.offer
+            || current.folder != review.folder
+            || current.blocked.is_some()
+        {
+            return Err(CHANGED);
+        }
+        let started = self.plugin_center.update(cx, |center, cx| {
+            let result = center.start_review(&page.snapshot, review);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        })?;
+        self.revoke_culling(window, cx);
+        self.revoke_study(window, cx);
+        self.release_contributions(cx);
+        let Started { lease, bound } = started;
+        let Scope::Normal {
+            window: window_id,
+            media,
+            ..
+        } = lease.scope
+        else {
+            unreachable!()
+        };
+        let cancel = match &bound {
+            Bound::Preview(pending) => Some(pending.cancel_token()),
+            _ => None,
+        };
+        let watch = cx.observe_in(&self.plugin_center, window, |view, _, window, cx| {
+            view.check_contributions(window, cx)
+        });
+        let alarm = cx
+            .background_executor()
+            .timer(lease.expires.saturating_duration_since(Instant::now()));
+        let expiry = cx.spawn_in(window, async move |view, cx| {
+            alarm.await;
+            let _ = view.update_in(cx, |view, window, cx| view.check_contributions(window, cx));
+        });
+        self.contributions.active = Some(Active {
+            lease,
+            context: review.context,
+            comparison: review.folder.map(|folder| Approval {
+                folder,
+                command: review.offer.command.clone(),
+                marks: review.optional.contains(&Capability::Annotations),
+            }),
+            cancel,
+            _watch: watch,
+            _expiry: expiry,
+        });
+        let mounted = match bound {
+            Bound::Preview(pending) => {
+                self.wait_preview(page, pending, window, cx);
+                true
+            }
+            Bound::Comparison(entry) => {
+                self.plugin_action(page, Action::Close, window, cx);
+                self.message = None;
+                self.bind_culling(entry, cx) && self.begin_culling(window, cx)
+            }
+            Bound::Learning(entry) => {
+                self.plugin_action(page, Action::Close, window, cx);
+                self.message = None;
+                self.bind_study(entry, cx) && self.begin_study(window, cx)
+            }
+        };
+        if mounted {
+            self.contributions.window = Some(window_id);
+            self.contributions.media = review.context.load.map(|load| (load, media));
+            return Ok(());
+        }
+        self.revoke_culling(window, cx);
+        self.revoke_study(window, cx);
+        self.release_contributions(cx);
+        self.message
+            .get_or_insert("当前媒体无法使用该面板，请检查媒体和授权。");
+        cx.notify();
+        Ok(())
+    }
+
+    fn wait_preview(
+        &mut self,
+        page: &Page,
+        pending: runner::Pending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = &self.contributions.active else {
+            return;
+        };
+        let id = active.lease.id.clone();
+        let snapshot = self.plugin_center.read(cx).snapshot(
+            ProfileMode::Normal,
+            page.snapshot.filters,
+            Some(&active.lease.owner),
+        );
+        let waiting = Page::notification(
+            snapshot,
+            "正在等待插件通知，可随时取消。".to_owned(),
+            true,
+            cx,
+        );
+        if let Some(panel) = &mut self.plugins {
+            waiting.focus(Action::Refresh, window, cx);
+            panel.page = waiting.clone();
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = pending.recv().await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if !view
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|panel| Rc::ptr_eq(&panel.page, &waiting))
+                {
+                    return;
+                }
+                let Some(active) = view.contributions.active.as_ref() else {
+                    return;
+                };
+                let same = view.plugin_center.read(cx).inspect(|_, sessions| {
+                    sessions
+                        .iter()
+                        .any(|s| active.lease.id.belongs_to(s) && id.belongs_to(s))
+                }) == Some(true);
+                if !same {
+                    view.check_contributions(window, cx);
+                    return;
+                }
+                let owner = active.lease.owner.clone();
+
+                let message = if view.contribution_context(cx) != Some(active.context) {
+                    CHANGED.to_owned()
+                } else {
+                    match result {
+                        Ok(ready) => view
+                            .plugin_center
+                            .update(cx, |center, _| {
+                                center.finish_preview(active.context.profile, &active.lease, ready)
+                            })
+                            .unwrap_or_else(|error| error.to_owned()),
+                        Err(_) => "未能取得通知，已停止运行。".to_owned(),
+                    }
+                };
+                view.release_contributions(cx);
+                let snapshot = view.plugin_center.read(cx).snapshot(
+                    ProfileMode::Normal,
+                    waiting.snapshot.filters,
+                    Some(&owner),
+                );
+                let done =
+                    Page::notification(snapshot, format!("{}\n{message}", owner.id()), false, cx);
+                done.focus(Action::Refresh, window, cx);
+                if let Some(panel) = &mut view.plugins {
+                    panel.page = done;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl PluginCenter {
+    fn start_review(
+        &mut self,
+        snapshot: &Snapshot,
+        review: &Review,
+    ) -> Result<Started, &'static str> {
+        let profile = review.context.profile;
+        if self.next_activation(snapshot, profile, &review.offer) != Some(review.view) {
+            return Err(CHANGED);
+        }
+        let owner = snapshot
+            .current()
+            .and_then(|item| item.owner.registration())
+            .ok_or(CHANGED)?;
+        let selected = self.installation(profile, owner).ok_or(CHANGED)?;
+        let decisions = review.decisions()?;
+        let ttl = if review.offer.purpose == Purpose::Notifications {
+            10
+        } else {
+            3600
+        };
+        let expires = Instant::now() + Duration::from_secs(ttl);
+        let (lease, mut session) = self
+            .inspect(|index, _| Lease::issue(index, owner, review.scope, expires, decisions))
+            .ok_or(CHANGED)??;
+        let command = &review.offer.command;
+        let bound = match review.offer.purpose {
+            Purpose::Notifications => {
+                Bound::Preview(self.submit_preview(&lease, &mut session, selected, command)?)
+            }
+
+            Purpose::Compare => Bound::Comparison(
+                self.inspect(|index, _| {
+                    culling::Contribution::bind(
+                        index,
+                        &session,
+                        review.support(),
+                        owner,
+                        command,
+                        review.folder.ok_or(CHANGED)?,
+                    )
+                    .map_err(|_| NO_ROUTE)
+                })
+                .ok_or(CHANGED)??,
+            ),
+            _ => Bound::Learning(
+                self.inspect(|index, _| {
+                    study::Contribution::bind(
+                        index,
+                        &session,
+                        owner,
+                        review.scope,
+                        review.view,
+                        command,
+                        review.context.target.ok_or(CHANGED)?,
+                    )
+                })
+                .ok_or(CHANGED)??,
+            ),
+        };
+        self.publish_activation(review.view, &lease, session)?;
+        Ok(Started { lease, bound })
+    }
+}

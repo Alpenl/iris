@@ -56,7 +56,7 @@ pub(super) fn fresh_for(headers: &BTreeMap<String, String>) -> Option<Duration> 
         lifetime = Some(parse_decimal_u64(value.trim()).ok()?);
     }
     let left = lifetime?.checked_sub(age)?.min(15);
-    (left > 0).then(|| Duration::from_secs(left))
+    (left > 0).then_some(Duration::from_secs(left))
 }
 
 pub(super) fn verify(
@@ -67,6 +67,7 @@ pub(super) fn verify(
 ) -> Result<(), ReadError> {
     match status {
         206 => {}
+        408 | 429 | 500 | 502..=504 => return Err(ReadError::Transport),
         401 | 403 | 300..=399 => return Err(ReadError::Denied),
         404 | 410 | 412 | 416 => return Err(ReadError::Changed),
         _ => return Err(ReadError::InvalidResponse),
@@ -132,6 +133,9 @@ mod tests {
         assert_eq!(check(206, &headers), Ok(()));
         assert_eq!(check(200, &headers), Err(ReadError::InvalidResponse));
         assert_eq!(check(307, &headers), Err(ReadError::Denied));
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert_eq!(check(status, &headers), Err(ReadError::Transport));
+        }
         for status in [412, 416] {
             assert_eq!(check(status, &headers), Err(ReadError::Changed));
         }
