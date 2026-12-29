@@ -1,6 +1,8 @@
 //! Playback rules. No engine, window, filesystem or persistence handles.
 #![forbid(unsafe_code)]
 
+mod time_parse;
+
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -40,6 +42,21 @@ pub struct State {
     pub paused: bool,
     pub ended: bool,
     pub volume: u8,
+}
+
+impl State {
+    /// Parse against the observed clock at submission, never a speculative seek.
+    pub fn jump(&self, input: &str) -> Option<Action> {
+        let total = self.duration?;
+        let position = time_parse::parse_jump_timestamp(
+            input,
+            self.position.as_secs_f64(),
+            total.as_secs_f64(),
+        )?;
+        Duration::try_from_secs_f64(position)
+            .ok()
+            .map(|t| Action::Seek(t.min(total)))
+    }
 }
 
 impl Default for State {
@@ -166,6 +183,22 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_requires_a_real_duration_and_does_not_optimistically_seek() {
+        let mut state = State::default();
+        assert_eq!(state.jump("45%"), None);
+        state.duration = Some(Duration::from_secs(10));
+        state.position = Duration::from_secs(3);
+        for spec in ["00:06", "+3", "60%", "6.0"] {
+            assert_eq!(state.jump(spec), Some(Action::Seek(Duration::from_secs(6))));
+        }
+        for bad in ["时间", "00:60", "10.001", "0x00", "NaN", "1e5"] {
+            assert_eq!(state.jump(bad), None, "{bad}");
+        }
+        assert_eq!(state.jump("-30"), Some(Action::Seek(Duration::ZERO)));
+        assert_eq!(state.position, Duration::from_secs(3));
+    }
 
     #[test]
     fn generation_never_wraps_or_revives_a_closed_session() {

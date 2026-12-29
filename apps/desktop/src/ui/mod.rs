@@ -10,9 +10,16 @@ use iris_media::{Error, Playback};
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 mod controls;
+mod jump;
+
+const TEXT: u32 = 0xe5e6e8;
+const SECONDARY: u32 = 0x9c9ea4;
+const ACCENT: u32 = 0xeb713f;
+const LINE: u32 = 0x303238;
+const HOVER: u32 = 0x272a30;
 
 #[cfg(feature = "devtools")]
-pub(crate) type Probe = fn(&gpui::Entity<Desktop>, &mut Window, &mut App);
+pub(crate) type Probe = fn(&gpui::Entity<Desktop>, &mut Window, &mut App, PathBuf);
 
 pub fn launch(
     scope: startup::Scope,
@@ -28,12 +35,13 @@ pub fn launch(
             let result = cx.open_window(platform::options(cx), move |window, cx| {
                 let root = cx.new(|cx| Desktop::new(window, cx));
                 if let Some(file) = path {
+                    #[cfg(feature = "devtools")]
+                    let trial = probe.map(|start| (start, file.clone()));
                     root.update(cx, |view, cx| view.open(file, window, cx));
-                }
-
-                #[cfg(feature = "devtools")]
-                if let Some(start) = probe {
-                    start(&root, window, cx);
+                    #[cfg(feature = "devtools")]
+                    if let Some((start, input)) = trial {
+                        start(&root, window, cx, input);
+                    }
                 }
                 // Keep the owner alive even if the platform releases the root view
                 // before the quit future runs. Wait for native shutdown off-thread.
@@ -56,10 +64,9 @@ pub fn launch(
                         let cleaned = scope.is_none_or(|scope| scope.finish().is_ok());
                         if !released || !cleaned {
                             cleanup.set(Err("session cleanup failed"));
-                            return;
                         }
                         #[cfg(feature = "devtools")]
-                        if probe.is_some() {
+                        if released && cleaned && probe.is_some() {
                             println!("iris-probe: shutdown finished");
                         }
                     }
@@ -93,6 +100,8 @@ pub(crate) struct Desktop {
     pub(crate) focus: FocusHandle,
     pub(crate) open_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
+    jump: Option<jump::Jump>,
+    jump_focus: FocusHandle,
     time_focus: FocusHandle,
     volume_focus: FocusHandle,
     screen_focus: FocusHandle,
@@ -129,9 +138,11 @@ impl Desktop {
             focus,
             open_focus: tab(0),
             toggle_focus: tab(1),
-            time_focus: tab(2),
-            volume_focus: tab(3),
-            screen_focus: tab(4),
+            jump: None,
+            jump_focus: tab(2),
+            time_focus: tab(3),
+            volume_focus: tab(4),
+            screen_focus: tab(5),
         }
     }
 
@@ -211,20 +222,16 @@ impl Desktop {
         .detach();
     }
 
-    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.player.open(path) else {
             return;
         };
         let id = request.id();
         self.retire(cx);
+        self.jump = None;
         self.replace_image(None, window);
         self.message = None;
-        self.title = request
-            .path()
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        self.title = startup::file_title(request.path());
         window.focus(&self.focus, cx);
         if let Some(previous) = self.retiring.clone() {
             cx.notify();
@@ -275,6 +282,7 @@ impl Desktop {
     fn failed(&mut self, id: LoadId, window: &mut Window, cx: &mut Context<Self>) {
         if self.player.failed(id) {
             self.retire(cx);
+            self.jump = None;
             self.replace_image(None, window);
             self.message = Some("无法播放此文件，请检查文件是否完整或选择其他文件");
             window.focus(&self.open_focus, cx);
@@ -317,12 +325,15 @@ impl Desktop {
 
     fn replace_image(&mut self, frame: Option<Arc<RenderImage>>, window: &mut Window) {
         if let Some(old) = std::mem::replace(&mut self.frame, frame) {
-            // The atlas defers disposal until both in-flight scenes release it.
+            // GPUI evicts the atlas entry after the scenes stop referencing it.
             let _ = window.drop_image(old);
         }
     }
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.jump.is_some() {
+            return;
+        }
         #[cfg(feature = "devtools")]
         if action == Action::Toggle {
             self.toggles += 1;

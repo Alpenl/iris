@@ -48,6 +48,14 @@ impl Scope {
     }
 }
 
+/// Only the final component is shown. Do not alter the granted file path.
+pub fn file_title(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(iris_base::text::is_control_or_bidi, "�")
+}
+
 pub fn local_file(path: PathBuf) -> Result<PathBuf, &'static str> {
     const INVALID: &str = "expected a readable local file";
     if !path.is_file() {
@@ -61,6 +69,13 @@ pub fn local_file(path: PathBuf) -> Result<PathBuf, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_keeps_the_file_name_without_path_or_format_overrides() {
+        let path = PathBuf::from("a/私有/01\n\u{202e}中文 #1.mp4");
+        assert_eq!(file_title(&path), "01��中文 #1.mp4");
+        assert!(path.to_string_lossy().contains('\u{202e}'));
+    }
 
     #[test]
     fn simultaneous_scopes_do_not_share_lock_or_lifetime() {

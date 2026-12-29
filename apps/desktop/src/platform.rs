@@ -1,5 +1,7 @@
 //! Per-platform window creation. All controls use the same GPUI tree.
 #[cfg(all(feature = "devtools", target_os = "macos"))]
+pub(crate) mod macos_input;
+#[cfg(all(feature = "devtools", target_os = "macos"))]
 pub(crate) mod macos_probe;
 #[cfg(all(feature = "devtools", target_os = "macos"))]
 pub(crate) mod macos_sample;

@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT};
 use crate::platform::{TITLE_HEIGHT, TITLE_INSET};
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, ObjectFit, Orientation, Pixels,
@@ -7,11 +7,6 @@ use gpui::{
 use iris_app::{Action, Phase};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-const TEXT: u32 = 0xe5e6e8;
-const SECONDARY: u32 = 0x9c9ea4;
-const ACCENT: u32 = 0xeb713f;
-const LINE: u32 = 0x303238;
-const HOVER: u32 = 0x272a30;
 const PLAY: &[u8] = include_bytes!("../../../../Resources/Icons/play.svg");
 const PAUSE: &[u8] = include_bytes!("../../../../Resources/Icons/pause.svg");
 const OPEN: &[u8] = include_bytes!("../../../../Resources/Icons/folder-open.svg");
@@ -54,6 +49,9 @@ fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
 
 impl Desktop {
     fn activate(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
+        if self.jump.is_some() {
+            return;
+        }
         match button {
             Button::Open => self.choose(window, cx),
             Button::Toggle => self.perform(Action::Toggle, cx),
@@ -239,7 +237,16 @@ impl Desktop {
     fn key(&mut self, key: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &key.keystroke;
         let modifiers = stroke.modifiers;
-        if (modifiers.platform || modifiers.control) && stroke.key == "o" {
+        if self.jump.is_some()
+            && !((modifiers.platform || modifiers.control)
+                && matches!(stroke.key.as_str(), "q" | "w"))
+        {
+            self.jump_key(key, window, cx);
+            return;
+        }
+        if (modifiers.platform || modifiers.control) && stroke.key == "g" && !modifiers.alt {
+            self.begin_jump(window, cx);
+        } else if (modifiers.platform || modifiers.control) && stroke.key == "o" {
             self.choose(window, cx);
         } else if (modifiers.platform || modifiers.control)
             && matches!(stroke.key.as_str(), "q" | "w")
@@ -248,9 +255,14 @@ impl Desktop {
         } else if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         } else {
-            let button_focused = [&self.open_focus, &self.toggle_focus, &self.screen_focus]
-                .iter()
-                .any(|handle| handle.is_focused(window));
+            let button_focused = [
+                &self.open_focus,
+                &self.toggle_focus,
+                &self.jump_focus,
+                &self.screen_focus,
+            ]
+            .iter()
+            .any(|handle| handle.is_focused(window));
             match stroke.key.as_str() {
                 "tab" if modifiers.shift => window.focus_prev(cx),
                 "tab" => window.focus_next(cx),
@@ -334,6 +346,13 @@ impl Render for Desktop {
                 v.child(
                     div()
                         .id("media-status")
+                        .when(active, |el| {
+                            el.absolute()
+                                .top(px(12.))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(rgba(0x101113ee))
+                        })
                         .role(Role::Status)
                         .aria_label(message)
                         .text_color(rgb(SECONDARY))
@@ -341,6 +360,28 @@ impl Render for Desktop {
                 )
             })
             .when(empty, |v| v.child(self.button(Button::Open, window, cx)));
+        let elapsed = time_label(state.position);
+        let weak = cx.weak_entity();
+        let clock =
+            div()
+                .id("jump-time")
+                .child(elapsed.clone())
+                .when_some(state.duration, |v, _| {
+                    v.role(Role::Button)
+                        .accessibility_id("jump-time")
+                        .aria_label("跳转到指定时间")
+                        .aria_value(elapsed)
+                        .track_focus(&self.jump_focus)
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgba(0))
+                        .hover(|s| s.text_color(rgb(ACCENT)))
+                        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(|view, _, window, cx| view.begin_jump(window, cx)))
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            let _ = weak.update(cx, |view, cx| view.begin_jump(window, cx));
+                        })
+                });
         let timeline = div()
             .h(px(20.))
             .flex_none()
@@ -351,7 +392,7 @@ impl Render for Desktop {
             .text_size(px(12.))
             .border_t_1()
             .border_color(rgb(LINE))
-            .child(time_label(state.position))
+            .child(clock)
             .when_some(state.duration, |v, total| {
                 v.child(self.slider(Slider::Time, cx))
                     .child(div().text_color(rgb(SECONDARY)).child(time_label(total)))
@@ -383,6 +424,7 @@ impl Render for Desktop {
         div()
             .id("player")
             .tab_group()
+            .relative()
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -395,6 +437,9 @@ impl Render for Desktop {
             .child(header)
             .child(stage)
             .when(active, |v| v.child(timeline).child(footer))
+            .when_some(self.jump.as_ref(), |v, jump| {
+                v.child(self.jump_overlay(jump, cx))
+            })
     }
 }
 

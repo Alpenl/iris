@@ -858,7 +858,7 @@ FORBIDDEN_MEDIA_DEPS = (FORBIDDEN_APP_DEPS - {"iris-mpv", "iris-media"}) | {"iri
 def check_workspace_edges(pkgs: dict):
     """Cargo resolves alias names. Include optional, target, build and test edges."""
     allowed = {
-        "iris": {"iris-app", "iris-media"}, "iris-app": {"iris-core"}, "iris-core": set(),
+        "iris": {"iris-app", "iris-media", "iris-base"}, "iris-app": {"iris-core"}, "iris-core": set(),
         "iris-media": {"iris-base", "iris-core", "iris-mpv"},
         "iris-mpv": set(), "iris-base": set(), "iris-updater": {"iris-base"},
         "iris-api": set(), "iris-plugin-sdk": {"iris-api"},

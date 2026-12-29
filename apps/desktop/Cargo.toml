@@ -11,12 +11,14 @@ devtools = ["dep:objc", "dep:raw-window-handle", "dep:block2"]
 
 [dependencies]
 iris-app = { path = "../../crates/iris-app" }
+iris-base = { path = "../../crates/iris-base" }
 iris-media = { path = "../../crates/iris-media" }
 tempfile = "3.27"
 async-channel = "2"
 gpui.workspace = true
 futures.workspace = true
 image.workspace = true
+unicode-segmentation = "1.14"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos = { workspace = true, features = ["font-kit", "runtime_shaders"] }

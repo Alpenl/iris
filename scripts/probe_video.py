@@ -34,16 +34,21 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path) -> N
     rows = [row.removeprefix("iris-probe: ") for row in output.splitlines()
             if row.startswith("iris-probe: ") and not row.startswith("iris-probe: tick ")]
     expected = ["created", "red", "AXButton pressed", "paused once", "volume 37",
-                "blue", "keyboard resumed once", "delayed release", "shutdown finished"]
+                "overlay", "native composition committed", "blue", "keyboard resumed once",
+                "cancel restored focus", "reopened", "delayed release", "shutdown finished"]
     if len(rows) != len(expected):
         raise RuntimeError("missing or duplicated window evidence")
     for name, row in zip(expected, rows, strict=True):
-        if name in ("red", "blue"):
+        if name in ("red", "overlay", "blue", "reopened"):
             match = re.fullmatch(name + r" (\d{1,3}) (\d{1,3}) (\d{1,3})", row)
             if not match:
                 raise RuntimeError(f"invalid {name} sample")
             r, g, b = map(int, match.groups())
-            main, other = (r, b) if name == "red" else (b, r)
+            if name == "overlay":
+                if not 8 <= max(r, g, b) <= 100:
+                    raise RuntimeError("incorrect overlay sample")
+                continue
+            main, other = (r, b) if name in ("red", "reopened") else (b, r)
             if not 175 <= main <= 255 or max(other, g) > 80:
                 raise RuntimeError(f"incorrect {name} sample")
         elif row != name:

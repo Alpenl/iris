@@ -38,7 +38,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(Path(self.packages["iris"]["manifest_path"]), entry)
         self.assertEqual(self.metadata["workspace_default_members"], [self.packages["iris"]["id"]])
         self.assertFalse((ROOT / "crates/iris/Cargo.toml").exists())
-        for key, required in (("iris", "iris-app"), ("iris-app", "iris-core")):
+        for key, required in (("iris", "iris-app"), ("iris", "iris-base"), ("iris", "iris-media"),
+                              ("iris-app", "iris-core")):
             self.assertIn(required, {d["name"] for d in self.packages[key]["dependencies"] if not d["kind"]})
 
     def test_pure_domain_and_headless_application(self):

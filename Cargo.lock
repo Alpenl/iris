@@ -2442,10 +2442,12 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "iris-app",
+ "iris-base",
  "iris-media",
  "objc",
  "raw-window-handle",
  "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]

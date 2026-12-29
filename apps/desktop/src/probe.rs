@@ -1,27 +1,30 @@
 //! Explicit macOS development probe. The external driver supplies synthetic media
 //! and treats missing or repeated events, diagnostics and a stalled exit as failure.
 use crate::{
-    platform::{macos_probe, macos_sample},
+    platform::{macos_input, macos_probe, macos_sample},
     ui::Desktop,
 };
 use futures::FutureExt;
 use gpui::{App, Entity, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, Window, px, size};
 use iris_app::{Action, Phase};
 use std::{
+    path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App) {
+pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, file: PathBuf) {
     println!("iris-probe: created");
     Probe {
         root: root.clone(),
         stage: Stage::Red,
+        file,
         tick: 0,
         deadline: Instant::now() + Duration::from_secs(14),
         sample: None,
+        input: None,
     }
     .schedule(window);
 }
@@ -32,18 +35,25 @@ enum Stage {
     Pausing,
     Paused(Duration, Instant),
     Volume,
+    Overlay,
+    Input(u32),
     Blue,
     OpenFocus,
     PlayFocus,
     Resumed,
+    Cancel,
+    Reopen,
+    Restarted,
 }
 
 struct Probe {
     root: Entity<Desktop>,
     stage: Stage,
+    file: PathBuf,
     deadline: Instant,
     tick: usize,
     sample: Option<mpsc::Receiver<Result<[u8; 3]>>>,
+    input: Option<mpsc::Receiver<Result<()>>>,
 }
 
 impl Probe {
@@ -158,11 +168,62 @@ impl Probe {
             }
             Stage::Volume if state.volume == 37 => {
                 println!("iris-probe: volume 37");
+                let focus = view.toggle_focus.clone();
+                window.focus(&focus, cx);
                 window.resize(size(px(720.), px(480.)));
-                self.root.update(cx, |view, cx| {
-                    view.perform(Action::Seek(Duration::from_secs(6)), cx)
-                });
-                self.stage = Stage::Blue;
+                send_key("cmd-g", window, cx)?;
+                self.stage = Stage::Overlay;
+            }
+            Stage::Overlay if window.bounds().size.width <= px(725.) => {
+                if !macos_probe::input(window)? {
+                    window.refresh();
+                    return Ok(false);
+                }
+                if let Some([r, g, b]) = self.color(window)? {
+                    if r > 100 || g > 100 || b > 100 || r.max(g).max(b) < 8 {
+                        return Ok(false);
+                    }
+                    println!("iris-probe: overlay {r} {g} {b}");
+                    self.stage = Stage::Input(0);
+                }
+            }
+            Stage::Input(version) => {
+                if let Some(rx) = &self.input {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => {
+                            self.input = None;
+                            self.stage = Stage::Input(version + 1);
+                        }
+                        Ok(Err(error)) => return Err(error),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            return Err("native input interrupted");
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    return Ok(false);
+                }
+                let focus = view
+                    .probe_draft(cx, version)
+                    .ok_or("unexpected input draft")?;
+                if !focus.is_focused(window) || phase != Phase::Paused || view.toggles != 1 {
+                    return Err("input focus or playback changed");
+                }
+                let step = match version {
+                    0 => macos_input::Step::Mark,
+                    1 => macos_input::Step::Commit,
+                    2 => macos_input::Step::Replace,
+                    _ => {
+                        println!("iris-probe: native composition committed");
+                        send_key("enter", window, cx)?;
+                        self.stage = Stage::Blue;
+                        return Ok(false);
+                    }
+                };
+                let root = self.root.clone();
+                let target = focus.clone();
+                self.input = Some(macos_input::run(window, cx, &focus, step, move |cx| {
+                    root.read(cx).probe_draft(cx, version).as_ref() == Some(&target)
+                }));
             }
             Stage::Blue
                 if phase == Phase::Paused
@@ -174,6 +235,9 @@ impl Probe {
                         // The playback clock can acknowledge the seek before the new
                         // frame reaches the compositor. Poll the actual window again.
                         return Ok(false);
+                    }
+                    if !view.toggle_focus.is_focused(window) || macos_probe::input(window)? {
+                        return Err("dialog focus or native node leaked after submission");
                     }
                     println!("iris-probe: blue {r} {g} {b}");
                     let focus = self.root.read(cx).focus.clone();
@@ -203,7 +267,51 @@ impl Probe {
                     return Err("Space was invoked more than once");
                 }
                 println!("iris-probe: keyboard resumed once");
-                return Ok(true);
+                send_key("cmd-g", window, cx)?;
+                self.stage = Stage::Cancel;
+            }
+            Stage::Cancel if macos_probe::input(window)? => {
+                if view
+                    .probe_draft(cx, 0)
+                    .is_none_or(|focus| !focus.is_focused(window))
+                {
+                    return Err("dialog did not reset its draft");
+                }
+                send_key("escape", window, cx)?;
+                self.stage = Stage::Reopen;
+            }
+            Stage::Reopen if !macos_probe::input(window)? => {
+                if !view.toggle_focus.is_focused(window)
+                    || phase != Phase::Playing
+                    || state.position < Duration::from_secs(6)
+                    || view.toggles != 2
+                {
+                    return Err("cancel moved playback or lost focus");
+                }
+                println!("iris-probe: cancel restored focus");
+                self.root
+                    .update(cx, |view, cx| view.open(self.file.clone(), window, cx));
+                let next = self.root.read(cx);
+                if next.player.phase() != Phase::Opening || next.frame.is_some() {
+                    return Err("new load retained a stale frame");
+                }
+                self.stage = Stage::Restarted;
+            }
+            Stage::Restarted
+                if phase == Phase::Playing
+                    && view.frame.is_some()
+                    && state.position > Duration::from_millis(120) =>
+            {
+                if state.volume != 37 || state.position >= Duration::from_secs(5) {
+                    return Err("reopened file lost volume or carried over old position");
+                }
+                if let Some([r, g, b]) = self.color(window)? {
+                    if r < 175 || g > 80 || b > 80 {
+                        return Err("reopened window did not return to red");
+                    }
+                    println!("iris-probe: reopened {r} {g} {b}");
+                    return Ok(true);
+                }
             }
             _ => {}
         }
@@ -224,4 +332,24 @@ fn send_key(name: &str, window: &mut Window, cx: &mut App) -> Result<()> {
     );
     window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
     Ok(())
+}
+
+impl Desktop {
+    pub(crate) fn probe_draft(&self, cx: &gpui::App, expected: u32) -> Option<gpui::FocusHandle> {
+        let field = self.active_input(cx)?;
+        let draft = &field.draft;
+        let text = match expected {
+            0 => "",
+            1 | 2 => "时间",
+            3 => "00:06",
+            _ => return None,
+        };
+        (draft.revision == expected
+            && draft.text == text
+            && draft.mark.is_some() == (expected == 1)
+            && draft.error.is_none()
+            && draft.caret == text.len()
+            && draft.anchor == draft.caret)
+            .then(|| field.focus.clone())
+    }
 }

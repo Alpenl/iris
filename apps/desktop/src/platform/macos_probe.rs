@@ -7,15 +7,24 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// The first query activates AccessKit. Retry on a later frame while the node is absent.
 pub(crate) fn inspect(window: &gpui::Window, expected: &str) -> Result<bool, &'static str> {
-    query(window, expected, false)
+    query(window, expected, "AXButton", false)
 }
 
 /// A true result means AX accepted the press. Verify its effect separately and never retry it.
 pub(crate) fn press(window: &gpui::Window, expected: &str) -> Result<bool, &'static str> {
-    query(window, expected, true)
+    query(window, expected, "AXButton", true)
 }
 
-fn query(window: &gpui::Window, expected: &str, activate: bool) -> Result<bool, &'static str> {
+pub(crate) fn input(window: &gpui::Window) -> Result<bool, &'static str> {
+    query(window, "seek-field", "AXTextField", false)
+}
+
+fn query(
+    window: &gpui::Window,
+    expected: &str,
+    expected_role: &str,
+    activate: bool,
+) -> Result<bool, &'static str> {
     if expected.trim().is_empty() || !window.is_a11y_enabled() {
         return Err("AX probe needs a control identifier and an accessible window");
     }
@@ -74,10 +83,11 @@ fn query(window: &gpui::Window, expected: &str, activate: bool) -> Result<bool, 
         };
         let role: *mut Object = msg_send![button, accessibilityRole];
         let title: *mut Object = msg_send![button, accessibilityTitle];
-        if !matches_text(role, |s| s == "AXButton")
-            || !matches_text(title, |s| !s.trim().is_empty())
-        {
-            return Err("expected a named AXButton");
+        if !matches_text(role, |s| s == expected_role) {
+            return Err("incorrect native accessibility role");
+        }
+        if !matches_text(title, |s| !s.trim().is_empty()) {
+            return Err("native control missing accessible name");
         }
         if activate {
             let enabled: BOOL = msg_send![button, isAccessibilityEnabled];
