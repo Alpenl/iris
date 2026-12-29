@@ -272,7 +272,7 @@ class NativeWindowTests(unittest.TestCase):
         pipeline = (Path(__file__).resolve().parents[1] / ".github/workflows/check.yml").read_text(encoding="utf-8")
         linux = pipeline.split("\n  linux-native:", 1)[1].split("\n  macos:", 1)[0]
         for token in ("mesa-vulkan-drivers", "xvfb", "weston", "dbus-run-session", "ldd target/debug/iris",
-                      "cargo build --locked -p iris --features iris/devtools", "scripts/probe_native_window.py",
+                      "cargo build --locked -p iris --features iris/devtools", "scripts/dev.py test playback --bin target/debug/iris",
                       "--session linux-wayland --weston", "--session linux-x11"):
             self.assertIn(token, linux)
         self.assertEqual(linux.count("xvfb-run -a -e /dev/stderr"), 2)

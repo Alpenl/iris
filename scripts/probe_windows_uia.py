@@ -267,7 +267,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
             if ($nodes.Count -eq 1) { $nodes[0] }
         }
         foreach ($id in 'transport', 'position', 'volume', 'jump-time', 'open', 'screen',
-                 'speed-options', 'subtitle-settings', 'audio-settings', 'mute', 'ab-loop-action', 'ab-loop',
+                 'speed-options', 'subtitle-settings', 'audio-output-settings', 'audio-settings', 'mute', 'ab-loop-action', 'ab-loop',
                  'chapter-position', 'prev-chapter', 'next-chapter', 'input-status', 'input-play',
                  'input-previous', 'input-next', 'help-feedback', 'new-window', 'gallery', 'open-palette') {
             if (Find-IrisNode $id) { throw 'exposed background' }
@@ -356,6 +356,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         Test-IrisRange 'position' 1.5 $false
         $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
+        $null = Get-IrisTab 'audio-output-settings' '音频输出与音效'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
 
         # The audio panel owns Return and Escape. Enabling gain is explicit,
@@ -375,6 +376,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $null = Get-IrisFocus 'volume' '音量' $false
         $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
+        $null = Get-IrisTab 'audio-output-settings' '音频输出与音效'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         Send-IrisKey 13
         $panel = Get-IrisDialog
@@ -389,6 +391,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $null = Get-IrisFocus 'volume' '音量' $false
         $null = Get-IrisTab 'speed-options' '播放速度设置'
         $null = Get-IrisTab 'subtitle-settings' '外挂字幕与同步'
+        $null = Get-IrisTab 'audio-output-settings' '音频输出与音效'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         $mute = Get-IrisTab 'mute' '静音'
         Invoke-IrisButton $mute
@@ -507,6 +510,7 @@ def validate(pid, output, *, m2=False):
         opened = "open ControlType.Button 打开文件 focus=True"
         speed = "speed-options ControlType.Button 播放速度设置 focus=True"
         subtitles = "subtitle-settings ControlType.Button 外挂字幕与同步 focus=True"
+        output_settings = "audio-output-settings ControlType.Button 音频输出与音效 focus=True"
         audio = "audio-settings ControlType.Button 音轨与音画同步 focus=True"
         panel = "dialog ControlType.Window 音轨与音画同步 background=hidden"
         boost = "audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True"
@@ -522,9 +526,9 @@ def validate(pid, output, *, m2=False):
         expected.extend([
             play, first, time + "0/1.5/10", opened, play, jump, time + "focus=True", mark,
             volume + "focus=True", level, time + "0/1.5/10",
-            speed, subtitles, audio, panel, boost, bound, audio, volume + "0/42/200", volume + "0/137/200",
-            volume + "focus=True", speed, subtitles, audio, panel, bound, "retired audio-close rejected", boost, audio, volume + "0/100/100",
-            level, volume + "focus=True", speed, subtitles, audio, mute, unmute, level, "screen ControlType.Button 全屏 focus=True",
+            speed, subtitles, output_settings, audio, panel, boost, bound, audio, volume + "0/42/200", volume + "0/137/200",
+            volume + "focus=True", speed, subtitles, output_settings, audio, panel, bound, "retired audio-close rejected", boost, audio, volume + "0/100/100",
+            level, volume + "focus=True", speed, subtitles, output_settings, audio, mute, unmute, level, "screen ControlType.Button 全屏 focus=True",
             "input-previous ControlType.Button 上一项 focus=True", next_input,
             "help-feedback ControlType.Button 帮助与反馈 focus=True",
             "new-window ControlType.Button 新建窗口 focus=True",

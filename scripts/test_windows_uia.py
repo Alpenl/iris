@@ -51,6 +51,7 @@ M2_ROWS = """\
 42 position ControlType.Slider 播放进度 0/1.5/10
 42 speed-options ControlType.Button 播放速度设置 focus=True
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
+42 audio-output-settings ControlType.Button 音频输出与音效 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 dialog ControlType.Window 音轨与音画同步 background=hidden
 42 audio-option-0 ControlType.Button 开启音量增益（上限 200%） focus=True
@@ -61,6 +62,7 @@ M2_ROWS = """\
 42 volume ControlType.Slider 音量 focus=True
 42 speed-options ControlType.Button 播放速度设置 focus=True
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
+42 audio-output-settings ControlType.Button 音频输出与音效 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 dialog ControlType.Window 音轨与音画同步 background=hidden
 42 audio-option-0 ControlType.Button 关闭音量增益（上限 100%） focus=True
@@ -72,6 +74,7 @@ M2_ROWS = """\
 42 volume ControlType.Slider 音量 focus=True
 42 speed-options ControlType.Button 播放速度设置 focus=True
 42 subtitle-settings ControlType.Button 外挂字幕与同步 focus=True
+42 audio-output-settings ControlType.Button 音频输出与音效 focus=True
 42 audio-settings ControlType.Button 音轨与音画同步 focus=True
 42 mute ControlType.Button 静音 focus=True
 42 mute ControlType.Button 取消静音 focus=True
@@ -180,7 +183,8 @@ class WindowsUIATests(unittest.TestCase):
         ):
             with self.subTest(before=before), self.assertRaises(RuntimeError):
                 probe.validate(42, M2_OBSERVATIONS.replace(before, after, 1), m2=True)
-        for left, right in (("speed-options", "subtitle-settings"), ("subtitle-settings", "audio-settings"), ("position", "prev-chapter"),
+        for left, right in (("speed-options", "subtitle-settings"), ("subtitle-settings", "audio-output-settings"),
+                            ("audio-output-settings", "audio-settings"), ("position", "prev-chapter"),
                             ("input-previous", "input-next"), ("help-feedback", "new-window"),
                             ("new-window", "gallery"), ("gallery", "open-palette")):
             first = next(i for i, row in enumerate(rows) if f" {left} " in row and "focus=True" in row)

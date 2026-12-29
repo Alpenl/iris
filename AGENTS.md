@@ -37,12 +37,14 @@
 
 ## 插件和已发布契约
 
+- 修改作者工具先看[独立 CLI](tools/cli/README.md)。从公开源码核对 `python3 -B tools/cli/sdk_reference.py`，用 `python3 -B scripts/test_sdk_reference.py` 重放漂移反例。模板重载只在隔离预览中运行。旧包可读、安装、授权、运行和撤销分开检查。
 - 配置、单文件 JS、TS 与轻量 JSX、Rust/Wasm 共用语义控件。TS/JSX 构建为 JS，不引入额外运行时。来源对授权资源保留未知格式，不能依插件后缀预筛。官方、随附、社区插件同用[公开契约](docs/PLUGINS.md)、沙箱和权限。安装不预授权。基于声明和实际能力绑定服务。新能力同步更新契约、绑定、SDK、参考、最小样例和兼容测试。示例声明真实最低需求，禁止为了本体改动批量提高接口版本。按[稳定、实验与内部契约](docs/PLUGINS.md#版本与契约演进)审查行为变化和退役，包含错误、顺序、单位和取消。
 - `iris-api` 与 `iris-plugin-sdk` 在 crates.io 的版本不可覆盖。改变发布内容或清理旧协议时，在同一 PR 为相应包使用新的未发布补丁号，重建受影响的官方产物与清单。现行源码涉及这两个包或 `iris-plugin-guides`、`iris-plugin-webdav` 时必须校验或更新 `Resources/Plugins/` 及摘要。保留已发布包、安装身份和历史恢复记录。
 - [升级测试](scripts/release/verify_upgrade.py)保护存量客户端的 `latest.json`、`latest.json.sig` 和 `IRIS-DELTA v1`。旧端切换和真实包全量复验按[发行规范](docs/RELEASE.md)。首次交接分列[原样兼容、协同迁移、尚未解决](docs/PLUGINS.md#首次切换的旧包交接)。旧端保留共享 latest，Next 使用独立更新入口。不得用过渡版本、未核实提示或标签复用代替并排实测。旧原包、受控来源和已交接来源分列，作者未回信按是否必须迁移判断，缺包和必要交接未完成仍阻断切换。
 
 ## 文档和自动化
 
+- 当前控件预览用 [ui_gallery 开发样例](docs/DEVELOPMENT.md#打开控件预览)。先跑 `python3 -B scripts/dev.py test playback --workspace`，再按[窗口与资料复验](docs/TESTING.md#窗口与资料复验)核对对应平台。显式区分普通构建、开发构建、可见桌面及自动化显示环境。
 - 遵循[静态检查与格式化](docs/ENGINEERING.md)。规则变化先重放应失败和应通过的独立样本，优先用语言与类型系统。自动修复仅限可证明等价的修改。禁止自动改产品行为、接口下限、权限、批准条件、金样或忽略项。
 - 验包时区分本地打包和正式资格。正式路径只接收匹配校验器验证的同份归档，缺工具、`UNVERIFIED`、版本与摘要不符均阻断。
 

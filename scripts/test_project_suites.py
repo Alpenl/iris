@@ -65,6 +65,10 @@ class ProjectSuiteTests(unittest.TestCase):
             "test_iris_governance.py", "test_iris_evidence.py", "test_user_docs.py",
             "test_next_workspace.py", "test_legacy_snapshot.py", "test_component_probe.py",
             "test_video_probe.py", "test_plugin_ui_probe.py", "test_webdav_probe.py",
+            "test_gallery_uia.py", "test_dev.py", "test_playback_probes.py",
+            "test_profile_uia.py", "test_feedback_uia.py", "test_ui_gallery.py",
+            "test_sdk_reference.py",
+            "test_next_install.py", "test_verify_payload.py",
             "test_community_plugins.py", "test_windows_uia.py", "test_timeline_probe.py", "test_fetch_media_sdk.py",
         )
         empty = self.project()

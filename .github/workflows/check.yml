@@ -314,16 +314,18 @@ jobs:
           target/debug/iris --check-startup
           cargo test --locked -p iris -p iris-media -p iris-mpv
           python3 -B scripts/dev.py test playback
+      - name: Verify development-only probes and control gallery
+        run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
       - name: Build the development-only native window probe
         run: cargo build --locked -p iris --features iris/devtools
       - name: Verify X11 window, frames and keyboard in a private X server
         run: |
           xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
-            python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-x11
+            python3 -B scripts/dev.py test playback --bin target/debug/iris --session linux-x11
       - name: Verify Wayland window, frames and keyboard on a separate nested Weston
         run: |
           xvfb-run -a -e /dev/stderr -s '-screen 0 1366x900x24 -nolisten tcp' dbus-run-session -- \
-            python3 -B scripts/probe_native_window.py --bin target/debug/iris --session linux-wayland --weston
+            python3 -B scripts/dev.py test playback --bin target/debug/iris --session linux-wayland --weston
   # Preserve job IDs for dependencies. New display names cannot satisfy the
   # legacy release gate. M5 must establish its own desktop acceptance matrix.
   macos:
@@ -514,6 +516,9 @@ jobs:
       - name: Check Next desktop startup
         if: steps.workspace_tests.outcome == 'success'
         run: cargo run --locked -p iris -- --check-startup
+      - name: Verify development-only probes and control gallery
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
         run: cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
@@ -714,6 +719,9 @@ jobs:
       - name: Check Next desktop startup
         if: steps.workspace_tests.outcome == 'success'
         run: cargo run --locked -p iris -- --check-startup
+      - name: Verify development-only probes and control gallery
+        if: steps.workspace_tests.outcome == 'success'
+        run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
       - name: Build the standalone updater for DLL import checks
         id: build_updater
         if: steps.workspace_tests.outcome == 'success'

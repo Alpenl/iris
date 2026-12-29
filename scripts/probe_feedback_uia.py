@@ -1,0 +1,496 @@
+"""Probe local feedback in a temporary devtools profile on an idle Windows desktop.
+
+Checks UIA values, focus, stale commands and draft ownership. No clipboard
+commands, file pickers, report exports or real user content are involved.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+
+if __package__:
+    from . import probe_profile_uia as profile
+else:
+    import probe_profile_uia as profile
+
+
+# Extend the existing private helper process. Only the original owned HWND
+# and the second window created through its New Window action are eligible.
+EDGES = r"""
+public static bool FeedbackEdge(IntPtr hwnd, int pid, int key, bool down) {
+    if (key != 13 && key != 117) return false; // Return, F6
+    int scan = (int)MapVirtualKeyW((uint)key, 0);
+    int flags = 1 | (scan << 16) | (down ? 0 : unchecked((int)0xc0000000));
+    return scan != 0 && Active(hwnd, pid) && PostMessageW(hwnd, down ? 0x100u : 0x101u,
+        (IntPtr)key, (IntPtr)flags);
+}
+
+public static bool OwnedTransition(int pid) {
+    IntPtr active = GetForegroundWindow();
+    int owner;
+    return active == IntPtr.Zero || (GetWindowThreadProcessId(active, out owner) != 0 && owner == pid);
+}
+"""
+
+
+COMMON = r"""
+    function Invoke-Feedback($id, $label, $tab = $false) {
+        if ($id -cnotin 'help-feedback', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
+            'feedback-help', 'feedback-save', 'feedback-replace', 'feedback-preview', 'feedback-edit',
+            'feedback-delete', 'feedback-restore', 'feedback-errors', 'new-window') { throw 'unsafe action' }
+        if ($privateMode -and $id -cnotin 'help-feedback', 'palette-feedback', 'feedback-errors',
+            'feedback-preview') { throw 'private action' }
+        if ($tab) { $button = Get-IrisTab $id $label }
+        else { $button = Get-IrisFocus $id $label $true }
+        Assert-IrisOwner $button
+        if (!$button.Current.HasKeyboardFocus -or $button.Current.AutomationId -cne $id) { throw 'lost action' }
+        Invoke-IrisButton $button
+    }
+
+    function Get-FeedbackStatus($label) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::StatusBar)
+        $null = Wait-Iris 'feedback-status' {
+            $page = Find-IrisNode 'feedback-dialog'
+            if (!$page) { return }
+            foreach ($node in $page.FindAll($scope, $condition)) {
+                Assert-IrisOwner $node
+                if ($node.Current.Name -ceq $label) {
+                    [Console]::WriteLine(('{0} status {1}' -f $player.Id, $node.Current.Name))
+                    return $true
+                }
+            }
+        }
+    }
+
+    function Assert-FeedbackPrivate($body) {
+        # A stale status or help text can expose a draft even without a button.
+        # Inspect only descendants of our active HWND. Never emit their text.
+        $script:stage = 'feedback-private'
+        Assert-IrisOwner $window
+        $nodes = $window.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition)
+        if (!$nodes.Count) { throw 'empty tree' }
+        foreach ($node in $nodes) {
+            Assert-IrisOwner $node
+            $value = $node.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true)
+            foreach ($part in $node.Current.Name, $node.Current.HelpText, $value) {
+                if ($part -is [string] -and ($part -match '合成反馈[甲乙丙]|未保存的临时文字|本机有已保存的文字草稿' -or
+                    (!$body -and $part.Contains('合成私密反馈')))) { throw 'ordinary data exposed' }
+            }
+        }
+        [Console]::WriteLine(('{0} ordinary text hidden' -f $player.Id))
+    }
+
+    function Get-FeedbackPage($title, $choices, $name, $body) {
+        $page = Get-ProfileDialog $title
+        if ($page.Current.AutomationId -cne 'feedback-dialog') { throw 'unexpected page' }
+        $editing = $title -ceq '帮助与离线反馈'
+        $id = if ($editing) { 'feedback-field' } else { 'feedback-body' }
+        $role = if ($editing) { $types::Edit } else { $types::Document }
+        # The initial profile read temporarily exposes only a stop button.
+        $item = Wait-Iris 'feedback-page' {
+            if (Find-IrisNode 'feedback-stop' $page) { return }
+            $node = Find-IrisNode $id $page
+            if ($node -and $node.Current.HasKeyboardFocus) { $node }
+        }
+        if ($item.Current.ControlType -ne $role -or !$item.Current.IsKeyboardFocusable -or
+            $item.Current.Name -cne $name) { throw 'wrong content control' }
+        $value = $item.GetCurrentPattern($valuePattern).Current
+        if ($value.IsReadOnly -eq $editing) { throw 'unexpected edit authority' }
+        if ($null -eq $body) {
+            # Public help targets must be readable without copying or visiting.
+            foreach ($part in '源码与公开问题', '发行说明', '插件组织', '安全问题请私密报告') {
+                if (!$value.Value.Contains($part)) { throw 'missing help channel' }
+            }
+        } elseif (![string]::Equals([string]$value.Value, $body, [StringComparison]::Ordinal)) {
+            throw 'wrong content'
+        }
+        $script:focused = $item
+        Write-IrisNode $item ('focus=' + $item.Current.HasKeyboardFocus)
+        $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Button)
+        $ids = foreach ($button in $page.FindAll($scope, $condition)) {
+            Assert-IrisOwner $button
+            $info = $button.Current
+            if (!$info.AutomationId.StartsWith('feedback-') -or !$info.Name -or !$info.IsEnabled -or
+                !$info.IsKeyboardFocusable) { throw 'unexpected button' }
+            $info.AutomationId.Substring(9)
+        }
+        if (($ids -join ' ') -cne $choices) { throw 'wrong feedback authority' }
+        [Console]::WriteLine(('{0} choices {1}' -f $player.Id, ($ids -join ' ')))
+        if ($privateMode) { Assert-FeedbackPrivate $body }
+        return $item
+    }
+
+    function Get-FeedbackEdit($body, $stored) {
+        $buttons = if ($stored) { 'cancel help draft pick errors preview' } else { 'cancel help pick errors preview' }
+        return Get-FeedbackPage '帮助与离线反馈' $buttons '反馈内容' $body
+    }
+
+    function Open-Feedback($stored) {
+        Invoke-Feedback 'help-feedback' '帮助与反馈'
+        $guide = Get-ProfileDialog '帮助与入门'
+        $null = Get-ProfileSearch $guide
+        Invoke-Feedback 'palette-feedback' '离线反馈' $true
+        $field = Get-FeedbackEdit '' $stored
+        if ($stored) { Get-FeedbackStatus '本机有已保存的文字草稿，可先查看再恢复。' }
+        return $field
+    }
+
+    function Test-FeedbackReturn() {
+        $null = Get-IrisFocus 'help-feedback' '帮助与反馈' $false
+        foreach ($id in 'feedback-dialog', 'feedback-field', 'feedback-body', 'palette-search', 'palette-feedback') {
+            if (Find-IrisNode $id) { throw 'feedback still open' }
+        }
+    }
+
+    function Get-FeedbackDraft($text) {
+        Invoke-Feedback 'feedback-draft' '查看文字草稿'
+        $null = Get-FeedbackPage '本机文字草稿' 'back delete restore' '已保存的原文' $text
+    }
+
+    function Test-FeedbackReview($text, $actions) {
+        Invoke-Feedback 'feedback-preview' '预览反馈'
+        $null = Get-FeedbackPage '反馈预览' $actions '导出文字' $text
+    }
+
+    $valuePattern = [System.Windows.Automation.ValuePattern]::Pattern
+    $pause = Pause-IrisTrack
+    if ($privateMode) { Test-IrisStatus 'launch-mode' '隐私窗口（实验）' }
+    elseif (Find-IrisNode 'launch-mode') { throw 'unexpected launch mode' }
+"""
+
+
+CHANGE = r"""
+    function Send-FeedbackF6() {
+        Assert-IrisOwner $script:focused
+        if (!$script:focused.Current.HasKeyboardFocus -or
+            $script:focused.Current.AutomationId -cnotin 'feedback-field', 'feedback-cancel' -or
+            ![IrisProbe.Window]::FeedbackEdge($handle, $player.Id, 117, $true) -or
+            ![IrisProbe.Window]::FeedbackEdge($handle, $player.Id, 117, $false)) { throw 'F6 lost' }
+    }
+
+    function Send-PreviewEdge($down) {
+        Assert-IrisOwner $script:focused
+        if (!$script:focused.Current.HasKeyboardFocus -or
+            $script:focused.Current.AutomationId -cne 'feedback-preview' -or
+            ![IrisProbe.Window]::FeedbackEdge($handle, $player.Id, 13, $down)) { throw 'preview lost' }
+    }
+
+    $field = Open-Feedback $false
+    Send-FeedbackF6
+    $null = Get-IrisFocus 'feedback-cancel' '关闭' $false
+    Send-FeedbackF6
+    $field = Get-FeedbackEdit '' $false
+    Invoke-Feedback 'feedback-help' '关于与报告渠道'
+    $null = Get-FeedbackPage '关于与报告渠道' 'back source releases plugin-source security' '项目与安全报告地址' $null
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '' $false
+    Invoke-Feedback 'feedback-preview' '预览反馈'
+    Get-FeedbackStatus '请先填写反馈内容。'
+    $field = Get-FeedbackEdit '' $false
+    Assert-IrisOwner $field
+    $field.GetCurrentPattern($valuePattern).SetValue(('字' * 4001))
+    Get-FeedbackStatus '请使用单行文字，最多 4,000 字'
+    if ([string]$field.GetCurrentPattern($valuePattern).Current.Value -cne '') { throw 'truncated text' }
+    [Console]::WriteLine(('{0} limit rejected' -f $player.Id))
+    Test-IrisText $field '合成反馈甲'
+
+    # Hold Return only on Preview, move away and back. The same public
+    # button must not consume a release belonging to an earlier focus.
+    $preview = Get-IrisFocus 'feedback-preview' '预览反馈' $true
+    Send-PreviewEdge $true
+    $null = Get-IrisFocus 'feedback-cancel' '关闭' $true
+    $preview = Get-IrisFocus 'feedback-preview' '预览反馈' $true
+    Send-PreviewEdge $false
+    Send-IrisKey 9
+    $field = Get-FeedbackEdit '合成反馈甲' $false
+    [Console]::WriteLine(('{0} key released' -f $player.Id))
+    $oldPreview = $preview.GetCurrentPattern($invoke)
+    Test-FeedbackReview '合成反馈甲' 'edit copy save export'
+    $oldSave = (Find-IrisNode 'feedback-save').GetCurrentPattern($invoke)
+    Invoke-Feedback 'feedback-edit' '返回修改' $true
+    $field = Get-FeedbackEdit '合成反馈甲' $false
+    Test-IrisRetired 'preview' { $oldPreview.Invoke() }
+    Test-IrisText $field '合成反馈乙'
+    Test-FeedbackReview '合成反馈乙' 'edit copy save export'
+    Test-IrisRetired 'save' { $oldSave.Invoke() }
+    Invoke-Feedback 'feedback-save' '保存文字草稿'
+    Get-FeedbackStatus '已保存填写的文字。截图与错误摘要不会随草稿保存。'
+    $null = Get-FeedbackPage '反馈预览' 'edit copy replace export' '导出文字' '合成反馈乙'
+    $oldReplace = (Find-IrisNode 'feedback-replace').GetCurrentPattern($invoke)
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '合成反馈乙' $true
+    Test-IrisText $field '未保存的临时文字'
+    $oldField = $field.GetCurrentPattern($valuePattern)
+    $oldClose = (Find-IrisNode 'feedback-cancel').GetCurrentPattern($invoke)
+    Invoke-Feedback 'feedback-cancel' '关闭' $true
+    Test-FeedbackReturn
+
+    # The new view must be launched from this PID's own button. No desktop
+    # enumeration or activation. Refuse a foreign foreground during handoff.
+    $firstHandle = $handle
+    $firstWindow = $window
+    Invoke-Feedback 'new-window' '新建窗口'
+    $handle = Wait-Iris 'peer' {
+        if (![IrisProbe.Window]::OwnedTransition($player.Id)) { throw 'foreign foreground' }
+        $player.Refresh()
+        $next = $player.MainWindowHandle
+        if ($next -ne $firstHandle -and [IrisProbe.Window]::Active($next, $player.Id)) { $next }
+    }
+    $window = $element::FromHandle($handle)
+    Assert-IrisOwner $window
+    if ((Find-IrisNode 'transport') -or (Find-IrisNode 'launch-mode')) { throw 'not an empty peer' }
+    [Console]::WriteLine(('{0} peer activated' -f $player.Id))
+    $field = Open-Feedback $true
+    Test-IrisRetired 'first-close' { $oldClose.Invoke() }
+    Test-IrisRetired 'first-field' { $oldField.SetValue('过期文字') }
+    $null = Get-FeedbackEdit '' $true
+    Get-FeedbackDraft '合成反馈乙'
+    Invoke-Feedback 'feedback-restore' '用草稿替换当前文字'
+    $field = Get-FeedbackEdit '合成反馈乙' $true
+    Test-IrisText $field '合成反馈丙'
+    Test-FeedbackReview '合成反馈丙' 'edit copy replace export'
+    Test-IrisRetired 'first-replace' { $oldReplace.Invoke() }
+    Invoke-Feedback 'feedback-replace' '替换已存文字草稿'
+    Get-FeedbackStatus '已保存填写的文字。截图与错误摘要不会随草稿保存。'
+    $null = Get-FeedbackPage '反馈预览' 'edit copy replace export' '导出文字' '合成反馈丙'
+    Send-IrisKey 27
+    $null = Get-FeedbackEdit '合成反馈丙' $true
+    Send-IrisKey 27
+    Test-FeedbackReturn
+    $peer = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+    Assert-IrisOwner $window
+    $peer.Close()
+    $null = Wait-Iris 'peer-return' {
+        if (![IrisProbe.Window]::OwnedTransition($player.Id)) { throw 'foreign foreground' }
+        $player.Refresh()
+        $player.MainWindowHandle -eq $firstHandle -and [IrisProbe.Window]::Active($firstHandle, $player.Id)
+    }
+    $handle = $firstHandle
+    $window = $firstWindow
+    Assert-IrisOwner $window
+    [Console]::WriteLine(('{0} peer closed' -f $player.Id))
+"""
+
+
+PRIVATE = r"""
+    Assert-FeedbackPrivate ''
+    $field = Open-Feedback $false
+    Invoke-Feedback 'feedback-errors' '本机诊断'
+    $null = Get-FeedbackPage '本机诊断' 'back' '本机错误计数' '本窗口没有可附加的错误计数。'
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '' $false
+    Test-IrisText $field '合成私密反馈'
+    Test-FeedbackReview '合成私密反馈' 'edit copy export'
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '合成私密反馈' $false
+    $oldField = $field.GetCurrentPattern($valuePattern)
+    Send-IrisKey 27
+    Test-FeedbackReturn
+    $field = Open-Feedback $false
+    Test-IrisRetired 'private-field' { $oldField.SetValue('过期文字') }
+    $null = Get-FeedbackEdit '' $false
+    Send-IrisKey 27
+    Test-FeedbackReturn
+    Assert-FeedbackPrivate ''
+"""
+
+
+DELETE = r"""
+    $field = Open-Feedback $true
+    Test-IrisText $field '合成临时反馈'
+    Get-FeedbackDraft '合成反馈丙'
+    $oldDelete = (Find-IrisNode 'feedback-delete').GetCurrentPattern($invoke)
+    $null = Get-IrisTab 'feedback-back' '返回'
+    Invoke-Feedback 'feedback-delete' '删除已存草稿' $true
+    Get-FeedbackStatus '已删除本机文字草稿。'
+    $null = Get-FeedbackEdit '合成临时反馈' $false
+    Send-IrisKey 27
+    Test-FeedbackReturn
+    $null = Open-Feedback $false
+    Test-IrisRetired 'delete' { $oldDelete.Invoke() }
+    Send-IrisKey 27
+    Test-FeedbackReturn
+"""
+
+
+def helper(stage):
+    cases = {"change": CHANGE, "private": PRIVATE, "delete": DELETE}
+    if stage not in cases:
+        raise RuntimeError("unknown feedback scenario")
+    source = profile.helper()
+    # Reuse the dialog and search functions without executing the profile
+    # probe's unrelated plugin and playback operations.
+    begin, end = "    function Get-ProfileDialog", "    function Get-ProfileResult"
+    marker = "\n'@\n\n    function Wait-Iris"
+    if (source.count(profile.PROFILE) != 1 or profile.PROFILE.count(begin) != 1
+            or profile.PROFILE.count(end) != 1 or source.count(marker) != 1):
+        raise RuntimeError("unrecognized UIA helper")
+    functions = begin + profile.PROFILE.partition(begin)[2].partition(end)[0]
+    if stage == "change":
+        source = source.replace(marker, EDGES + marker)
+    mode = "$privateMode = " + ("$true" if stage == "private" else "$false")
+    finish = "\n    $pause = Get-IrisFocus 'transport' '播放' $true\n"
+    return source.replace(profile.PROFILE, functions + mode + COMMON + cases[stage] + finish)
+
+
+def expected(stage):
+    """Check the transcript independently of each in-process UIA assertion."""
+    def button(control, label):
+        return f"{control} ControlType.Button {label} focus=True"
+
+    def page(title, name, choices, role="body ControlType.Document"):
+        rows = [f"dialog ControlType.Window {title} background=hidden",
+                f"feedback-{role} {name} focus=True", f"choices {choices}"]
+        if stage == "private":
+            rows.append("ordinary text hidden")
+        return rows
+
+    def edit(stored=False):
+        choices = "cancel help " + ("draft " if stored else "") + "pick errors preview"
+        return page("帮助与离线反馈", "反馈内容", choices, "field ControlType.Edit")
+
+    def review(actions):
+        return page("反馈预览", "导出文字", "edit copy " + actions + "export")
+
+    help_button = button("help-feedback", "帮助与反馈")
+    open_page = [help_button, "dialog ControlType.Window 帮助与入门 background=hidden",
+                 "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+                 button("palette-feedback", "离线反馈")]
+    open_saved = [*open_page, *edit(True), "status 本机有已保存的文字草稿，可先查看再恢复。"]
+    draft = [button("feedback-draft", "查看文字草稿"), *page("本机文字草稿", "已保存的原文", "back delete restore")]
+    pause = button("transport", "播放")
+    rows = [button("transport", "暂停"), pause]
+    if stage == "change":
+        cancel = button("feedback-cancel", "关闭")
+        preview = button("feedback-preview", "预览反馈")
+        saved = "status 已保存填写的文字。截图与错误摘要不会随草稿保存。"
+        rows += [
+            *open_page, *edit(), cancel, *edit(), button("feedback-help", "关于与报告渠道"),
+            *page("关于与报告渠道", "项目与安全报告地址", "back source releases plugin-source security"),
+            *edit(), preview, "status 请先填写反馈内容。", *edit(), "status 请使用单行文字，最多 4,000 字",
+            "limit rejected", "text 合成反馈甲", preview, cancel, preview, *edit(), "key released",
+            preview, *review("save "), button("feedback-edit", "返回修改"), *edit(),
+            "retired preview rejected", "text 合成反馈乙", preview, *review("save "),
+            "retired save rejected", button("feedback-save", "保存文字草稿"), saved,
+            *review("replace "), *edit(True), "text 未保存的临时文字", cancel, help_button,
+            button("new-window", "新建窗口"), "peer activated", *open_saved,
+            "retired first-close rejected", "retired first-field rejected", *edit(True), *draft,
+            button("feedback-restore", "用草稿替换当前文字"), *edit(True), "text 合成反馈丙",
+            preview, *review("replace "), "retired first-replace rejected",
+            button("feedback-replace", "替换已存文字草稿"), saved, *review("replace "),
+            *edit(True), help_button, "peer closed",
+        ]
+    elif stage == "private":
+        rows += [
+            "launch-mode ControlType.StatusBar 隐私窗口（实验） observed", "ordinary text hidden", *open_page, *edit(),
+            button("feedback-errors", "本机诊断"), *page("本机诊断", "本机错误计数", "back"),
+            *edit(), "text 合成私密反馈", button("feedback-preview", "预览反馈"), *review(""),
+            *edit(), help_button, *open_page, *edit(), "retired private-field rejected", *edit(), help_button,
+            "ordinary text hidden",
+        ]
+    elif stage == "delete":
+        rows += [
+            *open_saved, "text 合成临时反馈", *draft,
+            button("feedback-back", "返回"), button("feedback-delete", "删除已存草稿"),
+            "status 已删除本机文字草稿。", *edit(), help_button, *open_page, *edit(),
+            "retired delete rejected", help_button,
+        ]
+    else:
+        raise RuntimeError("unknown feedback scenario")
+    return [*rows, pause, "nodes removed"]
+
+
+def validate(pid, stage, output):
+    rows = output.splitlines()
+    wanted = expected(stage)
+    if len(rows) != len(wanted):
+        raise RuntimeError("incomplete feedback UIA observations")
+    for index, (row, value) in enumerate(zip(rows, wanted, strict=True), 1):
+        if row != f"{pid} {value}":
+            raise RuntimeError(f"unexpected feedback UIA observation {index}")
+
+
+def window(binary, root, env, fixture, stage):
+    script = helper(stage)
+    args = ["--private-window"] if stage == "private" else ["--dev-profile", fixture]
+    shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    player = subprocess.Popen([binary, *args, root / "media" / "clip.y4m"], cwd=root, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        output = profile._command(
+            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", script], root,
+            dict(env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_M2="1"), 60,
+        )
+        if player.wait(timeout=3):
+            raise RuntimeError("Iris did not close normally")
+        validate(player.pid, stage, output)
+        if any(root.glob("iris-next-dev-*")):
+            raise RuntimeError("unreleased temporary profile")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{stage} player timed out") from None
+    except RuntimeError as error:
+        raise RuntimeError(f"{stage} feedback UIA failed ({error})") from None
+    finally:
+        if player.poll() is None:
+            player.kill()
+            player.wait(timeout=5)
+
+
+def check_draft(fixture, generation, author):
+    # The ordinary app has exited. Check the single synthetic draft, including
+    # the tombstone left by explicit deletion. Never log the file or owner ID.
+    closed = profile._snapshot(fixture)
+    name = Path("iris-next/feedback-draft.json")
+    if name not in closed or closed[name][-1] is None:
+        raise RuntimeError("missing feedback draft")
+    with (fixture / name).open("rb") as stream:
+        data = stream.read(24 * 1024 + 1)
+    try:
+        record = json.loads(data)
+    except ValueError:
+        raise RuntimeError("invalid feedback draft") from None
+    if (len(data) > 24 * 1024 or not isinstance(record, dict)
+            or set(record) != {"version", "profile", "generation", "author"}
+            or any(type(record[key]) is not int for key in ("version", "profile", "generation"))
+            or record["version"] != 1 or record["profile"] <= 0 or record["generation"] != generation
+            or record["author"] != author):
+        raise RuntimeError("unexpected feedback draft contents")
+    return record["profile"], closed
+
+
+def run(binary: Path):
+    if sys.platform != "win32":
+        raise RuntimeError("feedback UIA requires a visible Windows desktop")
+    binary = binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="iris-feedback-uia-") as temp:
+        root = Path(temp).resolve()
+        env = profile.base.environment("windows", root, os.environ)
+        fixture = root / ("iris-next-restart-" + secrets.token_hex(16))
+        profile._write_media(root)
+        initial = profile._inspect(binary, root, env, fixture, "init")
+        if initial["library"] or initial["progress"]:
+            raise RuntimeError("expected a clean profile")
+        window(binary, root, env, fixture, "change")
+        owner, closed = check_draft(fixture, 2, "合成反馈丙")
+        window(binary, root, env, fixture, "private")
+        if closed != profile._snapshot(fixture):
+            raise RuntimeError("private activity changed the ordinary profile")
+        window(binary, root, env, fixture, "delete")
+        if check_draft(fixture, 3, None)[0] != owner:
+            raise RuntimeError("draft owner changed")
+    print("Verified Windows UIA local feedback, peer drafts, private isolation and deletion after restart")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", required=True, type=Path, help="Iris Next executable built with devtools")
+    try:
+        run(parser.parse_args().bin)
+    except RuntimeError as error:
+        sys.exit(str(error))
+    except (OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"Feedback UIA launch or cleanup failed ({type(error).__name__})")

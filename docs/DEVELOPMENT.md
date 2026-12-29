@@ -162,14 +162,23 @@ python3 -B scripts/dev.py test playback
 - `check` 复用 `ci-changes.py --local`，检查暂存区、未暂存改动和未被忽略的未跟踪文件。`--base` 同时考虑本地已有基准与 HEAD 的差异，不执行 fetch。无变更或无法判定范围时选择完整检查。`--dry-run` 只打印分类与命令。
 - **Windows 运行 `cargo test` 的 `PATH` 说明**：在 Windows 上，链接 `libmpv` 的测试可执行文件（如 `iris-mpv` 及实际使用媒体后端的目标）需要运行期 `mpv-2.dll` / `libmpv-2.dll` 位于 `PATH` 中；未配置时裸跑 `cargo test --locked --workspace` 会立即以 `0xc0000135` (`STATUS_DLL_NOT_FOUND`) 失败。通过 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test playback|photo` 运行会自动把 `MPV_LIB_DIR`（默认 `target/deps/mpv`）前置加入 `PATH`；手动执行 `cargo test` 或 `cargo run` 时，先把 DLL 目录加入当前 PowerShell 的 `PATH`。SDK 分设 `lib` 和 `bin` 时须包含同级 `bin`。默认单目录可执行 `$env:PATH = "$PWD\target\deps\mpv;$env:PATH"`。
 - 所有范围都执行 `check-project.py`，包含 Python 单测、分层约束和已提交官方包校验。需要平台构建时加跑格式、锁定依赖的工作区测试和严格 Clippy。官方包重新构建和双平台专项仍由各自流程验证。
-- `test playback` 从 8 个目标精确选取 [57 项无头测试](TESTING.md#m0-本地复验)，覆盖会话隔离、连续定位与逐帧、音视频解码、静图像素和混投分派。加 `--dry-run` 查看各目标和完整用例名。加 `--workspace` 从本次 Cargo 构建取得对应测试程序，选测范围相同。零命中、漏项、多出用例、程序不匹配或执行失败均返回非零。
+- `test playback` 从 10 个目标精确选取 [82 项无头测试](TESTING.md#m0-本地复验)，覆盖会话隔离、连续定位与逐帧、音视频解码、静图像素和混投分派。加 `--dry-run` 查看各目标和完整用例名。加 `--workspace` 从本次 Cargo 构建取得对应测试程序，选测范围相同。零命中、漏项、多出用例、程序不匹配或执行失败均返回非零。
 - 旧版 `test photo`、照片实窗、旧控件预览、账号、V2 宿主和旧性能采集需要[冻结源码](https://github.com/Alpenl/iris/tree/a0453e7320117f7a67bff1612b89a83cf6a1cd97)与对应构建。不要把旧端记录作为本分支验收。
 
 Checks 在 macOS 和 Windows 运行 `test playback --workspace` 与启动检查。Linux 的 `linux-native` 检查桌面链接、动态库和启动，并运行 `test playback`。`linux-headless` 无需桌面 SDK，分别运行 `iris-core` 和 `iris-app` 的库单测，以及 `iris-app` 的 `playback_headless`、`queue` 和 `chapters` 集成测试。照片实测的原有命令参阅[冻结版记录](TESTING.md#照片实测脚本)。
 
 ## 打开控件预览
 
-本节和下方原播放器实测、图册及性能比较步骤仅供冻结检出使用。构建空间管理适用于当前分支。
+当前分支把控件预览编译为独立开发样例。用有可见桌面的会话复验，Windows 路径加 `.exe`。先核对键盘与布局，再核对语义节点和关闭。打开后未能自行退出或缺少结果标记均需调查。
+
+```sh
+cargo build --locked -p iris --features devtools --example ui_gallery
+gallery="${CARGO_TARGET_DIR:-target}/debug/examples/ui_gallery"
+python3 -B scripts/probe_ui_gallery.py --bin "$gallery" --check
+python3 -B scripts/probe_ui_gallery.py --bin "$gallery" --check-a11y
+```
+
+以下原播放器的预览、实测、图册及性能比较步骤仅供冻结检出使用。构建空间管理适用于当前分支。
 
 在可见桌面上使用调试版或启用 `devtools` 的开发构建。Windows 将程序路径换成 `target/debug/iris.exe`。
 

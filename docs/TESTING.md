@@ -9,13 +9,14 @@
 1. 从干净检出按[快速开始](DEVELOPMENT.md#当前检出的快速开始)运行，保存提交、平台与依赖版本。`scripts/test_next_workspace.py` 以错误的目标依赖、过期锁、错误来源、遗失图标及发布控制开关做反例。`apps/desktop/tests/startup.rs` 检查文件路径、旧环境、锁与目录回收。`iris-app` 验证 A→B→A 及关闭后晚到的结果。缺少任一必需用例都不能作为成功记录。
 2. [封存复核](DEVELOPMENT.md#旧端封存)只产出静态对照。归档校验通过与原安装可复现分列。
 3. 在有 `sandbox-exec` 的 macOS、支持隔离的 Linux 或 Windows 桌面直接运行 `python3 -B scripts/test_component_probe.py -v`。M0-6e 先编译合成像素转换子进程，核实相邻读写和网络隔离后才交付载荷。Windows 使用独占临时 AppContainer 和单进程 Job，核对实际令牌、零能力和无回环豁免。用受限与普通进程分别连接同一组本机端点，分列连接结果、数据是否到达及对照可达性。单独一次超时不能证明隔离。复验中断、超时、超限、进程及临时身份回收。直接运行缺环境时失败，普通单测只计实际运行项。这个试验不证明 Office 解析、正式组件宿主或 PPTX 首发资格。
-4. 在有 libmpv 的机器运行 `python3 -B scripts/dev.py test playback --workspace`。下列 8 个目标共选 57 项，无需可见桌面。去掉 `--workspace` 可按目标调用 Cargo，仍逐项核对通过的测试名。
+4. 在有 libmpv 的机器运行 `python3 -B scripts/dev.py test playback --workspace`。下列 10 个目标共选 82 项，无需可见桌面。去掉 `--workspace` 可按目标调用 Cargo，仍逐项核对通过的测试名。
    - `iris-core --lib`（5 项）与 `iris-app --test playback_headless`（9 项）核对代次、重复打开、跨窗和关窗后的迟到结果、连续输入及静图切回视频。临时加速覆盖暂停、恢复请求被拒、主动改速和换片。
    - `iris-app --test chapters`（1 项）验证重开同一文件后，旧章节与区间循环命令失效。
-   - `iris-media --lib`（26 项）用[双音轨 MKV](../tests/probes/media/timeline.mkv)等样本验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速、章节、原生 A-B 循环和片尾重播。核对静音、增益、同步偏移和切轨后的解码结果，另测轨道重排与切换失败。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。
+   - `iris-app --test queue`（8 项）覆盖目录与显式输入隔离、乱序和重复项。 `iris-mpv --test software`（3 项）核对真实像素、隐藏取消与重建时的回调释放。
+   - `iris-media --lib`（31 项）用[双音轨 MKV](../tests/probes/media/timeline.mkv)等样本验证非零起点、变帧率、跨断段逐帧、连续相对定位、切轨后立即定位、倍速、章节、原生 A-B 循环和片尾重播。核对静音、增益、同步偏移和切轨后的解码结果，另测轨道重排与切换失败。另测纯音频时钟、封面与视频帧的区分、超时回执和静图取消。
    - `iris-media --test playback`（4 项）用合成 Y4M 核对红蓝像素、时钟、暂停、定位、音量、显隐恢复和线程退出。损坏文件及引用其他文件的播放列表应被拒绝。`iris-media --test video_geometry`（1 项）在暂停时旋转、镜像和改变宽高比，核对像素更新而时钟不动。
-   - `iris-media --test still_images`（5 项）核对同路径 PNG 替换后的透明度、WebP 镜像、JPEG 旋转、损坏后重新打开和解码前的大小限制。
-   - `iris --test startup`（6 项）核对旧环境和路径隔离、混投顺序与字幕归属、输出隐私及插件包不会被安装或当作媒体播放。
+   - `iris-media --test still_images`（8 项）核对同路径 PNG 替换后的透明度、WebP 镜像、JPEG 旋转、损坏后重新打开和解码前的大小限制。
+   - `iris --test startup`（12 项）核对旧环境和路径隔离、混投顺序与字幕归属、输出隐私及插件包不会被安装或当作媒体播放。
 5. 可见桌面按下列路径复验。准备[平台开发库与 SDK](DEVELOPMENT.md#当前检出的快速开始)。`--probe-video` 只用于开发构建。不要在编译和执行之间用普通构建覆盖二进制。
 
 **macOS 窗口与渲染**
@@ -177,6 +178,24 @@ python3 -B scripts/test_timeline_probe.py -v
 | [M3 任务](TASKS.md#m3) · [验收](ACCEPTANCE.md#m3) | 外部作者能否独立交付，已发包能否原样运行，停用后资源能否回收？ |
 | [M4 任务](TASKS.md#m4) · [验收](ACCEPTANCE.md#m4) | 账号、同步、诊断和反馈实际发送了什么，断网与撤销后还留下什么？ |
 | [M5 任务](TASKS.md#m5) · [验收](ACCEPTANCE.md#m5) | 经验证的候选文件能否实装、升级和回退？ |
+
+### 窗口与资料复验
+
+保留同一源码的普通构建和启用 `devtools` 的开发构建。用不同输出目录或先复制普通程序。以下变量都是对应程序的绝对路径。Windows 保留运行库和 SDK 的路径设置。
+
+```sh
+python3 -B scripts/dev.py test playback --session macos --bin "$dev"
+python3 -B scripts/dev.py test playback --session windows --bin "$dev"
+python3 -B scripts/dev.py test playback --session linux-x11 --bin "$dev"
+python3 -B scripts/dev.py test playback --session linux-wayland --weston --bin "$dev"
+python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordinary"
+cargo test --locked -p iris-updater --lib recovery::
+cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
+```
+
+- 每个宿主仅运行对应会话。macOS 核对硬件与软件路径、故障注入、照片及双窗。Windows 核对媒体键盘导航、命令与插件面板、隐私隔离、自动续播、图集失效控件和跨窗反馈。Linux 在两次独立的 Xvfb 与 D-Bus 会话中分别直连 X11 和启动 Weston。在真实 Wayland 会话中去掉 `--weston`。分别记录退出、后端、输入及焦点，自动化不能替代真人读屏。
+- 资料探针仅用隔离临时目录验证导入、竞争打开、重启和原件保留。还要检查普通程序拒绝开发入口。恢复测试包含跨进程退出与重开，未覆盖真实安装包切换及用户资料。
+- 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
 
 ### 选择检查范围
 

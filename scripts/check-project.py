@@ -41,6 +41,15 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_webdav_probe.py",
     "scripts/test_community_plugins.py",
     "scripts/test_windows_uia.py",
+    "scripts/test_gallery_uia.py",
+    "scripts/test_dev.py",
+    "scripts/test_playback_probes.py",
+    "scripts/test_profile_uia.py",
+    "scripts/test_feedback_uia.py",
+    "scripts/test_ui_gallery.py",
+    "scripts/test_sdk_reference.py",
+    "scripts/test_next_install.py",
+    "scripts/test_verify_payload.py",
     "scripts/test_timeline_probe.py",
     "scripts/test_fetch_media_sdk.py",
 }
@@ -924,10 +933,11 @@ def check_workspace_edges(pkgs: dict):
                                     f"{name} missing required production edges: {sorted(missing)}",
                                     "Restore these workspace paths as non-optional, unconditional [dependencies].")
         if name == "iris":
-            probes = [t for t in pkg["targets"] if t["name"] == "plugin_ui_probe"]
-            _require(len(probes) == 1 and probes[0]["kind"] == ["example"]
-                     and "devtools" in probes[0].get("required-features", []),
-                     "plugin_ui_probe must be a devtools-only example")
+            for example in ("plugin_ui_probe", "ui_gallery"):
+                probes = [t for t in pkg["targets"] if t["name"] == example]
+                _require(len(probes) == 1 and probes[0]["kind"] == ["example"]
+                         and "devtools" in probes[0].get("required-features", []),
+                         f"{example} must be a devtools-only example")
         if name == "iris-core" and deps:
             raise _dependency_error(pkg, deps, "iris-core must remain dependency-free",
                                     "Remove these dependencies. Keep adapters outside the domain model.")
@@ -1032,7 +1042,7 @@ def check_default_devtools(pkgs: dict):
 CONTROL_SYMBOLS = re.compile(
     r"\b(?:IRIS_CONTROL|IRIS_TEST_VAULT|IRIS_PROBE_OUTPUT|IRIS_TEST_REQUIRE_SURFACE|"
     r"control_channel|ControlPipe|handle_debug_control_line|"
-    r"debug_cmd|debug_(?:mpv_)?(?:property|command))\b|--probe-video\b"
+    r"debug_cmd|debug_(?:mpv_)?(?:property|command))\b|--(?:probe-video|probe-profile|dev-profile)\b"
 )
 
 # Only strip predicates known to be false in a normal release. An extra
@@ -1046,7 +1056,8 @@ _DISABLED_CFG = re.compile(
 
 def check_control_gate(rel: str, src: str):
     code = _strip_rust(src, blank_literals=True, keep=frozenset((
-        "devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT", "--probe-video", "IRIS_PROBE_OUTPUT",
+        "devtools", "IRIS_CONTROL", "IRIS_TEST_VAULT", "--probe-video", "--probe-profile", "--dev-profile",
+        "IRIS_PROBE_OUTPUT",
         "IRIS_TEST_REQUIRE_SURFACE",
     )))
     # A file-level inner cfg applies to the entire module.

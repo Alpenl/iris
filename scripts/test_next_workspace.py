@@ -55,7 +55,8 @@ class LayerBoundaryTests(unittest.TestCase):
             for owner, deps in EXPECTED_EDGES.items()
         }
         self.packages["iris"]["targets"] = [
-            {"name": "plugin_ui_probe", "kind": ["example"], "required-features": ["devtools"]}]
+            {"name": name, "kind": ["example"], "required-features": ["devtools"]}
+            for name in ("plugin_ui_probe", "ui_gallery")]
         self.packages["iris"]["features"] = {"devtools": []}
         self.packages["iris-api"]["dependencies"].append(dict(name="serde"))
         self.packages["iris-data"]["dependencies"].extend([dict(name="rusqlite"), dict(name="image")])
@@ -341,17 +342,25 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, f"iris-media.*{name}"):
                 checks.check_no_transitive_gpui(f"iris-media v1\n|-- helper v1\n|   `-- {name} v1", "iris-media")
 
-    def test_desktop_panel_probe_requires_devtools(self):
-        for key, value in (("required-features", []), ("required-features", ["other"]), ("kind", ["bin"])):
-            bad = deepcopy(self.packages)
-            probe = next(t for t in bad["iris"]["targets"] if t["name"] == "plugin_ui_probe")
-            probe[key] = value
-            with self.subTest(key=key, value=value), self.assertRaisesRegex(AssertionError, "plugin_ui_probe"):
-                checks.check_workspace_edges(bad)
+    def test_desktop_examples_require_devtools_and_cannot_be_removed_or_duplicated(self):
+        for name in ("plugin_ui_probe", "ui_gallery"):
+            for key, value in (("required-features", []), ("required-features", ["other"]),
+                               ("kind", ["bin"]), ("count", 0), ("count", 2)):
+                bad = deepcopy(self.packages)
+                targets = bad["iris"]["targets"]
+                probe = next(t for t in targets if t["name"] == name)
+                if key == "count":
+                    targets.remove(probe)
+                    targets.extend([probe] * value)
+                else:
+                    probe[key] = value
+                with self.subTest(example=name, key=key, value=value), self.assertRaisesRegex(AssertionError, name):
+                    checks.check_workspace_edges(bad)
 
     def test_release_switches_cannot_move_to_another_module(self):
         for source in ('let key = "IRIS_CONTROL";', 'std::env::var_os(r#"IRIS_TEST_VAULT"#);',
                        'std::env::var_os("IRIS_PROBE_OUTPUT");', 'let k = "IRIS_TEST_REQUIRE_SURFACE";',
+                       'const OP: &str = "--probe-profile";', 'let p = r#"--dev-profile"#;',
                        'const OPTION: &str = "--probe-video";', "fn debug_command() {}", "mod debug_cmd;"):
             with self.subTest(source=source):
                 checks.check_control_gate("tools/dev/src/lib.rs", '#[cfg(feature = "devtools")]\n' + source)

@@ -77,6 +77,9 @@ class PathPolicyTests(unittest.TestCase):
 
     def test_window_drivers_and_fixtures_need_platform_builds(self):
         for path in ("scripts/probe_video.py", "scripts/probe_native_window.py", "scripts/probe_plugin_ui.py",
+                     "scripts/playback_probes.py", "scripts/probe_photo_window.py", "scripts/probe_windows_uia.py",
+                     "scripts/probe_profile_restart.py", "scripts/probe_profile_uia.py", "scripts/probe_gallery_uia.py",
+                     "scripts/probe_feedback_uia.py", "scripts/probe_ui_gallery.py",
                      "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                      "tests/probes/plugin_ui/plugin.json", "tests/probes/media/generate.py",
                      "tests/probes/media/timeline.mkv"):
