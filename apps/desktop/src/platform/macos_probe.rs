@@ -7,6 +7,16 @@ use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(crate) fn send_key(name: &str, window: &mut Window, cx: &mut App) -> Result<(), &'static str> {
+    let key = key_down(name, window, cx)?;
+    key_up(key, window, cx);
+    Ok(())
+}
+
+pub(crate) fn key_down(
+    name: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Keystroke, &'static str> {
     let key =
         Keystroke::parse_with_os(name, cx.platform_info().os).map_err(|_| "invalid test key")?;
     window.dispatch_event(
@@ -17,8 +27,11 @@ pub(crate) fn send_key(name: &str, window: &mut Window, cx: &mut App) -> Result<
         }),
         cx,
     );
+    Ok(key)
+}
+
+pub(crate) fn key_up(key: Keystroke, window: &mut Window, cx: &mut App) {
     window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
-    Ok(())
 }
 
 /// The first query activates AccessKit. Retry on a later frame while the node is absent.
@@ -89,6 +102,29 @@ pub(super) fn with_control(
     label: Option<&str>,
     check: impl FnOnce(&Object) -> Result<bool, &'static str>,
 ) -> Result<bool, &'static str> {
+    inspect_control(window, expected, expected_role, label, false, check)
+}
+
+/// The native tree can lag a successfully dispatched AX press by a frame.
+/// Poll only the title. Do not repeat the action while waiting for a redraw.
+pub(crate) fn button_updated(
+    window: &Window,
+    expected: &str,
+    title: &str,
+) -> Result<bool, &'static str> {
+    inspect_control(window, expected, "AXButton", Some(title), true, |_| {
+        Ok(true)
+    })
+}
+
+fn inspect_control(
+    window: &Window,
+    expected: &str,
+    expected_role: &str,
+    label: Option<&str>,
+    waiting_for_title: bool,
+    check: impl FnOnce(&Object) -> Result<bool, &'static str>,
+) -> Result<bool, &'static str> {
     if expected.trim().is_empty() || !window.is_a11y_enabled() {
         return Err("AX probe needs a control identifier and an accessible window");
     }
@@ -153,6 +189,9 @@ pub(super) fn with_control(
         if !matches_text(title, |s| {
             !s.trim().is_empty() && label.is_none_or(|name| s == name)
         }) {
+            if waiting_for_title {
+                return Ok(false);
+            }
             return Err("native control missing or unexpected accessible name");
         }
         check(&*control)

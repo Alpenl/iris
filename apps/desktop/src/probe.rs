@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "ui/photo/probe.rs"]
+mod photo;
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn orientation([r, g, b]: [u8; 3], [r2, g2, b2]: [u8; 3]) {
@@ -33,6 +36,9 @@ fn record_output(view: &Desktop) {
 }
 
 pub(crate) fn start(root: &Entity<Desktop>, window: &mut Window, _: &mut App, file: PathBuf) {
+    if simulate("photo") {
+        return photo::start(root, window, file);
+    }
     println!("iris-probe: created");
     Probe {
         root: root.clone(),
@@ -55,6 +61,11 @@ enum Stage {
     Volume,
     Seed,
     Seek,
+    DefaultStep,
+    ResetStep,
+    SelectStep(usize),
+    HoldOption,
+    HoldEnabled,
     Audio(Duration),
     AudioStatus,
     Overlay,
@@ -63,6 +74,8 @@ enum Stage {
     OpenFocus,
     PlayFocus,
     Resumed,
+    Boosting(Instant, gpui::Keystroke),
+    Restoring,
     Cancel,
     Dismiss,
     Reopen,
@@ -309,6 +322,48 @@ impl Probe {
                 {
                     return Err("missing default track or incorrect initial speed");
                 }
+                send_key("]", window, cx)?;
+                send_key("]", window, cx)?;
+                self.stage = Stage::DefaultStep;
+            }
+            Stage::DefaultStep if state.speed_percent == 102 => {
+                send_key("backspace", window, cx)?;
+                self.stage = Stage::ResetStep;
+            }
+            Stage::ResetStep if state.speed_percent == 100 => {
+                println!("iris-probe: default speed 102 reset 100");
+                if !macos_probe::press(window, "speed-options")? {
+                    return Err("speed options missing");
+                }
+                self.stage = Stage::SelectStep(0);
+            }
+            Stage::SelectStep(index) => {
+                let steps = ["倍速步长，0.01×", "倍速步长，0.05×", "倍速步长，0.10×"];
+                if !macos_probe::button_updated(window, "speed-step", steps[index])? {
+                    window.refresh();
+                    return Ok(false);
+                }
+                if index + 1 == steps.len() {
+                    self.stage = Stage::HoldOption;
+                    window.refresh();
+                } else if macos_probe::press(window, "speed-step")? {
+                    self.stage = Stage::SelectStep(index + 1);
+                } else {
+                    return Err("cannot change speed step");
+                }
+            }
+            Stage::HoldOption
+                if macos_probe::inspect(window, "speed-hold-right", Some("长按 → 加速，关"))? =>
+            {
+                if !macos_probe::press(window, "speed-hold-right")? {
+                    return Err("cannot enable hold-right");
+                }
+                self.stage = Stage::HoldEnabled;
+            }
+            Stage::HoldEnabled
+                if macos_probe::button_updated(window, "speed-hold-right", "长按 → 加速，开")? =>
+            {
+                send_key("escape", window, cx)?;
                 let start = state.position;
                 send_key("a", window, cx)?;
                 for key in ["]", "]", "down", "up", "right"] {
@@ -480,6 +535,21 @@ impl Probe {
                 }
                 println!("iris-probe: speed reset");
                 println!("iris-probe: keyboard resumed once");
+                self.stage =
+                    Stage::Boosting(Instant::now(), macos_probe::key_down("right", window, cx)?);
+            }
+            Stage::Boosting(start, ref key) if state.speed_percent == 300 => {
+                if phase != Phase::Playing || start.elapsed() < Duration::from_millis(300) {
+                    return Err("hold-right boosted too early or changed playback");
+                }
+                macos_probe::key_up(key.clone(), window, cx);
+                self.stage = Stage::Restoring;
+            }
+            Stage::Restoring if state.speed_percent == 100 => {
+                if phase != Phase::Playing || state.position >= Duration::from_secs(10) {
+                    return Err("hold-right release also sought forward");
+                }
+                println!("iris-probe: hold right 300 restored 100");
                 send_key("cmd-g", window, cx)?;
                 self.stage = Stage::Cancel;
             }

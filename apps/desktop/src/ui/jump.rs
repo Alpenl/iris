@@ -1,15 +1,12 @@
+use super::input::{Purpose, SingleLine};
 use super::{ACCENT, Desktop, HOVER, LINE};
 use gpui::{
     AccessibleAction, Context, Entity, FocusHandle, KeyDownEvent, Role, Window, div, prelude::*,
     px, rgb, rgba,
 };
-use input::TimeField;
-
-mod draft;
-mod input;
 
 pub(super) struct Jump {
-    field: Entity<TimeField>,
+    field: Entity<SingleLine>,
     prior: FocusHandle,
     accept: FocusHandle,
     cancel: FocusHandle,
@@ -20,14 +17,17 @@ impl Desktop {
         let Some(id) = self.media.as_ref().map(|player| player.id()) else {
             return;
         };
-        if self.jump.is_some()
+        if self.modal_open()
+            || self.choosing
             || !self.player.is_current(id)
             || self.player.state().duration.is_none_or(|d| d.is_zero())
         {
             return;
         }
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
         let prior = window.focused(cx).unwrap_or_else(|| self.focus.clone());
-        let field = cx.new(TimeField::new);
+        let field = cx.new(|cx| SingleLine::new(Purpose::Time, cx));
         let focus = field.read(cx).focus.clone();
         window.focus(&focus, cx);
         self.jump = Some(Jump {
@@ -183,7 +183,7 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn active_input<'a>(&self, cx: &'a gpui::App) -> Option<&'a TimeField> {
+    pub(crate) fn active_input<'a>(&self, cx: &'a gpui::App) -> Option<&'a SingleLine> {
         Some(self.jump.as_ref()?.field.read(cx))
     }
 }

@@ -17,7 +17,7 @@ struct Sample {
 }
 
 fn measure(path: &Path, output: VideoOutput) -> Sample {
-    let client = Arc::new(open(0).unwrap());
+    let client = Arc::new(open(0.into()).unwrap());
     for (id, name, format) in [
         (50, "hwdec-current", Format::Str),
         (51, "frame-drop-count", Format::Int),
@@ -168,7 +168,7 @@ fn only_one_context_and_bounded_retry_even_while_paused() {
     let file = dir.path().join("held.mkv");
     std::fs::write(&file, crate::timeline::CLIP).unwrap();
     let create = || {
-        let client = Arc::new(open(0).unwrap());
+        let client = Arc::new(open(0.into()).unwrap());
         client.set_property_string("pause", "yes").unwrap();
         let mut renderer = Renderer::new(
             RenderHandle::new(client.clone()),

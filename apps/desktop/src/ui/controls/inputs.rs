@@ -80,7 +80,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.jump.is_none() && !files.paths().is_empty() {
+        if !self.modal_open() && !self.choosing && !files.paths().is_empty() {
             self.prepare_inputs(Selection::Paths(files.paths().to_vec()), window, cx);
         }
     }
@@ -128,9 +128,12 @@ impl Desktop {
     }
 
     pub(super) fn step_input(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || self.choosing {
+            return;
+        }
         let rows = &mut self.inputs.navigation;
         let count = rows.batch.items().len();
-        if count < 2 || self.jump.is_some() {
+        if count < 2 {
             return;
         }
         rows.row = (rows.row + if next { 1 } else { count - 1 }) % count;
@@ -141,7 +144,7 @@ impl Desktop {
     }
 
     fn play_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.jump.is_some() || self.player.phase() == Phase::Closed {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
         if let Some(request) = self.inputs.navigation.select(&mut self.player) {

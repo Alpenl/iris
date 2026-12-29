@@ -1,29 +1,40 @@
+mod audio;
+mod chapters;
 mod command_button;
 pub(super) mod inputs;
+mod timeline;
+
+pub(super) use audio::AudioControls;
+pub(super) use command_button::command_button;
+pub(super) use timeline::Timeline;
 
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT};
 use crate::platform::{TITLE_HEIGHT, TITLE_INSET};
 use accesskit::ActionData;
-pub(super) use command_button::command_button;
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, Orientation, Pixels, Role,
     Window, div, prelude::*, px, relative, rgb, rgba, svg,
 };
-use iris_app::{Action, Phase, PlaybackMode, QueueStep};
+use iris_app::{Action, LoadId, Phase, PlaybackMode, QueueStep};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 const PLAY: &[u8] = include_bytes!("../../../../Resources/Icons/play.svg");
 const PAUSE: &[u8] = include_bytes!("../../../../Resources/Icons/pause.svg");
 const OPEN: &[u8] = include_bytes!("../../../../Resources/Icons/folder-open.svg");
+const NEW_WINDOW: &[u8] = include_bytes!("../../../../Resources/Icons/plus.svg");
 const ENTER_FULL: &[u8] = include_bytes!("../../../../Resources/Icons/fullscreen.svg");
 const EXIT_FULL: &[u8] = include_bytes!("../../../../Resources/Icons/fullscreen-exit.svg");
+const AUDIO: &[u8] = include_bytes!("../../../../Resources/Icons/audio.svg");
 const SOUND: &[u8] = include_bytes!("../../../../Resources/Icons/volume.svg");
 const SILENT: &[u8] = include_bytes!("../../../../Resources/Icons/volume-mute.svg");
 
 #[derive(Clone, Copy)]
 enum Button {
     Open,
+    NewWindow,
     Toggle,
+    Audio,
+    Mute,
     Screen,
 }
 
@@ -34,7 +45,12 @@ enum Slider {
 }
 
 impl Slider {
-    fn set_value(self, data: Option<&ActionData>, duration: Duration) -> Option<Action> {
+    fn set_value(
+        self,
+        data: Option<&ActionData>,
+        duration: Duration,
+        volume_limit: u8,
+    ) -> Option<Action> {
         let ActionData::NumericValue(value) = *data? else {
             return None;
         };
@@ -42,7 +58,9 @@ impl Slider {
             return None;
         }
         match self {
-            Self::Volume => Some(Action::Volume(value.clamp(0., 100.).round() as u8)),
+            Self::Volume => Some(Action::Volume(
+                value.clamp(0., f64::from(volume_limit)).round() as u8,
+            )),
             Self::Time if duration.is_zero() => None,
             Self::Time => {
                 let time = Duration::try_from_secs_f64(value.max(0.)).unwrap_or(duration);
@@ -68,17 +86,21 @@ fn time_label(time: Duration) -> String {
 
 fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
     let width = f32::from(bounds.size.width);
-    (width > 0.).then(|| (f32::from(position - bounds.origin.x) / width).clamp(0., 1.))
+    let offset = f32::from(position - bounds.origin.x);
+    (width.is_finite() && width > 0. && offset.is_finite()).then(|| (offset / width).clamp(0., 1.))
 }
 
 impl Desktop {
     fn activate(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
-        if self.jump.is_some() {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
         match button {
             Button::Open => self.choose(false, window, cx),
+            Button::NewWindow => self.new_window(window, cx),
             Button::Toggle => self.perform(Action::Toggle, cx),
+            Button::Audio => self.show_audio(window, cx),
+            Button::Mute => self.perform(self.player.toggle_mute(), cx),
             Button::Screen => window.toggle_fullscreen(),
         }
     }
@@ -91,11 +113,22 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let (id, label, icon, focus) = match button {
             Button::Open => ("open", "打开文件", OPEN, &self.open_focus),
+            Button::NewWindow => ("new-window", "新建窗口", NEW_WINDOW, &self.new_window_focus),
             Button::Toggle => match self.player.phase() {
                 Phase::Playing => ("transport", "暂停", PAUSE, &self.toggle_focus),
                 Phase::Ended => ("transport", "重新播放", PLAY, &self.toggle_focus),
                 _ => ("transport", "播放", PLAY, &self.toggle_focus),
             },
+            Button::Audio => (
+                "audio-settings",
+                "音轨与音画同步",
+                AUDIO,
+                &self.audio_controls.settings,
+            ),
+            Button::Mute if self.player.state().silent() => {
+                ("mute", "取消静音", SILENT, &self.audio_controls.mute)
+            }
+            Button::Mute => ("mute", "静音", SOUND, &self.audio_controls.mute),
             Button::Screen if window.is_fullscreen() => {
                 ("screen", "退出全屏", EXIT_FULL, &self.screen_focus)
             }
@@ -103,8 +136,16 @@ impl Desktop {
         };
         let large = matches!(button, Button::Open)
             && matches!(self.player.phase(), Phase::Empty | Phase::Failed);
+        let owner = self.media.as_ref().map(|media| media.id());
         command_button(id, label, focus, cx, move |view, window, cx| {
-            view.activate(button, window, cx);
+            if !matches!(button, Button::Toggle | Button::Mute | Button::Audio)
+                || owner.is_some_and(|id| view.player.is_current(id))
+            {
+                view.activate(button, window, cx);
+            }
+        })
+        .when(matches!(button, Button::Audio), |el| {
+            el.aria_expanded(self.audio_controls.is_open())
         })
         .h(px(28.))
         .min_w(px(28.))
@@ -125,6 +166,9 @@ impl Desktop {
         .hover(|s| s.bg(rgb(HOVER)))
         .focus_visible(|s| s.border_color(rgb(ACCENT)).bg(rgb(HOVER)))
         .child(svg().data(icon).size(px(16.)).text_color(rgb(TEXT)))
+        .when(matches!(button, Button::NewWindow), |v| {
+            v.gap(px(4.)).px(px(6.)).child(label)
+        })
         .when(large, |v| v.child(label))
     }
 
@@ -143,13 +187,17 @@ impl Desktop {
             Slider::Time => (
                 "position",
                 "播放进度",
-                &self.time_focus,
+                &self.timeline.focus,
                 state.timeline_position().as_secs_f64(),
                 duration.as_secs_f64(),
                 if state.ended {
-                    format!("已结束，最后位置 {}", time_label(state.position))
+                    format!(
+                        "已结束，最后位置 {}，总时长 {}",
+                        time_label(state.position),
+                        time_label(duration)
+                    )
                 } else {
-                    time_label(state.position)
+                    format!("{} / {}", time_label(state.position), time_label(duration))
                 },
             ),
             Slider::Volume => (
@@ -157,14 +205,36 @@ impl Desktop {
                 "音量",
                 &self.volume_focus,
                 f64::from(state.volume),
-                100.,
-                format!("{}%", state.volume),
+                f64::from(state.volume_limit()),
+                if state.muted {
+                    format!("已静音，{}%", state.volume)
+                } else {
+                    format!("{}%", state.volume)
+                },
             ),
         };
-        let progress = if max > 0. {
+        let progress = if matches!(slider, Slider::Volume) {
+            if state.muted {
+                0.
+            } else {
+                audio::volume_fraction(state.volume, state.volume_limit())
+            }
+        } else if max > 0. {
             (value / max).clamp(0., 1.) as f32
         } else {
             0.
+        };
+        let range = self.timeline_range();
+        let owner = self.media.as_ref().map(|media| media.id());
+        let volume_limit = state.volume_limit();
+        let available = move |view: &Self| match slider {
+            Slider::Time => range.is_some() && range == view.timeline_range(),
+            Slider::Volume => {
+                !view.modal_open()
+                    && !view.choosing
+                    && owner.is_some_and(|id| view.player.is_current(id))
+                    && view.player.state().volume_limit() == volume_limit
+            }
         };
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measured = bounds.clone();
@@ -201,50 +271,62 @@ impl Desktop {
             })
             .cursor_pointer()
             .group(id)
-            .focus_visible(|s| s.border_color(rgb(ACCENT)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    if let Some(progress) = fraction(event.position.x, bounds.get()) {
-                        window.focus(&focus, cx);
-                        match slider {
-                            Slider::Time => {
-                                view.perform(Action::Seek(duration.mul_f32(progress)), cx)
-                            }
-                            Slider::Volume => {
-                                view.perform(Action::Volume((100. * progress).round() as u8), cx)
-                            }
+            .focus_visible(|s| s.border_color(rgb(ACCENT)));
+        element = match slider {
+            Slider::Time => element
+                .when_some(range, |element, range| {
+                    self.timeline_events(element, range, bounds, cx)
+                })
+                .child(
+                    self.timeline
+                        .track(progress)
+                        .children(chapters::markers(state)),
+                ),
+            Slider::Volume => element
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        if available(view)
+                            && let Some(progress) = fraction(event.position.x, bounds.get())
+                        {
+                            window.focus(&focus, cx);
+                            view.perform(
+                                Action::Volume(audio::volume_at(progress, volume_limit)),
+                                cx,
+                            )
                         }
-                    }
-                }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .bg(rgb(0x51545e))
-                    .group_hover(id, |s| s.h(px(6.)))
-                    .child(div().h_full().w(relative(progress)).bg(rgb(
-                        if matches!(slider, Slider::Time) {
-                            ACCENT
-                        } else {
-                            SECONDARY
-                        },
-                    ))),
-            );
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .bg(rgb(0x51545e))
+                        .group_hover(id, |s| s.h(px(6.)))
+                        .child(div().h_full().w(relative(progress)).bg(rgb(SECONDARY))),
+                ),
+        };
         for (action, up) in [
             (AccessibleAction::Increment, true),
             (AccessibleAction::Decrement, false),
         ] {
             let weak = cx.weak_entity();
             element = element.on_a11y_action(action, move |_, _, cx| {
-                let _ = weak.update(cx, |view, cx| view.adjust(slider, up, cx));
+                let _ = weak.update(cx, |view, cx| {
+                    if available(view) {
+                        view.adjust(slider, up, cx);
+                    }
+                });
             });
         }
         let weak = cx.weak_entity();
         element.on_a11y_action(AccessibleAction::SetValue, move |data, _, cx| {
-            if let Some(action) = slider.set_value(data, duration) {
-                let _ = weak.update(cx, |view, cx| view.perform(action, cx));
+            if let Some(action) = slider.set_value(data, duration, volume_limit) {
+                let _ = weak.update(cx, |view, cx| {
+                    if available(view) {
+                        view.perform(action, cx);
+                    }
+                });
             }
         })
     }
@@ -292,7 +374,9 @@ impl Desktop {
                     && !self.inputs.focused(window)
                     && !self.photo.button_focused(window)
                     && !self.screen_focus.is_focused(window)
-                    && !self.open_focus.is_focused(window) =>
+                    && !self.open_focus.is_focused(window)
+                    && !self.help_focus.is_focused(window)
+                    && !self.new_window_focus.is_focused(window) =>
             {
                 QueueStep::Next
             }
@@ -306,23 +390,62 @@ impl Desktop {
         true
     }
 
-    fn key(&mut self, key: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn key(
+        &mut self,
+        owner: Option<LoadId>,
+        key: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let stroke = &key.keystroke;
         let modifiers = stroke.modifiers;
-        if self.jump.is_some()
-            && !((modifiers.platform || modifiers.control)
-                && matches!(stroke.key.as_str(), "q" | "w"))
-        {
-            self.jump_key(key, window, cx);
+        let closing = (modifiers.platform || modifiers.control)
+            && modifiers.number_of_modifiers() == 1
+            && matches!(stroke.key.as_str(), "q" | "w");
+        if !closing && self.player.phase() == Phase::Closed {
             return;
         }
-        if self.queue_key(key, window, cx) {
+        if !closing {
+            if self.feedback.is_some() {
+                self.feedback_key(key, window, cx);
+                return;
+            }
+            if self.jump.is_some() {
+                self.jump_key(key, window, cx);
+                return;
+            }
+            if self.speed.menu.is_some() {
+                self.speed_menu_key(key, window, cx);
+                return;
+            }
+            if self.audio_controls.is_open() {
+                self.audio_panel_key(key, window, cx);
+                return;
+            }
+            if self.choosing {
+                return;
+            }
+        }
+        if self.chapter_key(owner, key, window, cx) || self.queue_key(key, window, cx) {
             window.prevent_default();
             cx.stop_propagation();
             return;
         }
         let still = self.player.state().still_image;
-        if (modifiers.platform || modifiers.control)
+        if closing {
+            // Holding W while the next window regains focus must not close it.
+            if !key.is_held {
+                if stroke.key == "q" {
+                    self.request_quit(window, cx);
+                } else {
+                    self.request_close(window, cx);
+                }
+            }
+        } else if modifiers == gpui::Modifiers::secondary_key(cx) && stroke.key == "n" {
+            if !key.is_held {
+                self.new_window(window, cx);
+            }
+        } else if (modifiers.platform || modifiers.control)
             && stroke.key == "g"
             && !modifiers.alt
             && !still
@@ -330,35 +453,56 @@ impl Desktop {
             self.begin_jump(window, cx);
         } else if (modifiers.platform || modifiers.control) && stroke.key == "o" {
             self.choose(modifiers.shift, window, cx);
-        } else if (modifiers.platform || modifiers.control)
-            && matches!(stroke.key.as_str(), "q" | "w")
+        } else if modifiers.platform || modifiers.control {
+            return;
+        } else if !modifiers.alt
+            && matches!(stroke.key.as_str(), "left" | "right")
+            && self.inputs.focused(window)
         {
-            self.request_close(window, cx);
+            self.step_input(stroke.key == "right", window, cx);
         } else if still && (modifiers.alt || !matches!(stroke.key.as_str(), "tab" | "escape")) {
             if !self.photo_key(key, window, cx) {
                 return;
             }
-        } else if modifiers.platform || modifiers.control || modifiers.alt {
-            return;
+        } else if modifiers.alt {
+            if !self.audio_shortcut(key, window, cx) {
+                return;
+            }
+        } else if !modifiers.function
+            && self.video.layout().is_some()
+            && let Some(action) = super::video::shortcut(&stroke.key, modifiers.shift, key.is_held)
+        {
+            self.perform(action, cx);
         } else {
             let button_focused = self.inputs.focused(window)
                 || [
                     &self.open_focus,
+                    &self.new_window_focus,
                     &self.toggle_focus,
-                    &self.jump_focus,
+                    &self.timeline.jump,
+                    &self.speed_focus,
+                    &self.audio_controls.settings,
+                    &self.audio_controls.mute,
                     &self.screen_focus,
+                    &self.help_focus,
                 ]
                 .iter()
                 .any(|handle| handle.is_focused(window));
             match stroke.key.as_str() {
+                _ if !still && self.speed_key(key, window, cx) => {}
+                "escape" if self.timeline.pressing() => self.cancel_preview(cx),
+                "escape" if self.speed.is_holding() => self.cancel_speed(cx),
                 "tab" if modifiers.shift => window.focus_prev(cx),
                 "tab" => window.focus_next(cx),
                 "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
                 "escape" => window.focus(&self.focus, cx),
                 // GPUI already activates the focused button once on key-up.
                 "space" if !button_focused && !key.is_held => self.perform(Action::Toggle, cx),
-                "left" | "right" if self.inputs.focused(window) => {
-                    self.step_input(stroke.key == "right", window, cx)
+                "home" | "end" if self.timeline.focus.is_focused(window) && !key.is_held => {
+                    if let Some(range) = self.timeline_range() {
+                        let ratio = if stroke.key == "home" { 0. } else { 1. };
+                        self.perform(Action::Seek(range.at(ratio)), cx);
+                    }
                 }
                 "left" | "right" if modifiers.shift && !self.volume_focus.is_focused(window) => {
                     self.perform(
@@ -385,6 +529,9 @@ impl Desktop {
                     cx,
                 ),
                 "up" | "down" => self.adjust(Slider::Volume, stroke.key == "up", cx),
+                "m" if !modifiers.shift && !key.is_held => {
+                    self.perform(self.player.toggle_mute(), cx)
+                }
                 "a" if !modifiers.shift && !key.is_held => {
                     if self
                         .player
@@ -398,14 +545,6 @@ impl Desktop {
                         cx.notify();
                     }
                 }
-                "[" | "]" | "backspace" if !modifiers.shift && !key.is_held => {
-                    let target = match stroke.key.as_str() {
-                        "[" => self.player.adjust_speed(-10),
-                        "]" => self.player.adjust_speed(10),
-                        _ => Action::SpeedPercent(100),
-                    };
-                    self.perform(target, cx);
-                }
                 _ => return,
             }
         }
@@ -418,6 +557,7 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.player.state();
         let phase = self.player.phase();
+        let owner = self.media.as_ref().map(|media| media.id());
         let empty = matches!(phase, Phase::Empty | Phase::Failed);
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
@@ -464,7 +604,41 @@ impl Render for Desktop {
                         )
                     }),
             )
-            .when(!empty, |v| v.child(self.button(Button::Open, window, cx)));
+            .when_some(
+                self.video.layout().and_then(super::video::status),
+                |v, label| {
+                    v.child(
+                        div()
+                            .id("video-geometry")
+                            .accessibility_id("video-geometry")
+                            .role(Role::Status)
+                            .aria_label(format!("画面 {label}"))
+                            .text_color(rgb(SECONDARY))
+                            .child(label),
+                    )
+                },
+            )
+            .when(!empty, |v| v.child(self.button(Button::Open, window, cx)))
+            .child(
+                command_button(
+                    "help-feedback",
+                    "帮助与反馈",
+                    &self.help_focus,
+                    cx,
+                    Self::begin_feedback,
+                )
+                .px(px(6.))
+                .py(px(3.))
+                .border_1()
+                .border_color(rgba(0))
+                .cursor_pointer()
+                .hover(|v| v.bg(rgb(HOVER)))
+                .focus_visible(|v| v.border_color(rgb(ACCENT)))
+                .child("帮助与反馈"),
+            )
+            .when(phase != Phase::Closed, |v| {
+                v.child(self.button(Button::NewWindow, window, cx))
+            });
         let stage = div()
             .relative()
             .flex_1()
@@ -504,6 +678,12 @@ impl Render for Desktop {
             })
             .when(empty, |v| v.child(self.button(Button::Open, window, cx)));
         let elapsed = time_label(state.position);
+        let range = self.timeline_range();
+        let jump = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if range.is_some() && view.timeline_range() == range {
+                view.begin_jump(window, cx);
+            }
+        };
         let weak = cx.weak_entity();
         let clock =
             div()
@@ -514,18 +694,20 @@ impl Render for Desktop {
                         .accessibility_id("jump-time")
                         .aria_label("跳转到指定时间")
                         .aria_value(elapsed)
-                        .track_focus(&self.jump_focus)
+                        .track_focus(&self.timeline.jump)
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgba(0))
                         .hover(|s| s.text_color(rgb(ACCENT)))
                         .focus_visible(|s| s.border_color(rgb(ACCENT)))
-                        .on_click(cx.listener(|view, _, window, cx| view.begin_jump(window, cx)))
+                        .on_click(cx.listener(move |view, _, window, cx| jump(view, window, cx)))
                         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                            let _ = weak.update(cx, |view, cx| view.begin_jump(window, cx));
+                            let _ = weak.update(cx, |view, cx| jump(view, window, cx));
                         })
                 });
+        let navigation = self.chapter_bar(window, cx);
         let timeline = div()
+            .id(&self.timeline.focus)
             .h(px(20.))
             .flex_none()
             .flex()
@@ -539,13 +721,17 @@ impl Render for Desktop {
             .when_some(state.duration, |v, total| {
                 v.child(self.slider(Slider::Time, cx)).child(
                     div().text_color(rgb(SECONDARY)).child(if state.ended {
-                        "已结束".to_owned()
+                        format!("已结束 · {}", time_label(total))
                     } else {
                         time_label(total)
                     }),
                 )
-            });
+            })
+            .when_some(navigation, |v, bar| v.child(bar));
+        // A new load gets a new speed handle. Scope the entire transport subtree
+        // to it so retained system actions cannot affect a replacement item.
         let footer = div()
+            .id(&self.speed_focus)
             .h(px(36.))
             .flex_none()
             .flex()
@@ -565,25 +751,21 @@ impl Render for Desktop {
                         .child(label),
                 )
             })
-            .when(state.speed_percent != 100, |v| {
-                let speed = format!("{:.2}×", f64::from(state.speed_percent) / 100.);
+            .child(self.speed_button(cx))
+            .when(state.audio_delay_ms != 0, |v| {
+                let delay = audio::delay_label(state.audio_delay_ms);
                 v.child(
                     div()
-                        .id("playback-rate")
-                        .accessibility_id("playback-rate")
+                        .id("sync-offset")
                         .role(Role::Status)
-                        .aria_label(format!("播放速度 {speed}"))
+                        .aria_label(format!("音画同步 {delay}"))
                         .text_color(rgb(SECONDARY))
-                        .child(speed),
+                        .child(delay),
                 )
             })
             .child(div().flex_1())
-            .child(
-                svg()
-                    .data(if state.volume == 0 { SILENT } else { SOUND })
-                    .size(px(16.))
-                    .text_color(rgb(SECONDARY)),
-            )
+            .child(self.button(Button::Audio, window, cx))
+            .child(self.button(Button::Mute, window, cx))
             .child(self.slider(Slider::Volume, cx))
             .child(
                 div()
@@ -605,8 +787,11 @@ impl Render for Desktop {
             .text_size(px(13.))
             .text_color(rgb(TEXT))
             .bg(rgb(0x151619))
-            .on_key_down(cx.listener(Self::key))
-            .on_drop(cx.listener(Self::drop_files))
+            .on_key_down(cx.listener(move |view, key, window, cx| view.key(owner, key, window, cx)))
+            .when(!self.modal_open() && !self.choosing, |v| {
+                v.on_drop(cx.listener(Self::drop_files))
+            })
+            .capture_key_up(cx.listener(Self::speed_key_up))
             .when(still, |v| v.on_key_up(cx.listener(Self::photo_key_up)))
             .child(
                 div()
@@ -614,7 +799,7 @@ impl Render for Desktop {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .when(self.jump.is_some(), |body| {
+                    .when(self.modal_open(), |body| {
                         // The scrim occludes pointer input. Exclude the same
                         // subtree from assistive navigation until focus returns.
                         body.role(Role::Group)
@@ -632,8 +817,15 @@ impl Render for Desktop {
                         )))
                     }),
             )
+            .when_some(self.speed.menu.as_ref(), |v, menu| {
+                v.child(self.speed_menu(menu, cx))
+            })
+            .when_some(self.audio_overlay(cx), |v, panel| v.child(panel))
             .when_some(self.jump.as_ref(), |v, jump| {
                 v.child(self.jump_overlay(jump, cx))
+            })
+            .when_some(self.feedback.as_ref(), |v, feedback| {
+                v.child(self.feedback_overlay(feedback, cx))
             })
     }
 }
@@ -645,7 +837,7 @@ mod tests {
     #[test]
     fn accessibility_uses_absolute_seconds_and_percent_with_the_advertised_bounds() {
         let end = Duration::from_secs(10);
-        let set = |kind: Slider, v| kind.set_value(Some(&ActionData::NumericValue(v)), end);
+        let set = |kind: Slider, v| kind.set_value(Some(&ActionData::NumericValue(v)), end, 100);
         assert_eq!(
             set(Slider::Time, 1.5),
             Some(Action::Seek(Duration::from_millis(1500)))
@@ -655,18 +847,26 @@ mod tests {
         assert_eq!(set(Slider::Volume, 37.), Some(Action::Volume(37)));
         assert_eq!(set(Slider::Volume, 36.6), Some(Action::Volume(37)));
         assert_eq!(set(Slider::Volume, 180.), Some(Action::Volume(100)));
+        assert_eq!(
+            Slider::Volume.set_value(Some(&ActionData::NumericValue(180.)), end, 200),
+            Some(Action::Volume(180))
+        );
+        assert_eq!(
+            Slider::Volume.set_value(Some(&ActionData::NumericValue(220.)), end, 200),
+            Some(Action::Volume(200))
+        );
         for kind in [Slider::Time, Slider::Volume] {
             for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 assert_eq!(set(kind, bad), None);
             }
-            assert_eq!(kind.set_value(None, end), None);
+            assert_eq!(kind.set_value(None, end, 100), None);
             assert_eq!(
-                kind.set_value(Some(&ActionData::Value("37".into())), end),
+                kind.set_value(Some(&ActionData::Value("37".into())), end, 100),
                 None
             );
         }
         assert_eq!(
-            Slider::Time.set_value(Some(&ActionData::NumericValue(1.)), Duration::ZERO),
+            Slider::Time.set_value(Some(&ActionData::NumericValue(1.)), Duration::ZERO, 100),
             None
         );
     }
@@ -678,6 +878,11 @@ mod tests {
         assert_eq!(fraction(px(150.), track), Some(0.25));
         assert_eq!(fraction(px(330.), track), Some(1.));
         assert_eq!(fraction(px(1.), Bounds::default()), None);
+        assert_eq!(fraction(px(f32::NAN), track), None);
+        assert_eq!(fraction(px(f32::INFINITY), track), None);
+        let mut invalid = track;
+        invalid.size.width = px(f32::INFINITY);
+        assert_eq!(fraction(px(150.), invalid), None);
         assert_eq!(time_label(Duration::from_secs(3730)), "1:02:10");
     }
 }

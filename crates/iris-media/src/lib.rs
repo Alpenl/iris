@@ -3,21 +3,25 @@
 #![forbid(unsafe_code)]
 
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
-use iris_core::{Action, Command, LoadId, State};
+pub use iris_core::Receipt;
+use iris_core::{AudioLevels, Command, LoadId, State};
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread::JoinHandle,
 };
 
+mod geometry;
 mod renderer;
 #[cfg(test)]
 mod timeline;
 mod worker;
+
+pub use geometry::{VideoAspect, VideoLayout};
 
 #[cfg(target_os = "macos")]
 pub use iris_mpv::render::SurfaceFrame;
@@ -46,7 +50,10 @@ pub struct Update {
     pub id: LoadId,
     pub state: State,
     pub frame: Option<Frame>,
-    pub rejected: Option<Action>,
+    /// Geometry belongs to this frame. Stills and cover art have none.
+    pub video: Option<VideoLayout>,
+    /// Completion order is independent of the coalesced frame and clock.
+    pub receipts: Vec<Receipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +71,12 @@ pub enum Error {
 
 type Delivery = Result<Update, Error>;
 
+const COMMAND_LIMIT: usize = 8;
+
 struct Shared {
+    // Reserve a return slot before accepting a command. This bounds the
+    // channel, deferred work and all unconsumed receipts together.
+    outstanding: AtomicUsize,
     output: VideoOutput,
     latest: Mutex<Option<Delivery>>,
     stop: CancelToken,
@@ -75,10 +87,39 @@ impl Shared {
     fn new(output: VideoOutput) -> Self {
         Self {
             output,
+            outstanding: AtomicUsize::new(0),
             latest: Mutex::new(None),
             stop: CancelToken::new(),
             visible: AtomicBool::new(true),
         }
+    }
+
+    fn submit(&self, sender: &SyncSender<Command>, command: Command) -> Result<(), Error> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        self.outstanding
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < COMMAND_LIMIT).then_some(count + 1)
+            })
+            .map_err(|_| Error::Busy)?;
+        sender.try_send(command).map_err(|error| {
+            self.outstanding.fetch_sub(1, Ordering::Relaxed);
+            match error {
+                TrySendError::Full(_) => Error::Busy,
+                TrySendError::Disconnected(_) => Error::Closed,
+            }
+        })
+    }
+
+    fn take(&self) -> Option<Delivery> {
+        let delivery = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(Ok(update)) = &delivery {
+            let count = update.receipts.len();
+            let outstanding = self.outstanding.fetch_sub(count, Ordering::Relaxed);
+            debug_assert!(outstanding >= count);
+        }
+        delivery
     }
 
     fn publish(&self, mut delivery: Delivery) {
@@ -88,11 +129,16 @@ impl Shared {
         if let (Ok(latest), Some(Ok(previous))) = (&mut delivery, slot.as_mut()) {
             if latest.frame.is_none() {
                 latest.frame = previous.frame.take();
+                latest.video = previous.video;
             }
-            if latest.rejected.is_none() {
-                latest.rejected = previous.rejected;
+            if !previous.receipts.is_empty() {
+                previous.receipts.append(&mut latest.receipts);
+                latest.receipts = std::mem::take(&mut previous.receipts);
             }
+            debug_assert!(latest.receipts.len() <= COMMAND_LIMIT);
         }
+        // A terminal error explicitly revokes this load and all its commands.
+        // The application drops pending intents together in Player::failed.
         let old = slot.replace(delivery);
         drop(slot);
         drop(old);
@@ -115,7 +161,7 @@ impl Playback {
         volume: u8,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_with_output(id, path, volume, VideoOutput::Software, notify)
+        Self::start_with_output(id, path, volume.into(), VideoOutput::Software, notify)
     }
 
     /// As with `start`, notifications may only post a wakeup. Native presentation
@@ -123,7 +169,7 @@ impl Playback {
     pub fn start_with_output(
         id: LoadId,
         path: PathBuf,
-        volume: u8,
+        levels: AudioLevels,
         output: VideoOutput,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, Error> {
@@ -132,9 +178,9 @@ impl Playback {
         }
         let shared = Arc::new(Shared::new(output));
         let inner = Arc::clone(&shared);
-        let (commands, incoming) = sync_channel(8);
+        let (commands, incoming) = sync_channel(COMMAND_LIMIT);
         let thread = spawn_thread(ThreadRole::MpvEventPump, move || {
-            let result = worker::run(id, &path, volume.min(100), &inner, incoming, &notify);
+            let result = worker::run(id, &path, levels.bounded(), &inner, incoming, &notify);
             if let Err(failure) = result
                 && !inner.stop.is_cancelled()
             {
@@ -156,23 +202,14 @@ impl Playback {
     }
 
     pub fn take(&self) -> Option<Delivery> {
-        self.shared
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        self.shared.take()
     }
 
     pub fn send(&self, command: Command) -> Result<(), Error> {
-        if command.id() != self.id || self.shared.stop.is_cancelled() {
+        if command.id() != self.id {
             return Err(Error::Closed);
         }
-        self.commands
-            .try_send(command)
-            .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Busy,
-                TrySendError::Disconnected(_) => Error::Closed,
-            })?;
+        self.shared.submit(&self.commands, command)?;
         self.wake();
         Ok(())
     }
@@ -212,5 +249,83 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         let _ = self.join();
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use iris_core::{Action, Session};
+
+    fn commands() -> (Session, LoadId) {
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        assert!(session.observe(id, State::default()));
+        (session, id)
+    }
+
+    #[test]
+    fn merging_frames_keeps_all_completions_and_reserves_their_slots_until_taken() {
+        let (session, id) = commands();
+        let shared = Shared::new(VideoOutput::Software);
+        let (sender, receiver) = sync_channel(1);
+        let publish = |receipts| {
+            shared.publish(Ok(Update {
+                id,
+                state: State::default(),
+                frame: None,
+                video: None,
+                receipts,
+            }));
+        };
+        let mut expected = Vec::new();
+        for index in 0..COMMAND_LIMIT {
+            let action = match index {
+                0 => Action::Volume(90),
+                1 => Action::SpeedPercent(150),
+                _ => Action::Mute(true),
+            };
+            let command = session.command(action).unwrap();
+            shared.submit(&sender, command).unwrap();
+            assert_eq!(receiver.try_recv().unwrap(), command);
+            let receipt = if index < 2 || index.is_multiple_of(2) {
+                Receipt::Rejected(command)
+            } else {
+                Receipt::Applied(command)
+            };
+            expected.push(receipt);
+            publish(vec![receipt]);
+            publish(Vec::new());
+        }
+        let next = session.command(Action::Toggle).unwrap();
+        assert_eq!(shared.submit(&sender, next), Err(Error::Busy));
+        let update = shared.take().unwrap().unwrap();
+        assert_eq!(update.receipts, expected);
+        assert!(shared.take().is_none());
+        assert_eq!(shared.submit(&sender, next), Ok(()));
+    }
+
+    #[test]
+    fn rejected_sends_release_their_slots_and_cancellation_needs_no_consumer() {
+        let (session, _) = commands();
+        let shared = Shared::new(VideoOutput::Software);
+        let (sender, receiver) = sync_channel(1);
+        let command = || session.command(Action::Toggle).unwrap();
+        shared.submit(&sender, command()).unwrap();
+        for _ in 0..COMMAND_LIMIT {
+            assert_eq!(shared.submit(&sender, command()), Err(Error::Busy));
+        }
+        receiver.try_recv().unwrap();
+        drop(receiver);
+        assert_eq!(shared.submit(&sender, command()), Err(Error::Closed));
+        assert_eq!(shared.outstanding.load(Ordering::Relaxed), 1);
+
+        let (sender, _receiver) = sync_channel(COMMAND_LIMIT);
+        for _ in 1..COMMAND_LIMIT {
+            shared.submit(&sender, command()).unwrap();
+        }
+        assert_eq!(shared.submit(&sender, command()), Err(Error::Busy));
+        shared.stop.cancel();
+        assert_eq!(shared.submit(&sender, command()), Err(Error::Closed));
     }
 }

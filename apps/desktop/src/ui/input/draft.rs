@@ -1,9 +1,12 @@
 //! UTF-8 internally, UTF-16 only at the OS text input boundary.
+use super::Purpose;
+use iris_app::FeedbackPreview;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(crate) struct Draft {
+    pub(super) purpose: Purpose,
     pub text: String,
     pub mark: Option<Range<usize>>,
     pub anchor: usize,
@@ -87,13 +90,34 @@ impl Draft {
             .map(|r| self.bytes(r))
             .or_else(|| self.mark.clone())
             .unwrap_or_else(|| self.selection());
-        // Reject the entire paste. A truncated timestamp can be valid but wrong.
-        if text.len() > 64 - (self.text.len() - target.len())
+        // Reject entire pastes. A partial timestamp or report can look valid.
+        let (limit, error) = match self.purpose {
+            Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
+            Purpose::Feedback => (
+                4 * FeedbackPreview::MAX_CHARS,
+                "请使用单行文字，最多 4,000 字",
+            ),
+        };
+        if text.len() > limit - (self.text.len() - target.len())
             || iris_base::text::has_control_or_bidi(text)
             || text.contains(['\u{2028}', '\u{2029}'])
         {
-            self.error = Some("请使用单行时间，最多 64 字节");
+            self.error = Some(error);
             return;
+        }
+        if matches!(self.purpose, Purpose::Feedback) {
+            // A replacement can join graphemes on either side. Validate the
+            // complete result before changing the draft, selection or IME mark.
+            let mut next = self.text.clone();
+            next.replace_range(target.clone(), text);
+            if next.chars().nth(FeedbackPreview::MAX_CHARS).is_some() {
+                self.error = Some(error);
+                return;
+            }
+            if next.graphemes(true).any(|g| g.len() > usize::from(u8::MAX)) {
+                self.error = Some("单个组合字符过长，请简化后重试");
+                return;
+            }
         }
         #[cfg(feature = "devtools")]
         {
@@ -146,6 +170,33 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_limits_whole_characters_and_keeps_the_previous_selection_on_failure() {
+        let mut draft = Draft {
+            purpose: Purpose::Feedback,
+            ..Draft::default()
+        };
+        let full = "星".repeat(4_000);
+        draft.edit(None, &full, false, None);
+        assert_eq!(draft.text, full);
+        draft.set_selection(0..3);
+        for bad in [
+            "星星",
+            "8\n0",
+            "\u{202e}",
+            &format!("e{}", "\u{301}".repeat(128)),
+        ] {
+            draft.edit(None, bad, false, None);
+            assert!(draft.error.is_some());
+            assert_eq!(draft.text, full);
+            assert_eq!(draft.selection(), 0..3);
+        }
+        draft.edit(None, "⭐", false, None);
+        assert!(draft.error.is_none());
+        assert!(draft.text.starts_with("⭐星"));
+        assert_eq!(draft.text.chars().count(), 4_000);
+    }
 
     #[test]
     fn composition_replaces_only_the_mark_and_cannot_split_a_surrogate_pair() {

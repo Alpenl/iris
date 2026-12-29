@@ -16,6 +16,58 @@ pub(crate) fn simulate(mode: &str) -> bool {
     std::env::var_os("IRIS_PROBE_OUTPUT").as_deref() == Some(std::ffi::OsStr::new(mode))
 }
 
+#[cfg(feature = "devtools")]
+pub(crate) fn probe_display(
+    window: &mut gpui::Window,
+    cx: &gpui::App,
+) -> Result<bool, &'static str> {
+    if !window.is_visible() || window.display(cx).is_none() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // AccessKit may need another paint after the first native query.
+        if !macos_probe::inspect(window, "new-window", Some("新建窗口"))? {
+            window.refresh();
+            return Ok(false);
+        }
+        println!("iris-probe: backend macos native");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        let session = match cx.compositor_name() {
+            "X11" => "linux-x11",
+            "Wayland" => "linux-wayland",
+            _ => return Err("no native Linux compositor"),
+        };
+        #[cfg(target_os = "windows")]
+        let session = "windows";
+        let specs = window.gpu_specs().ok_or("no graphics device")?;
+        let device = if specs.is_software_emulated {
+            "software"
+        } else {
+            "hardware"
+        };
+        println!("iris-probe: backend {session} {device}");
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "devtools")]
+pub(crate) fn probe_key(
+    name: &str,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Result<(), &'static str> {
+    use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+    let key =
+        Keystroke::parse_with_os(name, cx.platform_info().os).map_err(|_| "invalid test key")?;
+    window.dispatch_keystroke(key.clone(), cx);
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
+    Ok(())
+}
+
 use gpui::{Application, TitlebarOptions, WindowOptions, point, px, size};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::rc::Rc;

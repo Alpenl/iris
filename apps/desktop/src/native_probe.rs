@@ -1,7 +1,7 @@
 //! Linux and Windows development smoke test. Observe decoded frames before
 //! composition. Physical input and screen readers require separate checks.
-use crate::ui::Desktop;
-use gpui::{App, Entity, KeyUpEvent, Keystroke, PlatformInput, Window};
+use crate::{platform::probe_key as press, ui::Desktop};
+use gpui::{App, Entity, Window};
 use iris_app::Phase;
 use std::{
     path::PathBuf,
@@ -68,21 +68,9 @@ impl Trial {
                 let Some([r, g, b]) = rgb(view) else {
                     return Ok(false);
                 };
-                #[cfg(target_os = "linux")]
-                let session = match cx.compositor_name() {
-                    "X11" => "linux-x11",
-                    "Wayland" => "linux-wayland",
-                    _ => return Err("no native Linux compositor"),
-                };
-                #[cfg(target_os = "windows")]
-                let session = "windows";
-                let specs = window.gpu_specs().ok_or("no graphics device")?;
-                let device = if specs.is_software_emulated {
-                    "software"
-                } else {
-                    "hardware"
-                };
-                println!("iris-probe: backend {session} {device}");
+                if !crate::platform::probe_display(window, cx)? {
+                    return Ok(false);
+                }
                 println!("iris-probe: red frame {r} {g} {b}");
                 press("space", window, cx)?;
                 self.stage = Stage::Pausing;
@@ -176,12 +164,4 @@ fn rgb(view: &Desktop) -> Option<[u8; 3]> {
     let index = ((height / 2) * width + width / 2) * 4;
     let [b, g, r, _]: [u8; 4] = bgra.get(index..index + 4)?.try_into().ok()?;
     Some([r, g, b])
-}
-
-fn press(name: &str, window: &mut Window, cx: &mut App) -> Result<(), &'static str> {
-    let key =
-        Keystroke::parse_with_os(name, cx.platform_info().os).map_err(|_| "invalid test key")?;
-    window.dispatch_keystroke(key.clone(), cx);
-    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
-    Ok(())
 }

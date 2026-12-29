@@ -1,7 +1,12 @@
 //! Playback rules. No engine, window, filesystem or persistence handles.
 #![forbid(unsafe_code)]
 
+mod audio;
+mod navigation;
 mod time_parse;
+
+pub use audio::{AudioLevels, AudioTrack, MAX_AUDIO_DELAY_MS};
+pub use navigation::{AbLoop, Chapter};
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -34,13 +39,6 @@ pub enum Phase {
     Closed,
 }
 
-/// Display numbers within one load, never persistent track identities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AudioTrack {
-    pub ordinal: usize,
-    pub count: usize,
-}
-
 /// Only the media clock can confirm progress, pause and end-of-file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
@@ -51,8 +49,14 @@ pub struct State {
     pub paused: bool,
     pub ended: bool,
     pub volume: u8,
+    pub muted: bool,
+    pub volume_boost: bool,
+    pub audio_delay_ms: i16,
     pub audio: Option<AudioTrack>,
+    pub chapter: Option<Chapter>,
+    pub ab_loop: AbLoop,
     pub speed_percent: u16,
+    pub pitch_correction: bool,
     /// A timed video frame has been decoded in this load.
     pub can_step_frames: bool,
 }
@@ -91,11 +95,26 @@ impl Default for State {
             paused: false,
             ended: false,
             volume: 100,
+            muted: false,
+            volume_boost: false,
+            audio_delay_ms: 0,
             audio: None,
+            chapter: None,
+            ab_loop: AbLoop::Off,
             speed_percent: 100,
+            pitch_correction: true,
             can_step_frames: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoAction {
+    RotateClockwise,
+    RotateCounterclockwise,
+    FlipHorizontal,
+    FlipVertical,
+    CycleAspect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,14 +127,26 @@ pub enum Action {
     FrameForward,
     FrameBack,
     Volume(u8),
+    Mute(bool),
+    VolumeBoost(bool),
+    AudioDelayMs(i16),
+    SelectAudio(AudioTrack),
     CycleAudio,
+    PrevChapter,
+    NextChapter,
+    CycleAbLoop,
+    ClearAbLoop,
     SpeedPercent(u16),
+    PitchCorrection(bool),
+    Video(VideoAction),
 }
 
 /// Constructed only for the current live session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command {
     id: LoadId,
+    // A repeated value in one load is still a distinct user request.
+    sequence: u64,
     action: Action,
 }
 
@@ -126,6 +157,21 @@ impl Command {
 
     pub fn action(self) -> Action {
         self.action
+    }
+}
+
+/// Acknowledgements identify the submitted request, never a media clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    Applied(Command),
+    Rejected(Command),
+}
+
+impl Receipt {
+    pub fn command(self) -> Command {
+        match self {
+            Self::Applied(command) | Self::Rejected(command) => command,
+        }
     }
 }
 
@@ -154,6 +200,8 @@ impl Session {
         self.active = Some(id);
         self.state = State {
             volume: self.state.volume,
+            muted: self.state.muted,
+            volume_boost: self.state.volume_boost,
             ..State::default()
         };
         self.phase = Phase::Opening;
@@ -169,7 +217,13 @@ impl Session {
             return false;
         }
         state.duration = state.duration.filter(|d| !d.is_zero());
-        state.volume = state.volume.min(100);
+        state.chapter = state
+            .chapter
+            .filter(|c| c.count > 0 && c.ordinal <= c.count);
+        state.volume = state.volume.min(state.volume_limit());
+        state.audio_delay_ms = state
+            .audio_delay_ms
+            .clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS);
         if let Some(length) = state.duration {
             state.position = state.position.min(length);
         }
@@ -205,12 +259,40 @@ impl Session {
             }
             Action::FrameForward if self.state.ended => return None,
             Action::FrameForward | Action::FrameBack if !self.state.can_step_frames => return None,
-            Action::Volume(volume) => Action::Volume(volume.min(100)),
+            Action::Volume(volume) => Action::Volume(volume.min(self.state.volume_limit())),
+            Action::AudioDelayMs(ms) => {
+                Action::AudioDelayMs(ms.clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS))
+            }
+            Action::SelectAudio(choice) if !self.state.audio?.includes(choice) => return None,
             Action::CycleAudio if self.state.audio.is_none_or(|t| t.count < 2) => return None,
+            Action::PrevChapter if self.state.chapter.is_none() => return None,
+            Action::NextChapter if self.state.chapter.is_none_or(|c| c.ordinal >= c.count) => {
+                return None;
+            }
+            Action::CycleAbLoop
+                if self.state.duration.is_none()
+                    || (!self.state.can_step_frames && self.state.audio.is_none()) =>
+            {
+                return None;
+            }
+            // A clear can be queued behind a mark not yet seen by the UI.
+            Action::ClearAbLoop
+                if self.state.duration.is_none() && self.state.ab_loop == AbLoop::Off =>
+            {
+                return None;
+            }
             Action::SpeedPercent(percent) => Action::SpeedPercent(percent.clamp(25, 400)),
             other => other,
         };
-        Some(Command { id, action })
+        static NEXT_COMMAND: AtomicU64 = AtomicU64::new(1);
+        let sequence = NEXT_COMMAND
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?;
+        Some(Command {
+            id,
+            sequence,
+            action,
+        })
     }
 
     pub fn fail(&mut self, id: LoadId) -> bool {
@@ -275,6 +357,7 @@ mod tests {
             audio: Some(AudioTrack {
                 ordinal: 1,
                 count: 1,
+                revision: 1,
             }),
             ..State::default()
         };
@@ -283,6 +366,7 @@ mod tests {
         state.audio = Some(AudioTrack {
             ordinal: 2,
             count: 2,
+            revision: 2,
         });
         session.observe(id, state);
         assert_eq!(session.command(Action::CycleAudio).unwrap().id(), id);
@@ -296,9 +380,17 @@ mod tests {
             );
         }
         assert_eq!(session.state().speed_percent, 100);
+        let pitch = session.command(Action::PitchCorrection(false)).unwrap();
+        assert_eq!(pitch.id(), id);
+        assert_eq!(pitch.action(), Action::PitchCorrection(false));
+        assert!(session.state().pitch_correction);
+        state.pitch_correction = false;
+        assert!(session.observe(id, state));
+        assert!(!session.state().pitch_correction);
         session.begin().unwrap();
         assert!(!session.observe(id, state));
         assert_eq!(session.state().audio, None);
+        assert!(session.state().pitch_correction);
     }
 
     #[test]

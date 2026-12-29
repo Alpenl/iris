@@ -5,7 +5,7 @@ use iris_base::{
     fs_util::{FileStamp, read_file_bounded},
     rt::CancelToken,
 };
-use iris_core::{LoadId, State};
+use iris_core::{AudioLevels, LoadId, State};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek},
@@ -33,7 +33,7 @@ impl Still {
         self,
         id: LoadId,
         path: &Path,
-        volume: u8,
+        levels: AudioLevels,
         shared: &Shared,
         notify: &impl Fn(),
     ) -> Result<(), Error> {
@@ -51,11 +51,14 @@ impl Still {
             state: State {
                 still_image: true,
                 paused: true,
-                volume,
+                volume: levels.volume,
+                muted: levels.muted,
+                volume_boost: levels.volume_boost,
                 ..State::default()
             },
+            video: None,
             frame: Some(self.frame),
-            rejected: None,
+            receipts: Vec::new(),
         }));
         notify();
         // The window owns the only copy. Keep its notifier connected for

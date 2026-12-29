@@ -74,6 +74,10 @@ impl Renderer {
         }
     }
 
+    pub(super) fn software(&self) -> bool {
+        matches!(self.backend, Backend::Software(_))
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.blocked_since.is_some()
     }

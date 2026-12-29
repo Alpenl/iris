@@ -241,3 +241,31 @@ fn row_selection_preserves_queue_state_only_in_the_same_gesture() {
         Path::new("b.mp4")
     );
 }
+
+#[test]
+fn a_replaced_browser_does_not_stop_the_queue_or_revive_superseded_loads() {
+    let mut player = Player::default();
+    let first = player
+        .open_batch(&files(["a.mp4", "skip.pdf", "b.mp4", "a.mp4"]), 0)
+        .unwrap();
+    // An empty or browsing-only selection cannot replace an opening load.
+    assert!(player.open_batch(&files(["readme.txt"]), 0).is_none());
+    assert!(player.advance_on_eof(first.id()).is_none());
+    assert_eq!(player.queue_row(), None);
+    // A very short clip may first be observed already at EOF.
+    let auto = opening(eof(&mut player, first.id()));
+    assert_eq!(auto.path(), Path::new("b.mp4"));
+    assert_eq!(player.queue_row(), Some(0));
+    assert_eq!(player.queue_target(), Some(2));
+    let manual = opening(player.step_queue(QueueStep::Next));
+    assert_eq!(manual.path(), first.path());
+    assert_ne!(manual.id(), first.id());
+    assert!(!player.failed(auto.id()));
+    assert!(!player.observe(first.id(), State::default()));
+    assert!(player.advance_on_eof(first.id()).is_none());
+    assert_eq!(player.queue_row(), Some(0));
+    assert_eq!(player.queue_target(), Some(3));
+    assert!(eof(&mut player, manual.id()).is_none());
+    assert_eq!(player.queue_row(), Some(3));
+    assert_eq!(player.phase(), Phase::Ended);
+}

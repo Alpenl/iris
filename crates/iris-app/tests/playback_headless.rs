@@ -1,4 +1,4 @@
-use iris_app::{Phase, Player};
+use iris_app::{Phase, Player, Receipt};
 use std::path::PathBuf;
 
 #[test]
@@ -93,10 +93,14 @@ fn rapid_steps_follow_the_last_queued_target_without_predicting_the_clock() {
         ..State::default()
     };
     assert!(player.observe(first, state));
-    for target in [110, 120] {
-        assert!(player.submit(player.adjust_speed(10), |cmd| cmd.action()
-            == Action::SpeedPercent(target)));
-    }
+    let steps = [110, 120].map(|target| {
+        let mut sent = None;
+        assert!(player.submit(player.adjust_speed(10), |cmd| {
+            sent = Some(cmd);
+            cmd.action() == Action::SpeedPercent(target)
+        }));
+        sent.unwrap()
+    });
     assert!(player.submit(player.adjust_volume(-5), |cmd| cmd.action()
         == Action::Volume(32)));
     assert!(player.submit(player.adjust_volume(5), |cmd| cmd.action()
@@ -116,16 +120,20 @@ fn rapid_steps_follow_the_last_queued_target_without_predicting_the_clock() {
     ));
     assert_eq!(player.adjust_speed(-10), Action::SpeedPercent(110));
     assert_eq!(player.adjust_volume(5), Action::Volume(42));
-    player.rejected(first, Action::SpeedPercent(110));
+    player.settle(Receipt::Rejected(steps[0]));
     assert_eq!(player.adjust_speed(10), Action::SpeedPercent(130));
     let second = player.open("two.mp4".into()).unwrap();
     assert_eq!(second.volume(), 37);
     assert!(player.observe(second.id(), state));
     assert_eq!(player.adjust_speed(10), Action::SpeedPercent(110));
-    assert!(player.submit(Action::SpeedPercent(120), |_| true));
-    player.rejected(first, Action::SpeedPercent(120));
+    let mut current = None;
+    assert!(player.submit(Action::SpeedPercent(120), |cmd| {
+        current = Some(cmd);
+        true
+    }));
+    player.settle(Receipt::Rejected(steps[1]));
     assert_eq!(player.adjust_speed(10), Action::SpeedPercent(130));
-    player.rejected(second.id(), Action::SpeedPercent(120));
+    player.settle(Receipt::Rejected(current.unwrap()));
     assert_eq!(player.adjust_speed(10), Action::SpeedPercent(110));
 }
 
@@ -188,4 +196,123 @@ fn frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video() {
     assert!(player.command(Action::FrameBack).is_none());
     assert!(player.command(Action::FrameForward).is_none());
     assert_eq!(player.command(Action::SeekBy(-5)).unwrap().id(), next);
+}
+
+#[test]
+fn a_hold_restores_the_last_accepted_speed_once_even_if_paused_or_busy() {
+    use iris_app::{Action, State};
+    let mut player = Player::default();
+    let id = player.open("clip.mkv".into()).unwrap().id();
+    assert!(!player.begin_speed_boost(300, |_| panic!("opening")));
+    assert!(player.observe(id, State::default()));
+    for rate in [200, 250, 300] {
+        assert!(player.submit(Action::SpeedPercent(137), |_| true));
+        assert!(!player.begin_speed_boost(rate, |_| false));
+        assert!(player.end_speed_boost(|_| panic!("never boosted")));
+        assert!(player.begin_speed_boost(rate, |cmd| cmd.action() == Action::SpeedPercent(rate)));
+        assert!(!player.begin_speed_boost(200, |_| panic!("duplicate press")));
+        assert!(player.observe(
+            id,
+            State {
+                paused: true,
+                speed_percent: rate,
+                ..State::default()
+            }
+        ));
+        assert_eq!(player.adjust_speed(-1), Action::SpeedPercent(136));
+        assert!(!player.end_speed_boost(|_| false));
+        assert!(
+            player
+                .end_speed_boost(|cmd| cmd.id() == id && cmd.action() == Action::SpeedPercent(137))
+        );
+        assert_eq!(player.state().speed_percent, rate, "wait for observation");
+        assert!(player.end_speed_boost(|_| panic!("duplicate release")));
+        assert!(!player.begin_speed_boost(rate, |_| panic!("paused")));
+        assert!(player.observe(
+            id,
+            State {
+                speed_percent: 137,
+                ..State::default()
+            }
+        ));
+    }
+}
+
+#[test]
+fn an_explicit_speed_or_a_new_load_supersedes_a_pending_restore() {
+    use iris_app::{Action, State};
+    let mut player = Player::default();
+    let id = player.open("clip.mkv".into()).unwrap().id();
+    assert!(player.observe(
+        id,
+        State {
+            speed_percent: 137,
+            ..State::default()
+        }
+    ));
+    assert!(player.begin_speed_boost(300, |_| true));
+    assert!(player.observe(
+        id,
+        State {
+            speed_percent: 300,
+            ..State::default()
+        }
+    ));
+    assert!(!player.submit(player.adjust_speed(5), |_| false));
+    assert!(player.submit(player.adjust_speed(5), |cmd| cmd.action()
+        == Action::SpeedPercent(142)));
+    assert!(player.end_speed_boost(|_| panic!("superseded")));
+    assert!(player.begin_speed_boost(250, |_| true));
+    assert!(!player.end_speed_boost(|_| false));
+    let next = player.open("clip.mkv".into()).unwrap().id();
+    assert!(player.observe(next, State::default()));
+    assert!(player.end_speed_boost(|_| panic!("different load")));
+    assert_eq!(player.adjust_speed(1), Action::SpeedPercent(101));
+}
+
+#[test]
+fn a_rejected_restore_retries_the_original_target_once_and_never_replays_an_old_hold() {
+    use iris_app::{Action, State};
+    let mut player = Player::default();
+    let id = player.open("clip.mkv".into()).unwrap().id();
+    assert!(player.observe(
+        id,
+        State {
+            speed_percent: 137,
+            ..State::default()
+        }
+    ));
+    assert!(player.begin_speed_boost(300, |_| true));
+    assert!(player.observe(
+        id,
+        State {
+            speed_percent: 300,
+            ..State::default()
+        }
+    ));
+    let mut restore = None;
+    assert!(player.end_speed_boost(|cmd| {
+        restore = Some(cmd);
+        true
+    }));
+    let restore = restore.unwrap();
+    assert_eq!(restore.action(), Action::SpeedPercent(137));
+    assert!(player.settle(Receipt::Rejected(restore)));
+    let mut retry = None;
+    assert!(player.end_speed_boost(|cmd| {
+        retry = Some(cmd);
+        cmd.action() == restore.action()
+    }));
+    let retry = retry.unwrap();
+    assert_ne!(restore, retry);
+    assert!(!player.settle(Receipt::Rejected(restore)));
+    assert_eq!(player.adjust_speed(1), Action::SpeedPercent(138));
+    assert!(!player.settle(Receipt::Rejected(retry)));
+    assert!(player.end_speed_boost(|_| panic!("unbounded retry")));
+    assert!(player.begin_speed_boost(250, |_| true));
+    assert!(player.end_speed_boost(|_| true));
+    assert!(player.submit(Action::SpeedPercent(80), |_| true));
+    assert!(!player.settle(Receipt::Rejected(restore)));
+    assert!(player.end_speed_boost(|_| panic!("late restore")));
+    assert_eq!(player.adjust_speed(1), Action::SpeedPercent(81));
 }

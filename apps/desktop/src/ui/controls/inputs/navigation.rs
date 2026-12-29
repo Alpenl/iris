@@ -54,11 +54,14 @@ impl Navigation {
         }
         if let Some(selected) = self.batch.start_row()
             && let Some(target) = player.queue_target()
+            && selected != target
         {
-            if selected != target {
-                self.batch.select_media(target);
+            self.batch.select_media(target);
+            // A mixed gesture can include a directory the user is inspecting.
+            // Follow playback only while the browser is on the selected row.
+            if self.row == selected {
+                self.row = target;
             }
-            self.row = target;
         }
         let album = match file_intent(request.path()) {
             OpenIntent::Image => request.path().parent(),
@@ -148,5 +151,86 @@ mod tests {
         assert_eq!(rows.row, 3);
         assert_eq!(rows.follow(&player, &second), None);
         assert_eq!(rows.row, 3);
+    }
+
+    #[test]
+    fn autoplay_preserves_the_directory_row_the_user_is_browsing() {
+        let mut player = Player::default();
+        let mut rows = Navigation::default();
+        let mixed = LocalBatch::route([
+            LocalInput::File("first.mp4".into()),
+            LocalInput::Directory {
+                path: "set".into(),
+                truncated: false,
+            },
+            LocalInput::Listed("set/still.png".into()),
+            LocalInput::Listed("set/take.mp4".into()),
+            LocalInput::File("second.mp4".into()),
+        ]);
+        let first = rows.accept(mixed, &mut player).unwrap();
+        assert_eq!(rows.follow(&player, &first), Some(false));
+        assert!(player.observe(first.id(), State::default()));
+        // Browsing a listed candidate does not request it yet.
+        rows.row = 2;
+        assert!(rows.can_select(&player));
+        assert!(player.observe(
+            first.id(),
+            State {
+                ended: true,
+                ..State::default()
+            }
+        ));
+        let Some(QueueAction::Open(auto)) = player.advance_on_eof(first.id()) else {
+            panic!("expected the next explicit file");
+        };
+        assert_eq!(auto.path(), Path::new("second.mp4"));
+        assert_eq!(rows.follow(&player, &auto), Some(false));
+        assert_eq!(rows.batch.start_row(), Some(4));
+        assert_eq!(rows.row, 2);
+        let picked = rows.select(&mut player).unwrap();
+        assert_eq!(picked.path(), Path::new("set/still.png"));
+        assert_eq!(rows.follow(&player, &picked), Some(false));
+        assert!(!player.failed(auto.id()));
+        assert!(player.advance_on_eof(first.id()).is_none());
+        assert_eq!(next(&mut player).path(), Path::new("set/take.mp4"));
+    }
+
+    #[test]
+    fn a_document_batch_remains_visible_across_eof_and_a_failed_queue_switch() {
+        let mut player = Player::default();
+        let mut rows = Navigation::default();
+        let batch = LocalBatch::route(
+            ["a.mp4", "bad.mp4", "c.mp4"].map(|path| LocalInput::File(path.into())),
+        );
+        let first = rows.accept(batch, &mut player).unwrap();
+        assert_eq!(rows.follow(&player, &first), Some(false));
+        let docs = LocalBatch::route(
+            ["a.pdf", "b.pdf", "c.pdf"].map(|path| LocalInput::File(path.into())),
+        );
+        assert!(rows.accept(docs, &mut player).is_none());
+        rows.row = 2;
+        assert!(player.observe(
+            first.id(),
+            State {
+                ended: true,
+                ..State::default()
+            }
+        ));
+        let Some(QueueAction::Open(bad)) = player.advance_on_eof(first.id()) else {
+            panic!("expected auto-advance");
+        };
+        assert_eq!(rows.follow(&player, &bad), Some(false));
+        assert_eq!(rows.row, 2);
+        assert!(player.failed(bad.id()));
+        assert!(!rows.can_select(&player));
+        assert!(player.advance_on_eof(bad.id()).is_none());
+        let third = next(&mut player);
+        assert_eq!(third.path(), Path::new("c.mp4"));
+        assert_eq!(rows.follow(&player, &third), Some(false));
+        assert_eq!(rows.batch.start_row(), None);
+        assert_eq!(
+            rows.batch.items()[rows.row].path(),
+            Some(Path::new("c.pdf"))
+        );
     }
 }

@@ -1,5 +1,7 @@
 //! Real libmpv transport. The known marker schedule is independent of the
 //! decoder. See tests/probes/media for the reversible synthetic input.
+mod chapters;
+
 use super::{Playback, Update};
 use iris_core::{Action, Session, State};
 use std::{
@@ -25,7 +27,14 @@ fn wait(player: &Playback, wake: &Receiver<()>, accept: impl Fn(&Update) -> bool
         if let Some(next) = player.take() {
             let mut update = next.expect("read local tracks");
             update.frame = update.frame.or(latest_frame.take());
-            assert!(update.rejected.is_none(), "rejected {:?}", update.rejected);
+            assert!(
+                update
+                    .receipts
+                    .iter()
+                    .all(|r| matches!(r, iris_core::Receipt::Applied(_))),
+                "unexpected rejection {:?}",
+                update.receipts
+            );
             last = Some(update.state);
             if accept(&update) {
                 return update.state;
@@ -46,6 +55,62 @@ fn frame_at(u: &Update, millis: u64, luma: u8) -> bool {
     };
     bgra.get(..3)
         .is_some_and(|rgb| rgb.iter().all(|&v| v.abs_diff(luma) < 10))
+}
+
+#[test]
+fn explicit_track_mute_gain_and_sync_roundtrip_on_the_null_sink() {
+    use iris_core::{AudioLevels, AudioTrack};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("audio-controls.mkv");
+    std::fs::write(&file, CLIP).unwrap();
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let levels = AudioLevels {
+        volume: 72,
+        muted: true,
+        volume_boost: false,
+    };
+    let player =
+        Playback::start_with_output(id, file, levels, super::VideoOutput::Software, move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap();
+    let loaded = wait(&player, &rx, |u| {
+        u.state.audio.is_some_and(|t| t.count == 2)
+    });
+    assert_eq!(loaded.volume, 72);
+    assert!(loaded.muted && !loaded.volume_boost);
+    assert!(session.observe(id, loaded));
+    let mut apply = |action, check: &dyn Fn(State) -> bool| {
+        player.send(session.command(action).unwrap()).unwrap();
+        let state = wait(&player, &rx, |u| check(u.state));
+        assert!(session.observe(id, state));
+        state
+    };
+    let paused = apply(Action::Toggle, &|s| s.paused);
+    let target = 3 - paused.audio.unwrap().ordinal;
+    let selected = apply(
+        Action::SelectAudio(AudioTrack {
+            ordinal: target,
+            ..paused.audio.unwrap()
+        }),
+        &|s| s.audio.is_some_and(|t| t.ordinal == target),
+    );
+    assert!(selected.paused && selected.muted);
+    apply(Action::AudioDelayMs(-50), &|s| s.audio_delay_ms == -50);
+    apply(Action::Volume(37), &|s| s.volume == 37 && !s.muted);
+    apply(Action::VolumeBoost(true), &|s| s.volume_boost);
+    apply(Action::Volume(255), &|s| s.volume == 200);
+    apply(Action::Mute(true), &|s| s.muted);
+    apply(Action::VolumeBoost(false), &|s| {
+        s.volume == 100 && !s.volume_boost && s.muted
+    });
+    apply(Action::AudioDelayMs(15), &|s| s.audio_delay_ms == 15);
+    let end = apply(Action::AudioDelayMs(0), &|s| s.audio_delay_ms == 0);
+    assert!(end.paused && end.muted && end.audio.unwrap().ordinal == target);
+    player.shutdown().unwrap();
+    dir.close().unwrap();
 }
 
 #[test]
@@ -202,11 +267,24 @@ fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
     at(Action::FrameBack, 1000, 75);
     at(Action::FrameBack, 950, 30);
     at(seek(1900), 1900, 75);
+    assert!(loaded.pitch_correction);
+    send(Action::PitchCorrection(false));
+    wait(&player, &rx, |u| {
+        !u.state.pitch_correction && u.state.paused
+    });
     send(Action::SpeedPercent(0));
-    wait(&player, &rx, |u| u.state.speed_percent == 25);
+    wait(&player, &rx, |u| {
+        u.state.speed_percent == 25 && !u.state.pitch_correction
+    });
+    send(Action::PitchCorrection(true));
+    wait(&player, &rx, |u| {
+        u.state.pitch_correction && u.state.speed_percent == 25
+    });
     at(Action::FrameForward, 3000, 133);
     send(Action::SpeedPercent(u16::MAX));
-    wait(&player, &rx, |u| u.state.speed_percent == 400);
+    wait(&player, &rx, |u| {
+        u.state.speed_percent == 400 && u.state.pitch_correction
+    });
     at(Action::FrameBack, 1900, 75);
     send(Action::SpeedPercent(100));
     wait(&player, &rx, |u| u.state.speed_percent == 100);

@@ -147,9 +147,13 @@ impl Player {
             && let Some(cursor) = self.queue.entries.iter().position(|item| item.row == row)
         {
             let request = self.begin(self.queue.entries[cursor].path.clone())?;
-            self.queue.cursor = cursor;
-            if self.queue.order == PlaybackMode::Shuffle {
-                self.queue.start_shuffle();
+            // Retrying the same row changes the load, not its place in this
+            // shuffle round. Otherwise already played rows can return early.
+            if self.queue.cursor != cursor {
+                self.queue.cursor = cursor;
+                if self.queue.order == PlaybackMode::Shuffle {
+                    self.queue.start_shuffle();
+                }
             }
             return Some(request);
         }
@@ -226,5 +230,43 @@ impl Player {
             }
             _ => self.step_queue(QueueStep::Next),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LocalInput, State};
+
+    #[test]
+    fn retry_does_not_start_a_new_shuffle_round() {
+        let batch = LocalBatch::route(
+            ["a.mp4", "b.mp4", "c.mp4", "d.mp4"].map(|path| LocalInput::File(path.into())),
+        );
+        let mut player = Player::default();
+        let first = player.open_batch(&batch, 0).unwrap();
+        assert!(player.observe(first.id(), State::default()));
+        player.cycle_playback_mode();
+        player.cycle_playback_mode();
+        assert_eq!(player.cycle_playback_mode(), PlaybackMode::Shuffle);
+        let Some(QueueAction::Open(next)) = player.step_queue(QueueStep::Next) else {
+            panic!("expected a shuffle step");
+        };
+        let failed_row = player.queue_target().unwrap();
+        let order = |queue: &Queue| {
+            queue
+                .entries
+                .iter()
+                .map(|item| item.row)
+                .collect::<Vec<_>>()
+        };
+        let round = order(&player.queue);
+        let cursor = player.queue.cursor;
+        assert!(player.failed(next.id()));
+        let retry = player.open_batch(&batch, failed_row).unwrap();
+        assert_eq!(retry.path(), next.path());
+        assert_ne!(retry.id(), next.id());
+        assert_eq!(player.queue.cursor, cursor);
+        assert_eq!(order(&player.queue), round);
     }
 }

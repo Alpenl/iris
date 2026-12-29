@@ -1,6 +1,6 @@
 //! Acknowledging 'set aid' does not establish the decoder clock.
 //! Keep a single operation in flight and let the renderer keep pumping.
-use super::{Duration, Event, Format, Instant, Mpv, Observed, Value};
+use super::{Action, Duration, Event, Format, Instant, Mpv, Observed, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Request {
@@ -50,6 +50,7 @@ enum Step {
 }
 
 pub(super) struct Switch {
+    pub(super) action: Action,
     target: u32,
     deadline: Instant,
     configured: bool,
@@ -76,6 +77,7 @@ fn valid_clock(name: &str, error: i32, value: &Value) -> bool {
 /// A paused switch can finish without a clock. Verify the selected route
 /// once it runs, without blocking normal controls or polling while paused.
 pub(super) struct ResumeClock {
+    pub(super) action: Action,
     target: u32,
     deadline: Option<Instant>,
     retry_at: Instant,
@@ -84,8 +86,9 @@ pub(super) struct ResumeClock {
 }
 
 impl ResumeClock {
-    pub(super) fn new(target: u32, now: Instant) -> Self {
+    pub(super) fn new(target: u32, action: Action, now: Instant) -> Self {
         Self {
+            action,
             target,
             deadline: None,
             retry_at: now,
@@ -96,7 +99,7 @@ impl ResumeClock {
 
     pub(super) fn observe(&mut self, event: &Event, now: Instant) {
         match event {
-            Event::Seek => *self = Self::new(self.target, now),
+            Event::Seek => *self = Self::new(self.target, self.action, now),
             Event::AudioReconfig => {
                 self.reading = None;
                 self.confirmed = false;
@@ -108,7 +111,8 @@ impl ResumeClock {
                 value,
             } if self.reading == Some(*id) => {
                 self.reading = None;
-                self.confirmed = valid_clock(name, *error, value);
+                self.confirmed = self.deadline.is_some_and(|limit| now < limit)
+                    && valid_clock(name, *error, value);
             }
             _ => {}
         }
@@ -120,11 +124,13 @@ impl ResumeClock {
         now: Instant,
         serial: Option<u64>,
     ) -> Progress {
-        if current.aid != Some(self.target) {
+        if current.aid != Some(self.target)
+            || matches!(self.action, Action::SelectAudio(track) if track.revision != current.track_revision)
+        {
             return Progress::Done;
         }
         if current.state.paused || current.state.ended || current.seeking {
-            *self = Self::new(self.target, now);
+            *self = Self::new(self.target, self.action, now);
             return Progress::Wait;
         }
         let configured = current.audio_samples && current.audio_output;
@@ -150,8 +156,9 @@ impl ResumeClock {
 }
 
 impl Switch {
-    pub(super) fn new(target: u32, now: Instant) -> Self {
+    pub(super) fn new(target: u32, action: Action, now: Instant) -> Self {
         Self {
+            action,
             target,
             deadline: now + CLOCK_TIMEOUT,
             configured: false,
@@ -274,6 +281,12 @@ impl Switch {
     // playback restart following a seek may arrive in either order.
     pub(super) fn poll(&mut self, current: &Observed, pending: bool, now: Instant) -> Progress {
         if now >= self.deadline {
+            return Progress::Reject;
+        }
+        // During a temporary preroll the old policy must still be restored.
+        if !self.restoring()
+            && matches!(self.action, Action::SelectAudio(track) if track.revision != current.track_revision)
+        {
             return Progress::Reject;
         }
         if pending || now < self.retry_at {

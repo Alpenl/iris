@@ -1,21 +1,26 @@
 //! One player per window. Only the application can commit a result to its session.
 #![forbid(unsafe_code)]
 
+mod audio;
+mod feedback;
 mod open;
 mod queue;
 
+pub use feedback::{FeedbackError, FeedbackPreview};
 pub use open::{LocalBatch, LocalInput, LocalItem, OpenIntent, file_intent};
 pub use queue::{PlaybackMode, QueueAction, QueueStep};
 
-use iris_core::Session;
-pub use iris_core::{Action, Command, LoadId, Phase, State};
+pub use iris_core::{
+    AbLoop, Action, AudioTrack, Chapter, Command, LoadId, Phase, Receipt, State, VideoAction,
+};
+use iris_core::{AudioLevels, Session};
 use std::path::{Path, PathBuf};
 
 /// The desktop adapter grants a single local input. No path is kept in the UI snapshot.
 pub struct OpenRequest {
     id: LoadId,
     path: PathBuf,
-    volume: u8,
+    levels: AudioLevels,
 }
 
 impl OpenRequest {
@@ -24,7 +29,11 @@ impl OpenRequest {
     }
 
     pub fn volume(&self) -> u8 {
-        self.volume
+        self.levels.volume
+    }
+
+    pub fn levels(&self) -> AudioLevels {
+        self.levels
     }
 
     pub fn path(&self) -> &Path {
@@ -32,13 +41,23 @@ impl OpenRequest {
     }
 }
 
+/// Releasing a shortcut and accepting an explicit rate both supersede the
+/// boost. Keep the original target until the replacement reaches the backend.
+#[derive(Clone, Copy)]
+enum Boost {
+    Held(u16),
+    Releasing(u16),
+    Retry(u16),
+}
+
 #[derive(Default)]
 pub struct Player {
     session: Session,
     queue: queue::Queue,
     eof_handled: bool,
-    requested_volume: Option<u8>,
-    requested_speed: Option<u16>,
+    audio: audio::AudioRequests,
+    requested_speed: Option<(Command, u16)>,
+    boost: Option<Boost>,
 }
 
 impl Player {
@@ -53,11 +72,12 @@ impl Player {
     }
 
     fn begin(&mut self, path: PathBuf) -> Option<OpenRequest> {
-        let volume = self.requested_volume.unwrap_or(self.session.state().volume);
+        let levels = self.audio.begin(self.session.state());
         let id = self.session.begin()?;
         self.requested_speed = None;
         self.eof_handled = false;
-        Some(OpenRequest { id, path, volume })
+        self.boost = None;
+        Some(OpenRequest { id, path, levels })
     }
 
     pub fn is_current(&self, id: LoadId) -> bool {
@@ -65,7 +85,6 @@ impl Player {
     }
 
     pub fn observe(&mut self, id: LoadId, state: State) -> bool {
-        let previous = self.state();
         if !self.session.observe(id, state) {
             return false;
         }
@@ -73,16 +92,7 @@ impl Player {
         if !state.ended {
             self.eof_handled = false;
         }
-        // An unrelated tick can repeat the old value while two opposite steps
-        // are still queued. Only a change to the target can settle the intent.
-        if previous.volume != state.volume && self.requested_volume == Some(state.volume) {
-            self.requested_volume = None;
-        }
-        if previous.speed_percent != state.speed_percent
-            && self.requested_speed == Some(state.speed_percent)
-        {
-            self.requested_speed = None;
-        }
+        self.audio.observe(id, self.session.state());
         true
     }
 
@@ -93,13 +103,40 @@ impl Player {
     /// Compose rapid adjustments against accepted requests, without changing
     /// the visible state or the media clock ahead of backend observations.
     pub fn adjust_speed(&self, points: i16) -> Action {
-        let base = self.requested_speed.unwrap_or(self.state().speed_percent);
+        let base = match self.boost {
+            Some(Boost::Held(base) | Boost::Retry(base)) => base,
+            _ => self
+                .requested_speed
+                .map_or(self.state().speed_percent, |(_, speed)| speed),
+        };
         Action::SpeedPercent(base.saturating_add_signed(points))
     }
 
-    pub fn adjust_volume(&self, points: i8) -> Action {
-        let base = self.requested_volume.unwrap_or(self.state().volume);
-        Action::Volume(base.saturating_add_signed(points))
+    /// Holding a shortcut does not replace an explicit rate, even when the
+    /// last requested step has reached the queue but not the playback clock.
+    pub fn begin_speed_boost(&mut self, percent: u16, send: impl FnOnce(Command) -> bool) -> bool {
+        if self.phase() != Phase::Playing
+            || matches!(self.boost, Some(Boost::Held(_) | Boost::Retry(_)))
+        {
+            return false;
+        }
+        let base = self
+            .requested_speed
+            .map_or(self.state().speed_percent, |(_, speed)| speed);
+        if !self.submit(Action::SpeedPercent(percent), send) {
+            return false;
+        }
+        self.boost = Some(Boost::Held(base));
+        true
+    }
+
+    /// Keep ownership of the restore target if the command queue is full.
+    /// Opening a new file or accepting an explicit rate cancels this restore.
+    pub fn end_speed_boost(&mut self, send: impl FnOnce(Command) -> bool) -> bool {
+        let Some(Boost::Held(base) | Boost::Retry(base)) = self.boost else {
+            return true;
+        };
+        self.submit(Action::SpeedPercent(base), send)
     }
 
     pub fn command(&self, action: Action) -> Option<Command> {
@@ -116,36 +153,127 @@ impl Player {
         if !send(command) {
             return false;
         }
-        match command.action() {
-            Action::Volume(level) => self.requested_volume = Some(level),
-            Action::SpeedPercent(percent) => self.requested_speed = Some(percent),
-            _ => {}
+        self.audio.submit(command, self.state());
+        if let Action::SpeedPercent(percent) = command.action() {
+            self.requested_speed = Some((command, percent));
+            self.boost = match self.boost {
+                Some(Boost::Held(base)) => Some(Boost::Releasing(base)),
+                _ => None,
+            };
         }
         true
     }
 
-    pub fn rejected(&mut self, id: LoadId, action: Action) {
-        if !self.is_current(id) {
-            return;
+    /// Return true only when the caller should retry a failed boost restore.
+    /// A second backend refusal must not trigger an unbounded command loop.
+    pub fn settle(&mut self, receipt: Receipt) -> bool {
+        let command = receipt.command();
+        if !self.is_current(command.id()) {
+            return false;
         }
-        match action {
-            Action::Volume(level) if self.requested_volume == Some(level) => {
-                self.requested_volume = None
+        self.audio.settle(command, self.state());
+        if self
+            .requested_speed
+            .is_some_and(|(pending, _)| pending == command)
+        {
+            self.requested_speed = None;
+            if let Some(Boost::Releasing(base)) = self.boost {
+                if matches!(receipt, Receipt::Rejected(_)) {
+                    self.boost = Some(Boost::Retry(base));
+                    return true;
+                }
+                self.boost = None;
             }
-            Action::SpeedPercent(percent) if self.requested_speed == Some(percent) => {
-                self.requested_speed = None
-            }
-            _ => {}
         }
+        false
     }
 
     pub fn failed(&mut self, id: LoadId) -> bool {
-        self.session.fail(id)
+        if !self.session.fail(id) {
+            return false;
+        }
+        self.audio.failed(id);
+        self.requested_speed = None;
+        self.boost = None;
+        true
     }
 
     /// Revoke deliveries first. The desktop then detaches and releases the backend.
     pub fn close(&mut self) -> bool {
         self.queue = queue::Queue::default();
+        self.boost = None;
         self.session.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_queue_switch_keeps_window_levels_but_revokes_the_previous_loads_controls() {
+        let batch =
+            LocalBatch::route(["clip.mkv", "still.png"].map(|p| LocalInput::File(p.into())));
+        let mut player = Player::default();
+        let first = player.open_batch(&batch, 0).unwrap().id();
+        assert!(player.observe(
+            first,
+            State {
+                volume_boost: true,
+                volume: 130,
+                speed_percent: 125,
+                chapter: Some(Chapter {
+                    ordinal: 1,
+                    count: 2
+                }),
+                ab_loop: AbLoop::Start(Duration::from_secs(1)),
+                duration: Some(Duration::from_secs(10)),
+                can_step_frames: true,
+                ..State::default()
+            }
+        ));
+        let rotate = Action::Video(VideoAction::RotateClockwise);
+        assert_eq!(player.command(rotate).unwrap().id(), first);
+        let mut held = None;
+        assert!(player.begin_speed_boost(250, |cmd| {
+            held = Some(cmd);
+            true
+        }));
+        assert!(player.submit(Action::Mute(true), |_| true));
+        assert!(player.submit(Action::AudioDelayMs(150), |_| true));
+        let Some(QueueAction::Open(next)) = player.step_queue(QueueStep::Next) else {
+            panic!("expected the next row")
+        };
+        let levels = next.levels();
+        assert_eq!(levels.volume, 130);
+        assert!(levels.muted && levels.volume_boost);
+        assert_eq!(player.queue_row(), Some(0));
+        assert!(!player.settle(Receipt::Rejected(held.unwrap())));
+        assert!(player.end_speed_boost(|_| panic!("old hold")));
+        assert!(player.observe(
+            next.id(),
+            State {
+                still_image: true,
+                paused: true,
+                volume: levels.volume,
+                muted: levels.muted,
+                volume_boost: levels.volume_boost,
+                ..State::default()
+            }
+        ));
+        assert_eq!(player.queue_row(), Some(1));
+        assert_eq!(player.state().ab_loop, AbLoop::Off);
+        assert_eq!(player.state().chapter, None);
+        assert_eq!(player.adjust_audio_delay(0), Action::AudioDelayMs(0));
+        assert_eq!(player.adjust_speed(0), Action::SpeedPercent(100));
+        for stale in [
+            rotate,
+            Action::NextChapter,
+            Action::CycleAbLoop,
+            Action::Mute(false),
+        ] {
+            assert!(player.command(stale).is_none());
+        }
     }
 }

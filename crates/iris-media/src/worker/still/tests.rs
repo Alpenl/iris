@@ -125,13 +125,15 @@ fn cancelled_or_replaced_file_cannot_publish_a_late_frame() {
     std::fs::write(&file, JPEG).unwrap();
     let unexpected = || panic!("stale notification");
     assert_eq!(
-        image.present(id, &file, 0, &shared, &unexpected),
+        image.present(id, &file, 0u8.into(), &shared, &unexpected),
         Err(Error::Open)
     );
     let image = load(&file, &shared.stop).unwrap().unwrap();
     shared.visible.store(false, Ordering::Relaxed);
     shared.stop.cancel();
-    image.present(id, &file, 0, &shared, &unexpected).unwrap();
+    image
+        .present(id, &file, 0u8.into(), &shared, &unexpected)
+        .unwrap();
     assert!(shared.latest.lock().unwrap().is_none());
 }
 

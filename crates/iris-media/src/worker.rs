@@ -1,5 +1,5 @@
-use super::{Error, Shared, Update, renderer::Renderer};
-use iris_core::{AudioTrack, Command, LoadId, State};
+use super::{Error, Frame, Shared, Update, VideoLayout, geometry::Transform, renderer::Renderer};
+use iris_core::{Action, AudioLevels, AudioTrack, Chapter, Command, LoadId, Receipt, State};
 use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value};
 use std::{
     path::Path,
@@ -8,13 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod levels;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_test;
 mod still;
 mod transport;
 use transport::Receipts;
 
-fn open(volume: u8) -> iris_mpv::Result<Mpv> {
+fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
     let mut client = Mpv::create()?;
     for (name, value) in [
         ("config", "no"),
@@ -30,12 +31,14 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
         ("demuxer-lavf-o", "protocol_whitelist=file"),
         ("idle", "yes"),
         ("keep-open", "yes"),
+        ("ab-loop-count", "inf"),
         ("hwdec", "no"),
+        ("audio-pitch-correction", "yes"),
         ("vo", "libmpv"),
         // Both render paths disable BLOCK_FOR_TARGET_TIME. Let the player
         // schedule the frame at its timestamp instead of waking us early.
         ("video-timing-offset", "0"),
-        ("volume-max", "100"),
+        ("mute", if levels.muted { "yes" } else { "no" }),
     ] {
         client.set_option(name, value)?;
     }
@@ -48,7 +51,11 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
             return Err(error);
         }
     }
-    client.set_option("volume", &volume.to_string())?;
+    client.set_option(
+        "volume-max",
+        &AudioLevels::limit(levels.volume_boost).to_string(),
+    )?;
+    client.set_option("volume", &levels::mpv_volume(levels.volume).to_string())?;
     // Unit tests must advance audio without requiring a sound device or
     // selecting the developer's speakers. Integration builds retain system AO.
     #[cfg(test)]
@@ -59,8 +66,13 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
         ("pause", Format::Flag),
         ("time-pos", Format::Double),
         ("current-tracks/video/image", Format::Flag),
+        ("current-tracks/video/albumart", Format::Flag),
+        ("video-out-params/rotate", Format::Int),
         ("duration", Format::Double),
         ("volume", Format::Double),
+        ("volume-max", Format::Double),
+        ("mute", Format::Flag),
+        ("audio-delay", Format::Double),
         ("eof-reached", Format::Flag),
         ("dwidth", Format::Int),
         ("dheight", Format::Int),
@@ -68,9 +80,12 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
         ("aid", Format::Str),
         ("track-list", Format::AudioTracks),
         ("speed", Format::Double),
+        ("audio-pitch-correction", Format::Flag),
         ("seeking", Format::Flag),
         ("current-ao", Format::Str),
         ("audio-params/samplerate", Format::Int),
+        ("chapter-list/count", Format::Int),
+        ("chapter", Format::Int),
     ]
     .into_iter()
     .enumerate()
@@ -88,9 +103,16 @@ struct Observed {
     loaded: bool,
     has_frame: bool,
     no_video: bool,
-    image: bool,
+    image: Option<bool>,
+    cover: Option<bool>,
+    source_degrees: i64,
+    transform: Transform,
+    pending_video: Vec<Command>,
     aid: Option<u32>,
     tracks: Vec<u32>,
+    track_revision: u64,
+    chapter_count: usize,
+    chapter_ordinal: Option<usize>,
     audio_output: bool,
     audio_samples: bool,
     seeking: bool,
@@ -100,13 +122,36 @@ struct Observed {
 
 impl Observed {
     fn can_step_frames(&self) -> bool {
-        self.has_frame && !self.no_video && !self.image
+        self.has_frame && !self.no_video && self.image != Some(true) && self.cover != Some(true)
     }
 
     fn ready(&self) -> bool {
         self.loaded
             && (self.has_frame
                 || (self.no_video && self.aid.is_some() && self.audio_samples && self.audio_output))
+    }
+
+    fn update(
+        &self,
+        id: LoadId,
+        before: (bool, State),
+        frame: Option<Frame>,
+        video: Option<VideoLayout>,
+        finished: &mut Vec<Receipt>,
+    ) -> Option<Update> {
+        // Keep receipts during a temporary outage. They belong to the next
+        // usable observation, even when the clock and picture are unchanged.
+        if !self.ready() || (frame.is_none() && finished.is_empty() && before == (true, self.state))
+        {
+            return None;
+        }
+        Some(Update {
+            id,
+            state: self.state,
+            video,
+            frame,
+            receipts: std::mem::take(finished),
+        })
     }
 
     fn check_wait(
@@ -131,12 +176,14 @@ impl Observed {
         Ok(())
     }
 
-    fn next_audio(&self) -> Option<u32> {
+    fn audio_target(&self, action: Action) -> Option<u32> {
         let track = self.state.audio?;
-        if track.count < 2 {
-            return None;
-        }
-        self.tracks.get(track.ordinal % track.count).copied()
+        let index = match action {
+            Action::CycleAudio if track.count > 1 => track.ordinal % track.count,
+            Action::SelectAudio(choice) if track.includes(choice) => choice.ordinal - 1,
+            _ => return None,
+        };
+        self.tracks.get(index).copied()
     }
 
     fn refresh_audio(&mut self) {
@@ -147,15 +194,37 @@ impl Observed {
             .map(|index| AudioTrack {
                 ordinal: index + 1,
                 count: self.tracks.len(),
+                revision: self.track_revision,
             });
+    }
+
+    fn refresh_chapter(&mut self) {
+        let count = self.chapter_count;
+        self.state.chapter = self
+            .chapter_ordinal
+            .filter(|&ordinal| count > 0 && ordinal <= count)
+            .map(|ordinal| Chapter { ordinal, count });
     }
 
     fn property(&mut self, name: &str, value: Value) {
         match (name, value) {
             ("pause", Value::Flag(v)) => self.state.paused = v,
             ("eof-reached", Value::Flag(v)) => self.state.ended = v,
-            ("volume", Value::Double(v)) if v.is_finite() => {
-                self.state.volume = v.round().clamp(0., 100.) as u8
+            ("volume", Value::Double(v)) => {
+                if let Some(level) = levels::volume(v) {
+                    self.state.volume = level.min(self.state.volume_limit());
+                }
+            }
+            ("volume-max", Value::Double(100.)) => {
+                self.state.volume_boost = false;
+                self.state.volume = self.state.volume.min(self.state.volume_limit());
+            }
+            ("volume-max", Value::Double(200.)) => self.state.volume_boost = true,
+            ("mute", Value::Flag(muted)) => self.state.muted = muted,
+            ("audio-delay", Value::Double(v)) => {
+                if let Some(ms) = levels::delay_ms(v) {
+                    self.state.audio_delay_ms = ms;
+                }
             }
             ("time-pos", Value::Double(v)) => {
                 if let Ok(time) = Duration::try_from_secs_f64(v) {
@@ -170,7 +239,21 @@ impl Observed {
             ("dheight", Value::Int(v)) => self.height = v,
             ("vid", Value::Str(v)) => self.no_video = v == "no",
             ("current-tracks/video/image", value) => {
-                self.image = matches!(value, Value::Flag(true))
+                self.image = if let Value::Flag(v) = value {
+                    Some(v)
+                } else {
+                    None
+                };
+            }
+            ("current-tracks/video/albumart", value) => {
+                self.cover = if let Value::Flag(v) = value {
+                    Some(v)
+                } else {
+                    None
+                };
+            }
+            ("video-out-params/rotate", value) => {
+                self.source_degrees = if let Value::Int(v) = value { v } else { 0 };
             }
             ("current-ao", value) => {
                 self.audio_output = matches!(value, Value::Str(v) if !v.is_empty())
@@ -179,6 +262,20 @@ impl Observed {
                 self.audio_samples = matches!(value, Value::Int(v) if v>0)
             }
             ("seeking", value) => self.seeking = !matches!(value, Value::Flag(false)),
+            ("chapter-list/count", value) => {
+                self.chapter_count = match value {
+                    Value::Int(count) => usize::try_from(count).unwrap_or_default(),
+                    _ => 0,
+                };
+                self.refresh_chapter();
+            }
+            ("chapter", value) => {
+                self.chapter_ordinal = match value {
+                    Value::Int(slot) => slot.checked_add(1).and_then(|n| usize::try_from(n).ok()),
+                    _ => None,
+                };
+                self.refresh_chapter();
+            }
             ("aid", value) => {
                 self.aid = match value {
                     Value::Str(v) => v.parse::<u32>().ok().filter(|&n| n > 0),
@@ -187,17 +284,87 @@ impl Observed {
                 self.refresh_audio();
             }
             ("track-list", value) => {
-                self.tracks = match value {
+                let tracks = match value {
                     Value::AudioTracks(ids) => ids,
                     _ => Vec::new(),
                 };
-                self.refresh_audio();
+                // track-list also reports selection changes. Only a changed
+                // ID sequence invalidates choices, including a reorder.
+                if self.tracks != tracks {
+                    static NEXT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    if let Ok(revision) =
+                        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    {
+                        self.tracks = tracks;
+                        self.track_revision = revision;
+                    } else {
+                        self.tracks.clear();
+                    }
+                    self.refresh_audio();
+                }
             }
+            ("audio-pitch-correction", Value::Flag(v)) => self.state.pitch_correction = v,
             ("speed", Value::Double(v)) if v.is_finite() && v > 0. => {
                 self.state.speed_percent = (v * 100.).round() as u16;
             }
             _ => {}
         }
+    }
+
+    fn layout(&self) -> Option<VideoLayout> {
+        if !self.loaded || self.no_video || self.image != Some(false) || self.cover != Some(false) {
+            return None;
+        }
+        self.transform
+            .layout(self.width, self.height, self.source_degrees)
+    }
+
+    fn render_size(&self, limit: (u32, u32), software: bool) -> Option<(u32, u32)> {
+        let Some(video) = self.layout() else {
+            return self.size(limit);
+        };
+        // Bound the actual software image after transposition. GL bakes only
+        // the file orientation into its surface. User edits stay in CA.
+        if software && video.swapped() {
+            return self.size((limit.1, limit.0));
+        }
+        if !software && video.source_swapped() {
+            return self.size((limit.1, limit.0)).map(|(w, h)| (h, w));
+        }
+        self.size(limit)
+    }
+
+    fn prepare_video(
+        &mut self,
+        frame: &mut Frame,
+        finished: &mut Vec<Receipt>,
+    ) -> Option<VideoLayout> {
+        let Some(layout) = self.layout() else {
+            if !self.pending_video.is_empty() {
+                self.transform = Transform::default();
+                finished.extend(self.pending_video.drain(..).map(Receipt::Rejected));
+            }
+            return None;
+        };
+        let ready = match frame {
+            Frame::Bgra {
+                width,
+                height,
+                bgra,
+            } => layout.orient_bgra(width, height, bgra),
+            #[cfg(target_os = "macos")]
+            Frame::Surface(_) => true,
+        };
+        if !ready {
+            // The bounded transpose could not be allocated. Show the
+            // unmodified decoded image and leave controls and playback live.
+            self.transform = Transform::default();
+            finished.extend(self.pending_video.drain(..).map(Receipt::Rejected));
+            return self.transform.layout(self.width, self.height, 0);
+        }
+        finished.extend(self.pending_video.drain(..).map(Receipt::Applied));
+        Some(layout)
     }
 
     fn size(&self, (max_w, max_h): (u32, u32)) -> Option<(u32, u32)> {
@@ -235,7 +402,7 @@ impl Observed {
 pub(super) fn run(
     id: LoadId,
     file: &Path,
-    volume: u8,
+    levels: AudioLevels,
     shared: &Shared,
     commands: Receiver<Command>,
     notify: &impl Fn(),
@@ -245,20 +412,20 @@ pub(super) fn run(
     }
     if let Some(image) = still::load(file, &shared.stop)? {
         drop(commands);
-        return image.present(id, file, volume, shared, notify);
+        return image.present(id, file, levels, shared, notify);
     }
     if shared.stop.is_cancelled() {
         return Ok(());
     }
     let path = file.to_str().ok_or(Error::Open)?;
-    let client = Arc::new(open(volume).map_err(|_| Error::Decoder)?);
-    pump(id, path, volume, shared, commands, |_| notify(), client)
+    let client = Arc::new(open(levels).map_err(|_| Error::Decoder)?);
+    pump(id, path, levels, shared, commands, |_| notify(), client)
 }
 
 fn pump(
     id: LoadId,
     path: &str,
-    volume: u8,
+    levels: AudioLevels,
     shared: &Shared,
     commands: Receiver<Command>,
     mut notify: impl FnMut(&Observed),
@@ -270,56 +437,57 @@ fn pump(
     // Drop order matters: detach the renderer and its callback before the client.
     let mut renderer = Renderer::new(RenderHandle::new(Arc::clone(&client)), shared.output)?;
     let limit = renderer.limit();
+    let software = renderer.software();
     if shared.stop.is_cancelled() {
         return Ok(());
     }
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
     let mut current = Observed::default();
-    current.state.volume = volume;
+    current.state.volume = levels.volume;
+    current.state.muted = levels.muted;
+    current.state.volume_boost = levels.volume_boost;
     let mut receipts = Receipts::default();
     let mut was_visible = false;
     while !shared.stop.is_cancelled() {
         let before = (current.ready(), current.state);
-        let old_size = current.size(limit);
-        let mut rejected = None;
+        let old_size = current.render_size(limit, software);
+        let old_layout = current.layout();
+        let prior = receipts.finished.len();
         while let Some(event) = client.wait_event(0.0) {
             if shared.stop.is_cancelled() {
                 return Ok(());
             }
-            rejected = receipts
-                .observe(&client, &mut current, &event)?
-                .or(rejected);
+            let failure = receipts.observe(&client, &mut current, &event)?;
+            receipts.settle(failure);
             current.event(event)?;
         }
-        if rejected.is_none() {
-            rejected = receipts.dispatch(&client, &current, &commands)?;
-        }
+        let failure = receipts.dispatch(&client, &mut current, &commands)?;
+        receipts.settle(failure);
         let visible = shared.visible.load(Ordering::Relaxed);
-        let size = current.size(limit);
-        let frame = renderer.present(
+        let size = current.render_size(limit, software);
+        let changed = old_layout != current.layout();
+        let mut frame = renderer.present(
             size.filter(|_| visible),
-            !was_visible || size != old_size,
+            !was_visible || size != old_size || changed,
             Instant::now(),
         )?;
+        let video = frame
+            .as_mut()
+            .and_then(|frame| current.prepare_video(frame, &mut receipts.finished));
         current.has_frame |= frame.is_some();
         current.state.can_step_frames = current.can_step_frames();
         current.check_wait(visible, &mut waiting, Instant::now())?;
         was_visible = visible;
-        if current.ready()
-            && (frame.is_some() || rejected.is_some() || before != (true, current.state))
-        {
-            shared.publish(Ok(Update {
-                id,
-                state: current.state,
-                frame,
-                rejected,
-            }));
+        // Unpublished receipts must not spin the pump while audio is down.
+        let completed = receipts.finished.len() > prior;
+        if let Some(update) = current.update(id, before, frame, video, &mut receipts.finished) {
+            shared.publish(Ok(update));
             notify(&current);
         }
         // Both callbacks and the command sender unpark this one worker.
         // Retain an opening deadline even when no event arrives.
-        if rejected.is_none() {
+        if !completed && !changed {
             // A paused image can become writable without another media event.
             // Don't delay a concurrent audio reconfiguration waiting for it.
             let idle = receipts.idle_wait();
@@ -336,6 +504,51 @@ fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_core::VideoAction;
+
+    #[test]
+    fn chapter_index_and_count_may_arrive_in_either_order() {
+        let mut current = Observed::default();
+        current.property("chapter", Value::Int(-1));
+        assert_eq!(current.state.chapter, None);
+        current.property("chapter-list/count", Value::Int(3));
+        assert_eq!(
+            current.state.chapter,
+            Some(Chapter {
+                ordinal: 0,
+                count: 3
+            })
+        );
+        for invalid in [
+            Value::None,
+            Value::Int(-2),
+            Value::Int(3),
+            Value::Int(i64::MAX),
+        ] {
+            current.property("chapter", invalid);
+            assert_eq!(current.state.chapter, None);
+        }
+        current.property("chapter", Value::Int(2));
+        assert_eq!(
+            current.state.chapter,
+            Some(Chapter {
+                ordinal: 3,
+                count: 3
+            })
+        );
+        current.property("chapter-list/count", Value::Int(2));
+        assert_eq!(current.state.chapter, None);
+        current.property("chapter", Value::Int(1));
+        assert_eq!(
+            current.state.chapter,
+            Some(Chapter {
+                ordinal: 2,
+                count: 2
+            })
+        );
+        current.property("chapter-list/count", Value::None);
+        assert_eq!(current.state.chapter, None);
+    }
 
     // Read the entire filter map. Some system libmpv builds cannot look
     // up individual fields before filter initialization.
@@ -422,7 +635,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("same-title.mkv");
         std::fs::write(&file, crate::timeline::CLIP).unwrap();
-        let client = Arc::new(open(100).unwrap());
+        let client = Arc::new(open(100.into()).unwrap());
         // Observe actual decoded samples ahead of the isolated null sink.
         // The two FLAC tracks have identical titles and different impulses.
         client
@@ -438,7 +651,12 @@ mod tests {
         let inspect = |current: &Observed| {
             let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
             let state = update.state;
-            assert_eq!(update.rejected, None);
+            assert!(
+                update
+                    .receipts
+                    .iter()
+                    .all(|r| matches!(r, Receipt::Applied(_)))
+            );
             assert!(session.observe(id, state));
             let peak = current.probe.peak.unwrap_or_default();
             assert!(
@@ -484,7 +702,7 @@ mod tests {
         pump(
             id,
             file.to_str().unwrap(),
-            100,
+            100.into(),
             &shared,
             incoming,
             inspect,
@@ -497,8 +715,22 @@ mod tests {
 
     #[test]
     fn isolated_player_options_are_accepted_by_the_linked_sdk() {
-        let mut client = open(100).expect("isolated libmpv initialization");
+        let mut client = open(100.into()).expect("isolated libmpv initialization");
         assert!(client.bind_event_thread().is_err());
+    }
+
+    #[test]
+    fn initial_mute_and_gain_are_applied_before_loading() {
+        let client = open(AudioLevels {
+            volume: 20,
+            muted: true,
+            volume_boost: false,
+        })
+        .unwrap();
+        assert_eq!(client.get_property_string("mute").unwrap(), "yes");
+        assert_eq!(client.get_property_f64("volume-max").unwrap(), 100.);
+        let raw = client.get_property_f64("volume").unwrap();
+        assert!((raw - 58.480_354_764).abs() < 1e-4, "mpv gain {raw}");
     }
 
     #[test]
@@ -546,7 +778,7 @@ mod tests {
 
     #[test]
     fn loading_a_file_is_not_a_video_frame() {
-        let client = Arc::new(open(0).unwrap());
+        let client = Arc::new(open(0.into()).unwrap());
         let mut renderer =
             Renderer::new(RenderHandle::new(client), crate::VideoOutput::Software).unwrap();
         assert!(
@@ -569,6 +801,154 @@ mod tests {
         assert!(input.can_step_frames());
         input.property("current-tracks/video/image", Value::Flag(true));
         assert!(!input.can_step_frames(), "cover art is not timed video");
+    }
+
+    #[test]
+    fn an_undrawn_picture_keeps_its_geometry_when_clock_updates_merge() {
+        let id = iris_core::Session::default().begin().unwrap();
+        let shared = Shared::new(crate::VideoOutput::Software);
+        let mut transform = Transform::default();
+        transform.apply(VideoAction::RotateClockwise);
+        let video = transform.layout(3, 2, 0);
+        let update = |frame, video, time| {
+            Ok(Update {
+                id,
+                state: State {
+                    position: Duration::from_secs(time),
+                    ..State::default()
+                },
+                frame,
+                video,
+                receipts: Vec::new(),
+            })
+        };
+        let frame = Frame::Bgra {
+            width: 2,
+            height: 3,
+            bgra: vec![0; 24],
+        };
+        shared.publish(update(Some(frame), video, 1));
+        shared.publish(update(None, None, 2));
+        let merged = shared.latest.lock().unwrap().take().unwrap().unwrap();
+        assert!(merged.frame.is_some());
+        assert_eq!(merged.video, video);
+        assert_eq!(merged.state.position, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn audio_outage_defers_all_receipts_until_the_next_usable_observation() {
+        let mut session = iris_core::Session::default();
+        let id = session.begin().unwrap();
+        let mut current = Observed {
+            loaded: true,
+            no_video: true,
+            aid: Some(1),
+            audio_samples: true,
+            audio_output: true,
+            ..Observed::default()
+        };
+        assert!(session.observe(id, current.state));
+        let muted = session.command(Action::Mute(true)).unwrap();
+        let speed = session.command(Action::SpeedPercent(125)).unwrap();
+        let before = (true, current.state);
+        current.property("current-ao", Value::None);
+        let mut finished = vec![Receipt::Rejected(muted)];
+        assert!(
+            current
+                .update(id, before, None, None, &mut finished)
+                .is_none()
+        );
+        finished.push(Receipt::Rejected(speed));
+        assert!(
+            current
+                .update(id, before, None, None, &mut finished)
+                .is_none()
+        );
+        current.property("current-ao", Value::Str("null".into()));
+        let update = current
+            .update(id, before, None, None, &mut finished)
+            .unwrap();
+        assert_eq!(update.receipts, [muted, speed].map(Receipt::Rejected));
+        assert!(finished.is_empty());
+        assert!(
+            current
+                .update(id, before, None, None, &mut finished)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn video_geometry_excludes_unknown_tracks_stills_covers_and_audio() {
+        let mut input = Observed {
+            loaded: true,
+            width: 1920,
+            height: 1080,
+            ..Observed::default()
+        };
+        assert!(input.layout().is_none());
+        input.property("current-tracks/video/image", Value::Flag(false));
+        input.property("current-tracks/video/albumart", Value::Flag(true));
+        input.has_frame = true;
+        assert!(!input.can_step_frames());
+        assert!(input.layout().is_none());
+        input.property("current-tracks/video/image", Value::Flag(true));
+        input.property("current-tracks/video/albumart", Value::Flag(false));
+        assert!(input.layout().is_none());
+        input.property("current-tracks/video/image", Value::Flag(false));
+        assert!(input.layout().is_some());
+        assert!(input.can_step_frames());
+        input.property("video-out-params/rotate", Value::Int(90));
+        assert_eq!(input.render_size((1280, 720), true), Some((720, 405)));
+        assert_eq!(input.render_size((3840, 2160), false), Some((1080, 1920)));
+        input.transform.apply(VideoAction::RotateCounterclockwise);
+        assert_eq!(input.render_size((1280, 720), true), Some((1280, 720)));
+        assert_eq!(input.render_size((3840, 2160), false), Some((1080, 1920)));
+        input.property("vid", Value::Str("no".into()));
+        assert!(input.layout().is_none());
+    }
+
+    #[test]
+    fn rejected_orientation_resets_only_the_picture() {
+        let mut session = iris_core::Session::default();
+        let id = session.begin().unwrap();
+        assert!(session.observe(id, State::default()));
+        let rotate = session
+            .command(Action::Video(VideoAction::RotateClockwise))
+            .unwrap();
+        let second = session.command(rotate.action()).unwrap();
+        let speed = session.command(Action::SpeedPercent(175)).unwrap();
+        let mut input = Observed {
+            loaded: true,
+            has_frame: true,
+            image: Some(false),
+            cover: Some(false),
+            width: 3,
+            height: 2,
+            pending_video: vec![rotate, second],
+            ..Observed::default()
+        };
+        input.state.paused = true;
+        input.state.position = Duration::from_secs(5);
+        let clock = input.state;
+        input.transform.apply(VideoAction::RotateClockwise);
+        let mut finished = vec![Receipt::Rejected(speed)];
+        // Deliberately short storage exercises the same non-destructive
+        // rejection as a failed allocation without exhausting real memory.
+        let mut frame = Frame::Bgra {
+            width: 3,
+            height: 2,
+            bgra: vec![0; 4],
+        };
+        assert!(
+            !input
+                .prepare_video(&mut frame, &mut finished)
+                .unwrap()
+                .adjusted()
+        );
+        assert_eq!(finished, [speed, rotate, second].map(Receipt::Rejected));
+        assert_eq!(input.state, clock);
+        assert!(input.ready());
+        assert!(!input.layout().unwrap().adjusted());
     }
 
     #[test]

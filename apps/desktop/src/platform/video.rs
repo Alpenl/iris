@@ -1,11 +1,12 @@
 //! The GPUI window owns the presentation endpoint. The renderer may fall
 //! back during setup, so the frame actually received decides what to display.
-use gpui::{App, Div, ObjectFit, RenderImage, Window, img, prelude::*};
-use iris_media::{Error, Frame, VideoOutput};
+use gpui::{App, Bounds, Div, ObjectFit, RenderImage, Window, canvas, img, prelude::*, px, size};
+use iris_media::{Error, Frame, VideoAspect, VideoLayout, VideoOutput};
 use std::sync::Arc;
 
 pub(crate) struct Video {
     image: Option<Arc<RenderImage>>,
+    layout: Option<VideoLayout>,
     #[cfg(target_os = "macos")]
     surface: Option<super::macos_surface::VideoSurface>,
 }
@@ -14,6 +15,7 @@ impl Video {
     pub(crate) fn attach(_window: &mut Window, _cx: &mut App) -> Self {
         Self {
             image: None,
+            layout: None,
             #[cfg(target_os = "macos")]
             surface: super::macos_surface::VideoSurface::attach(_window, _cx),
         }
@@ -28,9 +30,10 @@ impl Video {
     }
 
     pub(crate) fn clear(&mut self, window: &mut Window) {
+        self.layout = None;
         #[cfg(target_os = "macos")]
         if let Some(surface) = &mut self.surface {
-            surface.set(None);
+            surface.set(None, false);
         }
         if let Some(old) = self.image.take() {
             // GPUI retires the atlas entry after scenes stop referencing it.
@@ -46,7 +49,16 @@ impl Video {
         }
     }
 
-    pub(crate) fn present(&mut self, frame: Frame, window: &mut Window) -> Result<(), Error> {
+    pub(crate) fn layout(&self) -> Option<VideoLayout> {
+        self.layout
+    }
+
+    pub(crate) fn present(
+        &mut self,
+        frame: Frame,
+        layout: Option<VideoLayout>,
+        window: &mut Window,
+    ) -> Result<(), Error> {
         match frame {
             Frame::Bgra {
                 width,
@@ -64,22 +76,56 @@ impl Video {
                 self.surface
                     .as_mut()
                     .ok_or(Error::Surface)?
-                    .set(Some(frame));
+                    .set(Some(frame), layout.is_some_and(VideoLayout::adjusted));
             }
         }
+        self.layout = layout;
         Ok(())
     }
 
     pub(crate) fn compose(&self, stage: Div) -> Div {
         #[cfg(target_os = "macos")]
-        if let Some(native) = self.surface.as_ref().and_then(|s| s.visible()) {
+        if let Some(surface) = self.surface.as_ref()
+            && let Some(native) = surface.visible()
+        {
             // Keep GPUI focus and hit testing above the passive native view.
-            return stage
+            let stage = stage
                 .child(native.clone())
                 .child(gpui::div().absolute().size_full().occlude());
+            return match self.layout.filter(|layout| layout.adjusted()) {
+                Some(layout) => surface.place(stage, layout),
+                None => stage,
+            };
         }
         stage.when_some(self.image.clone(), |v, image| {
-            v.child(img(image).size_full().object_fit(ObjectFit::Contain))
+            let Some(layout) = self
+                .layout
+                .filter(|layout| layout.aspect() != VideoAspect::Original)
+            else {
+                return v.child(img(image).size_full().object_fit(ObjectFit::Contain));
+            };
+            // Override only the destination rectangle. GPUI clips the
+            // centered crop and retains the same image atlas entry on resize.
+            v.child(
+                canvas(
+                    |_, _, _| (),
+                    move |viewport, (), window, _| {
+                        let Some((w, h)) = layout.fit(
+                            f32::from(viewport.size.width).into(),
+                            f32::from(viewport.size.height).into(),
+                        ) else {
+                            return;
+                        };
+                        let rect = Bounds::centered_at(
+                            viewport.center(),
+                            size(px(w as f32), px(h as f32)),
+                        );
+                        let _ =
+                            window.paint_image(viewport, rect, Default::default(), image, 0, false);
+                    },
+                )
+                .size_full(),
+            )
         })
     }
 

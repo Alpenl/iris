@@ -1,8 +1,11 @@
-use super::draft::{Draft, grapheme_selection};
+//! Shared single-line editing for time jumps and guest feedback.
+mod draft;
+
 use crate::ui::{ACCENT, LINE, SECONDARY, TEXT};
 use accesskit::{
     Action as AccessibilityAction, ActionData, Node, NodeId, TextPosition, TextSelection,
 };
+use draft::{Draft, grapheme_selection};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role, ShapedLine, TextRun,
@@ -11,7 +14,14 @@ use gpui::{
 use std::{cell::Cell, ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) struct TimeField {
+#[derive(Clone, Copy, Default)]
+pub(super) enum Purpose {
+    #[default]
+    Time,
+    Feedback,
+}
+
+pub(crate) struct SingleLine {
     pub focus: FocusHandle,
     pub draft: Draft,
     layout: Option<(ShapedLine, Point<Pixels>)>,
@@ -20,11 +30,14 @@ pub(crate) struct TimeField {
     pub(crate) caret_queried: bool,
 }
 
-impl TimeField {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+impl SingleLine {
+    pub(super) fn new(purpose: Purpose, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
-            draft: Draft::default(),
+            draft: Draft {
+                purpose,
+                ..Draft::default()
+            },
             layout: None,
             ime_caret: None,
             #[cfg(feature = "devtools")]
@@ -168,7 +181,7 @@ fn text_run(text: String, id: NodeId, anchor: usize, caret: usize) -> (Node, Tex
         focus: at(caret),
     };
     let mut run = Node::new(Role::TextRun);
-    // Draft rejects inputs over 64 bytes, so every grapheme fits in u8.
+    // Draft rejects any edit that would overflow an AccessKit character length.
     run.set_character_lengths(
         text.graphemes(true)
             .map(|g| g.len() as u8)
@@ -213,7 +226,7 @@ fn select_text(draft: &mut Draft, id: NodeId, selection: TextSelection) -> bool 
     true
 }
 
-impl Render for TimeField {
+impl Render for SingleLine {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = cx.entity();
         let target = cx.weak_entity();
@@ -221,20 +234,36 @@ impl Render for TimeField {
         let (text, anchor, caret) = (self.draft.text.clone(), self.draft.anchor, self.draft.caret);
         let run_id = Rc::new(Cell::new(None));
         let published = run_id.clone();
-        let message = self.draft.error.unwrap_or("示例  01:30、90、45%、+30、-15");
+        let (id, label, hint, hint_id, run_name) = match self.draft.purpose {
+            Purpose::Time => (
+                "seek-field",
+                "跳转时间",
+                "示例  01:30、90、45%、+30、-15",
+                "time-hint",
+                "jump-text",
+            ),
+            Purpose::Feedback => (
+                "feedback-field",
+                "反馈内容",
+                "单行，最多 4,000 字。请勿填写路径、账号或凭据。",
+                "feedback-hint",
+                "feedback-text",
+            ),
+        };
+        let message = self.draft.error.unwrap_or(hint);
         div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .child(
                 div()
-                    .id("seek-field")
+                    .id(id)
                     .role(Role::TextInput)
-                    .accessibility_id("seek-field")
-                    .aria_label("跳转时间")
+                    .accessibility_id(id)
+                    .aria_label(label)
                     .aria_description(message)
                     .a11y_synthetic_children(move |tree| {
-                        let id = tree.synthetic_node_id("jump-text");
+                        let id = tree.synthetic_node_id(run_name);
                         let (run, selection) = text_run(text, id, anchor, caret);
                         if tree.push_child(id, run) {
                             tree.parent_node().set_text_selection(selection);
@@ -301,7 +330,7 @@ impl Render for TimeField {
             )
             .child(
                 div()
-                    .id("time-hint")
+                    .id(hint_id)
                     .role(Role::Status)
                     .aria_label(message)
                     .text_size(px(12.))
@@ -315,7 +344,7 @@ impl Render for TimeField {
     }
 }
 
-impl EntityInputHandler for TimeField {
+impl EntityInputHandler for SingleLine {
     fn text_for_range(
         &mut self,
         range: Range<usize>,

@@ -2,21 +2,24 @@
 //! each observation. No platform, media or file work is started by render().
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
-use gpui::{App, AppContext, Context, FocusHandle, PathPromptOptions, QuitMode, Task, Window};
-use iris_app::{Action, LoadId, LocalBatch, OpenRequest, Player};
+use gpui::{App, Context, FocusHandle, PathPromptOptions, Task, Window};
+use iris_app::{Action, LoadId, OpenRequest, Phase, Player};
 use iris_media::{Error, Playback};
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
 
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
 
 mod controls;
 use controls::inputs;
+mod feedback;
+mod input;
 mod jump;
 mod photo;
+mod speed;
+mod video;
+mod windows;
+
+pub use windows::launch;
 
 const TEXT: u32 = 0xe5e6e8;
 const SECONDARY: u32 = 0x9c9ea4;
@@ -27,104 +30,7 @@ const HOVER: u32 = 0x272a30;
 #[cfg(feature = "devtools")]
 pub(crate) type Probe = fn(&gpui::Entity<Desktop>, &mut Window, &mut App, PathBuf);
 
-pub fn launch(
-    scope: startup::Scope,
-    batch: LocalBatch,
-    #[cfg(feature = "devtools")] probe: Option<Probe>,
-) -> Result<(), &'static str> {
-    let outcome = Rc::new(Cell::new(Err("could not create a window")));
-    let launched = Rc::clone(&outcome);
-    let application = platform::application()?;
-    // A cold launch can receive file associations before GPUI builds the window.
-    // Coalesce the wakeup, never the resources in the batch.
-    let waiting = Rc::new(RefCell::new(Vec::new()));
-    let pending = waiting.clone();
-    let (notify, incoming) = async_channel::bounded(1);
-    let mode = scope.mode;
-    application.on_open_urls(move |urls| {
-        if mode.accepts_associations() && !urls.is_empty() {
-            pending.borrow_mut().extend(urls);
-            let _ = notify.try_send(());
-        }
-    });
-    application
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            let opened = Rc::clone(&launched);
-            let result = cx.open_window(platform::options(cx), move |window, cx| {
-                let root = cx.new(|cx| Desktop::new(mode, window, cx));
-                if !batch.items().is_empty() {
-                    #[cfg(feature = "devtools")]
-                    let trial = probe.zip(batch.playback().map(PathBuf::from));
-                    root.update(cx, |view, cx| {
-                        #[cfg(feature = "devtools")]
-                        if trial.is_some() && platform::simulate("software") {
-                            view.video.disable_surface(window);
-                        }
-                        view.accept_inputs(batch, window, cx)
-                    });
-                    #[cfg(feature = "devtools")]
-                    if let Some((start, input)) = trial {
-                        start(&root, window, cx, input);
-                    }
-                }
-                // Keep the owner alive even if the platform releases the root view
-                // before the quit future runs. Wait for native shutdown off-thread.
-                let owner = root.clone();
-                let cleanup = Rc::clone(&launched);
-                let mut scope = Some(scope);
-                cx.on_app_quit(move |cx| {
-                    let shutdown = owner.update(cx, |view, cx| {
-                        view.player.close();
-                        view.retire(cx);
-                        view.retiring.take()
-                    });
-                    let scope = scope.take();
-                    let cleanup = Rc::clone(&cleanup);
-                    async move {
-                        let released = match shutdown {
-                            Some(task) => task.await.is_ok(),
-                            None => true,
-                        };
-                        let cleaned = scope.is_none_or(|scope| scope.finish().is_ok());
-                        if !released || !cleaned {
-                            cleanup.set(Err("session cleanup failed"));
-                        }
-                        #[cfg(feature = "devtools")]
-                        if released && cleaned && probe.is_some() {
-                            println!("iris-probe: shutdown finished");
-                        }
-                    }
-                })
-                .detach();
-                root
-            });
-            cx.spawn(async move |cx| {
-                let Ok(window) = result.await else {
-                    cx.update(|cx| cx.quit());
-                    return;
-                };
-                opened.set(Ok(()));
-                #[cfg(windows)]
-                let _ = window.update(cx, |_, window, _| platform::request_foreground(window));
-                #[cfg(not(windows))]
-                cx.update(|cx| cx.activate(true));
-                while incoming.recv().await.is_ok() {
-                    let urls = waiting.take();
-                    if window
-                        .update(cx, |view, window, cx| {
-                            view.prepare_inputs(startup::Selection::Urls(urls), window, cx);
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        });
-    outcome.get()
-}
+type Shutdown = Shared<Task<Result<(), Error>>>;
 
 pub(crate) struct Desktop {
     mode: startup::Mode,
@@ -134,7 +40,7 @@ pub(crate) struct Desktop {
     pub(crate) toggles: u32,
     #[cfg(feature = "devtools")]
     pub(crate) command_failed: bool,
-    pub(crate) retiring: Option<Shared<Task<Result<(), Error>>>>,
+    pub(crate) retiring: Option<Shutdown>,
     pub(crate) video: platform::Video,
     photo: photo::Photo,
     title: String,
@@ -145,10 +51,15 @@ pub(crate) struct Desktop {
     pub(crate) open_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
     jump: Option<jump::Jump>,
-    jump_focus: FocusHandle,
-    time_focus: FocusHandle,
+    timeline: controls::Timeline,
     volume_focus: FocusHandle,
+    speed: speed::Speed,
+    speed_focus: FocusHandle,
+    audio_controls: controls::AudioControls,
     screen_focus: FocusHandle,
+    help_focus: FocusHandle,
+    feedback: Option<feedback::Feedback>,
+    new_window_focus: FocusHandle,
 }
 
 impl Desktop {
@@ -162,19 +73,26 @@ impl Desktop {
                 .update(cx, |view, cx| view.request_close(window, cx))
                 .is_err()
         });
-        cx.observe_window_visibility(window, |view, visibility, _, _| {
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.cancel_speed(cx);
+                view.photo.release(cx);
+            }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |view, visibility, _, cx| {
+            if !visibility.is_visible() {
+                view.cancel_speed(cx);
+                view.cancel_preview(cx);
+                view.photo.release(cx);
+            }
             if let Some(media) = &view.media {
                 media.set_visible(visibility.is_visible());
             }
         })
         .detach();
-        cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() {
-                view.photo.release(cx);
-            }
-        })
-        .detach();
         let video = platform::Video::attach(window, cx);
+        let timeline = controls::Timeline::new(window, cx);
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
             mode,
@@ -195,14 +113,28 @@ impl Desktop {
             open_focus: tab(0),
             toggle_focus: tab(1),
             jump: None,
-            jump_focus: tab(2),
-            time_focus: tab(3),
+            timeline,
             volume_focus: tab(4),
+            speed: speed::Speed::default(),
+            speed_focus: tab(5),
+            audio_controls: controls::AudioControls::new(cx),
             screen_focus: tab(7),
+            help_focus: tab(11),
+            feedback: None,
+            new_window_focus: tab(12),
         }
     }
 
+    fn modal_open(&self) -> bool {
+        self.jump.is_some()
+            || self.feedback.is_some()
+            || self.speed.menu.is_some()
+            || self.audio_controls.is_open()
+    }
+
     fn retire(&mut self, cx: &App) {
+        self.timeline.clear();
+        self.speed.retire();
         if let Some(media) = self.media.take() {
             media.cancel();
             let earlier = self.retiring.take();
@@ -220,12 +152,20 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn stop(&mut self, cx: &App) -> bool {
         if !self.player.close() {
-            return;
+            return false;
         }
         self.inputs.request();
         self.retire(cx);
+        true
+    }
+
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.stop(cx) {
+            return;
+        }
+        self.audio_controls.dismiss(window, cx);
         let pending = self.retiring.clone();
         let slow = cx
             .background_executor()
@@ -239,6 +179,7 @@ impl Desktop {
             {
                 let _ = view.update_in(cx, |view, window, cx| {
                     view.jump = None;
+                    view.feedback = None;
                     view.video.clear(window);
                     view.message = Some("正在等待媒体资源释放，完成后将自动关闭");
                     cx.notify();
@@ -251,9 +192,11 @@ impl Desktop {
     }
 
     fn choose(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing || self.player.phase() == iris_app::Phase::Closed {
+        if self.choosing || self.modal_open() || self.player.phase() == Phase::Closed {
             return;
         }
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
         self.choosing = true;
         let request = self.inputs.request();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -266,7 +209,7 @@ impl Desktop {
             let result = picked.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.choosing = false;
-                if !view.inputs.current(request) || view.player.phase() == iris_app::Phase::Closed {
+                if !view.inputs.current(request) || view.player.phase() == Phase::Closed {
                     return;
                 }
                 match result {
@@ -293,11 +236,21 @@ impl Desktop {
     ) {
         self.photo.prepare(same_album);
         self.retire(cx);
+        self.audio_controls = controls::AudioControls::new(cx);
         self.jump = None;
+        // A retained accessibility action from the old file must not open
+        // the next session's speed menu.
+        self.speed_focus = cx
+            .focus_handle()
+            .tab_index(self.speed_focus.tab_index)
+            .tab_stop(true);
         self.video.clear(window);
         self.message = None;
         self.title = startup::file_title(request.path());
-        window.focus(&self.focus, cx);
+        // Automatic advancement must not steal focus from a feedback draft.
+        if self.feedback.is_none() {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -337,7 +290,7 @@ impl Desktop {
         match Playback::start_with_output(
             id,
             request.path().to_owned(),
-            request.volume(),
+            request.levels(),
             self.video.output(),
             move || {
                 let _ = notify.try_send(());
@@ -373,10 +326,13 @@ impl Desktop {
     fn failed(&mut self, id: LoadId, window: &mut Window, cx: &mut Context<Self>) {
         if self.player.failed(id) {
             self.retire(cx);
+            self.audio_controls.dismiss(window, cx);
             self.jump = None;
             self.video.clear(window);
             self.message = Some("无法播放此文件，请检查文件是否完整或选择其他文件");
-            window.focus(&self.open_focus, cx);
+            if self.feedback.is_none() {
+                window.focus(&self.open_focus, cx);
+            }
             cx.notify();
         }
     }
@@ -405,22 +361,48 @@ impl Desktop {
             }
             Err(_) => return self.failed(id, window, cx),
         };
+        let previous_duration = self.player.state().duration;
         if !self.player.observe(update.id, update.state) {
             return;
         }
-        if let Some(action) = update.rejected {
-            self.player.rejected(id, action);
+        if self.player.state().duration != previous_duration {
+            if previous_duration.is_none() {
+                // The mounted clock and slider need fresh focus and AX identities.
+                self.timeline = controls::Timeline::new(window, cx);
+            } else {
+                self.timeline.clear();
+            }
+        }
+        self.check_audio_panel(window, cx);
+        if (update.state.paused || update.state.ended) && self.speed.is_holding() {
+            self.cancel_speed(cx);
+        }
+        for receipt in update.receipts {
+            if self.player.settle(receipt) {
+                self.restore_speed(cx);
+            }
+            let iris_app::Receipt::Rejected(command) = receipt else {
+                continue;
+            };
+            let action = command.action();
             #[cfg(feature = "devtools")]
             {
                 self.command_failed = true;
             }
-            self.message = Some("未能执行此操作，可继续播放");
+            self.message = Some(match action {
+                Action::CycleAudio | Action::SelectAudio(_) => "未能确认音轨切换，请重新选择",
+                Action::Volume(_)
+                | Action::VolumeBoost(_)
+                | Action::Mute(_)
+                | Action::AudioDelayMs(_) => "未能确认音频设置，请重试",
+                _ => "未能执行此操作，可继续播放",
+            });
         }
         if update.state.still_image {
             self.photo.mount(id, update.frame.as_ref(), cx);
         }
         if let Some(frame) = update.frame {
-            match self.video.present(frame, window) {
+            match self.video.present(frame, update.video, window) {
                 Ok(()) => {}
                 Err(Error::Surface) => return self.surface_lost(window, cx),
                 Err(_) => return self.failed(id, window, cx),
@@ -447,8 +429,40 @@ impl Desktop {
     }
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.jump.is_some() || self.player.state().still_image {
+        if self.player.phase() == Phase::Closed || self.player.state().still_image {
             return;
+        }
+        if self.modal_open() || self.choosing {
+            match action {
+                // The queue consumes EOF once. Keep its automatic loop running
+                // while a dialog owns input. The play button sends Toggle.
+                Action::Replay if self.player.phase() == Phase::Ended => {}
+                Action::PitchCorrection(_) if self.speed.menu.is_some() => {}
+                Action::VolumeBoost(_) | Action::AudioDelayMs(_)
+                    if self.audio_controls.is_open() => {}
+                _ => return,
+            }
+        }
+        if matches!(
+            action,
+            Action::Seek(_)
+                | Action::SeekBy(_)
+                | Action::FrameBack
+                | Action::FrameForward
+                | Action::PrevChapter
+                | Action::NextChapter
+                | Action::CycleAudio
+                | Action::SelectAudio(_)
+                | Action::Toggle
+                | Action::Replay
+        ) {
+            self.cancel_preview(cx);
+        }
+        if matches!(
+            action,
+            Action::Toggle | Action::FrameBack | Action::FrameForward
+        ) {
+            self.cancel_speed(cx);
         }
         #[cfg(feature = "devtools")]
         if action == Action::Toggle {
@@ -461,6 +475,9 @@ impl Desktop {
             #[cfg(feature = "devtools")]
             {
                 self.command_failed |= !accepted;
+            }
+            if accepted && matches!(action, Action::SpeedPercent(_)) {
+                self.speed.supersede();
             }
             self.message = (!accepted).then_some("操作暂不可用，请重试");
             cx.notify();

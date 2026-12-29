@@ -444,7 +444,7 @@ mod native {
                     self.root.update(cx, Workspace::remount);
                     Reopened
                 }
-                Reopened if !named(window)? => Reopened,
+                Reopened if !ax::button_updated(window, "mark", "标记片段")? => Reopened,
                 Reopened
                     if matches!(view.sample.delay, Some(Delay::Remount))
                         && view.activating

@@ -2,8 +2,8 @@
 //! Only AppKit's main thread touches the view or layer. No presentation
 //! callbacks can enter the player or keep its render context alive.
 
-use gpui::{App, NativeView, Window, rgb};
-use iris_media::SurfaceFrame;
+use gpui::{App, Div, NativeView, Window, rgb};
+use iris_media::{SurfaceFrame, VideoLayout};
 use objc::rc::StrongPtr;
 use objc::runtime::{NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
@@ -17,12 +17,21 @@ unsafe extern "C" {
 pub(crate) struct VideoSurface {
     view: NativeView,
     layer: StrongPtr,
+    picture: StrongPtr,
     current: Option<SurfaceFrame>,
 }
 
+// CGFloat is a double on the supported 64-bit AppKit targets.
+#[repr(C)]
+struct Point(f64, f64);
+#[repr(C)]
+struct Rect(Point, Point);
+#[repr(C)]
+struct Affine(f64, f64, f64, f64, f64, f64);
+
 impl VideoSurface {
     pub(crate) fn attach(window: &mut Window, cx: &mut App) -> Option<Self> {
-        // SAFETY: GPUI constructs windows on AppKit's main thread. Both
+        // SAFETY: GPUI constructs windows on AppKit's main thread. All
         // objects are +1; GPUI retains the unattached NSView and owns all
         // layout/visibility changes. The view never acquires input focus.
         unsafe {
@@ -30,11 +39,15 @@ impl VideoSurface {
             let raw = NonNull::new(*ns_view)?;
             let layer = StrongPtr::new(msg_send![class!(CALayer), new]);
             NonNull::new(*layer)?;
+            let picture = StrongPtr::new(msg_send![class!(CALayer), new]);
+            NonNull::new(*picture)?;
             let black: *mut Object = msg_send![class!(NSColor), blackColor];
             let color: *const std::ffi::c_void = msg_send![black, CGColor];
             let _: () = msg_send![*layer,setOpaque:YES];
             let _: () = msg_send![*layer,setBackgroundColor:color];
             let _: () = msg_send![*layer,setContentsGravity:kCAGravityResizeAspect];
+            let _: () = msg_send![*layer,setMasksToBounds:YES];
+            let _: () = msg_send![*layer,addSublayer:*picture];
             let _: () = msg_send![*ns_view,setLayer:*layer];
             let _: () = msg_send![*ns_view,setWantsLayer:YES];
             let _: () = msg_send![*ns_view,setAccessibilityElement:NO];
@@ -43,6 +56,7 @@ impl VideoSurface {
             Some(Self {
                 view,
                 layer,
+                picture,
                 current: None,
             })
         }
@@ -52,7 +66,30 @@ impl VideoSurface {
         self.current.as_ref().map(|_| &self.view)
     }
 
-    pub(crate) fn set(&mut self, frame: Option<SurfaceFrame>) {
+    pub(crate) fn place(&self, stage: Div, layout: VideoLayout) -> Div {
+        let picture = self.picture.clone();
+        stage.on_children_prepainted(move |children, _, _| {
+            let Some(view) = children.first() else { return };
+            let w = f64::from(f32::from(view.size.width));
+            let h = f64::from(f32::from(view.size.height));
+            let Some(((width, height), [a, b, c, d])) = layout.layer(w, h) else {
+                return;
+            };
+            // SAFETY: prepaint runs on the main thread. Mutate only the
+            // retained child layer. GPUI alone owns the native view frame.
+            unsafe {
+                let _: () = msg_send![class!(CATransaction), begin];
+                let _: () = msg_send![class!(CATransaction), setDisableActions:YES];
+                let _: () =
+                    msg_send![*picture, setBounds:Rect(Point(0., 0.), Point(width, height))];
+                let _: () = msg_send![*picture, setPosition:Point(w * 0.5, h * 0.5)];
+                let _: () = msg_send![*picture, setAffineTransform:Affine(a, b, c, d, 0., 0.)];
+                let _: () = msg_send![class!(CATransaction), commit];
+            }
+        })
+    }
+
+    pub(crate) fn set(&mut self, frame: Option<SurfaceFrame>, adjusted: bool) {
         if self.current.is_none() && frame.is_none() {
             return;
         }
@@ -65,7 +102,13 @@ impl VideoSurface {
         unsafe {
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction),setDisableActions:YES];
-            let _: () = msg_send![*self.layer,setContents:buffer];
+            let (target, other) = if adjusted {
+                (*self.picture, *self.layer)
+            } else {
+                (*self.layer, *self.picture)
+            };
+            let _: () = msg_send![other,setContents:ptr::null_mut::<Object>()];
+            let _: () = msg_send![target,setContents:buffer];
             let _: () = msg_send![class!(CATransaction), commit];
         }
         self.current = frame;
