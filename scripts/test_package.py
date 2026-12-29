@@ -1687,6 +1687,39 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             self.assertEqual(entry["notices"], ["LICENSE"])
             self.assertEqual(entry["notice_basis"], "upstream-files")
 
+    def test_metadata_licenses_require_the_verified_manifest_to_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "Cargo.lock").write_text(
+                '[[package]]\nname = "accesskit_atspi_common"\nversion = "0.19.1"\n', encoding="utf-8")
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                (root / name).write_text("test\n", encoding="utf-8")
+            dest = root / "out"
+            crate = dest / "rust-vendor/accesskit_atspi_common-0.19.1"
+            crate.mkdir(parents=True)
+            (dest / "cargo-vendor-config.toml").touch()
+            fields = {"name": "accesskit_atspi_common", "version": "0.19.1", "license": "MIT OR Apache-2.0"}
+            row = dict(fields, source="registry+https://github.com/rust-lang/crates.io-index", license_file=None)
+            metadata = subprocess.CompletedProcess([], 0, json.dumps({"packages": [row]}))
+
+            def collect(**overrides):
+                manifest = crate / "Cargo.toml"
+                declarations = [f'{k} = "{v}"' for k, v in (fields | overrides).items() if v is not None]
+                manifest.write_text("[package]\n" + "\n".join(declarations), encoding="utf-8")
+                (crate / ".cargo-checksum.json").write_text(
+                    json.dumps({"files": {"Cargo.toml": package.sha(manifest)}}), encoding="utf-8")
+                with patch.object(package, "ROOT", root), patch.object(package.subprocess, "run", return_value=metadata):
+                    package.rust_notices(dest, {}, dest / "checkpoint.json", {"vendor": True})
+
+            for override in ({"name": "other"}, {"version": "0.19.2"}, {"license": "MIT"}, {"license": None}):
+                with self.subTest(override=override), self.assertRaisesRegex(RuntimeError, "manifest mismatch"):
+                    collect(**override)
+            collect()
+            entry, = json.loads((dest / "rust-license-manifest.json").read_bytes())
+            self.assertEqual(entry["notice_basis"], "published-SPDX-declaration")
+            self.assertEqual((dest / "rust-licenses" / crate.name / "Cargo.toml").read_bytes(),
+                             (crate / "Cargo.toml").read_bytes())
+
     def test_metadata_licenses_match_crate_names_across_version_bumps(self):
         resolved = package.resolve_metadata_licenses()
         self.assertTrue(resolved)
@@ -1712,7 +1745,7 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             crate_dir = vendor / "wasmtime-internal-core-99.1.0"
             crate_dir.mkdir(parents=True)
             cargo_toml = crate_dir / "Cargo.toml"
-            cargo_toml.write_text('[package]\nname = "wasmtime-internal-core"\nlicense = "Apache-2.0"\n',
+            cargo_toml.write_text('[package]\nname = "wasmtime-internal-core"\nversion = "99.1.0"\nlicense = "Apache-2.0"\n',
                                   encoding="utf-8", newline="\n")
             (crate_dir / ".cargo-checksum.json").write_text(
                 json.dumps({"files": {"Cargo.toml": package.sha(cargo_toml)}}),

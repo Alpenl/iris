@@ -104,19 +104,21 @@ def create_macos_dmg(app: Path, dmg_path: Path, *, runner=None, sleeper=None):
 # notice file. Match by crate name and resolve locked versions from Cargo.lock
 # rather than hardcoding brittle crate versions.
 METADATA_LICENSE_CRATES = frozenset("""
-accesskit accesskit_consumer accesskit_macos accesskit_windows block block2
+accesskit accesskit_atspi_common accesskit_consumer accesskit_macos
+accesskit_unix accesskit_windows block block2
 cranelift-assembler-x64 cranelift-assembler-x64-meta cranelift-bitset
-cranelift-isle cranelift-srcgen dispatch2 dwrote lyon_geom lyon_path
-malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
+cranelift-isle cranelift-srcgen dispatch2 dwrote gl_generator harfrust
+jni-sys-macros khronos_api lyon_geom lyon_path mac-notification-sys
+malloc_buf ndk-sys objc-sys objc2 objc2-app-kit objc2-core-data
 objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
 objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
 objc2-security objc2-uniform-type-identifiers objc2-user-notifications
 pathfinder_geometry pathfinder_simd profiling profiling-procmacros
-pulley-interpreter pulley-macros r-efi seahash simd_helpers svg_fmt taffy
+pulley-interpreter pulley-macros r-efi seahash simd_helpers spirv svg_fmt taffy
 wasmtime-internal-component-util wasmtime-internal-core
 wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
 wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu
-winapi-x86_64-pc-windows-gnu zune-inflate
+winapi-x86_64-pc-windows-gnu zed-xim-ctext zed-xim-parser zune-inflate
 """.split())
 
 # alloc-stdlib 0.2.4 omits the workspace license from its published subdirectory.
@@ -628,6 +630,10 @@ def rust_notices(destination, env, checkpoint, state):
                 or not (directory / "Cargo.toml").is_file()
             ):
                 raise RuntimeError(f"No upstream license notice in vendored crate: {crate}")
+            with (directory / "Cargo.toml").open("rb") as manifest:
+                published = tomllib.load(manifest).get("package", {})
+            if any(published.get(key) != package[key] for key in ("name", "version", "license")):
+                raise RuntimeError(f"Published crate manifest mismatch: {crate}")
             # Preserve the actual published declaration when this version contains no notice file.
             target = notices / directory.name / "Cargo.toml"
             target.parent.mkdir(parents=True, exist_ok=True)
