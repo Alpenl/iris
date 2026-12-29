@@ -20,7 +20,7 @@ use gpui::{
 use iris_api::{PluginModal, RemoteResource};
 
 use super::WindowShell;
-use super::draft::Dialog;
+use super::draft::{Closing, Dialog};
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_buffer::{TextInputBuffers, format_slider_value};
 use super::kit::{
@@ -28,7 +28,6 @@ use super::kit::{
 };
 use super::state::InlinePluginForm;
 use super::views::model_listener;
-use super::window_manager::draft_close::Closing;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
 use overlay::resolve_overlay_color;
 use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
@@ -531,7 +530,7 @@ impl WindowShell {
                 }
                 s.cancel_active_plugin_modal(Some(w), cx);
                 if let Some(intent) = intent {
-                    intent.resume(s, cx);
+                    s.resume_close(intent, cx);
                 }
             },
         )

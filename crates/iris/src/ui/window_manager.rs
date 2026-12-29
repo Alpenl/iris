@@ -14,7 +14,7 @@
 //! Always snapshot handles/state out of `WindowManager`, drop the global borrow, mutate
 //! windows, and re-acquire briefly if needed.
 
-pub(super) mod draft_close;
+mod draft_close;
 mod lifecycle;
 mod online;
 mod placement;
