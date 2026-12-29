@@ -18,7 +18,7 @@ pub(in crate::ui) use playlist::{PlaylistNavKey, initial_playlist_focus};
 
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    ParentElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::ActiveSource;
 use iris_core::catalog::SidebarMode;

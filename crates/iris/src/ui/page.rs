@@ -4,10 +4,9 @@ use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
 
 use super::{
     WindowShell, info,
-    kit::{Button, IconSize, ellipsis_text, hstack, icon, vstack},
+    kit::{IconSize, ellipsis_text, hstack, icon, vstack},
     plugin_ui::panels::{self, page::Column},
     viewport,
-    views::model_listener,
 };
 use crate::{assets::Icon, theme::ThemeTokens};
 
@@ -60,6 +59,8 @@ pub(in crate::ui) fn render(
         .then(|| info::render_stats_hud_overlay(model, false, window, cx))
         .flatten()
         .map(IntoElement::into_any_element);
+    let note = panels::page::note(model, page_w, window, t, cx);
+    let contents = if narrow { [media, note] } else { [note, media] };
     Some(
         div()
             .relative()
@@ -74,8 +75,7 @@ pub(in crate::ui) fn render(
                 d.key_context(shell.surface_key_context(window))
                     .track_focus(&shell.focus)
             })
-            .children(media)
-            .children(panels::page::note(model, page_w, window, t, cx))
+            .children(contents.into_iter().flatten())
             .children(stats)
             .children(info)
             .into_any_element(),
@@ -94,7 +94,6 @@ fn media_column(
 ) -> AnyElement {
     let shell = model.read(cx);
     let view = shell.playback_view();
-    let has_picture = picture.is_some();
     let name = column.name.then(|| {
         let name = view
             .current()
@@ -125,22 +124,6 @@ fn media_column(
                     .to_owned(),
             )
     });
-    let toggle = column.toggle.then(|| {
-        Button::ghost("page-picture", t)
-            .h(t.control_h_sm)
-            .mx(px(6.))
-            .px(px(8.))
-            .text_size(t.text_sm)
-            .text_color(t.text_muted)
-            .child(if has_picture {
-                "收起画面"
-            } else {
-                "显示画面"
-            })
-            .on_click(model_listener(model, |s, _, _, cx| {
-                s.toggle_page_picture(cx)
-            }))
-    });
     let text = vstack(4.)
         .flex_1()
         .min_w_0()
@@ -148,8 +131,7 @@ fn media_column(
         .bg(t.window_bg)
         .pb(px(6.))
         .children(name.map(|d| d.w_full()))
-        .children(caption)
-        .children(toggle);
+        .children(caption);
     if narrow {
         return div()
             .flex()
@@ -164,7 +146,7 @@ fn media_column(
         .w(px(COLUMN_W))
         .h_full()
         .flex_none()
-        .border_r_1()
+        .border_l_1()
         .border_color(t.line)
         .children(picture)
         .child(text.flex_none().border_b_1().border_color(t.line))

@@ -434,7 +434,7 @@ impl WidgetCx<'_> {
             format!("{count}/{limit}")
         };
         let mut actions = hstack(4.).flex_wrap().min_w_0();
-        if let Some(draft) = draft.filter(|_| !text.is_empty()) {
+        if let Some(draft) = draft.filter(|_| count != 0) {
             let revision = draft.revision;
             let editor = editor.clone();
             actions = actions.child(

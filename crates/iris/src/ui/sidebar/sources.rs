@@ -377,7 +377,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
 
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
     let bookmark_rows = bookmarks.into_iter().map(|bm| {
-        let disp = m.classify_media_uri(&bm.uri, "");
+        let disp = m.classify_media_uri(&bm.uri);
         let glyph = if disp.remote {
             disp.glyph
         } else {
@@ -540,7 +540,7 @@ fn recent_row(
     let uri = item.uri;
     let stored_title = item.title;
     let label = SharedString::from(item.display_name);
-    let disp = m.classify_media_uri(&uri, "URL");
+    let disp = m.classify_media_uri(&uri);
     let setup = disp.setup;
     let current = m.playback_view().current_media_uri().as_ref() == Some(&uri);
     let progress = if current {

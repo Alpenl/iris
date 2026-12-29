@@ -118,21 +118,8 @@ use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 pub(in crate::ui) struct MediaUriDisplay {
     pub(in crate::ui) glyph: crate::assets::Icon,
     pub(in crate::ui) kind: Option<Kind>,
-    pub(in crate::ui) badge: Option<gpui::SharedString>,
     pub(in crate::ui) setup: Option<&'static str>,
     pub(in crate::ui) remote: bool,
-}
-
-pub(in crate::ui) fn archive_extension_badge(path: &Path) -> &'static str {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-    {
-        "CBZ"
-    } else {
-        "ZIP"
-    }
 }
 
 fn media_kind_icon(kind: Option<Kind>) -> crate::assets::Icon {
@@ -418,6 +405,7 @@ impl WindowShell {
     ) {
         self.cancel_panel_drag();
         self.cancel_edge_hover_dwell();
+        self.dismiss_docked_sidebar_menus();
         self.cancel_player_inline_form(window, cx);
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
@@ -1403,11 +1391,7 @@ impl WindowShell {
         }
     }
 
-    pub(in crate::ui) fn classify_media_uri(
-        &self,
-        uri: &MediaUri,
-        http_badge: &'static str,
-    ) -> MediaUriDisplay {
+    pub(in crate::ui) fn classify_media_uri(&self, uri: &MediaUri) -> MediaUriDisplay {
         use crate::assets::Icon;
         match uri {
             MediaUri::Local(p) => {
@@ -1415,17 +1399,15 @@ impl WindowShell {
                 MediaUriDisplay {
                     glyph: media_kind_icon(kind),
                     kind,
-                    badge: None,
                     setup: None,
                     remote: false,
                 }
             }
-            MediaUri::Archive { archive, entry } => {
+            MediaUri::Archive { entry, .. } => {
                 let kind = library::kind_of(Path::new(entry));
                 MediaUriDisplay {
                     glyph: media_kind_icon(kind),
                     kind,
-                    badge: Some(archive_extension_badge(archive).into()),
                     setup: None,
                     remote: false,
                 }
@@ -1436,13 +1418,9 @@ impl WindowShell {
                 ..
             } => {
                 let setup = self.plugins().source_setup_action(plugin_id);
-                let badge = setup
-                    .map(gpui::SharedString::from)
-                    .unwrap_or_else(|| self.plugin_source_badge(plugin_id, source_id));
                 MediaUriDisplay {
                     glyph: self.plugin_source_icon(plugin_id, source_id),
                     kind: Some(Kind::Video),
-                    badge: Some(badge),
                     setup,
                     remote: true,
                 }
@@ -1450,7 +1428,6 @@ impl WindowShell {
             MediaUri::HttpUrl(_) => MediaUriDisplay {
                 glyph: Icon::Link,
                 kind: Some(Kind::Video),
-                badge: (!http_badge.is_empty()).then(|| http_badge.into()),
                 setup: None,
                 remote: true,
             },
@@ -2469,18 +2446,15 @@ pub(in crate::ui) fn drop_overlay_label(
     let opens_new_window = drop_media_opens_new_window(occupancy, single_window);
     match (playlist_drop_visible, opens_new_window) {
         (true, true) => loc.pick(
-            "拖到播放列表加入队列，其他位置在新窗口打开",
-            "Drop on Playlist to queue, elsewhere to open in a new window",
+            "在新窗口打开，或拖到播放列表",
+            "Open in a new window or drag to Playlist",
         ),
         (true, false) => loc.pick(
-            "拖到播放列表加入队列，其他位置直接打开",
-            "Drop on Playlist to queue, elsewhere to open",
+            "松开打开，或拖到播放列表",
+            "Drop to open or drag to Playlist",
         ),
-        (false, true) => loc.pick(
-            "松开以在新窗口打开媒体，或加载字幕",
-            "Drop to Open Media in New Window or Load Subtitles",
-        ),
-        (false, false) => loc.pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles"),
+        (false, true) => loc.pick("松开，在新窗口打开", "Drop to open in a new window"),
+        (false, false) => loc.pick("松开打开", "Drop to open"),
     }
 }
 
@@ -2810,7 +2784,9 @@ impl Render for IrisWindow {
         let top_overlay = m.top_overlay_layer();
         let flow_docked_kind = m.flow_docked_dock_kind();
         let flow_docked_h = m.effective_dock_height(t);
-        let popover = m.overlays.popover;
+        let popover = m.overlays.popover.filter(|kind| {
+            *kind != state::PopoverKind::PlaybackMode || !m.playlist_panel_detached()
+        });
         let context_menu = m
             .overlays
             .context_menu

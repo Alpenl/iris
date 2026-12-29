@@ -376,14 +376,6 @@ pub(in crate::ui) fn render_plugin_sidebar(
         )
 }
 
-pub(in crate::ui) fn connected_green(t: ThemeTokens) -> Rgba {
-    if t.is_dark() {
-        gpui::rgba(0x34D399FF)
-    } else {
-        gpui::rgba(0x16803CFF)
-    }
-}
-
 // A rendered click can arrive after a plugin refreshed or replaced its form.
 fn matches_submission(
     active: Option<(&str, &PluginModal, u64)>,

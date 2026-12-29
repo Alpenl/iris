@@ -1048,12 +1048,8 @@ pub(in crate::ui) fn render_viewport(
         m.window_occupancy(),
         m.settings().single_window,
     );
-    let subtitle_drop_secondary_label = m
-        .ui_locale()
-        .pick("松开以打开副字幕", "Drop to open secondary subtitle");
-    let subtitle_drop_primary_label = m
-        .ui_locale()
-        .pick("松开以打开主字幕", "Drop to open primary subtitle");
+    let subtitle_drop_secondary_label = m.ui_locale().pick("第二字幕", "Secondary subtitles");
+    let subtitle_drop_primary_label = m.ui_locale().pick("主字幕", "Primary subtitles");
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
     let overlay_dock_kind = m.overlay_dock_kind();

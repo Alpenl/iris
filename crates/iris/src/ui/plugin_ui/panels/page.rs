@@ -38,7 +38,6 @@ impl Page {
 pub(in crate::ui) struct Column {
     pub picture: bool,
     pub name: bool,
-    pub toggle: bool,
 }
 
 fn resolve_column(kind: Option<Kind>, picture_hidden: bool) -> Option<Column> {
@@ -46,8 +45,6 @@ fn resolve_column(kind: Option<Kind>, picture_hidden: bool) -> Option<Column> {
     (audio || !picture_hidden).then_some(Column {
         picture: !audio,
         name: audio,
-        // The page's More menu owns this action.
-        toggle: false,
     })
 }
 
@@ -359,7 +356,7 @@ mod tests {
         }
         for hidden in [false, true] {
             let audio = resolve_column(Some(Kind::Audio), hidden).unwrap();
-            assert!(audio.name && !audio.picture && !audio.toggle);
+            assert!(audio.name && !audio.picture);
         }
     }
     #[test]

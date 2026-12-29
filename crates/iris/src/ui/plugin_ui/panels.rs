@@ -581,6 +581,27 @@ impl WindowShell {
             .map(|_| panel)
     }
 
+    pub(in crate::ui) fn dismiss_docked_sidebar_menus(&mut self) {
+        if let Some(menu) = self.panels.menu {
+            let owner = match menu {
+                Menu::More(panel) => panel,
+                _ => Native(SidebarMode::Browse),
+            };
+            if self.detached_owner(owner).is_none() {
+                self.panels.menu = None;
+            }
+        }
+        if !self.browse_panel_detached() {
+            self.panels.files_confirm = None;
+        }
+        if !self.playlist_panel_detached() {
+            self.catalog_ui.playlist_segment_menu = None;
+            if self.overlays.popover == Some(PopoverKind::PlaybackMode) {
+                self.overlays.close_menus();
+            }
+        }
+    }
+
     pub(in crate::ui) fn browse_panel_detached(&self) -> bool {
         self.detached_owner(Native(SidebarMode::Browse)).is_some()
     }
@@ -815,6 +836,8 @@ fn detached_content(
     let ui_font = shell.window_theme_fonts().ui;
     let overlay = shell.text_inputs.overlay_focus.clone();
     let focus = shell.focus.clone();
+    let show_mode = id == Native(SidebarMode::Playlist)
+        && shell.overlays.popover == Some(PopoverKind::PlaybackMode);
     if matches!(id, Native(_)) && window.focused(cx).is_none() {
         focus.focus(window, cx);
     }
@@ -903,19 +926,15 @@ fn detached_content(
                 }),
             )
             .child(body)
-            .when(
-                id == Native(SidebarMode::Playlist)
-                    && shell.overlays.popover == Some(PopoverKind::PlaybackMode),
-                |d| {
-                    d.child(crate::ui::popover::render_popover(
-                        model,
-                        PopoverKind::PlaybackMode,
-                        false,
-                        window,
-                        cx,
-                    ))
-                },
-            )
+            .when(show_mode, |d| {
+                d.child(crate::ui::popover::render_popover(
+                    model,
+                    PopoverKind::PlaybackMode,
+                    false,
+                    window,
+                    cx,
+                ))
+            })
             .children(child_menu)
             .children(sidebar::files_confirmation(model, window, cx))
             .children(documents::confirmation(model, cx))
@@ -1199,7 +1218,7 @@ fn panel_body(
                     .border_color(if k == id {
                         t.accent
                     } else {
-                        gpui::transparent_black()
+                        gpui::transparent_black().into()
                     })
                     .text_color(if k == id { t.text } else { t.text_dim })
                     .text_size(t.text_sm)

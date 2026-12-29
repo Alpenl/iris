@@ -111,7 +111,6 @@ impl DirectoryPopup {
 pub(in crate::ui) enum ContextTarget {
     Viewport,
     Playlist(iris_app::sidebar_pages::PlaylistRowKey),
-    SidebarFolder,
     PluginSource {
         plugin_id: String,
         source_id: String,

@@ -167,8 +167,7 @@ fn entry_action_buttons(
         return Vec::new();
     };
     let t = ctx.t;
-    let play_folder = entry.kind == iris_api::SourceEntryKind::Folder && entry.is_playable();
-    if !play_folder && entry.actions.is_empty() {
+    if entry.actions.is_empty() {
         return vec![];
     }
     let trigger = Button::compact_icon(
@@ -185,49 +184,6 @@ fn entry_action_buttons(
             cx,
             || {
                 let mut buttons = crate::ui::kit::vstack(0.);
-                if play_folder {
-                    let target = target.clone();
-                    buttons = buttons.child(
-                        menu::item(
-                            target.action_id("dir-folder-play", Some(view), "play"),
-                            ctx.loc.pick("播放文件夹", "Play Folder"),
-                            t,
-                        )
-                        .on_click(model_listener(model, move |this, _, _, cx| {
-                            let Some((current, entry)) = target.live_entry(this, view) else {
-                                return;
-                            };
-                            if entry.kind != iris_api::SourceEntryKind::Folder
-                                || !entry.is_playable()
-                            {
-                                return;
-                            }
-                            let MediaUri::Plugin {
-                                plugin_id,
-                                source_id,
-                                entry_id,
-                            } = &target.item.uri
-                            else {
-                                return;
-                            };
-                            let title = current.name.clone();
-                            this.open_plugin_item(
-                                iris_app::ResolveEntryParams {
-                                    plugin_id,
-                                    source_id,
-                                    entry_id,
-                                    title: Some(title),
-                                    variant: None,
-                                },
-                                None,
-                                None,
-                                cx,
-                            );
-                            this.dismiss_floating_sidebar_if_open(cx);
-                        }))
-                        .into_any_element(),
-                    );
-                }
                 for action in &entry.actions {
                     let target = target.clone();
                     let aid = SharedString::from(&action.id);
@@ -271,16 +227,7 @@ fn entry_action_buttons(
                         )),
                     );
                 }
-                buttons.when(play_folder, |d| {
-                    d.child(
-                        menu::item(
-                            target.action_id("dir-folder-context", Some(view), "actions"),
-                            ctx.loc.pick("文件夹操作…", "Folder Actions…"),
-                            t,
-                        )
-                        .on_left_down(target.clone().menu(model)),
-                    )
-                })
+                buttons
             },
         )
         .into_any_element(),
@@ -461,23 +408,7 @@ fn item_row(
     };
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let row = with_cover_probe(row, m, ix, cover_id);
-    let row = if let Some(view) = ctx.view
-        && entry.is_some_and(|e| e.kind == iris_api::SourceEntryKind::Folder && e.is_playable())
-    {
-        let folder = target.clone();
-        row.on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, move |s, _, w, cx| {
-                if folder.live_entry(s, view).is_some_and(|(_, e)| {
-                    e.kind == iris_api::SourceEntryKind::Folder && e.is_playable()
-                }) {
-                    s.show_sidebar_menu(Menu::Entry(stable_ui_hash((folder.id, view))), w, cx);
-                }
-            }),
-        )
-    } else {
-        row.on_mouse_down(MouseButton::Right, target.clone().menu(model))
-    };
+    let row = row.on_mouse_down(MouseButton::Right, target.clone().menu(model));
     row.when_some(description, |d, desc| d.tooltip(tip(desc, None)))
         .on_click(target.open(model))
         .into_any_element()

@@ -1,51 +1,16 @@
 //! Workspace presets: pick one, then keep or drop what was changed since.
 
-use gpui::{
-    AnyElement, IntoElement, ParentElement, Rgba, SharedString, Styled, div,
-    prelude::FluentBuilder, px, svg,
-};
+use gpui::{IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder, px};
 use iris_core::locale::UiLocale;
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
 
 use super::menu::{PAD_X, row_shell};
 use super::{MenuNode, PopoverAction};
-use crate::assets::{Icon, custom_icon_path};
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::assets::Icon;
+use crate::theme::ThemeFonts;
 use crate::ui::WindowShell;
-use crate::ui::kit::{IconSize, ellipsis_text, icon, vstack};
+use crate::ui::kit::{ellipsis_text, vstack};
 use crate::ui::strings::presets as p_str;
-
-pub(in crate::ui) fn render_preset_icon(
-    origin: &PresetOrigin,
-    size: IconSize,
-    color: Rgba,
-    t: ThemeTokens,
-) -> AnyElement {
-    match origin {
-        PresetOrigin::Plugin {
-            icon: Some(name), ..
-        } => {
-            if let Some(ic) = Icon::from_name(name) {
-                icon(ic, size, color, t).into_any_element()
-            } else if let Some(path) = custom_icon_path(name) {
-                svg()
-                    .path(path)
-                    .size(size.pixels(t))
-                    .flex_none()
-                    .text_color(color)
-                    .into_any_element()
-            } else {
-                icon(Icon::Puzzle, size, color, t).into_any_element()
-            }
-        }
-        PresetOrigin::Plugin { icon: None, .. } => {
-            icon(Icon::Puzzle, size, color, t).into_any_element()
-        }
-        PresetOrigin::Builtin | PresetOrigin::Custom => {
-            icon(Icon::Layers, size, color, t).into_any_element()
-        }
-    }
-}
 
 pub(super) fn preset_nodes(m: &WindowShell) -> Vec<MenuNode> {
     nodes_from(
@@ -181,13 +146,13 @@ fn preset_node(
 #[cfg(test)]
 mod tests {
     use iris_core::locale::UiLocale;
-    use iris_core::preset::{PresetOrigin, PresetsStore, WorkspacePreset};
+    use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
 
     use super::nodes_from;
     use crate::ui::popover::{PopoverAction, PopoverModel};
 
     fn presets() -> Vec<WorkspacePreset> {
-        let mut all = PresetsStore::builtin_presets();
+        let mut all = PresetManager::builtin_presets();
         for (id, origin) in [
             (
                 "plugin:demo",
@@ -254,7 +219,7 @@ mod tests {
     #[test]
     fn same_named_presets_stay_separate() {
         let rows = actions("default", false);
-        let first = PresetsStore::builtin_presets().len();
+        let first = PresetManager::builtin_presets().len();
         assert_eq!(
             rows[first],
             PopoverAction::ActivatePreset("plugin:demo".into())

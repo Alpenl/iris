@@ -1,6 +1,6 @@
 //! Centralized bilingual (`zh-Hans` / `en`) copy for workspace & plugin presets:
 //! built-in names/descriptions, top-right pill & popover, Save/Edit dialogs,
-//! Settings -> Appearance -> Presets, shortcuts, plugin detail, and consent cards.
+//! Settings -> Presets, shortcuts, plugin detail, and consent cards.
 
 use iris_core::locale::UiLocale;
 
@@ -8,8 +8,6 @@ use iris_core::preset::{PresetOrigin, WorkspacePreset};
 use iris_core::settings::{AlwaysOnTopMode, DockStyle, WindowFrame};
 
 use crate::theme::builtin_theme_id;
-
-l10n!(pub(in crate::ui) default_preset_name => ("默认", "Default"););
 
 pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset) -> String {
     preset.localized_name(loc).to_owned()
@@ -22,12 +20,8 @@ pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &Workspac
 l10n! {
     pub(in crate::ui), {
         popover_title => ("工作区预设", "Workspace Presets");
-        section_builtin => ("内置预设", "Built-in Presets");
-        section_plugins => ("插件模式", "Plugin Presets");
-        section_custom => ("我的预设", "My Presets");
         popover_note => ("预设记住窗口布局、播放和字幕偏好、开着哪些插件。切回「默认」就恢复原样。", "A preset remembers the window layout, playback and subtitle preferences, and which plugins are on. Switch back to Default to restore yours.");
         modified_badge => ("有改动", "Changed");
-        active_badge => ("当前", "Active");
         builtin_origin_badge => ("内置", "Built-in");
         custom_origin_badge => ("自定义", "Custom");
         save_new_action => ("把现在的样子存为预设", "Save Current Setup as a Preset");
@@ -90,9 +84,7 @@ l10n! {
         write_blocked_error => ("presets.json 处于损坏保护锁定状态，无法保存修改", "presets.json is write-protected due to a parse failure; changes cannot be saved");
         save_preset_failed_error => ("保存预设失败（可能已达自定义预设数量上限或磁盘写入失败）", "Failed to save preset (custom preset limit reached or disk write error)");
 
-        // ── Settings -> Appearance -> Presets ─────────────────────────────────────────
-        settings_heading => ("工作区预设与插件模式", "Workspace Presets & Plugin Modes");
-        settings_hint => ("一键切换界面、布局、播放偏好与插件模式；切回「默认工作区」始终还原你的个人基线设置。", "Switch appearance, layout, playback preferences, and plugin modes in one click; returning to Default always restores your personal baseline.");
+        // ── Settings -> Presets ─────────────────────────────────────────
         active_card_label => ("当前生效预设", "Active Preset");
         save_current_btn => ("保存当前为新预设", "Save Current as Preset");
         switch_btn => ("切换", "Switch");
@@ -101,7 +93,6 @@ l10n! {
         duplicate_btn => ("复制为自定义", "Duplicate");
         edit_btn => ("编辑", "Edit");
         delete_btn => ("删除", "Delete");
-        custom_empty_hint => ("尚未保存自定义预设。调整好主题、侧栏、播放参数后，点击右上角预设下拉菜单或上方按钮即可保存。", "No custom presets yet. Adjust your theme, sidebar, or playback settings, then save from the top-right preset switcher or the button above.");
     }
 }
 
@@ -186,7 +177,6 @@ pub(in crate::ui) fn preset_origin_badge(loc: UiLocale, origin: &PresetOrigin) -
 l10n! {
     pub(in crate::ui), {
         preset_shortcuts_section => ("工作区预设直达", "Workspace Preset Shortcuts");
-        preset_shortcut_filter_chip => ("预设", "Presets");
         preset_shortcut_badge => ("预设", "Preset");
     }
 }

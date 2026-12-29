@@ -320,6 +320,7 @@ impl WindowShell {
             FormKeyScope::PlaylistEpisode => {
                 !self.has_blocking_overlay()
                     && self.native_panel_visible(SidebarMode::Playlist)
+                    && self.catalog_ui.playlist_segment_menu.is_some()
                     && self.app.playlist_view().episode_segments().len() > 1
             }
             FormKeyScope::Catalog { instance, visit } => {

@@ -3,6 +3,7 @@
 //! probing, and `step` navigation to [`iris_app::AppModel`].
 
 use crate::ui::strings::feedback;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -286,6 +287,62 @@ impl WindowShell {
         }
     }
 
+    pub(super) fn browse_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        use iris_core::player::PreparedDirectory;
+        self.clear_search_on_navigation();
+        self.browse_local_source(cx);
+        let epoch = self.app.privacy_epoch();
+        let revision = self.catalog().dir_generation();
+        let generation = self.playback().load_generation();
+        cx.spawn(async move |this, cx| {
+            let directory = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = iris_core::library::safe_resolve_path(&path);
+                    if path.is_dir() {
+                        let scan = iris_core::library::scan_local_or_share(&path);
+                        Some(PreparedDirectory::Local(
+                            iris_core::catalog::LocalDirectory {
+                                folder: Some(path),
+                                entries: scan.entries,
+                                subfolders: scan.subfolders,
+                            }
+                            .into(),
+                        ))
+                    } else if iris_core::archive::is_archive(&path) {
+                        iris_core::archive::index_archive(&path)
+                            .ok()
+                            .map(|dir| PreparedDirectory::Archive(dir.into()))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.app.privacy_epoch() != epoch
+                    || this.catalog().dir_generation() != revision
+                    || this.playback().load_generation() != generation
+                {
+                    return;
+                }
+                let Some(directory) = directory else {
+                    this.show_toast(
+                        this.ui_locale()
+                            .pick("文件夹打不开", "Couldn’t open folder"),
+                        cx,
+                    );
+                    return;
+                };
+                this.app.catalog_mut().install_prepared_directory(directory);
+                this.app.rebuild_directory_rows();
+                this.refresh_gallery(cx);
+                this.ensure_filmstrip_thumbnails(cx);
+                this.notify_ui(cx);
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_catalog_item(&mut self, item: CatalogItem, cx: &mut Context<Self>) {
         // A disabled row must not preempt a pending open or change its selection.
         if let Some(message) = catalog_open_error(&item, self.ui_locale()) {
@@ -298,8 +355,7 @@ impl WindowShell {
         let variant = item.variants.first().map(|v| v.id.clone());
         match (item.kind, item.uri) {
             (CatalogItemKind::Folder { .. }, MediaUri::Local(path)) => {
-                self.clear_search_on_navigation();
-                self.open_path(&path, cx);
+                self.browse_folder(path, cx);
             }
             (_, MediaUri::Local(path)) => self.open_path(&path, cx),
             (_, MediaUri::Archive { archive, entry }) => {
@@ -351,8 +407,7 @@ impl WindowShell {
         self.catalog_ui.dir_focus = None;
         match parent {
             DirParent::Local(path) => {
-                self.clear_search_on_navigation();
-                self.open_path(path, cx);
+                self.browse_folder(path.clone(), cx);
             }
             DirParent::Plugin {
                 plugin_id,

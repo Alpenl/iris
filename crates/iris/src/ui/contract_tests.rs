@@ -2553,15 +2553,11 @@ fn drop_overlay_label_tracks_window_routing_and_never_claims_new_window() {
     for single_window in [false, true] {
         for occ in occupancies {
             for (playlist_visible, expected_zh, expected_en) in [
-                (
-                    false,
-                    "松开以打开媒体或字幕",
-                    "Drop to Open Media or Subtitles",
-                ),
+                (false, "松开打开", "Drop to open"),
                 (
                     true,
-                    "拖到播放列表加入队列，其他位置直接打开",
-                    "Drop on Playlist to queue, elsewhere to open",
+                    "松开打开，或拖到播放列表",
+                    "Drop to open or drag to Playlist",
                 ),
             ] {
                 let zh = drop_overlay_label(UiLocale::ZhHans, playlist_visible, occ, single_window);

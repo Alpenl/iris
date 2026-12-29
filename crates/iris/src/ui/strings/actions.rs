@@ -18,39 +18,6 @@ pub(in crate::ui) const fn keymap_scheme_label(
     }
 }
 
-pub(in crate::ui) const fn keymap_scheme_description(
-    locale: UiLocale,
-    scheme: KeymapScheme,
-) -> &'static str {
-    match scheme {
-        KeymapScheme::IrisDefault => locale.pick(
-            "兼顾视频播放、逐帧审片与照片浏览的现代默认键位",
-            "Modern defaults balanced for video playback, frame review, and photo browsing",
-        ),
-        KeymapScheme::MpvClassic => locale.pick(
-            "沿用 mpv 9/0 音量、[/] 倍速、</> 切集与 S 截图习惯",
-            "Classic mpv layout: 9/0 volume, [/] speed, </> playlist, S screenshot",
-        ),
-        KeymapScheme::PotPlayer => locale.pick(
-            "沿用 PotPlayer Z/X/C 倍速、D/F 逐帧、Enter 全屏与 F5 设置习惯",
-            "PotPlayer layout: Z/X/C speed, D/F frame step, Enter fullscreen, F5 settings",
-        ),
-        KeymapScheme::Iina => {
-            if crate::platform::IS_MACOS {
-                locale.pick(
-                    "沿用 macOS IINA 风格：⌘←/→ 切集、⌘L 循环、⇧S 字幕轨与 B 收藏",
-                    "macOS IINA layout: ⌘←/→ prev/next, ⌘L loop, ⇧S subtitles, B favorite",
-                )
-            } else {
-                locale.pick(
-                    "沿用 IINA 风格：Ctrl+←/→ 切集、Ctrl+L 循环、Shift+S 字幕轨与 B 收藏",
-                    "IINA layout: Ctrl+←/→ prev/next, Ctrl+L loop, Shift+S subtitles, B favorite",
-                )
-            }
-        }
-    }
-}
-
 pub(in crate::ui) const fn action_category_label(
     locale: UiLocale,
     category: ActionCategory,

@@ -444,10 +444,6 @@ impl WindowShell {
         sidebar_is_narrow_at(self.effective_sidebar_content_width(viewport_w))
     }
 
-    pub(in crate::ui) fn effective_sidebar_width(&self) -> f32 {
-        self.effective_sidebar_width_for(self.chrome.last_viewport_w, self.sidebar_floats())
-    }
-
     pub(in crate::ui) fn effective_sidebar_width_for(
         &self,
         viewport_w: f32,

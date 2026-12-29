@@ -356,7 +356,7 @@ fn render_empty_recent_row(
     let loc = m.ui_locale();
     let store = m.catalog().store();
     let label = store.recent_display_name(uri);
-    let disp = m.classify_media_uri(uri, "");
+    let disp = m.classify_media_uri(uri);
     let setup = disp.setup.is_some();
     let position = store.resume(uri);
     let epoch = m.app.privacy_epoch();

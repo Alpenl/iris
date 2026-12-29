@@ -12,7 +12,7 @@ use gpui::{
 use iris_app::sidebar_pages::{
     PlaylistEdit, PlaylistRowKey, PlaylistTarget, PlaylistView, PlaylistVirtualRow,
 };
-use iris_app::{ActiveSource, CatalogController, PluginController};
+use iris_app::{CatalogController, PluginController};
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
 use iris_core::library::Kind;
@@ -50,11 +50,8 @@ enum ContextAction {
     TrashPhoto(u64),
     ExportPhotos,
     CancelPhotoExport,
-    AppendCatalogToQueue,
     QueueLocalFolder(PathBuf),
-    OpenBookmark(PinnedBookmark),
     OpenMediaNotes,
-    ToggleSidebarRowDensity(bool),
     RemoveBookmark(PinnedBookmark),
     PlayFolder {
         uri: MediaUri,
@@ -76,7 +73,6 @@ enum ContextAction {
     PluginSourceRemove {
         plugin_id: String,
         source_id: String,
-        active: bool,
     },
     MinimizeWindow,
     ToggleMaximize,
@@ -117,10 +113,6 @@ enum QueueChange {
     Remove(u64),
 }
 
-fn bookmark_confirm_key(bookmark: &PinnedBookmark) -> String {
-    format!("remove-bookmark-{}", super::kit::stable_ui_hash(bookmark))
-}
-
 impl ContextAction {
     // Match the complete target, including the queue occurrence or installation.
     // A press also expires when the displayed command changes under the pointer
@@ -157,13 +149,7 @@ impl ContextEntry {
             label: label.into(),
             shortcut,
             active_accent,
-            checked: active_accent
-                && matches!(
-                    action,
-                    ContextAction::OpenBookmark(_)
-                        | ContextAction::ToggleSidebarRowDensity(_)
-                        | ContextAction::SetAspect(_)
-                ),
+            checked: active_accent && matches!(action, ContextAction::SetAspect(_)),
             action,
         }
     }
@@ -205,16 +191,6 @@ impl ContextEntry {
             binding,
             false,
             ContextAction::PluginCommand(command),
-        )
-    }
-
-    fn bookmark(bookmark: &PinnedBookmark, is_current: bool) -> Self {
-        Self::item(
-            Some(Icon::Bookmark),
-            bookmark.name.clone(),
-            None,
-            is_current,
-            ContextAction::OpenBookmark(bookmark.clone()),
         )
     }
 
@@ -447,7 +423,6 @@ fn build_context_entries(
 ) -> Vec<ContextEntry> {
     let mut entries = match target {
         ContextTarget::Viewport => viewport_context_entries(m, scale_factor),
-        ContextTarget::SidebarFolder => sidebar_folder_context_entries(m),
         ContextTarget::PluginSource {
             plugin_id,
             source_id,
@@ -472,19 +447,6 @@ fn build_context_entries(
             m.key_hint("toggle_favorite"),
         ),
     };
-
-    if let Some(ContextEntry::Item {
-        action: ContextAction::RemoveBookmark(bookmark),
-        label,
-        ..
-    }) = entries.last_mut()
-        && m.is_confirming(&bookmark_confirm_key(bookmark))
-    {
-        *label = m
-            .ui_locale()
-            .pick("确认移除书签", "Confirm Remove Bookmark")
-            .into();
-    }
 
     // Only the current viewport is a supported plugin context. Browsed
     // files are never passed to a command as an implicit selection grant.
@@ -935,74 +897,8 @@ fn plugin_source_context_entries(
             ContextAction::PluginSourceRemove {
                 plugin_id: plugin_id.to_owned(),
                 source_id: source_id.to_owned(),
-                active: is_active,
             },
         ));
-    }
-    out
-}
-
-fn sidebar_folder_context_entries(m: &WindowShell) -> Vec<ContextEntry> {
-    let loc = m.ui_locale();
-    let mut out = Vec::new();
-    let catalog = m.catalog();
-    let source = catalog.visible_source();
-    let local_folder = match source {
-        Some(ActiveSource::Local) => catalog.local_dir().folder(),
-        Some(ActiveSource::Archive) => catalog.archive_dir().map(|dir| dir.archive_path()),
-        _ => None,
-    };
-    let has_directory = local_folder.is_some() || catalog.visible_plugin_source().is_some();
-    if has_directory || catalog.playable_count() > 0 {
-        if has_directory {
-            out.push(ContextEntry::action_labeled(
-                m,
-                Some(Icon::Refresh),
-                loc.pick("刷新", "Refresh"),
-                "refresh_directory",
-                false,
-            ));
-        }
-        if catalog.playable_count() > 0 {
-            let label = loc.pick("全部加入队列", "Add All to Queue");
-            out.push(ContextEntry::item(
-                Some(Icon::Plus),
-                label,
-                None,
-                false,
-                ContextAction::AppendCatalogToQueue,
-            ));
-        }
-        if let Some(p) = local_folder {
-            out.push(ContextEntry::item(
-                Some(Icon::Folder),
-                reveal_in_file_manager_label(loc),
-                None,
-                false,
-                ContextAction::RevealLocal(p.to_owned()),
-            ));
-        }
-    }
-
-    let comfortable_rows = m.settings().sidebar_row_density.is_comfortable();
-    separate(&mut out);
-    out.push(ContextEntry::item(
-        Some(Icon::Filmstrip),
-        loc.pick("大封面", "Large Covers"),
-        None,
-        comfortable_rows,
-        ContextAction::ToggleSidebarRowDensity(comfortable_rows),
-    ));
-    let bookmarks = catalog.bookmarks();
-    if !bookmarks.is_empty() {
-        out.push(ContextEntry::Divider);
-        out.push(ContextEntry::Header(
-            loc.pick("书签", "Bookmarks").to_string(),
-        ));
-        let current = catalog.current_location_bookmark();
-        for bm in bookmarks {
-            out.push(ContextEntry::bookmark(bm, current == Some(bm)));
-        }
     }
     out
 }
@@ -1458,33 +1354,6 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    pub(in crate::ui) fn toggle_context_menu_at(
-        &mut self,
-        pos: Point<Pixels>,
-        target: ContextTarget,
-        same_target: impl FnOnce(&ContextTarget) -> bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_open_anchored_menu() {
-            return;
-        }
-        if self
-            .overlays
-            .context_menu
-            .as_ref()
-            .is_some_and(|menu| same_target(&menu.target))
-        {
-            self.dismiss_context_menu(cx);
-            self.reconcile_input_focus(window, cx);
-            self.reconcile_dock_hover(window, cx);
-            cx.stop_propagation();
-            self.notify_ui(cx);
-            return;
-        }
-        self.open_context_menu_at(pos, target, window, cx);
-    }
-
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.overlays.context_submenu_parent = None;
         self.overlays.context_menu = None;
@@ -1577,19 +1446,6 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         }
-        if let ContextAction::RemoveBookmark(bookmark) = &action
-            && !self.confirm_destructive(bookmark_confirm_key(bookmark), cx)
-        {
-            let label = self
-                .ui_locale()
-                .pick("确认移除书签", "Confirm Remove Bookmark")
-                .into();
-            if let Some(menu) = &self.overlays.context_menu {
-                self.overlays.context_menu_selection =
-                    Some(action.element_id(&label, menu.generation(self)));
-            }
-            return;
-        }
         if matches!(action, ContextAction::Back) {
             self.overlays.leave_context_submenu();
             self.notify_ui(cx);
@@ -1659,14 +1515,6 @@ impl WindowShell {
             | ContextAction::CopyText(_) => {
                 self.execute_media_context_action(action, w, cx);
             }
-            ContextAction::AppendCatalogToQueue => {
-                let loc = self.ui_locale();
-                let added = self.app.extend_queue_from_catalog();
-                self.broadcast_queue_changed_now(Some(w), cx);
-                self.notify_ui(cx);
-                let msg = queue_added_label(loc, added);
-                self.show_queue_update(msg, cx);
-            }
             ContextAction::QueueLocalFolder(dir_path) => {
                 self.queue_local_folder_async(dir_path, cx);
             }
@@ -1696,15 +1544,7 @@ impl WindowShell {
                 }
                 self.dismiss_floating_sidebar_if_open(cx);
             }
-            ContextAction::OpenBookmark(bm) => {
-                self.notify_ui(cx);
-                self.open_bookmark(&bm, cx);
-            }
             ContextAction::OpenMediaNotes => self.open_notes(true, cx),
-            ContextAction::ToggleSidebarRowDensity(_) => {
-                let (_, wb) = self.app.workbench_mut().toggle_sidebar_row_density();
-                self.apply_workbench_changes(wb, Some(w), cx);
-            }
             ContextAction::RevealLocal(p) => {
                 cx.reveal_path(&p);
                 self.notify_ui(cx);
@@ -1721,61 +1561,6 @@ impl WindowShell {
     }
 
     // Browsing must not implicitly play the first entry or unpack a video from an archive.
-    fn browse_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        use iris_core::player::PreparedDirectory;
-        self.browse_local_source(cx);
-        let epoch = self.app.privacy_epoch();
-        let revision = self.catalog().dir_generation();
-        let generation = self.playback().load_generation();
-        cx.spawn(async move |this, cx| {
-            let directory = cx
-                .background_executor()
-                .spawn(async move {
-                    let path = iris_core::library::safe_resolve_path(&path);
-                    if path.is_dir() {
-                        let scan = iris_core::library::scan_local_or_share(&path);
-                        Some(PreparedDirectory::Local(
-                            iris_core::catalog::LocalDirectory {
-                                folder: Some(path),
-                                entries: scan.entries,
-                                subfolders: scan.subfolders,
-                            }
-                            .into(),
-                        ))
-                    } else if iris_core::archive::is_archive(&path) {
-                        iris_core::archive::index_archive(&path)
-                            .ok()
-                            .map(|dir| PreparedDirectory::Archive(dir.into()))
-                    } else {
-                        None
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.app.privacy_epoch() != epoch
-                    || this.catalog().dir_generation() != revision
-                    || this.playback().load_generation() != generation
-                {
-                    return;
-                }
-                let Some(directory) = directory else {
-                    this.show_toast(
-                        this.ui_locale()
-                            .pick("文件夹打不开", "Couldn’t open folder"),
-                        cx,
-                    );
-                    return;
-                };
-                this.app.catalog_mut().install_prepared_directory(directory);
-                this.app.rebuild_directory_rows();
-                this.refresh_gallery(cx);
-                this.ensure_filmstrip_thumbnails(cx);
-                this.notify_ui(cx);
-            });
-        })
-        .detach();
-    }
-
     fn queue_local_folder_async(&mut self, dir_path: PathBuf, cx: &mut Context<Self>) {
         let epoch = self.app.privacy_epoch();
         cx.spawn(async move |this, cx| {
@@ -1842,7 +1627,6 @@ impl WindowShell {
             ContextAction::PluginSourceRemove {
                 plugin_id,
                 source_id,
-                active,
             } => {
                 self.manage_plugin_source(
                     &plugin_id,
@@ -1851,9 +1635,6 @@ impl WindowShell {
                     w,
                     cx,
                 );
-                if active {
-                    self.show_browse_page(super::state::BrowsePage::Home, cx);
-                }
             }
             _ => unreachable!("non-plugin context action"),
         }
@@ -2438,26 +2219,32 @@ mod tests {
 
     #[test]
     fn bookmark_ids_do_not_retain_paths_or_match_reused_ids() {
-        use super::{MediaUri, PinnedBookmark};
+        use super::{Icon, MediaUri, PinnedBookmark};
         let mut bookmark = PinnedBookmark {
             id: "p1".into(),
             name: "Private bookmark".into(),
             uri: MediaUri::Local("/private/secret/photos".into()),
             folder_id: None,
         };
-        let first = ContextEntry::bookmark(&bookmark, false);
+        let row = |b: &PinnedBookmark, current| {
+            ContextEntry::item(
+                Some(Icon::Close),
+                "Remove Bookmark",
+                None,
+                current,
+                ContextAction::RemoveBookmark(b.clone()),
+            )
+        };
+        let first = row(&bookmark, false);
         let key = first.element_id(None).unwrap();
         assert!(
             matches!(&key, gpui::ElementId::NamedInteger(name, _) if name.as_ref() == "context")
         );
-        assert_eq!(
-            Some(key),
-            ContextEntry::bookmark(&bookmark, true).element_id(None)
-        );
+        assert_eq!(Some(key), row(&bookmark, true).element_id(None));
         bookmark.uri = MediaUri::Local("/private/secret/movies".into());
         assert_ne!(
             first.element_id(None),
-            ContextEntry::bookmark(&bookmark, false).element_id(None)
+            row(&bookmark, false).element_id(None)
         );
     }
 

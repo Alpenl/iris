@@ -173,7 +173,7 @@ use super::super::WindowShell;
 fn playlist_error_label(loc: UiLocale, err: &PlaylistError) -> &'static str {
     match err {
         PlaylistError::HlsManifestNotSupported => loc.pick(
-            "该文件是 HLS 流媒体索引，请使用「打开网络流」播放",
+            "HLS 播放列表请用「打开网址」打开",
             "This file is an HLS manifest; use Open Network Stream to play it",
         ),
         PlaylistError::TooLarge { .. } => loc.pick(

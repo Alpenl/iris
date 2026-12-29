@@ -13,8 +13,6 @@ use iris_app::{
     WorkbenchSyncSnapshot,
 };
 use iris_core::catalog::SidebarMode;
-use iris_core::library::{SortBy, SortOrder};
-use iris_core::locale::UiLocale;
 use iris_core::portable_import::PortableProfileFile;
 use iris_core::preset::PresetCaptureScope;
 use iris_core::settings::WindowFrame;
@@ -932,43 +930,6 @@ impl WindowShell {
         self.sync_view_timer(cx);
         self.broadcast_workspace_changed_now(None, cx);
         self.notify_ui(cx);
-    }
-
-    pub(super) fn cycle_sort(&mut self, cx: &mut Context<Self>) {
-        let loc = self.ui_locale();
-        let (next_sort, wb) = self.app.cycle_sort();
-        self.catalog_ui.dir_focus = None;
-        if !self.catalog().is_favorite_scan_in_flight() {
-            self.catalog_ui.favorite_scan = None;
-        }
-        self.ensure_filmstrip_thumbnails(cx);
-        let notified = wb.changed;
-        self.apply_workbench_changes(wb, None, cx);
-        if !notified {
-            self.notify_ui(cx);
-        }
-        let prefix = match loc {
-            UiLocale::ZhHans => "排序",
-            UiLocale::En => "Sort",
-        };
-        let label = match next_sort {
-            Some((next_by, next_ord)) => {
-                let by_str = match next_by {
-                    SortBy::Name => loc.pick("名称", "Name"),
-                    SortBy::Modified => loc.pick("修改时间", "Modified"),
-                    SortBy::Size => loc.pick("文件大小", "Size"),
-                    SortBy::DateTaken => loc.pick("拍摄时间", "Date taken"),
-                };
-                let ord_str = if next_ord == SortOrder::Asc {
-                    loc.pick("升序", "Asc")
-                } else {
-                    loc.pick("降序", "Desc")
-                };
-                format!("{prefix} · {by_str} {ord_str}")
-            }
-            None => format!("{prefix} · {}", loc.pick("默认顺序", "Source Order")),
-        };
-        self.show_toast(label, cx);
     }
 
     pub(in crate::ui) fn current_window_size_for_preset(

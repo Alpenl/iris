@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, RenderImage, SharedString};
+use gpui::{Context, RenderImage};
 use iris_app::{ThumbnailCache, ViewTimerSlot, run_view_timer};
 
 use super::WindowShell;
@@ -51,8 +51,6 @@ pub(in crate::ui) struct PluginUiState {
     pub(super) thumbnails: ThumbnailCache<Arc<RenderImage>>,
     covers: std::cell::RefCell<thumbnails::CoverFrames>,
     pub(in crate::ui) inline_svgs: super::plugin_ui::InlineSvgCache,
-    pub(super) marker_page: usize,
-    pub(super) marker_page_gen: u64,
     pub(in crate::ui) expanded_diagnostics: Option<String>,
     pub(in crate::ui) active_slider_drag: Option<super::plugin_ui::ActiveSliderDrag>,
     pub(in crate::ui) section_collapsed: BTreeMap<String, bool>,
@@ -69,24 +67,6 @@ fn section_key_owner(section_key: &str) -> Option<&str> {
 }
 
 impl PluginUiState {
-    pub(super) fn marker_page_for(&self, generation: u64) -> usize {
-        if self.marker_page_gen == generation {
-            self.marker_page
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn set_marker_page(&mut self, generation: u64, page: usize) {
-        self.marker_page_gen = generation;
-        self.marker_page = page;
-    }
-
-    pub(in crate::ui) fn reset_marker_page(&mut self) {
-        self.marker_page = 0;
-        self.marker_page_gen = 0;
-    }
-
     pub(in crate::ui) fn prune_plugin(&mut self, plugin_id: &str) {
         if self.expanded_diagnostics.as_deref() == Some(plugin_id) {
             self.expanded_diagnostics = None;
@@ -186,14 +166,6 @@ impl WindowShell {
         )
     }
 
-    pub(in crate::ui) fn plugin_source_badge(
-        &self,
-        plugin_id: &str,
-        source_id: &str,
-    ) -> SharedString {
-        self.plugins().source_badge(plugin_id, source_id).into()
-    }
-
     pub(super) fn close_plugin_browse(&mut self) {
         let out = self.app.close_plugin_browse();
         self.plugin_ui
@@ -208,7 +180,6 @@ impl WindowShell {
     }
 
     pub(super) fn advance_plugin_media(&mut self, cx: &mut Context<Self>) -> bool {
-        self.plugin_ui.reset_marker_page();
         let (ok, out) = self.app.advance_plugin_media();
         self.apply_plugin_outcome(out, None, cx);
         ok
@@ -340,16 +311,8 @@ mod tests {
     }
 
     #[test]
-    fn marker_page_resets_automatically_across_media_generations_and_prunes_plugin_ui_state() {
+    fn prune_plugin_keeps_sections_owned_by_other_plugins() {
         let mut ui = PluginUiState::default();
-        assert_eq!(ui.marker_page_for(1), 0);
-        ui.set_marker_page(1, 3);
-        assert_eq!(ui.marker_page_for(1), 3);
-        // Switching to a new media generation yields page 0 without leaking page 3.
-        assert_eq!(ui.marker_page_for(2), 0);
-        ui.reset_marker_page();
-        assert_eq!(ui.marker_page_for(1), 0);
-
         assert_eq!(
             section_key_owner("11:iris.guides:0:General"),
             Some("iris.guides")

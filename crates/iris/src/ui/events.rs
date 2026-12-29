@@ -250,7 +250,7 @@ impl WindowShell {
                 iris_core::locale::UiLocale::ZhHans => format!("{msg}（错误 {code}）"),
                 iris_core::locale::UiLocale::En => format!("{msg} (code {code})"),
             };
-            self.show_media_toast(text, true, cx);
+            self.show_error_with_details(msg, text, true, cx);
         }
 
         if should_repaint_playback(
@@ -345,7 +345,6 @@ impl WindowShell {
     }
 
     pub(super) fn on_playback_stopped_ui(&mut self, cx: &mut Context<Self>) -> bool {
-        self.plugin_ui.reset_marker_page();
         let dismissed_modal = self.reset_ui_for_media_stop_or_change(true, cx);
         self.sync_viewport_effects(cx);
         self.sleep_preventer

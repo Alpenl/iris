@@ -2,16 +2,10 @@
 
 use iris_core::settings::DEFAULT_MAX_VOLUME;
 
-pub(super) const VOLUME_BAR_COUNT: usize = 10;
-const VOLUME_BOOST_NORMAL_BARS: usize = 7;
-const VOLUME_BOOST_SPLIT_RATIO: f64 = VOLUME_BOOST_NORMAL_BARS as f64 / VOLUME_BAR_COUNT as f64;
+const VOLUME_BOOST_SPLIT_RATIO: f64 = 0.7;
 
-/// Maps a normalized `[0.0, 1.0]` pointer position across the 10-bar dock volume slider to a
-/// rounded playback volume percentage.
-///
-/// When `max_vol <= 100.0` (boost off), maps linearly `0..=100%`. When boost is enabled
-/// (`max_vol > 100.0`, e.g. `200%`), maps piecewise so bars `1..=7` (`0.0..=0.7`) preserve
-/// fine `0..=100%` precision and bars `8..=10` (`0.7..=1.0`) span `100..=max_vol`.
+/// Convert a pointer position along the continuous volume slider to percent.
+/// With boost enabled, reserve the first 70% of the slider for 0–100% volume.
 pub(in crate::ui) fn volume_from_bar_ratio(ratio: f64, max_vol: f64) -> f64 {
     let upper = max_vol.max(DEFAULT_MAX_VOLUME);
     let r = if ratio.is_finite() {
@@ -48,22 +42,11 @@ pub(in crate::ui) fn volume_to_bar_ratio(volume: f64, max_vol: f64) -> f64 {
     }
 }
 
-/// Number of lit bars (`0..=10`) for the dock volume slider.
-pub(in crate::ui) fn volume_filled_bars(volume: f64, muted: bool, max_vol: f64) -> usize {
-    if muted || !volume.is_finite() || volume <= 0.5 {
-        return 0;
-    }
-    let ratio = volume_to_bar_ratio(volume, max_vol);
-    ((ratio * VOLUME_BAR_COUNT as f64) - 1e-9)
-        .ceil()
-        .clamp(0.0, VOLUME_BAR_COUNT as f64) as usize
-}
-
 #[cfg(test)]
 mod tests {
     use iris_core::settings::{BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME};
 
-    use super::{VOLUME_BAR_COUNT, volume_filled_bars, volume_from_bar_ratio, volume_to_bar_ratio};
+    use super::{volume_from_bar_ratio, volume_to_bar_ratio};
 
     #[test]
     fn volume_bar_linear_mode_roundtrips_0_to_100() {
@@ -79,15 +62,6 @@ mod tests {
             assert!((ratio - v / 100.0).abs() < 1e-12);
             assert_eq!(volume_from_bar_ratio(ratio, DEFAULT_MAX_VOLUME), v);
         }
-
-        for bar in 0..VOLUME_BAR_COUNT {
-            let center = (bar as f64 + 0.5) / VOLUME_BAR_COUNT as f64;
-            let vol = volume_from_bar_ratio(center, DEFAULT_MAX_VOLUME);
-            assert_eq!(volume_filled_bars(vol, false, DEFAULT_MAX_VOLUME), bar + 1);
-        }
-        assert_eq!(volume_filled_bars(100.0, true, DEFAULT_MAX_VOLUME), 0);
-        assert_eq!(volume_filled_bars(0.0, false, DEFAULT_MAX_VOLUME), 0);
-        assert_eq!(volume_filled_bars(100.0, false, DEFAULT_MAX_VOLUME), 10);
     }
 
     #[test]
@@ -116,20 +90,5 @@ mod tests {
             }
             assert_eq!(volume_from_bar_ratio(ratio, BOOST_MAX_VOLUME), v);
         }
-
-        // Clicking the center of every bar 1..=10 lights exactly that bar count.
-        for bar in 0..VOLUME_BAR_COUNT {
-            let center = (bar as f64 + 0.5) / VOLUME_BAR_COUNT as f64;
-            let vol = volume_from_bar_ratio(center, BOOST_MAX_VOLUME);
-            assert_eq!(volume_filled_bars(vol, false, BOOST_MAX_VOLUME), bar + 1);
-        }
-
-        // Boundary feedback: 100% fills bars 1..=7; >100% immediately lights bar 8; 200% fills 10.
-        assert_eq!(volume_filled_bars(0.0, false, BOOST_MAX_VOLUME), 0);
-        assert_eq!(volume_filled_bars(100.0, false, BOOST_MAX_VOLUME), 7);
-        assert_eq!(volume_filled_bars(105.0, false, BOOST_MAX_VOLUME), 8);
-        assert_eq!(volume_filled_bars(150.0, false, BOOST_MAX_VOLUME), 9);
-        assert_eq!(volume_filled_bars(200.0, false, BOOST_MAX_VOLUME), 10);
-        assert_eq!(volume_filled_bars(180.0, true, BOOST_MAX_VOLUME), 0);
     }
 }

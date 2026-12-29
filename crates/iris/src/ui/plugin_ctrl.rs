@@ -848,7 +848,6 @@ impl WindowShell {
             }
             PluginSideEffect::MediaOpenSucceeded => {
                 self.plugin_ui.resolve_timeout = None;
-                self.plugin_ui.reset_marker_page();
                 self.catalog_ui.remote_load = None;
                 self.overlays.close_menus();
                 self.active_mut().image.reset();

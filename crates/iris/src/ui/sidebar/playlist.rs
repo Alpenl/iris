@@ -1517,7 +1517,6 @@ fn render_source_row(
                 this.append_catalog_item_to_queue(&item.clone(), cx);
             }
         }));
-        let menu_key = key.clone();
         with_hover_actions(
             row,
             SPACE_SM,
@@ -1533,16 +1532,6 @@ fn render_source_row(
             already_queued.then(|| div().child(icon(Icon::Check, IconSize::Sm, t.accent, t))),
             add_btn,
         )
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
-                if let Some(target) =
-                    ContextTarget::playlist_source(&this.app.playlist_view(), &menu_key)
-                {
-                    this.open_context_menu_at(ev.position, target, w, cx);
-                }
-            }),
-        )
     } else {
         row.child(progressive_gray_title(
             title,
@@ -1552,7 +1541,20 @@ fn render_source_row(
             unplayed_color,
         ))
     };
-    row.when_some(partial_ratio, |d, ratio| {
+    let menu_key = key.clone();
+    row.when(guard.is_none(), |row| {
+        row.on_mouse_down(
+            MouseButton::Right,
+            model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
+                if let Some(target) =
+                    ContextTarget::playlist_source(&this.app.playlist_view(), &menu_key)
+                {
+                    this.open_context_menu_at(ev.position, target, w, cx);
+                }
+            }),
+        )
+    })
+    .when_some(partial_ratio, |d, ratio| {
         d.child(
             div()
                 .absolute()
@@ -1882,6 +1884,7 @@ fn render_played_queue_row(ctx: &PlaylistRowCtx<'_>, played_index: usize) -> Any
         return div().into_any_element();
     };
     let guard = ctx.guard.cloned();
+    let menu_key = key.clone();
     let row_id = stable_element_id("pl-played-q", &key);
     base_row(row_id, ctx.row_h)
         .mx(px(SPACE_XS))
@@ -1894,6 +1897,21 @@ fn render_played_queue_row(ctx: &PlaylistRowCtx<'_>, played_index: usize) -> Any
                 .text_size(t.text_sm)
                 .text_color(t.text_faint),
         )
+        .when(guard.is_none(), |row| {
+            row.on_mouse_down(
+                MouseButton::Right,
+                model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
+                    if this.app.playlist_view().matches_row(&menu_key) {
+                        this.open_context_menu_at(
+                            ev.position,
+                            ContextTarget::Playlist(menu_key.clone()),
+                            w,
+                            cx,
+                        );
+                    }
+                }),
+            )
+        })
         .on_click(model_listener(ctx.model, move |this, _, _, cx| {
             if guard.as_ref().is_none_or(|check| check(this)) {
                 this.activate_playlist_row(&key, PlaylistEdit::Play, cx);
@@ -1934,6 +1952,33 @@ fn render_row(ctx: &PlaylistRowCtx<'_>, ix: usize, row: PlaylistVirtualRow) -> A
                     .text_size(t.text_sm)
                     .text_color(t.text),
             )
+            .when(ctx.guard.is_none(), |row| {
+                let generation = ctx.m.playback().load_generation();
+                row.on_mouse_down(
+                    MouseButton::Right,
+                    model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
+                        if this.playback().load_generation() != generation {
+                            return;
+                        }
+                        let Some(uri) = this.app.current_favorite_target() else {
+                            return;
+                        };
+                        let view = this.playback_view();
+                        let (Some(title), Some(kind)) = (view.playlist_now_title(), view.kind())
+                        else {
+                            return;
+                        };
+                        let target = ContextTarget::Media {
+                            uri,
+                            catalog_row: None,
+                            title,
+                            kind: Some(kind),
+                            folder_id: None,
+                        };
+                        this.open_context_menu_at(ev.position, target, w, cx);
+                    }),
+                )
+            })
             .into_any_element(),
         PlaylistVirtualRow::Queue { queue_index } => render_queue_row(ctx, queue_index, kb_focus),
         PlaylistVirtualRow::Source { source_index } => {

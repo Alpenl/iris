@@ -167,6 +167,15 @@ fn render_title_breadcrumb(
     compact: bool,
     t: ThemeTokens,
 ) -> Option<AnyElement> {
+    if let Some(title) = m.document_viewer.title() {
+        return Some(
+            ellipsis_text(title)
+                .flex_1()
+                .text_size(t.text_md)
+                .text_color(t.text)
+                .into_any_element(),
+        );
+    }
     if m.page_names_media() {
         return None;
     }

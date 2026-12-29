@@ -13,9 +13,9 @@ pub(super) mod text_field;
 pub(in crate::ui) use button::{Button, ButtonSize, ButtonVariant, bordered_button, text_button};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString, Stateful, Styled,
-    Svg, Window, div, prelude::FluentBuilder, px, svg,
+    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, FontWeight, IntoElement,
+    ParentElement, Render, Rgba, SharedString, Styled, Svg, Window, div, prelude::FluentBuilder,
+    px, svg,
 };
 
 use crate::assets::Icon;
@@ -318,43 +318,6 @@ pub(super) fn text_label(text: impl IntoElement, size: gpui::Pixels, color: Rgba
 #[track_caller]
 pub(in crate::ui) fn section_label(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
     text_label(text.into(), t.text_sm, t.text_dim)
-}
-
-/// Shrink-safe truncated tab item inside sub-view strips.
-pub(in crate::ui) fn tab_strip_item(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    badge: Option<SharedString>,
-    active: bool,
-    t: ThemeTokens,
-    cx: &App,
-) -> Stateful<Div> {
-    let badge = badge.filter(|b| !b.is_empty());
-    let label_el = if badge.is_some() {
-        ellipsis_text(label)
-    } else {
-        ellipsis_text(label).flex_1().text_center()
-    };
-    div()
-        .id(id)
-        .flex_1()
-        .min_w(px(0.))
-        .h(t.control_h_sm)
-        .px(px(SPACE_XS))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(SPACE_XS))
-        .rounded(t.radius_sm)
-        .cursor_pointer()
-        .text_size(t.text_sm)
-        .when(active, |d| d.bg(t.selected).text_color(t.text))
-        .when(!active, |d| {
-            d.text_color(t.text_dim)
-                .hover(|s| s.bg(t.hover).text_color(t.text))
-        })
-        .child(label_el)
-        .when_some(badge, |d, b| d.child(badge_pill(b, active, t, cx)))
 }
 
 /// Compact monospace badge pill (`LIVE`, count, or theme status).

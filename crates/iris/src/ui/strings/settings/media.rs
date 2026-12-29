@@ -362,7 +362,7 @@ l10n_copy! {
         "调节环境音量。", "Adjust ambience volume."
     ),
     photo_filmstrip_copy => (
-        "照片底部缩略图条", "Bottom Photo Filmstrip";
+        "照片底部胶片条", "Bottom Photo Filmstrip";
         "浏览多张照片时显示。", "Show when browsing multiple photos."
     ),
     plugin_gestures_copy => (

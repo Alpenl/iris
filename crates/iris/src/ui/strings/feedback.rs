@@ -20,7 +20,6 @@ l10n! {
         no_queue_to_export => ("播放列表是空的", "Playlist is empty");
         progress_reset => ("已清除播放进度", "Playback progress cleared");
         progress_reset_failed => ("播放进度没有清除，请重试", "Couldn’t clear progress. Try again.");
-        bookmark_removed => ("已移除书签", "Bookmark removed");
         invalid_media_url => ("网址要以 http 或 https 开头", "Enter an HTTP or HTTPS address");
         queue_finished => ("播放列表已播完", "Playlist finished");
         list_finished => ("播放列表已播完", "Playlist finished");
@@ -70,7 +69,6 @@ l10n! {
         cannot_copy_filter => ("现在不能复制筛选结果", "Can’t copy filtered photos now");
         no_local_photos => ("没有符合条件的照片", "No matching photos");
         choose_folder_failed => ("文件夹选择窗口打不开", "Couldn’t open the folder picker");
-        checking_originals => ("正在检查原图", "Checking originals");
         copy_cancelled => ("已取消复制", "Copy cancelled");
         slideshow_needs_photo => ("先打开一张照片", "Open a photo first");
         no_more_photos => ("没有其他照片", "No other photos");

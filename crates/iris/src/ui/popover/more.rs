@@ -2,7 +2,7 @@
 
 use gpui::{
     App, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    Styled, Window, div, px,
 };
 use iris_app::playback::deinterlace_label;
 use iris_app::{EqChannel, PlaybackActionOutcome, SlideshowInterval, UiLocale};
