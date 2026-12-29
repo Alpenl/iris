@@ -143,6 +143,17 @@ pub struct ResetAppearanceOutcome {
     pub workbench: WorkbenchDomainChanges,
 }
 
+impl ActiveCustomWorkbench {
+    /// A window-wide navigation button can only target an unambiguous
+    /// visible container. Siblings and nested histories keep local controls.
+    pub fn navigation_path(&self) -> Option<&str> {
+        self.pages.single_visible_page()?;
+        self.pages
+            .current_entries()
+            .find_map(|(path, _)| self.pages.is_visible(path).then_some(path))
+    }
+}
+
 impl<S> AppModel<S> {
     /// Returns the currently active plugin theme specification, if a granted & enabled plugin
     /// theme is selected and active (always `None` in Safe Mode).
@@ -313,8 +324,8 @@ impl<S: SessionPort> AppModel<S> {
             return Err(self
                 .active_locale
                 .pick(
-                    "安全模式下不可启用插件自定义工作台",
-                    "Custom plugin workbenches are disabled in Safe Mode",
+                    "安全模式下不能换成插件界面",
+                    "Plugin interfaces are disabled in Safe Mode",
                 )
                 .to_owned());
         }
@@ -325,7 +336,7 @@ impl<S: SessionPort> AppModel<S> {
             .find(|p| p.id == plugin_id)
             .ok_or_else(|| {
                 self.active_locale
-                    .pick("未找到该插件工作台", "Plugin workbench not found")
+                    .pick("没找到这个插件界面", "Plugin interface not found")
                     .to_owned()
             })?;
         if !info.enabled
@@ -337,8 +348,8 @@ impl<S: SessionPort> AppModel<S> {
             return Err(self
                 .active_locale
                 .pick(
-                    "该插件当前未启用或处于异常状态，无法打开工作台",
-                    "This plugin is disabled or unavailable; cannot open workbench",
+                    "插件未启用或不可用，无法打开插件界面",
+                    "This plugin is disabled or unavailable. Its interface can’t open.",
                 )
                 .to_owned());
         }
@@ -355,8 +366,8 @@ impl<S: SessionPort> AppModel<S> {
         let spec = manifest.workbench.clone().ok_or_else(|| {
             self.active_locale
                 .pick(
-                    "该插件未声明自定义工作台",
-                    "This plugin does not declare a custom workbench",
+                    "这个插件没有提供界面",
+                    "This plugin doesn’t provide an interface",
                 )
                 .to_owned()
         })?;
@@ -367,8 +378,8 @@ impl<S: SessionPort> AppModel<S> {
             .ok_or_else(|| {
                 self.active_locale
                     .pick(
-                        "插件工作台视图校验未通过或资源缺失",
-                        "Plugin workbench bundle is unavailable or invalid",
+                        "插件界面校验未通过或资源缺失",
+                        "Plugin interface is unavailable or invalid",
                     )
                     .to_owned()
             })?;
@@ -398,8 +409,8 @@ impl<S: SessionPort> AppModel<S> {
                     .ok_or_else(|| {
                         self.active_locale
                             .pick(
-                                "无法生成工作台权限说明",
-                                "Unable to build workbench consent summary",
+                                "无法生成插件界面权限说明",
+                                "Unable to describe plugin interface permissions",
                             )
                             .to_owned()
                     })?;
@@ -505,11 +516,11 @@ impl<S: SessionPort> AppModel<S> {
                 let plugin_name = self.plugins.display_name(&wb.plugin_id);
                 let msg = match self.active_locale {
                     UiLocale::ZhHans => {
-                        format!("工作台「{plugin_name}」发生异常，已自动回退到默认界面 · {detail}")
+                        format!("「{plugin_name}」界面出错，已换回 Iris 界面 · {detail}")
                     }
                     UiLocale::En => {
                         format!(
-                            "Workbench \"{plugin_name}\" encountered a fault and fell back to default UI · {detail}"
+                            "The “{plugin_name}” interface failed. Switched back to Iris · {detail}"
                         )
                     }
                 };
@@ -572,8 +583,8 @@ impl<S: SessionPort> AppModel<S> {
             let reason = self
                 .active_locale
                 .pick(
-                    "插件已更新或重新安装，需要重新打开工作台",
-                    "Plugin was updated or reinstalled; reopen workbench",
+                    "插件已更新或重新安装，请重新打开插件界面",
+                    "Plugin updated or reinstalled. Reopen its interface.",
                 )
                 .to_owned();
             return self.fallback_custom_workbench_on_fault(reason);

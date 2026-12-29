@@ -7,9 +7,8 @@
 //! - Closes cleanly on `Esc`, close button, or if the parent `IrisWindow` / custom workbench exits.
 
 use gpui::{
-    AccessibleAction, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder, px,
+    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    SharedString, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use iris_api::v2::Id;
 
@@ -162,12 +161,14 @@ impl Render for AuxiliaryWorkbenchWindow {
                     .p(px(12.))
                     .text_size(t.text_sm)
                     .text_color(t.text_muted)
-                    .child(loc.pick("辅助视图不可用", "Auxiliary view unavailable"))
+                    .child(loc.pick(
+                        "这个窗口打不开了，关掉再试",
+                        "Close this window and try opening it again",
+                    ))
                     .into_any_element(),
             }
         };
 
-        let close_label = loc.pick("关闭辅助窗口", "Close Auxiliary Window");
         div()
             .id(SharedString::from(format!(
                 "wb-aux-window-{}",
@@ -196,32 +197,6 @@ impl Render for AuxiliaryWorkbenchWindow {
                 }
             }))
             .child(body)
-            .child({
-                let mut close_btn = div().id("wb-aux-close-btn").absolute().top(px(8.));
-                if rctx.layout_direction.is_rtl() {
-                    close_btn = close_btn.left(px(8.));
-                } else {
-                    close_btn = close_btn.right(px(8.));
-                }
-                close_btn
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(t.radius_sm)
-                    .bg(t.overlay)
-                    .border_1()
-                    .border_color(t.line)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .cursor_pointer()
-                    .focusable()
-                    .role(Role::Button)
-                    .aria_label(close_label)
-                    .on_click(|_, window, _| window.remove_window())
-                    .on_a11y_action(AccessibleAction::Click, |_, window, _| {
-                        window.remove_window()
-                    })
-                    .child("×")
-            })
             .into_any_element()
     }
 }

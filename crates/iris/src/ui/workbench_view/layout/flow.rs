@@ -1,7 +1,7 @@
 //! `Flow`, `Pages`, `Button`, and `Text` layout renderers for custom declarative workbenches.
 
 use gpui::{
-    AccessibleAction, AnyElement, Bounds, Context, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
     fill, point, prelude::FluentBuilder, px, svg,
 };
@@ -13,12 +13,15 @@ use iris_api::{
 use super::super::super::kit::{IconSize, ellipsis_text, hstack, icon as kit_icon, text_label};
 use super::super::super::{IrisWindow, TitlebarState, WindowShell};
 use super::super::{
-    ItemBindContext, WorkbenchButtonSpec, WorkbenchRenderCtx, bidi,
+    ItemBindContext, PageTarget, WorkbenchButtonSpec, WorkbenchRenderCtx, bidi,
     bind_workbench_button_interactions, resolve_button_icon_uri, resolve_localized_text,
     resolve_view_color,
 };
 use super::{LayoutNodeCtx, host_button, render_empty_workbench_fallback, render_view_node};
 use crate::assets::Icon;
+use crate::theme::ThemeTokens;
+use crate::ui::kit::{Button, stable_element_id, tip_in};
+use crate::ui::views::model_listener;
 use iris_app::WorkbenchNavigation as Nav;
 
 /// Responsive `Flow` breakpoint: switches to `Column` strictly when `allocated_width < compact_below`
@@ -348,6 +351,173 @@ pub(super) fn render_flow(
     style.finish_children(container, rendered)
 }
 
+fn history_arrows(
+    model: &Entity<WindowShell>,
+    target: &PageTarget,
+    dir: LayoutDirection,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    let shell = model.read(cx);
+    let wb = shell.app.active_custom_workbench()?;
+    let (can_back, can_fwd, visit) = target.read(wb, |state| {
+        (
+            state.can_go_back(),
+            state.can_go_forward(),
+            state.current().and_then(|v| v.visit_id),
+        )
+    })?;
+    let (back_label, forward_label) = bidi::nav_cue_labels(shell.ui_locale(), dir);
+    let nav = |back: bool, enabled: bool, label: &'static str| {
+        let pages = target.clone();
+        let id = stable_element_id(
+            "wb-history",
+            (
+                target.instance.0,
+                target.mount.as_ref().map(|s| s.generation),
+                &target.path,
+                &target.page_id,
+                visit,
+                back,
+            ),
+        );
+        host_button(
+            model,
+            t,
+            id,
+            if back != dir.is_rtl() { "‹" } else { "›" },
+            enabled,
+            move |shell, w, cx| {
+                if !shell.has_blocking_overlay()
+                    && shell.app.active_custom_workbench().is_some_and(|wb| {
+                        pages.read(wb, |s| s.current().and_then(|e| e.visit_id)) == Some(visit)
+                    })
+                {
+                    pages.request(
+                        shell,
+                        if back { Nav::Back } else { Nav::Forward },
+                        Some(w),
+                        cx,
+                    );
+                }
+            },
+        )
+        .border_0()
+        .text_size(t.text_lg)
+        .aria_label(label)
+        .tooltip(tip_in(t, label, None))
+        .into_any_element()
+    };
+    Some(
+        hstack(2.)
+            .flex_none()
+            .children(bidi::mirror_horizontal_items(
+                dir,
+                vec![
+                    nav(true, can_back, back_label),
+                    nav(false, can_fwd, forward_label),
+                ],
+            ))
+            .into_any_element(),
+    )
+}
+
+/// Window-wide controls belong to the host, even when the plugin has no Pages node.
+pub(in crate::ui) fn render_workbench_header(
+    model: &Entity<WindowShell>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let m = model.read(cx);
+    let wb = m.app.active_custom_workbench()?;
+    let rctx = WorkbenchRenderCtx::from_workbench(m, wb, ThemeTokens::of(cx), None, None);
+    let loc = m.ui_locale();
+    let dir = rctx.layout_direction;
+    let t = rctx.tokens;
+    let pages_id = "header";
+    let mut target = PageTarget::main(wb.workbench_instance_id);
+    let mut groups = Vec::new();
+    if let Some(path) = wb.navigation_path() {
+        target.path = Some(path.into());
+        target.page_id = wb
+            .pages
+            .get(path)?
+            .current_page_id()
+            .map(SharedString::from);
+        groups.extend(history_arrows(model, &target, dir, t, cx));
+    }
+    let name = m.plugins().display_name(&wb.plugin_id);
+    let title = target
+        .visit(m)
+        .map_or_else(|| name.clone(), |v| format!("{name} / {}", v.tab_label));
+    groups.push(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_size(t.text_sm)
+            .text_color(t.text)
+            .child(ellipsis_text(title))
+            .into_any_element(),
+    );
+    let open = loc.pick("打开文件", "Open file");
+    let page = target.clone();
+    let mut actions = vec![
+        Button::compact_icon(rctx.element_id("open-file", pages_id), Icon::Folder, t)
+            .aria_label(open)
+            .tooltip(tip_in(t, open, None))
+            .on_click(model_listener(model, move |shell, _, window, cx| {
+                if !shell.has_blocking_overlay()
+                    && shell
+                        .app
+                        .active_custom_workbench()
+                        .and_then(|wb| page.read(wb, |_| ()))
+                        .is_some()
+                {
+                    shell.trigger_workbench_open_local_file(window, cx);
+                }
+            })),
+    ];
+    if m.shell_presentation().titlebar != TitlebarState::Docked {
+        let settings = loc.pick("设置", "Settings");
+        actions.push(
+            Button::compact_icon(rctx.element_id("settings", pages_id), Icon::Sliders, t)
+                .aria_label(settings)
+                .tooltip(tip_in(t, settings, None))
+                .on_click(model_listener(model, |shell, _, w, cx| {
+                    shell.open_settings(w, cx)
+                })),
+        );
+        actions.push(
+            host_button(
+                model,
+                t,
+                rctx.element_id("exit", pages_id),
+                loc.pick("换回 Iris 界面", "Back to Iris"),
+                true,
+                WindowShell::trigger_workbench_exit,
+            )
+            .into_any_element(),
+        );
+    }
+    groups.push(
+        hstack(6.)
+            .flex_none()
+            .children(bidi::mirror_horizontal_items(dir, actions))
+            .into_any_element(),
+    );
+
+    Some(
+        hstack(8.)
+            .id(rctx.element_id("host-bar", pages_id))
+            .min_w_0()
+            .flex_1()
+            .h(t.titlebar_h)
+            .px(px(10.))
+            .text_color(t.text)
+            .children(bidi::mirror_horizontal_items(dir, groups))
+            .into_any_element(),
+    )
+}
+
 pub(super) fn render_pages(
     ctx: &LayoutNodeCtx<'_>,
     id: Option<&str>,
@@ -358,189 +528,32 @@ pub(super) fn render_pages(
 ) -> AnyElement {
     let model = ctx.model;
     let t = ctx.rctx.tokens;
-    let (active_page_id, can_back, can_fwd, loc, visit_tabs) = {
-        let m = model.read(cx);
-        let target = &ctx.rctx.pages;
-        let (active_id, wb_back, wb_fwd) = m
-            .app
-            .active_custom_workbench()
-            .and_then(|wb| {
-                target.read(wb, |pages| {
-                    (
-                        pages.current_page_id().unwrap_or(start).to_owned(),
-                        pages.can_go_back(),
-                        pages.can_go_forward(),
-                    )
-                })
-            })
-            .unwrap_or_else(|| (start.to_owned(), false, false));
-        let visits = m.plugins().catalog_visits();
-        let active_vid = target.visit(m).map(|v| v.visit_id);
-        let tabs: Vec<(u64, String, bool)> = visits
-            .ordered_visits()
-            .into_iter()
-            .filter(|v| v.is_workbench_tab())
-            .map(|v| {
-                (
-                    v.visit_id,
-                    v.tab_label.clone(),
-                    Some(v.visit_id) == active_vid,
-                )
-            })
-            .collect();
-        (active_id, wb_back, wb_fwd, m.ui_locale(), tabs)
+    let target = &ctx.rctx.pages;
+    let Some(wb) = model.read(cx).app.active_custom_workbench() else {
+        return div().into_any_element();
     };
-
-    // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
-    let host_bar_h = 34.0_f32;
-    let dir = ctx.rctx.layout_direction;
-    let (back_label, forward_label) = bidi::nav_cue_labels(loc, dir);
-    let back = ctx.rctx.pages.clone();
-    let forward = back.clone();
+    let Some((active_page_id, has_history)) = target.read(wb, |pages| {
+        (
+            pages.current_page_id().unwrap_or(start).to_owned(),
+            pages.can_go_back() || pages.can_go_forward(),
+        )
+    }) else {
+        return div().into_any_element();
+    };
     let pages_id = id.unwrap_or("pages");
-    let mut nav_buttons: Vec<AnyElement> = vec![
-        host_button(
-            model,
-            t,
-            ctx.rctx.element_id("host-back", pages_id),
-            back_label,
-            can_back,
-            move |shell, window, cx| {
-                back.request(shell, Nav::Back, Some(window), cx);
-            },
-        )
-        .into_any_element(),
-        host_button(
-            model,
-            t,
-            ctx.rctx.element_id("host-forward", pages_id),
-            forward_label,
-            can_fwd,
-            move |shell, window, cx| {
-                forward.request(shell, Nav::Forward, Some(window), cx);
-            },
-        )
-        .into_any_element(),
-    ];
-    if !ctx.rctx.in_slot() && model.read(cx).hidden_playback_page().is_some() {
-        nav_buttons.push(
-            host_button(
-                model,
-                t,
-                "wb-host-now-playing",
-                loc.pick("播放页", "Now Playing"),
-                true,
-                WindowShell::show_workbench_playback,
-            )
-            .into_any_element(),
-        );
-    }
-    let nav_group = hstack(6.)
-        .children(bidi::mirror_horizontal_items(dir, nav_buttons))
-        .into_any_element();
-
-    let action_group = (!ctx.rctx.in_slot()).then(|| {
-        let mut actions = vec![
-            host_button(
-                model,
-                t,
-                "wb-host-open-local",
-                loc.pick("打开本地文件", "Open Local File"),
-                true,
-                WindowShell::trigger_workbench_open_local_file,
-            )
-            .into_any_element(),
-        ];
-        if model.read(cx).shell_presentation().titlebar != TitlebarState::Docked {
-            actions.push(
-                host_button(
-                    model,
-                    t,
-                    "wb-host-exit-wb",
-                    loc.pick("退出工作台", "Exit Workbench"),
-                    true,
-                    WindowShell::trigger_workbench_exit,
-                )
-                .into_any_element(),
-            );
-        }
-        hstack(6.)
-            .children(bidi::mirror_horizontal_items(dir, actions))
-            .into_any_element()
-    });
-
-    let tab_strip = (!ctx.rctx.in_slot() && visit_tabs.len() > 1).then(|| {
-        let tab_els: Vec<AnyElement> = visit_tabs
-            .into_iter()
-            .map(|(vid, tab_label, active)| {
-                let click_pages = ctx.rctx.pages.clone();
-                let a11y_pages = click_pages.clone();
-                let weak_tab = model.downgrade();
-                let weak_a11y = model.downgrade();
-                let label_a11y = tab_label.clone();
-                div()
-                    .id(SharedString::from(format!("wb-visit-tab-{vid}")))
-                    .h(px(22.))
-                    .px(px(8.))
-                    .rounded(t.radius_sm)
-                    .bg(if active { t.selected } else { t.window_bg })
-                    .border_1()
-                    .border_color(if active { t.accent } else { t.line })
-                    .text_size(t.text_xs)
-                    .text_color(if active { t.text } else { t.text_muted })
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .key_context("WorkbenchButton")
-                    .focus_visible(|s| s.border_1().border_color(t.accent))
-                    .role(Role::Tab)
-                    .aria_label(label_a11y)
-                    .aria_selected(active)
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_tab.update(cx, |shell, cx| {
-                            click_pages.request(shell, Nav::Activate(vid), Some(window), cx);
-                        });
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        let _ = weak_a11y.update(cx, |shell, cx| {
-                            a11y_pages.request(shell, Nav::Activate(vid), Some(window), cx);
-                        });
-                    })
-                    .child(ellipsis_text(tab_label))
-                    .into_any_element()
-            })
-            .collect();
-        hstack(4.)
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .when(dir.is_rtl(), |s| s.justify_end())
-            .children(bidi::mirror_horizontal_items(dir, tab_els))
-            .into_any_element()
-    });
-
-    let mut bar_groups: Vec<AnyElement> = vec![nav_group];
-    if let Some(tabs) = tab_strip {
-        bar_groups.push(tabs);
-    }
-    if let Some(actions) = action_group {
-        bar_groups.push(actions);
-    }
-    let host_bar = div()
-        .id(ctx.rctx.element_id("host-bar", pages_id))
-        .w_full()
-        .h(px(host_bar_h))
-        .flex_none()
-        .px(px(10.))
-        .bg(t.panel)
-        .border_b_1()
-        .border_color(t.line)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .children(bidi::mirror_horizontal_items(dir, bar_groups));
-
+    let in_slot = ctx.rctx.in_slot();
+    let mut page_ctx = ctx.rctx.clone();
+    page_ctx.pages.page_id = Some(SharedString::from(&active_page_id));
+    let host_bar = if has_history && (in_slot || wb.navigation_path() != Some(ctx.path)) {
+        history_arrows(model, &page_ctx.pages, ctx.rctx.layout_direction, t, cx)
+    } else {
+        None
+    };
+    let host_bar_h = if host_bar.is_some() {
+        f32::from(t.control_h_sm)
+    } else {
+        0.
+    };
     let page_node = children
         .iter()
         .find(|c| c.id() == Some(active_page_id.as_str()))
@@ -548,9 +561,12 @@ pub(super) fn render_pages(
         .or_else(|| children.first());
 
     let page_h = (ctx.allocated_h - host_bar_h).max(1.0);
-    let mut page_ctx = ctx.rctx.clone();
-    page_ctx.pages.page_id = Some(SharedString::from(&active_page_id));
     let page_content = match page_node {
+        Some(ViewNode::Flow { children, .. } | ViewNode::Canvas { children, .. })
+            if children.is_empty() && !in_slot =>
+        {
+            render_empty_workbench_fallback(model, t, cx)
+        }
         Some(node) => render_view_node(
             &LayoutNodeCtx {
                 rctx: &page_ctx,
@@ -572,7 +588,7 @@ pub(super) fn render_pages(
         .size_full()
         .flex()
         .flex_col()
-        .child(host_bar)
+        .children(host_bar)
         .child(
             div()
                 // Interactive ids are unique only within their own page.

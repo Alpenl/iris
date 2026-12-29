@@ -21,6 +21,7 @@ mod media;
 pub(in crate::ui) use auxiliary::AuxiliaryWorkbenchWindow;
 pub(in crate::ui) use layout::{
     TrustedModal, TrustedModalKind, TrustedModalStack, render_trusted_workbench_modals,
+    render_workbench_header,
 };
 
 use crate::ui::strings::feedback;
@@ -69,10 +70,35 @@ pub(in crate::ui) struct SubtitleTransferPromptState {
     pub(in crate::ui) track_revision: u64,
     pub(in crate::ui) generation: iris_api::v2::Generation,
     pub(in crate::ui) source_lang: Option<String>,
+    picker: Option<SubtitlePicker>,
     pub(super) target_lang: Option<&'static str>,
     pub(super) routes: Vec<TranslationRoute>,
     pub(super) selected: Option<usize>,
     pub(in crate::ui) workbench_instance_id: Option<Id>,
+}
+
+const TARGET_LANGUAGES: [(&str, &str); 15] = [
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+    ("en", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("pt", "Português"),
+    ("it", "Italiano"),
+    ("ru", "Русский"),
+    ("ar", "العربية"),
+    ("hi", "हिन्दी"),
+    ("id", "Bahasa Indonesia"),
+    ("vi", "Tiếng Việt"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubtitlePicker {
+    Translator,
+    Language,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +167,7 @@ impl SubtitleTransferPromptState {
             generation: Default::default(),
             source_lang: Some("en".into()),
             workbench_instance_id: Some(Id(1)),
+            picker: None,
             target_lang: Some("zh-Hans"),
             selected: Some(0),
             routes: vec![TranslationRoute {
@@ -157,7 +184,17 @@ impl SubtitleTransferPromptState {
     }
 
     pub(in crate::ui) fn can_submit(&self) -> bool {
-        self.route().is_some() && self.target_lang.is_some()
+        self.picker.is_none()
+            && self.route().is_some_and(|route| match route.mode {
+                SubtitleTransferMode::LocalOnly => route.destination.is_none(),
+                SubtitleTransferMode::HostMediated => route
+                    .destination
+                    .as_deref()
+                    .is_some_and(|url| !url.is_empty()),
+            })
+            && TARGET_LANGUAGES
+                .iter()
+                .any(|&(code, _)| Some(code) == self.target_lang)
     }
 }
 
@@ -305,10 +342,13 @@ pub(in crate::ui) struct WorkbenchUiState {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) probes: WorkbenchDevtoolsProbes,
     pub(in crate::ui) startup_settled_notified: bool,
-    pub(in crate::ui) entry_menu: Option<EntryMenu>,
+    pub(in crate::ui) entry_menu: Option<EntryPopup>,
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
     pub(in crate::ui) volume_arc: Option<VolumeArcDrag>,
     episode_index: RefCell<EpisodeCache>,
+    // Per visit, the generation and row count at the last automatic request.
+    // An opaque cursor can advance without adding any rows.
+    last_fetch: BTreeMap<u64, (u64, usize)>,
     collections: RefCell<BTreeMap<(SharedString, Option<u64>), CollectionScroll>>,
     catalog_focus: Option<CatalogRowFocus>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -425,6 +465,7 @@ impl WorkbenchUiState {
         self.last_pre_enter_normal_size = None;
         self.volume_arc = None;
         self.episode_index.get_mut().take();
+        self.last_fetch.clear();
         self.catalog_picker = None;
         self.last_region_sync = None;
         self.region_retry = None;
@@ -463,6 +504,16 @@ impl ItemBindContext {
             )
         }
     }
+}
+
+pub(in crate::ui) struct EntryPopup {
+    session: u64,
+    menu: EntryMenu,
+    pages: PageTarget,
+    item: Option<ItemBindContext>,
+    anchor: Point<Pixels>,
+    scroll: ScrollHandle,
+    focus: gpui::FocusHandle,
 }
 
 /// Bind the visible choices to the catalog row the user actually opened.
@@ -1694,7 +1745,32 @@ pub(in crate::ui) fn render_custom_workbench(
             0.0
         };
     let window_w = f32::from(vp.width).max(1.0);
-    let window_h = (f32::from(vp.height) - titlebar_h).max(1.0);
+    let shell = model.read(cx);
+    let player_h = (f32::from(t.control_h_md) + 12.).max(42.);
+    let player = shell
+        .hidden_playback_page()
+        .map(|_| layout::now_playing(model, shell, t, player_h, window_w));
+    let header = render_workbench_header(model, cx).map(|controls| {
+        div()
+            .flex()
+            .w_full()
+            .flex_none()
+            .h(t.titlebar_h)
+            .bg(t.window_bg)
+            .border_b_1()
+            .border_color(t.line)
+            .child(controls)
+    });
+    let header_h = if header.is_some() {
+        f32::from(t.titlebar_h)
+    } else {
+        0.
+    };
+    let window_h = (f32::from(vp.height)
+        - titlebar_h
+        - header_h
+        - if player.is_some() { player_h } else { 0. })
+    .max(1.0);
     let (allocated_w, allocated_h) = match mock_viewport {
         Some([mw, mh]) => (mw.min(window_w).max(1.0), mh.min(window_h).max(1.0)),
         None => (window_w, window_h),
@@ -1756,7 +1832,9 @@ pub(in crate::ui) fn render_custom_workbench(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .children(header)
         .child(content)
+        .children(player)
         .into_any_element()
 }
 
@@ -2202,10 +2280,10 @@ impl WindowShell {
                         let loc = self.ui_locale();
                         let msg = match loc {
                             iris_core::locale::UiLocale::ZhHans => {
-                                format!("辅助窗口已达上限（最多 {max_open} 个）")
+                                format!("最多开 {max_open} 个小窗口，先关掉一个")
                             }
                             iris_core::locale::UiLocale::En => {
-                                format!("Auxiliary window limit reached (max {max_open})")
+                                format!("Up to {max_open} windows can be open. Close one first.")
                             }
                         };
                         self.show_toast(msg, cx);
@@ -2391,8 +2469,18 @@ impl WindowShell {
                     return;
                 };
                 self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
-                self.workbench_ui.entry_menu = Some(menu);
+                let focus = cx.focus_handle();
+                self.workbench_ui.entry_menu = Some(EntryPopup {
+                    session: self.trusted_modals.next_session(),
+                    menu,
+                    pages: pages.clone(),
+                    item: item.cloned(),
+                    anchor: window.mouse_position(),
+                    scroll: ScrollHandle::new(),
+                    focus: focus.clone(),
+                });
                 self.reconcile_input_focus(window, cx);
+                focus.focus(window, cx);
                 self.notify_ui(cx);
             }
             ViewAction::ChooseSubtitle => {
@@ -2451,9 +2539,13 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn close_entry_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workbench_ui.entry_menu = None;
-        self.reconcile_input_focus(window, cx);
-        self.notify_ui(cx);
+        if let Some(popup) = self.workbench_ui.entry_menu.take() {
+            if popup.focus.is_focused(window) {
+                self.text_inputs.overlay_focus.focus(window, cx);
+            }
+            self.reconcile_input_focus(window, cx);
+            self.notify_ui(cx);
+        }
     }
 
     pub(in crate::ui) fn confirm_entry_menu(
@@ -2461,25 +2553,32 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self
+        if self.top_overlay_layer() != Some(super::state::ActiveOverlayLayer::WorkbenchEntryMenu) {
+            return;
+        }
+        let Some(popup) = self
             .workbench_ui
             .entry_menu
             .as_ref()
-            .is_some_and(|m| m.selected.is_some())
-        {
-            return;
-        }
-        let Some(menu) = self.workbench_ui.entry_menu.take() else {
+            .filter(|p| p.menu.selected.is_some())
+        else {
             return;
         };
-        self.reconcile_input_focus(window, cx);
-        self.notify_ui(cx);
-        let Some(action) = menu
-            .confirmed_action(self.entry_menu_for(menu.target.visit_id, menu.target.key.clone()))
-        else {
+        let menu = popup.menu.clone();
+        let current = self.entry_menu(&popup.pages, popup.item.as_ref());
+        self.close_entry_menu(window, cx);
+        let Some(action) = menu.confirmed_action(current) else {
             self.show_toast(feedback::entry_changed(self.ui_locale()), cx);
             return;
         };
+        if !self.workbench_ui.admit_submission(
+            &menu.target,
+            ViewAction::RunEntryAction,
+            Some(action),
+            Instant::now(),
+        ) {
+            return;
+        }
         self.invoke_plugin_source_entry_action(
             &menu.plugin_id,
             &menu.target.key.source_id,
@@ -2621,6 +2720,7 @@ impl WindowShell {
                 track_revision: selected.content_revision,
                 generation: captured_generation,
                 source_lang,
+                picker: None,
                 target_lang: None,
                 selected: (routes.len() == 1).then_some(0),
                 routes,
@@ -2749,12 +2849,16 @@ impl WindowShell {
             }
             Err(code) => {
                 let err_label = iris_app::i18n::error_code_label(loc, code);
-                let msg = match loc {
-                    iris_core::locale::UiLocale::ZhHans => {
-                        format!("字幕翻译请求被拒绝 · {err_label}")
-                    }
-                    iris_core::locale::UiLocale::En => {
-                        format!("Subtitle translation rejected · {err_label}")
+                let msg = match (loc, code) {
+                    (_, iris_api::v2::ErrorCode::Timeout) => loc
+                        .pick(
+                            "没翻译成，服务没有回应",
+                            "Translation failed. The service didn’t respond.",
+                        )
+                        .to_owned(),
+                    (iris_core::locale::UiLocale::ZhHans, _) => format!("没翻译成，{err_label}"),
+                    (iris_core::locale::UiLocale::En, _) => {
+                        format!("Translation failed. {err_label}")
                     }
                 };
                 self.show_error_toast(msg, cx);
@@ -3026,6 +3130,8 @@ mod tests {
             background: None,
             children: vec![slot, view("second", &["second", "second_detail"])],
         };
+        assert_eq!(wb.navigation_path(), Some(""));
+        assert_eq!(workbench(siblings.clone()).navigation_path(), None);
         let mounted = Rc::new(RefCell::new(WorkbenchPages::from_view(&siblings)));
         let target = PageTarget {
             instance: Id(1),
@@ -3289,7 +3395,7 @@ mod tests {
     }
 
     #[test]
-    fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {
+    fn direct_menu_action_is_bound_to_the_visible_row_and_exact_choices() {
         let current = EntryMenu {
             workbench_id: Id(4),
             target: iris_app::CatalogEntryTarget {
@@ -3317,7 +3423,20 @@ mod tests {
         };
         assert_eq!(chosen.confirmed_action(Some(current.clone())), Some("save"));
         assert!(chosen.confirmed_action(None).is_none());
+        let invalid = EntryMenu {
+            selected: Some(2),
+            ..current.clone()
+        };
+        assert!(invalid.confirmed_action(Some(current.clone())).is_none());
         for changed in [
+            EntryMenu {
+                plugin_id: "vendor.other".into(),
+                ..current.clone()
+            },
+            EntryMenu {
+                folder_id: Some("another-folder".into()),
+                ..current.clone()
+            },
             EntryMenu {
                 target: iris_app::CatalogEntryTarget {
                     visit_id: 6,
@@ -3377,6 +3496,7 @@ mod tests {
             generation: Default::default(),
             source_lang: Some("ja".into()),
             workbench_instance_id: Some(Id(1)),
+            picker: None,
             target_lang: None,
             selected: None,
             routes: ["a", "b"]
@@ -3394,12 +3514,25 @@ mod tests {
         };
         prompt.selected = Some(1);
         assert!(!prompt.can_submit());
+        prompt.target_lang = Some("unknown-language");
+        assert!(!prompt.can_submit());
         prompt.target_lang = Some("zh-Hans");
         assert!(prompt.can_submit());
         assert_eq!(
             prompt.route().unwrap().destination.as_deref(),
             Some("https://b.example/translate")
         );
+        for picker in [SubtitlePicker::Language, SubtitlePicker::Translator] {
+            prompt.picker = Some(picker);
+            assert!(!prompt.can_submit());
+        }
+        prompt.picker = None;
+        prompt.routes[1].destination = None;
+        assert!(!prompt.can_submit());
+        prompt.routes[1].mode = SubtitleTransferMode::LocalOnly;
+        assert!(prompt.can_submit());
+        prompt.routes[1].destination = Some("https://unexpected.example".into());
+        assert!(!prompt.can_submit());
         prompt.selected = None;
         assert!(!prompt.can_submit());
         prompt.selected = Some(2);

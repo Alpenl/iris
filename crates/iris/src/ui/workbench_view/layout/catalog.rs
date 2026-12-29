@@ -12,6 +12,7 @@ use gpui::{
 use iris_api::v2::source::SourceEntry;
 use iris_api::{CatalogSource, ViewAction, ViewNode};
 use iris_app::sidebar_pages::episode_number;
+use iris_core::locale::UiLocale;
 use std::rc::Rc;
 
 pub(super) fn ensure_fixed(
@@ -265,7 +266,7 @@ fn picker(
         Picker::Siblings(rows) => (rows.len(), rows.len() > 3),
         Picker::Segments(index) => (
             index.groups.len(),
-            index.groups.len() as f32 * 94. > ctx.allocated_w,
+            ctx.allocated_w < 480. || index.groups.len() as f32 * 94. > ctx.allocated_w - 110.,
         ),
     };
     let label = |i: usize| match items {
@@ -279,7 +280,7 @@ fn picker(
         }
     };
     let choose = Rc::new(choose);
-    let choice = |i: usize, step: Option<&'static str>| {
+    let choice = |i: usize| {
         let target = match items {
             Picker::Siblings(rows) => stable_ui_hash(&rows[i].id),
             Picker::Segments(index) => u64::from(index.groups[i]),
@@ -288,8 +289,8 @@ fn picker(
         host_button(
             model,
             t,
-            stable_element_id("wb-choice", (&key, step.is_some(), target)),
-            step.map_or_else(|| label(i), str::to_owned),
+            stable_element_id("wb-choice", (&key, target)),
+            label(i),
             i != active,
             move |shell, w, cx| {
                 shell.workbench_ui.catalog_picker = None;
@@ -297,6 +298,12 @@ fn picker(
             },
         )
         .flex_none()
+        .text_size(t.text_sm)
+        .text_color(if active == i { t.text } else { t.text_muted })
+        .bg(t.window_bg)
+        .border_0()
+        .border_b_2()
+        .border_color(if active == i { t.accent } else { t.window_bg })
     };
     let open = shell.workbench_ui.catalog_picker.as_ref() == Some(&key);
     let mut root = vstack(4.).flex_none().w_full().min_w_0();
@@ -316,21 +323,21 @@ fn picker(
         )
         .aria_expanded(open)
         .flex_1();
-        let mut head = div().flex().w_full().min_w_0().gap(px(4.));
-        if matches!(items, Picker::Segments(_)) {
-            head = head
-                .child(choice(
-                    active.saturating_sub(1),
-                    Some(loc.pick("上一段", "Previous")),
-                ))
-                .child(header)
-                .child(choice(
-                    (active + 1).min(count - 1),
-                    Some(loc.pick("下一段", "Next")),
-                ));
-        } else {
-            head = head.child(header);
-        }
+        let head = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.))
+            .when(matches!(items, Picker::Segments(_)), |row| {
+                row.child(
+                    div()
+                        .text_color(t.text_dim)
+                        .text_size(t.text_sm)
+                        .child(loc.pick("分段", "Range")),
+                )
+            })
+            .child(header);
         root = root.child(head);
         if !open {
             return root.into_any_element();
@@ -340,11 +347,7 @@ fn picker(
         row = row.overflow_x_scroll();
     }
     for i in 0..count {
-        row = row.child(
-            choice(i, None)
-                .aria_toggled((i == active).into())
-                .when(i == active, |b| b.border_color(t.accent)),
-        );
+        row = row.child(choice(i).aria_toggled((i == active).into()));
     }
     root.child(row).into_any_element()
 }
@@ -416,6 +419,16 @@ impl EpisodeIndex {
         self.numbers.as_ref().map_or(i as u32, |n| n[i] - 1) / EPISODE_SEGMENT
     }
 
+    // Return the provider row and the visible cell within its segment.
+    fn locate(&self, number: u32) -> Option<(usize, usize)> {
+        let numbers = self.numbers.as_deref()?;
+        let segment = number.checked_sub(1)? / EPISODE_SEGMENT;
+        let active = self.groups.binary_search(&segment).ok()?;
+        self.visible(active, numbers.len())
+            .enumerate()
+            .find_map(|(cell, row)| (numbers[row] == number).then_some((row, cell)))
+    }
+
     fn active(&self, requested: Option<u32>, playing: Option<usize>) -> usize {
         let find = |id| self.groups.binary_search(&id).ok();
         requested
@@ -456,26 +469,7 @@ fn episodes(
     let loc = shell.ui_locale();
     let v = shell.plugins().live_catalog_visit(id).unwrap();
     let generation = v.page_generation();
-    if let Some(cursor) = v.episode_page_cursor().map(String::from) {
-        let weak = model.downgrade();
-        let pending = pages.clone();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |s, cx| {
-                pending.request(
-                    s,
-                    Nav::More {
-                        visit: id,
-                        generation,
-                        cursor: &cursor,
-                    },
-                    None,
-                    cx,
-                );
-            });
-        });
-    }
-    let shell = model.read(cx);
-    let v = shell.plugins().live_catalog_visit(id).unwrap();
+    let footer = super::grid::render_visit_footer(ctx, v, shell);
     let current = shell.app.playing_visit_entry_index(v);
     // Only a pinned catalog can be collected again without mixing episodes from
     // different snapshots. Other sources supply their playlist when resolving.
@@ -484,8 +478,7 @@ fn episodes(
     } else {
         ViewAction::PlayEntry
     };
-    // The last automatic page can cross the fetch limit. Index every loaded
-    // row, and recompute only when replacement or append changes the snapshot.
+    // Index loaded rows only when the snapshot changes.
     let total_entries = v.entries.len();
     let index = {
         let stamp = (id, generation, total_entries);
@@ -505,18 +498,32 @@ fn episodes(
         }
     };
     let mut result = vstack(6.).w_full().min_h_0().flex_1();
+    let (scroll, _) = shell.workbench_ui.collection_scroll(
+        ctx.rctx.element_id("episodes", ctx.path),
+        Some(id),
+        None,
+        shell.plugins().catalog_visits(),
+    );
     let active = index.active(v.episode_segment, current);
+    let mut header = div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .items_start()
+        .gap(px(8.));
     if index.groups.len() > 1 {
         let target_page = pages.clone();
         let selected = index.clone();
-        result = result.child(picker(
+        let list = scroll.clone();
+        header = header.child(div().flex_1().min_w_0().child(picker(
             ctx,
             format!("{key}:{id}:{generation}").into(),
             Picker::Segments(&index),
             active,
             cx,
             move |i, shell, _, cx| {
-                target_page.request(
+                if target_page.request(
                     shell,
                     Nav::Episode {
                         visit: id,
@@ -526,84 +533,117 @@ fn episodes(
                     },
                     None,
                     cx,
-                );
+                ) {
+                    list.scroll_to_item(0);
+                }
             },
-        ));
-        if index.numbers.is_some() {
-            let field = crate::ui::state::catalog_field(pages.instance.0, id, &key);
-            let submit = field.clone();
-            let pages = pages.clone();
-            let target = target.clone();
-            let enter = Rc::new(
-                move |shell: &mut WindowShell, w: &mut Window, cx: &mut Context<WindowShell>| {
-                    let Ok(n) = shell.form_value(&submit).trim().parse::<u32>() else {
-                        return;
-                    };
-                    let Some(v) = pages.visit(shell).filter(|v| v.visit_id == id) else {
-                        return;
-                    };
-                    let Some(row) = v
-                        .entries
-                        .iter()
-                        .find(|e| n != 0 && episode_number(&e.entry.name) == Some(n))
-                    else {
-                        shell.show_toast(
-                            match loc {
-                                iris_core::locale::UiLocale::En => format!("No episode {n}"),
-                                _ => format!("没有第 {n} 集"),
-                            },
-                            cx,
-                        );
-                        return;
-                    };
-                    let item = catalog_item(v, row);
-                    let play = v.jump == Some(n);
-                    if !pages.request(
-                        shell,
-                        Nav::Episode {
-                            visit: id,
-                            generation,
-                            segment: (!play).then_some((n - 1) / EPISODE_SEGMENT),
-                            jump: (!play).then_some(n),
-                        },
-                        None,
-                        cx,
-                    ) {
-                        return;
-                    }
-                    if play {
-                        shell.execute_workbench_action(
-                            &pages,
-                            play_action,
-                            target.as_deref(),
-                            Some(&item),
-                            w,
-                            cx,
-                        );
-                    }
-                    shell.notify_ui(cx);
-                },
-            );
-            result = result.child(render_text_field(
-                model,
-                TextFieldSpec::form(
-                    field,
-                    None,
-                    loc.pick("跳到第 N 集", "Go to episode"),
-                    false,
-                    Some(enter),
-                ),
-                Some(window),
-                cx,
-            ));
-        }
+        )));
+    } else {
+        header = header.child(div().flex_1());
     }
-    let (scroll, _) = shell.workbench_ui.collection_scroll(
-        ctx.rctx.element_id("episodes", ctx.path),
-        Some(id),
-        None,
-        shell.plugins().catalog_visits(),
-    );
+    if index.numbers.is_some() && total_entries > 0 {
+        let field = crate::ui::state::catalog_field(pages.instance.0, id, &key);
+        let submit = field.clone();
+        let list = scroll.clone();
+        let shown = index.clone();
+        let pages = pages.clone();
+        let target = target.clone();
+        let enter = Rc::new(
+            move |shell: &mut WindowShell, w: &mut Window, cx: &mut Context<WindowShell>| {
+                if shell.has_blocking_overlay() {
+                    return;
+                }
+                let Some(v) = pages.visit(shell).filter(|v| {
+                    v.visit_id == id && v.page_generation() == generation && v.can_use_entries()
+                }) else {
+                    return;
+                };
+                let n = shell.form_value(&submit).trim().parse::<u32>().unwrap_or(0);
+                if v.entries.len() != total_entries {
+                    return;
+                }
+                let Some((position, local_index)) = shown.locate(n) else {
+                    let message = episode_missing(loc, n, shown.last, v.is_exhausted());
+                    // A jump beyond a partial index can request one bounded continuation.
+                    // Never start playback from a later asynchronous response.
+                    if n > 0
+                        && let Some(cursor) = v.episode_page_cursor().map(str::to_owned)
+                    {
+                        pages.request(
+                            shell,
+                            Nav::More {
+                                visit: id,
+                                generation,
+                                cursor: &cursor,
+                            },
+                            None,
+                            cx,
+                        );
+                    }
+                    shell.show_toast(message, cx);
+                    return;
+                };
+                let row = &v.entries[position];
+                if !row.entry.is_playable() {
+                    shell.show_toast(
+                        loc.pick("这一集暂时不能播放", "This episode is unavailable"),
+                        cx,
+                    );
+                    return;
+                }
+                let item = catalog_item(v, row);
+                let play = v.jump == Some(n);
+                let segment = (n - 1) / EPISODE_SEGMENT;
+                if !pages.request(
+                    shell,
+                    Nav::Episode {
+                        visit: id,
+                        generation,
+                        segment: (!play).then_some(segment),
+                        jump: (!play).then_some(n),
+                    },
+                    None,
+                    cx,
+                ) {
+                    return;
+                }
+                if play {
+                    shell.execute_workbench_action(
+                        &pages,
+                        play_action,
+                        target.as_deref(),
+                        Some(&item),
+                        w,
+                        cx,
+                    );
+                } else {
+                    list.scroll_to_item(local_index);
+                }
+                shell.notify_ui(cx);
+            },
+        );
+        header = header.child(
+            div()
+                .flex_none()
+                .w(px(100.))
+                .max_w_full()
+                .child(render_text_field(
+                    model,
+                    TextFieldSpec::form(
+                        field,
+                        None,
+                        loc.pick("第几集", "Episode"),
+                        false,
+                        Some(enter),
+                    ),
+                    Some(window),
+                    cx,
+                )),
+        );
+    }
+    if index.groups.len() > 1 || (index.numbers.is_some() && total_entries > 0) {
+        result = result.child(header);
+    }
     #[cfg(any(debug_assertions, feature = "devtools"))]
     if !ctx.rctx.in_slot() {
         *shell.workbench_ui.page_scroll.borrow_mut() = Some(scroll.clone());
@@ -633,7 +673,7 @@ fn episodes(
                 t,
                 stable_element_id("episode", (generation, &entry.key)),
                 label,
-                entry.entry.is_playable(),
+                v.can_use_entries() && entry.entry.is_playable(),
                 move |shell, w, cx| {
                     if !pages.request(
                         shell,
@@ -668,7 +708,10 @@ fn episodes(
                     button.track_focus(&row.handle)
                 },
             )
-            .min_w(px(44.))
+            .min_w(px(48.))
+            .h(px(36.))
+            .justify_center()
+            .text_size(t.text_sm)
             .flex_none()
             .aria_label(n.map_or_else(
                 || entry.entry.name.clone(),
@@ -694,12 +737,48 @@ fn episodes(
             }),
         );
     }
+    // A continuation belongs to the last visible segment. Keep failures
+    // actionable even when the user has since switched back to an earlier one.
+    if active + 1 >= index.groups.len()
+        || v.error().is_some()
+        || v.should_show_load_more_prompt()
+        || v.loading()
+    {
+        cells = cells.children(footer);
+    }
     result.child(cells).into_any_element()
+}
+
+fn episode_missing(loc: UiLocale, n: u32, last: u32, exhausted: bool) -> String {
+    match loc {
+        _ if n == 0 => loc
+            .pick("请输入正整数", "Enter a positive episode number")
+            .to_owned(),
+        UiLocale::ZhHans if exhausted && n > last => format!("最多到第 {last} 集"),
+        UiLocale::En if exhausted && n > last => format!("The last episode is {last}"),
+        UiLocale::ZhHans if !exhausted => format!("还没加载到第 {n} 集"),
+        UiLocale::En if !exhausted => format!("Episode {n} hasn’t loaded yet"),
+        UiLocale::ZhHans => format!("没有第 {n} 集"),
+        UiLocale::En => format!("No episode {n}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn episode_limits_require_a_complete_visit_and_distinguish_sparse_gaps() {
+        assert_eq!(
+            episode_missing(UiLocale::ZhHans, 241, 240, true),
+            "最多到第 240 集"
+        );
+        assert_eq!(
+            episode_missing(UiLocale::En, 241, 240, false),
+            "Episode 241 hasn’t loaded yet"
+        );
+        assert_eq!(episode_missing(UiLocale::En, 2, 240, true), "No episode 2");
+    }
 
     #[test]
     fn episode_groups_preserve_sparse_order_and_use_ordinal_pages_for_mixed_titles() {
@@ -713,6 +792,14 @@ mod tests {
             .into_iter(),
         );
         assert_eq!(numbered.groups, [0, 2, 42_949_672]);
+        assert_eq!(numbered.locate(0), None);
+        assert_eq!(numbered.locate(208), Some((0, 0)));
+        assert_eq!(numbered.locate(2), Some((1, 0)));
+        assert_eq!(numbered.locate(u32::MAX), Some((3, 0)));
+        let out_of_order =
+            EpisodeIndex::new([("201", None), ("4", None), ("223", None)].into_iter());
+        assert_eq!(out_of_order.locate(223), Some((2, 1)));
+        assert_eq!(out_of_order.locate(222), None);
         assert_eq!(numbered.label(2), "4294967201–4294967295");
         assert_eq!(numbered.active(None, None), 1);
         assert_eq!(numbered.active(Some(1), Some(1)), 0);
@@ -726,6 +813,7 @@ mod tests {
             )
         }));
         assert!(mixed.numbers.is_none());
+        assert!(mixed.locate(2).is_none());
         assert_eq!(mixed.active(None, None), 1);
         assert_eq!(mixed.label(2), "201–203");
         assert_eq!(mixed.visible(2, 203).collect::<Vec<_>>(), [200, 201, 202]);
