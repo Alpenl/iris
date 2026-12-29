@@ -1,0 +1,62 @@
+name: Inspect Pipi native crypto and feed bootstrap
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-native-analysis.yml
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Download APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --connect-timeout 30 \
+            --user-agent 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36' \
+            'https://download-apk.ippzone.com/download/zuiyou_lite.latest_b64.yingyongbao.apk' -o pipigx.apk
+          unzip -tq pipigx.apk
+          unzip -p pipigx.apk lib/arm64-v8a/libnet_crypto.so > libnet_crypto.so
+          sha256sum pipigx.apk libnet_crypto.so
+      - name: Inspect native crypto exports and imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          file libnet_crypto.so > review/file.txt
+          readelf -h -Ws -r libnet_crypto.so > review/readelf.txt
+          nm -D -C libnet_crypto.so > review/nm.txt 2>&1 || true
+          objdump -T libnet_crypto.so > review/objdump-symbols.txt 2>&1 || true
+          strings -a -n 4 libnet_crypto.so > review/strings.txt
+          objdump -d -C libnet_crypto.so > review/disassembly.txt 2>&1 || true
+          grep -nEi 'Java_com_izuiyou_network_NetCrypto|AES|SHA|HMAC|MD5|EVP|crypto|protocol|sign|did|register' review/{readelf,nm,objdump-symbols,strings}.txt > review/crypto-hits.txt || true
+      - name: Decompile request identity and API classes
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx4G
+        run: |
+          set -euo pipefail
+          curl --fail --location --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+          for spec in \
+            'cn.xiaochuankeji.zuiyouLite.api.account.AccountService:AccountService' \
+            'cn.xiaochuankeji.zuiyouLite.json.account.GuestRegisterJson:GuestRegisterJson' \
+            'x8.a:FeedSessionId' \
+            'e7.b:RequestMetadata' \
+            'd1.a:RequestExtra' \
+            'cn.xiaochuankeji.zuiyouLite.api.post.PostListService:PostListService'; do
+            cls="${spec%%:*}"; out="${spec##*:}"
+            jadx/bin/jadx -r -j 8 --single-class "$cls" --single-class-output "review/$out.java" pipigx.apk || true
+          done
+          grep -RInE 'guestRegister|register_guest|loadRecommend|feedSession|session_id|next_cb|h_did|h_av|h_pipi|h_ts|X-Xc|NetCrypto|sign' review > review/source-hits.txt || true
+      - name: Upload native and request analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-native-analysis
+          path: review/
+          retention-days: 3
