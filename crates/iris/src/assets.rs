@@ -496,10 +496,6 @@ macro_rules! icons {
 }
 
 icons! {
-    AlignLeft => "align-left",
-    AlignRight => "align-right",
-    AlignCenter => "align-center",
-    Crop => "crop",
     CopyImage => "copy-image",
     FilePath => "file-path",
     DeleteImage => "delete-image",
@@ -534,8 +530,6 @@ icons! {
     Minimize => "minimize",
     Maximize => "maximize",
     Restore => "restore",
-    Expand => "expand",
-    Preview => "preview",
     Frameless => "frameless",
     Check => "check",
     Pin => "pin",
@@ -549,7 +543,6 @@ icons! {
     ArrowUp => "arrow-up",
     Filmstrip => "filmstrip",
     Music => "music",
-    FlipH => "flip-h",
     Aspect => "aspect",
     Puzzle => "puzzle",
     Command => "command",
