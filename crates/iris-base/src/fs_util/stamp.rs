@@ -110,6 +110,25 @@ impl FileStamp {
         self.size == 0
     }
 
+    /// Filesystem and file number on this device, for matching a rename.
+    /// Hard links share the number and deleted files' numbers can be reused.
+    /// Never use it alone as content identity or as a revision check.
+    pub fn object_id(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            Some((self.unix.0, self.unix.1))
+        }
+        #[cfg(windows)]
+        {
+            let (volume, high, low, _) = self.windows;
+            Some((u64::from(volume), (u64::from(high) << 32) | u64::from(low)))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
     fn from_metadata(
         meta: &Metadata,
         #[cfg(windows)] windows: (u32, u32, u32, i64),

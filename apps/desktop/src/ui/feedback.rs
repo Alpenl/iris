@@ -18,6 +18,8 @@ const PROMPT: &str = "仅导出以上文字到 iris-feedback.txt，不上传。"
 
 pub(super) struct Feedback {
     field: Entity<SingleLine>,
+    prior: gpui::WeakFocusHandle,
+    owner: Option<iris_app::LoadId>,
     back: FocusHandle,
     next: FocusHandle,
     review: Option<Review>,
@@ -38,10 +40,16 @@ impl Desktop {
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
+        let prior = window
+            .focused(cx)
+            .unwrap_or_else(|| self.help_focus.clone())
+            .downgrade();
         let field = cx.new(|cx| SingleLine::new(Purpose::Feedback, cx));
         window.focus(&field.read(cx).focus.clone(), cx);
         self.feedback = Some(Feedback {
             field,
+            prior,
+            owner: self.command_owner(),
             back: cx.focus_handle(),
             next: cx.focus_handle(),
             review: None,
@@ -103,8 +111,11 @@ impl Desktop {
                 busy: false,
             });
         } else {
+            let prior = dialog.prior.upgrade();
+            let owner = dialog.owner;
             self.feedback = None;
-            window.focus(&self.help_focus, cx);
+            let prior = prior.filter(|_| owner == self.command_owner());
+            window.focus(prior.as_ref().unwrap_or(&self.help_focus), cx);
             cx.notify();
             return;
         }

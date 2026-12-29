@@ -1,4 +1,5 @@
 use super::{Error, Frame, Shared, Update, VideoLayout, geometry::Transform, renderer::Renderer};
+use iris_core::audio_output::{OutputSnapshot, OutputStatus};
 use iris_core::{Action, AudioLevels, AudioTrack, Chapter, Command, LoadId, Receipt, State};
 use iris_mpv::{EndReason, Event, Format, Mpv, RenderHandle, Value};
 use std::{
@@ -8,10 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod audio_output;
 mod levels;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_test;
 mod still;
+pub(crate) mod subtitles;
 mod transport;
 use transport::Receipts;
 
@@ -56,10 +59,17 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
         &AudioLevels::limit(levels.volume_boost).to_string(),
     )?;
     client.set_option("volume", &levels::mpv_volume(levels.volume).to_string())?;
+    audio_output::configure(&mut client)?;
     // Unit tests must advance audio without requiring a sound device or
     // selecting the developer's speakers. Integration builds retain system AO.
     #[cfg(test)]
-    client.set_option("ao", "null")?;
+    {
+        client.set_option("ao", "null")?;
+        // With gapless playback mpv can seek back to A while B is still
+        // buffered. Keep the timed null sink small enough to observe the
+        // last 400 ms of a one-second loop, even with 8 kHz PCM bursts.
+        client.set_option("ao-null-buffer", "0.08")?;
+    }
     client.initialize()?;
     client.bind_event_thread()?;
     for (i, (name, format)) in [
@@ -92,12 +102,17 @@ fn open(levels: AudioLevels) -> iris_mpv::Result<Mpv> {
     {
         client.observe_property(i as u64 + 1, name, format)?;
     }
+    audio_output::register(&client)?;
     Ok(client)
 }
 
 #[derive(Default)]
 struct Observed {
     state: State,
+    subtitles: subtitles::Subtitles,
+    output: OutputSnapshot,
+    output_changed: bool,
+    had_output: bool,
     width: i64,
     height: i64,
     loaded: bool,
@@ -131,8 +146,35 @@ impl Observed {
                 || (self.no_video && self.aid.is_some() && self.audio_samples && self.audio_output))
     }
 
+    fn refresh_output(&mut self, snapshot: OutputSnapshot) {
+        // Never offer an enumerated name or a null sink as a working route.
+        self.had_output |= self.loaded
+            && self.aid.is_some()
+            && self.audio_samples
+            && self.audio_output
+            && snapshot.actual.is_some();
+        if self.had_output && self.output != snapshot {
+            self.state.output_menu = snapshot.menu();
+            self.output = snapshot;
+            self.output_changed = true;
+        }
+    }
+
+    fn can_publish(&self) -> bool {
+        // After a verified audio-only load, keep its device selector live
+        // through a disconnect. Opening still needs a usable first output.
+        self.ready()
+            || (self.loaded
+                && self.no_video
+                && self.had_output
+                && matches!(
+                    self.output.status,
+                    OutputStatus::Reselect | OutputStatus::Applying | OutputStatus::Restoring
+                ))
+    }
+
     fn update(
-        &self,
+        &mut self,
         id: LoadId,
         before: (bool, State),
         frame: Option<Frame>,
@@ -141,13 +183,20 @@ impl Observed {
     ) -> Option<Update> {
         // Keep receipts during a temporary outage. They belong to the next
         // usable observation, even when the clock and picture are unchanged.
-        if !self.ready() || (frame.is_none() && finished.is_empty() && before == (true, self.state))
+        if !self.can_publish()
+            || (!self.output_changed
+                && frame.is_none()
+                && finished.is_empty()
+                && before == (true, self.state))
         {
             return None;
         }
+        self.output_changed = false;
         Some(Update {
             id,
             state: self.state,
+            output: self.output.clone(),
+            subtitles: self.subtitles.snapshot(self.state.position),
             video,
             frame,
             receipts: std::mem::take(finished),
@@ -162,7 +211,7 @@ impl Observed {
     ) -> Result<(), Error> {
         // A transient audio route change after hours of playback must not
         // inherit the initial open deadline. Hidden video needs no first draw.
-        if self.ready() || (self.loaded && !self.no_video && !visible) {
+        if self.can_publish() || (self.loaded && !self.no_video && !visible) {
             *since = None;
         } else if now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(15) {
             return Err(if !self.loaded {
@@ -443,14 +492,17 @@ fn pump(
     }
     renderer.load(&client, path)?;
     let mut waiting = Some(Instant::now());
-    let mut current = Observed::default();
+    let mut current = Observed {
+        subtitles: subtitles::Subtitles::new(id, shared.subtitle_input.clone()),
+        ..Observed::default()
+    };
     current.state.volume = levels.volume;
     current.state.muted = levels.muted;
     current.state.volume_boost = levels.volume_boost;
     let mut receipts = Receipts::default();
     let mut was_visible = false;
     while !shared.stop.is_cancelled() {
-        let before = (current.ready(), current.state);
+        let before = (current.can_publish(), current.state);
         let old_size = current.render_size(limit, software);
         let old_layout = current.layout();
         let prior = receipts.finished.len();
@@ -464,6 +516,7 @@ fn pump(
         }
         let failure = receipts.dispatch(&client, &mut current, &commands)?;
         receipts.settle(failure);
+        current.refresh_output(receipts.output.snapshot());
         let visible = shared.visible.load(Ordering::Relaxed);
         let size = current.render_size(limit, software);
         let changed = old_layout != current.layout();
@@ -817,6 +870,8 @@ mod tests {
                     position: Duration::from_secs(time),
                     ..State::default()
                 },
+                output: Default::default(),
+                subtitles: Default::default(),
                 frame,
                 video,
                 receipts: Vec::new(),
@@ -833,6 +888,89 @@ mod tests {
         assert!(merged.frame.is_some());
         assert_eq!(merged.video, video);
         assert_eq!(merged.state.position, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_real_output_observation_keeps_reselection_live_without_a_clock_tick() {
+        let mut session = iris_core::Session::default();
+        let id = session.begin().unwrap();
+        let mut current = Observed {
+            loaded: true,
+            no_video: true,
+            aid: Some(1),
+            audio_samples: true,
+            ..Observed::default()
+        };
+        let mut output = audio_output::AudioOutput::default();
+        let now = Instant::now();
+        let feed = |current: &mut Observed,
+                    output: &mut audio_output::AudioOutput,
+                    name: &str,
+                    value: Value| {
+            let event = Event::PropertyChange {
+                id: 12,
+                name: name.into(),
+                value,
+            };
+            output.observe(&event, now);
+            current.event(event).unwrap();
+            current.refresh_output(output.snapshot());
+        };
+        for (name, value) in [
+            ("audio-device", Value::Str("auto".into())),
+            ("audio-out-params/channels", Value::Str("stereo".into())),
+            ("audio-out-params/samplerate", Value::Int(48000)),
+            ("audio-out-params/format", Value::Str("float".into())),
+            ("current-ao", Value::Str("null".into())),
+        ] {
+            feed(&mut current, &mut output, name, value);
+        }
+        assert!(!current.had_output);
+        assert!(current.state.output_menu.is_none());
+        let mut since = Some(now);
+        feed(&mut current, &mut output, "current-ao", Value::None);
+        assert_eq!(
+            current.check_wait(true, &mut since, now + Duration::from_secs(16)),
+            Err(Error::Audio)
+        );
+
+        feed(
+            &mut current,
+            &mut output,
+            "current-ao",
+            Value::Str("wasapi".into()),
+        );
+        let mut finished = Vec::new();
+        let before = (true, current.state);
+        let first = current
+            .update(id, before, None, None, &mut finished)
+            .unwrap();
+        assert_eq!(first.output.status, OutputStatus::Ready);
+        assert!(session.observe(id, first.state));
+        assert!(
+            current
+                .update(id, before, None, None, &mut finished)
+                .is_none()
+        );
+        feed(&mut current, &mut output, "current-ao", Value::None);
+        assert!(!current.ready());
+        assert!(current.can_publish());
+        current
+            .check_wait(true, &mut since, now + Duration::from_secs(32))
+            .unwrap();
+        assert!(since.is_none());
+        let lost = current
+            .update(id, before, None, None, &mut finished)
+            .unwrap();
+        assert_eq!(lost.output.status, OutputStatus::Reselect);
+        assert!(lost.output.actual.is_none());
+        assert!(session.observe(id, lost.state));
+        let action = Action::AudioOutput(iris_core::audio_output::OutputRequest {
+            device: lost.output.devices[0].choice,
+            policy: lost.output.policy,
+        });
+        assert!(session.command(action).is_some());
+        assert_eq!(lost.state.position, first.state.position);
     }
 
     #[test]

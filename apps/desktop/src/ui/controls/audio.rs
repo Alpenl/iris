@@ -115,7 +115,7 @@ impl Desktop {
         false
     }
 
-    pub(super) fn show_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn show_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.media.as_ref().map(|media| media.id()) else {
             return;
         };

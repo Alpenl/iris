@@ -1,0 +1,100 @@
+//! Platform operations missing from GPUI 0.3. Keep native handles here.
+//! All calls originate on the owning window's foreground executor.
+use gpui::{Bounds, DisplayId, Pixels, Window};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+pub(crate) const CAN_PRESENT: bool = cfg!(target_os = "windows");
+pub(crate) const CAN_PIN: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+pub(crate) const NO_DISPLAY: &str = "当前平台不支持指定全屏显示器，请先移动窗口再全屏";
+pub(crate) const NO_PIN: &str = "当前窗口系统不支持由应用置顶";
+pub(crate) const FAILED: &str = "系统未能调整窗口，请重试";
+
+/// SetWindowPos and setFrame can synchronously invoke GPUI. Call the prepared
+/// function immediately after releasing the App borrow, without awaiting.
+pub(crate) type Apply = Box<dyn FnOnce() -> Result<(), &'static str>>;
+
+pub(crate) enum Move {
+    Windowed(Bounds<Pixels>),
+    Fullscreen(DisplayId),
+}
+
+pub(crate) fn prepare(window: &mut Window, request: Move) -> Result<Option<Apply>, &'static str> {
+    match request {
+        Move::Windowed(bounds) => {
+            #[cfg(target_os = "macos")]
+            {
+                macos::prepare(window, bounds).map(Some)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                windows::prepare(window, bounds).map(Some)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // The compositor controls placement. Do not pretend the window
+                // moved or repeatedly chase a position the compositor refused.
+                if window.viewport_size() != bounds.size {
+                    window.resize(bounds.size);
+                }
+                Ok(None)
+            }
+        }
+        Move::Fullscreen(id) => {
+            #[cfg(target_os = "windows")]
+            {
+                windows::present(window, id).map(Some)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = id;
+                Err(NO_DISPLAY)
+            }
+        }
+    }
+}
+
+/// Windows reports a client rectangle but a monitor work area for the entire
+/// frame. Other GPUI backends already include decorations or delegate them.
+pub(crate) fn workspace(window: &Window, work: Bounds<Pixels>) -> Bounds<Pixels> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::workspace(window, work).unwrap_or(work)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        work
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Topmost {
+    prior: Option<isize>,
+}
+
+impl Topmost {
+    pub(crate) fn set(&mut self, window: &Window, on: bool) -> Result<(), &'static str> {
+        if on == self.prior.is_some() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.prior = macos::pin(window, self.prior)?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.prior = windows::pin(window, self.prior)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = window;
+            Err(NO_PIN)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(())
+    }
+}

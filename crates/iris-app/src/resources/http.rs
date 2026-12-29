@@ -1,0 +1,217 @@
+//! Exact-object HTTP reads. No speculative request or implicit fallback to a full GET.
+mod response;
+
+use std::{
+    any::Any,
+    collections::BTreeMap,
+    net::SocketAddr,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use iris_base::net::{
+    http_client::{
+        AddressKind, ConnectionPolicy, HttpCancel, HttpClientError, NetworkScope, Request,
+        address_kind, open_stream_once, read_bounded, validate_header_pairs, validate_stream_url,
+    },
+    range::HttpRange,
+};
+use iris_core::ProfileMode;
+use url::{Host, Url};
+
+use super::ReadError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpDestination {
+    Public,
+    /// Only the explicitly confirmed NAS or local service, including its port.
+    ConfirmedLocal(SocketAddr),
+}
+
+/// Host-side transport binding. Never expose to a viewer.
+pub struct HttpSelection<'a> {
+    pub mode: ProfileMode,
+    pub url: &'a str,
+    pub destination: HttpDestination,
+    pub size: u64,
+    pub etag: &'a str,
+    /// Only sent on the exact approved HTTPS request.
+    pub authorization: Option<&'a str>,
+}
+
+struct DestinationPolicy {
+    target: Url,
+    destination: HttpDestination,
+    cancel: HttpCancel,
+}
+
+pub(super) struct Remote {
+    scope: NetworkScope,
+    headers: BTreeMap<String, String>,
+}
+
+// Never expose the network client's context (which can include the request URL).
+// A rejected redirect or malformed framing must not turn into a retryable outage.
+fn request_error(error: anyhow::Error) -> ReadError {
+    match error.downcast_ref::<HttpClientError>() {
+        Some(HttpClientError::Denied) => ReadError::Denied,
+        Some(HttpClientError::Cancelled | HttpClientError::Timeout) => ReadError::Transport,
+        None if error.is::<std::io::Error>() => ReadError::Transport,
+        None => ReadError::InvalidResponse,
+    }
+}
+
+impl ConnectionPolicy for DestinationPolicy {
+    fn check_url(&self, url: &Url) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() || url != &self.target {
+            return Err(HttpClientError::Denied.into());
+        }
+        Ok(())
+    }
+
+    fn check_address(&self, url: &Url, addr: SocketAddr) -> anyhow::Result<()> {
+        self.check_url(url)?;
+        let kind = address_kind(addr.ip());
+        let approved = match self.destination {
+            HttpDestination::Public => kind == AddressKind::Public,
+            HttpDestination::ConfirmedLocal(peer) => {
+                addr == peer
+                    && match kind {
+                        AddressKind::Private => true,
+                        AddressKind::Loopback => peer.port() >= 1024,
+                        _ => false,
+                    }
+            }
+        };
+        if url.port_or_known_default() != Some(addr.port()) || !approved {
+            return Err(HttpClientError::Denied.into());
+        }
+        Ok(())
+    }
+
+    fn cancel(&self) -> &HttpCancel {
+        &self.cancel
+    }
+
+    fn reserve_dns(&self) -> anyhow::Result<Box<dyn Any + Send + Sync>> {
+        // iris-base deduplicates lookups and charges its process-wide DNS worker cap.
+        self.check_url(&self.target)?;
+        Ok(Box::new(()))
+    }
+
+    fn bypass_proxy(&self, _url: &Url) -> bool {
+        matches!(self.destination, HttpDestination::ConfirmedLocal(_))
+    }
+}
+
+/// Host-side connection policy for one explicit read or directory request.
+/// This does not perform I/O, grant a reader, or allow a second request URL.
+pub fn http_scope(
+    mode: ProfileMode,
+    url: &str,
+    destination: HttpDestination,
+    cancel: HttpCancel,
+) -> Result<NetworkScope, ReadError> {
+    if mode != ProfileMode::Normal {
+        return Err(ReadError::Denied);
+    }
+    let target = validate_stream_url(url).map_err(|_| ReadError::Denied)?;
+    if !target.username().is_empty() || target.password().is_some() || target.fragment().is_some() {
+        return Err(ReadError::Denied);
+    }
+    let policy = DestinationPolicy {
+        target: target.clone(),
+        destination,
+        cancel,
+    };
+    let port = target.port_or_known_default().ok_or(ReadError::Denied)?;
+    if let HttpDestination::ConfirmedLocal(peer) = destination {
+        policy
+            .check_address(&target, peer)
+            .map_err(|_| ReadError::Denied)?;
+    }
+    let literal = match target.host() {
+        Some(Host::Ipv4(ip)) => Some(ip.into()),
+        Some(Host::Ipv6(ip)) => Some(ip.into()),
+        _ => None,
+    };
+    if let Some(ip) = literal {
+        policy
+            .check_address(&target, SocketAddr::new(ip, port))
+            .map_err(|_| ReadError::Denied)?;
+    }
+    NetworkScope::authorized(target, Arc::new(policy)).map_err(|_| ReadError::Denied)
+}
+
+impl Remote {
+    pub(super) fn new(selection: HttpSelection<'_>, cancel: HttpCancel) -> Result<Self, ReadError> {
+        let scope = http_scope(selection.mode, selection.url, selection.destination, cancel)?;
+        if !response::strong_tag(selection.etag)
+            || (selection.authorization.is_some() && scope.source().scheme() != "https")
+        {
+            return Err(ReadError::Denied);
+        }
+        let pairs = std::iter::once(("If-Match", selection.etag)).chain(
+            selection
+                .authorization
+                .map(|value| ("Authorization", value)),
+        );
+        validate_header_pairs(pairs.clone()).map_err(|_| ReadError::Denied)?;
+        let headers = pairs
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        Ok(Self { scope, headers })
+    }
+
+    pub(super) fn read(
+        &self,
+        bytes: Range<u64>,
+        size: u64,
+        cancel: &HttpCancel,
+        expires: Instant,
+        cacheable: &AtomicBool,
+    ) -> Result<Vec<u8>, ReadError> {
+        // ReadScope checked both bounds and the per-call budget before any I/O.
+        let len = bytes.end - bytes.start;
+        let requested = HttpRange {
+            offset: bytes.start,
+            len: Some(len),
+            partial: true,
+            total: Some(size),
+        };
+        let range = format!("bytes={}-{}", bytes.start, bytes.end - 1);
+        let deadline = expires.min(Instant::now() + Duration::from_secs(30));
+        let mut stream = open_stream_once(
+            Request {
+                method: "GET",
+                url: self.scope.source().clone(),
+                headers: &self.headers,
+                body: None,
+                range: Some(&range),
+            },
+            &self.scope,
+            cancel,
+            deadline,
+        )
+        .map_err(request_error)?;
+        if !response::may_store(&stream.headers) {
+            cacheable.store(false, Ordering::Release);
+        }
+        response::verify(
+            stream.status,
+            &stream.headers,
+            requested,
+            &self.headers["If-Match"],
+        )?;
+        let body = read_bounded(&mut stream, len as usize, false, cancel, deadline)
+            .map_err(request_error)?;
+        if body.len() as u64 != len {
+            return Err(ReadError::InvalidResponse);
+        }
+        Ok(body)
+    }
+}

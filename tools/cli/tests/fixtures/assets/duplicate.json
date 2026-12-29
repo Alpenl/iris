@@ -1,0 +1,8 @@
+{
+  "kind": "flow",
+  "direction": "row",
+  "children": [
+    { "kind": "button", "id": "play", "action": "toggle_playback", "label": { "value": "Play" } },
+    { "kind": "button", "id": "play", "action": "toggle_mute", "label": { "value": "Mute" } }
+  ]
+}

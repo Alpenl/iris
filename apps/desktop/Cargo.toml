@@ -13,6 +13,10 @@ devtools = ["dep:block2"]
 iris-app = { path = "../../crates/iris-app" }
 iris-base = { path = "../../crates/iris-base" }
 iris-media = { path = "../../crates/iris-media" }
+iris-data = { path = "../../crates/iris-data" }
+iris-plugin-host = { path = "../../crates/iris-plugin-host" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 tempfile = "3.27"
 async-channel = "2"
 gpui.workspace = true
@@ -32,7 +36,7 @@ block2 = { version = "0.6.2", optional = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_platform_windows = { workspace = true, features = ["d3d11"] }
 raw-window-handle = "0.6"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform_linux = { workspace = true, features = ["wayland", "x11"] }

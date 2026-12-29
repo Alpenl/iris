@@ -1,0 +1,223 @@
+use super::*;
+
+fn episodes() -> Vec<Row> {
+    (0..398)
+        .map(|slot| Row {
+            id: 10_000 + 3 * slot as u64,
+            slot,
+            photo: slot % 2 == 0,
+        })
+        .collect()
+}
+
+fn directory() -> Rows {
+    let mut list = Rows::default();
+    assert_eq!(list.replace(episodes(), Some(0), false, 0.), Some(0.));
+    list
+}
+
+#[test]
+fn compacting_at_131_keeps_the_same_item_and_inset_instead_of_jumping_to_262() {
+    let mut list = directory();
+    let y = 131. * 56. + 13.;
+    assert_eq!((y / 28_f32).floor() as usize, 262);
+    let top = list.toggle_density(y);
+    assert_eq!(top, 131. * 28. + 13.);
+    assert_eq!(list.toggle_density(top), y);
+    assert_eq!(list.toggle_density(55.), 27.);
+    assert_eq!(list.toggle_density(f32::NAN), 0.);
+}
+
+#[test]
+fn mixed_filter_restores_both_viewports_and_does_not_commit_a_browse() {
+    let mut list = directory();
+    list.select(131);
+    let y = 131. * 56. + 11.;
+    assert_eq!(list.filter_to(Filter::Photos, y), 66. * 56. + 11.);
+    assert_eq!(list.len(), 199);
+    assert_eq!(list.selected().unwrap().slot, 132);
+    let photos_y = 90. * 56. + 3.;
+    assert_eq!(list.filter_to(Filter::All, photos_y), y);
+    assert_eq!(list.selected().unwrap().slot, 131);
+    assert_eq!(list.filter_to(Filter::Photos, y), photos_y);
+    list.select(37);
+    assert_eq!(list.filter_to(Filter::All, photos_y), y);
+    assert_eq!(list.selected().unwrap().slot, 74);
+    assert_eq!(list.target(), Some(0));
+    assert!(!list.follow(Some(3)));
+    assert_eq!(list.selected().unwrap().slot, 74);
+    assert_eq!(list.target(), Some(3));
+}
+
+#[test]
+fn reorder_duplicates_and_remove_anchor_across_a_single_source_refresh() {
+    let mut list = directory();
+    // Two positions may reference the same media. Only row identity matters.
+    list.select(130);
+    let previous = list.selected().unwrap().id;
+    let mut next = episodes();
+    next.swap(130, 394);
+    next.insert(
+        0,
+        Row {
+            id: 9,
+            slot: 1010,
+            photo: true,
+        },
+    );
+    let offset = list.replace(next.clone(), None, true, 130. * 56. + 5.);
+    assert_eq!(offset, Some(395. * 56. + 5.));
+    assert_eq!(list.selected().unwrap().id, previous);
+    assert!(!list.moved);
+    next.remove(395);
+    assert_eq!(list.replace(next, None, true, offset.unwrap()), offset);
+    assert!(list.moved);
+    assert_eq!(list.selected().unwrap().slot, 395);
+    let mut invalid = episodes();
+    invalid[3].id = invalid[5].id;
+    assert_eq!(list.replace(invalid, None, true, 0.), None);
+    assert_eq!(list.selected().unwrap().slot, 395);
+    assert_eq!(list.replace(episodes(), Some(7), false, 0.), Some(7. * 56.));
+    assert_eq!(list.selected().unwrap().slot, 7);
+    assert!(!list.moved);
+}
+
+#[test]
+fn empty_filter_and_out_of_range_callbacks_do_not_open_another_item() {
+    let mut list = directory();
+    list.replace(vec![episodes()[2]], Some(2), false, 0.)
+        .unwrap();
+    assert_eq!(list.filter_to(Filter::Media, 0.), 0.);
+    assert_eq!(list.len(), 0);
+    assert_eq!(list.selected(), None);
+    assert_eq!(list.at(0), None);
+    assert!(!list.select(usize::MAX));
+    assert_eq!(list.navigate("end", 200.), None);
+    assert_eq!(list.filter_to(Filter::All, 0.), 0.);
+    assert_eq!(list.selected().unwrap().slot, 2);
+    assert!(!list.follow(Some(400)));
+    assert_eq!(list.target(), None);
+    assert_eq!(list.replace(Vec::new(), None, true, 100.), Some(0.));
+    assert_eq!(list.selected(), None);
+}
+
+#[test]
+fn keyboard_pages_beyond_the_virtual_window_and_does_not_wrap() {
+    let mut list = directory();
+    assert_eq!(list.navigate("up", 350.), Some(0));
+    assert_eq!(list.navigate("pagedown", 350.), Some(5));
+    assert_eq!(list.navigate("down", 350.), Some(6));
+    assert_eq!(list.navigate("pageup", 12.), Some(5));
+    assert_eq!(list.navigate("end", 350.), Some(397));
+    assert_eq!(list.navigate("pagedown", f32::INFINITY), Some(397));
+    assert_eq!(list.navigate("home", 350.), Some(0));
+    assert_eq!(list.navigate("tab", 350.), None);
+    assert_eq!(list.navigate("space", 350.), None);
+    assert!(list.follow(Some(7)));
+    assert_eq!(list.selected().unwrap().slot, 7);
+    assert_eq!(list.filter_to(Filter::Media, 0.), 0.);
+    assert_eq!(list.navigate("end", 400.), Some(198));
+    assert_eq!(list.selected().unwrap().slot, 397);
+}
+
+#[test]
+fn windowed_fullscreen_and_narrow_layouts_keep_manual_width_and_cancel_drag() {
+    let mut dock = Dock::default();
+    let wide = [1800., 980.];
+    let layout = dock.layout(wide, false, false);
+    assert_eq!(layout.mode, Mode::Docked);
+    assert_eq!(layout.width, 384.);
+    assert_eq!(layout.insets(false), [384., 0.]);
+    assert_eq!(layout.insets(true), [0., 384.]);
+    assert_eq!(dock.layout(wide, true, false).insets(false), [0.; 2]);
+    assert_eq!(
+        dock.layout([430., 280.], false, false).insets(true),
+        [0.; 2]
+    );
+    assert_eq!(dock.layout(wide, false, true).width, 360.);
+    assert_eq!(dock.layout([1200., 760.], false, true).width, 282.);
+    assert_eq!(dock.layout([780., 720.], false, false).mode, Mode::Side);
+    assert_eq!(dock.layout([840., 1200.], false, false).mode, Mode::Bottom);
+    assert_eq!(dock.layout([430., 280.], false, false).mode, Mode::Bottom);
+    dock.begin(384., layout);
+    assert!(dock.resizing());
+    assert!(dock.drag(490.));
+    assert_eq!(dock.layout(wide, false, false).width, 490.);
+    assert!(dock.cancel());
+    assert!(!dock.drag(310.));
+    assert_eq!(dock.layout(wide, false, false), layout);
+    dock.right = true;
+    dock.begin(1416., layout);
+    assert!(dock.drag(1300.));
+    dock.finish();
+    assert_eq!(dock.layout(wide, true, false).mode, Mode::Side);
+    assert_eq!(dock.layout([824., 600.], false, false).width, 271.92);
+    assert_eq!(dock.layout(wide, false, false).width, 500.);
+    assert!(!dock.cancel());
+    assert!(!dock.resizing());
+    dock.set_width(f32::NAN, layout);
+    assert_eq!(dock.layout(wide, false, false).width, 500.);
+    dock.set_width(999., layout);
+    assert_eq!(dock.layout(wide, false, false).width, 520.);
+    dock.auto();
+    assert_eq!(dock.layout(wide, false, false).width, 384.);
+}
+
+#[test]
+fn stale_controls_cannot_rebind_after_refilter_or_remount() {
+    let mut ticket = Mount::default();
+    let old = ticket.clone();
+    assert!(ticket.same(&old));
+    ticket = Mount::default();
+    assert!(!ticket.same(&old));
+}
+
+#[test]
+fn automatic_follow_can_cross_a_filtered_out_item_but_not_a_manual_selection() {
+    let mut rows = directory();
+    rows.filter_to(Filter::Photos, 0.);
+    assert!(!rows.follow(Some(1)));
+    assert_eq!(rows.selected().unwrap().slot, 0);
+    assert!(rows.follow(Some(2)));
+    assert_eq!(rows.selected().unwrap().slot, 2);
+    rows.select(11);
+    assert!(!rows.follow(Some(3)));
+    assert!(!rows.follow(Some(4)));
+    assert_eq!(rows.selected().unwrap().slot, 22);
+}
+
+#[test]
+fn no_op_at_a_temporary_viewport_cap_does_not_overwrite_the_saved_width() {
+    let mut dock = Dock::default();
+    let wide = [1800., 920.];
+    dock.set_width(500., dock.layout(wide, false, false));
+    let small = dock.layout([840., 660.], false, false);
+    dock.set_width(small.maximum + 16., small);
+    assert_eq!(dock.layout(wide, false, false).width, 500.);
+    dock.begin(small.width, small);
+    dock.drag(small.width + 64.);
+    dock.finish();
+    assert_eq!(dock.layout(wide, false, false).width, 500.);
+}
+
+#[test]
+fn scrollbar_grab_and_cancel_preserve_fractional_offsets_without_moving_selection() {
+    let viewport = 310.;
+    let content = 398. * 56.;
+    assert!(Thumb::new(viewport, viewport, 0.).is_none());
+    assert!(Thumb::new(12., content, 0.).is_none());
+    assert!(Thumb::new(viewport, f32::INFINITY, 0.).is_none());
+    let original = 83. * 56. + 0.75;
+    let thumb = Thumb::new(viewport, content, original).unwrap();
+    assert_eq!(thumb.size, 20.);
+    let origin = 128.;
+    let point = origin + thumb.start + 18.;
+    let drag = thumb.grab(origin, point);
+    assert!((drag.top(point) - original).abs() < 0.002);
+    assert_eq!(drag.top(origin), 0.);
+    assert_eq!(drag.top(origin + viewport), content - viewport);
+    assert_eq!(drag.original, original);
+    assert_eq!(drag.top(f32::NAN), original);
+    let grab_track = thumb.grab(origin, origin + viewport / 2.);
+    assert!((grab_track.top(origin + viewport / 2.) - (content - viewport) / 2.).abs() < 0.002);
+}

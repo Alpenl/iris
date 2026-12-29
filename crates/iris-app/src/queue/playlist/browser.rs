@@ -1,0 +1,131 @@
+use super::{MediaKey, Origin, Player, PlaylistError, PlaylistRequest, ProfileId, RowId};
+use crate::Phase;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Snapshot of the visible source, independent of the player's active queue.
+pub struct SourceBrowser {
+    scope: u64,
+    revision: u64,
+    profile: ProfileId,
+    rows: Vec<(RowId, MediaKey)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceRow {
+    scope: u64,
+    revision: u64,
+    index: usize,
+    id: RowId,
+    media: MediaKey,
+}
+
+impl SourceRow {
+    pub fn id(self) -> RowId {
+        self.id
+    }
+    pub fn media(self) -> MediaKey {
+        self.media
+    }
+}
+
+impl SourceBrowser {
+    pub fn new(
+        profile: ProfileId,
+        rows: impl IntoIterator<Item = MediaKey>,
+    ) -> Result<Self, PlaylistError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if profile.0 == 0 {
+            return Err(PlaylistError::Invalid);
+        }
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, media)| {
+                if media.profile != profile || media.content.0 == 0 {
+                    return Err(PlaylistError::Invalid);
+                }
+                Ok((RowId(index as u64 + 1), media))
+            })
+            .collect::<Result<_, _>>()?;
+        let scope = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| PlaylistError::Limit)?;
+        Ok(Self {
+            scope,
+            revision: 1,
+            profile,
+            rows,
+        })
+    }
+
+    pub fn profile(&self) -> ProfileId {
+        self.profile
+    }
+    pub fn scope(&self) -> u64 {
+        self.scope
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn row(&self, index: usize) -> Option<SourceRow> {
+        let &(id, media) = self.rows.get(index)?;
+        Some(SourceRow {
+            scope: self.scope,
+            revision: self.revision,
+            index,
+            id,
+            media,
+        })
+    }
+
+    /// A sort must describe a permutation of the full view. A new source,
+    /// filter or account gets a new browser and cannot reuse old callbacks.
+    pub fn reorder(&mut self, order: &[RowId]) -> Result<(), PlaylistError> {
+        if order.len() != self.len() {
+            return Err(PlaylistError::Invalid);
+        }
+        let mut lookup: HashMap<_, _> = self.rows.iter().copied().collect();
+        let mut next = Vec::with_capacity(order.len());
+        for &id in order {
+            let media = lookup.remove(&id).ok_or(PlaylistError::Stale)?;
+            next.push((id, media));
+        }
+        if self.rows != next {
+            self.revision = self.revision.checked_add(1).ok_or(PlaylistError::Limit)?;
+            self.rows = next;
+        }
+        Ok(())
+    }
+}
+
+impl Player {
+    pub fn play_source(
+        &mut self,
+        browser: &SourceBrowser,
+        selected: &SourceRow,
+    ) -> Result<PlaylistRequest, PlaylistError> {
+        if self.phase() == Phase::Closed || browser.row(selected.index).as_ref() != Some(selected) {
+            return Err(PlaylistError::Stale);
+        }
+        self.queue.install(
+            Origin::Source {
+                profile: browser.profile,
+                scope: browser.scope,
+                revision: browser.revision,
+            },
+            browser.rows.iter().copied(),
+            selected.id,
+            None,
+        )
+    }
+}

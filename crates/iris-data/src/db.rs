@@ -1,0 +1,324 @@
+//! One ordinary profile, one writer. A stale key cancels the entire batch,
+//! including any queue changes. Database snapshots exclude settings and works.
+
+use crate::Profile;
+use iris_base::fs_util::FileStamp;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use std::{collections::HashSet, fmt, io, path::Path};
+
+mod files;
+mod schema;
+#[cfg(test)]
+mod tests;
+
+const FILE: &str = "library.sqlite3";
+const RECORD_BYTES: usize = 16 * 1024 * 1024;
+const BATCH_BYTES: usize = 64 * 1024 * 1024;
+const BATCH_ROWS: usize = 65_536;
+const PAGE_ROWS: usize = 4096;
+
+/// Persisted discriminants. Only ordinary local records belong here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i64)]
+pub enum Collection {
+    Library = 1,
+    PhotoMarks = 2,
+    Notes = 3,
+    NoteDrafts = 4,
+    Progress = 5,
+    Queue = 6,
+    TimeMarkers = 7,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Record {
+    pub revision: u64,
+    pub value: Vec<u8>,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("revision", &self.revision)
+            .field("bytes", &self.value.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Change<'a> {
+    pub collection: Collection,
+    pub key: &'a str,
+    /// None requires absence. Some requires an exact previous key revision.
+    pub expected: Option<u64>,
+    pub value: &'a [u8],
+}
+
+/// No SQLite message, record contents or path crosses this boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DbError {
+    Conflict,
+    Invalid,
+    Stale,
+    ReadOnly,
+    Storage,
+    Corrupt,
+    Limit,
+    Busy,
+    Unsupported,
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "local database {self:?}")
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<io::Error> for DbError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::AlreadyExists => Self::Conflict,
+            io::ErrorKind::WouldBlock => Self::Busy,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Self::ReadOnly,
+            io::ErrorKind::InvalidInput => Self::Invalid,
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => Self::Corrupt,
+            _ => Self::Storage,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Corrupt,
+            Some(ErrorCode::ReadOnly) => Self::ReadOnly,
+            Some(ErrorCode::TooBig) => Self::Limit,
+            _ => Self::Storage,
+        }
+    }
+}
+
+pub struct Database<'p> {
+    // Drop the connection before releasing the writer lock.
+    conn: Connection,
+    lease: files::Lease<'p>,
+    stamp: Option<FileStamp>,
+}
+
+impl<'p> Database<'p> {
+    /// Existing data must pass a read-only inspection before any write.
+    pub fn open(profile: &'p Profile) -> Result<Self, DbError> {
+        files::open(profile, None)
+    }
+
+    /// Restore only into an absent database of the same profile. Never
+    /// overwrite an edited database, even when its contents are unreadable.
+    pub fn restore(profile: &'p Profile, source: &Path) -> Result<Self, DbError> {
+        files::open(profile, Some(source))
+    }
+
+    /// Publish a verified SQLite-only backup to a new absolute path outside
+    /// the active profile. Returns the revision captured in the snapshot.
+    pub fn backup(&self, destination: &Path) -> Result<u64, DbError> {
+        let _guard = self.profile().publish_guard()?;
+        self.check()?;
+        files::snapshot(&self.conn, destination, self.profile(), || self.check())
+    }
+
+    pub fn profile(&self) -> &'p Profile {
+        self.lease.profile
+    }
+
+    pub fn profile_id(&self) -> u64 {
+        self.profile().id()
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.profile().session_id()
+    }
+
+    fn check(&self) -> Result<(), DbError> {
+        self.lease.check(self.stamp.as_ref().ok_or(DbError::Stale)?)
+    }
+
+    pub fn revision(&self) -> Result<u64, DbError> {
+        self.check()?;
+        schema::revision(&self.conn, self.profile_id())
+    }
+
+    pub fn get(&self, collection: Collection, key: &str) -> Result<Option<Record>, DbError> {
+        check_key(key)?;
+        self.check()?;
+        let row: Option<(i64, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT revision, value FROM records WHERE collection=?1 AND key=?2",
+                params![collection as i64, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(revision, value)| {
+            Ok(Record {
+                revision: from_sql_int(revision)?,
+                value,
+            })
+        })
+        .transpose()
+    }
+
+    /// A literal case-sensitive prefix. A complete list exceeding the
+    /// batch budget fails explicitly so it cannot be mistaken for EOF.
+    pub fn list(
+        &self,
+        collection: Collection,
+        prefix: &str,
+    ) -> Result<Vec<(String, Record)>, DbError> {
+        self.scan(collection, prefix, None, None)
+    }
+
+    /// Continue after the last key until the page is empty. A byte-limited
+    /// page can be shorter than the requested number of rows.
+    pub fn list_page(
+        &self,
+        collection: Collection,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, Record)>, DbError> {
+        if !(1..=PAGE_ROWS).contains(&limit) {
+            return Err(DbError::Limit);
+        }
+        self.scan(collection, prefix, after, Some(limit))
+    }
+
+    fn scan(
+        &self,
+        collection: Collection,
+        prefix: &str,
+        after: Option<&str>,
+        page: Option<usize>,
+    ) -> Result<Vec<(String, Record)>, DbError> {
+        if !prefix.is_empty() {
+            check_key(prefix)?;
+        }
+        if let Some(cursor) = after {
+            check_key(cursor)?;
+            if !cursor.starts_with(prefix) {
+                return Err(DbError::Invalid);
+            }
+        }
+        self.check()?;
+        let limit = page.unwrap_or(BATCH_ROWS);
+        let mut query = self.conn.prepare(
+            "SELECT key, revision, value FROM records
+             WHERE collection=?1 AND key>=?2 AND key>?3 ORDER BY key LIMIT ?4",
+        )?;
+        let fetch = i64::try_from(limit + 1).map_err(|_| DbError::Limit)?;
+        let mut rows = query.query(params![
+            collection as i64,
+            prefix,
+            after.unwrap_or(""),
+            fetch
+        ])?;
+        let mut answer = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let value = row.get_ref(2)?.as_blob().map_err(|_| DbError::Corrupt)?;
+            bytes += key.len() + value.len();
+            if bytes > BATCH_BYTES || answer.len() == limit {
+                if page.is_some() {
+                    break;
+                }
+                return Err(DbError::Limit);
+            }
+            answer.push((
+                key,
+                Record {
+                    revision: from_sql_int(row.get(1)?)?,
+                    value: value.to_vec(),
+                },
+            ));
+        }
+        Ok(answer)
+    }
+
+    /// Each touched record gets the returned revision. A previous session
+    /// cannot update a reopened profile, even when key revisions still match.
+    pub fn commit(&mut self, session: u64, changes: &[Change<'_>]) -> Result<u64, DbError> {
+        if session != self.session_id() {
+            return Err(DbError::Stale);
+        }
+        validate(changes)?;
+        let _guard = self.profile().publish_guard()?;
+        self.check()?;
+        let lease = &self.lease;
+        let stamp = self.stamp.ok_or(DbError::Stale)?;
+        let result = schema::commit(&mut self.conn, lease.profile.id(), changes, || {
+            lease.check_identity(&stamp)
+        });
+        // A rollback can also touch the file after dirty pages spill. Report
+        // the actual transaction result even if the file disappears after it,
+        // and prevent further access through a detached handle.
+        self.stamp = lease
+            .current_stamp()
+            .ok()
+            .filter(|new| new.object_id() == stamp.object_id());
+        result
+    }
+}
+
+fn sql_int(value: u64) -> Result<i64, DbError> {
+    i64::try_from(value).map_err(|_| DbError::Limit)
+}
+
+fn from_sql_int(value: i64) -> Result<u64, DbError> {
+    u64::try_from(value).map_err(|_| DbError::Corrupt)
+}
+
+fn check_key(key: &str) -> Result<(), DbError> {
+    if key.is_empty() || key.contains('\0') {
+        return Err(DbError::Invalid);
+    }
+    if key.len() > 4096 {
+        return Err(DbError::Limit);
+    }
+    Ok(())
+}
+
+fn validate(changes: &[Change<'_>]) -> Result<(), DbError> {
+    if changes.is_empty() {
+        return Err(DbError::Invalid);
+    }
+    if changes.len() > BATCH_ROWS {
+        return Err(DbError::Limit);
+    }
+    let mut keys = HashSet::with_capacity(changes.len());
+    let mut bytes = 0;
+    for change in changes {
+        check_key(change.key)?;
+        if !keys.insert((change.collection, change.key)) {
+            return Err(DbError::Invalid);
+        }
+        if change.value.len() > RECORD_BYTES {
+            return Err(DbError::Limit);
+        }
+        bytes += change.key.len() + change.value.len();
+        if bytes > BATCH_BYTES {
+            return Err(DbError::Limit);
+        }
+        if change
+            .expected
+            .is_some_and(|revision| revision == 0 || revision > i64::MAX as u64)
+        {
+            return Err(DbError::Invalid);
+        }
+    }
+    Ok(())
+}

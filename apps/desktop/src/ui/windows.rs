@@ -1,17 +1,21 @@
 //! Window lifetime belongs to the process. The player, input state and video
 //! endpoint stay in their own Desktop, including during asynchronous shutdown.
-use super::Desktop;
-use crate::{platform, startup};
+use super::{
+    Desktop,
+    plugins::PluginCenter,
+    window_placement::{self, LayoutState},
+};
+use crate::{platform, profile::ProfileClient, progress::History, startup};
 use futures::future::join_all;
 use gpui::{
-    App, AppContext, Context, Entity, Global, QuitMode, WeakEntity, Window, WindowBounds, WindowId,
-    WindowOptions, point, px,
+    App, AppContext, Context, Entity, Global, QuitMode, WeakEntity, Window, WindowId, WindowOptions,
 };
 use iris_app::{LocalBatch, Phase};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 #[cfg(feature = "devtools")]
@@ -19,12 +23,16 @@ use std::path::PathBuf;
 
 #[cfg(feature = "devtools")]
 mod probe;
+mod session;
 
 #[derive(Default)]
 struct Windows {
     opening: usize,
     quitting: bool,
     cleanup_failed: bool,
+    profile: Option<ProfileClient>,
+    history: Option<Rc<RefCell<History>>>,
+    plugin_center: Option<Entity<PluginCenter>>,
     // Native destruction can remove the GPUI root before the close observer
     // runs. Hold each owner only through its own worker's last join.
     owners: HashMap<WindowId, Entity<Desktop>>,
@@ -39,8 +47,40 @@ pub fn launch(
 ) -> Result<(), &'static str> {
     let outcome = Rc::new(Cell::new(Err("could not create a window")));
     let launched = Rc::clone(&outcome);
-    let application = platform::application()?;
     let mode = scope.mode;
+    // Storage runs on the writer before the platform event loop starts.
+    let mut session = futures::executor::block_on(session::Session::activate(scope));
+    let profile = session.client();
+    let history = profile
+        .clone()
+        .filter(|_| session.resume_playback())
+        .map(|client| Rc::new(RefCell::new(History::new(client))));
+    let layout = session.take_layout();
+    let warning = match mode {
+        startup::Mode::Normal if profile.is_none() => {
+            Some("临时资料无法打开，本次不能保存播放进度和窗口布局")
+        }
+        startup::Mode::Normal if layout.is_none() => Some("偏好或窗口布局无法读取，本次保留原文件"),
+        _ => None,
+    };
+    let application = match platform::application() {
+        Ok(app) => app,
+        Err(error) => {
+            session.finish()?;
+            return Err(error);
+        }
+    };
+    // Native shutdown can time out its quit callback. The application loop
+    // also owns a final attempt, serialized with the background shutdown.
+    let owner = Arc::new(Mutex::new(Some(session)));
+    let finish = move || -> Result<(), &'static str> {
+        let mut owner = owner.lock().map_err(|_| "session cleanup failed")?;
+        if let Some(session) = owner.take() {
+            session.finish()?;
+        }
+        Ok(())
+    };
+    let fallback = finish.clone();
     // Associations can arrive before the first GPUI window exists. Coalesce
     // the wakeup without dropping paths or sharing a window's playback state.
     let waiting = Rc::new(RefCell::new(Vec::new()));
@@ -55,27 +95,42 @@ pub fn launch(
     application
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            cx.set_global(Windows::default());
+            cx.set_global(layout.unwrap_or_default());
+            let plugin_center =
+                (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
+            cx.set_global(Windows {
+                profile,
+                history,
+                plugin_center,
+                ..Windows::default()
+            });
             cx.on_window_closed(Windows::closed).detach();
             let cleanup = Rc::clone(&launched);
-            let mut scope = Some(scope);
             cx.on_app_quit(move |cx| {
                 // System shutdown can bypass ordinary window close requests.
                 // Cancel every live session before waiting for any one of them.
+                cx.global_mut::<LayoutState>().freeze();
                 let windows = cx.global_mut::<Windows>();
                 windows.quitting = true;
                 let failed = windows.cleanup_failed;
+                let history = windows.history.take();
+                windows.profile = None;
+                windows.plugin_center = None;
                 let owners = std::mem::take(&mut windows.owners);
                 let tasks: Vec<_> = owners
                     .into_values()
                     .filter_map(|owner| owner.update(cx, Desktop::shutdown))
                     .collect();
-                let scope = scope.take();
+                let executor = cx.background_executor().clone();
+                let finish = finish.clone();
                 let cleanup = Rc::clone(&cleanup);
                 let prior = cleanup.replace(Err("session cleanup failed"));
                 async move {
                     let released = join_all(tasks).await.into_iter().all(|r| r.is_ok());
-                    let cleaned = scope.is_none_or(|scope| scope.finish().is_ok());
+                    // Final checkpoints retain their authorization until the
+                    // last window's progress and playback tasks have finished.
+                    drop(history);
+                    let cleaned = executor.spawn(async move { finish() }).await.is_ok();
                     if !failed && released && cleaned {
                         cleanup.set(prior);
                         #[cfg(feature = "devtools")]
@@ -86,7 +141,7 @@ pub fn launch(
                 }
             })
             .detach();
-            let options = platform::options(cx);
+            let options = window_placement::initial(mode, cx);
             Windows::open(cx, options, mode, None, move |root, window, cx| {
                 launched.set(Ok(()));
                 if !batch.items().is_empty() {
@@ -108,6 +163,12 @@ pub fn launch(
                         }
                     }
                 }
+                if let Some(warning) = warning {
+                    root.update(cx, |view, cx| {
+                        view.message.get_or_insert(warning);
+                        cx.notify();
+                    });
+                }
                 if mode.accepts_associations() {
                     cx.spawn(async move |cx| {
                         while incoming.recv().await.is_ok() {
@@ -119,7 +180,8 @@ pub fn launch(
                 }
             });
         });
-    outcome.get()
+    let closed = fallback();
+    outcome.get().and(closed)
 }
 
 impl Windows {
@@ -159,7 +221,20 @@ impl Windows {
         }
         windows.opening += 1;
         let task = cx.open_window(options, move |window, cx| {
-            let root = cx.new(|cx| Desktop::new(mode, window, cx));
+            let windows = cx.global::<Self>();
+            let (profile, history, shared_center) =
+                if mode == startup::Mode::Normal && !windows.quitting {
+                    (
+                        windows.profile.clone(),
+                        windows.history.clone(),
+                        windows.plugin_center.clone(),
+                    )
+                } else {
+                    (None, None, None)
+                };
+            let plugin_center =
+                shared_center.unwrap_or_else(|| cx.new(|_| PluginCenter::new(mode)));
+            let root = cx.new(|cx| Desktop::new(mode, profile, history, plugin_center, window, cx));
             let windows = cx.global_mut::<Self>();
             windows
                 .owners
@@ -235,6 +310,8 @@ impl Windows {
 impl Desktop {
     fn shutdown(&mut self, cx: &mut Context<Self>) -> Option<super::Shutdown> {
         self.stop(cx);
+        self.history = None;
+        self.profile = None;
         self.retiring.clone()
     }
 
@@ -244,22 +321,7 @@ impl Desktop {
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
-        let mut options = platform::options(cx);
-        if let Some(display) = window.display(cx) {
-            options.display_id = Some(display.id());
-            let screen = display.visible_bounds();
-            let mut bounds = window.window_bounds().get_bounds();
-            bounds.origin += point(px(28.), px(28.));
-            if bounds.right() > screen.right() || bounds.bottom() > screen.bottom() {
-                bounds.origin = screen.origin;
-            }
-            bounds = bounds.intersect(&screen);
-            if options.window_min_size.is_some_and(|min| {
-                bounds.size.width >= min.width && bounds.size.height >= min.height
-            }) {
-                options.window_bounds = Some(WindowBounds::Windowed(bounds));
-            }
-        }
+        let options = window_placement::peer(window, cx);
         let origin = cx.weak_entity();
         Windows::open(cx, options, self.mode, Some(origin), |_, _, _| {});
     }
@@ -270,6 +332,8 @@ impl Desktop {
             return;
         }
         windows.quitting = true;
+        self.capture_placement(window, cx);
+        cx.global_mut::<LayoutState>().freeze();
         self.request_close(window, cx);
         for handle in cx.windows() {
             if handle != window.window_handle()

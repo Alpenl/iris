@@ -1,0 +1,13 @@
+{
+  "id": "demo.review",
+  "name": "Review",
+  "version": "0.0.1",
+  "api_version": "0.0.9",
+  "protocol": 2,
+  "abi": 2,
+  "entry": null,
+  "preset": {
+    "name": "Review",
+    "playback": { "seek_step": 5 }
+  }
+}

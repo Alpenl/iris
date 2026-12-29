@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "lib": ["es2023"],
+    "strict": true,
+    "jsx": "react",
+    "jsxFactory": "createElement"
+  },
+  "nodeModulesDir": "none",
+  "lock": { "path": "./deno.lock", "frozen": true }
+}

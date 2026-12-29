@@ -1,0 +1,219 @@
+//! Validated user markers and exports for a verified media revision.
+use super::{Action, ColorLabel, MediaKey};
+use iris_core::history::{TimeLink, valid_digest};
+use std::{fmt::Write, time::Duration};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeMarker {
+    pub id: String,
+    pub position_ms: u64,
+    pub label: String,
+    pub color: Option<ColorLabel>,
+}
+
+/// IDs survive edits and disambiguate annotations at identical timestamps.
+pub struct Markers {
+    key: MediaKey,
+    digest: String,
+    duration: Duration,
+    sorted: Vec<TimeMarker>,
+}
+
+impl Markers {
+    pub const LIMIT: usize = 1000;
+
+    pub fn new(key: MediaKey, verified_digest: &str, duration: Duration) -> Option<Self> {
+        (valid_digest(verified_digest) && !duration.is_zero()).then(|| Self {
+            key,
+            digest: verified_digest.into(),
+            duration,
+            sorted: vec![],
+        })
+    }
+
+    pub fn items(&self) -> &[TimeMarker] {
+        &self.sorted
+    }
+
+    pub fn matches(&self, current: MediaKey, verified_digest: &str, duration: Duration) -> bool {
+        self.key == current && self.digest == verified_digest && self.duration == duration
+    }
+
+    pub fn insert(&mut self, marker: TimeMarker) -> bool {
+        if self.sorted.len() >= Self::LIMIT
+            || marker.id.is_empty()
+            || marker.id.len() > 256
+            || !marker
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || marker.label.len() > 256
+            || marker
+                .label
+                .chars()
+                .any(|ch| hidden(ch) && !matches!(ch, '\t' | '\n'))
+            || self.sorted.iter().any(|m| m.id == marker.id)
+            || Duration::from_millis(marker.position_ms) > self.duration
+        {
+            return false;
+        }
+        let index = self
+            .sorted
+            .partition_point(|m| (m.position_ms, &m.id) < (marker.position_ms, &marker.id));
+        self.sorted.insert(index, marker);
+        true
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(index) = self.sorted.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        self.sorted.remove(index);
+        true
+    }
+
+    pub fn neighbor(&self, selected: &str, forward: bool) -> Option<&TimeMarker> {
+        let index = self.sorted.iter().position(|m| m.id == selected)?;
+        self.sorted.get(if forward {
+            index + 1
+        } else {
+            index.checked_sub(1)?
+        })
+    }
+
+    pub fn seek(&self, current: MediaKey, id: &str) -> Option<Action> {
+        let marker = self.sorted.iter().find(|m| m.id == id)?;
+        (current == self.key).then(|| Action::Seek(Duration::from_millis(marker.position_ms)))
+    }
+
+    fn chapters<'a>(&self, input: &[(u64, &'a str)]) -> Vec<(u64, &'a str)> {
+        let mut chapters = input
+            .iter()
+            .copied()
+            .filter(|(ms, _)| Duration::from_millis(*ms) <= self.duration)
+            .collect::<Vec<_>>();
+        chapters.sort_by_key(|c| c.0);
+        chapters
+    }
+
+    pub fn markdown(&self, title: &str, chapters: &[(u64, &str)]) -> String {
+        let mut out = format!("# {}\n", markdown_text(title, "Media Markers"));
+        if !self.sorted.is_empty() {
+            out.push_str("\n## Markers\n");
+            for m in &self.sorted {
+                let color = m
+                    .color
+                    .as_ref()
+                    .map(|c| format!("[{}] ", c.as_str()))
+                    .unwrap_or_default();
+                let label = markdown_text(&m.label, "Marker");
+                let _ = writeln!(
+                    out,
+                    "- {} {color}{label}",
+                    self.markdown_link(m.position_ms)
+                );
+            }
+        }
+        let chapters = self.chapters(chapters);
+        if !chapters.is_empty() {
+            out.push_str("\n## Chapters\n");
+            for (index, (ms, name)) in chapters.into_iter().enumerate() {
+                let name = markdown_text(name, &format!("Chapter {}", index + 1));
+                let _ = writeln!(out, "- {} {name}", self.markdown_link(ms));
+            }
+        }
+        out
+    }
+
+    fn markdown_link(&self, position_ms: u64) -> String {
+        let link = TimeLink {
+            position_ms,
+            media: Some(self.digest.clone()),
+        };
+        format!("[{}]({link})", stamp(position_ms))
+    }
+
+    pub fn ffmetadata(&self, chapters: &[(u64, &str)]) -> String {
+        let mut points: Vec<_> = self
+            .sorted
+            .iter()
+            .map(|m| {
+                let title = if m.label.trim().is_empty() {
+                    stamp(m.position_ms)
+                } else {
+                    m.label.clone()
+                };
+                (m.position_ms, title)
+            })
+            .collect();
+        for (index, (ms, title)) in self.chapters(chapters).into_iter().enumerate() {
+            points.push((
+                ms,
+                if title.trim().is_empty() {
+                    format!("Chapter {}", index + 1)
+                } else {
+                    title.into()
+                },
+            ));
+        }
+        points.sort_by_key(|point| point.0);
+        let mut out = format!(";FFMETADATA1\nmedia={}\n", self.digest);
+        for (i, (start, title)) in points.iter().enumerate() {
+            let end = points.get(i + 1).map_or(*start, |next| next.0);
+            let _ = writeln!(
+                out,
+                "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}"
+            );
+            out.push_str("title=");
+            for ch in title.replace("\r\n", "\n").replace('\r', "\n").chars() {
+                if ch != '\n' && hidden(ch) {
+                    continue;
+                }
+                if matches!(ch, '=' | ';' | '#' | '\\' | '\n') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn stamp(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    let short = format!("{:02}:{:02}.{:03}", minutes % 60, seconds % 60, ms % 1000);
+    if hours > 0 {
+        format!("{hours:02}:{short}")
+    } else {
+        short
+    }
+}
+
+fn hidden(ch: char) -> bool {
+    iris_base::text::is_control_or_bidi(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+fn markdown_text(text: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in text.trim().chars() {
+        if hidden(ch) {
+            out.push(' ');
+        } else {
+            if ch.is_ascii_punctuation() && !matches!(ch, '.' | ',' | '-' | ':') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    if out.trim().is_empty() {
+        fallback.into()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests;

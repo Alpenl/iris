@@ -216,6 +216,43 @@ fn refused_inputs_cannot_preempt_a_later_image_or_disclose_paths() {
 }
 
 #[test]
+fn subtitle_probe_distinguishes_a_valid_pair_from_ambiguous_or_invalid_companions() {
+    let base = tempfile::tempdir().unwrap();
+    let movie = base.path().join("private-title.mp4");
+    let track = movie.with_extension("srt");
+    let other = movie.with_extension("vtt");
+    fs::write(&movie, b"synthetic").unwrap();
+    fs::write(&track, b"1\n00:00:00,000 --> 00:00:02,000\nprivate cue\n").unwrap();
+    fs::write(
+        &other,
+        b"WEBVTT\n\n00:00.000 --> 00:02.000\nanother private cue\n",
+    )
+    .unwrap();
+    let report = |paths: &[&std::path::Path]| {
+        let result = startup(base.path()).args(paths).output().unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let ready = "iris-next-dev: startup ok, local input prepared, closed\n";
+    assert_eq!(
+        report(&[&track, &movie]),
+        format!("#1 subtitle for #2\n#2 play\n{ready}")
+    );
+    assert_eq!(
+        report(&[&movie, &track, &other]),
+        format!("#1 play\n#2 subtitle (not attached)\n#3 subtitle (not attached)\n{ready}")
+    );
+    fs::write(&track, b"#EXTM3U\nhttps://host.invalid/private\n").unwrap();
+    assert_eq!(
+        report(&[&track, &movie]),
+        format!("#1 subtitle (not attached)\n#2 play\n{ready}")
+    );
+    assert_eq!(fs::read(&movie).unwrap(), b"synthetic");
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 3);
+}
+
+#[test]
 fn a_package_alone_is_never_prepared_as_media() {
     let base = tempfile::tempdir().unwrap();
     let path = base.path().join("private.irisplugin");

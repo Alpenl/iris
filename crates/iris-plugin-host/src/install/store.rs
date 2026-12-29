@@ -1,0 +1,419 @@
+//! A selection points at an immutable directory named only by the archive SHA-256.
+//! Interrupted copies are never selected. Old packages and user work remain intact.
+
+use super::{
+    InstallError, InstallReview, InstalledPackage, Package, ReleaseVerifier, SelectedRelease,
+    VerifiedSource,
+};
+use iris_api::{PACKAGE_LIMIT, is_valid_id, v2::MESSAGE_LIMIT};
+use iris_base::{
+    bounded_json,
+    fs_util::{self, FileStamp},
+    text::hex_encode,
+};
+use iris_core::ProfileMode;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::Arc,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    id: String,
+    source: VerifiedSource,
+    current: String,
+    previous: Option<String>,
+    versions: BTreeMap<String, [u8; 32]>,
+    pinned: bool,
+}
+
+impl Selection {
+    fn check_update(&self, package: &Package) -> Result<(), InstallError> {
+        if self.pinned {
+            return Err(InstallError::Pinned);
+        }
+        if self.id != package.manifest.id || self.source != package.source {
+            return Err(InstallError::SourceChanged);
+        }
+        let version = &package.manifest.version;
+        if &self.current == version
+            || self
+                .versions
+                .get(version)
+                .is_some_and(|sha| sha != &package.sha256)
+        {
+            return Err(InstallError::Conflict);
+        }
+        Ok(())
+    }
+
+    fn select(existing: Option<Self>, package: &Package) -> Result<Self, InstallError> {
+        let mut state = if let Some(mut state) = existing {
+            state.check_update(package)?;
+            state.previous = Some(std::mem::replace(
+                &mut state.current,
+                package.manifest.version.clone(),
+            ));
+            state
+        } else {
+            Self {
+                id: package.manifest.id.clone(),
+                source: package.source.clone(),
+                current: package.manifest.version.clone(),
+                previous: None,
+                pinned: false,
+                versions: BTreeMap::new(),
+            }
+        };
+        state.versions.insert(state.current.clone(), package.sha256);
+        Ok(state)
+    }
+}
+
+/// Use a dedicated, already-created private directory supplied by the normal
+/// profile. Drop the store on profile change. Reviews cannot move between stores.
+pub struct InstallStore {
+    root: PathBuf,
+    owner: Arc<()>,
+}
+
+impl InstallStore {
+    pub fn open(root: &Path, mode: ProfileMode) -> Result<Self, InstallError> {
+        if mode != ProfileMode::Normal {
+            return Err(InstallError::ReadOnly);
+        }
+        if root.file_name().is_none() {
+            return Err(InstallError::UnsafePath);
+        }
+        check_directory(root)?;
+        Ok(Self {
+            root: root.to_owned(),
+            owner: Arc::new(()),
+        })
+    }
+
+    fn selection_path(&self, id: &str) -> Result<PathBuf, InstallError> {
+        if !is_valid_id(id) {
+            return Err(InstallError::UnsafePath);
+        }
+        check_directory(&self.root)?;
+        Ok(self.root.join(format!("{}.json", id.to_ascii_lowercase())))
+    }
+
+    fn read_selection(&self, id: &str) -> Result<Option<(Selection, FileStamp)>, InstallError> {
+        let path = self.selection_path(id)?;
+        let Some((bytes, stamp)) = fs_util::read_stamped_file_bounded(&path, MESSAGE_LIMIT)? else {
+            return Ok(None);
+        };
+        let state: Selection = bounded_json::decode_exact(&bytes, MESSAGE_LIMIT)
+            .map_err(|_| InstallError::CorruptRecord)?;
+        if state.id != id
+            || !state.source.valid()
+            || !state.versions.contains_key(&state.current)
+            || state
+                .previous
+                .as_ref()
+                .is_some_and(|v| v == &state.current || !state.versions.contains_key(v))
+            || state
+                .versions
+                .keys()
+                .any(|v| v.trim().is_empty() || iris_api::validate_single_line(v, 64).is_err())
+        {
+            return Err(InstallError::CorruptRecord);
+        }
+        Ok(Some((state, stamp)))
+    }
+
+    fn object(&self, sha256: &[u8; 32]) -> PathBuf {
+        self.root
+            .join(hex_encode(sha256))
+            .join("package.irisplugin")
+    }
+
+    fn load(
+        &self,
+        state: &Selection,
+        version: &str,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<(Package, PathBuf, FileStamp), InstallError> {
+        let sha256 = state
+            .versions
+            .get(version)
+            .ok_or(InstallError::CorruptRecord)?;
+        let path = self.object(sha256);
+        let (package, stamp) = read_package(&path, trust)?;
+        if package.manifest.id != state.id
+            || package.manifest.version != version
+            || &package.sha256 != sha256
+            || package.source != state.source
+        {
+            return Err(InstallError::CorruptRecord);
+        }
+        Ok((package, path, stamp))
+    }
+
+    /// Read only the selection. A user can still remove a pin after revocation,
+    /// without verifying, opening or enabling the disallowed package.
+    pub fn selected(&self, id: &str) -> Result<Option<SelectedRelease>, InstallError> {
+        let Some((state, record_stamp)) = self.read_selection(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(SelectedRelease {
+            sha256: state.versions[&state.current],
+            id: state.id,
+            version: state.current,
+            source: state.source,
+            pinned: state.pinned,
+            owner: self.owner.clone(),
+            record_stamp,
+        }))
+    }
+
+    /// Reload from disk and verify revocations before handing any bytes to the index.
+    pub fn current(
+        &self,
+        id: &str,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<Option<InstalledPackage>, InstallError> {
+        let Some((state, stamp)) = self.read_selection(id)? else {
+            return Ok(None);
+        };
+        let (package, _, _) = self.load(&state, &state.current, trust)?;
+        FileStamp::verify(&self.selection_path(id)?, Some(&stamp))?;
+        Ok(Some(InstalledPackage {
+            package,
+            owner: self.owner.clone(),
+            record_stamp: stamp,
+            pinned: state.pinned,
+        }))
+    }
+
+    /// Static review for an initial install or update. The user must independently
+    /// approve the version, source, permissions and dependencies in this review.
+    pub fn review(
+        &self,
+        path: &Path,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<InstallReview, InstallError> {
+        let (package, input_stamp) = read_package(path, trust)?;
+        let state = self.read_selection(&package.manifest.id)?;
+        if let Some((prior, _)) = &state {
+            prior.check_update(&package)?;
+        }
+        Ok(InstallReview {
+            package,
+            input_stamp,
+            input: path.to_owned(),
+            owner: self.owner.clone(),
+            record_stamp: state.as_ref().map(|(_, stamp)| *stamp),
+            prior_version: state.map(|(state, _)| state.current),
+        })
+    }
+
+    /// Recovery does not require the broken or revoked current package to run.
+    /// The prior package must still pass the same review as a new installation.
+    pub fn review_rollback(
+        &self,
+        id: &str,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<InstallReview, InstallError> {
+        let (state, stamp) = self.read_selection(id)?.ok_or(InstallError::NoRollback)?;
+        if state.pinned {
+            return Err(InstallError::Pinned);
+        }
+        let version = state.previous.as_deref().ok_or(InstallError::NoRollback)?;
+        let (package, input, input_stamp) = self.load(&state, version, trust)?;
+        Ok(InstallReview {
+            package,
+            input,
+            input_stamp,
+            owner: self.owner.clone(),
+            record_stamp: Some(stamp),
+            prior_version: Some(state.current),
+        })
+    }
+
+    /// Consume the user's approved review exactly once. A new installation, an
+    /// update and an explicit rollback all use the same commit path.
+    pub fn install(
+        &self,
+        review: InstallReview,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<InstalledPackage, InstallError> {
+        if !Arc::ptr_eq(&self.owner, &review.owner) {
+            return Err(InstallError::Stale);
+        }
+        let package = &review.package;
+        package.recheck(trust)?;
+        check_stamp(&review.input, &review.input_stamp)?;
+        let id = &package.manifest.id;
+        let path = self.selection_path(id)?;
+        let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
+        let existing = self.read_selection(id)?;
+        if existing.as_ref().map(|(_, stamp)| *stamp) != review.record_stamp {
+            return Err(InstallError::Stale);
+        }
+        let next = Selection::select(existing.map(|(state, _)| state), package)?;
+        let object = self.object(&package.sha256);
+        let stamp = self.retain_archive(&object, &package.bytes)?;
+        let record_stamp = publish(&path, &next, review.record_stamp.as_ref(), || {
+            package.recheck(trust)?;
+            check_stamp(&review.input, &review.input_stamp)?;
+            check_stamp(&object, &stamp)
+        })?;
+        Ok(InstalledPackage {
+            package: review.package,
+            owner: self.owner.clone(),
+            record_stamp,
+            pinned: next.pinned,
+        })
+    }
+
+    /// Pin changes are scoped to the exact installed version displayed to the user.
+    pub fn set_pinned(&self, package: &InstalledPackage, pinned: bool) -> Result<(), InstallError> {
+        self.change_pin(
+            &package.manifest().id,
+            &package.owner,
+            package.record_stamp,
+            pinned,
+        )
+    }
+
+    pub fn set_selection_pinned(
+        &self,
+        selection: &SelectedRelease,
+        pinned: bool,
+    ) -> Result<(), InstallError> {
+        self.change_pin(
+            &selection.id,
+            &selection.owner,
+            selection.record_stamp,
+            pinned,
+        )
+    }
+
+    fn change_pin(
+        &self,
+        id: &str,
+        owner: &Arc<()>,
+        revision: FileStamp,
+        pinned: bool,
+    ) -> Result<(), InstallError> {
+        if !Arc::ptr_eq(&self.owner, owner) {
+            return Err(InstallError::Stale);
+        }
+        let path = self.selection_path(id)?;
+        let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
+        let (mut state, stamp) = self.read_selection(id)?.ok_or(InstallError::Stale)?;
+        if stamp != revision {
+            return Err(InstallError::Stale);
+        }
+        if state.pinned != pinned {
+            state.pinned = pinned;
+            publish(&path, &state, Some(&stamp), || Ok(()))?;
+        }
+        Ok(())
+    }
+
+    fn retain_archive(&self, object: &Path, bytes: &[u8]) -> Result<FileStamp, InstallError> {
+        let directory = object.parent().ok_or(InstallError::UnsafePath)?;
+        check_directory(&self.root)?;
+        match fs::create_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        check_directory(directory)?;
+        // A crash between mkdir and the first copy leaves an empty directory.
+        if fs::read_dir(directory)?.next().is_none() {
+            fs_util::atomic_write_private_checked(object, bytes, || {
+                check_directory(directory).map_err(io::Error::other)?;
+                FileStamp::verify(object, None)
+            })?;
+        }
+        // Reuse a complete directory (especially during rollback), never repair
+        // an existing, unexpected file by overwriting it.
+        check_directory(directory)?;
+        let (file, stamp) = fs_util::open_stamped_file(object)?.ok_or(InstallError::Conflict)?;
+        if stamp.len() != bytes.len() as u64 || !fs_util::file_matches_bytes(file, bytes)? {
+            return Err(InstallError::Conflict);
+        }
+        Ok(stamp)
+    }
+}
+
+fn publish(
+    path: &Path,
+    state: &Selection,
+    original: Option<&FileStamp>,
+    confirm: impl Fn() -> Result<(), InstallError>,
+) -> Result<FileStamp, InstallError> {
+    let bytes = bounded_json::encode(state, MESSAGE_LIMIT).map_err(|_| InstallError::Limit)?;
+    let parent = path.parent().ok_or(InstallError::UnsafePath)?;
+    check_directory(parent)?;
+    let mut rejection = None;
+    let handle = fs_util::atomic_write_private_checked(path, bytes, || {
+        confirm()
+            .and_then(|()| check_directory(parent))
+            .map_err(|error| {
+                rejection = Some(error);
+                io::Error::other("installation changed before publication")
+            })?;
+        FileStamp::verify(path, original)
+    })
+    .map_err(|error| rejection.unwrap_or_else(|| error.into()))?;
+    Ok(FileStamp::published(path, handle)?)
+}
+
+fn check_directory(directory: &Path) -> Result<(), InstallError> {
+    if !directory.is_absolute() {
+        return Err(InstallError::UnsafePath);
+    }
+    let mut prefix = PathBuf::new();
+    for part in directory.components() {
+        match part {
+            Component::ParentDir | Component::CurDir => return Err(InstallError::UnsafePath),
+            Component::Prefix(volume)
+                if !matches!(volume.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+            {
+                return Err(InstallError::UnsafePath);
+            }
+            Component::Prefix(_) | Component::RootDir => prefix.push(part),
+            Component::Normal(_) => {
+                prefix.push(part);
+                let metadata = fs::symlink_metadata(&prefix)?;
+                if !metadata.is_dir() || fs_util::is_symlink_or_reparse(&metadata) {
+                    return Err(InstallError::UnsafePath);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_stamp(path: &Path, stamp: &FileStamp) -> Result<(), InstallError> {
+    check_directory(path.parent().ok_or(InstallError::UnsafePath)?)?;
+    FileStamp::verify(path, Some(stamp)).map_err(|_| InstallError::Stale)
+}
+
+pub(crate) fn read_local(path: &Path, limit: usize) -> Result<(Vec<u8>, FileStamp), InstallError> {
+    check_directory(path.parent().ok_or(InstallError::UnsafePath)?)?;
+    let (bytes, stamp) = fs_util::read_stamped_file_bounded(path, limit)?
+        .ok_or(InstallError::Io(io::ErrorKind::NotFound))?;
+    check_stamp(path, &stamp)?;
+    Ok((bytes, stamp))
+}
+
+fn read_package(
+    path: &Path,
+    trust: &impl ReleaseVerifier,
+) -> Result<(Package, FileStamp), InstallError> {
+    let (bytes, stamp) = read_local(path, PACKAGE_LIMIT)?;
+    let package = Package::check(bytes, trust)?;
+    check_stamp(path, &stamp)?;
+    Ok((package, stamp))
+}

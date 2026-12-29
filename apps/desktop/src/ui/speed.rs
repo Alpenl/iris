@@ -5,7 +5,10 @@ use gpui::{
     Context, FocusHandle, KeyDownEvent, KeyUpEvent, Role, Subscription, Task, Window, div,
     prelude::*, px, rgb, rgba,
 };
-use iris_app::{Action, Phase};
+use iris_app::{
+    Action, Phase,
+    shortcuts::{Chord, Command, Focus, Route},
+};
 use iris_media::Error;
 use std::time::{Duration, Instant};
 
@@ -34,6 +37,10 @@ pub(super) struct Menu {
 }
 
 impl Speed {
+    pub(super) fn step_points(&self) -> i16 {
+        STEPS[self.step]
+    }
+
     pub(super) fn is_holding(&self) -> bool {
         matches!(self.hold, Hold::Pending(_) | Hold::Active(_))
     }
@@ -171,7 +178,12 @@ impl Desktop {
                     && !self.volume_focus.is_focused(window)
                     && !self.timeline.focus.is_focused(window)
             }
-            Key::Direct => self.speed.direct,
+            Key::Direct => {
+                self.speed.direct
+                    || self
+                        .keymap
+                        .customized(Command::HoldSpeedBoost, self.shortcut_content())
+            }
         };
         let eligible = enabled && self.boost_allowed(window);
         let effect = self.speed.hold.press(key, event.is_held, eligible, now);
@@ -239,6 +251,30 @@ impl Desktop {
         }
     }
 
+    pub(super) fn show_speed(
+        &mut self,
+        id: Option<iris_app::LoadId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing
+            || self.modal_open()
+            || self.player.state().still_image
+            || !id.is_some_and(|id| self.player.is_current(id))
+        {
+            return;
+        }
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
+        let menu = Menu {
+            prior: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+            rows: std::array::from_fn(|_| cx.focus_handle()),
+        };
+        window.focus(&menu.rows[0], cx);
+        self.speed.menu = Some(menu);
+        cx.notify();
+    }
+
     pub(super) fn speed_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let rate = self.player.state().speed_percent;
         let speed = format!("{:.2}×", f64::from(rate) / 100.);
@@ -248,24 +284,7 @@ impl Desktop {
             "播放速度设置",
             &self.speed_focus,
             cx,
-            move |view, window, cx| {
-                if view.choosing
-                    || view.modal_open()
-                    || view.player.state().still_image
-                    || !id.is_some_and(|id| view.player.is_current(id))
-                {
-                    return;
-                }
-                view.cancel_speed(cx);
-                view.cancel_preview(cx);
-                let menu = Menu {
-                    prior: window.focused(cx).unwrap_or_else(|| view.focus.clone()),
-                    rows: std::array::from_fn(|_| cx.focus_handle()),
-                };
-                window.focus(&menu.rows[0], cx);
-                view.speed.menu = Some(menu);
-                cx.notify();
-            },
+            move |view, window, cx| view.show_speed(id, window, cx),
         );
         div()
             .id("playback-rate")
@@ -326,16 +345,24 @@ impl Desktop {
         let step = f64::from(STEPS[self.speed.step]) / 100.;
         let boost = f64::from(RATES[self.speed.rate]) / 100.;
         let pitch = self.player.state().pitch_correction;
+        let scope = self.shortcut_content();
+        let bound = self.keymap.customized(Command::HoldSpeedBoost, scope)
+            || Chord::parse("d")
+                .is_ok_and(|d| self.keymap.resolve(scope, Focus::Content, &d) != Route::Unbound);
+        let direct = if bound {
+            let keys = self.keymap.keys(Command::HoldSpeedBoost, scope);
+            let key = keys.first().map_or("未设置", String::as_str);
+            format!("临时倍速键，{key} · 编辑")
+        } else {
+            format!("按住 D 立即加速，{}", switch(self.speed.direct))
+        };
         let rows = [
             ("speed-step", format!("倍速步长，{step:.2}×")),
             (
                 "speed-hold-right",
                 format!("长按 → 加速，{}", switch(self.speed.right)),
             ),
-            (
-                "speed-hold-direct",
-                format!("按住 D 立即加速，{}", switch(self.speed.direct)),
-            ),
+            ("speed-hold-direct", direct),
             ("speed-rate", format!("临时倍速，{boost}×")),
             ("speed-pitch", format!("变速时保持音调，{}", switch(pitch))),
             ("speed-done", "完成".to_owned()),
@@ -357,6 +384,10 @@ impl Desktop {
                     match id {
                         "speed-step" => view.speed.step = (view.speed.step + 1) % STEPS.len(),
                         "speed-hold-right" => view.speed.right = !view.speed.right,
+                        "speed-hold-direct" if bound => {
+                            view.dismiss_speed_menu(window, cx);
+                            view.edit_speed_binding(window, cx);
+                        }
                         "speed-hold-direct" => view.speed.direct = !view.speed.direct,
                         "speed-rate" => view.speed.rate = (view.speed.rate + 1) % RATES.len(),
                         "speed-pitch" => view.perform(

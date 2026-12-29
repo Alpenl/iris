@@ -1,0 +1,304 @@
+//! Link declarations to local files using the published iris-api validators.
+//! No extraction, discovery of sibling packages or guest initialization.
+use super::{
+    Diagnostic, MANIFEST, Mode, PLUGIN_API_VERSION,
+    input::{self, InputError},
+    json, samples,
+};
+use iris_api::{
+    ComponentContract, ENTRY_LIMIT, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog,
+    MAX_FONT_BYTES, MAX_SVG_BYTES, PROTOCOL_VERSION, VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchRole,
+    WorkbenchValidationContext, WorkbenchViewDoc, is_reserved_official_id, is_valid_id,
+    v2::{ABI_VERSION, Manifest},
+    validate_package_path, validate_safe_svg, validate_sfnt_font,
+};
+use serde_json::Value;
+use std::{collections::BTreeSet, path::Path};
+
+fn contract(field: &str, reason: &'static str) -> Diagnostic {
+    Diagnostic::new(
+        MANIFEST,
+        field,
+        "IRIS-PLUGIN-001",
+        reason,
+        "Check the declaration and permissions against the selected plugin API.",
+    )
+}
+
+fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
+    if is_reserved_official_id(&manifest.id) || !is_valid_id(&manifest.id) {
+        return Err(contract("id", "invalid or reserved author identifier"));
+    }
+    if !manifest
+        .check_api_compatibility(PLUGIN_API_VERSION)
+        .is_compatible()
+    {
+        return Err(Diagnostic::new(
+            MANIFEST,
+            "api_version",
+            "IRIS-PLUGIN-002",
+            "missing, invalid or incompatible minimum API",
+            "Check the published compatibility matrix and use a matching validator.",
+        ));
+    }
+    manifest.validate_extended().map_err(|reason| {
+        let field = if manifest.protocol != PROTOCOL_VERSION {
+            "protocol"
+        } else if manifest.abi != ABI_VERSION {
+            "abi"
+        } else if manifest
+            .entry
+            .as_deref()
+            .is_some_and(|v| v != "plugin.wasm")
+        {
+            "entry"
+        } else if manifest
+            .workbench
+            .as_ref()
+            .is_some_and(|v| v.validate().is_err())
+        {
+            "workbench"
+        } else if manifest
+            .locales
+            .as_ref()
+            .is_some_and(|v| v.validate().is_err())
+        {
+            "locales"
+        } else if manifest.permissions.iter().collect::<BTreeSet<_>>().len()
+            != manifest.permissions.len()
+        {
+            "permissions"
+        } else {
+            "$"
+        };
+        contract(field, reason)
+    })
+}
+
+struct Project<'a> {
+    root: &'a Path,
+    remaining: usize,
+    reads: usize,
+}
+
+impl Project<'_> {
+    fn read(&mut self, path: &str, field: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+        validate_package_path(path).map_err(|why| contract(field, why))?;
+        self.reads += 1;
+        if self.reads > ENTRY_LIMIT {
+            return Err(contract(field, "too many referenced files"));
+        }
+        let data = input::reference(self.root, path)
+            .and_then(|file| input::read(&file, limit.min(self.remaining)))
+            .map_err(|e| Diagnostic::input(path, field, e))?;
+        self.remaining -= data.len();
+        Ok(data)
+    }
+
+    fn locales(&mut self, manifest: &Manifest) -> Result<BTreeSet<String>, Diagnostic> {
+        let mut keys = BTreeSet::new();
+        if let Some(locales) = &manifest.locales {
+            for (locale, path) in &locales.files {
+                let data = self.read(path, "locales.files", LOCALE_JSON_LIMIT)?;
+                let wire = json::parse(path, &data)?;
+                let catalog: LocaleCatalog = json::typed(path, "messages", &data, &wire)?;
+                catalog.validate().map_err(|reason| {
+                    Diagnostic::new(
+                        path,
+                        "messages",
+                        "IRIS-UI-003",
+                        reason,
+                        "Check each locale key and its translated text.",
+                    )
+                })?;
+                if locale == &locales.default_locale {
+                    keys = catalog.key_set();
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    fn svg(&mut self, path: &str, field: &str) -> Result<(), Diagnostic> {
+        let bytes = self.read(path, field, MAX_SVG_BYTES)?;
+        validate_safe_svg(&bytes).map_err(|reason| {
+            Diagnostic::new(
+                path,
+                field,
+                "IRIS-PLUGIN-004",
+                reason,
+                "Use a supported static SVG.",
+            )
+        })
+    }
+
+    fn svg_nodes(
+        &mut self,
+        wire: &Value,
+        available: &mut BTreeSet<String>,
+    ) -> Result<(), Diagnostic> {
+        match wire {
+            Value::Object(obj) => {
+                if obj.get("kind").and_then(Value::as_str) == Some("svg_decor")
+                    && let Some(path) = obj.get("asset").and_then(Value::as_str)
+                    && available.insert(path.to_owned())
+                {
+                    if !iris_api::is_safe_asset_path(path, ".svg") {
+                        return Err(contract("asset", "invalid packaged SVG path"));
+                    }
+                    self.svg(path, "asset")?;
+                }
+                for child in obj.values() {
+                    self.svg_nodes(child, available)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    self.svg_nodes(child, available)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn view(
+        &mut self,
+        file: &str,
+        context: &mut WorkbenchValidationContext,
+        manifest: &Manifest,
+        components: &mut ComponentContract,
+    ) -> Result<(), Diagnostic> {
+        let data = self.read(file, "view", VIEW_JSON_LIMIT)?;
+        let wire = json::parse(file, &data)?;
+        let doc: WorkbenchViewDoc = json::typed(file, "root", &data, &wire)?;
+        self.svg_nodes(&wire, context.available_assets.get_or_insert_default())?;
+        let scope = doc
+            .validate_for_api(file, context, manifest.api_version.as_deref())
+            .map_err(|issues| {
+                let Some(first) = issues.first() else {
+                    return contract("view", "invalid workbench view");
+                };
+                Diagnostic::new(
+                    file,
+                    &first.path,
+                    first.code,
+                    "invalid control, reference or API requirement",
+                    "Check the ID, role, label, action and translations at this field.",
+                )
+            })?;
+        if scope.has_content_panel && !manifest.has_content_api() {
+            return Err(Diagnostic::new(
+                file,
+                "root",
+                "IRIS-PLUGIN-002",
+                "unsupported content panel",
+                "Check the declared minimum API against the capabilities used by this view.",
+            ));
+        }
+        components.merge(&scope.component, file).map_err(|err| {
+            Diagnostic::new(
+                file,
+                &err.path,
+                err.code,
+                "inconsistent component signature",
+                "Use one field type and command signature across contributions.",
+            )
+        })
+    }
+
+    fn assets(&mut self, manifest: &Manifest) -> Result<(), Diagnostic> {
+        let mut ctx = WorkbenchValidationContext {
+            source_ids: manifest.sources.iter().map(|s| s.id.clone()).collect(),
+            default_locale_keys: Some(self.locales(manifest)?),
+            ..Default::default()
+        };
+        let mut components = ComponentContract::default();
+        let fonts = manifest
+            .theme
+            .iter()
+            .flat_map(|theme| theme.fonts.values())
+            .chain(
+                manifest
+                    .workbench
+                    .iter()
+                    .flat_map(|spec| spec.fonts.values()),
+            );
+        for path in fonts.collect::<BTreeSet<_>>() {
+            let data = self.read(path, "fonts", MAX_FONT_BYTES)?;
+            validate_sfnt_font(&data).map_err(|reason| {
+                Diagnostic::new(
+                    path,
+                    "fonts",
+                    "IRIS-PLUGIN-004",
+                    reason,
+                    "Use a supported local font asset.",
+                )
+            })?;
+        }
+        if let Some(workbench) = &manifest.workbench {
+            for path in workbench.icons.values() {
+                self.svg(path, "workbench.icons")?;
+            }
+            ctx.auxiliary_ids = workbench.auxiliary_id_set();
+            self.view(&workbench.view, &mut ctx, manifest, &mut components)?;
+            ctx.role = WorkbenchRole::Auxiliary;
+            for aux in &workbench.auxiliary {
+                self.view(&aux.view, &mut ctx, manifest, &mut components)?;
+            }
+        }
+        ctx.auxiliary_ids.clear();
+        ctx.role = manifest.component_role();
+        for slot in &manifest.component_slots {
+            self.view(&slot.view, &mut ctx, manifest, &mut components)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn inspect(root: &Path, data: &[u8], mode: Mode) -> Result<&'static str, Diagnostic> {
+    let mut wire = json::parse(MANIFEST, data)?;
+    if wire.get("layout").is_some() || wire.get("button").is_some() {
+        return samples::workspace(data, &wire);
+    }
+    // Manifest denies unknown root fields on the original bytes, and omits
+    // empty collections when serialized. Exclude these only from the extra
+    // round-trip comparison. Nested tagged variants still need that check.
+    if let Some(root) = wire.as_object_mut() {
+        root.retain(|_, v| {
+            !v.as_array().is_some_and(Vec::is_empty)
+                && !v.as_object().is_some_and(serde_json::Map::is_empty)
+        });
+    }
+    let manifest: Manifest = json::typed(MANIFEST, "$", data, &wire)?;
+    validate(&manifest)?;
+    let mut project = Project {
+        root,
+        remaining: EXPANDED_LIMIT.saturating_sub(data.len()),
+        reads: 1,
+    };
+    project.assets(&manifest)?;
+    if mode == Mode::Check {
+        if let Some(entry) = &manifest.entry {
+            let bytes = project.read(entry, "entry", WASM_LIMIT)?;
+            if !input::wasm_v1_header(&bytes) {
+                return Err(Diagnostic::new(
+                    entry,
+                    "entry",
+                    "IRIS-PLUGIN-004",
+                    "invalid Wasm module header",
+                    "Build the declared WebAssembly module before checking.",
+                ));
+            }
+        } else {
+            match root.join("plugin.wasm").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(Diagnostic::input(MANIFEST, "entry", InputError::Unreadable)),
+                Ok(_) => return Err(contract("entry", "undeclared Wasm entry")),
+            }
+        }
+        Ok("unpacked_declarations_and_entry_header")
+    } else {
+        Ok("declarations_and_view_references")
+    }
+}

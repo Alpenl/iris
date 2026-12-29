@@ -1,7 +1,11 @@
 use super::{CLIP, wait};
-use crate::{Error, Playback};
-use iris_core::{AbLoop, Action, Chapter, Session};
-use std::{sync::mpsc, time::Duration};
+use crate::{Error, Playback, Update};
+use iris_core::{AbLoop, Action, Chapter, Session, State};
+use std::{
+    cell::Cell,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 /// A four-second silent 8 kHz PCM Matroska with chapters at 0, 1 and 2 s.
 /// Keep the reviewed sample intact. Only its EBML header is shared.
@@ -64,6 +68,37 @@ fn chapter_audio() -> Vec<u8> {
     file
 }
 
+// A lone time-pos near A cannot distinguish a stalled clock from one
+// that keeps restarting before the expected high-water mark. Preserve
+// wait's receipt checks and deadline, including while the sink is silent.
+fn stage(
+    player: &Playback,
+    rx: &mpsc::Receiver<()>,
+    label: &str,
+    accept: impl Fn(&Update) -> bool,
+) -> State {
+    let began = Instant::now();
+    let previous = Cell::new(None::<Duration>);
+    let peak = Cell::new(Duration::ZERO);
+    eprintln!("chapter probe: waiting for {label}");
+    wait(player, rx, |update| {
+        let position = update.state.position;
+        let last = previous.replace(Some(position));
+        peak.set(peak.get().max(position));
+        let reached = accept(update);
+        if reached
+            || last.is_none_or(|old| position.saturating_add(Duration::from_millis(200)) < old)
+        {
+            eprintln!(
+                "  {label} +{:?}: position={position:?} previous={last:?} peak={:?} reached={reached}",
+                began.elapsed(),
+                peak.get()
+            );
+        }
+        reached
+    })
+}
+
 #[test]
 fn consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof() {
     let directory = tempfile::tempdir().unwrap();
@@ -82,51 +117,66 @@ fn consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof() {
     let (player, rx) = open(id);
     let ms = Duration::from_millis;
     let chapter = |ordinal| Some(Chapter { ordinal, count: 3 });
-    let initial = wait(&player, &rx, |u| {
+    let initial = stage(&player, &rx, "initial chapter and audio", |u| {
         u.state.chapter == chapter(1) && u.state.duration.is_some() && u.state.audio.is_some()
     });
     assert!(session.observe(id, initial));
     let send = |action| player.send(session.command(action).unwrap()).unwrap();
     send(Action::Toggle);
-    wait(&player, &rx, |u| u.state.paused);
+    stage(&player, &rx, "pause", |u| u.state.paused);
     // Do not drain the first seek's notifications before pressing Next again.
     send(Action::NextChapter);
     send(Action::NextChapter);
     send(Action::CycleAbLoop);
-    let marked = wait(&player, &rx, |u| {
-        u.state.paused
-            && u.state.chapter == chapter(3)
-            && matches!(u.state.ab_loop, AbLoop::Start(t) if t.abs_diff(ms(2000)) < ms(30))
-    });
+    let marked = stage(
+        &player,
+        &rx,
+        "two next chapters and first mark at 2s",
+        |u| {
+            u.state.paused
+                && u.state.chapter == chapter(3)
+                && matches!(u.state.ab_loop, AbLoop::Start(t) if t.abs_diff(ms(2000)) < ms(30))
+        },
+    );
     assert!(marked.position.abs_diff(ms(2000)) < ms(30));
     send(Action::PrevChapter);
     send(Action::CycleAbLoop);
-    wait(&player, &rx, |u| {
+    let range = stage(&player, &rx, "reverse mark at 1s", |u| {
         u.state.paused
             && u.state.chapter == chapter(2)
             && matches!(u.state.ab_loop, AbLoop::Range { start, end }
                 if start.abs_diff(ms(1000)) < ms(30) && end.abs_diff(ms(2000)) < ms(30))
     });
     send(Action::Toggle);
-    for _ in 0..3 {
-        wait(&player, &rx, |u| {
-            !u.state.paused && u.state.position >= ms(1600)
-        });
-        wait(&player, &rx, |u| {
+    for lap in 1..=3 {
+        stage(
+            &player,
+            &rx,
+            &format!("lap {lap}/3: forward to 1.6s"),
+            |u| {
+                assert_eq!(u.state.ab_loop, range.ab_loop);
+                assert!(!u.state.ended && u.state.position < ms(2200));
+                !u.state.paused && u.state.position >= ms(1600)
+            },
+        );
+        stage(&player, &rx, &format!("lap {lap}/3: return to A"), |u| {
             assert!(!u.state.ended && u.state.position < ms(2200));
-            (ms(950)..ms(1300)).contains(&u.state.position)
+            assert_eq!(u.state.ab_loop, range.ab_loop);
+            !u.state.paused && (ms(950)..ms(1300)).contains(&u.state.position)
         });
     }
     send(Action::ClearAbLoop);
-    wait(&player, &rx, |u| u.state.ab_loop == AbLoop::Off);
-    wait(&player, &rx, |u| u.state.ended);
+    stage(&player, &rx, "clear A–B", |u| {
+        u.state.ab_loop == AbLoop::Off
+    });
+    stage(&player, &rx, "normal EOF after clear", |u| u.state.ended);
     // Leave this load with a new, active interval. Closing must not rely on
     // the earlier successful clear to isolate the next playback.
     send(Action::Seek(ms(1000)));
     send(Action::CycleAbLoop);
     send(Action::Seek(ms(2000)));
     send(Action::CycleAbLoop);
-    let active = wait(&player, &rx, |u| {
+    let active = stage(&player, &rx, "new range before retiring load", |u| {
         matches!(u.state.ab_loop, AbLoop::Range { .. })
     });
     let old = session.command(Action::NextChapter).unwrap();
@@ -139,7 +189,9 @@ fn consecutive_chapters_reverse_marks_three_native_loops_then_normal_eof() {
     let (player, rx) = open(fresh);
     assert_eq!(player.send(old), Err(Error::Closed));
     assert_eq!(player.send(clear), Err(Error::Closed));
-    let clean = wait(&player, &rx, |u| u.state.chapter == chapter(1));
+    let clean = stage(&player, &rx, "first chapter of replacement", |u| {
+        u.state.chapter == chapter(1)
+    });
     assert_eq!(clean.ab_loop, AbLoop::Off);
     assert!(!session.observe(id, marked));
     assert!(!session.observe(id, active));

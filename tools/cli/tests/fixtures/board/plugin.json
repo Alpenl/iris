@@ -1,0 +1,11 @@
+{
+  "id": "studio.desk",
+  "name": "Review",
+  "version": "0.0.1",
+  "protocol": 2,
+  "abi": 2,
+  "api_version": "0.0.9",
+  "entry": null,
+  "workbench": { "view": "assets/main.json" },
+  "locales": { "default_locale": "en", "files": { "en": "assets/en.json" } }
+}

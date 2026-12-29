@@ -8,7 +8,11 @@ use crate::{
 use gpui::{
     Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, div, prelude::*, px, rgb, rgba,
 };
-use iris_app::{Action, LocalBatch, OpenIntent, Phase, QueueAction};
+use iris_app::{
+    Action, LocalBatch, OpenIntent, OpenRequest, Phase, QueueAction,
+    playlist::{PlaylistGrant, PlaylistRequest, SourceBrowser, SourceRow},
+    resume::{MediaKey, ProfileId},
+};
 
 mod navigation;
 use navigation::Navigation;
@@ -27,6 +31,8 @@ pub(in crate::ui) struct Inputs {
     revision: u64,
     pending: Option<Task<()>>,
     checking: Option<Task<()>>,
+    pub(in crate::ui) library_scan: Option<crate::library::Request>,
+    resolving: Option<crate::library::Request>,
     previous: FocusHandle,
     next: FocusHandle,
     play: FocusHandle,
@@ -40,6 +46,8 @@ impl Inputs {
             revision: 0,
             pending: None,
             checking: None,
+            library_scan: None,
+            resolving: None,
             previous: tab(8),
             next: tab(9),
             play: tab(10),
@@ -47,6 +55,7 @@ impl Inputs {
     }
 
     pub(in crate::ui) fn request(&mut self) -> u64 {
+        self.library_scan = None;
         self.pending = None;
         self.revision += 1;
         self.revision
@@ -54,6 +63,29 @@ impl Inputs {
 
     pub(in crate::ui) fn current(&self, request: u64) -> bool {
         self.revision == request
+    }
+
+    // A row can still receive focus or an accessibility activation while a
+    // new listing is being prepared. Retire those handles on publication.
+    fn remount(&mut self, cx: &Context<Desktop>) {
+        self.revision += 1;
+        self.previous = cx.focus_handle().tab_index(8).tab_stop(true);
+        self.next = cx.focus_handle().tab_index(9).tab_stop(true);
+        self.play = cx.focus_handle().tab_index(10).tab_stop(true);
+    }
+
+    pub(in crate::ui) fn stop(&mut self) {
+        self.request();
+        self.checking = None;
+        self.resolving = None;
+    }
+
+    pub(in crate::ui) fn gallery_batch(&self) -> &LocalBatch {
+        &self.navigation.batch
+    }
+
+    pub(in crate::ui) fn gallery_source(&self) -> Option<&SourceBrowser> {
+        self.navigation.source()
     }
 
     /// Vertical space occupied while presenting content. A failed single
@@ -80,6 +112,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.subtitle_drop(files, window, cx) {
+            return;
+        }
         if !self.modal_open() && !self.choosing && !files.paths().is_empty() {
             self.prepare_inputs(Selection::Paths(files.paths().to_vec()), window, cx);
         }
@@ -117,13 +152,108 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        self.gallery.replace_local(&batch);
+        let focused = self.inputs.focused(window);
+        self.inputs.remount(cx);
+        if batch.start_row().is_some() {
+            self.checkpoint_progress(cx);
+        }
         if let Some(request) = self.inputs.navigation.accept(batch, &mut self.player) {
             self.queue_action(QueueAction::Open(request), window, cx);
         } else {
-            if self.inputs.focused(window) {
+            if focused {
                 window.focus(&self.open_focus, cx);
             }
+            // A single explicit document opens directly. Folder listings and
+            // mixed gestures wait for the user to select an individual row.
+            if let [item] = self.inputs.navigation.batch.items()
+                && item.intent() == OpenIntent::Document
+                && let Some(path) = item.path()
+            {
+                self.open_document(path.to_owned(), window, cx);
+            }
             cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn accept_library(
+        &mut self,
+        batch: LocalBatch,
+        keys: Vec<Option<MediaKey>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.as_ref().filter(|_| self.library_available()) else {
+            return;
+        };
+        let rows = &mut self.inputs.navigation;
+        if !rows.accept_library(
+            batch,
+            keys,
+            ProfileId(profile.profile_id()),
+            profile.session_id(),
+        ) {
+            self.message = Some("资料库内容已更改，请重新选择目录");
+            cx.notify();
+            return;
+        }
+        if let Some(browser) = rows.source() {
+            self.gallery.replace_source(&rows.batch, browser);
+        }
+        if self.inputs.focused(window) {
+            window.focus(&self.open_focus, cx);
+        }
+        self.inputs.remount(cx);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn open_gallery_row(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
+            return;
+        }
+        let rows = &mut self.inputs.navigation;
+        if rows.source().is_some()
+            || !rows
+                .batch
+                .items()
+                .get(row)
+                .is_some_and(|i| i.intent().can_play())
+        {
+            return;
+        }
+        rows.row = row;
+        self.play_input(window, cx);
+    }
+
+    pub(in crate::ui) fn open_source_row(
+        &mut self,
+        row: usize,
+        selected: SourceRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() || self.choosing || !self.library_available() {
+            return;
+        }
+        let Some(client) = &self.profile else {
+            return;
+        };
+        if client.profile_id() != selected.media().profile.0 {
+            return;
+        }
+        if let Some(request) = self.inputs.navigation.select_source(
+            &mut self.player,
+            row,
+            selected,
+            client.session_id(),
+        ) {
+            self.inputs.request();
+            self.queue_action(QueueAction::Resolve(request), window, cx);
         }
     }
 
@@ -147,6 +277,24 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
+        let rows = &self.inputs.navigation;
+        if let Some(item) = rows.batch.items().get(rows.row)
+            && item.intent() == OpenIntent::Document
+            && let Some(path) = item.path()
+        {
+            self.open_document(path.to_owned(), window, cx);
+            return;
+        }
+        if let Some(browser) = rows.source() {
+            if let Some(selected) = rows.row.checked_sub(1).and_then(|i| browser.row(i)) {
+                self.open_source_row(rows.row, selected, window, cx);
+            }
+            return;
+        }
+        if !rows.can_select(&self.player) {
+            return;
+        }
+        self.checkpoint_progress(cx);
         if let Some(request) = self.inputs.navigation.select(&mut self.player) {
             self.inputs.request();
             self.queue_action(QueueAction::Open(request), window, cx);
@@ -159,32 +307,165 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let QueueAction::Open(request) = action else {
-            self.perform(Action::Replay, cx);
+        self.dispatch_queue(action, true, window, cx);
+    }
+
+    pub(in crate::ui) fn dispatch_queue(
+        &mut self,
+        action: QueueAction,
+        explicit_user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            QueueAction::Open(request) => {
+                self.open_request(request, None, explicit_user, window, cx)
+            }
+            QueueAction::Resolve(request) => {
+                self.resolve_source(request, explicit_user, window, cx)
+            }
+            QueueAction::Replay => self.perform(Action::Replay, cx),
+        }
+    }
+
+    fn resolve_source(
+        &mut self,
+        request: PlaylistRequest,
+        explicit_user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.player.awaiting_playlist(&request) {
+            return;
+        }
+        self.inputs.resolving = None;
+        let key = request.media();
+        let Some(client) = self
+            .profile
+            .clone()
+            .filter(|p| self.library_available() && p.profile_id() == key.profile.0)
+        else {
+            self.message = Some("当前资料无法访问此媒体");
+            cx.notify();
             return;
         };
+        let session = client.session_id();
+        let Some(path) = self
+            .inputs
+            .navigation
+            .granted_path(&self.player, &request, session)
+        else {
+            self.message = Some("请重新选择媒体并授予访问权限");
+            cx.notify();
+            return;
+        };
+        let grant = crate::library::Request::default();
+        let token = grant.token();
+        let cancel = token.clone();
+        self.inputs.resolving = Some(grant);
+        self.message = Some("正在核对媒体授权…");
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            let result = crate::library::resolve_entry(&client, path.clone(), cancel).await;
+            (path, result)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let (path, result) = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if !view
+                    .inputs
+                    .resolving
+                    .as_ref()
+                    .is_some_and(|g| g.owns(&token))
+                {
+                    return;
+                }
+                view.inputs.resolving = None;
+                if !view.player.awaiting_playlist(&request)
+                    || !view.library_available()
+                    || !view.profile.as_ref().is_some_and(|p| {
+                        p.session_id() == session && p.profile_id() == key.profile.0
+                    })
+                {
+                    return;
+                }
+                let index = match result {
+                    Ok(Some((index, verified))) if verified == key => index,
+                    error => {
+                        view.message =
+                            Some(error.err().unwrap_or("媒体已更改或不可用，请重新选择"));
+                        cx.notify();
+                        return;
+                    }
+                };
+                view.checkpoint_progress(cx);
+                match view.player.resolve_playlist(
+                    request,
+                    index.view(),
+                    PlaylistGrant::Local(path),
+                ) {
+                    Ok(open) => view.open_request(open, Some(key), explicit_user, window, cx),
+                    Err(_) => {
+                        view.message = Some("列表或媒体已更改，请重新选择");
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_request(
+        &mut self,
+        request: OpenRequest,
+        verified: Option<MediaKey>,
+        explicit_user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(same_album) = self.inputs.navigation.follow(&self.player, &request) else {
             return;
         };
+        self.inputs.resolving = None;
+        self.inputs.checking = None;
+        self.gallery
+            .follow(self.inputs.navigation.batch.start_row());
         let id = request.id();
         // The player has already moved to a new generation. Never leave the
         // previous worker audible or its frame visible while a file check waits.
         self.prepare_request(&request, same_album, window, cx);
+        if verified.is_some() {
+            self.begin_progress(request, verified, explicit_user, window, cx);
+            return;
+        }
+
+        let batch = &self.inputs.navigation.batch;
+        let companion = if self.player.follows_batch(batch) {
+            Selection::sidecar(batch)
+        } else {
+            None
+        };
 
         // A newer folder inspection must not cancel the active load. Conversely,
         // an EOF must not discard a pending drop or file picker result.
         let work = cx.background_executor().spawn(async move {
             let ready = startup::recheck_media(request.path());
-            (request, ready)
+            let track = if ready {
+                companion.and_then(|s| s.read_for(request.path()))
+            } else {
+                None
+            };
+            (request, ready, track)
         });
         self.inputs.checking = Some(cx.spawn_in(window, async move |view, cx| {
-            let (request, ready) = work.await;
+            let (request, ready, track) = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if !view.player.is_current(id) {
                     return;
                 }
                 if ready {
-                    view.start_request(request, window, cx);
+                    view.subtitles.automatic = track;
+                    view.begin_progress(request, None, explicit_user, window, cx);
                 } else {
                     view.failed(id, window, cx);
                     view.message = Some("无法读取这项媒体，请重试或选择其他文件");
@@ -199,7 +480,8 @@ impl Desktop {
         let revision = self.inputs.revision;
         let items = rows.batch.items();
         let item = items.get(row)?;
-        let can_select = rows.can_select(&self.player);
+        let document = item.intent() == OpenIntent::Document;
+        let can_select = document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
         if self.inputs.bar_height() == 0. && !retry {
             return None;
@@ -239,7 +521,13 @@ impl Desktop {
                 InputAction::Next => ("input-next", "下一项", &self.inputs.next),
                 InputAction::Play => (
                     "input-play",
-                    if retry { "重试" } else { "播放" },
+                    if document {
+                        "查看文档"
+                    } else if retry {
+                        "重试"
+                    } else {
+                        "播放"
+                    },
                     &self.inputs.play,
                 ),
             };
@@ -279,9 +567,9 @@ fn destination(intent: OpenIntent) -> String {
         OpenIntent::Image => "待选图片",
         OpenIntent::Subtitle { media: None } => "字幕 · 未匹配唯一媒体",
         OpenIntent::Subtitle { media: Some(row) } => {
-            return format!("字幕 · 匹配第 {} 项，尚未加载", row + 1);
+            return format!("字幕 · 匹配第 {} 项", row + 1);
         }
-        OpenIntent::Document => "文档 · 需要查看器",
+        OpenIntent::Document => "文档",
         OpenIntent::Package => "插件包 · 未安装",
         OpenIntent::Directory { truncated: true } => "文件夹 · 仅列出部分文件",
         OpenIntent::Directory { truncated: false } => "文件夹 · 仅当前层",
@@ -289,4 +577,95 @@ fn destination(intent: OpenIntent) -> String {
         OpenIntent::Unreadable => "无法读取，请选择本地文件",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{library, profile::ProfileWorker};
+    use iris_app::{Player, QueueStep, State};
+    use iris_base::rt::CancelToken;
+    use iris_data::ProfileMode;
+
+    #[test]
+    fn import_checks_the_clicked_file_and_rejects_a_replaced_successor() {
+        let profile = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let folder = files.path().canonicalize().unwrap();
+        std::fs::write(folder.join("a.mp4"), b"first").unwrap();
+        std::fs::write(folder.join("b.mp4"), b"second").unwrap();
+        std::fs::write(folder.join("c.mp4"), b"third").unwrap();
+        futures::executor::block_on(async {
+            let worker = ProfileWorker::start(profile.path().into(), ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            let session = client.session_id();
+            let (batch, keys) = library::prepare(&client, folder.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .publish(&client)
+                .await
+                .unwrap();
+            let mut rows = Navigation::default();
+            let mut player = Player::default();
+            assert!(rows.accept_library(batch, keys, ProfileId(client.profile_id()), session));
+            assert_eq!(player.phase(), Phase::Empty);
+            let selected = rows.source().unwrap().row(0).unwrap();
+            let first = rows
+                .select_source(&mut player, 1, selected, session)
+                .unwrap();
+            let path = rows.granted_path(&player, &first, session).unwrap();
+            let (index, key) = library::resolve_entry(&client, path.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(key, first.media());
+            let open = player
+                .resolve_playlist(first, index.view(), PlaylistGrant::Local(path))
+                .unwrap();
+            assert_eq!(open.path(), folder.join("a.mp4"));
+            assert_eq!(rows.follow(&player, &open), Some(false));
+            assert!(player.observe(open.id(), State::default()));
+            assert!(player.observe(
+                open.id(),
+                State {
+                    ended: true,
+                    ..State::default()
+                }
+            ));
+            let Some(QueueAction::Resolve(next)) = player.advance_on_eof(open.id()) else {
+                panic!("the second item must not reuse the first grant")
+            };
+            let second = rows.granted_path(&player, &next, session).unwrap();
+            assert_eq!(second, folder.join("b.mp4"));
+            let (index, key) = library::resolve_entry(&client, second.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(key, next.media());
+            let open = player
+                .resolve_playlist(next, index.view(), PlaylistGrant::Local(second))
+                .unwrap();
+            assert_eq!(rows.follow(&player, &open), Some(false));
+            assert_eq!(rows.row, 2);
+            assert!(player.observe(open.id(), State::default()));
+            let Some(QueueAction::Resolve(next)) = player.step_queue(QueueStep::Next) else {
+                panic!("the manual step must request its own grant")
+            };
+            let third = rows.granted_path(&player, &next, session).unwrap();
+            assert_eq!(third, folder.join("c.mp4"));
+            std::fs::write(&third, b"new version").unwrap();
+            assert!(
+                library::resolve_entry(&client, third, CancelToken::new())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(player.awaiting_playlist(&next));
+            assert!(player.is_current(open.id()));
+            assert_eq!(rows.batch.start_row(), Some(2));
+            worker.shutdown().unwrap();
+        });
+    }
 }

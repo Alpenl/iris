@@ -1,19 +1,27 @@
 //! One player per window. Only the application can commit a result to its session.
 #![forbid(unsafe_code)]
 
+pub mod account;
 mod audio;
+pub mod diagnostics;
+pub mod document;
+pub mod download;
 mod feedback;
 mod open;
 mod queue;
+pub mod resources;
+pub mod resume;
+pub mod shortcuts;
 
 pub use feedback::{FeedbackError, FeedbackPreview};
 pub use open::{LocalBatch, LocalInput, LocalItem, OpenIntent, file_intent};
-pub use queue::{PlaybackMode, QueueAction, QueueStep};
+pub use queue::{PlaybackMode, QueueAction, QueueStep, playlist};
 
 pub use iris_core::{
     AbLoop, Action, AudioTrack, Chapter, Command, LoadId, Phase, Receipt, State, VideoAction,
 };
 use iris_core::{AudioLevels, Session};
+pub use iris_core::{SubtitleAction, SubtitleSlot, audio_output};
 use std::path::{Path, PathBuf};
 
 /// The desktop adapter grants a single local input. No path is kept in the UI snapshot.

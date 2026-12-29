@@ -1,9 +1,17 @@
 //! Playback rules. No engine, window, filesystem or persistence handles.
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 mod audio;
+pub mod audio_output;
+pub mod history;
+pub mod library;
 mod navigation;
+pub mod playlist;
+mod profile;
+pub mod resource;
 mod time_parse;
+pub use profile::ProfileMode;
 
 pub use audio::{AudioLevels, AudioTrack, MAX_AUDIO_DELAY_MS};
 pub use navigation::{AbLoop, Chapter};
@@ -53,6 +61,8 @@ pub struct State {
     pub volume_boost: bool,
     pub audio_delay_ms: i16,
     pub audio: Option<AudioTrack>,
+    /// Only the menu identity crosses the copyable clock state.
+    pub output_menu: Option<audio_output::OutputMenu>,
     pub chapter: Option<Chapter>,
     pub ab_loop: AbLoop,
     pub speed_percent: u16,
@@ -99,6 +109,7 @@ impl Default for State {
             volume_boost: false,
             audio_delay_ms: 0,
             audio: None,
+            output_menu: None,
             chapter: None,
             ab_loop: AbLoop::Off,
             speed_percent: 100,
@@ -118,6 +129,22 @@ pub enum VideoAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleSlot {
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleAction {
+    Attach(SubtitleSlot),
+    Select(SubtitleSlot, Option<u32>),
+    Remove(u32),
+    Swap,
+    DelayByMs(i32),
+    ResetDelay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Toggle,
     Replay,
@@ -130,6 +157,12 @@ pub enum Action {
     Mute(bool),
     VolumeBoost(bool),
     AudioDelayMs(i16),
+    AudioOutput(audio_output::OutputRequest),
+    AudioEffects {
+        device: audio_output::DeviceChoice,
+        effects: audio_output::AudioEffects,
+    },
+    Subtitle(SubtitleAction),
     SelectAudio(AudioTrack),
     CycleAudio,
     PrevChapter,
@@ -263,6 +296,12 @@ impl Session {
             Action::AudioDelayMs(ms) => {
                 Action::AudioDelayMs(ms.clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS))
             }
+            Action::AudioOutput(request) if !self.state.output_menu?.contains(request.device) => {
+                return None;
+            }
+            Action::AudioEffects { device, .. } if !self.state.output_menu?.contains(device) => {
+                return None;
+            }
             Action::SelectAudio(choice) if !self.state.audio?.includes(choice) => return None,
             Action::CycleAudio if self.state.audio.is_none_or(|t| t.count < 2) => return None,
             Action::PrevChapter if self.state.chapter.is_none() => return None,
@@ -313,6 +352,57 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_choice_requires_the_observed_menu_even_for_automatic_selection() {
+        use audio_output::{
+            DeviceChoice, OutputDevice, OutputRequest, OutputSnapshot, OutputStatus,
+        };
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let auto = DeviceChoice {
+            revision: 1,
+            index: 0,
+        };
+        let action = |device| {
+            Action::AudioOutput(OutputRequest {
+                device,
+                policy: Default::default(),
+            })
+        };
+        let mut snapshot = OutputSnapshot {
+            devices: vec![OutputDevice {
+                choice: auto,
+                label: String::new(),
+            }]
+            .into(),
+            ..OutputSnapshot::default()
+        };
+        let state = |snapshot: &OutputSnapshot| State {
+            output_menu: snapshot.menu(),
+            ..State::default()
+        };
+        assert!(session.observe(id, state(&snapshot)));
+        assert!(session.command(action(auto)).is_none());
+        snapshot.status = OutputStatus::Reselect;
+        assert!(session.observe(id, state(&snapshot)));
+        assert_eq!(session.command(action(auto)).unwrap().id(), id);
+        for stale in [
+            DeviceChoice {
+                revision: 2,
+                ..auto
+            },
+            DeviceChoice { index: 1, ..auto },
+        ] {
+            assert!(session.command(action(stale)).is_none());
+        }
+        snapshot.status = OutputStatus::Restoring;
+        assert!(session.observe(id, state(&snapshot)));
+        assert!(session.command(action(auto)).is_none());
+        let next = session.begin().unwrap();
+        assert!(session.observe(next, State::default()));
+        assert!(session.command(action(auto)).is_none());
+    }
 
     #[test]
     fn stills_never_accept_transport_and_a_fresh_video_recovers_it() {

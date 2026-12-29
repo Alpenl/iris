@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::rt::Deadline;
 
+pub mod new_file;
 mod stamp;
 pub use stamp::FileStamp;
 #[cfg(windows)]
@@ -225,18 +226,23 @@ pub fn lock_file(path: &Path) -> io::Result<std::fs::File> {
 }
 
 pub fn lock_file_with_timeout(path: &Path, timeout: Duration) -> io::Result<std::fs::File> {
-    lock_file_impl(path, timeout, false)
+    lock_file_impl(path, timeout, false, open_lock_file)
 }
 
 /// Acquires a shared (reader) lock on `path`, allowing concurrent readers while
 /// blocking exclusive writers until all shared locks are released.
 pub fn lock_file_shared_with_timeout(path: &Path, timeout: Duration) -> io::Result<std::fs::File> {
-    lock_file_impl(path, timeout, true)
+    lock_file_impl(path, timeout, true, open_lock_file)
 }
 
-fn lock_file_impl(path: &Path, timeout: Duration, shared: bool) -> io::Result<std::fs::File> {
+fn lock_file_impl(
+    path: &Path,
+    timeout: Duration,
+    shared: bool,
+    mut open: impl FnMut(&Path) -> io::Result<std::fs::File>,
+) -> io::Result<std::fs::File> {
     create_parent(path)?;
-    let lock = match retry_sharing_violation(|| open_lock_file(path)) {
+    let lock = match retry_sharing_violation(|| open(path)) {
         Ok(file) => file,
         Err(error) if is_symlink_open_error(&error) => {
             return Err(io::Error::new(
@@ -1055,11 +1061,21 @@ mod tests {
         let subdir = dir.join("dir.lock");
         std::fs::create_dir_all(&subdir).unwrap();
 
-        let started = std::time::Instant::now();
-        let err = lock_file_with_timeout(&subdir, Duration::MAX).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        // Must NOT sleep 5x (100ms) inside `retry_sharing_violation` on Windows!
-        assert!(started.elapsed() < Duration::from_millis(40));
+        // Count actual OS open attempts. A slow filesystem or a descheduled
+        // test thread cannot tell us whether the sharing retry path ran.
+        let reject_once = |path: &Path| {
+            for shared in [false, true] {
+                let mut attempts = 0;
+                let err = super::lock_file_impl(path, Duration::MAX, shared, |target| {
+                    attempts += 1;
+                    super::open_lock_file(target)
+                })
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(attempts, 1);
+            }
+        };
+        reject_once(&subdir);
 
         #[cfg(windows)]
         {
@@ -1076,10 +1092,7 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "mklink /J failed");
 
-            let j_started = std::time::Instant::now();
-            let j_err = lock_file_with_timeout(&junction, Duration::MAX).unwrap_err();
-            assert_eq!(j_err.kind(), io::ErrorKind::InvalidInput);
-            assert!(j_started.elapsed() < Duration::from_millis(40));
+            reject_once(&junction);
         }
 
         let valid = dir.join("valid.lock");

@@ -1,21 +1,149 @@
 //! Browsing can replace the visible rows without replacing playback.
-use iris_app::{LocalBatch, OpenIntent, OpenRequest, Phase, Player, file_intent};
-use std::path::PathBuf;
+use iris_app::{
+    LocalBatch, OpenIntent, OpenRequest, Phase, Player, file_intent,
+    playlist::{PlaylistRequest, SourceBrowser, SourceRow},
+    resume::{MediaKey, ProfileId},
+};
+use std::{path::PathBuf, rc::Rc};
+
+/// The index may confirm a grant. It cannot supply a path on its own.
+struct Directory {
+    browser: SourceBrowser,
+    session: u64,
+    paths: Vec<PathBuf>,
+}
+
+impl Directory {
+    fn new(
+        batch: &LocalBatch,
+        keys: Vec<Option<MediaKey>>,
+        profile: ProfileId,
+        session: u64,
+    ) -> Option<Self> {
+        let (directory, files) = batch.items().split_first()?;
+        if !matches!(
+            directory.intent(),
+            OpenIntent::Directory { truncated: false }
+        ) || batch.start_row().is_some()
+            || keys.len() != batch.items().len()
+            || keys[0].is_some()
+        {
+            return None;
+        }
+        let parent = directory.path()?;
+        let paths = files
+            .iter()
+            .map(|item| {
+                let path = item.path()?;
+                (item.intent().can_play() && path.is_absolute() && path.parent() == Some(parent))
+                    .then(|| path.to_owned())
+            })
+            .collect::<Option<_>>()?;
+        let media = keys.into_iter().skip(1).collect::<Option<Vec<_>>>()?;
+        let browser = SourceBrowser::new(profile, media).ok()?;
+        Some(Self {
+            browser,
+            session,
+            paths,
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Navigation {
     pub batch: LocalBatch,
     pub row: usize,
     album: Option<PathBuf>,
+    // Browsing another directory must not replace the playing queue.
+    directory: Option<Rc<Directory>>,
+    active: Option<Rc<Directory>>,
 }
 
 impl Navigation {
     pub fn accept(&mut self, batch: LocalBatch, player: &mut Player) -> Option<OpenRequest> {
+        self.directory = None;
         self.row = batch.start_row().unwrap_or_default();
         self.batch = batch;
         let request = player.open_batch(&self.batch, self.batch.start_row()?)?;
+        self.active = None;
         self.album = None;
         Some(request)
+    }
+
+    pub fn accept_library(
+        &mut self,
+        batch: LocalBatch,
+        keys: Vec<Option<MediaKey>>,
+        profile: ProfileId,
+        session: u64,
+    ) -> bool {
+        let Some(directory) = Directory::new(&batch, keys, profile, session) else {
+            return false;
+        };
+        self.directory = Some(Rc::new(directory));
+        self.row = 0;
+        self.batch = batch;
+        true
+    }
+
+    pub fn source(&self) -> Option<&SourceBrowser> {
+        Some(&self.directory.as_ref()?.browser)
+    }
+
+    pub fn select_source(
+        &mut self,
+        player: &mut Player,
+        slot: usize,
+        selected: SourceRow,
+        session: u64,
+    ) -> Option<PlaylistRequest> {
+        let directory = self.directory.as_ref()?;
+        if session != directory.session || directory.browser.row(slot.checked_sub(1)?)? != selected
+        {
+            return None;
+        }
+        let request = player.play_source(&directory.browser, &selected).ok()?;
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|a| !Rc::ptr_eq(a, directory))
+        {
+            self.album = None;
+        }
+        self.active = Some(directory.clone());
+        self.row = slot;
+        Some(request)
+    }
+
+    pub fn granted_path(
+        &self,
+        player: &Player,
+        request: &PlaylistRequest,
+        session: u64,
+    ) -> Option<PathBuf> {
+        let active = self.active.as_ref()?;
+        let index = player.queue_target()?;
+        if session != active.session
+            || !player.awaiting_playlist(request)
+            || active.browser.row(index)?.media() != request.media()
+        {
+            return None;
+        }
+        active.paths.get(index).cloned()
+    }
+
+    fn visible_target(&self, player: &Player) -> Option<usize> {
+        if let Some(directory) = &self.directory {
+            if Rc::ptr_eq(directory, self.active.as_ref()?) {
+                return player.queue_target()?.checked_add(1);
+            }
+            return None;
+        }
+        if player.follows_batch(&self.batch) {
+            player.queue_target()
+        } else {
+            None
+        }
     }
 
     pub fn can_select(&self, player: &Player) -> bool {
@@ -25,17 +153,18 @@ impl Navigation {
             .is_some_and(|item| match item.intent() {
                 OpenIntent::Media | OpenIntent::Image => true,
                 OpenIntent::Play => {
-                    player.phase() == Phase::Failed && player.queue_target() == Some(self.row)
+                    player.phase() == Phase::Failed && self.visible_target(player) == Some(self.row)
                 }
                 _ => false,
             })
     }
 
     pub fn select(&mut self, player: &mut Player) -> Option<OpenRequest> {
-        if !self.can_select(player) {
+        if self.directory.is_some() || !self.can_select(player) {
             return None;
         }
         let request = player.open_batch(&self.batch, self.row)?;
+        self.active = None;
         if player.queue_row().is_none() {
             self.album = None;
         }
@@ -52,14 +181,14 @@ impl Navigation {
         if !player.is_current(request.id()) || player.phase() != Phase::Opening {
             return None;
         }
-        if let Some(selected) = self.batch.start_row()
-            && let Some(target) = player.queue_target()
-            && selected != target
+        let selected = self.batch.start_row();
+        if let Some(target) = self.visible_target(player)
+            && selected != Some(target)
         {
             self.batch.select_media(target);
             // A mixed gesture can include a directory the user is inspecting.
             // Follow playback only while the browser is on the selected row.
-            if self.row == selected {
+            if Some(self.row) == selected {
                 self.row = target;
             }
         }
@@ -78,6 +207,85 @@ mod tests {
     use super::*;
     use iris_app::{LocalInput, QueueAction, QueueStep, State};
     use std::path::Path;
+
+    fn keys() -> Vec<Option<MediaKey>> {
+        use iris_app::resume::{ContentId, ContentRevision};
+        let key = |n| {
+            Some(MediaKey {
+                profile: ProfileId(11),
+                content: ContentId(n),
+                revision: ContentRevision(1),
+            })
+        };
+        vec![None, key(1), key(2)]
+    }
+
+    fn imported() -> LocalBatch {
+        let root = PathBuf::from(if cfg!(windows) { "C:/album" } else { "/album" });
+        LocalBatch::route([
+            LocalInput::Directory {
+                path: root.clone(),
+                truncated: false,
+            },
+            LocalInput::Listed(root.join("one.png")),
+            LocalInput::Listed(root.join("two.jpg")),
+        ])
+    }
+
+    #[test]
+    fn a_directory_click_and_every_step_require_current_row_and_profile_grants() {
+        let mut rows = Navigation::default();
+        let mut player = Player::default();
+        assert!(rows.accept_library(imported(), keys(), ProfileId(11), 20));
+        let first = rows.source().unwrap().row(0).unwrap();
+        rows.row = 1;
+        assert!(rows.select(&mut player).is_none());
+        assert!(rows.select_source(&mut player, 1, first, 21).is_none());
+        assert!(rows.select_source(&mut player, 2, first, 20).is_none());
+        assert_eq!(player.phase(), Phase::Empty);
+        let old = rows.select_source(&mut player, 1, first, 20).unwrap();
+        assert_eq!(player.phase(), Phase::Empty);
+        assert_eq!(
+            rows.granted_path(&player, &old, 20)
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "one.png"
+        );
+        assert!(rows.granted_path(&player, &old, 21).is_none());
+        let Some(QueueAction::Resolve(next)) = player.step_queue(QueueStep::Next) else {
+            panic!("a directory step must revalidate the next local grant");
+        };
+        assert!(rows.granted_path(&player, &old, 20).is_none());
+        assert_eq!(rows.visible_target(&player), Some(2));
+        assert!(rows.accept_library(imported(), keys(), ProfileId(11), 20));
+        assert!(rows.select_source(&mut player, 1, first, 20).is_none());
+        assert_eq!(rows.visible_target(&player), None);
+        assert_eq!(
+            rows.granted_path(&player, &next, 20)
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "two.jpg"
+        );
+        assert!(rows.accept(photos(), &mut player).is_some());
+        assert!(rows.source().is_none());
+        assert!(rows.granted_path(&player, &next, 20).is_none());
+    }
+
+    #[test]
+    fn incomplete_or_cross_profile_imports_do_not_replace_the_visible_grant() {
+        let mut rows = Navigation::default();
+        assert!(rows.accept_library(imported(), keys(), ProfileId(11), 1));
+        let source = rows.source().unwrap().scope();
+        let mut missing = keys();
+        missing[1] = None;
+        assert!(!rows.accept_library(imported(), missing, ProfileId(11), 1));
+        assert!(!rows.accept_library(imported(), Vec::new(), ProfileId(11), 1));
+        assert!(!rows.accept_library(imported(), keys(), ProfileId(12), 2));
+        assert!(!rows.accept_library(photos(), keys(), ProfileId(11), 1));
+        assert_eq!(rows.source().unwrap().scope(), source);
+    }
 
     fn photos() -> LocalBatch {
         LocalBatch::route([

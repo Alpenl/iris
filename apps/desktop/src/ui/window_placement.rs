@@ -1,0 +1,433 @@
+//! The saved normal frame never follows an audience display.
+mod commands;
+mod geometry;
+mod idle;
+mod storage;
+
+pub(crate) use storage::{Layout, LayoutState};
+
+use super::Desktop;
+use crate::{
+    platform::{self, window_placement as native},
+    startup,
+};
+use geometry::{Cycle, Mode, Rect, Saved, Scale, Screen, Size, record, restore, target};
+use gpui::{
+    App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Subscription, Task, Window,
+    WindowBounds, WindowOptions, point, px, size,
+};
+use iris_app::{LoadId, Phase};
+use std::{rc::Rc, time::Duration};
+use storage::{Open, Policy};
+
+fn rect(b: Bounds<Pixels>) -> Rect {
+    Rect::new(
+        b.origin.x.into(),
+        b.origin.y.into(),
+        b.size.width.into(),
+        b.size.height.into(),
+    )
+}
+
+fn bounds(r: Rect) -> Bounds<Pixels> {
+    Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)))
+}
+
+fn screen(display: &dyn PlatformDisplay) -> Screen {
+    Screen {
+        uuid: display.uuid().ok().map(|id| *id.as_bytes()),
+        work: rect(display.visible_bounds()),
+    }
+}
+
+fn displays(cx: &App) -> Vec<Rc<dyn PlatformDisplay>> {
+    let first = cx.primary_display().map(|d| d.id());
+    let mut list = cx.displays();
+    list.sort_by(|a, b| {
+        let (x, y) = (rect(a.visible_bounds()), rect(b.visible_bounds()));
+        (Some(a.id()) != first)
+            .cmp(&(Some(b.id()) != first))
+            .then_with(|| x.x.total_cmp(&y.x))
+            .then_with(|| x.y.total_cmp(&y.y))
+    });
+    list
+}
+
+fn limits(options: &WindowOptions) -> (Size, Size) {
+    let default = rect(options.window_bounds.unwrap_or_default().get_bounds());
+    let min = options.window_min_size.unwrap_or_default();
+    (
+        (default.w, default.h),
+        (min.width.into(), min.height.into()),
+    )
+}
+
+fn configure(options: &mut WindowOptions, id: DisplayId, work: Rect, saved: Saved) {
+    options.display_id = Some(id);
+    if let Some(min) = &mut options.window_min_size {
+        min.width = min.width.min(px(work.w));
+        min.height = min.height.min(px(work.h));
+    }
+    let b = bounds(saved.normal);
+    options.window_bounds = Some(match saved.mode {
+        Mode::Windowed => WindowBounds::Windowed(b),
+        Mode::Maximized => WindowBounds::Maximized(b),
+        Mode::Fullscreen => WindowBounds::Fullscreen(b),
+    });
+}
+
+pub(super) fn initial(mode: startup::Mode, cx: &App) -> WindowOptions {
+    let mut options = platform::options(cx);
+    let (default, min) = limits(&options);
+    let list = displays(cx);
+    let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
+    let saved = if mode == startup::Mode::Normal {
+        cx.global::<LayoutState>().original
+    } else {
+        None
+    };
+    if let Some((index, saved)) = restore(saved, &screens, default, min) {
+        configure(&mut options, list[index].id(), screens[index].work, saved);
+    }
+    options
+}
+
+pub(super) fn peer(window: &Window, cx: &App) -> WindowOptions {
+    let mut options = platform::options(cx);
+    if let Some(display) = window.display(cx) {
+        let (_, min) = limits(&options);
+        let work = rect(display.visible_bounds());
+        let mut r = rect(window.inner_window_bounds().get_bounds());
+        if r.valid() && work.valid() {
+            r.x += 28.;
+            r.y += 28.;
+            if r.x + r.w > work.x + work.w || r.y + r.h > work.y + work.h {
+                r.x = work.x;
+                r.y = work.y;
+            }
+            configure(
+                &mut options,
+                display.id(),
+                work,
+                Saved {
+                    normal: r.constrain(work, min),
+                    display: None,
+                    mode: Mode::Windowed,
+                },
+            );
+        }
+    }
+    options
+}
+
+fn mode(window: &Window) -> Mode {
+    if window.is_fullscreen() {
+        Mode::Fullscreen
+    } else if window.is_maximized() {
+        Mode::Maximized
+    } else {
+        Mode::Windowed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Output {
+    id: DisplayId,
+    work: Rect,
+    dpi: f32,
+}
+
+fn output(window: &Window, cx: &App) -> Option<Output> {
+    let display = window.display(cx).or_else(|| cx.primary_display())?;
+    let work = rect(native::workspace(window, display.visible_bounds()));
+    work.valid().then_some(Output {
+        id: display.id(),
+        work,
+        dpi: window.scale_factor(),
+    })
+}
+
+pub(super) struct Placement {
+    policy: Policy,
+    default: Size,
+    min: Size,
+    saved: Option<Saved>,
+    last: Option<Output>,
+    cycle: Cycle,
+    pin: native::Topmost,
+    timed: bool,
+    source: Option<(LoadId, Size)>,
+    zoom: Option<Scale>,
+    requested: Option<Rect>,
+    audience: Option<DisplayId>,
+    pending: Option<Task<()>>,
+    settle: Option<Task<()>>,
+    idle: Option<Task<()>>,
+    chrome: idle::Idle,
+    _displays: Subscription,
+}
+
+impl Placement {
+    pub(super) fn new(
+        launch: startup::Mode,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Self {
+        let policy = if launch == startup::Mode::Normal {
+            cx.global::<LayoutState>().policy
+        } else {
+            Policy::default()
+        };
+        let (default, min) = limits(&platform::options(cx));
+        cx.observe_window_bounds(window, Desktop::settle_placement)
+            .detach();
+        cx.observe_window_display(window, Desktop::settle_placement)
+            .detach();
+        cx.observe_window_visibility(window, |view, visibility, window, cx| {
+            if visibility.is_visible() {
+                view.settle_placement(window, cx);
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                view.capture_placement(window, cx);
+            }
+        })
+        .detach();
+        let handle = window.window_handle();
+        let displays = cx.observe_displays(move |_, cx| {
+            // Display events can arrive inside a window update.
+            cx.defer(move |cx| {
+                if let Some(handle) = handle.downcast::<Desktop>() {
+                    let _ = handle.update(cx, Desktop::settle_placement);
+                }
+            });
+        });
+        let mut pin = native::Topmost::default();
+        let result = pin.set(window, policy.pin.wanted(false));
+        cx.defer_in(window, move |view, window, cx| {
+            view.capture_placement(window, cx);
+            view.settle_placement(window, cx);
+            if let Err(message) = result {
+                view.message = Some(message);
+                cx.notify();
+            }
+        });
+        Self {
+            policy,
+            default,
+            min,
+            saved: None,
+            last: None,
+            cycle: Cycle::default(),
+            pin,
+            timed: false,
+            source: None,
+            zoom: None,
+            requested: None,
+            audience: None,
+            pending: None,
+            settle: None,
+            idle: None,
+            chrome: idle::Idle::default(),
+            _displays: displays,
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn close_placement(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.capture_placement(window, cx);
+        self.placement.idle = None;
+        self.placement.settle = None;
+        self.placement.pending = None;
+        // A slow media shutdown must not leave a floating, unresponsive window.
+        let _ = self.placement.pin.set(window, false);
+    }
+
+    pub(super) fn capture_placement(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed || !window.is_visible() {
+            return;
+        }
+        let Some(display) = window.display(cx) else {
+            return;
+        };
+        let presentation = mode(window);
+        let normal = if presentation == Mode::Windowed {
+            window.bounds()
+        } else {
+            window.inner_window_bounds().get_bounds()
+        };
+        let sample = Saved {
+            normal: rect(normal),
+            display: screen(display.as_ref()).uuid,
+            mode: presentation,
+        };
+        record(&mut self.placement.saved, sample);
+        if self.mode == startup::Mode::Normal
+            && let Some(saved) = self.placement.saved
+        {
+            let id = window.window_handle().window_id();
+            let state = cx.global_mut::<LayoutState>();
+            if window.is_window_active() {
+                state.activate(id);
+            }
+            state.remember(id, saved);
+        }
+    }
+
+    fn settle_placement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
+        let delay = cx.background_executor().timer(Duration::from_millis(160));
+        self.placement.settle = Some(cx.spawn_in(window, async move |view, cx| {
+            delay.await;
+            let _ = view.update_in(cx, Self::reconcile_placement);
+        }));
+    }
+
+    fn reconcile_placement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
+        // A removed display can make the window invisible. Wait for at
+        // least one replacement display, but not for a paint on the old one.
+        if window.is_fullscreen()
+            && self
+                .placement
+                .audience
+                .is_some_and(|id| cx.find_display(id).is_none())
+            && cx.primary_display().is_some()
+        {
+            self.placement.audience = None;
+            self.placement.pending = None;
+            self.placement.last = None;
+            window.toggle_fullscreen();
+            self.message = Some("全屏显示器已断开，已请求恢复窗口");
+            cx.notify();
+            return;
+        }
+        if !window.is_visible() {
+            return;
+        }
+        let prior = self.placement.saved;
+        self.capture_placement(window, cx);
+        self.window_activity(window, cx);
+        let Some(now) = output(window, cx) else {
+            return;
+        };
+        let previous = self.placement.last.replace(now);
+        if window.is_fullscreen() {
+            self.placement.last = None;
+            self.placement.audience.get_or_insert(now.id);
+            return;
+        }
+        self.placement.audience = None;
+        if window.is_maximized() {
+            self.placement.last = None;
+            return;
+        }
+        let current = rect(window.bounds());
+        if !current.valid() {
+            return;
+        }
+        let requested = self.placement.requested.take();
+        if previous != Some(now) {
+            let scale = self
+                .placement
+                .zoom
+                .or(self.placement.policy.fit.then_some(Scale::Current));
+            if let (Some(scale), Some((id, _))) = (scale, self.placement.source) {
+                self.place(commands::Goal::Scale(scale, id), window, cx);
+            } else {
+                let planned = current.constrain(now.work, self.placement.min);
+                if !planned.near(current, 0.75) {
+                    self.place(commands::Goal::Bounds(planned), window, cx);
+                }
+            }
+        } else if let Some(saved) = requested.or(prior.map(|s| s.normal))
+            && ((saved.w - current.w).abs() > 1. || (saved.h - current.h).abs() > 1.)
+        {
+            self.placement.zoom = None;
+            if requested.is_none()
+                && self.placement.policy.fit
+                && let Some((id, _)) = self.placement.source
+            {
+                self.place(commands::Goal::Scale(Scale::Current, id), window, cx);
+            }
+        }
+    }
+
+    fn scaled(&self, scale: Scale, current: Rect, output: Output) -> Option<Rect> {
+        let (_, picture) = self.placement.source?;
+        let chrome = platform::TITLE_HEIGHT
+            + super::TIMELINE_HEIGHT
+            + super::TRANSPORT_HEIGHT
+            + self.inputs.bar_height();
+        target(
+            scale,
+            picture,
+            output.dpi,
+            output.work,
+            current,
+            self.placement.min,
+            (0., chrome),
+        )
+    }
+
+    /// Observe only accepted backend state. Pictures and album art never
+    /// cause timed pinning or an automatic video resize.
+    pub(super) fn placement_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let timed = self.player.phase() == Phase::Playing && !self.player.state().still_image;
+        if self.placement.timed != timed {
+            self.placement.timed = timed;
+            if let Err(message) = self
+                .placement
+                .pin
+                .set(window, self.placement.policy.pin.wanted(timed))
+            {
+                self.message = Some(message);
+            }
+            self.window_activity(window, cx);
+        }
+        let media = self.media.as_ref().map(|m| m.id());
+        let source = media.zip(self.video.layout().map(|layout| layout.display_pixels()));
+        if self.placement.source == source {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.placement.source, source);
+        self.window_activity(window, cx);
+        self.placement.requested = None;
+        let Some((id, _)) = source else {
+            self.placement.zoom = None;
+            return;
+        };
+        let fresh = previous.is_none_or(|(was, _)| was != id);
+        if fresh {
+            self.placement.zoom = None;
+        }
+        if mode(window) != Mode::Windowed {
+            return;
+        }
+        if fresh {
+            match self.placement.policy.open {
+                Open::Resize(scale) => self.placement.zoom = Some(scale),
+                Open::Fullscreen => {
+                    self.placement.audience = window.display(cx).map(|d| d.id());
+                    window.toggle_fullscreen();
+                    return;
+                }
+                Open::Keep => {}
+            }
+        }
+        if let Some(scale) =
+            self.placement
+                .zoom
+                .or(self.placement.policy.fit.then_some(Scale::Current))
+        {
+            self.place(commands::Goal::Scale(scale, id), window, cx);
+        }
+    }
+}

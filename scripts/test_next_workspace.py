@@ -1,4 +1,4 @@
-"""Executable boundaries for M0-3a. Do not derive the oracle from Cargo.toml."""
+"""Executable boundaries for the layers actually wired into Iris Next."""
 from copy import deepcopy
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,6 +18,24 @@ checks = module_from_spec(spec)
 spec.loader.exec_module(checks)
 
 
+# Keep this independent of Cargo.toml and the gate. The updater has its own
+# executable. No direct desktop -> updater edge or import tool is wired yet.
+EXPECTED_EDGES = {
+    "iris": {"iris-app", "iris-base", "iris-media", "iris-data", "iris-plugin-host"},
+    "iris-app": {"iris-core", "iris-base"},
+    "iris-core": set(),
+    "iris-media": {"iris-core", "iris-base", "iris-mpv"},
+    "iris-mpv": set(),
+    "iris-base": set(),
+    "iris-data": {"iris-core", "iris-base"},
+    "iris-plugin-host": {"iris-core", "iris-base", "iris-api"},
+    "iris-cli": {"iris-api"},
+    "iris-updater": {"iris-base"},
+    "iris-api": set(),
+    "iris-plugin-sdk": {"iris-api"},
+}
+
+
 def cargo(root, *args):
     return subprocess.run(
         ["cargo", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
@@ -24,15 +43,147 @@ def cargo(root, *args):
     )
 
 
+class LayerBoundaryTests(unittest.TestCase):
+    """Offline Cargo metadata and tree examples, including target-specific aliases."""
+
+    def setUp(self):
+        paths = {name: ROOT / "crates" / name for name in EXPECTED_EDGES}
+        paths.update({"iris": ROOT / "apps/desktop", "iris-cli": ROOT / "tools/cli"})
+        self.packages = {
+            owner: dict(manifest_path=str(paths[owner] / "Cargo.toml"), features={},
+                        dependencies=[dict(name=name, path=str(paths[name])) for name in sorted(deps)])
+            for owner, deps in EXPECTED_EDGES.items()
+        }
+        self.packages["iris"]["targets"] = [
+            {"name": "plugin_ui_probe", "kind": ["example"], "required-features": ["devtools"]}]
+        self.packages["iris"]["features"] = {"devtools": []}
+        self.packages["iris-api"]["dependencies"].append(dict(name="serde"))
+        self.packages["iris-data"]["dependencies"].extend([dict(name="rusqlite"), dict(name="image")])
+
+    def test_only_wired_layers_are_allowed_in_every_dependency_table(self):
+        checks.check_workspace_edges(self.packages)
+        for owner, allowed in EXPECTED_EDGES.items():
+            pkg = self.packages[owner]
+            deps = pkg["dependencies"]
+            for target in sorted(EXPECTED_EDGES.keys() - allowed - {owner}):
+                for kind in (None, "dev", "build"):
+                    edge = dict(name=target, rename="alias", kind=kind, optional=kind != "dev", target="cfg(windows)")
+                    with self.subTest(owner=owner, target=target, kind=kind), patch.dict(pkg, dependencies=deps + [edge]):
+                        with self.assertRaisesRegex(AssertionError, f"alias .*{target}.*{owner} forbidden workspace"):
+                            checks.check_workspace_edges(self.packages)
+            for dep in deps:
+                if dep["name"] not in allowed:
+                    continue
+                for change in (dict(kind="dev"), dict(kind="build"), dict(optional=True), dict(target="cfg(unix)")):
+                    with self.subTest(owner=owner, target=dep["name"], change=change), patch.dict(dep, change):
+                        with self.assertRaisesRegex(AssertionError, f"{owner} missing required.*{dep['name']}"):
+                            checks.check_workspace_edges(self.packages)
+
+    def test_headless_adapters_do_not_import_each_other_or_a_desktop(self):
+        for owner in ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater"):
+            tree = f"{owner} v0.0.67\n" + "".join(f"|-- {dep} v0.0.1\n" for dep in sorted(EXPECTED_EDGES[owner]))
+            if owner == "iris-data":
+                tree += "|-- image v0.25.0\n|-- rusqlite v0.42.0\n|   `-- libsqlite3-sys v0.1.0\n"
+            checks.check_no_transitive_gpui(tree, owner)
+            forbidden = EXPECTED_EDGES.keys() - EXPECTED_EDGES[owner] - {owner}
+            forbidden.update({"gpui_platform_windows", "accesskit"})
+            if owner != "iris-data":
+                forbidden.update({"rusqlite", "libsqlite3-sys"})
+            for name in sorted(forbidden):
+                with self.subTest(owner=owner, name=name):
+                    prefix = tree + "`-- helper v1\n    [build-dependencies]\n"
+                    with self.assertRaisesRegex(AssertionError, f"{owner}.*helper .* -> {name}") as error:
+                        checks.check_no_transitive_gpui(prefix + f"    `-- {name} v1\n", owner)
+                    self.assertIn(f"cargo tree --offline --locked -p {owner}", str(error.exception))
+                    pkg = self.packages[owner]
+                    edge = dict(name=name, kind="build", rename="alias", target="cfg(windows)", optional=True)
+                    with patch.dict(pkg, dependencies=pkg["dependencies"] + [edge]):
+                        with self.assertRaisesRegex(AssertionError, f"alias .*{name}.*{owner} forbidden"):
+                            checks.check_workspace_edges(self.packages)
+        for owner in ("iris-app", "iris-media"):
+            with self.assertRaisesRegex(AssertionError, f"{owner}.*iris-data"):
+                checks.check_no_transitive_gpui(f"{owner} v1\n`-- helper v1\n    `-- iris-data v1", owner)
+
+    def test_prepare_covers_every_audited_tree_and_does_not_merge_their_checks(self):
+        with patch.object(checks.sys, "argv", ["check-project.py", "--prepare"]), \
+                patch.object(checks.subprocess, "run") as run:
+            checks.main()
+        prepared = [call.args[0] for call in run.call_args_list]
+        for owner in ("iris-app", "iris-media", "iris-data", "iris-plugin-host", "iris-cli", "iris-updater"):
+            with self.subTest(owner=owner):
+                offline = checks.TREE_ARGS[owner]
+                self.assertEqual(offline[:2], ["-p", owner])
+                self.assertEqual(offline.count("-p"), 1)
+                selected, = (cmd for cmd in prepared if owner in cmd)
+                for args in (offline, selected):
+                    self.assertEqual(args[args.index("-e") + 1], "normal,build,dev")
+                    self.assertEqual(args[args.index("--target") + 1], "all")
+                    self.assertIn("--all-features", args)
+
+    def test_manifest_or_source_changes_cannot_select_the_script_only_path(self):
+        spec = spec_from_file_location("ci_changes", ROOT / "scripts/ci-changes.py")
+        changes = module_from_spec(spec)
+        spec.loader.exec_module(changes)
+        crates = changes.official_crates((ROOT / changes.PLUGIN_BUILDER).read_bytes())
+        scripts = ["scripts/check-project.py", "scripts/test_next_workspace.py"]
+        self.assertTrue(changes.classify(scripts, crates).scripts_only)
+        for owner in ("iris-app", "iris-data", "iris-plugin-host", "iris-cli"):
+            manifest = Path(self.packages[owner]["manifest_path"]).relative_to(ROOT)
+            entry = manifest.parent / "src" / ("main.rs" if owner == "iris-cli" else "lib.rs")
+            for path in (manifest, entry):
+                with self.subTest(path=path):
+                    selection = changes.classify([*scripts, path.as_posix()], crates)
+                    self.assertFalse(selection.docs_only or selection.scripts_only)
+                    self.assertTrue(selection.official_plugins_changed)
+
+    def test_default_features_and_release_profiles_cannot_open_control_paths(self):
+        checks.check_devtools_gates(self.packages, ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater", "iris-api"):
+                with self.subTest(name=name):
+                    features = {"default": ["first"], "first": ["second"], "second": ["devtools"], "devtools": []}
+                    with patch.dict(self.packages[name]["features"], features):
+                        with self.assertRaisesRegex(AssertionError, f"{name} enables devtools by default"):
+                            checks.check_default_devtools(self.packages)
+                    (root / "Cargo.toml").write_text(
+                        f"[profile.release.package.{name}]\ndebug-assertions = true\n", encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, f"{name} enables debug assertions"):
+                        checks.check_devtools_gates(self.packages, root)
+        with patch.dict(self.packages["iris-plugin-host"]["features"], {"devtools": []}):
+            with self.assertRaisesRegex(AssertionError, "iris-plugin-host must not define a devtools feature"):
+                checks.check_devtools_gates(self.packages, ROOT)
+
+    def test_renamed_target_and_build_edges_cannot_activate_diagnostics(self):
+        cli = self.packages["iris-cli"]
+        api = self.packages["iris-api"]
+        api["features"] = {"trace": ["devtools"], "devtools": []}
+        dep = cli["dependencies"][0]
+        dep.update(rename="wire", uses_default_features=False, target="cfg(windows)", optional=True)
+        cli["features"] = {"default": ["wire?/trace"], "devtools": ["dep:wire"]}
+        checks.check_default_devtools(self.packages)
+        cli["features"]["default"].append("dep:wire")
+        for kind in (None, "build"):
+            dep["kind"] = kind
+            with self.subTest(kind=kind), self.assertRaisesRegex(AssertionError, "iris-api enables devtools"):
+                checks.check_default_devtools(self.packages)
+        cli["features"] = {}
+        dep.update(kind="dev", optional=False, features=["trace"])
+        checks.check_default_devtools(self.packages)
+
+
 class DependencyDiagnosticsTests(unittest.TestCase):
     """Exercise Cargo's resolved names independently of the current checkout's graph."""
 
     def setUp(self):
         self.core = ROOT / "crates/iris-core"
+        base = ROOT / "crates/iris-base"
         self.packages = {
             "iris-core": dict(manifest_path=str(self.core / "Cargo.toml"), dependencies=[]),
+            "iris-base": dict(manifest_path=str(base / "Cargo.toml"), dependencies=[]),
             "iris-app": dict(manifest_path=str(ROOT / "crates/iris-app/Cargo.toml"),
-                             dependencies=[dict(name="iris-core", path=str(self.core))]),
+                             dependencies=[dict(name="iris-core", path=str(self.core)),
+                                           dict(name="iris-base", path=str(base))]),
         }
 
     def test_direct_dependency_names_the_manifest_table_and_renamed_key(self):
@@ -56,7 +207,7 @@ class DependencyDiagnosticsTests(unittest.TestCase):
             ([], "missing required production edges", "Restore", "[dependencies]"),
             ([dict(name="iris-core", kind="dev", rename="fixture")], "iris-core", "Restore",
              "[dev-dependencies] fixture"),
-            ([dict(name="iris-core", path=str(ROOT / "private-copy"))], "from the workspace", 'path = "../iris-core"',
+            ([dict(name="iris-core", path=str(ROOT / "private-copy")), edges[1]], "from the workspace", 'path = "../iris-core"',
              "crates/iris-core"),
             (edges + [dict(name="iris-media")], "forbidden workspace", "Remove", "[dependencies] iris-media"),
             (edges + [dict(name="accesskit", rename="reader")], "forbidden backend or UI", "Remove",
@@ -120,9 +271,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(Path(self.packages["iris"]["manifest_path"]), entry)
         self.assertEqual(self.metadata["workspace_default_members"], [self.packages["iris"]["id"]])
         self.assertFalse((ROOT / "crates/iris/Cargo.toml").exists())
-        for key, required in (("iris", "iris-app"), ("iris", "iris-base"), ("iris", "iris-media"),
-                              ("iris-app", "iris-core")):
-            self.assertIn(required, {d["name"] for d in self.packages[key]["dependencies"] if not d["kind"]})
+        self.assertEqual(Path(self.packages["iris-cli"]["manifest_path"]), ROOT / "tools/cli/Cargo.toml")
+        for name in ("iris-data", "iris-plugin-host"):
+            self.assertEqual(Path(self.packages[name]["manifest_path"]), ROOT / "crates" / name / "Cargo.toml")
+        for owner, required in EXPECTED_EDGES.items():
+            with self.subTest(owner=owner):
+                actual = {d["name"] for d in self.packages[owner]["dependencies"] if d["name"] in self.packages
+                          and not d["kind"] and not d["optional"] and not d["target"]}
+                self.assertEqual(actual, required)
 
     def test_pure_domain_and_headless_application(self):
         self.assertEqual([d["name"] for d in self.packages["iris-core"]["dependencies"]], [])
@@ -130,7 +286,7 @@ class WorkspaceTests(unittest.TestCase):
                        "-p", "iris-app", "-e", "normal,build,dev", "--prefix", "none", "--format", "{p}")
         self.assertEqual(result.returncode, 0, result.stderr)
         found = {line.split()[0] for line in result.stdout.splitlines() if line}
-        self.assertFalse(found & {"iris-mpv", "iris-media", "iris-plugin-host", "iris-updater", "wasmtime",
+        self.assertFalse(found & {"iris-mpv", "iris-media", "iris-data", "iris-plugin-host", "iris-updater", "wasmtime",
                                   "rusqlite", "libsqlite3-sys", "reqwest", "gpui"})
 
     def test_an_outdated_lock_is_rejected_without_rewriting(self):
@@ -169,7 +325,8 @@ class WorkspaceTests(unittest.TestCase):
                                                             optional=True, target="cfg(windows)"))
                     checks.check_workspace_edges(bad)
         bad = deepcopy(self.packages)
-        bad["iris-app"]["dependencies"][0]["path"] = str(ROOT / "other")
+        core = next(d for d in bad["iris-app"]["dependencies"] if d["name"] == "iris-core")
+        core["path"] = str(ROOT / "other")
         with self.assertRaisesRegex(AssertionError, "from the workspace"):
             checks.check_workspace_edges(bad)
         for name in ("gpui", "accesskit", "accesskit_windows", "iris-mpv", "iris-media", "rusqlite", "wasmtime", "reqwest"):

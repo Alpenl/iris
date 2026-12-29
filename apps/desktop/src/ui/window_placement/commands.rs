@@ -1,0 +1,340 @@
+//! Commands are resolved against the window at dispatch. Delayed work never
+//! falls back to another window, file or audience display.
+use super::geometry::{Next, Pin};
+use super::{Desktop, Mode, Rect, Scale, bounds, displays, mode, native, output, rect};
+use gpui::{App, Context, DisplayId, KeyDownEvent, Window};
+use iris_app::{LoadId, Phase};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub(super) enum Goal {
+    Bounds(Rect),
+    Center,
+    Scale(Scale, LoadId),
+    Audience(DisplayId),
+}
+
+enum Step {
+    Wait,
+    Done,
+    Apply(native::Apply),
+}
+
+impl Desktop {
+    fn prepare_placement(
+        &mut self,
+        goal: Goal,
+        unzoomed: &mut bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> Result<Step, &'static str> {
+        if self.player.phase() == Phase::Closed {
+            return Ok(Step::Done);
+        }
+        let motion = if let Goal::Audience(id) = goal {
+            if cx.find_display(id).is_none() {
+                return Err("目标显示器已断开");
+            }
+            if !window.is_fullscreen() {
+                return Ok(Step::Wait);
+            }
+            self.placement.audience = Some(id);
+            if window.display(cx).is_some_and(|d| d.id() == id) {
+                return Ok(Step::Done);
+            }
+            native::Move::Fullscreen(id)
+        } else {
+            if matches!(goal, Goal::Center) {
+                if window.is_fullscreen() {
+                    return Ok(Step::Wait);
+                }
+                if window.is_maximized() {
+                    if !*unzoomed {
+                        window.zoom_window();
+                        *unzoomed = true;
+                    }
+                    return Ok(Step::Wait);
+                }
+            }
+            if mode(window) != Mode::Windowed {
+                return Err("请先还原窗口再调整尺寸");
+            }
+            let now = output(window, cx).ok_or(native::FAILED)?;
+            let current = rect(window.bounds());
+            let min = self.placement.min;
+            let planned = match goal {
+                Goal::Center => now.work.centered(self.placement.default),
+                Goal::Bounds(rect) => rect,
+                Goal::Scale(scale, id) => {
+                    if !self.player.is_current(id) {
+                        return Ok(Step::Done);
+                    }
+                    self.scaled(scale, current, now)
+                        .ok_or("没有可用于缩放的视频画面")?
+                }
+                Goal::Audience(_) => return Err(native::NO_DISPLAY),
+            }
+            .constrain(now.work, min);
+            if !planned.valid() {
+                return Err(native::FAILED);
+            }
+            if current.near(planned, 0.25) {
+                return Ok(Step::Done);
+            }
+            self.placement.requested = Some(planned);
+            native::Move::Windowed(bounds(planned))
+        };
+        Ok(native::prepare(window, motion)?.map_or(Step::Done, Step::Apply))
+    }
+
+    pub(super) fn place(&mut self, goal: Goal, window: &mut Window, cx: &mut Context<Self>) {
+        // Let GPUI capture the original normal frame and maximized state
+        // *before* moving the fullscreen HWND. Esc restores the source monitor.
+        if (matches!(goal, Goal::Audience(_)) && !window.is_fullscreen())
+            || (matches!(goal, Goal::Center) && window.is_fullscreen())
+        {
+            self.capture_placement(window, cx);
+            window.toggle_fullscreen();
+        }
+        self.placement.pending = Some(cx.spawn_in(window, async move |view, cx| {
+            let start = Instant::now();
+            let mut unzoomed = false;
+            let outcome = loop {
+                match view.update_in(cx, |view, window, cx| {
+                    view.prepare_placement(goal, &mut unzoomed, window, cx)
+                }) {
+                    Err(_) => return,
+                    Ok(Err(reason)) => break Err(reason),
+                    Ok(Ok(Step::Done)) => return,
+                    // No yield between checking the live target and applying
+                    // the operation outside the reentrant GPUI borrow.
+                    Ok(Ok(Step::Apply(apply))) => break apply(),
+                    Ok(Ok(Step::Wait)) => {
+                        if start.elapsed() >= Duration::from_secs(2) {
+                            break Err("系统未完成全屏切换");
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(32))
+                            .await;
+                    }
+                }
+            };
+            if let Err(reason) = outcome {
+                let _ = view.update(cx, |view, cx| {
+                    if view.player.phase() != Phase::Closed {
+                        view.placement.requested = None;
+                        view.message = Some(reason);
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    pub(in crate::ui) fn toggle_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
+            return;
+        }
+        self.placement.pending = None;
+        self.capture_placement(window, cx);
+        self.cancel_preview(cx);
+        self.cancel_speed(cx);
+        if !window.is_fullscreen() {
+            self.placement.audience = window.display(cx).map(|d| d.id());
+        }
+        window.toggle_fullscreen();
+    }
+
+    fn cycle_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(now) = output(window, cx) else {
+            return;
+        };
+        let p = &mut self.placement;
+        let default = now.work.centered(p.default).constrain(now.work, p.min);
+        p.zoom = None;
+        match p.cycle.next(
+            mode(window),
+            rect(window.bounds()),
+            default,
+            now.work,
+            p.min,
+        ) {
+            Next::Windowed(_) if window.is_fullscreen() => self.place(Goal::Center, window, cx),
+            Next::Windowed(r) => self.place(Goal::Bounds(r), window, cx),
+            Next::Fullscreen => self.toggle_display(window, cx),
+        }
+    }
+
+    fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) -> &'static str {
+        if !native::CAN_PIN {
+            return native::NO_PIN;
+        }
+        let next = self.placement.policy.pin.toggle();
+        match self
+            .placement
+            .pin
+            .set(window, next.wanted(self.placement.timed))
+        {
+            Ok(()) => {
+                self.placement.policy.pin = next;
+                if self.mode == crate::startup::Mode::Normal {
+                    cx.global_mut::<super::LayoutState>().edit_pin(next);
+                }
+                if next == Pin::Always {
+                    "此窗口已置顶"
+                } else {
+                    "已取消此窗口置顶"
+                }
+            }
+            Err(reason) => reason,
+        }
+    }
+
+    pub(in crate::ui) fn window_key(
+        &mut self,
+        owner: Option<LoadId>,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
+            return false;
+        }
+        let stroke = &event.keystroke;
+        let m = stroke.modifiers;
+        let name = stroke.key.as_str();
+        let was_hidden = self.hide_chrome(window);
+        self.window_activity(window, cx);
+        if was_hidden && name == "tab" && !m.alt && !m.control && !m.platform {
+            let first = if m.shift {
+                &self.new_window_focus
+            } else {
+                &self.open_focus
+            };
+            window.focus(first, cx);
+            return true;
+        }
+        if m.control || m.platform {
+            if name == "b" && m.shift && !m.alt && (m.control != m.platform) {
+                self.message = Some("当前窗口系统不支持在运行中切换窗口边框");
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if m.alt && m.shift {
+            let Some((id, _)) = self.placement.source else {
+                return false;
+            };
+            if owner != Some(id) || !self.player.is_current(id) {
+                return false;
+            }
+            let scale = match name {
+                "0" => Scale::Fit,
+                "1" => Scale::Half,
+                "2" => Scale::Actual,
+                "3" => Scale::OneAndHalf,
+                "4" => Scale::Double,
+                _ => return false,
+            };
+            if !event.is_held {
+                if mode(window) == Mode::Windowed {
+                    self.placement.zoom = Some(scale);
+                    self.place(Goal::Scale(scale, id), window, cx);
+                } else {
+                    self.message = Some("请先还原窗口再调整尺寸");
+                    cx.notify();
+                }
+            }
+            return true;
+        }
+        if m.alt
+            || m.shift
+            || !matches!(name, "f" | "f11" | "f12" | "t" | "enter")
+            || (name == "enter" && !self.focus.is_focused(window))
+        {
+            return false;
+        }
+        if event.is_held {
+            return true;
+        }
+        match name {
+            "f" => self.toggle_display(window, cx),
+            "enter" => self.cycle_size(window, cx),
+            "t" => self.message = Some(self.toggle_pin(window, cx)),
+            "f11" | "f12" if native::CAN_PRESENT => {
+                let index = usize::from(name == "f12");
+                if let Some(display) = displays(cx).get(index) {
+                    self.cancel_preview(cx);
+                    self.cancel_speed(cx);
+                    self.place(Goal::Audience(display.id()), window, cx);
+                } else {
+                    self.message = Some("目标显示器不可用");
+                }
+            }
+            _ => self.message = Some(native::NO_DISPLAY),
+        }
+        cx.notify();
+        true
+    }
+
+    fn may_hide(&self, window: &Window) -> bool {
+        if !window.is_fullscreen()
+            || !self.placement.timed
+            || self.video.layout().is_none()
+            || !self.focus.is_focused(window)
+            || self.modal_open()
+            || self.choosing
+            || self.player.phase() != Phase::Playing
+        {
+            return false;
+        }
+        let y = f32::from(window.mouse_position().y);
+        !window.is_window_hovered()
+            || (y > crate::platform::TITLE_HEIGHT + self.inputs.bar_height()
+                && y < f32::from(window.viewport_size().height)
+                    - crate::ui::TIMELINE_HEIGHT
+                    - crate::ui::TRANSPORT_HEIGHT)
+    }
+
+    pub(in crate::ui) fn hide_chrome(&self, window: &Window) -> bool {
+        self.placement.chrome.hidden && self.may_hide(window)
+    }
+
+    pub(in crate::ui) fn window_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let can_hide = self.may_hide(window);
+        if self.placement.chrome.hidden {
+            cx.notify();
+        }
+        self.placement
+            .chrome
+            .activity(Instant::now(), self.placement.policy.hide, can_hide);
+        if !can_hide {
+            self.placement.idle = None;
+            return;
+        }
+        // Keep at most one timer during a pointer drag.
+        if self.placement.idle.is_some() {
+            return;
+        }
+        let mut delay = self.placement.policy.hide;
+        self.placement.idle = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = view.update_in(cx, |view, window, cx| {
+                    let can_hide = view.may_hide(window);
+                    let next = view.placement.chrome.tick(Instant::now(), can_hide);
+                    if next.is_none() {
+                        view.placement.idle = None;
+                    }
+                    if view.placement.chrome.hidden {
+                        cx.notify();
+                    }
+                    next
+                });
+                let Ok(Some(remaining)) = next else { break };
+                delay = remaining;
+            }
+        }));
+    }
+}

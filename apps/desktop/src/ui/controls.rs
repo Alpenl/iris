@@ -15,7 +15,7 @@ use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, Orientation, Pixels, Role,
     Window, div, prelude::*, px, relative, rgb, rgba, svg,
 };
-use iris_app::{Action, LoadId, Phase, PlaybackMode, QueueStep};
+use iris_app::{Action, LoadId, Phase, PlaybackMode, QueueStep, shortcuts::Focus};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 const PLAY: &[u8] = include_bytes!("../../../../Resources/Icons/play.svg");
@@ -27,6 +27,10 @@ const EXIT_FULL: &[u8] = include_bytes!("../../../../Resources/Icons/fullscreen-
 const AUDIO: &[u8] = include_bytes!("../../../../Resources/Icons/audio.svg");
 const SOUND: &[u8] = include_bytes!("../../../../Resources/Icons/volume.svg");
 const SILENT: &[u8] = include_bytes!("../../../../Resources/Icons/volume-mute.svg");
+
+fn compact(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) < 640.
+}
 
 #[derive(Clone, Copy)]
 enum Button {
@@ -91,17 +95,26 @@ fn fraction(position: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
 }
 
 impl Desktop {
+    pub(super) fn progress_drag(&self) -> bool {
+        self.timeline.pressing()
+    }
+
     fn activate(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
+        if self.hide_chrome(window)
+            || self.modal_open()
+            || self.choosing
+            || self.player.phase() == Phase::Closed
+        {
             return;
         }
+        self.gallery.cancel_drag(cx);
         match button {
             Button::Open => self.choose(false, window, cx),
             Button::NewWindow => self.new_window(window, cx),
             Button::Toggle => self.perform(Action::Toggle, cx),
             Button::Audio => self.show_audio(window, cx),
             Button::Mute => self.perform(self.player.toggle_mute(), cx),
-            Button::Screen => window.toggle_fullscreen(),
+            Button::Screen => self.toggle_display(window, cx),
         }
     }
 
@@ -166,9 +179,10 @@ impl Desktop {
         .hover(|s| s.bg(rgb(HOVER)))
         .focus_visible(|s| s.border_color(rgb(ACCENT)).bg(rgb(HOVER)))
         .child(svg().data(icon).size(px(16.)).text_color(rgb(TEXT)))
-        .when(matches!(button, Button::NewWindow), |v| {
-            v.gap(px(4.)).px(px(6.)).child(label)
-        })
+        .when(
+            matches!(button, Button::NewWindow) && !compact(window),
+            |v| v.gap(px(4.)).px(px(6.)).child(label),
+        )
         .when(large, |v| v.child(label))
     }
 
@@ -334,6 +348,7 @@ impl Desktop {
     fn queue_key(
         &mut self,
         event: &KeyDownEvent,
+        focus: Focus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -367,25 +382,18 @@ impl Desktop {
         let step = match stroke.key.as_str() {
             "pageup" => QueueStep::Previous,
             "pagedown" => QueueStep::Next,
-            "left" if photo && !self.inputs.focused(window) => QueueStep::Previous,
-            "right" if photo && !self.inputs.focused(window) => QueueStep::Next,
-            "space"
-                if self.player.state().still_image
-                    && !self.inputs.focused(window)
-                    && !self.photo.button_focused(window)
-                    && !self.screen_focus.is_focused(window)
-                    && !self.open_focus.is_focused(window)
-                    && !self.help_focus.is_focused(window)
-                    && !self.new_window_focus.is_focused(window) =>
-            {
+            "left" if photo && focus != Focus::InputList => QueueStep::Previous,
+            "right" if photo && focus != Focus::InputList => QueueStep::Next,
+            "space" if self.player.state().still_image && focus == Focus::Content => {
                 QueueStep::Next
             }
             _ => return false,
         };
-        if !event.is_held
-            && let Some(action) = self.player.step_queue(step)
-        {
-            self.queue_action(action, window, cx);
+        if !event.is_held {
+            self.checkpoint_progress(cx);
+            if let Some(action) = self.player.step_queue(step) {
+                self.queue_action(action, window, cx);
+            }
         }
         true
     }
@@ -397,15 +405,30 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.is_some() {
+            self.palette_key(key, window, cx);
+            return;
+        }
         let stroke = &key.keystroke;
         let modifiers = stroke.modifiers;
-        let closing = (modifiers.platform || modifiers.control)
-            && modifiers.number_of_modifiers() == 1
+        let closing = modifiers == gpui::Modifiers::secondary_key(cx)
             && matches!(stroke.key.as_str(), "q" | "w");
         if !closing && self.player.phase() == Phase::Closed {
             return;
         }
         if !closing {
+            if self.document.is_some() {
+                self.document_key(key, window, cx);
+                return;
+            }
+            if self.details.is_open() {
+                self.details_key(key, window, cx);
+                return;
+            }
+            if self.plugins.is_some() {
+                self.plugins_key(key, window, cx);
+                return;
+            }
             if self.feedback.is_some() {
                 self.feedback_key(key, window, cx);
                 return;
@@ -418,6 +441,10 @@ impl Desktop {
                 self.speed_menu_key(key, window, cx);
                 return;
             }
+            if self.subtitles.is_open() {
+                self.subtitle_key(key, window, cx);
+                return;
+            }
             if self.audio_controls.is_open() {
                 self.audio_panel_key(key, window, cx);
                 return;
@@ -425,8 +452,43 @@ impl Desktop {
             if self.choosing {
                 return;
             }
+            if stroke.key == "f6" {
+                self.window_activity(window, cx);
+            }
+            if self.gallery_key(key, window, cx) {
+                return;
+            }
+            self.gallery.cancel_drag(cx);
         }
-        if self.chapter_key(owner, key, window, cx) || self.queue_key(key, window, cx) {
+        let focus = if self.inputs.focused(window) {
+            Focus::InputList
+        } else if self.timeline.focus.is_focused(window) {
+            Focus::Timeline
+        } else if self.volume_focus.is_focused(window) {
+            Focus::Volume
+        } else if self.focus.is_focused(window) || window.focused(cx).is_none() {
+            Focus::Content
+        } else {
+            // The remaining mounted controls own their activation keys,
+            // including the load-local chapter buttons and the gallery.
+            Focus::Button
+        };
+        let routed;
+        let key = if closing {
+            key
+        } else {
+            let Some(mapped) = self.shortcut_down(owner, focus, key, window, cx) else {
+                return;
+            };
+            routed = mapped;
+            &routed
+        };
+        let stroke = &key.keystroke;
+        let modifiers = stroke.modifiers;
+        if self.window_key(owner, key, window, cx)
+            || self.chapter_key(owner, key, window, cx)
+            || self.queue_key(key, focus, window, cx)
+        {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -441,18 +503,6 @@ impl Desktop {
                     self.request_close(window, cx);
                 }
             }
-        } else if modifiers == gpui::Modifiers::secondary_key(cx) && stroke.key == "n" {
-            if !key.is_held {
-                self.new_window(window, cx);
-            }
-        } else if (modifiers.platform || modifiers.control)
-            && stroke.key == "g"
-            && !modifiers.alt
-            && !still
-        {
-            self.begin_jump(window, cx);
-        } else if (modifiers.platform || modifiers.control) && stroke.key == "o" {
-            self.choose(modifiers.shift, window, cx);
         } else if modifiers.platform || modifiers.control {
             return;
         } else if !modifiers.alt
@@ -474,30 +524,14 @@ impl Desktop {
         {
             self.perform(action, cx);
         } else {
-            let button_focused = self.inputs.focused(window)
-                || [
-                    &self.open_focus,
-                    &self.new_window_focus,
-                    &self.toggle_focus,
-                    &self.timeline.jump,
-                    &self.speed_focus,
-                    &self.audio_controls.settings,
-                    &self.audio_controls.mute,
-                    &self.screen_focus,
-                    &self.help_focus,
-                ]
-                .iter()
-                .any(|handle| handle.is_focused(window));
             match stroke.key.as_str() {
                 _ if !still && self.speed_key(key, window, cx) => {}
                 "escape" if self.timeline.pressing() => self.cancel_preview(cx),
                 "escape" if self.speed.is_holding() => self.cancel_speed(cx),
                 "tab" if modifiers.shift => window.focus_prev(cx),
                 "tab" => window.focus_next(cx),
-                "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
+                "escape" if window.is_fullscreen() => self.toggle_display(window, cx),
                 "escape" => window.focus(&self.focus, cx),
-                // GPUI already activates the focused button once on key-up.
-                "space" if !button_focused && !key.is_held => self.perform(Action::Toggle, cx),
                 "home" | "end" if self.timeline.focus.is_focused(window) && !key.is_held => {
                     if let Some(range) = self.timeline_range() {
                         let ratio = if stroke.key == "home" { 0. } else { 1. };
@@ -510,15 +544,6 @@ impl Desktop {
                         cx,
                     )
                 }
-                "," | "." if !modifiers.shift && self.player.state().can_step_frames => self
-                    .perform(
-                        if stroke.key == "." {
-                            Action::FrameForward
-                        } else {
-                            Action::FrameBack
-                        },
-                        cx,
-                    ),
                 "left" | "right" => self.adjust(
                     if self.volume_focus.is_focused(window) {
                         Slider::Volume
@@ -529,22 +554,6 @@ impl Desktop {
                     cx,
                 ),
                 "up" | "down" => self.adjust(Slider::Volume, stroke.key == "up", cx),
-                "m" if !modifiers.shift && !key.is_held => {
-                    self.perform(self.player.toggle_mute(), cx)
-                }
-                "a" if !modifiers.shift && !key.is_held => {
-                    if self
-                        .player
-                        .state()
-                        .audio
-                        .is_some_and(|track| track.count > 1)
-                    {
-                        self.perform(Action::CycleAudio, cx);
-                    } else if self.media.is_some() {
-                        self.message = Some("当前媒体没有其他音轨");
-                        cx.notify();
-                    }
-                }
                 _ => return,
             }
         }
@@ -561,12 +570,14 @@ impl Render for Desktop {
         let empty = matches!(phase, Phase::Empty | Phase::Failed);
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
+        let hide_chrome = self.hide_chrome(window);
+        let narrow = compact(window);
         let header = div()
             .flex_none()
             .h(px(TITLE_HEIGHT))
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(if narrow { 4. } else { 12. }))
             .pl(px(TITLE_INSET))
             .pr(px(8.))
             .bg(rgb(0x101113))
@@ -605,7 +616,10 @@ impl Render for Desktop {
                     }),
             )
             .when_some(
-                self.video.layout().and_then(super::video::status),
+                self.video
+                    .layout()
+                    .filter(|_| !narrow)
+                    .and_then(super::video::status),
                 |v, label| {
                     v.child(
                         div()
@@ -619,13 +633,15 @@ impl Render for Desktop {
                 },
             )
             .when(!empty, |v| v.child(self.button(Button::Open, window, cx)))
+            .child(self.gallery_button(cx))
+            .child(self.palette_button(cx))
             .child(
                 command_button(
                     "help-feedback",
                     "帮助与反馈",
                     &self.help_focus,
                     cx,
-                    Self::begin_feedback,
+                    Self::begin_help,
                 )
                 .px(px(6.))
                 .py(px(3.))
@@ -634,7 +650,7 @@ impl Render for Desktop {
                 .cursor_pointer()
                 .hover(|v| v.bg(rgb(HOVER)))
                 .focus_visible(|v| v.border_color(rgb(ACCENT)))
-                .child("帮助与反馈"),
+                .child(if narrow { "帮助" } else { "帮助与反馈" }),
             )
             .when(phase != Phase::Closed, |v| {
                 v.child(self.button(Button::NewWindow, window, cx))
@@ -657,6 +673,7 @@ impl Render for Desktop {
             self.video.compose(stage)
         };
         let stage = stage
+            .when(active && !still, |v| v.child(self.subtitle_lines()))
             .when(phase == Phase::Opening, |v| v.child("正在打开…"))
             .when_some(self.message, |v, message| {
                 v.child(
@@ -708,7 +725,7 @@ impl Render for Desktop {
         let navigation = self.chapter_bar(window, cx);
         let timeline = div()
             .id(&self.timeline.focus)
-            .h(px(20.))
+            .h(px(super::TIMELINE_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
@@ -732,27 +749,30 @@ impl Render for Desktop {
         // to it so retained system actions cannot affect a replacement item.
         let footer = div()
             .id(&self.speed_focus)
-            .h(px(36.))
+            .h(px(super::TRANSPORT_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
             .px(px(8.))
-            .gap(px(8.))
+            .gap(px(if narrow { 4. } else { 8. }))
             .child(self.button(Button::Toggle, window, cx))
-            .when_some(state.audio.filter(|track| track.count > 1), |v, track| {
-                let label = format!("音轨 {}/{}", track.ordinal, track.count);
-                v.child(
-                    div()
-                        .id("audio-track")
-                        .accessibility_id("audio-track")
-                        .role(Role::Status)
-                        .aria_label(label.clone())
-                        .text_color(rgb(SECONDARY))
-                        .child(label),
-                )
-            })
+            .when_some(
+                state.audio.filter(|track| !narrow && track.count > 1),
+                |v, track| {
+                    let label = format!("音轨 {}/{}", track.ordinal, track.count);
+                    v.child(
+                        div()
+                            .id("audio-track")
+                            .accessibility_id("audio-track")
+                            .role(Role::Status)
+                            .aria_label(label.clone())
+                            .text_color(rgb(SECONDARY))
+                            .child(label),
+                    )
+                },
+            )
             .child(self.speed_button(cx))
-            .when(state.audio_delay_ms != 0, |v| {
+            .when(!narrow && state.audio_delay_ms != 0, |v| {
                 let delay = audio::delay_label(state.audio_delay_ms);
                 v.child(
                     div()
@@ -764,6 +784,7 @@ impl Render for Desktop {
                 )
             })
             .child(div().flex_1())
+            .child(self.subtitle_button(cx))
             .child(self.button(Button::Audio, window, cx))
             .child(self.button(Button::Mute, window, cx))
             .child(self.slider(Slider::Volume, cx))
@@ -788,11 +809,11 @@ impl Render for Desktop {
             .text_color(rgb(TEXT))
             .bg(rgb(0x151619))
             .on_key_down(cx.listener(move |view, key, window, cx| view.key(owner, key, window, cx)))
+            .on_mouse_move(cx.listener(|view, _, window, cx| view.window_activity(window, cx)))
             .when(!self.modal_open() && !self.choosing, |v| {
                 v.on_drop(cx.listener(Self::drop_files))
             })
-            .capture_key_up(cx.listener(Self::speed_key_up))
-            .when(still, |v| v.on_key_up(cx.listener(Self::photo_key_up)))
+            .capture_key_up(cx.listener(Self::shortcut_up))
             .child(
                 div()
                     .id("playback-content")
@@ -805,10 +826,14 @@ impl Render for Desktop {
                         body.role(Role::Group)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     })
-                    .child(header)
-                    .when_some(self.input_bar(cx), |body, bar| body.child(bar))
-                    .child(stage)
-                    .when(active && !still, |v| v.child(timeline).child(footer))
+                    .when(!hide_chrome, |body| {
+                        body.child(header)
+                            .when_some(self.input_bar(cx), |body, bar| body.child(bar))
+                    })
+                    .child(self.gallery_stage(stage, window, cx))
+                    .when(active && !still && !hide_chrome, |v| {
+                        v.child(timeline).child(footer)
+                    })
                     .when(still, |v| {
                         v.child(self.photo_toolbar(window, cx).child(self.button(
                             Button::Screen,
@@ -821,11 +846,20 @@ impl Render for Desktop {
                 v.child(self.speed_menu(menu, cx))
             })
             .when_some(self.audio_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.subtitle_overlay(cx), |v, panel| v.child(panel))
+            .when_some(self.details_overlay(cx), |v, overlay| v.child(overlay))
+            .when_some(self.document_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.jump.as_ref(), |v, jump| {
                 v.child(self.jump_overlay(jump, cx))
             })
             .when_some(self.feedback.as_ref(), |v, feedback| {
                 v.child(self.feedback_overlay(feedback, cx))
+            })
+            .when_some(self.plugins.as_ref(), |v, panel| {
+                v.child(self.plugins_overlay(panel, window, cx))
+            })
+            .when_some(self.palette.as_ref(), |v, panel| {
+                v.child(self.palette_overlay(panel, window, cx))
             })
     }
 }

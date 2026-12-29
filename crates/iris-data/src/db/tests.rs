@@ -1,0 +1,411 @@
+use super::*;
+use crate::ProfileMode;
+use std::fs;
+use tempfile::TempDir;
+
+fn profile(dir: &TempDir) -> Profile {
+    Profile::open(dir.path(), ProfileMode::Normal).unwrap()
+}
+
+fn change<'a>(
+    collection: Collection,
+    key: &'a str,
+    expected: Option<u64>,
+    value: &'a [u8],
+) -> Change<'a> {
+    Change {
+        collection,
+        key,
+        expected,
+        value,
+    }
+}
+
+#[test]
+fn stale_last_change_rolls_back_queue_and_revision() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let mut db = Database::open(&p).unwrap();
+    assert!(matches!(Database::open(&p), Err(DbError::Busy)));
+    let session = db.session_id();
+    let first = change(Collection::Progress, "a", None, b"10");
+    assert_eq!(db.commit(session, &[first]), Ok(1));
+    let queue = change(Collection::Queue, "selection", None, b"a");
+    assert_eq!(db.commit(session, &[queue, first]), Err(DbError::Conflict));
+    assert_eq!(db.get(Collection::Queue, "selection"), Ok(None));
+    assert_eq!(db.revision(), Ok(1));
+    let update = change(Collection::Progress, "a", Some(1), b"20");
+    assert_eq!(db.commit(session, &[queue, update]), Ok(2));
+    assert_eq!(db.commit(session, &[update]), Err(DbError::Conflict));
+    drop(db);
+    drop(p);
+
+    let reopened = profile(&dir);
+    let mut db = Database::open(&reopened).unwrap();
+    assert_eq!(
+        db.get(Collection::Queue, "selection")
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+    assert_eq!(
+        db.get(Collection::Progress, "a").unwrap().unwrap().value,
+        b"20"
+    );
+    let late = change(Collection::Progress, "a", Some(2), b"10");
+    assert_eq!(db.commit(session, &[late]), Err(DbError::Stale));
+    assert_eq!(db.revision(), Ok(2));
+}
+
+#[test]
+fn invalid_batches_and_literal_prefixes() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let mut db = Database::open(&p).unwrap();
+    let session = db.session_id();
+    let row = |key| change(Collection::Library, key, None, b"x");
+    assert_eq!(db.commit(session, &[]), Err(DbError::Invalid));
+    for key in ["", "a\0b"] {
+        assert_eq!(db.commit(session, &[row(key)]), Err(DbError::Invalid));
+    }
+    assert_eq!(
+        db.commit(session, &[row("a"), row("a")]),
+        Err(DbError::Invalid)
+    );
+    assert_eq!(
+        db.commit(
+            session,
+            &[row("a"), row("A%_一"), row("A%_二"), row("Axx三")]
+        ),
+        Ok(1)
+    );
+    assert_eq!(db.list(Collection::Library, "A%_").unwrap().len(), 2);
+    let page = db.list_page(Collection::Library, "A%_", None, 1).unwrap();
+    assert_eq!(page[0].0, "A%_一");
+    let more = db
+        .list_page(Collection::Library, "A%_", Some(&page[0].0), 1)
+        .unwrap();
+    assert_eq!(more[0].0, "A%_二");
+    assert!(db.list(Collection::Notes, "").unwrap().is_empty());
+    assert_eq!(
+        db.list_page(Collection::Library, "", None, 0),
+        Err(DbError::Limit)
+    );
+}
+
+#[test]
+fn existing_empty_damaged_and_future_files_stay_untouched() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let path = p.checked_file(FILE).unwrap();
+    for content in [&b""[..], b"truncated"] {
+        fs::write(&path, content).unwrap();
+        assert!(matches!(Database::open(&p), Err(DbError::Corrupt)));
+        assert_eq!(fs::read(&path).unwrap(), content);
+    }
+    fs::remove_file(&path).unwrap();
+    drop(Database::open(&p).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 999")
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(matches!(Database::open(&p), Err(DbError::Unsupported)));
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn restore_is_consistent_same_profile_and_create_only() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let path = p.checked_file(FILE).unwrap();
+    let snapshot = dir.path().join("snapshot.sqlite3");
+    let mut db = Database::open(&p).unwrap();
+    let a = change(Collection::Notes, "summary", None, b"a");
+    db.commit(p.session_id(), &[a]).unwrap();
+    assert_eq!(db.backup(&snapshot), Ok(1));
+    let b = change(Collection::Notes, "summary", Some(1), b"b");
+    db.commit(p.session_id(), &[b]).unwrap();
+    assert_eq!(db.backup(&snapshot), Err(DbError::Conflict));
+    drop(db);
+    assert!(matches!(
+        Database::restore(&p, &snapshot),
+        Err(DbError::Conflict)
+    ));
+    assert_eq!(Database::open(&p).unwrap().revision(), Ok(2));
+    let other = TempDir::new().unwrap();
+    let other_profile = profile(&other);
+    assert!(matches!(
+        Database::restore(&other_profile, &snapshot),
+        Err(DbError::Stale)
+    ));
+    assert!(!other_profile.checked_file(FILE).unwrap().exists());
+
+    fs::remove_file(&path).unwrap();
+    let restored = Database::restore(&p, &snapshot).unwrap();
+    assert_eq!(restored.revision(), Ok(1));
+    assert_eq!(
+        restored
+            .get(Collection::Notes, "summary")
+            .unwrap()
+            .unwrap()
+            .value,
+        b"a"
+    );
+}
+
+#[test]
+fn data_and_error_debug_output_omit_private_contents() {
+    let record = Record {
+        revision: 8,
+        value: b"private".to_vec(),
+    };
+    assert_eq!(format!("{record:?}"), "Record { revision: 8, bytes: 7 }");
+    let error = io::Error::new(io::ErrorKind::PermissionDenied, "private");
+    assert_eq!(DbError::from(error), DbError::ReadOnly);
+}
+
+#[test]
+fn reject_impossible_revisions_and_excessive_batches_before_writing() {
+    assert_eq!(sql_int(u64::MAX), Err(DbError::Limit));
+    assert_eq!(from_sql_int(-1), Err(DbError::Corrupt));
+    assert_eq!(from_sql_int(i64::MAX).and_then(sql_int), Ok(i64::MAX));
+    let bytes = [];
+    let large_key = "x".repeat(4097);
+    let change = Change {
+        collection: Collection::Queue,
+        key: "k",
+        expected: None,
+        value: &bytes,
+    };
+    assert_eq!(
+        validate(&[Change {
+            key: &large_key,
+            ..change
+        }]),
+        Err(DbError::Limit)
+    );
+    for expected in [0, i64::MAX as u64 + 1] {
+        assert_eq!(
+            validate(&[Change {
+                expected: Some(expected),
+                ..change
+            }]),
+            Err(DbError::Invalid)
+        );
+    }
+    assert_eq!(validate(&vec![change; BATCH_ROWS + 1]), Err(DbError::Limit));
+    assert_eq!(
+        validate(&[
+            change,
+            Change {
+                collection: Collection::Progress,
+                ..change
+            }
+        ]),
+        Ok(())
+    );
+}
+
+#[test]
+fn sqlite_full_aborts_queue_and_markers() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let mut db = Database::open(&p).unwrap();
+    db.conn.execute_batch("PRAGMA max_page_count=1").unwrap();
+    let bytes = vec![1; 256 * 1024];
+    let queue = change(Collection::Queue, "active", None, b"1");
+    let large = change(Collection::Library, "b", None, &bytes);
+    assert_eq!(
+        db.commit(p.session_id(), &[queue, large]),
+        Err(DbError::Storage)
+    );
+    assert_eq!(db.revision(), Ok(0));
+    assert!(db.list(Collection::Queue, "").unwrap().is_empty());
+    assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 0)));
+}
+
+#[test]
+fn interrupted_schema_upgrade_preserves_original_and_retry_retains_v1_backup() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let path = p.checked_file(FILE).unwrap();
+    let mut v1 = Connection::open(&path).unwrap();
+    schema::create(&mut v1, p.id()).unwrap();
+    v1.execute_batch(
+        "INSERT INTO records VALUES(1,'media',4,X'0102'); UPDATE state SET revision=4;",
+    )
+    .unwrap();
+    let original = fs::read(&path).unwrap();
+    assert_eq!(
+        schema::upgrade(&mut v1, p.id(), || Err(DbError::Stale)),
+        Err(DbError::Stale)
+    );
+    assert_eq!(schema::inspect(&v1, p.id()), Ok((1, 4)));
+    drop(v1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(db.revision(), Ok(4));
+    assert_eq!(
+        db.get(Collection::Library, "media").unwrap().unwrap().value,
+        [1, 2]
+    );
+    let update = change(Collection::Library, "media", Some(4), b"new");
+    assert_eq!(db.commit(p.session_id(), &[update]), Ok(5));
+    drop(db);
+    drop(Database::open(&p).unwrap());
+    let backups: Vec<_> = p
+        .root()
+        .unwrap()
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("library-before-upgrade-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup =
+        Connection::open_with_flags(&backups[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(schema::inspect(&backup, p.id()), Ok((1, 4)));
+    let value: Vec<u8> = backup
+        .query_row("SELECT value FROM records WHERE key='media'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(value, [1, 2]);
+}
+
+#[test]
+fn broken_local_revision_or_foreign_trigger_blocks_writes() {
+    for (sql, reason) in [
+        ("DELETE FROM changes", DbError::Corrupt),
+        (
+            "CREATE TRIGGER injected AFTER UPDATE ON records BEGIN DELETE FROM state; END",
+            DbError::Unsupported,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let p = profile(&dir);
+        let path = p.checked_file(FILE).unwrap();
+        let mut db = Database::open(&p).unwrap();
+        db.commit(
+            p.session_id(),
+            &[change(Collection::Queue, "key", None, b"1")],
+        )
+        .unwrap();
+        drop(db);
+        Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(Database::open(&p).err(), Some(reason));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn orphan_journal_is_never_applied_to_a_new_database() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let journal = p.checked_file("library.sqlite3-journal").unwrap();
+    fs::write(&journal, b"interrupted").unwrap();
+    assert_eq!(Database::open(&p).err(), Some(DbError::ReadOnly));
+    assert!(!p.checked_file(FILE).unwrap().exists());
+    assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_open_file_detaches_the_writer() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let path = p.checked_file(FILE).unwrap();
+    let mut db = Database::open(&p).unwrap();
+    let replacement = dir.path().join("different");
+    fs::write(&replacement, b"untouched").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(
+        db.commit(
+            p.session_id(),
+            &[change(Collection::Library, "k", None, b"v")]
+        ),
+        Err(DbError::Stale)
+    );
+    assert_eq!(db.revision(), Err(DbError::Stale));
+    assert_eq!(fs::read(&path).unwrap(), b"untouched");
+}
+
+#[test]
+fn failed_last_owner_check_aborts_transaction_and_snapshot_publication() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let mut db = Database::open(&p).unwrap();
+    let marker = change(Collection::TimeMarkers, "a", None, b"1");
+    assert_eq!(
+        schema::commit(&mut db.conn, p.id(), &[marker], || Err(DbError::Stale)),
+        Err(DbError::Stale)
+    );
+    assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 0)));
+    let destination = dir.path().join("late.sqlite3");
+    assert_eq!(
+        files::snapshot(&db.conn, &destination, &p, || Err(DbError::Stale)),
+        Err(DbError::Stale)
+    );
+    assert!(!destination.exists());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn snapshot_cannot_publish_an_active_journal() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let db = Database::open(&p).unwrap();
+    let journal = p.checked_file("library.sqlite3-journal").unwrap();
+    assert_eq!(db.backup(&journal), Err(DbError::Invalid));
+    assert!(!journal.exists());
+}
+
+#[test]
+fn reject_an_unrecognized_trailer_that_sqlite_backup_would_drop() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let path = p.checked_file(FILE).unwrap();
+    drop(Database::open(&p).unwrap());
+    let mut original = fs::read(&path).unwrap();
+    original.extend_from_slice(b"unknown-extension");
+    fs::write(&path, &original).unwrap();
+    assert_eq!(Database::open(&p).err(), Some(DbError::Corrupt));
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn exhausted_revision_never_wraps_or_changes_the_record() {
+    let dir = TempDir::new().unwrap();
+    let p = profile(&dir);
+    let path = p.checked_file(FILE).unwrap();
+    drop(Database::open(&p).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+         INSERT INTO records VALUES(1,'last',9223372036854775807,X'01');
+         INSERT INTO changes VALUES(1,'last',9223372036854775807,NULL);
+         UPDATE state SET revision=9223372036854775807;
+         COMMIT;",
+        )
+        .unwrap();
+    let mut db = Database::open(&p).unwrap();
+    let last = i64::MAX.unsigned_abs();
+    let update = change(Collection::Library, "last", Some(last), b"new");
+    assert_eq!(db.commit(p.session_id(), &[update]), Err(DbError::Limit));
+    assert_eq!(db.revision(), Ok(last));
+    assert_eq!(
+        db.get(Collection::Library, "last").unwrap().unwrap().value,
+        [1]
+    );
+}

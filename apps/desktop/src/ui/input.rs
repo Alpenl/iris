@@ -1,4 +1,4 @@
-//! Shared single-line editing for time jumps and guest feedback.
+//! Shared single-line editing for navigation, time jumps and guest feedback.
 mod draft;
 
 use crate::ui::{ACCENT, LINE, SECONDARY, TEXT};
@@ -18,6 +18,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) enum Purpose {
     #[default]
     Time,
+    Search,
     Feedback,
 }
 
@@ -241,6 +242,13 @@ impl Render for SingleLine {
                 "示例  01:30、90、45%、+30、-15",
                 "time-hint",
                 "jump-text",
+            ),
+            Purpose::Search => (
+                "palette-search",
+                "搜索命令和设置",
+                "中英文搜索 · ↑↓ 选择 · Enter 执行 · F6 切换区域 · Esc 返回",
+                "palette-hint",
+                "palette-query",
             ),
             Purpose::Feedback => (
                 "feedback-field",

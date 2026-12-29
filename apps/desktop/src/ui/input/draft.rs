@@ -90,9 +90,10 @@ impl Draft {
             .map(|r| self.bytes(r))
             .or_else(|| self.mark.clone())
             .unwrap_or_else(|| self.selection());
-        // Reject entire pastes. A partial timestamp or report can look valid.
+        // Never execute a truncated paste as a command, timestamp or report.
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
+            Purpose::Search => (240, "请输入单行搜索词，最多 240 字节"),
             Purpose::Feedback => (
                 4 * FeedbackPreview::MAX_CHARS,
                 "请使用单行文字，最多 4,000 字",
@@ -170,6 +171,25 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_rejects_pasted_controls_and_keeps_the_original_query() {
+        let mut draft = Draft {
+            purpose: Purpose::Search,
+            ..Draft::default()
+        };
+        draft.edit(None, "打开 Open", false, None);
+        draft.set_selection(0..6);
+        for bad in ["\n跳转", "bad\u{202e}", &"界".repeat(90)] {
+            draft.edit(None, bad, false, None);
+            assert_eq!(draft.text, "打开 Open");
+            assert_eq!(draft.selection(), 0..6);
+            assert!(draft.error.is_some());
+        }
+        draft.edit(None, "文件夹", false, None);
+        assert_eq!(draft.text, "文件夹 Open");
+        assert!(draft.error.is_none());
+    }
 
     #[test]
     fn feedback_limits_whole_characters_and_keeps_the_previous_selection_on_failure() {

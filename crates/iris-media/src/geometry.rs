@@ -66,6 +66,18 @@ pub struct VideoLayout {
 }
 
 impl VideoLayout {
+    /// Full display pixels, before any texture or surface size limit.
+    pub fn display_pixels(self) -> (f32, f32) {
+        let (w, h) = self.source;
+        let raw = if self.swapped() {
+            (h as f64, w as f64)
+        } else {
+            (w as f64, h as f64)
+        };
+        let (w, h) = self.fit(raw.0, raw.1).unwrap_or(raw);
+        (w as f32, h as f32)
+    }
+
     pub fn adjusted(self) -> bool {
         self.transform != Transform::default()
     }
@@ -261,6 +273,18 @@ mod tests {
             assert!((actual_w - w).abs() < 1e-6 && (actual_h - h).abs() < 1e-6);
         }
         assert_eq!(edit.aspect, VideoAspect::Original);
+    }
+
+    #[test]
+    fn window_commands_measure_display_pixels_before_texture_downscaling() {
+        let mut edit = Transform::default();
+        let raw = |e: Transform| e.layout(7680, 4320, 90).unwrap().display_pixels();
+        assert_eq!(raw(edit), (4320., 7680.));
+        edit.apply(RotateClockwise);
+        assert_eq!(raw(edit), (7680., 4320.));
+        edit.apply(CycleAspect);
+        edit.apply(CycleAspect);
+        assert_eq!(raw(edit), (5760., 4320.));
     }
 
     #[test]

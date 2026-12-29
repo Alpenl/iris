@@ -1,0 +1,330 @@
+//! One installation and one view per session. A command can be queued only
+//! through the binding captured by the control. Only the final synchronous
+//! effect runs in execute, after checking the current host-owned facts again.
+
+use crate::{
+    grants::{Access, Binding, Requester, Scope},
+    manifest::{ManifestIndex, Registration},
+};
+use iris_api::v2::{COMMAND_LIMIT, Capability, ErrorCode, Manifest};
+use iris_base::rt::{CancelToken, Deadline};
+use std::{collections::BTreeMap, time::Instant};
+
+enum State {
+    Dormant,
+    Running(CancelToken),
+    Disabled,
+    Faulted,
+}
+
+#[derive(Clone)]
+pub struct Call {
+    binding: Binding,
+    deadline: Deadline,
+    cancel: CancelToken,
+    worker: CancelToken,
+    starts_worker: bool,
+}
+
+impl Call {
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
+    pub fn deadline(&self) -> Deadline {
+        self.deadline
+    }
+
+    /// The first authorized call owns startup. Report an asynchronous exit
+    /// with this worker identity, even when no commands remain pending.
+    pub fn starts_worker(&self) -> bool {
+        self.starts_worker
+    }
+
+    pub fn worker(&self) -> &CancelToken {
+        &self.worker
+    }
+}
+
+pub struct Session {
+    registration: Registration,
+    scope: Scope,
+    state: State,
+    grants: BTreeMap<(Capability, Requester), Binding>,
+    pending: Vec<Call>,
+}
+
+impl Session {
+    pub fn enabled(registration: Registration, scope: Scope) -> Self {
+        Self {
+            registration,
+            scope,
+            state: State::Dormant,
+            grants: BTreeMap::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn is_enabled(&self, registration: &Registration) -> bool {
+        &self.registration == registration
+            && matches!(self.scope, Scope::Normal { .. })
+            && (matches!(self.state, State::Dormant) || self.is_active())
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(&self.state, State::Running(worker) if !worker.is_cancelled())
+    }
+
+    /// For contribution discovery only. A visible command conveys no right
+    /// to execute it, and a workflow grant cannot light up a user command.
+    pub fn allows(&self, registration: &Registration, capability: Capability) -> bool {
+        self.is_enabled(registration)
+            && self
+                .grants
+                .get(&(capability, Requester::User))
+                .is_some_and(|grant| !grant.expires().is_expired())
+    }
+
+    /// Display and revoke grants held by any requester in this session.
+    /// Callers must also check the live registration in the index. This does
+    /// not make a delegated grant available to a user command.
+    pub fn has_grant(&self, registration: &Registration, capability: Capability) -> bool {
+        self.is_enabled(registration)
+            && self.grants.values().any(|grant| {
+                grant.access().capability == capability && !grant.expires().is_expired()
+            })
+    }
+
+    fn check<'a>(
+        &self,
+        index: &'a ManifestIndex,
+        access: Access,
+    ) -> Result<&'a Manifest, ErrorCode> {
+        let manifest = index
+            .get(&self.registration)
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !self.is_enabled(&self.registration)
+            || !manifest.permissions.contains(&access.capability)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        Ok(manifest)
+    }
+
+    /// Record a decision made in the trusted app. A new decision replaces the
+    /// previous scope of this requester and capability, even for equal values.
+    pub fn grant(
+        &mut self,
+        index: &ManifestIndex,
+        approver: Requester,
+        access: Access,
+        expires: Instant,
+    ) -> Result<(), ErrorCode> {
+        self.expire();
+        self.check(index, access)?;
+        let expires = Deadline::at(expires);
+        if approver != Requester::User || !access.can_grant() || expires.is_expired() {
+            return Err(ErrorCode::Denied);
+        }
+        // A worker that has seen local material must not gain an outbound
+        // channel. Use a different session for a reviewed delivery.
+        if self
+            .grants
+            .values()
+            .any(|g| g.access().outbound() != access.outbound())
+        {
+            return Err(ErrorCode::Denied);
+        }
+        let key = (access.capability, access.requester);
+        if self.grants.len() == COMMAND_LIMIT && !self.grants.contains_key(&key) {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        self.grants.insert(key, Binding::new(access, expires));
+        self.retire();
+        Ok(())
+    }
+
+    pub fn bind(&self, index: &ManifestIndex, access: Access) -> Result<Binding, ErrorCode> {
+        self.check(index, access)?;
+        self.lookup(access).cloned()
+    }
+
+    fn lookup(&self, access: Access) -> Result<&Binding, ErrorCode> {
+        self.grants
+            .get(&(access.capability, access.requester))
+            .filter(|g| g.access() == access && !g.expires().is_expired())
+            .ok_or(ErrorCode::Denied)
+    }
+
+    fn validate(
+        &self,
+        index: &ManifestIndex,
+        binding: &Binding,
+        scope: Scope,
+        actual: Access,
+    ) -> Result<(), ErrorCode> {
+        if scope != self.scope || binding.access() != actual {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if self.check(index, actual)?.entry.is_none() {
+            return Err(ErrorCode::Unsupported);
+        }
+        if !self.lookup(actual)?.same_grant(binding) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        Ok(())
+    }
+
+    pub fn begin(
+        &mut self,
+        index: &ManifestIndex,
+        binding: &Binding,
+        scope: Scope,
+        actual: Access,
+        deadline: Instant,
+    ) -> Result<Call, ErrorCode> {
+        self.expire();
+        self.validate(index, binding, scope, actual)?;
+        let deadline = Deadline::at(deadline.min(binding.expires().instant()));
+        if deadline.is_expired() {
+            return Err(ErrorCode::Timeout);
+        }
+        if self.pending.len() == COMMAND_LIMIT
+            || (actual.outbound() && self.pending.iter().any(|c| c.binding.same_grant(binding)))
+        {
+            return Err(ErrorCode::Backpressure);
+        }
+        let starts_worker = matches!(self.state, State::Dormant);
+        if starts_worker {
+            self.state = State::Running(CancelToken::new());
+        }
+        let State::Running(worker) = &self.state else {
+            return Err(ErrorCode::BadState);
+        };
+        let call = Call {
+            binding: binding.clone(),
+            deadline,
+            cancel: CancelToken::new(),
+            worker: worker.clone(),
+            starts_worker,
+        };
+        self.pending.push(call.clone());
+        Ok(call)
+    }
+
+    /// Consume the reply once, including rejected attempts. Never carry the
+    /// checked result across another await or retry an uncertain delivery.
+    pub fn execute<T>(
+        &mut self,
+        index: &ManifestIndex,
+        call: &Call,
+        scope: Scope,
+        actual: Access,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, ErrorCode> {
+        let pending = self.take(call);
+        if let Err(error) = self.validate(index, &call.binding, scope, actual) {
+            if let Some(rejected) = pending {
+                rejected.cancel.cancel();
+            }
+            return Err(error);
+        }
+        if call.deadline.is_expired() {
+            call.cancel.cancel();
+            return Err(ErrorCode::Timeout);
+        }
+        if call.cancel.is_cancelled() || call.worker.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        pending.ok_or(ErrorCode::StaleHandle)?;
+        if actual.outbound() {
+            self.grants.remove(&(actual.capability, actual.requester));
+        }
+        let result = effect();
+        self.retire();
+        Ok(result)
+    }
+
+    fn take(&mut self, call: &Call) -> Option<Call> {
+        let pos = self
+            .pending
+            .iter()
+            .position(|c| c.cancel.same_token(&call.cancel))?;
+        Some(self.pending.swap_remove(pos))
+    }
+
+    pub fn cancel(&mut self, call: &Call) -> bool {
+        self.take(call).is_some_and(|c| c.cancel.cancel())
+    }
+
+    pub fn revoke(&mut self, capability: Capability) {
+        self.grants.retain(|(cap, _), _| *cap != capability);
+        self.retire();
+    }
+
+    /// Run on the host timer as well as before accepting new work.
+    pub fn expire(&mut self) {
+        if matches!(&self.state, State::Running(worker) if worker.is_cancelled()) {
+            self.stop(State::Faulted);
+            return;
+        }
+        self.grants.retain(|_, g| !g.expires().is_expired());
+        self.retire();
+    }
+
+    fn retire(&mut self) {
+        self.pending.retain(|call| {
+            let access = call.binding.access();
+            let keep = !call.deadline.is_expired()
+                && !call.cancel.is_cancelled()
+                && self
+                    .grants
+                    .get(&(access.capability, access.requester))
+                    .is_some_and(|g| g.same_grant(&call.binding));
+            if !keep {
+                call.cancel.cancel();
+            }
+            keep
+        });
+        if self.grants.is_empty()
+            && let State::Running(worker) = &self.state
+        {
+            worker.cancel();
+            self.state = State::Dormant;
+        }
+    }
+
+    pub fn fault(&mut self, worker: &CancelToken) -> bool {
+        if !matches!(&self.state, State::Running(current) if current.same_token(worker)) {
+            return false;
+        }
+        self.stop(State::Faulted);
+        true
+    }
+
+    /// A reload never re-enables an instance the host disabled or suspended.
+    pub fn reload(&mut self, scope: Scope) {
+        if matches!(self.state, State::Dormant | State::Running(_)) {
+            self.stop(State::Dormant);
+            self.scope = scope;
+        }
+    }
+
+    pub fn disable(&mut self) {
+        self.stop(State::Disabled);
+    }
+
+    fn stop(&mut self, state: State) {
+        self.grants.clear();
+        if let State::Running(worker) = std::mem::replace(&mut self.state, state) {
+            worker.cancel();
+        }
+        self.retire();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}

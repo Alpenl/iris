@@ -1,0 +1,192 @@
+//! Time-based annotations and viewing history for a single media revision.
+use crate::Action;
+use std::{fmt, time::Duration};
+
+/// A bit records an intersection with a confirmed playback interval `[start, end)`.
+/// The layout is the original 1024 bins in chronological, low-bit-first order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Watched([u64; 16]);
+
+impl Watched {
+    pub const BINS: usize = 1024;
+
+    pub fn from_words(words: [u64; 16]) -> Self {
+        Self(words)
+    }
+
+    pub fn words(self) -> [u64; 16] {
+        self.0
+    }
+
+    pub fn mark(&mut self, start: Duration, end: Duration, duration: Duration) {
+        if start >= end || end > duration {
+            return;
+        }
+        let first = start.as_nanos() * Self::BINS as u128 / duration.as_nanos();
+        let limit = (end.as_nanos() * Self::BINS as u128).div_ceil(duration.as_nanos());
+        for bin in first as usize..limit as usize {
+            self.0[bin / 64] |= 1 << (bin % 64);
+        }
+    }
+
+    pub fn union(&mut self, other: Self) {
+        for (word, bits) in self.0.iter_mut().zip(other.0) {
+            *word |= bits;
+        }
+    }
+
+    pub fn ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = vec![];
+        let mut start = None;
+        for bin in 0..=Self::BINS {
+            if bin < Self::BINS && self.0[bin / 64] & (1 << (bin % 64)) != 0 {
+                start.get_or_insert(bin);
+            } else if let Some(begin) = start.take() {
+                ranges.push(begin..bin);
+            }
+        }
+        ranges
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub position: Duration,
+    pub duration: Duration,
+    pub watched: Watched,
+}
+
+impl Progress {
+    pub fn valid(&self) -> bool {
+        !self.duration.is_zero() && self.position <= self.duration
+    }
+
+    pub fn effective(&self) -> bool {
+        effective(self.position, self.duration)
+    }
+}
+
+fn effective(position: Duration, duration: Duration) -> bool {
+    let margin = Duration::from_secs(5);
+    position >= margin && position < duration.saturating_sub(margin)
+}
+
+/// Resolve only for the current local video's exact parent directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderSkip {
+    pub intro_seconds: u16,
+    pub outro_seconds: u16,
+}
+
+impl FolderSkip {
+    fn cuts(self, duration: Duration) -> Option<(Duration, Duration)> {
+        let intro = Duration::from_secs(self.intro_seconds.into());
+        let end = duration.checked_sub(Duration::from_secs(self.outro_seconds.into()))?;
+        (end >= intro + Duration::from_secs(1)).then_some((intro, end))
+    }
+
+    /// Only for an ordinary open. An explicit target bypasses both automatic choices.
+    pub fn opening_target(
+        self,
+        actual: Duration,
+        duration: Duration,
+        saved: Option<Duration>,
+    ) -> Option<Duration> {
+        let resume = saved.filter(|&p| effective(p, duration));
+        let intro = self.cuts(duration).map(|(start, _)| start);
+        resume.max(intro).filter(|&position| position > actual)
+    }
+
+    pub fn outro(self, duration: Duration) -> Option<Duration> {
+        self.cuts(duration)
+            .map(|(_, end)| end)
+            .filter(|&end| end < duration)
+    }
+}
+
+/// A fragment is a hint, never permission to open a resource. Legacy links
+/// without a digest require the containing note's verified media binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeLink {
+    pub position_ms: u64,
+    pub media: Option<String>,
+}
+
+pub fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl TimeLink {
+    pub fn parse(fragment: &str) -> Option<Self> {
+        let raw = fragment.strip_prefix("#t=")?;
+        let (digits, media) = raw
+            .split_once("&media=")
+            .map_or((raw, None), |(t, media)| (t, Some(media)));
+        if !digits.bytes().all(|b| b.is_ascii_digit()) || media.is_some_and(|m| !valid_digest(m)) {
+            return None;
+        }
+        Some(Self {
+            position_ms: digits.parse().ok()?,
+            media: media.map(str::to_owned),
+        })
+    }
+
+    pub fn matches(&self, verified_digest: &str) -> bool {
+        valid_digest(verified_digest) && self.media.as_deref() == Some(verified_digest)
+    }
+
+    pub fn seek(&self, verified_digest: &str, duration: Duration) -> Option<Action> {
+        let position = Duration::from_millis(self.position_ms);
+        (self.matches(verified_digest) && !duration.is_zero() && position <= duration)
+            .then_some(Action::Seek(position))
+    }
+}
+
+impl fmt::Display for TimeLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#t={}", self.position_ms)?;
+        if let Some(media) = &self.media {
+            write!(f, "&media={media}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorLabel {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Gray,
+}
+
+impl ColorLabel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Gray => "gray",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        use ColorLabel::*;
+        [Red, Orange, Yellow, Green, Blue, Purple, Gray]
+            .into_iter()
+            .find(|c| c.as_str() == value)
+    }
+}
+
+#[cfg(test)]
+#[path = "history/tests.rs"]
+mod tests;

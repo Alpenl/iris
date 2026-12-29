@@ -1,0 +1,566 @@
+//! Photo marks, document bindings and the existing Iris Markdown references.
+use crate::{
+    Action,
+    history::{TimeLink, valid_digest},
+    library::{MediaKey, ProfileId},
+};
+use std::{collections::BTreeSet, ops::Range, time::Duration};
+
+/// The native Markdown editor's existing UTF-8 byte limit.
+pub const NOTE_BYTES: usize = 256 * 1024;
+pub const MINUTES_BYTES: usize = 16 * 1024;
+
+pub use crate::history::ColorLabel;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhotoMarks {
+    rating: u8,
+    color: Option<ColorLabel>,
+    rejected: bool,
+}
+
+/// Rejection is a reversible display decision. It never names a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Rating(u8),
+    Color(Option<ColorLabel>),
+    Rejected(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkChange {
+    pub media: MediaKey,
+    before: Mark,
+    after: Mark,
+}
+
+impl PhotoMarks {
+    pub fn new(rating: u8, color: Option<ColorLabel>, rejected: bool) -> Option<Self> {
+        (rating <= 5).then_some(Self {
+            rating,
+            color,
+            rejected,
+        })
+    }
+
+    pub fn rating(self) -> u8 {
+        self.rating
+    }
+    pub fn color(self) -> Option<ColorLabel> {
+        self.color
+    }
+    pub fn rejected(self) -> bool {
+        self.rejected
+    }
+
+    fn field(self, mark: Mark) -> Mark {
+        match mark {
+            Mark::Rating(_) => Mark::Rating(self.rating),
+            Mark::Color(_) => Mark::Color(self.color),
+            Mark::Rejected(_) => Mark::Rejected(self.rejected),
+        }
+    }
+
+    pub fn matches(self, mark: Mark) -> bool {
+        self.field(mark) == mark
+    }
+
+    pub fn change(self, media: MediaKey, after: Mark) -> Option<MarkChange> {
+        let before = self.field(after);
+        (after != before && !matches!(after, Mark::Rating(6..))).then_some(MarkChange {
+            media,
+            before,
+            after,
+        })
+    }
+}
+
+impl MarkChange {
+    pub fn target(self) -> Mark {
+        self.after
+    }
+
+    pub fn inverse(self) -> Self {
+        Self {
+            media: self.media,
+            before: self.after,
+            after: self.before,
+        }
+    }
+
+    /// Compare just the edited field. A peer's unrelated changes survive
+    /// undo, redo and clearing a rating.
+    pub fn apply(self, media: MediaKey, mut current: PhotoMarks) -> Option<PhotoMarks> {
+        if self.media != media || !current.matches(self.before) {
+            return None;
+        }
+        match self.after {
+            Mark::Rating(value) => current.rating = value,
+            Mark::Color(value) => current.color = value,
+            Mark::Rejected(value) => current.rejected = value,
+        }
+        Some(current)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhotoRatingFilter {
+    #[default]
+    Any,
+    Unrated,
+    Exact(u8),
+    AtLeast(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhotoColorFilter {
+    #[default]
+    Any,
+    Unlabelled,
+    Label(ColorLabel),
+}
+
+/// A per-window intersection, applied to the existing ordered selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhotoFilter {
+    pub rating: PhotoRatingFilter,
+    pub color: PhotoColorFilter,
+    pub hide_rejected: bool,
+}
+
+impl PhotoFilter {
+    pub fn valid(self) -> bool {
+        !matches!(
+            self.rating,
+            PhotoRatingFilter::Exact(0 | 6..) | PhotoRatingFilter::AtLeast(0 | 6..)
+        )
+    }
+
+    pub fn matches(self, marks: PhotoMarks) -> bool {
+        if !self.valid() || (self.hide_rejected && marks.rejected()) {
+            return false;
+        }
+        let rating = match self.rating {
+            PhotoRatingFilter::Any => true,
+            PhotoRatingFilter::Unrated => marks.rating() == 0,
+            PhotoRatingFilter::Exact(value) => marks.rating() == value,
+            PhotoRatingFilter::AtLeast(value) => marks.rating() >= value,
+        };
+        rating
+            && match self.color {
+                PhotoColorFilter::Any => true,
+                PhotoColorFilter::Unlabelled => marks.color().is_none(),
+                PhotoColorFilter::Label(label) => marks.color() == Some(label),
+            }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoteTarget {
+    General,
+    Media(MediaKey),
+    /// Retain the old document key when no verified URI is available.
+    Unmatched(String),
+}
+
+impl NoteTarget {
+    /// Resolve only against a currently verified cut. Bare timestamps in
+    /// old notes are meaningful only when the note is bound to that cut.
+    pub fn seek(
+        &self,
+        link: &TimeLink,
+        current: MediaKey,
+        verified_digest: &str,
+        duration: Duration,
+    ) -> Option<Action> {
+        match self {
+            Self::Unmatched(_) => None,
+            Self::Media(key) if *key != current => None,
+            Self::Media(_) if link.media.is_none() => {
+                let position = Duration::from_millis(link.position_ms);
+                (!duration.is_zero() && position <= duration).then_some(Action::Seek(position))
+            }
+            _ => link.seek(verified_digest, duration),
+        }
+    }
+
+    pub fn imported(stem: &str, verified: Option<(MediaKey, &str)>) -> Option<Self> {
+        if stem == "notes" {
+            return Some(Self::General);
+        }
+        if !valid_digest(stem) {
+            return None;
+        }
+        Some(match verified {
+            Some((key, digest)) if digest == stem => Self::Media(key),
+            _ => Self::Unmatched(stem.to_owned()),
+        })
+    }
+}
+
+/// An application-owned choice, never accepted from a plugin. The revision
+/// identifies the exact draft checkpoint or committed note being displayed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AppendTarget {
+    pub profile: ProfileId,
+    pub session: u64,
+    pub note: [u8; 16],
+    pub draft: Option<[u8; 16]>,
+    pub revision: u64,
+    pub media: Option<MediaKey>,
+}
+
+/// These values are assembled locally by the host. Only Minutes can originate
+/// as inter-plugin text. They never authorize a read of the rest of the note.
+pub enum Addition {
+    Minutes(String),
+    Highlight(TimeLink),
+    Excerpt { at: TimeLink, text: String },
+    Frame { at: TimeLink, jpeg: Vec<u8> },
+}
+
+impl Addition {
+    /// Build only the appended fragment. Indent arbitrary minutes and quote
+    /// subtitles literally so embedded links cannot request any assets.
+    pub fn fragment(&self, target: AppendTarget, frame_sha: Option<&str>) -> Option<String> {
+        let at = match self {
+            Self::Minutes(text) => {
+                if target.media.is_some()
+                    || target.draft.is_some()
+                    || text.trim().is_empty()
+                    || text.len() > MINUTES_BYTES
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return None;
+                }
+                let mut body = String::new();
+                for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+                    body.push_str("    ");
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                return Some(body);
+            }
+            Self::Highlight(at) | Self::Excerpt { at, .. } | Self::Frame { at, .. } => at,
+        };
+        if target.media?.profile != target.profile || !valid_digest(at.media.as_deref()?) {
+            return None;
+        }
+        let ms = at.position_ms;
+        let mut body = format!(
+            "[{:02}:{:02}:{:02}.{:03}]({at})",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        );
+        match self {
+            Self::Highlight(_) => body.push_str(" ★"),
+            Self::Frame { .. } => {
+                let sha = frame_sha.filter(|s| valid_digest(s))?;
+                body.push_str(&format!("\n![视频帧](attachment:{sha})"));
+            }
+            Self::Excerpt { text, .. } => {
+                if text.trim().is_empty() || text.len() > NOTE_BYTES {
+                    return None;
+                }
+                for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+                    body.push_str("\n> ");
+                    for c in line.chars() {
+                        if c.is_ascii_punctuation() {
+                            body.push('\\');
+                        }
+                        if !c.is_control() || c == '\t' {
+                            body.push(c);
+                        }
+                    }
+                }
+            }
+            Self::Minutes(_) => return None,
+        }
+        Some(body)
+    }
+}
+
+/// Recognize the inline tokens emitted by the native editor. The Markdown
+/// stays authoritative, including unrecognized syntax and line endings.
+pub struct References<'a> {
+    source: &'a str,
+    images: Vec<(Range<usize>, &'a str)>,
+    pub times: Vec<TimeLink>,
+}
+
+impl<'a> References<'a> {
+    pub fn read(source: &'a str) -> Self {
+        let mut refs = Self {
+            source,
+            images: Vec::new(),
+            times: Vec::new(),
+        };
+        let mut offset = 0;
+        let mut fence = None;
+        for line in source.split_inclusive(['\r', '\n']) {
+            let trimmed = line.trim_start();
+            if let Some((first, width)) = fence {
+                if trimmed.bytes().take_while(|c| *c == first).count() >= width
+                    && trimmed[width..]
+                        .trim_start_matches(first as char)
+                        .trim()
+                        .is_empty()
+                {
+                    fence = None;
+                }
+            } else if line.starts_with("    ") || line.starts_with('\t') {
+                // Literal indented blocks cannot open a fence in later text.
+            } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let first = trimmed.as_bytes()[0];
+                fence = Some((first, trimmed.bytes().take_while(|c| *c == first).count()));
+            } else {
+                refs.inline(line, offset);
+            }
+            offset += line.len();
+        }
+        refs
+    }
+
+    fn inline(&mut self, line: &'a str, offset: usize) {
+        let bytes = line.as_bytes();
+        let mut labels = Vec::new();
+        let mut code = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let count = bytes[i..].iter().take_while(|c| **c == b'`').count();
+                if code == 0 {
+                    code = count;
+                } else if code == count {
+                    code = 0;
+                }
+                i += count;
+                continue;
+            }
+            if code != 0 {
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'!' if bytes.get(i + 1) == Some(&b'[') => {
+                    labels.push(true);
+                    i += 1;
+                }
+                b'[' => labels.push(false),
+                b']' if bytes.get(i + 1) == Some(&b'(') => {
+                    let Some(image) = labels.pop() else {
+                        i += 1;
+                        continue;
+                    };
+                    let start = i + 2;
+                    let rest = &line[start..];
+                    let Some(end) = rest.find(')') else { break };
+                    let dest = rest[..end]
+                        .split_ascii_whitespace()
+                        .next()
+                        .unwrap_or_default();
+                    if image {
+                        if let Some(digest) =
+                            dest.strip_prefix("attachment:").filter(|v| valid_digest(v))
+                            && rest.starts_with(dest)
+                        {
+                            self.images
+                                .push((offset + start..offset + start + dest.len(), digest));
+                        }
+                    } else if let Some(link) = TimeLink::parse(dest) {
+                        self.times.push(link);
+                    }
+                    i = start + end;
+                }
+                b']' => {
+                    labels.pop();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    pub fn frames(&self) -> impl Iterator<Item = &'a str> {
+        self.images
+            .iter()
+            .map(|(_, digest)| *digest)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+    }
+
+    pub fn portable(&self) -> String {
+        let mut output = String::with_capacity(self.source.len());
+        let mut start = 0;
+        for (range, digest) in &self.images {
+            output.push_str(&self.source[start..range.start]);
+            output.push_str("attachments/");
+            output.push_str(digest);
+            output.push_str(".jpg");
+            start = range.end;
+        }
+        output.push_str(&self.source[start..]);
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{ContentId, ContentRevision};
+
+    fn key() -> MediaKey {
+        MediaKey {
+            profile: ProfileId(1),
+            content: ContentId(4),
+            revision: ContentRevision(7),
+        }
+    }
+
+    #[test]
+    fn clearing_rating_and_undoing_rejection_leave_a_peers_label_intact() {
+        let original = PhotoMarks::new(5, Some(ColorLabel::Blue), false).unwrap();
+        let clear = original.change(key(), Mark::Rating(0)).unwrap();
+        let cleared = clear.apply(key(), original).unwrap();
+        assert_eq!(cleared.rating(), 0);
+        assert!(cleared.matches(Mark::Color(Some(ColorLabel::Blue))));
+        let reject = cleared.change(key(), Mark::Rejected(true)).unwrap();
+        let peer = PhotoMarks::new(4, Some(ColorLabel::Yellow), true).unwrap();
+        let restored = reject.inverse().apply(key(), peer).unwrap();
+        assert_eq!(
+            restored,
+            PhotoMarks::new(4, Some(ColorLabel::Yellow), false).unwrap()
+        );
+        assert_eq!(reject.apply(key(), restored), Some(peer));
+        assert_eq!(clear.apply(key(), restored), None);
+        assert!(original.change(key(), Mark::Rating(6)).is_none());
+        assert!(original.change(key(), Mark::Rating(5)).is_none());
+        let mut replacement = key();
+        replacement.revision = ContentRevision(8);
+        assert_eq!(clear.apply(replacement, original), None);
+    }
+
+    #[test]
+    fn filtering_intersects_rating_color_and_rejection_without_treating_zero_as_a_star() {
+        let mut filter = PhotoFilter {
+            rating: PhotoRatingFilter::AtLeast(3),
+            color: PhotoColorFilter::Label(ColorLabel::Green),
+            hide_rejected: true,
+        };
+        assert!(filter.matches(PhotoMarks::new(4, Some(ColorLabel::Green), false).unwrap()));
+        assert!(!filter.matches(PhotoMarks::new(4, Some(ColorLabel::Green), true).unwrap()));
+        assert!(!filter.matches(PhotoMarks::new(4, None, false).unwrap()));
+        assert!(!filter.matches(PhotoMarks::new(2, Some(ColorLabel::Green), false).unwrap()));
+        filter.color = PhotoColorFilter::Unlabelled;
+        for rating in [PhotoRatingFilter::Exact(0), PhotoRatingFilter::AtLeast(6)] {
+            filter.rating = rating;
+            assert!(!filter.valid());
+            assert!(!filter.matches(PhotoMarks::default()));
+        }
+        filter.rating = PhotoRatingFilter::Unrated;
+        assert!(filter.matches(PhotoMarks::default()));
+    }
+
+    #[test]
+    fn original_markdown_and_all_occurrences_of_frame_references_survive_export() {
+        let sha = "a5".repeat(32);
+        let frame = format!("![图](attachment:{sha} \"50 center\")");
+        let body = format!(
+            "# 学习\r\n[0:05](#t=5000&media={sha})\r\n> 字幕与转写\r\n\r\n{frame} {frame}\n[回看](#t=0)\n"
+        );
+        let refs = References::read(&body);
+        assert_eq!(refs.frames().collect::<Vec<_>>(), [sha.as_str()]);
+        assert_eq!(refs.times.len(), 2);
+        assert!(refs.times[0].matches(&sha));
+        assert_eq!(refs.times[1].position_ms, 0);
+        assert_eq!(
+            refs.portable(),
+            body.replace(
+                &format!("attachment:{sha}"),
+                &format!("attachments/{sha}.jpg")
+            )
+        );
+        assert!(body.contains("](attachment:"));
+    }
+
+    #[test]
+    fn code_foreign_paths_and_ambiguous_tokens_never_select_an_attachment() {
+        let id = "f".repeat(64);
+        let body = format!(
+            "![bad](attachment:../{id}) ![other](file:///x)\n![bad](attachment:{id}0) \n`[t](#t=1)`\n~~~md\n![x](attachment:{id})\n~~~\n[not a frame](attachment:{id})\n\\![escaped](attachment:{id})"
+        );
+        let refs = References::read(&body);
+        assert_eq!(refs.frames().count(), 0);
+        assert!(refs.times.is_empty());
+        assert_eq!(refs.portable(), body);
+    }
+
+    #[test]
+    fn legacy_links_never_seek_an_unmatched_or_replaced_media() {
+        let digest = "1a".repeat(32);
+        let duration = Duration::from_millis(70);
+        let old = TimeLink::parse("#t=13").unwrap();
+        let tagged = TimeLink::parse(&format!("#t=13&media={digest}")).unwrap();
+        let binding = NoteTarget::Media(key());
+        let replacement = MediaKey {
+            revision: ContentRevision(8),
+            ..key()
+        };
+        assert!(binding.seek(&old, key(), &digest, duration).is_some());
+        assert!(binding.seek(&old, replacement, &digest, duration).is_none());
+        assert!(
+            binding
+                .seek(&tagged, replacement, &digest, duration)
+                .is_none()
+        );
+        assert!(
+            binding
+                .seek(&tagged, key(), &"a".repeat(64), duration)
+                .is_none()
+        );
+        assert!(binding.seek(&old, key(), &digest, Duration::ZERO).is_none());
+        assert!(
+            NoteTarget::General
+                .seek(&old, key(), &digest, duration)
+                .is_none()
+        );
+        assert!(
+            NoteTarget::General
+                .seek(&tagged, key(), &digest, duration)
+                .is_some()
+        );
+        assert!(
+            NoteTarget::Unmatched(digest.clone())
+                .seek(&tagged, key(), &digest, duration)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn verified_media_requires_the_exact_revision_and_uri_digest() {
+        let digest = "12".repeat(32);
+        let other = "bc".repeat(32);
+        assert_eq!(
+            NoteTarget::imported("notes", None),
+            Some(NoteTarget::General)
+        );
+        assert_eq!(
+            NoteTarget::imported(&digest, Some((key(), &other))),
+            Some(NoteTarget::Unmatched(digest.clone()))
+        );
+        assert_eq!(
+            NoteTarget::imported(&digest, Some((key(), &digest))),
+            Some(NoteTarget::Media(key()))
+        );
+        assert_eq!(NoteTarget::imported("../note", None), None);
+        assert_eq!(NoteTarget::imported(&"A".repeat(64), None), None);
+    }
+}

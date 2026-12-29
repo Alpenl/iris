@@ -1,16 +1,20 @@
 mod launch;
 mod local;
+mod profile;
 pub(crate) use launch::{Launch, Mode};
+pub(crate) use local::resolve as resolve_local;
 pub use local::{Selection, check_inputs, recheck_media};
 
+use iris_base::fs_util::{FileStamp, is_symlink_or_reparse};
 use std::{env, fs::File};
 use tempfile::TempDir;
 
-/// No installed profile, credential service, update channel or external IPC in the M0 build.
+/// Development sessions never discover an installed profile or service.
 /// Each invocation reserves its own directory, even if an older instance is running.
 pub struct Scope {
     pub(crate) mode: Mode,
     owner: File,
+    stamp: FileStamp,
     directory: TempDir,
 }
 
@@ -28,8 +32,13 @@ impl Scope {
         let owner = File::create_new(directory.path().join("session.lock"))
             .map_err(|_| "cannot reserve session")?;
         owner.try_lock().map_err(|_| "session already in use")?;
+        let stamp = owner
+            .metadata()
+            .and_then(|meta| FileStamp::from_file(&owner, &meta))
+            .map_err(|_| "cannot verify temporary session")?;
         let scope = Self {
             mode,
+            stamp,
             owner,
             directory,
         };
@@ -50,7 +59,21 @@ impl Scope {
         }
     }
 
+    fn owns_directory(&self) -> std::io::Result<()> {
+        let path = self.directory.path();
+        let root = path.symlink_metadata()?;
+        if !root.is_dir() || is_symlink_or_reparse(&root) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        FileStamp::verify(&path.join("session.lock"), Some(&self.stamp))
+    }
+
     pub fn finish(self) -> Result<(), &'static str> {
+        if self.owns_directory().is_err() {
+            // The old pathname may now identify somebody else's directory.
+            let _ = self.directory.keep();
+            return Err("temporary session ownership changed");
+        }
         drop(self.owner);
         self.directory
             .close()
@@ -101,8 +124,7 @@ mod tests {
         let first = Scope::acquire(Mode::Private).unwrap();
         let second = Scope::acquire(Mode::Private).unwrap();
 
-        // Synthetic markers test directory isolation only. The current
-        // desktop does not have a persistent profile or a history store.
+        // This test only reserves the scopes. No profile has been activated.
         let marker = |scope: &Scope| scope.directory.path().join("marker");
         for (scope, value) in [
             (&normal, "normal"),

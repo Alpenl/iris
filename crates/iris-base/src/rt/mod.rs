@@ -515,6 +515,7 @@ macro_rules! thread_roles {
 
 thread_roles! {
     SingleInstanceIpc => ("iris-open-files", Some(budget::SINGLE_INSTANCE_THREADS)),
+    ProfileWriter => ("iris-profile", None),
     VideoSurface => ("iris-video", None),
     MpvEventPump => ("iris-mpv-events", None),
     MediaRelayListener => ("iris-media-relay", None),

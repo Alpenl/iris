@@ -79,8 +79,8 @@ fn coordinates(point: Point<Pixels>) -> [f64; 2] {
 }
 
 impl Desktop {
-    // The input bar can come and go without replacing the displayed photo.
-    // Read its current height for both layout and input, including on resize.
+    // The input bar and a docked gallery may change without a new photo.
+    // Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
         let full = window.viewport_size();
         Geometry::new(
@@ -88,6 +88,7 @@ impl Desktop {
             self.photo.frame.as_ref()?.source,
             f64::from(window.scale_factor()),
             [TITLE_HEIGHT, self.inputs.bar_height(), TOOLBAR_HEIGHT].map(f64::from),
+            self.gallery.insets(window).map(f64::from),
         )
     }
 

@@ -2,25 +2,39 @@
 //! each observation. No platform, media or file work is started by render().
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
-use gpui::{App, Context, FocusHandle, PathPromptOptions, Task, Window};
+use gpui::{Context, Entity, FocusHandle, PathPromptOptions, Task, Window};
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player};
 use iris_media::{Error, Playback};
+use std::{cell::RefCell, rc::Rc};
 
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
 
 mod controls;
 use controls::inputs;
+mod details;
+mod document;
 mod feedback;
+mod gallery;
 mod input;
 mod jump;
+mod palette;
 mod photo;
+mod plugins;
+#[path = "../progress/view.rs"]
+mod progress_view;
+mod shortcuts;
 mod speed;
+mod subtitles;
 mod video;
+mod window_placement;
 mod windows;
+pub(crate) use window_placement::{Layout, LayoutState};
 
 pub use windows::launch;
 
+const TIMELINE_HEIGHT: f32 = 20.;
+const TRANSPORT_HEIGHT: f32 = 36.;
 const TEXT: u32 = 0xe5e6e8;
 const SECONDARY: u32 = 0x9c9ea4;
 const ACCENT: u32 = 0xeb713f;
@@ -28,12 +42,18 @@ const LINE: u32 = 0x303238;
 const HOVER: u32 = 0x272a30;
 
 #[cfg(feature = "devtools")]
-pub(crate) type Probe = fn(&gpui::Entity<Desktop>, &mut Window, &mut App, PathBuf);
+pub(crate) type Probe = fn(&Entity<Desktop>, &mut Window, &mut gpui::App, PathBuf);
 
 type Shutdown = Shared<Task<Result<(), Error>>>;
 
 pub(crate) struct Desktop {
     mode: startup::Mode,
+    profile: Option<crate::profile::ProfileClient>,
+    history: Option<Rc<RefCell<crate::progress::History>>>,
+    tracking: Option<crate::progress::Tracking>,
+    target: Option<iris_app::resume::Target>,
+    progress_cancel: Option<iris_base::rt::CancelToken>,
+    placement: window_placement::Placement,
     pub(crate) player: Player,
     media: Option<Playback>,
     #[cfg(feature = "devtools")]
@@ -47,6 +67,16 @@ pub(crate) struct Desktop {
     message: Option<&'static str>,
     choosing: bool,
     inputs: inputs::Inputs,
+    details: details::Details,
+    document: Option<document::Document>,
+    pdf_engine: platform::pdf::PdfEngine,
+    gallery: gallery::Gallery,
+    plugin_center: Entity<plugins::PluginCenter>,
+    plugins: Option<plugins::Panel>,
+    palette: Option<palette::Palette>,
+    palette_focus: FocusHandle,
+    keymap: iris_app::shortcuts::Keymap,
+    shortcut_keys: shortcuts::WindowKeys,
     pub(crate) focus: FocusHandle,
     pub(crate) open_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
@@ -56,6 +86,7 @@ pub(crate) struct Desktop {
     speed: speed::Speed,
     speed_focus: FocusHandle,
     audio_controls: controls::AudioControls,
+    subtitles: subtitles::Subtitles,
     screen_focus: FocusHandle,
     help_focus: FocusHandle,
     feedback: Option<feedback::Feedback>,
@@ -63,7 +94,14 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
-    fn new(mode: startup::Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        mode: startup::Mode,
+        profile: Option<crate::profile::ProfileClient>,
+        history: Option<Rc<RefCell<crate::progress::History>>>,
+        plugin_center: Entity<plugins::PluginCenter>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let handle = cx.weak_entity();
@@ -75,6 +113,8 @@ impl Desktop {
         });
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
+                view.shortcut_keys.clear();
+                view.gallery.cancel_drag(cx);
                 view.cancel_speed(cx);
                 view.photo.release(cx);
             }
@@ -82,6 +122,8 @@ impl Desktop {
         .detach();
         cx.observe_window_visibility(window, |view, visibility, _, cx| {
             if !visibility.is_visible() {
+                view.shortcut_keys.clear();
+                view.gallery.cancel_drag(cx);
                 view.cancel_speed(cx);
                 view.cancel_preview(cx);
                 view.photo.release(cx);
@@ -91,11 +133,20 @@ impl Desktop {
             }
         })
         .detach();
+        cx.observe_window_bounds(window, |view, _, cx| view.gallery.cancel_drag(cx))
+            .detach();
         let video = platform::Video::attach(window, cx);
         let timeline = controls::Timeline::new(window, cx);
+        let placement = window_placement::Placement::new(mode, window, cx);
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
             mode,
+            profile,
+            history,
+            tracking: None,
+            target: None,
+            progress_cancel: None,
+            placement,
             player: Player::default(),
             media: None,
             #[cfg(feature = "devtools")]
@@ -109,6 +160,16 @@ impl Desktop {
             message: None,
             choosing: false,
             inputs: inputs::Inputs::new(cx),
+            details: details::Details::default(),
+            document: None,
+            pdf_engine: Default::default(),
+            gallery: gallery::Gallery::new(cx),
+            plugin_center,
+            plugins: None,
+            palette: None,
+            palette_focus: tab(24),
+            keymap: Default::default(),
+            shortcut_keys: Default::default(),
             focus,
             open_focus: tab(0),
             toggle_focus: tab(1),
@@ -118,6 +179,7 @@ impl Desktop {
             speed: speed::Speed::default(),
             speed_focus: tab(5),
             audio_controls: controls::AudioControls::new(cx),
+            subtitles: subtitles::Subtitles::new(cx),
             screen_focus: tab(7),
             help_focus: tab(11),
             feedback: None,
@@ -127,41 +189,66 @@ impl Desktop {
 
     fn modal_open(&self) -> bool {
         self.jump.is_some()
+            || self.details.is_open()
+            || self.document.is_some()
             || self.feedback.is_some()
+            || self.palette.is_some()
+            || self.plugins.is_some()
+            || self.subtitles.is_open()
             || self.speed.menu.is_some()
             || self.audio_controls.is_open()
     }
 
-    fn retire(&mut self, cx: &App) {
+    fn retire(&mut self, cx: &mut Context<Self>) {
+        self.details.clear();
+        self.reset_progress();
+        self.subtitles.clear();
+        self.shortcut_keys.clear();
+        self.gallery.cancel_drag(cx);
         self.timeline.clear();
         self.speed.retire();
         if let Some(media) = self.media.take() {
             media.cancel();
             let earlier = self.retiring.take();
+            let shutdown = cx
+                .background_executor()
+                .spawn(async move { media.shutdown() });
+            // A progress checkpoint can own foreground-only state. Join its
+            // receipt here while the actual media shutdown runs off the UI.
             self.retiring = Some(
-                cx.background_executor()
-                    .spawn(async move {
-                        let result = media.shutdown();
-                        if let Some(done) = earlier {
-                            done.await?;
-                        }
-                        result
-                    })
-                    .shared(),
+                cx.spawn(async move |_, _| {
+                    let result = shutdown.await;
+                    if let Some(done) = earlier {
+                        done.await?;
+                    }
+                    result
+                })
+                .shared(),
             );
         }
     }
 
-    fn stop(&mut self, cx: &App) -> bool {
+    fn stop(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.player.phase() == Phase::Closed {
+            return false;
+        }
+        self.finish_progress(cx);
         if !self.player.close() {
             return false;
         }
-        self.inputs.request();
+        self.inputs.stop();
+        self.document = None;
+        self.palette = None;
+        self.plugins = None;
+        self.feedback = None;
+        self.jump = None;
         self.retire(cx);
         true
     }
 
     pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_document(window, cx);
+        self.close_placement(window, cx);
         if !self.stop(cx) {
             return;
         }
@@ -178,8 +265,6 @@ impl Desktop {
                     futures::future::select(work, slow).await
             {
                 let _ = view.update_in(cx, |view, window, cx| {
-                    view.jump = None;
-                    view.feedback = None;
                     view.video.clear(window);
                     view.message = Some("正在等待媒体资源释放，完成后将自动关闭");
                     cx.notify();
@@ -197,6 +282,7 @@ impl Desktop {
         }
         self.cancel_speed(cx);
         self.cancel_preview(cx);
+        self.gallery.cancel_drag(cx);
         self.choosing = true;
         let request = self.inputs.request();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -234,8 +320,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_palette(window, cx);
         self.photo.prepare(same_album);
         self.retire(cx);
+        self.subtitles = subtitles::Subtitles::new(cx);
         self.audio_controls = controls::AudioControls::new(cx);
         self.jump = None;
         // A retained accessibility action from the old file must not open
@@ -246,9 +334,10 @@ impl Desktop {
             .tab_stop(true);
         self.video.clear(window);
         self.message = None;
+        self.placement_media(window, cx);
         self.title = startup::file_title(request.path());
-        // Automatic advancement must not steal focus from a feedback draft.
-        if self.feedback.is_none() {
+        // A modal or a gallery selection retains focus during automatic advancement.
+        if !self.modal_open() && !self.gallery.focused(window) {
             window.focus(&self.focus, cx);
         }
         cx.notify();
@@ -324,13 +413,19 @@ impl Desktop {
     }
 
     fn failed(&mut self, id: LoadId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.player.is_current(id) {
+            return;
+        }
+        self.finish_progress(cx);
         if self.player.failed(id) {
+            self.dismiss_palette(window, cx);
             self.retire(cx);
             self.audio_controls.dismiss(window, cx);
             self.jump = None;
             self.video.clear(window);
+            self.placement_media(window, cx);
             self.message = Some("无法播放此文件，请检查文件是否完整或选择其他文件");
-            if self.feedback.is_none() {
+            if !self.modal_open() && !self.gallery.focused(window) {
                 window.focus(&self.open_focus, cx);
             }
             cx.notify();
@@ -365,6 +460,9 @@ impl Desktop {
         if !self.player.observe(update.id, update.state) {
             return;
         }
+        self.observe_progress(&update.receipts, cx);
+        self.details.observe(&update);
+        self.observe_subtitles(id, update.subtitles, window, cx);
         if self.player.state().duration != previous_duration {
             if previous_duration.is_none() {
                 // The mounted clock and slider need fresh focus and AX identities.
@@ -391,6 +489,7 @@ impl Desktop {
             }
             self.message = Some(match action {
                 Action::CycleAudio | Action::SelectAudio(_) => "未能确认音轨切换，请重新选择",
+                Action::Subtitle(_) => "未能更改字幕，请重试",
                 Action::Volume(_)
                 | Action::VolumeBoost(_)
                 | Action::Mute(_)
@@ -408,8 +507,9 @@ impl Desktop {
                 Err(_) => return self.failed(id, window, cx),
             }
         }
+        self.placement_media(window, cx);
         if let Some(action) = self.player.advance_on_eof(id) {
-            self.queue_action(action, window, cx);
+            self.dispatch_queue(action, false, window, cx);
         }
         cx.notify();
     }
@@ -438,6 +538,7 @@ impl Desktop {
                 // while a dialog owns input. The play button sends Toggle.
                 Action::Replay if self.player.phase() == Phase::Ended => {}
                 Action::PitchCorrection(_) if self.speed.menu.is_some() => {}
+                Action::Subtitle(_) if self.subtitles.is_open() => {}
                 Action::VolumeBoost(_) | Action::AudioDelayMs(_)
                     if self.audio_controls.is_open() => {}
                 _ => return,
@@ -469,9 +570,17 @@ impl Desktop {
             self.toggles += 1;
         }
         if let Some(media) = &self.media {
-            let accepted = self
-                .player
-                .submit(action, |command| media.send(command).is_ok());
+            let mut sent = None;
+            let accepted = self.player.submit(action, |command| {
+                if media.send(command).is_err() {
+                    return false;
+                }
+                sent = Some(command);
+                true
+            });
+            if accepted && let Some(command) = sent {
+                self.submitted_progress(command, action);
+            }
             #[cfg(feature = "devtools")]
             {
                 self.command_failed |= !accepted;

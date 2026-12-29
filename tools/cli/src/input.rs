@@ -1,0 +1,205 @@
+//! File selection and bounded local reads. Never evaluate an author-supplied command.
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Check,
+    Lint,
+    Create(Template),
+    Format { write: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Template {
+    Js,
+    Config,
+    Ts,
+    Jsx,
+    Tsx,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Request {
+    pub mode: Mode,
+    pub path: PathBuf,
+    pub deno: Option<PathBuf>,
+}
+
+fn local(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    !text.is_empty()
+        && !text.contains("://")
+        && !matches!(text.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
+pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
+    let mut args = args.into_iter();
+    let cmd = args.next()?;
+    let cmd = cmd.to_str()?;
+    let mut deno = None;
+    let mut template = None;
+    let mut write = None;
+    let path = loop {
+        let arg = args.next()?;
+        match arg.to_str() {
+            Some("--") => break args.next()?,
+            Some("--template") if cmd == "create" && template.is_none() => {
+                template = Some(match args.next()?.to_str()? {
+                    "js" => Template::Js,
+                    "config" => Template::Config,
+                    "ts" => Template::Ts,
+                    "jsx" => Template::Jsx,
+                    "tsx" => Template::Tsx,
+                    _ => return None,
+                });
+            }
+            Some("--deno") if cmd != "create" && deno.is_none() => {
+                let executable = args.next()?;
+                if !local(&executable) || !Path::new(&executable).is_absolute() {
+                    return None;
+                }
+                deno = Some(PathBuf::from(executable));
+            }
+            Some("--check" | "--write") if cmd == "fmt" && write.is_none() => {
+                write = Some(arg == "--write");
+            }
+            _ if arg.to_string_lossy().starts_with('-') => return None,
+            _ => break arg,
+        }
+    };
+    if args.next().is_some() || !local(&path) {
+        return None;
+    }
+    let mode = match cmd {
+        "check" => Mode::Check,
+        "lint" => Mode::Lint,
+        "create" => Mode::Create(template.unwrap_or(Template::Ts)),
+        "fmt" => Mode::Format {
+            write: write.unwrap_or(false),
+        },
+        _ => return None,
+    };
+    Some(Request {
+        mode,
+        path: path.into(),
+        deno,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputError {
+    Unsafe,
+    Unreadable,
+    TooLarge,
+}
+
+pub(crate) fn metadata(path: &Path) -> Result<fs::Metadata, InputError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| InputError::Unreadable)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Directory junctions also redirect a package path.
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(InputError::Unsafe);
+        }
+    }
+    if meta.is_symlink() || (!meta.is_file() && !meta.is_dir()) {
+        return Err(InputError::Unsafe);
+    }
+    Ok(meta)
+}
+
+pub(crate) fn reference(root: &Path, name: &str) -> Result<PathBuf, InputError> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || name.contains(['\\', ':'])
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(InputError::Unsafe);
+    }
+    let mut file = root.to_owned();
+    for segment in path.components() {
+        file.push(segment);
+        metadata(&file)?;
+    }
+    Ok(file)
+}
+
+fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, InputError> {
+    let mut data = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| InputError::Unreadable)?;
+    if data.len() > limit {
+        Err(InputError::TooLarge)
+    } else {
+        Ok(data)
+    }
+}
+
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
+    let meta = metadata(path)?;
+    if !meta.is_file() {
+        return Err(InputError::Unsafe);
+    }
+    if meta.len() > limit as u64 {
+        return Err(InputError::TooLarge);
+    }
+    let file = File::open(path).map_err(|_| InputError::Unreadable)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(InputError::Unsafe);
+    }
+    read_bounded(file, limit)
+}
+
+pub(crate) const PREFIX: &str = "// @iris ";
+
+/// Inspect the module preamble without instantiating any guest code.
+pub(crate) fn wasm_v1_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\0asm\x01\0\0\0")
+}
+
+pub(crate) fn script(text: &str) -> Result<(&str, &str), &'static str> {
+    let (line, body) = text.split_once('\n').ok_or("missing script body")?;
+    let json = line
+        .trim_end_matches('\r')
+        .strip_prefix(PREFIX)
+        .ok_or("missing first-line @iris declaration")?;
+    if body.trim().is_empty() || body.lines().any(|s| s.trim_start().starts_with(PREFIX)) {
+        return Err("expected a script body with a single declaration");
+    }
+    Ok((json, body))
+}
+
+/// Recognize the documented leading named export. This is not a JS parser.
+pub(crate) fn exports(body: &str, expected: &str) -> bool {
+    let Some((head, rest)) = body.split_once('(') else {
+        return false;
+    };
+    let mut words = head.split_whitespace();
+    if words.next() != Some("export") {
+        return false;
+    }
+    let keyword = match words.next() {
+        Some("async") => words.next(),
+        word => word,
+    };
+    keyword == Some("function")
+        && words.next() == Some(expected)
+        && words.next().is_none()
+        && rest
+            .split_once(')')
+            .is_some_and(|(_, tail)| tail.trim_start().starts_with('{') && tail.contains('}'))
+}
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;

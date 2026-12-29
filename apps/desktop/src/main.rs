@@ -1,8 +1,11 @@
 //! Iris Next. Startup checks do not create a platform or media client.
+mod library;
 mod platform;
 #[cfg(feature = "devtools")]
 #[cfg_attr(not(target_os = "macos"), path = "native_probe.rs")]
 mod probe;
+mod profile;
+mod progress;
 mod startup;
 mod ui;
 

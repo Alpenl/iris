@@ -1,0 +1,258 @@
+//! Per-window captions. A picker, background read or stale accessibility
+//! callback cannot target a later file even if its path is identical.
+mod layout;
+mod panel;
+
+use super::{Desktop, controls::command_button};
+use crate::startup::Selection;
+use gpui::{
+    Context, Div, ExternalPaths, FocusHandle, PathPromptOptions, Role, Task, Window, div,
+    prelude::*, px, relative, rgb, rgba,
+};
+use iris_app::{Action, LoadId, OpenIntent, Phase, SubtitleAction, SubtitleSlot, file_intent};
+use iris_media::{SubtitleSnapshot, SubtitleTrack};
+use std::{path::PathBuf, rc::Rc};
+
+use SubtitleSlot::{Primary, Secondary};
+
+pub(super) struct Subtitles {
+    pub(super) settings: FocusHandle,
+    pub(super) automatic: Option<SubtitleTrack>,
+    snapshot: SubtitleSnapshot,
+    layout: layout::Layout,
+    panel: Option<Rc<panel::Panel>>,
+    reading: [Option<Task<()>>; 2],
+    revision: [u64; 2],
+}
+
+impl Subtitles {
+    pub(super) fn new(cx: &Context<Desktop>) -> Self {
+        Self {
+            settings: cx.focus_handle().tab_index(6).tab_stop(true),
+            automatic: None,
+            snapshot: SubtitleSnapshot::default(),
+            layout: layout::Layout::default(),
+            panel: None,
+            reading: [None, None],
+            revision: [0, 0],
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.reading = [None, None];
+        self.automatic = None;
+        self.panel = None;
+        self.snapshot = SubtitleSnapshot::default();
+        self.layout = layout::Layout::default();
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.panel.is_some()
+    }
+}
+
+impl Desktop {
+    fn subtitle_owner(&self) -> Option<LoadId> {
+        let id = self.media.as_ref()?.id();
+        (self.player.is_current(id)
+            && !self.player.state().still_image
+            && matches!(
+                self.player.phase(),
+                Phase::Playing | Phase::Paused | Phase::Ended
+            ))
+        .then_some(id)
+    }
+
+    pub(super) fn observe_subtitles(
+        &mut self,
+        id: LoadId,
+        snapshot: SubtitleSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subtitle_owner() != Some(id) {
+            return;
+        }
+        if self.subtitles.snapshot.tracks != snapshot.tracks {
+            self.dismiss_subtitles(window, cx);
+        }
+        self.subtitles.snapshot = snapshot;
+        // The session refuses controls before the first real observation.
+        if let Some(track) = self.subtitles.automatic.take() {
+            self.attach_subtitle(id, Primary, track, cx);
+        }
+    }
+
+    fn attach_subtitle(
+        &mut self,
+        id: LoadId,
+        slot: SubtitleSlot,
+        track: SubtitleTrack,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subtitle_owner() != Some(id) {
+            return;
+        }
+        let Some(media) = &self.media else {
+            return;
+        };
+        let accepted = self
+            .player
+            .submit(Action::Subtitle(SubtitleAction::Attach(slot)), |command| {
+                media.send_subtitle(command, track).is_ok()
+            });
+        if !accepted {
+            self.message = Some("字幕尚未载入，请稍后重试");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn subtitle_drop(
+        &mut self,
+        files: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let paths = files.paths();
+        if paths.len() != 1 {
+            return false;
+        }
+        let path = &paths[0];
+        if !matches!(file_intent(path), OpenIntent::Subtitle { .. })
+            || self.modal_open()
+            || self.choosing
+        {
+            return false;
+        }
+        let Some(id) = self.subtitle_owner() else {
+            return false;
+        };
+        let y = f32::from(window.mouse_position().y);
+        let height = f32::from(window.viewport_size().height);
+        let slot = if y < height / 2. { Secondary } else { Primary };
+        self.read_subtitle(id, slot, path.to_owned(), window, cx);
+        true
+    }
+
+    fn choose_subtitle(
+        &mut self,
+        id: LoadId,
+        slot: SubtitleSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subtitle_owner() != Some(id) || self.choosing || self.modal_open() {
+            return;
+        }
+        self.choosing = true;
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                match slot {
+                    Primary => "加载主字幕",
+                    Secondary => "加载副字幕",
+                }
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = picked.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.choosing = false;
+                cx.notify();
+                if view.subtitle_owner() != Some(id) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                        view.read_subtitle(id, slot, paths[0].clone(), window, cx);
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => view.message = Some("请选择一个本地字幕文件"),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn read_subtitle(
+        &mut self,
+        id: LoadId,
+        slot: SubtitleSlot,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = match slot {
+            Primary => 0,
+            Secondary => 1,
+        };
+        self.subtitles.revision[index] += 1;
+        let revision = self.subtitles.revision[index];
+        self.message = None;
+        let read = cx
+            .background_executor()
+            .spawn(async move { Selection::subtitle_file(&path) });
+        self.subtitles.reading[index] = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = read.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.subtitle_owner() != Some(id) || view.subtitles.revision[index] != revision {
+                    return;
+                }
+                if let Some(track) = result {
+                    view.attach_subtitle(id, slot, track, cx);
+                } else {
+                    view.message = Some("无法载入字幕，请选择有效的 UTF-8 文本字幕");
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn subtitle_lines(&self) -> Div {
+        let layout = self.subtitles.layout;
+        let snapshot = &self.subtitles.snapshot;
+        let paired = snapshot.primary.is_some() && snapshot.secondary.is_some();
+        let spacing = if paired { layout.spacing() } else { 0. };
+        let limit = if paired { (1. - spacing) * 0.5 } else { 1. };
+        let line = |id: &'static str, label: &'static str, text: &str, primary: bool| {
+            div()
+                .id(id)
+                .accessibility_id(id)
+                .role(Role::Status)
+                .aria_label(format!("{label} {text}"))
+                .max_w(relative(0.94))
+                .max_h(relative(limit))
+                .overflow_hidden()
+                .px(px(8.))
+                .py(px(3.))
+                .text_center()
+                .text_size(px(layout.scale() * if primary { 22. } else { 18. }))
+                .text_color(rgb(if primary { 0xffffff } else { 0xffe3b7 }))
+                .bg(rgba(0x000000bf))
+                .child(text.to_owned())
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_end()
+            .pt(px(if self.message.is_some() { 56. } else { 16. }))
+            .pb(px(16.))
+            .when_some(snapshot.secondary.as_deref(), |d, text| {
+                d.child(line("secondary-cue", "副字幕", text, false))
+            })
+            .when(!layout.follow, |d| d.child(div().flex_1()))
+            .when(spacing > 0., |d| {
+                d.child(div().flex_none().h(relative(spacing)))
+            })
+            .when_some(snapshot.primary.as_deref(), |d, text| {
+                d.child(line("primary-cue", "主字幕", text, true))
+            })
+    }
+}

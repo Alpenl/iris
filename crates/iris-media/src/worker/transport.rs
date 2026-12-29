@@ -1,4 +1,5 @@
 //! Sequence commands without blocking the media event loop.
+use super::audio_output::{AudioOutput, Progress as OutputProgress};
 use super::{
     Error, Observed,
     levels::{self, Change, Write},
@@ -22,6 +23,7 @@ pub(super) struct Receipts {
     active: Option<Command>,
     deferred: Option<Command>,
     pub(super) finished: Vec<Receipt>,
+    pub(super) output: AudioOutput,
     last: u64,
     pending: Option<Action>,
     switching: Option<Switch>,
@@ -168,7 +170,11 @@ impl Receipts {
     }
 
     pub(super) fn idle_wait(&self) -> Duration {
-        Duration::from_millis(if self.switching.is_some() { 10 } else { 250 })
+        Duration::from_millis(if self.switching.is_some() || self.output.busy() {
+            10
+        } else {
+            250
+        })
     }
 
     fn restoring(&self) -> bool {
@@ -184,7 +190,9 @@ impl Receipts {
         if let Some(motion) = &mut self.motion {
             motion.observe(event);
         }
-        self.audio_event(event, current, Instant::now());
+        let now = Instant::now();
+        self.output.observe(event, now);
+        self.audio_event(event, current, now);
         if self.loop_change.is_some() {
             return self.observe_loop(current, event, |id, request| {
                 request.send(client, id).is_ok()
@@ -218,6 +226,12 @@ impl Receipts {
         current: &mut Observed,
         commands: &Receiver<Command>,
     ) -> Result<Option<Action>, Error> {
+        if self.output.busy() {
+            let serial = self.next_id();
+            let moving = !current.state.paused && !current.state.ended;
+            let progress = self.output.poll(client, serial, moving, Instant::now());
+            return self.output_progress(progress, serial);
+        }
         if self.loop_change.is_some() {
             return self.poll_loop(Instant::now());
         }
@@ -264,8 +278,29 @@ impl Receipts {
         Ok(None)
     }
 
+    fn output_progress(
+        &mut self,
+        progress: OutputProgress,
+        serial: u64,
+    ) -> Result<Option<Action>, Error> {
+        match progress {
+            OutputProgress::Sent => {
+                self.last = serial;
+                Ok(None)
+            }
+            OutputProgress::Wait | OutputProgress::Applied => Ok(None),
+            OutputProgress::Rejected => self
+                .active
+                .map(Command::action)
+                .map(Some)
+                .ok_or(Error::Audio),
+            OutputProgress::Retire => Err(Error::Audio),
+        }
+    }
+
     fn ready(&self) -> bool {
-        self.pending.is_none()
+        !self.output.busy()
+            && self.pending.is_none()
             && self.switching.is_none()
             && self.motion.is_none()
             && self.loop_change.is_none()
@@ -479,6 +514,16 @@ impl Receipts {
                     request.send(client, id).is_ok()
                 });
             }
+            Action::AudioOutput(request) => {
+                return (observed.seeking || !self.output.begin(request, Instant::now()))
+                    .then_some(action);
+            }
+            Action::AudioEffects { device, effects } => {
+                return (observed.seeking
+                    || !self.output.begin_effects(device, effects, Instant::now()))
+                .then_some(action);
+            }
+            Action::Subtitle(_) => return (!observed.subtitles.apply(command)).then_some(action),
             Action::Volume(_)
             | Action::Mute(_)
             | Action::VolumeBoost(_)
@@ -542,6 +587,48 @@ mod tests {
         receipts.last = receipts.next_id();
         receipts.pending = Some(action);
         receipts.last
+    }
+
+    #[test]
+    fn a_device_transaction_holds_the_transport_until_its_own_receipt() {
+        use iris_core::audio_output::{OutputRequest, OutputStatus};
+        let mut r = Receipts::default();
+        let mut snapshot = r.output.snapshot();
+        snapshot.status = OutputStatus::Reselect;
+        let request = OutputRequest {
+            device: snapshot.devices[0].choice,
+            policy: snapshot.policy,
+        };
+        let mut session = iris_core::Session::default();
+        let id = session.begin().unwrap();
+        assert!(session.observe(
+            id,
+            iris_core::State {
+                output_menu: snapshot.menu(),
+                ..iris_core::State::default()
+            }
+        ));
+        let command = session.command(Action::AudioOutput(request)).unwrap();
+        assert!(
+            !AudioOutput::default().begin(request, Instant::now()),
+            "stale menu"
+        );
+        r.active = Some(command);
+        assert!(r.output.begin(request, Instant::now()));
+        assert!(!r.ready());
+        let serial = r.next_id();
+        assert_eq!(r.output_progress(OutputProgress::Sent, serial), Ok(None));
+        assert_eq!(r.reply(serial, 0), Reply::Stale);
+        assert!(r.next_id() > serial);
+        r.settle(None);
+        assert!(r.finished.is_empty());
+        assert_eq!(
+            r.output_progress(OutputProgress::Retire, serial),
+            Err(Error::Audio)
+        );
+        let failed = r.output_progress(OutputProgress::Rejected, serial).unwrap();
+        r.settle(failed);
+        assert_eq!(r.finished, [Receipt::Rejected(command)]);
     }
 
     #[test]

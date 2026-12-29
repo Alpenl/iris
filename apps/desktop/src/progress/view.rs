@@ -1,0 +1,251 @@
+//! Window hooks for the profile-wide progress coordinator.
+use super::Desktop;
+use crate::{progress::Checkpoint, startup::Mode};
+use futures::FutureExt;
+use gpui::{Context, Window};
+use iris_app::{
+    AbLoop, Action, Command, OpenRequest, Phase, Receipt,
+    resume::{Activity, Control, MediaKey, OpenChoice, Target},
+};
+use iris_base::rt::CancelToken;
+use iris_data::ProfileMode;
+use std::time::Instant;
+
+impl Desktop {
+    fn current_progress(&self) -> Option<Target> {
+        let target = self.target?;
+        let profile = self.profile.as_ref()?;
+        if self.mode != Mode::Normal
+            || profile.session_id() != target.session
+            || profile.profile_id() != target.media.profile.0
+            || !self.player.is_current(target.load)
+        {
+            return None;
+        }
+        self.history
+            .as_ref()?
+            .borrow()
+            .target(ProfileMode::Normal, target.media, target.load)
+            .filter(|candidate| *candidate == target)
+    }
+
+    pub(super) fn reset_progress(&mut self) {
+        if let Some(cancel) = self.progress_cancel.take() {
+            cancel.cancel();
+        }
+        self.tracking = None;
+        self.target = None;
+    }
+
+    pub(super) fn begin_progress(
+        &mut self,
+        request: OpenRequest,
+        verified: Option<MediaKey>,
+        explicit_user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = request.id();
+        if !self.player.is_current(id) {
+            return;
+        }
+        let Some(client) = self
+            .profile
+            .clone()
+            .filter(|_| self.mode == Mode::Normal && self.history.is_some())
+        else {
+            self.start_request(request, window, cx);
+            return;
+        };
+        let selection = if explicit_user {
+            OpenChoice::capture(&request)
+        } else {
+            None
+        };
+        let session = client.session_id();
+        let path = request.path().to_owned();
+        let cancel = CancelToken::new();
+        self.progress_cancel = Some(cancel.clone());
+        let worker_cancel = cancel.clone();
+        let identity = cx.background_executor().spawn(async move {
+            match verified {
+                Some(media) => Ok(Some(media)),
+                None => crate::library::resolve(&client, path, worker_cancel).await,
+            }
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = identity.await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let opening = view.update_in(cx, |view, _, _| {
+                if !view.player.is_current(id)
+                    || view.mode != Mode::Normal
+                    || view
+                        .profile
+                        .as_ref()
+                        .is_none_or(|p| p.session_id() != session)
+                {
+                    return None;
+                }
+                let media = result.as_ref().ok().copied().flatten()?;
+                let mut history = view.history.as_ref()?.borrow_mut();
+                let target = history.target(ProfileMode::Normal, media, id)?;
+                let opening = history.begin(&view.player, target, &request, selection, |_| None)?;
+                Some((target, opening))
+            });
+            let Ok(opening) = opening else {
+                return;
+            };
+            let prepared = match opening {
+                Some((target, load)) => Some((target, load.await)),
+                None => None,
+            };
+            let _ = view.update_in(cx, |view, window, cx| {
+                if cancel.is_cancelled() || !view.player.is_current(id) {
+                    return;
+                }
+                view.progress_cancel = None;
+                match prepared {
+                    Some((target, Ok(track))) if track.current(&view.player, target) => {
+                        view.target = Some(target);
+                        if view.current_progress().is_some() {
+                            view.tracking = Some(track);
+                        } else {
+                            view.target = None;
+                        }
+                    }
+                    Some((_, Err(_))) => {
+                        view.message = Some("无法读取续播记录，本次播放不更改原记录")
+                    }
+                    None if result.is_err() => {
+                        view.message = Some("无法核对媒体身份，本次播放不保存进度")
+                    }
+                    _ => {}
+                }
+                view.start_request(request, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn submitted_progress(&mut self, command: Command, action: Action) {
+        let Some(target) = self.current_progress() else {
+            return;
+        };
+        let control = match action {
+            Action::Toggle if command.action() == Action::Replay => Some(Control::Seek),
+            Action::Toggle if self.player.state().paused => Some(Control::Play),
+            Action::Toggle => Some(Control::Pause),
+            Action::Seek(_)
+            | Action::SeekBy(_)
+            | Action::FrameForward
+            | Action::FrameBack
+            | Action::PrevChapter
+            | Action::NextChapter => Some(Control::Seek),
+            // Queue replay and audio reconfiguration interrupt the clock without
+            // claiming control from another window.
+            Action::Replay
+            | Action::CycleAudio
+            | Action::SelectAudio(_)
+            | Action::CycleAbLoop
+            | Action::ClearAbLoop => None,
+            _ => return,
+        };
+        if let Some(track) = &mut self.tracking {
+            track.submitted(&self.player, target, command, control);
+        }
+    }
+
+    pub(super) fn observe_progress(&mut self, receipts: &[Receipt], cx: &mut Context<Self>) {
+        let Some(target) = self.current_progress() else {
+            return;
+        };
+        let activity = if self.progress_drag() {
+            Activity::Interrupted
+        } else if self.player.state().ab_loop != AbLoop::Off {
+            Activity::Looping
+        } else {
+            Activity::Playback
+        };
+        let Some(media) = self.media.as_ref().filter(|p| p.id() == target.load) else {
+            return;
+        };
+        let Some(track) = &mut self.tracking else {
+            return;
+        };
+        for receipt in receipts {
+            track.receipt(
+                &self.player,
+                target,
+                receipt.command(),
+                matches!(receipt, Receipt::Applied(_)),
+            );
+        }
+        let save = track.observe(&mut self.player, target, activity, Instant::now(), |cmd| {
+            media.send(cmd).is_ok()
+        });
+        self.save_progress(save, self.player.state().ended, cx);
+    }
+
+    pub(super) fn checkpoint_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.current_progress() else {
+            return;
+        };
+        let save = self
+            .tracking
+            .as_ref()
+            .and_then(|track| track.checkpoint(&self.player, target, true));
+        self.save_progress(save, true, cx);
+    }
+
+    pub(super) fn finish_progress(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.current_progress() {
+            let save = self
+                .tracking
+                .take()
+                .and_then(|track| track.finish(&self.player, target));
+            self.save_progress(save, true, cx);
+        }
+        self.reset_progress();
+    }
+
+    fn save_progress(
+        &mut self,
+        save: Option<Checkpoint>,
+        final_save: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(save) = save else {
+            return;
+        };
+        let previous = self.retiring.take();
+        let target = self.target;
+        // Keep the receipt alive through native destruction and app quit.
+        // The task only waits for the profile worker on the foreground loop.
+        let task = cx.spawn(async move |view, cx| {
+            let prior = match previous {
+                Some(task) => task.await,
+                None => Ok(()),
+            };
+            if save.await.is_err() {
+                let closed = view
+                    .update(cx, |view, cx| {
+                        if view.target == target {
+                            view.message = Some("无法保存续播进度，请检查资料目录");
+                            cx.notify();
+                        }
+                        view.player.phase() == Phase::Closed
+                    })
+                    .unwrap_or(true);
+                // A busy periodic write can still be followed by a successful
+                // final checkpoint, which waits for admission to the writer.
+                if closed && final_save {
+                    return Err(iris_media::Error::Worker);
+                }
+            }
+            prior
+        });
+        self.retiring = Some(task.shared());
+    }
+}

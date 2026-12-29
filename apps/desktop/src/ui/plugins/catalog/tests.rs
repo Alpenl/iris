@@ -1,0 +1,266 @@
+use super::*;
+use iris_plugin_host::grants::{Access, Requester, Scope};
+use std::time::{Duration, Instant};
+
+const READER: &[u8] =
+    include_bytes!("../../../../../../examples/plugins/content-reader/plugin.json");
+const WORKSPACE: &[u8] =
+    include_bytes!("../../../../../../examples/plugins/playback-desk/plugin.json");
+const PRESET: &[u8] =
+    include_bytes!("../../../../../../examples/plugins/slate-minimal/plugin.json");
+
+fn ready(
+    index: &ManifestIndex,
+    registration: &Registration,
+    window: u64,
+    actor: Requester,
+) -> Session {
+    let mut session = Session::enabled(registration.clone(), Scope::normal(1, window, 1, 1));
+    session
+        .grant(
+            index,
+            Requester::User,
+            Access::local(Capability::UiSidebar, actor, 1, 1),
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+    session
+}
+
+fn installed() -> PluginCenter {
+    let mut center = PluginCenter::for_profile(ProfileMode::Normal);
+    center
+        .edit(|index, sessions| {
+            let owner = index.register(READER).unwrap();
+            sessions.push(ready(index, &owner, 1, Requester::User));
+            sessions.push(ready(index, &owner, 2, Requester::Workflow(9)));
+            index.register(PRESET).unwrap();
+            index.register(WORKSPACE).unwrap();
+        })
+        .unwrap();
+    center
+}
+
+fn show(center: &PluginCenter, tag: Tag, status: Status) -> Snapshot {
+    center.snapshot(ProfileMode::Normal, Filters { tag, status }, None)
+}
+
+#[test]
+fn empty_is_distinct_from_filtered_and_restricted_views() {
+    let empty = PluginCenter::for_profile(ProfileMode::Normal);
+    assert_eq!(
+        show(&empty, Tag::All, Status::All).empty_message(),
+        Some(EMPTY)
+    );
+    let mut center = installed();
+    let ready = show(&center, Tag::Viewer, Status::Granted);
+    assert_eq!(ready.items.len(), 1);
+    assert_eq!(
+        ready.current().unwrap().owner.id(),
+        "example.content-reader"
+    );
+    assert_eq!(
+        show(&center, Tag::Workspace, Status::Enabled).empty_message(),
+        Some(NO_MATCH)
+    );
+    assert_eq!(show(&center, Tag::Preset, Status::Disabled).items.len(), 1);
+    assert_eq!(show(&center, Tag::Command, Status::Running).items.len(), 0);
+    for mode in [ProfileMode::Private, ProfileMode::Safe] {
+        let isolated = center.snapshot(mode, Filters::default(), None);
+        assert!(isolated.items.is_empty());
+        assert!(!center.apply(mode, &ready, Change::Disable));
+        center.edit(|index, _| index.declarations().len()).unwrap();
+        assert!(center.current(mode, &isolated));
+        assert!(!center.current(mode, &ready));
+        let mut restricted = PluginCenter::for_profile(mode);
+        assert!(
+            restricted
+                .edit(|_, _| panic!("restricted mutation"))
+                .is_none()
+        );
+        assert!(show(&restricted, Tag::All, Status::All).items.is_empty());
+    }
+    assert!(center.sessions.iter().all(|s| !s.is_active()));
+}
+
+#[test]
+fn a_revoke_reaches_all_views_and_delayed_controls_cannot_touch_a_new_grant() {
+    let mut center = installed();
+    let first = show(&center, Tag::Viewer, Status::Granted);
+    let other = show(&center, Tag::Viewer, Status::Granted);
+    let owner = first.current().unwrap().owner.clone();
+    assert!(center.apply(
+        ProfileMode::Normal,
+        &first,
+        Change::Revoke(Capability::UiSidebar)
+    ));
+    assert!(
+        center
+            .sessions
+            .iter()
+            .all(|s| !s.has_grant(&owner, Capability::UiSidebar))
+    );
+    assert!(!center.apply(ProfileMode::Normal, &other, Change::Disable));
+    center
+        .edit(|index, sessions| {
+            sessions.push(ready(index, &owner, 3, Requester::Workflow(9)));
+        })
+        .unwrap();
+    let fresh = show(&center, Tag::Viewer, Status::Granted);
+    assert_eq!(
+        fresh.current().unwrap().permissions,
+        [(Capability::UiSidebar, Grant::Delegated)]
+    );
+    assert!(!center.apply(
+        ProfileMode::Normal,
+        &first,
+        Change::Revoke(Capability::UiSidebar)
+    ));
+    assert!(!center.apply(
+        ProfileMode::Normal,
+        &fresh,
+        Change::Revoke(Capability::NetHttp)
+    ));
+    assert!(center.apply(ProfileMode::Normal, &fresh, Change::Disable));
+    assert!(center.sessions.iter().all(|s| !s.is_enabled(&owner)));
+    assert!(center.index.get(&owner).is_some());
+    assert_eq!(show(&center, Tag::Viewer, Status::Disabled).items.len(), 1);
+}
+
+#[test]
+fn reinstallation_at_the_same_position_cannot_retarget_the_prior_panel() {
+    let mut center = installed();
+    let stale = show(&center, Tag::All, Status::Enabled);
+    let original = stale.current().unwrap().owner.clone();
+    center
+        .edit(|index, sessions| {
+            for session in sessions.iter_mut() {
+                session.disable();
+            }
+            assert!(index.remove(&original));
+            let replacement = index.register(READER).unwrap();
+            sessions.push(ready(index, &replacement, 1, Requester::User));
+        })
+        .unwrap();
+    assert!(!center.apply(ProfileMode::Normal, &stale, Change::Disable));
+    let fresh = show(&center, Tag::All, Status::Enabled);
+    assert_ne!(fresh.current().unwrap().owner, original);
+    assert_eq!(fresh.current().unwrap().owner.id(), original.id());
+}
+
+#[test]
+fn an_identical_regrant_cannot_reuse_a_rendered_action() {
+    let mut center = installed();
+    let before = show(&center, Tag::Viewer, Status::Granted);
+    let owner = &before.current().unwrap().owner;
+    center
+        .edit(|index, sessions| {
+            sessions[0].revoke(Capability::UiSidebar);
+            sessions[0]
+                .grant(
+                    index,
+                    Requester::User,
+                    Access::local(Capability::UiSidebar, Requester::User, 1, 1),
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+        })
+        .unwrap();
+    let now = show(&center, Tag::Viewer, Status::Granted);
+    assert_eq!(
+        before.current().unwrap().permissions,
+        now.current().unwrap().permissions
+    );
+    assert_eq!(owner, &now.current().unwrap().owner);
+    assert!(!center.apply(
+        ProfileMode::Normal,
+        &before,
+        Change::Revoke(Capability::UiSidebar)
+    ));
+    assert!(center.sessions[0].allows(owner, Capability::UiSidebar));
+    assert!(center.apply(
+        ProfileMode::Normal,
+        &now,
+        Change::Revoke(Capability::UiSidebar)
+    ));
+}
+
+#[test]
+fn stopping_or_revoking_cancels_work_in_each_window_without_starting_a_plugin() {
+    for change in [Change::Disable, Change::Revoke(Capability::UiSidebar)] {
+        let mut center = installed();
+        let calls = center
+            .edit(|index, sessions| {
+                [Requester::User, Requester::Workflow(9)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, actor)| {
+                        let access = Access::local(Capability::UiSidebar, actor, 1, 1);
+                        let binding = sessions[i].bind(index, access).unwrap();
+                        sessions[i]
+                            .begin(
+                                index,
+                                &binding,
+                                Scope::normal(1, i as u64 + 1, 1, 1),
+                                access,
+                                Instant::now() + Duration::from_secs(60),
+                            )
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        let running = show(&center, Tag::Viewer, Status::Running);
+        assert_eq!(running.items.len(), 1);
+        assert!(calls.iter().all(|call| !call.cancel_token().is_cancelled()));
+        assert!(center.apply(ProfileMode::Normal, &running, change));
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.cancel_token().is_cancelled() && call.worker().is_cancelled())
+        );
+        assert!(show(&center, Tag::Viewer, Status::Running).items.is_empty());
+        assert!(show(&center, Tag::Viewer, Status::Granted).items.is_empty());
+    }
+}
+
+#[test]
+fn the_last_page_keeps_an_owner_across_filter_changes_and_falls_back_when_hidden() {
+    let mut center = PluginCenter::for_profile(ProfileMode::Normal);
+    let last = center
+        .edit(|index, sessions| {
+            let mut owners = Vec::new();
+            for n in 0..=PAGE_SIZE {
+                let text = std::str::from_utf8(READER)
+                    .unwrap()
+                    .replace("example.content-reader", &format!("example.reader{n}"));
+                owners.push(index.register(text.as_bytes()).unwrap());
+            }
+            let last = owners.pop().unwrap();
+            sessions.push(ready(index, &last, 1, Requester::User));
+            last
+        })
+        .unwrap();
+    let all = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&last));
+    assert_eq!(all.page(), PAGE_SIZE..PAGE_SIZE + 1);
+    let enabled = center.snapshot(
+        ProfileMode::Normal,
+        Filters {
+            tag: Tag::Command,
+            status: Status::Enabled,
+        },
+        Some(&last),
+    );
+    assert_eq!(enabled.page(), 0..1);
+    assert_eq!(enabled.current().unwrap().owner, last);
+    let hidden = center.snapshot(
+        ProfileMode::Normal,
+        Filters {
+            tag: Tag::Viewer,
+            status: Status::Disabled,
+        },
+        Some(&last),
+    );
+    assert_eq!(hidden.page(), 0..PAGE_SIZE);
+    assert_ne!(hidden.current().unwrap().owner, last);
+}

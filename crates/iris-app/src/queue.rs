@@ -1,21 +1,14 @@
-//! A local queue owns its input snapshot. The desktop rechecks each file
-//! before opening it, including rows first seen in a directory listing.
+//! One active queue per player. Ordered rows from local gestures and from
+//! revisioned lists use the same shuffle, stepping and EOF rules.
+pub mod playlist;
+
 use super::{LoadId, LocalBatch, OpenRequest, Phase, Player};
+pub use iris_core::playlist::PlaybackMode;
+use playlist::{Destination, InterludeStep, Playback, PlaylistRequest};
 use std::{
     hash::{BuildHasher, RandomState},
-    path::PathBuf,
     sync::{Arc, Weak},
 };
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PlaybackMode {
-    #[default]
-    Pause,
-    Next,
-    RepeatAll,
-    Loop,
-    Shuffle,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueStep {
@@ -25,12 +18,13 @@ pub enum QueueStep {
 
 pub enum QueueAction {
     Open(OpenRequest),
+    Resolve(PlaylistRequest),
     Replay,
 }
 
 struct Entry {
     row: usize,
-    path: PathBuf,
+    destination: Destination,
 }
 
 #[derive(Default)]
@@ -41,6 +35,7 @@ pub(super) struct Queue {
     confirmed: Option<usize>,
     order: PlaybackMode,
     looping: bool,
+    playback: Playback,
 }
 
 impl Queue {
@@ -64,7 +59,7 @@ impl Queue {
                 }
                 Some(Entry {
                     row,
-                    path: path.to_owned(),
+                    destination: Destination::Local(path.to_owned()),
                 })
             })
             .collect();
@@ -84,7 +79,11 @@ impl Queue {
     }
 
     pub(super) fn confirm(&mut self) {
-        self.confirmed = self.target();
+        // A delivery from the old media can still arrive while resolving
+        // the newly selected item. It cannot confirm that pending item.
+        if !self.playback.waiting() && !self.playback.interrupted() {
+            self.confirmed = self.target();
+        }
     }
 
     fn target(&self) -> Option<usize> {
@@ -106,7 +105,7 @@ impl Queue {
         }
     }
 
-    fn step(&mut self, step: QueueStep) -> Option<PathBuf> {
+    fn step(&mut self, step: QueueStep) -> Option<()> {
         let len = self.entries.len();
         if len < 2 {
             return None;
@@ -125,7 +124,19 @@ impl Queue {
             }
         }
         self.cursor = next;
-        Some(self.entries[next].path.clone())
+        Some(())
+    }
+
+    fn select(&mut self, cursor: usize) {
+        self.playback.clear_interludes();
+        // Retrying the same row changes the load, not its place in this
+        // shuffle round. Otherwise already played rows can return early.
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            if self.order == PlaybackMode::Shuffle {
+                self.start_shuffle();
+            }
+        }
     }
 }
 
@@ -146,26 +157,23 @@ impl Player {
         if self.queue.gesture.ptr_eq(&Arc::downgrade(&batch.gesture))
             && let Some(cursor) = self.queue.entries.iter().position(|item| item.row == row)
         {
-            let request = self.begin(self.queue.entries[cursor].path.clone())?;
-            // Retrying the same row changes the load, not its place in this
-            // shuffle round. Otherwise already played rows can return early.
-            if self.queue.cursor != cursor {
-                self.queue.cursor = cursor;
-                if self.queue.order == PlaybackMode::Shuffle {
-                    self.queue.start_shuffle();
-                }
-            }
+            let request = self.begin(self.queue.entries[cursor].destination.local()?)?;
+            self.queue.select(cursor);
             return Some(request);
         }
         let queue = Queue::from_batch(batch, row)?;
-        let request = self.begin(queue.entries[queue.cursor].path.clone())?;
+        let request = self.begin(queue.entries[queue.cursor].destination.local()?)?;
         self.queue = queue;
         Some(request)
     }
 
     /// Last row confirmed by the active queue's backend, in original batch order.
     pub fn queue_row(&self) -> Option<usize> {
-        self.queue.confirmed
+        if self.queue.playback.interrupted() {
+            None
+        } else {
+            self.queue.confirmed
+        }
     }
 
     /// A failed switch stays navigable without pretending that it played.
@@ -209,18 +217,61 @@ impl Player {
 
     /// Manual navigation wraps even when automatic advancement would stop.
     pub fn step_queue(&mut self, step: QueueStep) -> Option<QueueAction> {
-        let path = self.queue.step(step)?;
-        self.begin(path).map(QueueAction::Open)
+        if self.queue.entries.len() < 2
+            && step == QueueStep::Previous
+            && !self.queue.playback.interrupted()
+        {
+            return None;
+        }
+        let sole_anchor = self.queue.entries.len() == 1 && self.queue.playback.interrupted();
+        match self.queue.playback.step(step) {
+            InterludeStep::Play(media) => {
+                return Some(QueueAction::Resolve(self.queue.playback.request(media)));
+            }
+            InterludeStep::Anchor => {}
+            InterludeStep::Continue if sole_anchor => {}
+            InterludeStep::Continue => self.queue.step(step)?,
+        }
+        match &self.queue.entries.get(self.queue.cursor)?.destination {
+            Destination::Local(path) => {
+                let request = self.begin(path.clone())?;
+                self.queue.playback.clear_pending();
+                Some(QueueAction::Open(request))
+            }
+            Destination::Registered { media, .. } => {
+                Some(QueueAction::Resolve(self.queue.playback.request(*media)))
+            }
+        }
     }
 
     /// Consume an observed end once, including when the policy is to stop.
     /// A replay must leave EOF before the same load can finish again.
     pub fn advance_on_eof(&mut self, id: LoadId) -> Option<QueueAction> {
-        if !self.is_current(id) || self.phase() != Phase::Ended || self.eof_handled {
+        if !self.is_current(id)
+            || self.phase() != Phase::Ended
+            || self.eof_handled
+            || self.queue.playback.waiting()
+        {
             return None;
         }
         self.eof_handled = true;
         let len = self.queue.entries.len();
+        if self.queue.playback.has_next() {
+            return self.step_queue(QueueStep::Next);
+        }
+        if self.queue.playback.interrupted() {
+            // A manually queued interruption returns to the source successor.
+            // Repeating a source must never loop an ephemeral insert.
+            if self.queue.cursor + 1 < len
+                || matches!(
+                    self.queue.order,
+                    PlaybackMode::RepeatAll | PlaybackMode::Shuffle
+                )
+            {
+                return self.step_queue(QueueStep::Next);
+            }
+            return None;
+        }
         match self.playback_mode() {
             PlaybackMode::Pause => None,
             PlaybackMode::Next if self.queue.cursor + 1 >= len => None,

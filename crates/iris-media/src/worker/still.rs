@@ -47,6 +47,8 @@ impl Still {
             return Err(Error::Open);
         }
         shared.publish(Ok(Update {
+            output: Default::default(),
+            subtitles: Default::default(),
             id,
             state: State {
                 still_image: true,

@@ -1,0 +1,286 @@
+use iris_data::{
+    Profile, ProfileMode,
+    config::{Change, Config, WindowLayout},
+};
+use std::fs;
+
+#[test]
+fn independent_edits_merge_but_stale_aba_and_profile_switches_do_not() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let mut config = Config::open(&profile).unwrap();
+    let before = config.revision();
+    let changed = config.commit(before, &[Change::SeekStep(10.)]).unwrap();
+    config
+        .commit(before, &[Change::SimultaneousPlayback(false)])
+        .unwrap();
+    config.commit(changed, &[Change::SeekStep(5.)]).unwrap();
+    assert!(config.commit(before, &[Change::SeekStep(30.)]).is_err());
+    assert_eq!(config.preferences().seek_step, 5.);
+    assert!(!config.preferences().simultaneous_playback);
+    let delayed = config.revision();
+    drop(config);
+    drop(profile);
+    let reopened = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let mut config = Config::open(&reopened).unwrap();
+    assert!(!config.preferences().simultaneous_playback);
+    assert!(
+        config
+            .commit(delayed, &[Change::RememberWindowSize(false)])
+            .is_err()
+    );
+    assert!(config.preferences().remember_window_size);
+}
+
+#[test]
+fn editing_keeps_unknown_keys_comments_and_line_endings_byte_for_byte() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let path = profile.root().unwrap().join("settings.toml");
+    let raw = "# note\r\nseek_step = 2.5  # seconds\r\n[future]\r\n'quoted.key' = [0xFF, 0o7]\r\n";
+    fs::write(&path, raw).unwrap();
+    let mut config = Config::open(&profile).unwrap();
+    config
+        .commit(config.revision(), &[Change::SeekStep(1.25)])
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        raw.replace("2.5", "1.25")
+    );
+    config
+        .commit(config.revision(), &[Change::RememberWindowSize(false)])
+        .unwrap();
+    assert!(
+        fs::read_to_string(path)
+            .unwrap()
+            .ends_with(&raw.replace("2.5", "1.25"))
+    );
+}
+
+#[test]
+fn malformed_truncated_and_unrepresentable_input_is_preserved() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let path = profile.root().unwrap().join("settings.toml");
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"bad = [",
+        b"seek_step = 2\nseek_step = 3\n",
+        b"seek_step = nan",
+        b"seek_step = 61",
+        b"fullscreen_hide_ms = 900",
+        b"resume_playback = 0",
+        b"always_on_top_mode = 'invalid'",
+        b"unknown = { a = 1, a = 2 }",
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(Config::open(&profile).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bad);
+    }
+    let oversized = vec![b' '; 1024 * 1024 + 1];
+    fs::write(&path, &oversized).unwrap();
+    assert!(Config::open(&profile).is_err());
+    assert_eq!(fs::read(&path).unwrap(), oversized);
+}
+
+#[test]
+fn a_changed_file_blocks_commit_even_after_an_identical_replacement() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let path = profile.root().unwrap().join("settings.toml");
+    let mut config = Config::open(&profile).unwrap();
+    fs::write(&path, "seek_step = 5\n").unwrap();
+    assert!(
+        config
+            .commit(config.revision(), &[Change::SeekStep(9.)])
+            .is_err()
+    );
+    let mut config = Config::open(&profile).unwrap();
+    let revision = config.revision();
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    fs::write(&path, "seek_step = 5\n").unwrap();
+    assert!(config.commit(revision, &[Change::SeekStep(10.)]).is_err());
+    assert_eq!(config.revision(), revision);
+    assert_eq!(fs::read(&path).unwrap(), b"seek_step = 5\n");
+    assert!(config.backup().is_err());
+    assert!(
+        !profile
+            .root()
+            .unwrap()
+            .join("preferences.backup.json")
+            .exists()
+    );
+}
+
+#[test]
+fn patches_are_atomic_and_distinct_handles_cannot_overwrite_each_other() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let path = profile.root().unwrap().join("settings.toml");
+    let mut first = Config::open(&profile).unwrap();
+    let mut second = Config::open(&profile).unwrap();
+    let revision = first.revision();
+    for edits in [
+        [
+            Change::RememberWindowSize(false),
+            Change::SeekStep(f64::NAN),
+        ],
+        [Change::SeekStep(4.), Change::SeekStep(6.)],
+        [
+            Change::ResumePlayback(false),
+            Change::OpenWindowSize("500%".into()),
+        ],
+    ] {
+        assert!(first.commit(revision, &edits).is_err());
+        assert!(!path.exists());
+        assert_eq!(first.revision(), revision);
+    }
+    first
+        .commit(
+            revision,
+            &[Change::SeekStep(10.), Change::ResumePlayback(false)],
+        )
+        .unwrap();
+    assert!(
+        second
+            .commit(second.revision(), &[Change::SeekStep(20.)])
+            .is_err()
+    );
+    let final_read = Config::open(&profile).unwrap();
+    assert_eq!(final_read.preferences().seek_step, 10.);
+    assert!(!final_read.preferences().resume_playback);
+}
+
+#[test]
+fn restore_rechecks_both_files_and_only_replays_known_portable_preferences() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let root = profile.root().unwrap();
+    let settings = root.join("settings.toml");
+    let backup = root.join("preferences.backup.json");
+    let future = "[foreign]\nopaque = 'device specific'\n";
+    fs::write(&settings, format!("seek_step = 12\n{future}")).unwrap();
+    fs::write(root.join("window-layout.json"), b"device geometry").unwrap();
+    let mut config = Config::open(&profile).unwrap();
+    config.backup().unwrap();
+    let backup_text = fs::read_to_string(&backup).unwrap();
+    assert!(!backup_text.contains("device"));
+    assert!(!backup_text.contains("opaque"));
+    let stale = config.preview_restore().unwrap();
+    config
+        .commit(config.revision(), &[Change::SeekStep(6.)])
+        .unwrap();
+    assert!(config.restore(stale).is_err());
+    let stale = config.preview_restore().unwrap();
+    fs::rename(&backup, root.join("original.json")).unwrap();
+    fs::write(&backup, &backup_text).unwrap();
+    assert!(config.restore(stale).is_err());
+    assert_eq!(config.preferences().seek_step, 6.);
+    let selected = config.preview_restore().unwrap();
+    assert_eq!(selected.preferences().seek_step, 12.);
+    let before = config.revision();
+    config.restore(selected).unwrap();
+    assert!(
+        config
+            .commit(before, &[Change::ResumePlayback(false)])
+            .is_err()
+    );
+    assert_eq!(Config::open(&profile).unwrap().preferences().seek_step, 12.);
+    assert!(fs::read_to_string(&settings).unwrap().ends_with(future));
+    assert_eq!(
+        fs::read(root.join("window-layout.json")).unwrap(),
+        b"device geometry"
+    );
+    let stale = config.preview_restore().unwrap();
+    fs::write(&settings, b"truncated = [").unwrap();
+    assert!(config.restore(stale).is_err());
+    assert_eq!(fs::read(settings).unwrap(), b"truncated = [");
+}
+
+#[test]
+fn backup_corruption_and_cross_profile_replay_are_rejected() {
+    let scratch = tempfile::tempdir().unwrap();
+    let a = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let b = Profile::open_portable(scratch.path(), ProfileMode::Normal).unwrap();
+    let mut config = Config::open(&a).unwrap();
+    config
+        .commit(config.revision(), &[Change::SeekStep(7.)])
+        .unwrap();
+    config.backup().unwrap();
+    let backup = a.root().unwrap().join("preferences.backup.json");
+    let foreign = b.root().unwrap().join("preferences.backup.json");
+    fs::copy(&backup, &foreign).unwrap();
+    assert!(Config::open(&b).unwrap().preview_restore().is_err());
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    record["payload"]["preferences"]["seek_step"] = 11.into();
+    let bad = serde_json::to_vec(&record).unwrap();
+    fs::write(&backup, &bad).unwrap();
+    assert!(config.preview_restore().is_err());
+    assert!(config.backup().is_err());
+    assert_eq!(fs::read(backup).unwrap(), bad);
+}
+
+#[test]
+fn window_json_must_be_valid_and_losslessly_decoded_before_publication() {
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct Geometry {
+        width: u32,
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let path = profile.root().unwrap().join("window-layout.json");
+    let mut layout = WindowLayout::open(&profile).unwrap();
+    let geometry = Geometry { width: 720 };
+    assert!(layout.commit(&geometry).is_err());
+    assert_eq!(layout.read::<Geometry>().unwrap(), None);
+    layout.commit(&geometry).unwrap();
+    assert_eq!(layout.read::<Geometry>().unwrap().as_ref(), Some(&geometry));
+    for bytes in [
+        r#"{"width":640,"unknown":7}"#,
+        r#"{"width":640,"width":800}"#,
+        r#"{"width":"#,
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(layout.commit(&geometry).is_err());
+        let mut current = WindowLayout::open(&profile).unwrap();
+        assert!(current.read::<Geometry>().is_err());
+        assert!(current.commit(&geometry).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_targets_and_links_are_never_followed_or_replaced() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let settings = profile.root().unwrap().join("settings.toml");
+    let mut config = Config::open(&profile).unwrap();
+    config
+        .commit(config.revision(), &[Change::SeekStep(9.)])
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let original = fs::read(&settings).unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(
+        config
+            .commit(config.revision(), &[Change::SeekStep(15.)])
+            .is_err()
+    );
+    assert_eq!(fs::read(&settings).unwrap(), original);
+    let outside = scratch.path().join("outside");
+    fs::rename(&settings, &outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&outside, &settings).unwrap();
+    assert!(Config::open(&profile).is_err());
+    fs::rename(&settings, scratch.path().join("extra-link")).unwrap();
+    symlink(&outside, &settings).unwrap();
+    assert!(Config::open(&profile).is_err());
+    assert_eq!(fs::read(outside).unwrap(), original);
+}

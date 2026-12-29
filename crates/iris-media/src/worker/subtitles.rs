@@ -1,0 +1,233 @@
+//! External captions follow the confirmed playback clock. The media worker
+//! owns both selected tracks; GPUI receives only the current plain text.
+mod text;
+pub use text::{MAX_SUBTITLE_BYTES, SubtitleTrack};
+
+use crate::{Error, Playback};
+use SubtitleSlot::{Primary, Secondary};
+use iris_core::{Action, Command, LoadId, SubtitleAction, SubtitleSlot};
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const MAX_TRACKS: usize = 8;
+const MAX_DELAY_MS: i32 = 60_000;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SubtitleSnapshot {
+    /// Load-local, non-reused track identifiers. No filename or URL.
+    pub tracks: Vec<u32>,
+    pub selected: [Option<u32>; 2],
+    pub delay_ms: i32,
+    /// Primary cues take precedence. Offset is already applied.
+    pub previous: Option<Duration>,
+    pub next: Option<Duration>,
+    pub primary: Option<Arc<str>>,
+    pub secondary: Option<Arc<str>>,
+}
+
+// Update derives Debug. Caption text is private even when it is visible.
+impl fmt::Debug for SubtitleSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubtitleSnapshot")
+            .field("tracks", &self.tracks)
+            .field("selected", &self.selected)
+            .field("delay_ms", &self.delay_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Keep the normal bounded Command channel and its reserved receipts. A large
+/// non-Copy payload lives only until its matching command claims it.
+#[derive(Clone, Default)]
+pub(crate) struct SubtitleInput {
+    waiting: Arc<Mutex<Vec<(Command, SubtitleTrack)>>>,
+}
+
+impl SubtitleInput {
+    fn enqueue(
+        &self,
+        command: Command,
+        track: SubtitleTrack,
+        send: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !matches!(
+            command.action(),
+            Action::Subtitle(SubtitleAction::Attach(_))
+        ) {
+            return Err(Error::Open);
+        }
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // At most one pending attachment per slot. Never replace a grant
+        // behind an already accepted command.
+        if waiting
+            .iter()
+            .any(|(pending, _)| pending.action() == command.action())
+        {
+            return Err(Error::Busy);
+        }
+        send()?;
+        waiting.push((command, track));
+        Ok(())
+    }
+
+    fn take(&self, command: Command) -> Option<SubtitleTrack> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let index = waiting
+            .iter()
+            .position(|(expected, _)| *expected == command)?;
+        Some(waiting.swap_remove(index).1)
+    }
+}
+
+impl Playback {
+    pub fn send_subtitle(&self, command: Command, track: SubtitleTrack) -> Result<(), Error> {
+        self.shared
+            .subtitle_input
+            .enqueue(command, track, || self.send(command))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Subtitles {
+    owner: Option<LoadId>,
+    input: SubtitleInput,
+    tracks: Vec<(u32, SubtitleTrack)>,
+    last_id: u32,
+    selected: [Option<u32>; 2],
+    delay_ms: i32,
+}
+
+impl Subtitles {
+    pub(super) fn new(id: LoadId, input: SubtitleInput) -> Self {
+        Self {
+            owner: Some(id),
+            input,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn apply(&mut self, command: Command) -> bool {
+        if self.owner != Some(command.id()) {
+            return false;
+        }
+        let Action::Subtitle(action) = command.action() else {
+            return false;
+        };
+        match action {
+            SubtitleAction::Attach(slot) => {
+                let Some(track) = self.input.take(command) else {
+                    return false;
+                };
+                let Some(id) = self.last_id.checked_add(1) else {
+                    return false;
+                };
+                let bytes = self.tracks.iter().map(|(_, t)| t.bytes).sum::<usize>();
+                let cues = self
+                    .tracks
+                    .iter()
+                    .map(|(_, t)| t.starts.len())
+                    .sum::<usize>();
+                if self.tracks.len() >= MAX_TRACKS
+                    || bytes + track.bytes > MAX_SUBTITLE_BYTES
+                    || cues + track.starts.len() > text::MAX_CUES
+                {
+                    return false;
+                }
+                self.last_id = id;
+                self.tracks.push((id, track));
+                self.select(slot, Some(id));
+            }
+            SubtitleAction::Select(slot, id) => {
+                if id.is_some_and(|id| !self.tracks.iter().any(|(key, _)| *key == id)) {
+                    return false;
+                }
+                self.select(slot, id);
+            }
+            SubtitleAction::Swap => self.selected.swap(0, 1),
+            SubtitleAction::Remove(id) => {
+                let Some(index) = self.tracks.iter().position(|(key, _)| *key == id) else {
+                    return false;
+                };
+                self.tracks.remove(index);
+                for slot in &mut self.selected {
+                    if *slot == Some(id) {
+                        *slot = None;
+                    }
+                }
+                if self.tracks.is_empty() {
+                    self.delay_ms = 0;
+                }
+            }
+            SubtitleAction::DelayByMs(ms) => {
+                if self.tracks.is_empty() {
+                    return false;
+                }
+                self.delay_ms = self
+                    .delay_ms
+                    .saturating_add(ms)
+                    .clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
+            }
+            SubtitleAction::ResetDelay => self.delay_ms = 0,
+        }
+        true
+    }
+
+    fn select(&mut self, slot: SubtitleSlot, id: Option<u32>) {
+        let index = match slot {
+            Primary => 0,
+            Secondary => 1,
+        };
+        if id.is_some() && id == self.selected[1 - index] {
+            self.selected.swap(0, 1);
+        } else {
+            self.selected[index] = id;
+        }
+    }
+
+    pub(super) fn snapshot(&self, position: Duration) -> SubtitleSnapshot {
+        // Positive delay starts later. A negative effective clock must not
+        // expose a cue that starts at zero before its scheduled time.
+        let clock = u64::try_from(position.as_millis())
+            .ok()
+            .and_then(|ms| ms.checked_add_signed(-i64::from(self.delay_ms)));
+        let get = |id: Option<u32>| {
+            let id = id?;
+            self.tracks
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, track)| track)
+        };
+        let [primary, secondary] = self.selected.map(get);
+        let reference = primary.or(secondary);
+        let starts = reference.map_or(&[][..], |track| track.starts.as_slice());
+        let display_time =
+            |start: &u64| Duration::from_millis(start.saturating_add_signed(self.delay_ms.into()));
+        let mut before = starts.partition_point(|start| display_time(start) < position);
+        if let Some(active) = reference.and_then(|track| track.active_start(clock?))
+            && starts[..before].last() == Some(&active)
+        {
+            // Skip the currently spoken cue, including equal-time entries.
+            // An older line restored after an overlap isn't a new start.
+            let at = display_time(&active);
+            before = starts.partition_point(|start| display_time(start) < at);
+        }
+        let after = starts.partition_point(|start| display_time(start) <= position);
+        SubtitleSnapshot {
+            tracks: self.tracks.iter().map(|&(id, _)| id).collect(),
+            selected: self.selected,
+            delay_ms: self.delay_ms,
+            previous: before.checked_sub(1).map(|i| display_time(&starts[i])),
+            next: starts.get(after).map(display_time),
+            primary: primary.and_then(|track| track.at(clock?)),
+            secondary: secondary.and_then(|track| track.at(clock?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod playback_test;
+#[cfg(test)]
+mod tests;

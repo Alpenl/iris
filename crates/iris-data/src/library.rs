@@ -1,0 +1,642 @@
+//! Local index adapter. The caller selects a directory and supplies its
+//! authorized media entries. No recursive discovery or reading stored paths.
+use crate::db::{Change, Collection, Database, DbError};
+use iris_base::fs_util::{FileStamp, is_symlink_or_reparse, open_stamped_file};
+use iris_base::rt::CancelToken;
+use iris_core::{
+    library::{
+        ContentId, ContentRevision, Entry, Filter, Library, LibraryError, LocalFile, Location,
+        Mark, MediaKey, ProfileId, Scope, Sort,
+    },
+    resource::ResourceId,
+};
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexError {
+    Database(DbError),
+    Library(LibraryError),
+    File(io::ErrorKind),
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "media index {self:?}")
+    }
+}
+
+impl std::error::Error for IndexError {}
+
+impl From<DbError> for IndexError {
+    fn from(error: DbError) -> Self {
+        Self::Database(error)
+    }
+}
+impl From<LibraryError> for IndexError {
+    fn from(error: LibraryError) -> Self {
+        Self::Library(error)
+    }
+}
+impl From<io::Error> for IndexError {
+    fn from(error: io::Error) -> Self {
+        Self::File(error.kind())
+    }
+}
+
+/// The profile session is ephemeral. Only the SQLite collection revision
+/// survives reopening the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibraryRevision {
+    profile: ProfileId,
+    session: u64,
+    version: Option<u64>,
+    // A successful no-op scan still supersedes an older observation.
+    observation: u64,
+}
+
+pub struct AuthorizedFile {
+    pub path: PathBuf,
+    pub captured: Option<i64>,
+}
+
+struct Observation {
+    file: LocalFile,
+    stamp: FileStamp,
+}
+
+pub struct Scan {
+    base: LibraryRevision,
+    directory: PathBuf,
+    modified: SystemTime,
+    observations: Vec<Observation>,
+}
+
+/// A transient match from one granted local file, never a grant to open it.
+pub struct LocalMatch {
+    base: LibraryRevision,
+    key: MediaKey,
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+impl LocalMatch {
+    /// The registry or the file can change while the digest is computed.
+    /// Return the identity only after checking both on the profile worker.
+    pub fn confirm(self, db: &Database<'_>) -> Result<MediaKey, IndexError> {
+        self.base.check(db)?;
+        check_directory(self.path.parent().ok_or(LibraryError::Invalid)?)?;
+        FileStamp::verify(&self.path, Some(&self.stamp))?;
+        Ok(self.key)
+    }
+}
+
+pub struct Relink {
+    base: LibraryRevision,
+    key: MediaKey,
+    candidate: Observation,
+}
+
+impl Relink {
+    pub fn target(&self) -> (MediaKey, &Path) {
+        (self.key, &self.candidate.file.path)
+    }
+}
+
+fn check_directory(directory: &Path) -> io::Result<SystemTime> {
+    if !directory.is_absolute()
+        || directory
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // Check parents first, including junctions along a selected directory.
+    let mut path = PathBuf::new();
+    for part in directory.components() {
+        path.push(part);
+        if matches!(part, Component::Normal(_)) {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+    }
+    fs::symlink_metadata(directory)?.modified()
+}
+
+fn active(cancel: Option<&CancelToken>) -> io::Result<()> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+fn inspect(input: AuthorizedFile, cancel: Option<&CancelToken>) -> io::Result<Observation> {
+    active(cancel)?;
+    let AuthorizedFile { path, captured } = input;
+    let (file, stamp) = open_stamped_file(&path)?.ok_or(io::ErrorKind::NotFound)?;
+    let mut reader = (&file).take(stamp.len().saturating_add(1));
+    let mut digest = Context::new(&SHA256);
+    let mut buffer = [0; 64 * 1024];
+    let mut length = 0_u64;
+    loop {
+        active(cancel)?;
+        let bytes = reader.read(&mut buffer)?;
+        if bytes == 0 {
+            break;
+        }
+        length += bytes as u64;
+        digest.update(&buffer[..bytes]);
+    }
+    if length != stamp.len() || FileStamp::from_file(&file, &file.metadata()?)? != stamp {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    FileStamp::verify(&path, Some(&stamp))?;
+    let hash = digest.finish();
+    let bytes: &[u8] = hash.as_ref();
+    Ok(Observation {
+        file: LocalFile {
+            path,
+            captured,
+            digest: bytes.try_into().expect("SHA-256 is 32 bytes"),
+            object: stamp.object_id(),
+        },
+        stamp,
+    })
+}
+
+impl LibraryRevision {
+    fn check(self, db: &Database<'_>) -> Result<(), IndexError> {
+        if db.session_id() != self.session
+            || db.profile_id() != self.profile.0
+            || db
+                .get(Collection::Library, HEADER)?
+                .map(|record| record.revision)
+                != self.version
+        {
+            return Err(DbError::Stale.into());
+        }
+        Ok(())
+    }
+
+    /// Off the playback path. Any enumeration or read error discards
+    /// the batch. Only a complete listing can mark missing files offline.
+    pub fn scan(
+        self,
+        directory: &Path,
+        entries: impl IntoIterator<Item = io::Result<AuthorizedFile>>,
+    ) -> Result<Scan, IndexError> {
+        self.scan_cancellable(directory, entries, &CancelToken::new())
+    }
+
+    pub fn scan_cancellable(
+        self,
+        directory: &Path,
+        entries: impl IntoIterator<Item = io::Result<AuthorizedFile>>,
+        cancel: &CancelToken,
+    ) -> Result<Scan, IndexError> {
+        active(Some(cancel))?;
+        let modified = check_directory(directory)?;
+        let mut observations = Vec::new();
+        for entry in entries {
+            let input = entry?;
+            if input.path.parent() != Some(directory) {
+                return Err(LibraryError::Invalid.into());
+            }
+            if check_directory(directory)? != modified {
+                return Err(LibraryError::Stale.into());
+            }
+            observations.push(inspect(input, Some(cancel))?);
+        }
+        active(Some(cancel))?;
+        Ok(Scan {
+            base: self,
+            directory: directory.to_owned(),
+            modified,
+            observations,
+        })
+    }
+}
+
+// Only SQLite records use these representations. Neither file handles,
+// device stamps, expiring URLs nor session IDs are stored.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    profile: u64,
+    count: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum StoredLocation {
+    Local {
+        path: PathBuf,
+        object: Option<(u64, u64)>,
+        digest: [u8; 32],
+        captured: Option<i64>,
+    },
+    Remote {
+        source: u64,
+        account: u64,
+        object: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEntry {
+    revision: u64,
+    location: StoredLocation,
+    title: String,
+    available: bool,
+    favorite: bool,
+    bookmarked: bool,
+    last_opened: Option<u64>,
+}
+
+impl StoredEntry {
+    fn encode(row: &Entry) -> Result<Vec<u8>, DbError> {
+        let location = match &row.location {
+            Location::Local(file) => StoredLocation::Local {
+                path: file.path.clone(),
+                object: file.object,
+                digest: file.digest,
+                captured: file.captured,
+            },
+            Location::Remote {
+                source,
+                account,
+                object,
+            } => StoredLocation::Remote {
+                source: *source,
+                account: *account,
+                object: *object,
+            },
+        };
+        serde_json::to_vec(&Self {
+            revision: row.key.revision.0,
+            location,
+            title: row.title.clone(),
+            available: row.available,
+            favorite: row.favorite,
+            bookmarked: row.bookmarked,
+            last_opened: row.last_opened,
+        })
+        .map_err(|_| DbError::Invalid)
+    }
+
+    fn into_entry(self, profile: ProfileId, content: ContentId) -> Result<Entry, DbError> {
+        let location = match self.location {
+            StoredLocation::Local {
+                path,
+                object,
+                digest,
+                captured,
+            } => {
+                if !path.is_absolute() {
+                    return Err(DbError::Corrupt);
+                }
+                Location::Local(LocalFile {
+                    path,
+                    object,
+                    digest,
+                    captured,
+                })
+            }
+            StoredLocation::Remote {
+                source,
+                account,
+                object,
+            } => Location::Remote {
+                source,
+                account,
+                object,
+            },
+        };
+        Ok(Entry {
+            key: MediaKey {
+                profile,
+                content,
+                revision: ContentRevision(self.revision),
+            },
+            location,
+            title: self.title,
+            available: self.available,
+            favorite: self.favorite,
+            bookmarked: self.bookmarked,
+            last_opened: self.last_opened,
+        })
+    }
+}
+
+const HEADER: &str = "head";
+const ITEMS: &str = "entry/";
+
+pub struct LibraryIndex {
+    library: Library,
+    base: LibraryRevision,
+    versions: BTreeMap<ContentId, u64>,
+}
+
+impl LibraryIndex {
+    pub fn open(db: &Database<'_>) -> Result<Self, IndexError> {
+        let profile = ProfileId(db.profile_id());
+        let header = db.get(Collection::Library, HEADER)?;
+        let base = LibraryRevision {
+            profile,
+            session: db.session_id(),
+            version: header.as_ref().map(|record| record.revision),
+            observation: 0,
+        };
+        let count = if let Some(record) = header {
+            let header: Header =
+                serde_json::from_slice(&record.value).map_err(|_| DbError::Corrupt)?;
+            if header.profile != profile.0 {
+                return Err(DbError::Corrupt.into());
+            }
+            header.count
+        } else {
+            0
+        };
+        let mut versions = BTreeMap::new();
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = db.list_page(Collection::Library, ITEMS, after.as_deref(), 4096)?;
+            if page.is_empty() {
+                break;
+            }
+            for (key, record) in page {
+                let id = key
+                    .strip_prefix(ITEMS)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or(DbError::Corrupt)?;
+                let content = ContentId(id);
+                if key != format!("{ITEMS}{id}")
+                    || Some(record.revision) > base.version
+                    || versions.insert(content, record.revision).is_some()
+                    || rows.len() >= count
+                {
+                    return Err(DbError::Corrupt.into());
+                }
+                let entry: StoredEntry =
+                    serde_json::from_slice(&record.value).map_err(|_| DbError::Corrupt)?;
+                rows.push(entry.into_entry(profile, content)?);
+                after = Some(key);
+            }
+        }
+        if rows.len() != count {
+            return Err(DbError::Corrupt.into());
+        }
+        let library = Library::restore(profile, rows).map_err(|_| DbError::Corrupt)?;
+        Ok(Self {
+            library,
+            base,
+            versions,
+        })
+    }
+
+    pub fn view(&self) -> &Library {
+        &self.library
+    }
+
+    /// For joining a committed scan to the caller's selected rows. Registered
+    /// paths are metadata only and never grant permission to read a file.
+    pub fn local_files(&self, directory: &Path) -> impl Iterator<Item = (MediaKey, &Path)> {
+        self.library
+            .search(
+                Scope::Directory(directory),
+                "",
+                Filter::Available,
+                Sort::Name,
+                false,
+            )
+            .into_iter()
+            .filter_map(|row| match &row.location {
+                Location::Local(file) => Some((row.key, file.path.as_path())),
+                _ => None,
+            })
+    }
+
+    pub fn revision(&self) -> LibraryRevision {
+        self.base
+    }
+
+    /// Look up the caller's authorized file only. Don't enumerate its siblings,
+    /// revive disconnected rows, or silently add a file to the library.
+    pub fn resolve_local(
+        &self,
+        path: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Option<LocalMatch>, IndexError> {
+        active(Some(cancel))?;
+        let Some((key, registered)) = self.library.entries().find_map(|row| match &row.location {
+            Location::Local(file) if row.available && file.path == path => Some((row.key, file)),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
+        let verified = inspect(
+            AuthorizedFile {
+                path: path.into(),
+                captured: None,
+            },
+            Some(cancel),
+        )?;
+        if verified.file.object != registered.object || verified.file.digest != registered.digest {
+            return Ok(None);
+        }
+        Ok(Some(LocalMatch {
+            base: self.base,
+            key,
+            path: verified.file.path,
+            stamp: verified.stamp,
+        }))
+    }
+
+    // Publish the complete scan in one transaction. The header also
+    // guards against concurrent inserts. Unchanged rows keep their revisions.
+    fn update<T>(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        cancel: Option<&CancelToken>,
+        edit: impl FnOnce(&mut Library) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        active(cancel)?;
+        if self.base != base {
+            return Err(DbError::Stale.into());
+        }
+        base.check(db)?;
+        let observation = self.base.observation.checked_add(1).ok_or(DbError::Limit)?;
+        let mut next = self.library.clone();
+        let result = edit(&mut next)?;
+        let mut pending = Vec::new();
+        for row in next.entries() {
+            active(cancel)?;
+            if self.library.get(row.key) != Some(row) {
+                let id = row.key.content;
+                pending.push((id, format!("{ITEMS}{}", id.0), StoredEntry::encode(row)?));
+            }
+        }
+        if pending.is_empty() {
+            self.base.observation = observation;
+            return Ok(result);
+        }
+        let header = serde_json::to_vec(&Header {
+            profile: base.profile.0,
+            count: next.entries().count(),
+        })
+        .map_err(|_| DbError::Invalid)?;
+        let mut changes = vec![Change {
+            collection: Collection::Library,
+            key: HEADER,
+            value: &header,
+            expected: base.version,
+        }];
+        changes.extend(pending.iter().map(|(id, key, value)| Change {
+            collection: Collection::Library,
+            key,
+            value,
+            expected: self.versions.get(id).copied(),
+        }));
+        active(cancel)?;
+        let committed = db.commit(base.session, &changes)?;
+        for (id, _, _) in pending {
+            self.versions.insert(id, committed);
+        }
+        self.base.version = Some(committed);
+        self.base.observation = observation;
+        self.library = next;
+        Ok(result)
+    }
+
+    pub fn publish(&mut self, db: &mut Database<'_>, scan: Scan) -> Result<(), IndexError> {
+        self.publish_scans(db, vec![scan])
+    }
+
+    pub fn publish_scans(
+        &mut self,
+        db: &mut Database<'_>,
+        scans: Vec<Scan>,
+    ) -> Result<(), IndexError> {
+        self.publish_cancellable(db, scans, &CancelToken::new())
+    }
+
+    pub fn publish_cancellable(
+        &mut self,
+        db: &mut Database<'_>,
+        scans: Vec<Scan>,
+        cancel: &CancelToken,
+    ) -> Result<(), IndexError> {
+        let base = scans.first().ok_or(LibraryError::Invalid)?.base;
+        self.update(db, base, Some(cancel), |library| {
+            let mut listings = Vec::with_capacity(scans.len());
+            for scan in scans {
+                if scan.base != base || check_directory(&scan.directory)? != scan.modified {
+                    return Err(LibraryError::Stale.into());
+                }
+                let mut files = Vec::with_capacity(scan.observations.len());
+                for observation in scan.observations {
+                    active(Some(cancel))?;
+                    FileStamp::verify(&observation.file.path, Some(&observation.stamp))?;
+                    files.push(observation.file);
+                }
+                listings.push((scan.directory, files));
+            }
+            library.rescan_directories(listings)?;
+            Ok(())
+        })
+    }
+
+    /// Only an explicit offline notification can disconnect an inaccessible
+    /// directory. A failed iterator never generates this transition.
+    pub fn disconnect(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        directory: &Path,
+    ) -> Result<(), IndexError> {
+        self.update(db, base, None, |library| {
+            library.rescan(directory, Vec::new())?;
+            Ok(())
+        })
+    }
+
+    pub fn preview_relink(
+        &self,
+        key: MediaKey,
+        file: AuthorizedFile,
+    ) -> Result<Relink, IndexError> {
+        let entry = self.library.get(key).ok_or(LibraryError::Stale)?;
+        if entry.available {
+            return Err(LibraryError::NotMissing.into());
+        }
+        check_directory(file.path.parent().ok_or(LibraryError::Invalid)?)?;
+        let candidate = inspect(file, None)?;
+        self.library.check_relink(key, &candidate.file)?;
+        Ok(Relink {
+            base: self.base,
+            key,
+            candidate,
+        })
+    }
+
+    /// Consume the exact choice shown to the user. Never reopen a different
+    /// file, even if the new occupant has the same length or filename.
+    pub fn confirm_relink(
+        &mut self,
+        db: &mut Database<'_>,
+        choice: Relink,
+    ) -> Result<(), IndexError> {
+        self.update(db, choice.base, None, |library| {
+            let old = choice.candidate;
+            check_directory(old.file.path.parent().ok_or(LibraryError::Invalid)?)?;
+            FileStamp::verify(&old.file.path, Some(&old.stamp))?;
+            let current = inspect(
+                AuthorizedFile {
+                    path: old.file.path,
+                    captured: old.file.captured,
+                },
+                None,
+            )?;
+            if current.stamp != old.stamp || current.file.digest != old.file.digest {
+                return Err(LibraryError::Mismatch.into());
+            }
+            library.relink(choice.key, current.file)?;
+            Ok(())
+        })
+    }
+
+    pub fn observe_remote(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        id: ResourceId,
+        title: String,
+    ) -> Result<MediaKey, IndexError> {
+        self.update(db, base, None, |library| {
+            Ok(library.observe_remote(id, title)?)
+        })
+    }
+
+    pub fn mark(
+        &mut self,
+        db: &mut Database<'_>,
+        base: LibraryRevision,
+        key: MediaKey,
+        mark: Mark,
+    ) -> Result<(), IndexError> {
+        self.update(db, base, None, |library| Ok(library.mark(key, mark)?))
+    }
+}

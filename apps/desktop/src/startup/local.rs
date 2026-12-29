@@ -9,6 +9,9 @@ use std::{
 };
 use url::Url;
 
+#[path = "sidecar.rs"]
+mod sidecar;
+
 pub enum Selection {
     Paths(Vec<PathBuf>),
     Urls(Vec<String>),
@@ -147,7 +150,7 @@ fn windows_file_name(name: &str) -> bool {
     })
 }
 
-fn resolve(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     // A trailing separator or "/." makes lstat follow the directory link.
     // Inspect the leaf without those suffixes, then resolve the original path.
     if !is_local(path)
@@ -258,10 +261,18 @@ pub fn check_inputs(batch: &LocalBatch, mode: super::Mode) -> Result<&'static st
         return Err("expected a readable local file");
     }
     if mode.reports_selection() && (batch.items().len() > 1 || batch.playback().is_none()) {
+        let attachment = Selection::sidecar(batch)
+            .and_then(|candidate| candidate.read_for(batch.playback()?))
+            .is_some();
         for (index, item) in batch.items().iter().enumerate() {
             let outcome = match item.intent() {
                 OpenIntent::Play => "play",
                 OpenIntent::Media => "media retained",
+                OpenIntent::Subtitle { media: Some(row) }
+                    if Some(row) == batch.start_row() && !attachment =>
+                {
+                    "subtitle (not attached)"
+                }
                 OpenIntent::Subtitle { media: Some(row) } => {
                     println!("#{} subtitle for #{}", index + 1, row + 1);
                     continue;

@@ -1,0 +1,9 @@
+{
+  "kind": "flow",
+  "id": "desk",
+  "direction": "row",
+  "children": [
+    { "kind": "button", "id": "play", "action": "toggle_playback", "label": { "message_key": "play" } },
+    { "kind": "text", "bind": "playback.duration" }
+  ]
+}

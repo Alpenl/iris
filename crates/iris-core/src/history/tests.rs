@@ -1,0 +1,75 @@
+use super::*;
+
+#[test]
+fn watched_uses_half_open_bins_and_never_fills_gaps_between_runs() {
+    let t = Duration::from_secs;
+    let mut watched = Watched::default();
+    for (a, b) in [
+        (63, 65),
+        (64, 69),
+        (1023, 1024),
+        (60, 60),
+        (128, 8),
+        (0, 1025),
+    ] {
+        watched.mark(t(a), t(b), t(1024));
+    }
+    assert_eq!(watched.ranges(), [63..69, 1023..1024]);
+    let mut other = Watched::default();
+    other.mark(t(0), Duration::from_nanos(1), Duration::MAX);
+    watched.union(other);
+    assert_eq!(watched.ranges(), [0..1, 63..69, 1023..1024]);
+    assert_eq!(Watched::from_words(watched.words()), watched);
+}
+
+#[test]
+fn opening_skip_never_rewinds_and_the_rule_must_leave_one_second() {
+    let t = Duration::from_secs;
+    let cut = FolderSkip {
+        intro_seconds: 20,
+        outro_seconds: 10,
+    };
+    let open = |at, saved| cut.opening_target(t(at), t(100), Some(t(saved)));
+    assert_eq!(open(0, 12), Some(t(20)));
+    assert_eq!(open(0, 80), Some(t(80)));
+    assert_eq!(open(0, 96), Some(t(20)));
+    assert_eq!(open(90, 80), None);
+    assert_eq!(cut.opening_target(t(0), t(30), None), None);
+    assert_eq!(cut.outro(t(30)), None);
+    assert_eq!(cut.outro(t(31)), Some(t(21)));
+    assert_eq!(
+        FolderSkip::default().opening_target(t(0), t(100), Some(t(4))),
+        None
+    );
+    assert_eq!(
+        FolderSkip::default().opening_target(t(0), t(100), Some(t(100))),
+        None
+    );
+}
+
+#[test]
+fn links_require_same_verified_media_and_an_in_range_time() {
+    let digest = "01ab".repeat(16);
+    let raw = format!("#t=3001&media={digest}");
+    let link = TimeLink::parse(&raw).unwrap();
+    assert_eq!(link.to_string(), raw);
+    assert_eq!(
+        link.seek(&digest, Duration::from_secs(4)),
+        Some(Action::Seek(Duration::from_millis(3001)))
+    );
+    assert_eq!(link.seek(&digest, Duration::from_secs(3)), None);
+    assert_eq!(link.seek(&"aa".repeat(32), Duration::from_secs(4)), None);
+    assert!(!TimeLink::parse("#t=1").unwrap().matches(&digest));
+    for bad in [
+        "#t=+1",
+        "#t=1.2",
+        "#t=-1",
+        "#t=",
+        "#t=18446744073709551616",
+        "#t=1&media=bad",
+        "#t=1&media=",
+        &format!("{raw}&extra=2"),
+    ] {
+        assert_eq!(TimeLink::parse(bad), None, "{bad}");
+    }
+}

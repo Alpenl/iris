@@ -840,8 +840,29 @@ TREE_OPTIONS = [
 ]
 
 
-IRIS_APP_TREE_ARGS = ["-p", "iris-app", *TREE_OPTIONS]
-IRIS_MEDIA_TREE_ARGS = ["-p", "iris-media", *TREE_OPTIONS]
+# Only edges already wired in the desktop are mandatory. See the direct
+# dependency table at the start of docs/ARCHITECTURE.md, not the frozen graph.
+HOST_EDGES = {
+    "iris": {"iris-app", "iris-media", "iris-base", "iris-data", "iris-plugin-host"},
+    "iris-app": {"iris-core", "iris-base"},
+    "iris-core": set(),
+    "iris-media": {"iris-base", "iris-core", "iris-mpv"},
+    "iris-mpv": set(),
+    "iris-base": set(),
+    "iris-updater": {"iris-base"},
+    "iris-data": {"iris-base", "iris-core"},
+    "iris-plugin-host": {"iris-core", "iris-api", "iris-base"},
+    "iris-cli": {"iris-api"},
+}
+WORKSPACE_EDGES = {**HOST_EDGES, "iris-api": set(), "iris-plugin-sdk": {"iris-api"}}
+
+
+# Prepare the shared cache in batches, but audit each rooted tree separately.
+# Cargo elides duplicate branches across roots in a combined tree.
+ADAPTER_TREES = ("iris-data", "iris-plugin-host", "iris-cli", "iris-updater")
+TREE_ARGS = {owner: ["-p", owner, *TREE_OPTIONS] for owner in ("iris-app", "iris-media", *ADAPTER_TREES)}
+IRIS_APP_TREE_ARGS = TREE_ARGS["iris-app"]
+IRIS_MEDIA_TREE_ARGS = TREE_ARGS["iris-media"]
 
 
 # Keep native control trees out of state and playback, including adapters and aliases.
@@ -849,14 +870,18 @@ NATIVE_UI_CRATE = r"(?:(?:gpui|accesskit)(?:_[A-Za-z0-9_-]*)?|gpui-macros)"
 NATIVE_UI_TREE_RE = re.compile(rf"(?:^|\s)({NATIVE_UI_CRATE})\s+v[0-9]")
 
 
-FORBIDDEN_APP_DEPS = {
-    "iris-mpv", "iris-media", "iris-plugin-host", "iris-plugin-sdk", "iris-updater",
+FORBIDDEN_BACKENDS = {
     "wasmtime", "rusqlite", "libsqlite3-sys", "reqwest", "winit", "raw-window-handle",
     "image", "windows", "objc2", "objc", "cocoa",
 }
+LAYER_BACKENDS = {
+    "iris-data": {"image", "rusqlite", "libsqlite3-sys"},
+    "iris-plugin-host": {"wasmtime"},
+}
 
 
-FORBIDDEN_MEDIA_DEPS = (FORBIDDEN_APP_DEPS - {"iris-mpv", "iris-media"}) | {"iris-app", "iris"}
+def _forbidden_backend(owner: str, dependency: str) -> bool:
+    return dependency in FORBIDDEN_BACKENDS and dependency not in LAYER_BACKENDS.get(owner, ())
 
 
 def _manifest_label(pkg: dict) -> str:
@@ -884,16 +909,10 @@ def _dependency_error(pkg: dict, deps: list[dict], reason: str, remedy: str) -> 
 
 def check_workspace_edges(pkgs: dict):
     """Cargo resolves alias names. Include optional, target, build and test edges."""
-    allowed = {
-        "iris": {"iris-app", "iris-media", "iris-base"}, "iris-app": {"iris-core"}, "iris-core": set(),
-        "iris-media": {"iris-base", "iris-core", "iris-mpv"},
-        "iris-mpv": set(), "iris-base": set(), "iris-updater": {"iris-base"},
-        "iris-api": set(), "iris-plugin-sdk": {"iris-api"},
-    }
     for name, pkg in pkgs.items():
         deps = pkg["dependencies"]
-        permitted = allowed.get(name, {"iris-plugin-sdk"})
-        illegal = [d for d in deps if (d["name"] in pkgs or d["name"].startswith("iris-"))
+        permitted = WORKSPACE_EDGES.get(name, {"iris-plugin-sdk"})
+        illegal = [d for d in deps if (d["name"] in pkgs or d["name"] == "iris" or d["name"].startswith("iris-"))
                    and d["name"] not in permitted]
         if illegal:
             allowed_names = ", ".join(sorted(permitted)) or "none"
@@ -927,9 +946,8 @@ def check_workspace_edges(pkgs: dict):
                 raise _dependency_error(pkg, normal, f"{name} expected normal dependencies {expected}, got {actual}",
                                         "Restore serde as the only normal dependency." if expected else
                                         "Remove all normal dependencies from the native bindings.")
-        if name in {"iris-app", "iris-base", "iris-updater", "iris-media", "iris-mpv"}:
-            forbidden = FORBIDDEN_MEDIA_DEPS if name == "iris-media" else FORBIDDEN_APP_DEPS
-            bad = [d for d in deps if d["name"] in forbidden or re.fullmatch(NATIVE_UI_CRATE, d["name"])]
+        if name in WORKSPACE_EDGES and name != "iris":
+            bad = [d for d in deps if _forbidden_backend(name, d["name"]) or re.fullmatch(NATIVE_UI_CRATE, d["name"])]
             if bad:
                 raise _dependency_error(pkg, bad, f"{name} forbidden backend or UI",
                                         "Remove these dependencies and keep adapter wiring in apps/desktop.")
@@ -947,8 +965,9 @@ def check_workspace_edges(pkgs: dict):
 
 
 def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
-    """Reject GPUI and AccessKit, showing the offending branch including build/dev edges."""
-    forbidden = {"iris-media": FORBIDDEN_MEDIA_DEPS, "iris-app": FORBIDDEN_APP_DEPS}[owner]
+    """Reject native UI and cross-layer backends, including build/dev edges."""
+    # Each checked root depends only on workspace leaves (base, core, api, mpv).
+    permitted = HOST_EDGES[owner] | {owner}
     path: list[str] = []
     for number, line in enumerate(tree_output.splitlines(), 1):
         # Both Cargo charsets use four columns per level. Headers belong to
@@ -966,7 +985,8 @@ def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
 
         # Keep the actual ban independent of the indentation used for diagnostics.
         match = NATIVE_UI_TREE_RE.search(line)
-        if match or package in forbidden:
+        cross_layer = (package == "iris" or package.startswith("iris-")) and package not in permitted
+        if match or cross_layer or _forbidden_backend(owner, package):
             matched_pkg = match.group(1) if match else package
             detail = " -> ".join(path) if package == matched_pkg else matched_pkg
             rerun = _rerun_command([*TREE_COMMAND, "-p", owner, *TREE_OPTIONS])
@@ -978,12 +998,12 @@ def check_no_transitive_gpui(tree_output: str, owner: str = "iris-app"):
             )
 
 
-CONTROL_CRATES = ("iris", "iris-core", "iris-app", "iris-media", "iris-mpv", "iris-base")
+CONTROL_CRATES = tuple(WORKSPACE_EDGES)
 
 
 def check_default_devtools(pkgs: dict):
-    """Follow default feature aliases and normal workspace dependencies, including renamed edges."""
-    active = {name: {"default"} for name in CONTROL_CRATES}
+    """Follow release feature aliases, including renamed build and target dependencies."""
+    active = {name: {"default"} for name in CONTROL_CRATES if name in pkgs}
     while True:
         previous = {name: features.copy() for name, features in active.items()}
         for name, enabled in previous.items():
@@ -991,7 +1011,7 @@ def check_default_devtools(pkgs: dict):
             edges = {item for feature in enabled for item in pkg["features"].get(feature, [])}
             active[name].update(item for item in edges if "/" not in item and not item.startswith("dep:"))
             for dep in pkg.get("dependencies", []):
-                if dep.get("kind") is not None or dep["name"] not in pkgs:
+                if dep.get("kind") == "dev" or dep["name"] not in pkgs:
                     continue
                 alias = dep.get("rename") or dep["name"]
                 if (dep.get("optional") and f"dep:{alias}" not in edges
@@ -1004,8 +1024,8 @@ def check_default_devtools(pkgs: dict):
                 target.update(e.split("/", 1)[1] for e in edges if e.startswith((alias + "/", alias + "?/")))
         if active == previous:
             break
-    for name in CONTROL_CRATES:
-        _require("devtools" not in active[name], f"{name} enables devtools by default")
+    for name, enabled in active.items():
+        _require("devtools" not in enabled, f"{name} enables devtools by default")
 
 
 # Protect the channel wherever a module moves, including future service adapters.
@@ -1479,7 +1499,11 @@ def main():
     mode.add_argument("--prepare", action="store_true", help="Fetch locked dependencies for offline checks only")
     args = parser.parse_args()
     if args.prepare:
-        for target in (IRIS_APP_TREE_ARGS, IRIS_MEDIA_TREE_ARGS, ["-p", "iris-plugin-sdk"], ["--manifest-path", SDK_FIXTURE_MANIFEST]):
+        adapters = ["-p", "iris-plugin-sdk"]
+        for owner in ADAPTER_TREES:
+            adapters.extend(["-p", owner])
+        for target in (IRIS_APP_TREE_ARGS, IRIS_MEDIA_TREE_ARGS, [*adapters, *TREE_OPTIONS],
+                       ["--manifest-path", SDK_FIXTURE_MANIFEST]):
             subprocess.run(["cargo", "tree", "--locked", *target], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         return
     os.environ["CARGO_NET_OFFLINE"] = "true"
@@ -1541,8 +1565,7 @@ def main():
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         metadata_fut = pool.submit(_run_cargo_metadata, ROOT)
-        tree_fut = pool.submit(run_cargo_tree, IRIS_APP_TREE_ARGS)
-        media_fut = pool.submit(run_cargo_tree, IRIS_MEDIA_TREE_ARGS)
+        tree_futs = {owner: pool.submit(run_cargo_tree, args) for owner, args in TREE_ARGS.items()}
         official_fut = pool.submit(_check_official_plugins_bundle, ROOT)
         suite_futs = [pool.submit(run_python_unit_suite, suite, cwd=ROOT) for suite in unit_suites]
 
@@ -1666,15 +1689,6 @@ def main():
         with (ROOT / "Cargo.toml").open("rb") as fh:
             root_cargo = tomllib.load(fh)
         ws_version = root_cargo["workspace"]["package"]["version"]
-        host_crates = (
-            "iris",
-            "iris-app",
-            "iris-core",
-            "iris-base",
-            "iris-updater",
-            "iris-mpv",
-            "iris-media",
-        )
         plugin_crates = (
             "iris-api",
             "iris-plugin-sdk",
@@ -1693,8 +1707,8 @@ def main():
             "iris-example-notebook",
         )
         _require(
-            set(pkgs) == set(host_crates) | set(plugin_crates),
-            f"Unexpected workspace crates: {set(pkgs) ^ (set(host_crates) | set(plugin_crates))}",
+            set(pkgs) == set(HOST_EDGES) | set(plugin_crates),
+            f"Unexpected workspace crates: {set(pkgs) ^ (set(HOST_EDGES) | set(plugin_crates))}",
         )
         for name, package in pkgs.items():
             _require(re.fullmatch(r"0\.0\.[0-9]+", package["version"]),
@@ -1707,7 +1721,7 @@ def main():
             # The required CLI suite also checks actual feature use with the Rust validator.
             _require(cli["compatible_api"](declared["api_version"]),
                      f"{manifest}: unsupported minimum API {declared['api_version']}")
-        for name in host_crates:
+        for name in HOST_EDGES:
             _require(
                 pkgs[name]["version"] == ws_version,
                 f"Host crate {name} version ({pkgs[name]['version']}) != workspace.package.version ({ws_version})",
@@ -1780,8 +1794,8 @@ def main():
                 )
 
         # 8. Collect background verification gates
-        check_no_transitive_gpui(tree_fut.result())
-        check_no_transitive_gpui(media_fut.result(), "iris-media")
+        for owner, tree in tree_futs.items():
+            check_no_transitive_gpui(tree.result(), owner)
         official_fut.result()
         failed = []
         for suite, fut in zip(unit_suites, suite_futs):

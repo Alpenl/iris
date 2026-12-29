@@ -1,0 +1,328 @@
+//! Switching, recording, disabling and resetting all require an explicit
+//! confirmation. Never apply the first row of a review on Return in search.
+use super::{Bookmark, Desktop, Item, Page, bindings::review};
+use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, controls::command_button};
+use gpui::{
+    AnyElement, Context, FocusHandle, KeyDownEvent, Role, ScrollHandle, Window, div, prelude::*,
+    px, rgb,
+};
+use iris_app::shortcuts::{Chord, Command, Content, Edit, Error, Preview};
+use iris_base::rt::CancelToken;
+
+pub(super) struct Transfer(pub(super) CancelToken);
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub(super) enum Intent {
+    Record {
+        command: Command,
+        scope: Content,
+        add: bool,
+    },
+    Review(Preview),
+    Transfer(Transfer),
+}
+
+pub(super) struct Prompt {
+    pub title: &'static str,
+    pub intent: Intent,
+    source: Bookmark,
+    body: String,
+    focus: FocusHandle,
+    cancel: FocusHandle,
+    apply: Option<FocusHandle>,
+    scroll: ScrollHandle,
+}
+
+fn edit_error(error: Error) -> &'static str {
+    match error {
+        Error::Protected(_) => "该按键由系统或焦点导航保留，请换一个按键。",
+        Error::TooMany => "备用按键已满，请先清除不需要的绑定。",
+        Error::Unavailable => "该按键或命令暂不可用，请换一个按键。",
+        Error::Stale => "键位已变更，请重新预览。",
+        Error::Invalid | Error::Scoped => "无法使用该组合键，请重新录制。",
+    }
+}
+
+impl Desktop {
+    pub(super) fn present_prompt(
+        &mut self,
+        title: &'static str,
+        body: String,
+        intent: Intent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.palette.as_mut() else {
+            return;
+        };
+        let source = panel
+            .prompt
+            .take()
+            .map(|old| old.source)
+            .unwrap_or_else(|| panel.location(window));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        panel.prompt = Some(Prompt {
+            title,
+            body,
+            focus,
+            cancel: cx.focus_handle(),
+            source,
+            apply: matches!(intent, Intent::Review(_)).then(|| cx.focus_handle()),
+            intent,
+            scroll: ScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn review_keymap(
+        &mut self,
+        preview: Preview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = review(&self.keymap, &preview);
+        self.present_prompt("预览快捷键更改", body, Intent::Review(preview), window, cx);
+    }
+
+    pub(super) fn edit_keymap(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.palette.as_ref() else {
+            return;
+        };
+        let change = match (item, panel.page) {
+            (Item::Scheme(scheme), Page::Schemes) => Ok(self.keymap.switch(scheme)),
+            (Item::Record { add }, Page::Editor(scope, command)) => {
+                return self.present_prompt(
+                    "录制快捷键",
+                    format!(
+                        "按下要用于「{}」的组合键。Tab 和 F6 用于切换焦点，Esc 取消。",
+                        command.zh()
+                    ),
+                    Intent::Record {
+                        command,
+                        scope,
+                        add,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            (Item::Reset, Page::Editor(scope, command)) => {
+                self.keymap.edit(command, scope, Edit::Reset)
+            }
+            (Item::Disable, Page::Editor(scope, command)) => {
+                self.keymap.edit(command, scope, Edit::Disable)
+            }
+            _ => return,
+        };
+        match change {
+            Ok(proposal) => self.review_keymap(proposal, window, cx),
+            Err(error) => {
+                if let Some(panel) = self.palette.as_mut() {
+                    panel.status = Some(edit_error(error));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn prompt_action(&mut self, origin: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self
+            .palette
+            .as_ref()
+            .and_then(|panel| panel.prompt.as_ref())
+        else {
+            return;
+        };
+        let commit = prompt.apply.as_ref() == Some(origin);
+        if !commit && prompt.cancel != *origin {
+            return;
+        }
+        if !self.verify_palette(window, cx) {
+            return;
+        }
+        self.end_prompt(commit, None, window, cx);
+    }
+
+    pub(super) fn end_prompt(
+        &mut self,
+        commit: bool,
+        mut status: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.palette.as_mut().and_then(|panel| panel.prompt.take()) else {
+            return;
+        };
+        if commit && let Intent::Review(preview) = prompt.intent {
+            status = Some(match self.keymap.confirm(preview) {
+                Ok(()) => {
+                    self.shortcut_keys.clear();
+                    "已应用到当前窗口。"
+                }
+                Err(error) => edit_error(error),
+            });
+        }
+        if let Some(panel) = self.palette.take() {
+            self.mount_palette(panel.nav, prompt.source, window, cx);
+        }
+        if let Some(panel) = self.palette.as_mut() {
+            panel.status = status;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prompt_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.verify_palette(window, cx) {
+            return;
+        }
+        let Some(prompt) = self
+            .palette
+            .as_ref()
+            .and_then(|panel| panel.prompt.as_ref())
+        else {
+            return;
+        };
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        let plain = !m.platform && !m.control && !m.alt;
+        match key.key.as_str() {
+            "escape" if plain && !event.is_held => {
+                self.prompt_action(&prompt.cancel.clone(), window, cx)
+            }
+            "tab" | "f6" if plain => {
+                let mut stops = vec![&prompt.focus, &prompt.cancel];
+                stops.extend(prompt.apply.as_ref());
+                let here = stops
+                    .iter()
+                    .position(|focus| focus.is_focused(window))
+                    .unwrap_or(0);
+                let delta = if m.shift { stops.len() - 1 } else { 1 };
+                window.focus(stops[(here + delta) % stops.len()], cx);
+            }
+            _ if !prompt.focus.is_focused(window) => return,
+            _ if let Intent::Record {
+                command,
+                scope,
+                add,
+            } = prompt.intent =>
+            {
+                if !event.is_held {
+                    let proposal =
+                        Chord::from_parts(&key.key, m.platform, m.control, m.alt, m.shift)
+                            .and_then(|key| {
+                                let name = key.portable(self.keymap.host());
+                                self.keymap.edit(
+                                    command,
+                                    scope,
+                                    if add {
+                                        Edit::Add(&name)
+                                    } else {
+                                        Edit::Replace(&name)
+                                    },
+                                )
+                            });
+                    match proposal {
+                        Ok(preview) => self.review_keymap(preview, window, cx),
+                        Err(error) => {
+                            if let Some(prompt) =
+                                self.palette.as_mut().and_then(|p| p.prompt.as_mut())
+                            {
+                                prompt.body = edit_error(error).into();
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            name => {
+                let mut offset = prompt.scroll.offset();
+                match name {
+                    "up" => offset.y += px(20.),
+                    "down" => offset.y -= px(20.),
+                    "pageup" => offset.y += px(120.),
+                    "pagedown" => offset.y -= px(120.),
+                    "home" => offset.y = px(0.),
+                    "end" => offset.y = -prompt.scroll.max_offset().y,
+                    _ => return,
+                }
+                prompt.scroll.set_offset(offset);
+                cx.notify();
+            }
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    pub(super) fn prompt_content(&self, prompt: &Prompt, cx: &Context<Self>) -> AnyElement {
+        let button = |id: &'static str, label: &'static str, focus: &FocusHandle| {
+            let origin = focus.clone();
+            command_button(id, label, focus, cx, move |view, window, cx| {
+                view.prompt_action(&origin, window, cx)
+            })
+            .px(px(12.))
+            .py(px(5.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(rgb(LINE))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .child(label)
+        };
+        div()
+            .id(&prompt.focus)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(prompt.title)
+            .when(prompt.apply.is_some(), |v| {
+                v.child(
+                    div().text_color(rgb(SECONDARY)).child(
+                        "核对下方更改。上下键可滚动，Tab 移至确认按钮。更改仅用于当前窗口。",
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .id("palette-review")
+                    .accessibility_id("palette-review")
+                    .role(Role::Document)
+                    .aria_label(prompt.title)
+                    .aria_value(prompt.body.clone())
+                    .track_focus(&prompt.focus)
+                    .track_scroll(&prompt.scroll)
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(10.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                    .child(prompt.body.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(button("palette-cancel", "取消", &prompt.cancel))
+                    .when_some(prompt.apply.as_ref(), |v, focus| {
+                        v.child(button("palette-apply", "确认应用", focus).text_color(rgb(ACCENT)))
+                    }),
+            )
+            .into_any_element()
+    }
+}

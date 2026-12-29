@@ -22,6 +22,7 @@ mod timeline;
 mod worker;
 
 pub use geometry::{VideoAspect, VideoLayout};
+pub use worker::subtitles::{MAX_SUBTITLE_BYTES, SubtitleSnapshot, SubtitleTrack};
 
 #[cfg(target_os = "macos")]
 pub use iris_mpv::render::SurfaceFrame;
@@ -49,6 +50,8 @@ pub enum Frame {
 pub struct Update {
     pub id: LoadId,
     pub state: State,
+    pub output: iris_core::audio_output::OutputSnapshot,
+    pub subtitles: SubtitleSnapshot,
     pub frame: Option<Frame>,
     /// Geometry belongs to this frame. Stills and cover art have none.
     pub video: Option<VideoLayout>,
@@ -78,6 +81,7 @@ struct Shared {
     // channel, deferred work and all unconsumed receipts together.
     outstanding: AtomicUsize,
     output: VideoOutput,
+    subtitle_input: worker::subtitles::SubtitleInput,
     latest: Mutex<Option<Delivery>>,
     stop: CancelToken,
     visible: AtomicBool,
@@ -87,6 +91,7 @@ impl Shared {
     fn new(output: VideoOutput) -> Self {
         Self {
             output,
+            subtitle_input: Default::default(),
             outstanding: AtomicUsize::new(0),
             latest: Mutex::new(None),
             stop: CancelToken::new(),
@@ -273,6 +278,8 @@ mod receipt_tests {
             shared.publish(Ok(Update {
                 id,
                 state: State::default(),
+                output: Default::default(),
+                subtitles: Default::default(),
                 frame: None,
                 video: None,
                 receipts,

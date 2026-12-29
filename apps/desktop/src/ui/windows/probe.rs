@@ -104,6 +104,17 @@ async fn run(
     })?;
     let second = new_peer(first, cx).await?;
     cx.update(|cx| {
+        let a = first.read(cx).map_err(|_| CLOSED)?;
+        let b = second.read(cx).map_err(|_| CLOSED)?;
+        if a.profile.is_some()
+            || b.profile.is_some()
+            || a.history.is_some()
+            || b.history.is_some()
+            || a.plugin_center == b.plugin_center
+            || live_threads(ThreadRole::ProfileWriter) != 0
+        {
+            return Err("probe windows inherited ordinary profile services");
+        }
         if !first
             .update(cx, |view, w, _| view.open_focus.is_focused(w))
             .map_err(|_| CLOSED)?
@@ -204,6 +215,23 @@ async fn run(
     // GPUI installs keyboard activation during the focused button's paint.
     let (painted, next_frame) = oneshot::channel();
     cx.update(|cx| {
+        // Reverse traversal includes the palette and gallery before New Window.
+        press(second, "shift-tab", cx)?;
+        if !second
+            .update(cx, |view, window, _| view.palette_focus.is_focused(window))
+            .map_err(|_| CLOSED)?
+        {
+            return Err("command palette not reachable by keyboard");
+        }
+        press(second, "shift-tab", cx)?;
+        if !second
+            .update(cx, |view, window, _| {
+                view.gallery.trigger.is_focused(window)
+            })
+            .map_err(|_| CLOSED)?
+        {
+            return Err("gallery not reachable by keyboard");
+        }
         press(second, "shift-tab", cx)?;
         second
             .update(cx, |view, window, _| {

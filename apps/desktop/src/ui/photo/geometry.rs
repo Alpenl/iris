@@ -4,7 +4,7 @@
 #[derive(Clone, Copy)]
 pub struct Geometry {
     pub size: [f64; 2],
-    top: f64,
+    origin: [f64; 2],
     source: [f64; 2],
     backing: f64,
 }
@@ -15,11 +15,14 @@ impl Geometry {
         source: [u32; 2],
         backing: f64,
         [title, inputs, toolbar]: [f64; 3],
+        [left, right]: [f64; 2],
     ) -> Option<Self> {
         let top = title + inputs;
-        let size = [width, height - top - toolbar];
+        let size = [width - left - right, height - top - toolbar];
         if source.contains(&0)
-            || [title, inputs, toolbar].into_iter().any(|h| h < 0.)
+            || [title, inputs, toolbar, left, right]
+                .into_iter()
+                .any(|v| v < 0.)
             || ![size[0], size[1], backing]
                 .into_iter()
                 .all(|n| n.is_finite() && n > 0.)
@@ -28,14 +31,15 @@ impl Geometry {
         }
         Some(Self {
             size,
-            top,
+            origin: [left, top],
             source: source.map(f64::from),
             backing,
         })
     }
 
     pub fn anchor(self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
-        let y = y - self.top;
+        let x = x - self.origin[0];
+        let y = y - self.origin[1];
         ((0.0..self.size[0]).contains(&x) && (0.0..self.size[1]).contains(&y)).then_some([x, y])
     }
 
@@ -311,12 +315,13 @@ mod tests {
     use super::{Change, Change::*, Geometry, View};
 
     fn geometry(size: [f64; 2], source: [u32; 2], scale: f64) -> Geometry {
-        Geometry::new(size, source, scale, [0.; 3]).unwrap()
+        Geometry::new(size, source, scale, [0.; 3], [0.; 2]).unwrap()
     }
 
     #[test]
     fn input_bar_moves_the_anchor_and_reduces_the_visible_height_together() {
-        let frame = |bar| Geometry::new([800., 702.], [3200, 2400], 1., [36., bar, 36.]).unwrap();
+        let frame =
+            |bar| Geometry::new([800., 702.], [3200, 2400], 1., [36., bar, 36.], [0.; 2]).unwrap();
         let plain = frame(0.);
         let mixed = frame(30.);
         assert_eq!(plain.size, [800., 630.]);
@@ -335,6 +340,30 @@ mod tests {
         view.change(Pan([0., -2000.]), mixed);
         assert_eq!(view.layout(mixed).origin, [-600., -1800.]);
         assert_eq!(view.layout(plain).origin, [-600., -1770.]);
+    }
+
+    #[test]
+    fn gallery_docks_share_one_local_stage_and_the_overlay_takes_no_layout_width() {
+        let stage = |sides| Geometry::new([1100., 702.], [3200, 2400], 1., [36., 30., 36.], sides);
+        let left = stage([300., 0.]).unwrap();
+        let right = stage([0., 300.]).unwrap();
+        let overlay = stage([0., 0.]).unwrap();
+        assert_eq!(left.size, [800., 600.]);
+        assert_eq!(left.size, right.size);
+        assert_eq!(left.anchor([500., 516.]), Some([200., 450.]));
+        assert_eq!(right.anchor([200., 516.]), left.anchor([500., 516.]));
+        assert_eq!(left.anchor([299., 66.]), None);
+        assert_eq!(left.anchor([300., 66.]), Some([0., 0.]));
+        assert_eq!(right.anchor([800., 66.]), None);
+        assert_eq!(overlay.anchor([900., 66.]), Some([900., 0.]));
+        let mut view = View::default();
+        assert_eq!(view.layout(overlay).origin, [150., 0.]);
+        view.change(Actual(left.anchor([500., 516.])), left);
+        assert_eq!(view.layout(left).origin, [-600., -1350.]);
+        assert_eq!(view.layout(right).origin, view.layout(left).origin);
+        for bad in [[-1., 0.], [0., f64::NAN], [1100., 0.], [400., 701.]] {
+            assert!(stage(bad).is_none());
+        }
     }
 
     #[test]
@@ -526,11 +555,11 @@ mod tests {
     #[test]
     fn invalid_geometry_or_events_never_poison_later_input() {
         for bad in [0., -1., f64::NAN, f64::INFINITY] {
-            assert!(Geometry::new([bad, 600.], [800, 600], 1., [0.; 3]).is_none());
-            assert!(Geometry::new([800., 600.], [800, 600], bad, [0.; 3]).is_none());
+            assert!(Geometry::new([bad, 600.], [800, 600], 1., [0.; 3], [0.; 2]).is_none());
+            assert!(Geometry::new([800., 600.], [800, 600], bad, [0.; 3], [0.; 2]).is_none());
         }
-        assert!(Geometry::new([800., 600.], [800, 0], 1., [0.; 3]).is_none());
-        assert!(Geometry::new([800., 102.], [800, 600], 1., [36., 30., 36.]).is_none());
+        assert!(Geometry::new([800., 600.], [800, 0], 1., [0.; 3], [0.; 2]).is_none());
+        assert!(Geometry::new([800., 102.], [800, 600], 1., [36., 30., 36.], [0.; 2]).is_none());
         let screen = geometry([800., 600.], [3200, 2400], 1.);
         let mut view = View::default();
         view.change(Zoom(f64::NAN, None), screen);
