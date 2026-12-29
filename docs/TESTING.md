@@ -188,14 +188,33 @@ python3 -B scripts/dev.py test playback --session macos --bin "$dev"
 python3 -B scripts/dev.py test playback --session windows --bin "$dev"
 python3 -B scripts/dev.py test playback --session linux-x11 --bin "$dev"
 python3 -B scripts/dev.py test playback --session linux-wayland --weston --bin "$dev"
-python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordinary"
+python3 -B scripts/probe_profile_restart.py --bin "$dev" --ordinary-bin "$ordinary" --portable-copy
+python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-x11
+python3 -B scripts/probe_linux_atspi.py --bin "$ordinary" --session linux-wayland
+python3 -B tests/probes/capture/run.py --bin "$dev" --session macos --output iosurface
+python3 -B tests/probes/capture/run.py --bin "$dev" --session macos --output software
+python3 -B tests/probes/capture/run.py --bin "$dev" --session windows
 cargo test --locked -p iris-updater --lib recovery::
 cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
 ```
 
 - 每个宿主仅运行对应会话。macOS 核对硬件与软件路径、故障注入、照片及双窗。Windows 核对媒体键盘导航、命令与插件面板、隐私隔离、自动续播、图集失效控件和跨窗反馈。Linux 在两次独立的 Xvfb 与 D-Bus 会话中分别直连 X11 和启动 Weston。在真实 Wayland 会话中去掉 `--weston`。分别记录退出、后端、输入及焦点，自动化不能替代真人读屏。
-- 资料探针仅用隔离临时目录验证导入、竞争打开、重启和原件保留。还要检查普通程序拒绝开发入口。恢复测试包含跨进程退出与重开，未覆盖真实安装包切换及用户资料。
+- Linux 普通程序先跑两次 AT-SPI，再切换开发构建。每次创建单独的 D-Bus 和 Xvfb 会话，Wayland 还需要 Weston。验证系统树控件、焦点、滑块数值和旧控件失效。截图探针分别核对原生与软件输出，Windows 使用软件输出。
+- 资料探针仅用隔离临时目录验证导入、竞争打开、重启和原件保留。`--portable-copy` 在临时目录中另复制普通程序，避免触碰原程序旁的资料。还要检查普通程序拒绝开发入口。恢复测试包含跨进程退出与重开，未覆盖真实安装包切换及用户资料。
 - 用[作者工具](../tools/cli/README.md)重放 SDK 快照和模板。旧包对照见 [legacy_packages.py](../tools/cli/tests/legacy_packages.py)。分别记录 6 份归档、2 份随附包、10 份声明式样本和 11 份按冻结源码重建的 Wasm 样本。显式传入同版本 SDK 校验器、已核对的输入摘要与临时构建路径。缺项应保留，离线回放不签收运行、迁移或首次安装。
+
+### 离线签名与撤销
+
+在已有锁定依赖的机器上临时生成一份独立的签名输入，紧接着运行两项桌面演练。签名材料仅短期有效，复验时另建新目录。不要把开发公钥或授权带入普通资料。
+
+```sh
+IRIS_WASM_FIXTURE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/iris-wasm.XXXXXXXX")"
+export IRIS_WASM_FIXTURE_DIR
+cargo test --offline --locked -p iris-plugin-host --test wasm_fixture -- --ignored --exact install_wasm_fixture
+cargo test --offline --locked -p iris --features devtools --bin iris -- offline_ --ignored
+```
+
+首条测试应执行一次，第二条应执行两次，零匹配视为未测。分别检查安装前替换输入、信任不能转移、显式预览和撤销后拒绝执行。这组演练不授予发布资格。
 
 ### 选择检查范围
 

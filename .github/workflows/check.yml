@@ -300,7 +300,8 @@ jobs:
             pkg-config libmpv-dev libfontconfig1-dev libfreetype6-dev \
             libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-xkb-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev \
-            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon xvfb xauth weston
+            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon xvfb xauth weston \
+            at-spi2-core libxtst6 libglib2.0-0t64 libx11-6
       - name: Link desktop, inspect the loader and verify offline playback
         shell: bash
         run: |
@@ -316,6 +317,17 @@ jobs:
           python3 -B scripts/dev.py test playback
       - name: Verify development-only probes and control gallery
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
+      - name: Verify the accessibility tree of the ordinary desktop on X11 and Wayland
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          for session in linux-x11 linux-wayland; do
+            timeout --kill-after=10s 200s python3 -B scripts/probe_linux_atspi.py \
+              --session "$session" --bin target/debug/iris || status=1
+          done
+          exit "$status"
       - name: Build the development-only native window probe
         run: cargo build --locked -p iris --features iris/devtools
       - name: Verify X11 window, frames and keyboard in a private X server

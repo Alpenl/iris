@@ -68,6 +68,7 @@ class ProjectSuiteTests(unittest.TestCase):
             "test_gallery_uia.py", "test_dev.py", "test_playback_probes.py",
             "test_profile_uia.py", "test_feedback_uia.py", "test_ui_gallery.py",
             "test_sdk_reference.py",
+            "test_linux_atspi.py", "test_profile_restart.py", "test_community_recovery.py",
             "test_next_install.py", "test_verify_payload.py",
             "test_community_plugins.py", "test_windows_uia.py", "test_timeline_probe.py", "test_fetch_media_sdk.py",
         )

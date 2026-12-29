@@ -83,13 +83,27 @@ cargo run --locked -p iris -- /path/to/clip.mp4
 
 macOS 优先使用原生画面层。初始化不成功会使用软件输出。播放中断开画面层时会提示手动重开，软件重开保留窗口音量。Windows 和 Linux 目前使用软件输出。文件时长与末帧位置不同的素材结束时，进度条走满，保留实际末帧时间。
 
-`--check-startup` 可带多个本地输入，验证分派、会话建立和退出，不计首帧。`--safe-mode` 仅接收本次显式输入，不接管系统打开事件。实验性 `--private-window` 仅在 `devtools` 构建启用。普通窗口在隔离目录中使用 SQLite 和同一资料写入队列。普通进程退出会移除这份临时资料。安全模式、隐私窗口和启动检查不接管这份资料。跨进程恢复、存量资料迁移与系统隐私实测仍需单独验收。单独的领域与应用测试无需图形和媒体库。全工作区需要本机 libmpv，Windows MSVC 还需导入库与 DLL。用 `MPV_LIB_DIR` 指向验证过的运行库。开发库只用于开发验证，正式分发见[受信构建](RELEASE.md)。提交前运行 `python3 -B scripts/dev.py check`。
+`--check-startup` 可带多个本地输入，验证分派、会话建立和退出，不计首帧。`--safe-mode` 仅接收本次显式输入，不接管系统打开事件。实验性 `--private-window` 仅在 `devtools` 构建启用。未选资料时，普通窗口共享隔离目录中的 SQLite 和写入队列，退出后移除这份临时资料。安全模式、隐私窗口和启动检查不接管这份资料。跨进程恢复、存量资料迁移与系统隐私实测仍需单独验收。单独的领域与应用测试无需图形和媒体库。全工作区需要本机 libmpv，Windows MSVC 还需导入库与 DLL。用 `MPV_LIB_DIR` 指向验证过的运行库。开发库只用于开发验证，正式分发见[受信构建](RELEASE.md)。提交前运行 `python3 -B scripts/dev.py check`。
+
+### 显式资料与便携模式
+
+首次试用请创建隔离的父目录，用已有的绝对路径，避开符号链接、重解析点和开发探针目录。以下命令依次初始化、检查并用同一份资料打开媒体。
+
+```sh
+parent="$(mktemp -d)"
+parent="$(cd "$parent" && pwd -P)"
+iris --profile-dir "$parent" --init-profile
+iris --profile-dir "$parent" --verify-profile
+iris --profile-dir "$parent" -- "$movie"
+```
+
+普通资料保存在父目录的 `iris-next` 下。便携模式将整组 `--profile-dir "$parent"` 换为 `--portable`，资料在可执行文件旁的 `iris-next-portable`，macOS 应用包放在包外同级。两种选择互斥。初始化不接管已有资料，打不开、格式错误或已占用时保留原件并报告失败。退出仅清理本次临时目录，保留选定资料。开发探针的 `--dev-profile` 和 `--probe-profile` 由 `devtools` 单独提供。
 
 ### 离线插件与作者工具
 
 独立工具通过 `cargo build --locked -p iris-cli` 构建。按[作者工具示例](../tools/cli/README.md)在空目录生成配置或单文件 JS，执行静态检查和显式格式化。TS 和轻量 JSX 使用锁定版本的 Deno。CLI 不依赖桌面、播放器或资料服务。
 
-[插件宿主](../crates/iris-plugin-host/src/lib.rs)测试覆盖静态登记、授权、会话、离线安装及目录。权限提示不能代替授权。桌面没有默认信任来源。没有受信组件时，PDF 视图保留文件并报告当前不可用，不调用外部转换程序。
+[插件宿主](../crates/iris-plugin-host/src/lib.rs)测试覆盖静态登记、授权、会话、离线安装及目录。权限提示不能代替授权。桌面没有默认信任来源。可在开发资料中用独立签名样本验证安装、授权、Wasmtime 51 的 Pulley 通知预览和撤销。样本批准仅适用于本次离线演练。没有受信组件时，PDF 视图保留文件并报告当前不可用，不调用外部转换程序。
 
 ## M0 起的目标开发流程
 
