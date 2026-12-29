@@ -92,7 +92,12 @@ jobs:
                       // The values below are ELF virtual addresses from readelf/nm, not absolute
                       // Ghidra addresses. Add the image base or every lookup silently misses.
                       out.println("IMAGE_BASE=" + currentProgram.getImageBase());
-                      String[] addresses = {"0x762b4","0x76424","0x76438","0x76ce0","0x77118","0x77630","0x776b0","0x7774c","0x77838"};
+                      String[] addresses = {"0x762b4","0x76424","0x76438","0x76ce0","0x77118","0x77630","0x776b0","0x7774c","0x77838",
+                          // JNI entrypoint callees and crypto helpers discovered in the first corrected pass.
+                          "0x7c094","0x90044","0xa3934","0x936c0","0x77a34","0xa3754",
+                          "0x941ec","0x77edc","0xa51a0","0x78118","0x9fe48","0xa3da0",
+                          "0x7e968","0x8250c","0xa344c","0x920f8","0xa2450","0x922f8",
+                          "0x8a800","0x7cea4"};
                       for (String value : addresses) {
                           Address address = currentProgram.getImageBase().add(Long.decode(value));
                           Function function = getFunctionAt(address);
