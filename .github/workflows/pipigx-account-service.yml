@@ -1,0 +1,61 @@
+name: Inspect Pipi AccountService guest registration endpoint
+on:
+  push:
+    branches:
+      - feature/pipigx-plugin
+    paths:
+      - .github/workflows/pipigx-account-service.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: account-service
+            target: cn.xiaochuankeji.zuiyouLite.api.account.AccountService
+          - id: api-client-factory
+            target: yt.e
+          - id: crypto-config
+            target: gr.b
+          - id: account-model-manager
+            target: z6.a
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pipigx-apk-inspection
+          repository: ${{ github.repository }}
+          run-id: 52248963445
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install jadx
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip -o jadx.zip
+          unzip -q jadx.zip -d jadx
+          chmod +x jadx/bin/jadx
+      - name: Decompile selected class
+        shell: bash
+        env:
+          JAVA_OPTS: -Xms512M -Xmx3G
+        run: |
+          set -euo pipefail
+          mkdir -p review
+          jadx/bin/jadx -r -j 8 --single-class "${{ matrix.target }}" --single-class-output review/"${{ matrix.id }}".java pipigx.apk || true
+          if [ -f review/"${{ matrix.id }}".java ]; then
+            grep -nE -C 8 'guestRegister|guest|register|@POST|@GET|/account|/guest|uuid|token|baseUrl|https?://' review/"${{ matrix.id }}".java > review/hits.txt || true
+            cat review/hits.txt
+          fi
+          tar -czf review.tar.gz review
+      - name: Upload source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipigx-account-service-${{ matrix.id }}
+          path: review.tar.gz
+          retention-days: 3
