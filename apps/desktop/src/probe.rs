@@ -5,8 +5,9 @@ use crate::{
     ui::Desktop,
 };
 use futures::FutureExt;
-use gpui::{App, Entity, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, Window, px, size};
+use gpui::{App, Entity, Window, px, size};
 use iris_app::{Action, Phase};
+use macos_probe::send_key;
 use std::{
     path::PathBuf,
     sync::mpsc,
@@ -141,7 +142,7 @@ impl Probe {
                 }
             }
             Stage::NativeButton => {
-                if macos_probe::inspect(window, "transport")? {
+                if macos_probe::inspect(window, "transport", None)? {
                     if !macos_probe::press(window, "transport")? {
                         return Err("native press not delivered");
                     }
@@ -317,21 +318,6 @@ impl Probe {
         }
         Ok(false)
     }
-}
-
-fn send_key(name: &str, window: &mut Window, cx: &mut App) -> Result<()> {
-    let key =
-        Keystroke::parse_with_os(name, cx.platform_info().os).map_err(|_| "invalid test key")?;
-    window.dispatch_event(
-        PlatformInput::KeyDown(KeyDownEvent {
-            keystroke: key.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        }),
-        cx,
-    );
-    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
-    Ok(())
 }
 
 impl Desktop {

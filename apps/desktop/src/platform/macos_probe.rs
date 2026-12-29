@@ -1,29 +1,50 @@
 //! Probe only this GPUI window's native AccessKit controls on the AppKit thread.
 #![cfg(all(target_os = "macos", feature = "devtools"))]
 
+use gpui::{App, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, Window};
 use objc::runtime::{BOOL, NO, Object};
 use objc::{class, msg_send, sel, sel_impl};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+pub(crate) fn send_key(name: &str, window: &mut Window, cx: &mut App) -> Result<(), &'static str> {
+    let key =
+        Keystroke::parse_with_os(name, cx.platform_info().os).map_err(|_| "invalid test key")?;
+    window.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: key.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
+    Ok(())
+}
+
 /// The first query activates AccessKit. Retry on a later frame while the node is absent.
-pub(crate) fn inspect(window: &gpui::Window, expected: &str) -> Result<bool, &'static str> {
-    query(window, expected, "AXButton", false)
+pub(crate) fn inspect(
+    window: &Window,
+    expected: &str,
+    label: Option<&str>,
+) -> Result<bool, &'static str> {
+    query(window, expected, "AXButton", false, label)
 }
 
 /// A true result means AX accepted the press. Verify its effect separately and never retry it.
-pub(crate) fn press(window: &gpui::Window, expected: &str) -> Result<bool, &'static str> {
-    query(window, expected, "AXButton", true)
+pub(crate) fn press(window: &Window, expected: &str) -> Result<bool, &'static str> {
+    query(window, expected, "AXButton", true, None)
 }
 
-pub(crate) fn input(window: &gpui::Window) -> Result<bool, &'static str> {
-    query(window, "seek-field", "AXTextField", false)
+pub(crate) fn input(window: &Window) -> Result<bool, &'static str> {
+    query(window, "seek-field", "AXTextField", false, None)
 }
 
 fn query(
-    window: &gpui::Window,
+    window: &Window,
     expected: &str,
     expected_role: &str,
     activate: bool,
+    label: Option<&str>,
 ) -> Result<bool, &'static str> {
     if expected.trim().is_empty() || !window.is_a11y_enabled() {
         return Err("AX probe needs a control identifier and an accessible window");
@@ -86,8 +107,10 @@ fn query(
         if !matches_text(role, |s| s == expected_role) {
             return Err("incorrect native accessibility role");
         }
-        if !matches_text(title, |s| !s.trim().is_empty()) {
-            return Err("native control missing accessible name");
+        if !matches_text(title, |s| {
+            !s.trim().is_empty() && label.is_none_or(|name| s == name)
+        }) {
+            return Err("native control missing or unexpected accessible name");
         }
         if activate {
             let enabled: BOOL = msg_send![button, isAccessibilityEnabled];

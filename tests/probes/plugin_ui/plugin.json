@@ -1,0 +1,9 @@
+{
+  "layout": ["restore", "mark", "close"],
+  "button": {
+    "id": "mark",
+    "role": "button",
+    "label": "标记片段",
+    "command": "bookmark.add"
+  }
+}

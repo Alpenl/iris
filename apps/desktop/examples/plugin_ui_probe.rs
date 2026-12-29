@@ -1,0 +1,370 @@
+//! Fixed M0-6a experiment. Only the probe driver executes the synthetic authors'
+//! scripts. This separate executable accepts a validated layout, never code.
+#[cfg(target_os = "macos")]
+#[path = "../src/ui/controls/command_button.rs"]
+mod command_button;
+#[cfg(target_os = "macos")]
+#[path = "../src/platform/macos_probe.rs"]
+mod macos_probe;
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> Result<(), &'static str> {
+    Err("this native probe needs macOS")
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), &'static str> {
+    native::run()
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::{command_button::command_button, macos_probe as ax};
+    use gpui::{
+        App, Application, Context, Entity, FocusHandle, KeyDownEvent, QuitMode, SharedString,
+        Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    };
+    use std::{
+        cell::Cell,
+        rc::{Rc, Weak},
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Slot {
+        Close,
+        Restore,
+        Mark,
+    }
+
+    struct Sample {
+        layout: Vec<Slot>,
+        label: SharedString,
+    }
+
+    impl Sample {
+        fn read() -> Result<Self, &'static str> {
+            let args: Vec<_> = std::env::args().skip(1).collect();
+            let [a, b, c, id, label, command] = args.as_slice() else {
+                return Err("expected a three-slot workspace and one command");
+            };
+            if id != "mark"
+                || command != "bookmark.add"
+                || label.trim().is_empty()
+                || label.len() > 256
+                || label.chars().any(iris_base::text::is_control_or_bidi)
+            {
+                return Err("unsupported button or missing accessible name");
+            }
+            let mut layout = Vec::new();
+            for name in [a, b, c] {
+                let slot = match name.as_str() {
+                    "close" => Slot::Close,
+                    "restore" => Slot::Restore,
+                    "mark" => Slot::Mark,
+                    _ => return Err("unknown slot"),
+                };
+                if layout.contains(&slot) {
+                    return Err("duplicate slot");
+                }
+                layout.push(slot);
+            }
+            Ok(Self {
+                layout,
+                label: label.clone().into(),
+            })
+        }
+    }
+
+    struct Workspace {
+        sample: Sample,
+        root: FocusHandle,
+        close: FocusHandle,
+        restore: FocusHandle,
+        mark: FocusHandle,
+        mounted: Option<Rc<()>>,
+        granted: bool,
+        pending: Option<Weak<()>>,
+        bookmarks: usize,
+        denied: usize,
+        expired: usize,
+    }
+
+    impl Workspace {
+        // An action already in flight can retain its weak ticket after the same
+        // display ID has been mounted again. A ticket never owns the view.
+        fn bookmark(&mut self, source: &Weak<()>) {
+            if !self
+                .mounted
+                .as_ref()
+                .is_some_and(|live| Weak::ptr_eq(source, &Rc::downgrade(live)))
+            {
+                self.expired += 1;
+            } else if !self.granted {
+                self.denied += 1;
+            } else {
+                self.pending = Some(source.clone());
+                self.bookmarks += 1;
+            }
+        }
+    }
+
+    impl Render for Workspace {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let order = if self.mounted.is_some() {
+                self.sample.layout.as_slice()
+            } else {
+                &[Slot::Close, Slot::Restore]
+            };
+            let mut row = div()
+                .track_focus(&self.root)
+                .size_full()
+                .bg(rgb(0x151619))
+                .text_color(rgb(0xe5e6e8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "tab" {
+                        if event.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }));
+            for &slot in order {
+                let (id, label, focus) = match slot {
+                    Slot::Close => ("close", SharedString::from("关闭"), &self.close),
+                    Slot::Restore => ("restore", SharedString::from("恢复默认"), &self.restore),
+                    Slot::Mark => ("mark", self.sample.label.clone(), &self.mark),
+                };
+                let source = self.mounted.as_ref().map(Rc::downgrade);
+                let button =
+                    command_button(id, label.clone(), focus, cx, move |view, window, cx| {
+                        match slot {
+                            Slot::Close => window.remove_window(),
+                            Slot::Restore => {
+                                view.mounted = None;
+                                window.focus(&view.root, cx);
+                            }
+                            Slot::Mark => {
+                                if let Some(owner) = &source {
+                                    view.bookmark(owner)
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                row = row.child(
+                    button
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_1()
+                        .border_color(rgb(0x303238))
+                        .focus_visible(|s| s.border_color(rgb(0xeb713f)))
+                        .child(label),
+                );
+            }
+            row
+        }
+    }
+
+    enum Step {
+        Layout,
+        First,
+        Mark,
+        Keyboard,
+        Assistive,
+        Denied,
+        Return,
+        Restore,
+        Default,
+        Reopened,
+        Retired,
+    }
+
+    struct Probe {
+        root: Entity<Workspace>,
+        step: Step,
+        deadline: Instant,
+        success: Rc<Cell<bool>>,
+    }
+
+    impl Probe {
+        fn schedule(mut self, window: &mut Window) {
+            window.on_next_frame(move |window, cx| match self.tick(window, cx) {
+                Ok(Some(next)) => {
+                    self.step = next;
+                    self.schedule(window);
+                    window.refresh();
+                }
+                Ok(None) => {
+                    // NSApplication can exit before Application::run returns.
+                    let id = window.window_handle().window_id();
+                    cx.on_window_closed(move |_, closed| {
+                        if id == closed {
+                            self.success.set(true);
+                            println!("plugin-ui: closed");
+                        }
+                    })
+                    .detach();
+                    window.remove_window();
+                }
+                Err(reason) => {
+                    eprintln!("plugin-ui failed: {reason}");
+                    window.remove_window();
+                }
+            });
+        }
+
+        fn tick(
+            &mut self,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Result<Option<Step>, &'static str> {
+            use Step::*;
+            if Instant::now() >= self.deadline {
+                return Err("native action timeout");
+            }
+            let view = self.root.read(cx);
+            let named = |w: &Window| ax::inspect(w, "mark", Some("标记片段"));
+            let next = match self.step {
+                Layout if !window.is_visible() || !named(window)? => Layout,
+                Layout => {
+                    if !ax::inspect(window, "restore", Some("恢复默认"))?
+                        || !ax::inspect(window, "close", Some("关闭"))?
+                        || ax::input(window)?
+                    {
+                        return Err("wrong host controls");
+                    }
+                    println!("plugin-ui: layout");
+                    ax::send_key("tab", window, cx)?;
+                    First
+                }
+                First if view.restore.is_focused(window) => {
+                    ax::send_key("tab", window, cx)?;
+                    Mark
+                }
+                Mark if view.mark.is_focused(window) => {
+                    println!("plugin-ui: tab");
+                    ax::send_key("space", window, cx)?;
+                    Keyboard
+                }
+                Keyboard if view.bookmarks == 1 && view.mark.is_focused(window) => {
+                    println!("plugin-ui: keyboard");
+                    if !ax::press(window, "mark")? {
+                        return Err("AX press missing");
+                    }
+                    Assistive
+                }
+                Assistive if view.bookmarks == 1 => Assistive,
+                Assistive if view.bookmarks == 2 => {
+                    println!("plugin-ui: assistive");
+                    self.root.update(cx, |view, _| view.granted = false);
+                    ax::send_key("enter", window, cx)?;
+                    Denied
+                }
+                Denied if view.bookmarks == 2 && view.denied == 1 => {
+                    println!("plugin-ui: denied");
+                    ax::send_key("shift-tab", window, cx)?;
+                    Return
+                }
+                Return if view.restore.is_focused(window) => {
+                    ax::send_key("space", window, cx)?;
+                    Restore
+                }
+                Restore
+                    if view.mounted.is_none() && ax::inspect(window, "mark", Some("标记片段"))? =>
+                {
+                    Restore
+                }
+                Restore if view.mounted.is_none() && view.root.is_focused(window) => {
+                    ax::send_key("tab", window, cx)?;
+                    Default
+                }
+                Default if view.close.is_focused(window) => {
+                    println!("plugin-ui: restored");
+                    self.root.update(cx, |view, cx| {
+                        view.mounted = Some(Rc::new(()));
+                        view.granted = true;
+                        if let Some(retired) = view.pending.take() {
+                            view.bookmark(&retired);
+                        }
+                        cx.notify();
+                    });
+                    Reopened
+                }
+                Reopened if !named(window)? => Reopened,
+                Reopened if view.expired == 1 && view.bookmarks == 2 => {
+                    if !ax::press(window, "mark")? {
+                        return Err("new button is inert");
+                    }
+                    Retired
+                }
+                Retired if view.bookmarks == 2 => Retired,
+                Retired if (view.bookmarks, view.expired, view.denied) == (3, 1, 1) => {
+                    println!("plugin-ui: retired");
+                    return Ok(None);
+                }
+                _ => return Err("unexpected focus, permission or activation count"),
+            };
+            Ok(Some(next))
+        }
+    }
+
+    pub(super) fn run() -> Result<(), &'static str> {
+        let sample = Sample::read()?;
+        let completed = Rc::new(Cell::new(false));
+        let success = completed.clone();
+        Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
+            .with_quit_mode(QuitMode::LastWindowClosed)
+            .run(move |cx| {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::centered(None, size(px(450.), px(140.)), cx)),
+                    app_id: Some("io.github.alpenl.iris.next.probe".into()),
+                    ..Default::default()
+                };
+                let open = cx.open_window(options, move |window, cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    let root = cx.new(|cx| Workspace {
+                        sample,
+                        root: focus,
+                        close: cx.focus_handle().tab_stop(true),
+                        restore: cx.focus_handle().tab_stop(true),
+                        mark: cx.focus_handle().tab_stop(true),
+                        mounted: Some(Rc::new(())),
+                        granted: true,
+                        pending: None,
+                        bookmarks: 0,
+                        denied: 0,
+                        expired: 0,
+                    });
+                    Probe {
+                        root: root.clone(),
+                        step: Step::Layout,
+                        deadline: Instant::now() + Duration::from_secs(6),
+                        success,
+                    }
+                    .schedule(window);
+                    root
+                });
+                cx.spawn(async move |cx| {
+                    if open.await.is_err() {
+                        cx.update(|cx| cx.quit());
+                    } else {
+                        cx.update(|cx| cx.activate(true));
+                    }
+                })
+                .detach();
+            });
+        if !completed.get() {
+            return Err("native panel probe incomplete");
+        }
+        Ok(())
+    }
+}

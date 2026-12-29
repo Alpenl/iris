@@ -1,5 +1,8 @@
+mod command_button;
+
 use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT};
 use crate::platform::{TITLE_HEIGHT, TITLE_INSET};
+use command_button::command_button;
 use gpui::{
     AccessibleAction, Bounds, Context, KeyDownEvent, MouseButton, ObjectFit, Orientation, Pixels,
     Role, Window, div, img, prelude::*, px, relative, rgb, rgba, svg,
@@ -79,37 +82,29 @@ impl Desktop {
         };
         let large = matches!(button, Button::Open)
             && matches!(self.player.phase(), Phase::Empty | Phase::Failed);
-        let weak = cx.weak_entity();
-        div()
-            .id(id)
-            .track_focus(focus)
-            .role(Role::Button)
-            .accessibility_id(id)
-            .aria_label(label)
-            .h(px(28.))
-            .min_w(px(28.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(rgba(0))
-            .cursor_pointer()
-            .when(large, |v| {
-                v.px(px(14.))
-                    .h(px(36.))
-                    .gap(px(8.))
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x191a1d))
-            })
-            .hover(|s| s.bg(rgb(HOVER)))
-            .focus_visible(|s| s.border_color(rgb(ACCENT)).bg(rgb(HOVER)))
-            .on_click(cx.listener(move |view, _, window, cx| view.activate(button, window, cx)))
-            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                let _ = weak.update(cx, |view, cx| view.activate(button, window, cx));
-            })
-            .child(svg().data(icon).size(px(16.)).text_color(rgb(TEXT)))
-            .when(large, |v| v.child(label))
+        command_button(id, label, focus, cx, move |view, window, cx| {
+            view.activate(button, window, cx);
+        })
+        .h(px(28.))
+        .min_w(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(rgba(0))
+        .cursor_pointer()
+        .when(large, |v| {
+            v.px(px(14.))
+                .h(px(36.))
+                .gap(px(8.))
+                .border_color(rgb(LINE))
+                .bg(rgb(0x191a1d))
+        })
+        .hover(|s| s.bg(rgb(HOVER)))
+        .focus_visible(|s| s.border_color(rgb(ACCENT)).bg(rgb(HOVER)))
+        .child(svg().data(icon).size(px(16.)).text_color(rgb(TEXT)))
+        .when(large, |v| v.child(label))
     }
 
     fn adjust(&mut self, slider: Slider, increase: bool, cx: &mut Context<Self>) {
