@@ -133,3 +133,186 @@ fn ordinary_build_rejects_the_video_probe_before_opening_a_window() {
     assert!(output.stderr.starts_with(b"iris-next-dev: usage:"));
     assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn mixed_batch_routes_every_item_in_order_and_reports_no_private_paths() {
+    let base = tempfile::tempdir().unwrap();
+    let paths = [
+        "private.jpg",
+        "private.SRT",
+        "private.pdf",
+        "private.MKV",
+        "private.irisplugin",
+        "other.wav",
+        "notes.unfamiliar",
+        "missing.mp4",
+    ]
+    .map(|name| base.path().join(name));
+    for path in &paths[..7] {
+        fs::write(path, b"synthetic").unwrap();
+    }
+    let out = startup(base.path()).args(&paths).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        concat!(
+            "#1 play\n#2 subtitle for #4\n#3 document\n#4 media retained\n",
+            "#5 package (not installed)\n#6 media retained\n#7 unknown\n#8 unreadable\n",
+            "iris-next-dev: startup ok, local input prepared, closed\n"
+        )
+    );
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 7);
+    assert_eq!(fs::read(&paths[4]).unwrap(), b"synthetic");
+}
+
+#[test]
+fn command_line_decodes_local_urls_only_before_the_literal_separator() {
+    let base = tempfile::tempdir().unwrap();
+    let song = base.path().join("猫 #1%.wav");
+    let next = base.path().join("--next.mkv");
+    for path in [&song, &next] {
+        fs::write(path, b"synthetic").unwrap();
+    }
+    let uri = url::Url::from_file_path(&song).unwrap();
+    let out = startup(base.path())
+        .current_dir(base.path())
+        .args([uri.as_str(), "--", "--next.mkv", uri.as_str()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"#1 play\n#2 media retained\n#3 unreadable\niris-next-dev: startup ok, local input prepared, closed\n"
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn refused_inputs_cannot_preempt_a_later_image_or_disclose_paths() {
+    let base = tempfile::tempdir().unwrap();
+    let fake = base.path().join("private.png");
+    let image = base.path().join("actual.jpg");
+    fs::write(&fake, b"\xef\xbb\xbf#EXTM3U\nhttps://host/").unwrap();
+    fs::write(&image, b"\xff\xd8\xffsynthetic").unwrap();
+    let out = startup(base.path())
+        .arg("file://remote.invalid/private.mkv")
+        .arg(&fake)
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"#1 unreadable\n#2 unreadable\n#3 play\niris-next-dev: startup ok, local input prepared, closed\n"
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_package_alone_is_never_prepared_as_media() {
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("private.irisplugin");
+    fs::write(&path, b"synthetic").unwrap();
+    let out = startup(base.path()).arg(&path).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"#1 package (not installed)\niris-next-dev: startup ok, idle, closed\n"
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn safe_mode_keeps_local_media_and_does_not_install_a_package() {
+    let root = tempfile::tempdir().unwrap();
+    let media = root.path().join("private audio.wav");
+    let package = root.path().join("private.irisplugin");
+    fs::write(&media, b"synthetic").unwrap();
+    fs::write(&package, b"untrusted").unwrap();
+    let out = startup(root.path())
+        .arg("--safe-mode")
+        .arg(&package)
+        .arg(&media)
+        .env("IRIS_CONTROL", root.path().join("control"))
+        .env("IRIS_TEST_VAULT", root.path().join("vault"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        b"#1 package (not installed)\n#2 play\niris-next-dev: startup ok, safe mode, local input prepared, closed\n"
+    );
+    assert_eq!(fs::read(package).unwrap(), b"untrusted");
+    assert_eq!(root.path().read_dir().unwrap().count(), 2);
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn private_launch_reports_no_selection_details_and_cleans_up_after_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let media = root.path().join("private audio.wav");
+    let document = root.path().join("private.pdf");
+    fs::write(&media, b"synthetic").unwrap();
+    fs::write(&document, b"synthetic").unwrap();
+    let out = startup(root.path())
+        .arg("--private-window")
+        .arg(&document)
+        .arg(&media)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        b"iris-next-dev: startup ok, private window, local input prepared, closed\n"
+    );
+    let out = startup(root.path())
+        .arg("--private-window")
+        .arg(root.path().join("private missing.mp4"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"iris-next-dev: expected a readable local file\n"
+    );
+    assert_eq!(root.path().read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn restricted_launch_never_adopts_an_inherited_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let inherited = root.path().join("foreign-profile");
+    fs::write(&inherited, b"unchanged").unwrap();
+    for flag in [
+        "--safe-mode",
+        #[cfg(feature = "devtools")]
+        "--private-window",
+    ] {
+        for key in ["IRIS_SETTINGS", "IRIS_DATA_DIR"] {
+            let out = startup(root.path())
+                .arg(flag)
+                .env(key, &inherited)
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.stderr,
+                b"iris-next-dev: conflicting legacy environment\n"
+            );
+        }
+    }
+    assert_eq!(fs::read(inherited).unwrap(), b"unchanged");
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+}

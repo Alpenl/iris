@@ -2449,6 +2449,8 @@ dependencies = [
  "raw-window-handle",
  "tempfile",
  "unicode-segmentation",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2572,11 +2574,14 @@ dependencies = [
 name = "iris-media"
 version = "0.0.67"
 dependencies = [
+ "image-webp",
  "iris-base",
  "iris-core",
  "iris-mpv",
+ "png",
  "serde_json",
  "tempfile",
+ "zune-jpeg",
 ]
 
 [[package]]

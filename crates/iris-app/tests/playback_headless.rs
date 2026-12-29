@@ -128,3 +128,64 @@ fn rapid_steps_follow_the_last_queued_target_without_predicting_the_clock() {
     player.rejected(second.id(), Action::SpeedPercent(120));
     assert_eq!(player.adjust_speed(10), Action::SpeedPercent(110));
 }
+
+#[test]
+fn frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video() {
+    use iris_app::{Action, State};
+    use std::time::Duration;
+
+    let mut player = Player::default();
+    let id = player.open("clip.mkv".into()).unwrap().id();
+    assert!(!player.submit(Action::FrameForward, |_| panic!("opening")));
+    assert!(player.observe(id, State::default()));
+    for action in [Action::FrameForward, Action::FrameBack, Action::SeekBy(5)] {
+        assert!(!player.submit(action, |_| panic!("missing video or duration")));
+    }
+    let state = State {
+        can_step_frames: true,
+        paused: true,
+        duration: Some(Duration::from_millis(7500)),
+        position: Duration::from_millis(3100),
+        ..State::default()
+    };
+    assert!(player.observe(id, state));
+    for action in [
+        Action::FrameForward,
+        Action::FrameBack,
+        Action::SeekBy(1),
+        Action::SeekBy(1),
+    ] {
+        assert!(player.submit(action, |c| c.id() == id && c.action() == action));
+    }
+    for (request, bounded) in [
+        (i32::MIN, Duration::ZERO),
+        (i32::MAX, Duration::from_millis(7500)),
+    ] {
+        assert!(player.submit(Action::SeekBy(request), |c| c.action()
+            == Action::Seek(bounded)));
+    }
+    assert!(player.command(Action::SeekBy(0)).is_none());
+    assert_eq!(player.state(), state);
+    assert!(player.observe(
+        id,
+        State {
+            ended: true,
+            ..state
+        }
+    ));
+    assert!(player.command(Action::FrameForward).is_none());
+    assert_eq!(player.command(Action::FrameBack).unwrap().id(), id);
+
+    let next = player.open("audio.wav".into()).unwrap().id();
+    assert!(!player.observe(id, state));
+    assert!(player.observe(
+        next,
+        State {
+            can_step_frames: false,
+            ..state
+        }
+    ));
+    assert!(player.command(Action::FrameBack).is_none());
+    assert!(player.command(Action::FrameForward).is_none());
+    assert_eq!(player.command(Action::SeekBy(-5)).unwrap().id(), next);
+}

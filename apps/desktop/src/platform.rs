@@ -54,8 +54,27 @@ pub const TITLE_HEIGHT: f32 = if cfg!(target_os = "windows") {
     36.0
 };
 
+// On Windows GPUI creates AccessKit after constructing the HWND. If the
+// thread becomes active before the window is foreground, UIA can miss its
+// only focus transition. Show without activating, then ask Windows once
+// after the adapter has been installed. Respect foreground restrictions.
+#[cfg(windows)]
+pub(crate) fn request_foreground(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(native) = handle.as_raw()
+    {
+        // SAFETY: This call uses the live GPUI window's borrowed HWND on
+        // its owner thread. No handle escapes and no input is synthesized.
+        unsafe { SetForegroundWindow(native.hwnd.get() as _) };
+    }
+}
+
 pub fn options(cx: &gpui::App) -> WindowOptions {
     WindowOptions {
+        focus: !cfg!(windows),
         window_bounds: Some(gpui::WindowBounds::centered(
             None,
             size(px(960.), px(630.)),

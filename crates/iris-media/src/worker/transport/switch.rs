@@ -8,7 +8,7 @@ pub(super) enum Request {
     SampleRate,
     Clock,
     EnablePreroll,
-    Resync,
+    Resync(Duration),
     Restore,
 }
 
@@ -28,7 +28,10 @@ impl Request {
             Self::EnablePreroll => {
                 client.set_property_f64_with_reply(id, "hr-seek-demuxer-offset", 0.5)
             }
-            Self::Resync => client.command_with_reply(id, &["seek", "0", "relative+exact"]),
+            Self::Resync(at) => client.command_with_reply(
+                id,
+                &["seek", &at.as_secs_f64().to_string(), "absolute+exact"],
+            ),
             Self::Restore => client.set_property_f64_with_reply(id, "hr-seek-demuxer-offset", 0.0),
         }
     }
@@ -40,6 +43,7 @@ enum Step {
     ReadingRate,
     ReadingClock,
     Discard,
+    AwaitSeek,
     AwaitRestart,
     Resetting,
     Confirmed { paused_only: bool },
@@ -49,6 +53,7 @@ pub(super) struct Switch {
     target: u32,
     deadline: Instant,
     configured: bool,
+    paused_at: Option<Duration>,
     step: Step,
     retry_at: Instant,
     retried: bool,
@@ -150,6 +155,7 @@ impl Switch {
             target,
             deadline: now + CLOCK_TIMEOUT,
             configured: false,
+            paused_at: None,
             step: Step::Send(Request::Select(target)),
             retry_at: now,
             retried: false,
@@ -166,7 +172,10 @@ impl Switch {
     pub(super) fn restoring(&self) -> bool {
         matches!(
             self.step,
-            Step::Send(Request::Resync | Request::Restore) | Step::AwaitRestart | Step::Resetting
+            Step::Send(Request::Resync(_) | Request::Restore)
+                | Step::AwaitSeek
+                | Step::AwaitRestart
+                | Step::Resetting
         )
     }
 
@@ -196,6 +205,11 @@ impl Switch {
                 if *id == serial && self.step == Step::Resetting =>
             {
                 self.step = Step::Send(Request::SampleRate);
+            }
+            // A restart from changing aid can arrive before our own seek.
+            // A further seek in this batch also invalidates a pending restart.
+            Event::Seek if matches!(self.step, Step::AwaitSeek | Step::Send(Request::Restore)) => {
+                self.step = Step::AwaitRestart;
             }
             Event::PlaybackRestart if self.step == Step::AwaitRestart => {
                 self.step = Step::Send(Request::Restore);
@@ -291,19 +305,30 @@ impl Switch {
             return Progress::Wait;
         };
         self.step = match request {
+            Request::Restore | Request::Resync(_) | Request::Select(_) if current.seeking => {
+                return Progress::Wait;
+            }
             Request::Restore => Step::Resetting,
-            Request::Select(_) if !current.seeking => Step::Send(Request::SampleRate),
-            Request::Select(_) => return Progress::Wait,
-            Request::Resync if !current.state.paused || current.state.ended => {
+            Request::Select(_) => {
+                // Anchor the fallback to the paused picture before changing aid,
+                // after any earlier user seek has finished. Never publish it as a clock.
+                self.paused_at =
+                    (current.state.paused && current.has_frame && !current.state.ended)
+                        .then_some(current.state.position);
+                Step::Send(Request::SampleRate)
+            }
+            Request::Resync(_) if !current.state.paused || current.state.ended => {
                 return Progress::Reject;
             }
-            Request::Resync => Step::AwaitRestart,
+            Request::Resync(_) => Step::AwaitSeek,
             _ if !self.matches(current) => return Progress::Wait,
             Request::SampleRate => Step::ReadingRate,
             Request::Clock => Step::ReadingClock,
             Request::EnablePreroll => {
                 self.retried = true;
-                Step::Send(Request::Resync)
+                Step::Send(Request::Resync(
+                    self.paused_at.unwrap_or(current.state.position),
+                ))
             }
         };
         Progress::Send(request)

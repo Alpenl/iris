@@ -163,8 +163,13 @@ impl Probe {
     }
 
     fn reopen(&mut self, window: &mut Window, cx: &mut App) -> Result<()> {
-        self.root
-            .update(cx, |view, cx| view.open(self.file.clone(), window, cx));
+        self.root.update(cx, |view, cx| {
+            view.accept_inputs(
+                iris_app::LocalBatch::route([iris_app::LocalInput::File(self.file.clone())]),
+                window,
+                cx,
+            )
+        });
         let next = self.root.read(cx);
         if next.player.phase() != Phase::Opening || next.video.has_frame() {
             return Err("new load retained a stale frame");

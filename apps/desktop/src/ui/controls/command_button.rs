@@ -5,7 +5,7 @@ use gpui::{
     prelude::*,
 };
 
-pub(super) fn command_button<T: 'static>(
+pub(crate) fn command_button<T: 'static>(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     focus: &FocusHandle,

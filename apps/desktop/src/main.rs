@@ -6,46 +6,39 @@ mod probe;
 mod startup;
 mod ui;
 
-use iris_app::Player;
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 
 fn run() -> Result<(), &'static str> {
-    let mut args = std::env::args_os().skip(1).peekable();
-    let check = args.next_if(|value| value == "--check-startup").is_some();
+    let startup::Launch {
+        mode,
+        check,
+        paths,
+        literal,
+    } = startup::Launch::parse(std::env::args_os().skip(1))?;
+    let scope = startup::Scope::acquire(mode)?;
+    let batch = startup::Selection::Arguments(paths, literal).prepare();
+    if check {
+        let status = startup::check_inputs(&batch, mode);
+        scope.finish()?;
+        let status = status?;
+        println!(
+            "iris-next-dev: startup ok, {}{status}, closed",
+            mode.check_prefix()
+        );
+        return Ok(());
+    }
     #[cfg(feature = "devtools")]
-    let probe: Option<ui::Probe> = if !check && args.next_if(|v| v == "--probe-video").is_some() {
-        if args.len() != 1 {
+    let probe: Option<ui::Probe> = if mode == startup::Mode::Probe {
+        if batch.items().len() != 1 || batch.playback().is_none() {
             return Err("the video probe requires its synthetic clip");
         }
         Some(probe::start)
     } else {
         None
     };
-    if args.len() > 1 {
-        return Err("usage: iris [--check-startup] [local file]");
-    }
-    let scope = startup::Scope::acquire()?;
-    let path = args
-        .next()
-        .map(PathBuf::from)
-        .map(startup::local_file)
-        .transpose()?;
-    if check {
-        let mut player = Player::default();
-        let status = if let Some(input) = path {
-            let _request = player.open(input).ok_or("player closed")?;
-            "local input prepared"
-        } else {
-            "idle"
-        };
-        player.close();
-        scope.finish()?;
-        println!("iris-next-dev: startup ok, {status}, closed");
-        return Ok(());
-    }
     ui::launch(
         scope,
-        path,
+        batch,
         #[cfg(feature = "devtools")]
         probe,
     )

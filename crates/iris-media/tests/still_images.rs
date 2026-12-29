@@ -1,0 +1,221 @@
+//! Offline pixel samples. The expected BGRA values and directions are fixed
+//! independently of the worker's codecs.
+use iris_core::Session;
+use iris_media::{Error, Frame, Playback, Update};
+use std::{path::Path, sync::mpsc, time::Duration};
+
+fn load(path: &Path) -> Result<Update, Error> {
+    let id = Session::default().begin().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let player = Playback::start(id, path.to_owned(), 37, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let result = player.take().unwrap();
+    if let Ok(update) = &result {
+        assert_eq!(update.id, id);
+        assert_eq!(update.state.volume, 37);
+    }
+    player.shutdown().unwrap();
+    result
+}
+
+fn pixels(update: Update, expected: (u32, u32)) -> Vec<u8> {
+    let Some(Frame::Bgra {
+        width,
+        height,
+        bgra,
+    }) = update.frame
+    else {
+        panic!("no BGRA pixels")
+    };
+    assert_eq!((width, height), expected);
+    assert_eq!(bgra.len(), width as usize * height as usize * 4);
+    bgra
+}
+
+fn png(rgba: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut encoder = png::Encoder::new(&mut buf, 2, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(rgba)
+        .unwrap();
+    buf
+}
+
+#[test]
+fn replaced_png_keeps_each_loads_unpremultiplied_alpha() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("透明 #1.PNG");
+    std::fs::write(&path, png(&[255, 3, 1, 83, 7, 5, 230, 0])).unwrap();
+    let first = load(&path).unwrap();
+    std::fs::write(&path, png(&[0, 2, 250, 255, 40, 20, 10, 127])).unwrap();
+    let second = load(&path).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(pixels(first, (2, 1)), [1, 3, 255, 83, 230, 5, 7, 0]);
+    assert_eq!(pixels(second, (2, 1)), [250, 2, 0, 255, 10, 20, 40, 127]);
+}
+
+#[test]
+fn webp_alpha_survives_a_horizontal_exif_flip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mirror.webp");
+    let mut buf = Vec::new();
+    let mut encoder = image_webp::WebPEncoder::new(&mut buf);
+    encoder.set_exif_metadata(
+        b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x02\0\0\0\0\0\0\0".to_vec(),
+    );
+    encoder
+        .encode(
+            &[10, 20, 30, 42, 80, 90, 100, 255],
+            2,
+            1,
+            image_webp::ColorType::Rgba8,
+        )
+        .unwrap();
+    std::fs::write(&path, buf).unwrap();
+    assert_eq!(
+        pixels(load(&path).unwrap(), (2, 1)),
+        [100, 90, 80, 255, 30, 20, 10, 42]
+    );
+}
+
+#[test]
+fn jpeg_clockwise_exif_moves_red_to_top_and_blue_to_bottom() {
+    // Synthetic 16x8 PPM with red and blue 8x8 squares, compressed by
+    // cjpeg -quality 95 -sample 1x1 -optimize, with a big-endian EXIF 6.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("portrait.jpg");
+    std::fs::write(&path, include_bytes!("clockwise.jpg")).unwrap();
+    let bgra = pixels(load(&path).unwrap(), (8, 16));
+    let top = &bgra[4 * (4 * 8 + 4)..][..4];
+    let bottom = &bgra[4 * (12 * 8 + 4)..][..4];
+    assert!(matches!(top, [0..=5, 0..=5, 250..=255, 255]), "{top:?}");
+    assert!(
+        matches!(bottom, [250..=255, 0..=5, 0..=5, 255]),
+        "{bottom:?}"
+    );
+}
+
+#[test]
+fn truncated_images_fail_without_poisoning_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = png(&[233, 9, 12, 255, 0, 0, 0, 255]);
+    let jpg = include_bytes!("clockwise.jpg");
+    for (name, bytes) in [
+        ("bad.png", &image[..image.len() - 8]),
+        ("bad.jpg", &jpg[..jpg.len() - 2]),
+        ("bad.webp", &b"RIFF\xff\xff\xff\xffWEBPVP8L"[..]),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load(&path).unwrap_err(), Error::Open);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    let good = dir.path().join("good.png");
+    std::fs::write(&good, &image).unwrap();
+    let update = load(&good).unwrap();
+    assert!(update.state.still_image && update.state.paused);
+    assert_eq!(update.state.duration, None);
+    assert_eq!(pixels(update, (2, 1))[..4], [12, 9, 233, 255]);
+}
+
+#[test]
+fn rejects_a_large_snapshot_or_canvas_before_decoding_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversize.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    assert_eq!(load(&path).unwrap_err(), Error::ImageLimit);
+    for (w, h) in [(8193, 1), (4097, 4097)] {
+        let mut header = Vec::new();
+        drop(png::Encoder::new(&mut header, w, h).write_header().unwrap());
+        std::fs::write(&path, header).unwrap();
+        assert_eq!(load(&path).unwrap_err(), Error::ImageLimit);
+    }
+}
+
+#[test]
+fn palette_transparency_and_high_bit_grayscale_have_the_right_stride() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.png");
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+    encoder.set_color(png::ColorType::Indexed);
+    encoder.set_palette([14, 90, 255, 70, 3, 0].as_slice());
+    encoder.set_trns([128, 255].as_slice());
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[0, 1])
+        .unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        pixels(load(&path).unwrap(), (2, 1)),
+        [255, 90, 14, 128, 0, 3, 70, 255]
+    );
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+    encoder.set_color(png::ColorType::GrayscaleAlpha);
+    encoder.set_depth(png::BitDepth::Sixteen);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[0xab, 0, 0xdd, 0, 1, 2, 3, 4])
+        .unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        pixels(load(&path).unwrap(), (2, 1)),
+        [0xab, 0xab, 0xab, 0xdd, 1, 1, 1, 3]
+    );
+}
+
+#[test]
+fn long_extensionless_png_retains_single_pixel_detail_after_orientation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long");
+    let mut buf = Vec::new();
+    let mut info = png::Info::with_size(1, 8192);
+    info.exif_metadata =
+        Some((&b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"[..]).into());
+    let source = [0u8, 255].repeat(4096);
+    png::Encoder::with_info(&mut buf, info)
+        .unwrap()
+        .write_header()
+        .unwrap()
+        .write_image_data(&source)
+        .unwrap();
+    std::fs::write(&path, buf).unwrap();
+    let bgra = pixels(load(&path).unwrap(), (8192, 1));
+    for (&v, pixel) in source.iter().rev().zip(bgra.as_chunks::<4>().0) {
+        assert_eq!(pixel, &[v, v, v, 255]);
+    }
+}
+
+#[test]
+fn lossy_webp_preserves_alpha_and_channel_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.webp");
+    let mut buf = Vec::new();
+    let mut encoder = image_webp::WebPEncoder::new(&mut buf);
+    let mut params = image_webp::EncoderParams::default();
+    params.use_lossy = true;
+    encoder.set_params(params);
+    encoder
+        .encode(
+            &[250, 3, 7, 88].repeat(16 * 16),
+            16,
+            16,
+            image_webp::ColorType::Rgba8,
+        )
+        .unwrap();
+    std::fs::write(&path, buf).unwrap();
+    let result = pixels(load(&path).unwrap(), (16, 16));
+    assert!(matches!(&result[..4], [0..=24, 0..=24, 230..=255, 88]));
+}

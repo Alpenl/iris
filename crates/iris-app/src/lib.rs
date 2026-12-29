@@ -1,6 +1,12 @@
 //! One player per window. Only the application can commit a result to its session.
 #![forbid(unsafe_code)]
 
+mod open;
+mod queue;
+
+pub use open::{LocalBatch, LocalInput, LocalItem, OpenIntent, file_intent};
+pub use queue::{PlaybackMode, QueueAction, QueueStep};
+
 use iris_core::Session;
 pub use iris_core::{Action, Command, LoadId, Phase, State};
 use std::path::{Path, PathBuf};
@@ -29,6 +35,8 @@ impl OpenRequest {
 #[derive(Default)]
 pub struct Player {
     session: Session,
+    queue: queue::Queue,
+    eof_handled: bool,
     requested_volume: Option<u8>,
     requested_speed: Option<u16>,
 }
@@ -39,9 +47,16 @@ impl Player {
     }
 
     pub fn open(&mut self, path: PathBuf) -> Option<OpenRequest> {
+        let request = self.begin(path)?;
+        self.queue = queue::Queue::default();
+        Some(request)
+    }
+
+    fn begin(&mut self, path: PathBuf) -> Option<OpenRequest> {
         let volume = self.requested_volume.unwrap_or(self.session.state().volume);
         let id = self.session.begin()?;
         self.requested_speed = None;
+        self.eof_handled = false;
         Some(OpenRequest { id, path, volume })
     }
 
@@ -53,6 +68,10 @@ impl Player {
         let previous = self.state();
         if !self.session.observe(id, state) {
             return false;
+        }
+        self.queue.confirm();
+        if !state.ended {
+            self.eof_handled = false;
         }
         // An unrelated tick can repeat the old value while two opposite steps
         // are still queued. Only a change to the target can settle the intent.
@@ -126,6 +145,7 @@ impl Player {
 
     /// Revoke deliveries first. The desktop then detaches and releases the backend.
     pub fn close(&mut self) -> bool {
+        self.queue = queue::Queue::default();
         self.session.close()
     }
 }

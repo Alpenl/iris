@@ -44,6 +44,8 @@ pub struct AudioTrack {
 /// Only the media clock can confirm progress, pause and end-of-file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
+    /// Confirmed static pixels without a playback clock.
+    pub still_image: bool,
     pub position: Duration,
     pub duration: Option<Duration>,
     pub paused: bool,
@@ -51,6 +53,8 @@ pub struct State {
     pub volume: u8,
     pub audio: Option<AudioTrack>,
     pub speed_percent: u16,
+    /// A timed video frame has been decoded in this load.
+    pub can_step_frames: bool,
 }
 
 impl State {
@@ -81,6 +85,7 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            still_image: false,
             position: Duration::ZERO,
             duration: None,
             paused: false,
@@ -88,6 +93,7 @@ impl Default for State {
             volume: 100,
             audio: None,
             speed_percent: 100,
+            can_step_frames: false,
         }
     }
 }
@@ -97,6 +103,10 @@ pub enum Action {
     Toggle,
     Replay,
     Seek(Duration),
+    /// Signed seconds. Resolve relative to the backend's latest media clock.
+    SeekBy(i32),
+    FrameForward,
+    FrameBack,
     Volume(u8),
     CycleAudio,
     SpeedPercent(u16),
@@ -176,12 +186,25 @@ impl Session {
 
     pub fn command(&self, action: Action) -> Option<Command> {
         let id = self.active?;
-        if self.phase == Phase::Opening {
+        if self.phase == Phase::Opening || self.state.still_image {
             return None;
         }
         let action = match action {
             Action::Toggle if self.state.ended => Action::Replay,
             Action::Seek(position) => Action::Seek(position.min(self.state.duration?)),
+            Action::SeekBy(0) => return None,
+            Action::SeekBy(seconds) => {
+                // Keep the delta relative until execution. A second key press
+                // may still share the first one's observed playback position.
+                let length = self.state.duration?;
+                if Duration::from_secs(u64::from(seconds.unsigned_abs())) >= length {
+                    Action::Seek(if seconds < 0 { Duration::ZERO } else { length })
+                } else {
+                    Action::SeekBy(seconds)
+                }
+            }
+            Action::FrameForward if self.state.ended => return None,
+            Action::FrameForward | Action::FrameBack if !self.state.can_step_frames => return None,
             Action::Volume(volume) => Action::Volume(volume.min(100)),
             Action::CycleAudio if self.state.audio.is_none_or(|t| t.count < 2) => return None,
             Action::SpeedPercent(percent) => Action::SpeedPercent(percent.clamp(25, 400)),
@@ -208,6 +231,39 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stills_never_accept_transport_and_a_fresh_video_recovers_it() {
+        let mut session = Session::default();
+        let image = session.begin().unwrap();
+        assert!(session.observe(
+            image,
+            State {
+                still_image: true,
+                paused: true,
+                ..State::default()
+            }
+        ));
+        for action in [
+            Action::Toggle,
+            Action::Replay,
+            Action::Volume(5),
+            Action::SpeedPercent(125),
+        ] {
+            assert!(session.command(action).is_none());
+        }
+        let video = session.begin().unwrap();
+        assert!(!session.state().still_image);
+        assert!(!session.observe(
+            image,
+            State {
+                still_image: true,
+                ..State::default()
+            }
+        ));
+        assert!(session.observe(video, State::default()));
+        assert_eq!(session.command(Action::Toggle).unwrap().id(), video);
+    }
 
     #[test]
     fn track_numbers_are_local_to_a_load_and_rate_requests_are_bounded() {

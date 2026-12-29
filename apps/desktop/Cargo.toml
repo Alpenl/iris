@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-devtools = ["dep:raw-window-handle", "dep:block2"]
+devtools = ["dep:block2"]
 
 [dependencies]
 iris-app = { path = "../../crates/iris-app" }
@@ -21,15 +21,18 @@ accesskit = "=0.24.1"
 futures.workspace = true
 image.workspace = true
 unicode-segmentation = "1.14"
+url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos = { workspace = true, features = ["font-kit", "runtime_shaders"] }
-raw-window-handle = { version = "0.6", optional = true }
+raw-window-handle = "0.6"
 objc = "0.2"
 block2 = { version = "0.6.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_platform_windows = { workspace = true, features = ["d3d11"] }
+raw-window-handle = "0.6"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform_linux = { workspace = true, features = ["wayland", "x11"] }

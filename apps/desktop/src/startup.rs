@@ -1,15 +1,21 @@
-use std::{env, fs::File, path::PathBuf};
+mod launch;
+mod local;
+pub(crate) use launch::{Launch, Mode};
+pub use local::{Selection, check_inputs, recheck_media};
+
+use std::{env, fs::File};
 use tempfile::TempDir;
 
 /// No installed profile, credential service, update channel or external IPC in the M0 build.
 /// Each invocation reserves its own directory, even if an older instance is running.
 pub struct Scope {
+    pub(crate) mode: Mode,
     owner: File,
     directory: TempDir,
 }
 
 impl Scope {
-    pub fn acquire() -> Result<Self, &'static str> {
+    pub(crate) fn acquire(mode: Mode) -> Result<Self, &'static str> {
         for key in ["IRIS_SETTINGS", "IRIS_DATA_DIR"] {
             if env::var_os(key).is_some() {
                 return Err("conflicting legacy environment");
@@ -22,7 +28,11 @@ impl Scope {
         let owner = File::create_new(directory.path().join("session.lock"))
             .map_err(|_| "cannot reserve session")?;
         owner.try_lock().map_err(|_| "session already in use")?;
-        let scope = Self { owner, directory };
+        let scope = Self {
+            mode,
+            owner,
+            directory,
+        };
         #[cfg(feature = "devtools")]
         scope.verify_lock()?;
         Ok(scope)
@@ -56,19 +66,10 @@ pub fn file_title(path: &std::path::Path) -> String {
         .replace(iris_base::text::is_control_or_bidi, "�")
 }
 
-pub fn local_file(path: PathBuf) -> Result<PathBuf, &'static str> {
-    const INVALID: &str = "expected a readable local file";
-    if !path.is_file() {
-        return Err(INVALID);
-    }
-    let path = path.canonicalize().map_err(|_| INVALID)?;
-    File::open(&path).map_err(|_| INVALID)?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn title_keeps_the_file_name_without_path_or_format_overrides() {
@@ -79,8 +80,8 @@ mod tests {
 
     #[test]
     fn simultaneous_scopes_do_not_share_lock_or_lifetime() {
-        let first = Scope::acquire().unwrap();
-        let second = Scope::acquire().unwrap();
+        let first = Scope::acquire(Mode::Normal).unwrap();
+        let second = Scope::acquire(Mode::Normal).unwrap();
         let path = first.directory.path().to_path_buf();
         assert_ne!(path, second.directory.path());
         first.verify_lock().unwrap();
@@ -90,5 +91,36 @@ mod tests {
         assert!(!path.exists());
         assert!(second.directory.path().exists());
         second.finish().unwrap();
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn closing_one_private_scope_preserves_all_other_temporary_scopes() {
+        let normal = Scope::acquire(Mode::Normal).unwrap();
+        let safe = Scope::acquire(Mode::Safe).unwrap();
+        let first = Scope::acquire(Mode::Private).unwrap();
+        let second = Scope::acquire(Mode::Private).unwrap();
+
+        // Synthetic markers test directory isolation only. The current
+        // desktop does not have a persistent profile or a history store.
+        let marker = |scope: &Scope| scope.directory.path().join("marker");
+        for (scope, value) in [
+            (&normal, "normal"),
+            (&safe, "safe"),
+            (&first, "first"),
+            (&second, "second"),
+        ] {
+            scope.verify_lock().unwrap();
+            assert!(!marker(scope).exists());
+            std::fs::write(marker(scope), value).unwrap();
+        }
+        let path = first.directory.path().to_owned();
+        first.finish().unwrap();
+        assert!(!path.exists());
+        for (scope, value) in [(second, "second"), (safe, "safe"), (normal, "normal")] {
+            scope.verify_lock().unwrap();
+            assert_eq!(std::fs::read_to_string(marker(&scope)).unwrap(), value);
+            scope.finish().unwrap();
+        }
     }
 }

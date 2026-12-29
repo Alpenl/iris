@@ -163,3 +163,90 @@ fn track_switch_fences_immediate_seeks_and_eof_keeps_the_clock() {
     );
     dir.close().unwrap();
 }
+
+#[test]
+fn consecutive_relative_seeks_and_steps_use_real_frame_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("frames.mkv");
+    std::fs::write(&file, CLIP).unwrap();
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let player = Playback::start(id, file, 0, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    let loaded = wait(&player, &rx, |u| u.state.duration.is_some());
+    assert!(session.observe(id, loaded));
+    assert!(loaded.can_step_frames);
+    let send = |action| player.send(session.command(action).unwrap()).unwrap();
+    let at = |action, millis, luma| {
+        send(action);
+        wait(&player, &rx, |u| {
+            u.state.paused && frame_at(u, millis, luma)
+        });
+    };
+    let seek = |ms| Action::Seek(Duration::from_millis(ms));
+    send(Action::Toggle);
+    wait(&player, &rx, |u| u.state.paused);
+    at(seek(3100), 3100, 133);
+
+    // Two key presses before a new observation must advance twice.
+    send(Action::SeekBy(1));
+    at(Action::SeekBy(1), 5100, 232);
+
+    // 50 ms becomes 100 ms, then a missing interval between 1.9 and 3 s.
+    at(seek(950), 950, 30);
+    at(Action::FrameForward, 1000, 75);
+    at(Action::FrameForward, 1100, 75);
+    at(Action::FrameBack, 1000, 75);
+    at(Action::FrameBack, 950, 30);
+    at(seek(1900), 1900, 75);
+    send(Action::SpeedPercent(0));
+    wait(&player, &rx, |u| u.state.speed_percent == 25);
+    at(Action::FrameForward, 3000, 133);
+    send(Action::SpeedPercent(u16::MAX));
+    wait(&player, &rx, |u| u.state.speed_percent == 400);
+    at(Action::FrameBack, 1900, 75);
+    send(Action::SpeedPercent(100));
+    wait(&player, &rx, |u| u.state.speed_percent == 100);
+
+    // The last transition changes from 100 ms back to 50 ms.
+    at(seek(4900), 4900, 185);
+    at(Action::FrameForward, 5000, 232);
+    at(Action::FrameForward, 5050, 232);
+    at(seek(3000), 3000, 133);
+    at(Action::FrameBack, 1900, 75);
+
+    // Backsteps must not merge. A seek must not cancel the automatic
+    // pause of an immediately preceding forward step.
+    send(Action::FrameBack);
+    at(Action::FrameBack, 1700, 75);
+    send(Action::FrameForward);
+    at(Action::FrameForward, 1900, 75);
+    send(seek(3050));
+    at(Action::FrameBack, 3000, 133);
+    send(Action::FrameForward);
+    at(seek(1250), 1300, 75);
+
+    at(Action::SeekBy(-30), 0, 30);
+    send(Action::FrameBack);
+    at(Action::FrameForward, 50, 30);
+    at(Action::SeekBy(30), 5950, 232);
+    at(seek(5400), 5400, 232);
+    send(Action::Toggle);
+    wait(&player, &rx, |u| u.state.ended);
+
+    // Natural EOF is after the last decoded picture on this sample.
+    at(Action::FrameBack, 5950, 232);
+    at(Action::FrameBack, 5900, 232);
+    at(seek(3200), 3200, 133);
+    send(Action::Toggle);
+    wait(&player, &rx, |u| {
+        !u.state.paused && u.state.position >= Duration::from_millis(3300)
+    });
+    send(Action::FrameForward);
+    wait(&player, &rx, |u| u.state.paused && u.frame.is_some());
+    player.shutdown().unwrap();
+    dir.close().unwrap();
+}

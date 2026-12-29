@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+image-webp = "0.2"
+png = "0.18"
+zune-jpeg = "0.5"
 iris-core = { path = "../iris-core" }
 iris-base = { path = "../iris-base" }
 iris-mpv = { path = "../iris-mpv" }

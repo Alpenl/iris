@@ -10,6 +10,7 @@ use std::{
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_test;
+mod still;
 mod transport;
 use transport::Receipts;
 
@@ -57,6 +58,7 @@ fn open(volume: u8) -> iris_mpv::Result<Mpv> {
     for (i, (name, format)) in [
         ("pause", Format::Flag),
         ("time-pos", Format::Double),
+        ("current-tracks/video/image", Format::Flag),
         ("duration", Format::Double),
         ("volume", Format::Double),
         ("eof-reached", Format::Flag),
@@ -86,6 +88,7 @@ struct Observed {
     loaded: bool,
     has_frame: bool,
     no_video: bool,
+    image: bool,
     aid: Option<u32>,
     tracks: Vec<u32>,
     audio_output: bool,
@@ -96,6 +99,10 @@ struct Observed {
 }
 
 impl Observed {
+    fn can_step_frames(&self) -> bool {
+        self.has_frame && !self.no_video && !self.image
+    }
+
     fn ready(&self) -> bool {
         self.loaded
             && (self.has_frame
@@ -162,6 +169,9 @@ impl Observed {
             ("dwidth", Value::Int(v)) => self.width = v,
             ("dheight", Value::Int(v)) => self.height = v,
             ("vid", Value::Str(v)) => self.no_video = v == "no",
+            ("current-tracks/video/image", value) => {
+                self.image = matches!(value, Value::Flag(true))
+            }
             ("current-ao", value) => {
                 self.audio_output = matches!(value, Value::Str(v) if !v.is_empty())
             }
@@ -233,6 +243,13 @@ pub(super) fn run(
     if shared.stop.is_cancelled() {
         return Ok(());
     }
+    if let Some(image) = still::load(file, &shared.stop)? {
+        drop(commands);
+        return image.present(id, file, volume, shared, notify);
+    }
+    if shared.stop.is_cancelled() {
+        return Ok(());
+    }
     let path = file.to_str().ok_or(Error::Open)?;
     let client = Arc::new(open(volume).map_err(|_| Error::Decoder)?);
     pump(id, path, volume, shared, commands, |_| notify(), client)
@@ -286,6 +303,7 @@ fn pump(
             Instant::now(),
         )?;
         current.has_frame |= frame.is_some();
+        current.state.can_step_frames = current.can_step_frames();
         current.check_wait(visible, &mut waiting, Instant::now())?;
         was_visible = visible;
         if current.ready()
@@ -515,6 +533,7 @@ mod tests {
             if let Some(result) = player.take() {
                 let update = result.expect("audio decoded");
                 assert!(update.frame.is_none());
+                assert!(!update.state.can_step_frames);
                 if update.state.position > Duration::from_millis(50) {
                     assert_eq!(update.state.duration, Some(Duration::from_secs(2)));
                     break;
@@ -544,8 +563,12 @@ mod tests {
             ..Observed::default()
         };
         assert!(!input.ready());
+        assert!(!input.can_step_frames());
         input.has_frame = true;
         assert!(input.ready());
+        assert!(input.can_step_frames());
+        input.property("current-tracks/video/image", Value::Flag(true));
+        assert!(!input.can_step_frames(), "cover art is not timed video");
     }
 
     #[test]

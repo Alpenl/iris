@@ -1,4 +1,4 @@
-//! The worker owns the libmpv client and the renderer. The desktop exchanges
+//! The worker owns the still decoder or libmpv renderer. The desktop exchanges
 //! small commands and the latest image, never decoder handles or a frame queue.
 #![forbid(unsafe_code)]
 
@@ -52,6 +52,7 @@ pub struct Update {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Open,
+    ImageLimit,
     Decoder,
     Audio,
     Render,

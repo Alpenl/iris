@@ -1,0 +1,387 @@
+//! The media worker has already oriented and decoded these pixels. Only
+//! the logical rectangle changes while panning, zooming or changing DPI.
+use super::{ACCENT, Desktop, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
+use crate::platform::TITLE_HEIGHT;
+use geometry::{Change, Geometry, View};
+use gpui::{
+    AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, Role,
+    ScrollEvent, TouchPhase, Window, div, point, prelude::*, px, rgb, rgba,
+};
+use iris_app::LoadId;
+use iris_media::Frame;
+
+mod geometry;
+
+const TOOLBAR_HEIGHT: f32 = 36.;
+
+struct Mounted {
+    id: LoadId,
+    source: [u32; 2],
+    identity: FocusHandle,
+    buttons: [FocusHandle; 6],
+}
+
+#[derive(Default)]
+pub(super) struct Photo {
+    frame: Option<Mounted>,
+    view: View,
+    drag: Option<[f64; 2]>,
+}
+
+impl Photo {
+    pub(super) fn prepare(&mut self, same_album: bool) {
+        self.frame = None;
+        self.drag = None;
+        self.view.prepare(same_album);
+    }
+
+    pub(super) fn mount(&mut self, id: LoadId, frame: Option<&Frame>, cx: &Context<Desktop>) {
+        let Some(Frame::Bgra { width, height, .. }) = frame else {
+            return;
+        };
+        let source = [*width, *height];
+        if let Some(current) = &mut self.frame
+            && current.id == id
+        {
+            current.source = source;
+            return;
+        }
+        self.frame = Some(Mounted {
+            id,
+            source,
+            // Reuse the handles across redraws but never across loads, even
+            // if the two images have the same dimensions and title.
+            identity: cx.focus_handle(),
+            buttons: std::array::from_fn(|i| {
+                cx.focus_handle().tab_index(i as isize + 1).tab_stop(true)
+            }),
+        });
+    }
+
+    pub(super) fn button_focused(&self, window: &Window) -> bool {
+        self.frame
+            .as_ref()
+            .is_some_and(|frame| frame.buttons.iter().any(|handle| handle.is_focused(window)))
+    }
+
+    pub(super) fn release(&mut self, cx: &mut Context<Desktop>) {
+        let before = self.view;
+        self.view.release();
+        if self.drag.take().is_some() || self.view != before {
+            cx.notify();
+        }
+    }
+}
+
+fn coordinates(point: Point<Pixels>) -> [f64; 2] {
+    [point.x, point.y].map(|v| f64::from(f32::from(v)))
+}
+
+impl Desktop {
+    // The input bar can come and go without replacing the displayed photo.
+    // Read its current height for both layout and input, including on resize.
+    fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
+        let full = window.viewport_size();
+        Geometry::new(
+            coordinates(point(full.width, full.height)),
+            self.photo.frame.as_ref()?.source,
+            f64::from(window.scale_factor()),
+            [TITLE_HEIGHT, self.inputs.bar_height(), TOOLBAR_HEIGHT].map(f64::from),
+        )
+    }
+
+    fn photo_anchor(&self, window: &Window, position: Point<Pixels>) -> Option<[f64; 2]> {
+        self.photo_geometry(window)?.anchor(coordinates(position))
+    }
+
+    fn photo_current(&self, id: LoadId) -> bool {
+        self.jump.is_none()
+            && self.player.is_current(id)
+            && self.player.state().still_image
+            && self
+                .photo
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.id == id)
+    }
+
+    fn change_photo(
+        &mut self,
+        id: LoadId,
+        change: Change,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.photo_current(id) {
+            return;
+        }
+        let Some(g) = self.photo_geometry(window) else {
+            return;
+        };
+        let before = self.photo.view;
+        self.photo.view.change(change, g);
+        if before != self.photo.view {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn photo_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(frame) = &self.photo.frame else {
+            return false;
+        };
+        let stroke = &event.keystroke;
+        let mods = stroke.modifiers;
+        if mods.platform
+            || mods.control
+            || !self.photo_current(frame.id)
+            || (self.photo.button_focused(window)
+                && matches!(stroke.key.as_str(), "space" | "enter"))
+        {
+            return false;
+        }
+        let Some(change) = Change::shortcut(
+            &stroke.key,
+            mods.alt,
+            mods.shift,
+            event.is_held,
+            self.photo_anchor(window, window.mouse_position()),
+        ) else {
+            return false;
+        };
+        self.change_photo(frame.id, change, window, cx);
+        true
+    }
+
+    pub(super) fn photo_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "z" {
+            self.photo.release(cx);
+        }
+    }
+
+    pub(super) fn photo_stage(&self, stage: Div, window: &Window, cx: &Context<Self>) -> Div {
+        let Some(frame) = &self.photo.frame else {
+            return stage;
+        };
+        let Some(g) = self.photo_geometry(window) else {
+            return stage;
+        };
+        let id = frame.id;
+        let layout = self.photo.view.layout(g);
+        let [x, y] = layout.origin.map(|n| px(n as f32));
+        let [width, height] = layout.size.map(|n| px(n as f32));
+        let [stage_width, stage_height] = g.size.map(|n| px(n as f32));
+        let movable = width > stage_width || height > stage_height;
+        let pixels = self
+            .video
+            .compose(div().absolute().left(x).top(y).w(width).h(height));
+        let end_drag =
+            move |view: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if view.photo_current(id) && view.photo.drag.take().is_some() {
+                    cx.notify();
+                }
+            };
+        let mut area = div()
+            .id(&frame.identity)
+            .accessibility_id("photo-image")
+            .role(Role::Image)
+            .aria_label(format!(
+                "图片，{} × {} 像素",
+                frame.source[0], frame.source[1]
+            ))
+            .aria_description("按住 Z 临时切换原图与全图。放大后用上下键平移，按住 Shift 横移。")
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .when(movable, |v| {
+                v.cursor(if self.photo.drag.is_some() {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if !view.photo_current(id) {
+                        return;
+                    }
+                    let Some(at) = view.photo_anchor(window, event.position) else {
+                        return;
+                    };
+                    window.focus(&view.focus, cx);
+                    if event.click_count == 2 {
+                        view.photo.drag = None;
+                        view.change_photo(id, Change::Actual(Some(at)), window, cx);
+                    } else if movable {
+                        view.photo.drag = Some(at);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+                    if !view.photo_current(id) || view.photo.drag.is_none() {
+                        return;
+                    }
+                    if !event.dragging() {
+                        view.photo.drag = None;
+                        cx.notify();
+                    } else if let Some(at) = view.photo_anchor(window, event.position)
+                        && let Some(previous) = view.photo.drag.replace(at)
+                    {
+                        view.change_photo(
+                            id,
+                            Change::Pan([at[0] - previous[0], at[1] - previous[1]]),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, cx.listener(end_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(end_drag))
+            .on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
+                let modified = event.control || event.platform;
+                if event.touch_phase == TouchPhase::Cancelled || event.shift && !modified {
+                    return;
+                }
+                if let Some(at) = view.photo_anchor(window, event.position) {
+                    let delta = coordinates(event.delta.pixel_delta(px(20.)));
+                    let change =
+                        view.photo
+                            .view
+                            .wheel(delta[1], event.delta.precise(), modified, at);
+                    view.change_photo(id, change, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_pinch(cx.listener(move |view, event: &PinchEvent, window, cx| {
+                if event.phase != TouchPhase::Cancelled
+                    && let Some(at) = view.photo_anchor(window, event.position)
+                {
+                    let stops = (1. + f64::from(event.delta)).log2();
+                    view.change_photo(id, Change::Zoom(stops, Some(at)), window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(pixels);
+        for (action, available, pan) in [
+            (AccessibleAction::ScrollUp, y < px(0.), [0., 64.]),
+            (
+                AccessibleAction::ScrollDown,
+                y + height > stage_height,
+                [0., -64.],
+            ),
+            (AccessibleAction::ScrollLeft, x < px(0.), [64., 0.]),
+            (
+                AccessibleAction::ScrollRight,
+                x + width > stage_width,
+                [-64., 0.],
+            ),
+        ] {
+            if available {
+                let weak = cx.weak_entity();
+                area = area.on_a11y_action(action, move |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.change_photo(id, Change::Pan(pan), window, cx)
+                    });
+                });
+            }
+        }
+        stage.child(area)
+    }
+
+    pub(super) fn photo_toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
+        use Change::*;
+        let mut toolbar = div()
+            .h(px(TOOLBAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .gap(px(4.))
+            .border_t_1()
+            .border_color(rgb(LINE));
+        let Some(frame) = &self.photo.frame else {
+            return toolbar;
+        };
+        let Some(g) = self.photo_geometry(window) else {
+            return toolbar;
+        };
+        let id = frame.id;
+        let view = self.photo.view;
+        let buttons = [
+            ("photo-out", "−", "缩小", "-", Zoom(-0.25, None)),
+            ("photo-in", "+", "放大", "=", Zoom(0.25, None)),
+            ("photo-fit", "适窗", "适应窗口", "0", Fit),
+            ("photo-actual", "1:1", "切换实际大小", "Alt+I", Actual(None)),
+            ("photo-width", "适宽", "适应宽度，从顶部阅读", "", Width),
+            ("photo-keep", "保持视图", "翻页保持缩放和位置", "K", Keep),
+        ];
+        for ((name, caption, label, key, change), focus) in buttons.into_iter().zip(&frame.buttons)
+        {
+            let selected = match change {
+                Fit => Some(view.fits()),
+                Actual(_) => Some(view.actual(g)),
+                Width => Some(view.fits_width()),
+                Keep => Some(view.keeping()),
+                _ => None,
+            };
+            let enabled = !matches!(change, Zoom(step, _) if !view.can_zoom(g, step > 0.));
+            let button = command_button(name, label, focus, cx, move |view, window, cx| {
+                view.change_photo(id, change, window, cx);
+            })
+            .when(!key.is_empty(), |v| v.aria_keyshortcuts(key))
+            .when_some(selected, |v, selected| {
+                v.aria_toggled(selected.into())
+                    .when(selected, |v| v.text_color(rgb(ACCENT)).bg(rgb(HOVER)))
+            })
+            .h(px(28.))
+            .min_w(px(28.))
+            .px(px(4.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(rgba(0))
+            .when(enabled, |v| v.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+            .when(!enabled, |v| {
+                v.text_color(rgb(SECONDARY))
+                    .aria_description("已达到缩放边界")
+                    .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+            })
+            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .child(caption);
+            toolbar = toolbar.child(button);
+            if matches!(change, Zoom(step, _) if step < 0.) {
+                let zoom = view.layout(g).zoom_label();
+                toolbar = toolbar.child(
+                    div()
+                        .id("photo-scale")
+                        .accessibility_id("photo-scale")
+                        .role(Role::Status)
+                        .aria_label(format!("缩放比例 {zoom}"))
+                        .text_color(rgb(TEXT))
+                        .min_w(px(48.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .child(zoom),
+                );
+            }
+        }
+        toolbar.child(div().flex_1())
+    }
+}

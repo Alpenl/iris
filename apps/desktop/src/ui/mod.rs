@@ -3,12 +3,20 @@
 use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, FocusHandle, PathPromptOptions, QuitMode, Task, Window};
-use iris_app::{Action, LoadId, OpenRequest, Player};
+use iris_app::{Action, LoadId, LocalBatch, OpenRequest, Player};
 use iris_media::{Error, Playback};
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+#[cfg(feature = "devtools")]
+use std::path::PathBuf;
 
 mod controls;
+use controls::inputs;
 mod jump;
+mod photo;
 
 const TEXT: u32 = 0xe5e6e8;
 const SECONDARY: u32 = 0x9c9ea4;
@@ -21,26 +29,39 @@ pub(crate) type Probe = fn(&gpui::Entity<Desktop>, &mut Window, &mut App, PathBu
 
 pub fn launch(
     scope: startup::Scope,
-    path: Option<PathBuf>,
+    batch: LocalBatch,
     #[cfg(feature = "devtools")] probe: Option<Probe>,
 ) -> Result<(), &'static str> {
     let outcome = Rc::new(Cell::new(Err("could not create a window")));
     let launched = Rc::clone(&outcome);
-    platform::application()?
+    let application = platform::application()?;
+    // A cold launch can receive file associations before GPUI builds the window.
+    // Coalesce the wakeup, never the resources in the batch.
+    let waiting = Rc::new(RefCell::new(Vec::new()));
+    let pending = waiting.clone();
+    let (notify, incoming) = async_channel::bounded(1);
+    let mode = scope.mode;
+    application.on_open_urls(move |urls| {
+        if mode.accepts_associations() && !urls.is_empty() {
+            pending.borrow_mut().extend(urls);
+            let _ = notify.try_send(());
+        }
+    });
+    application
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             let opened = Rc::clone(&launched);
             let result = cx.open_window(platform::options(cx), move |window, cx| {
-                let root = cx.new(|cx| Desktop::new(window, cx));
-                if let Some(file) = path {
+                let root = cx.new(|cx| Desktop::new(mode, window, cx));
+                if !batch.items().is_empty() {
                     #[cfg(feature = "devtools")]
-                    let trial = probe.map(|start| (start, file.clone()));
+                    let trial = probe.zip(batch.playback().map(PathBuf::from));
                     root.update(cx, |view, cx| {
                         #[cfg(feature = "devtools")]
                         if trial.is_some() && platform::simulate("software") {
                             view.video.disable_surface(window);
                         }
-                        view.open(file, window, cx)
+                        view.accept_inputs(batch, window, cx)
                     });
                     #[cfg(feature = "devtools")]
                     if let Some((start, input)) = trial {
@@ -79,11 +100,25 @@ pub fn launch(
                 root
             });
             cx.spawn(async move |cx| {
-                if result.await.is_err() {
+                let Ok(window) = result.await else {
                     cx.update(|cx| cx.quit());
-                } else {
-                    opened.set(Ok(()));
-                    cx.update(|cx| cx.activate(true));
+                    return;
+                };
+                opened.set(Ok(()));
+                #[cfg(windows)]
+                let _ = window.update(cx, |_, window, _| platform::request_foreground(window));
+                #[cfg(not(windows))]
+                cx.update(|cx| cx.activate(true));
+                while incoming.recv().await.is_ok() {
+                    let urls = waiting.take();
+                    if window
+                        .update(cx, |view, window, cx| {
+                            view.prepare_inputs(startup::Selection::Urls(urls), window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             })
             .detach();
@@ -92,6 +127,7 @@ pub fn launch(
 }
 
 pub(crate) struct Desktop {
+    mode: startup::Mode,
     pub(crate) player: Player,
     media: Option<Playback>,
     #[cfg(feature = "devtools")]
@@ -100,9 +136,11 @@ pub(crate) struct Desktop {
     pub(crate) command_failed: bool,
     pub(crate) retiring: Option<Shared<Task<Result<(), Error>>>>,
     pub(crate) video: platform::Video,
+    photo: photo::Photo,
     title: String,
     message: Option<&'static str>,
     choosing: bool,
+    inputs: inputs::Inputs,
     pub(crate) focus: FocusHandle,
     pub(crate) open_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
@@ -114,7 +152,7 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mode: startup::Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let handle = cx.weak_entity();
@@ -130,9 +168,16 @@ impl Desktop {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.photo.release(cx);
+            }
+        })
+        .detach();
         let video = platform::Video::attach(window, cx);
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
         Self {
+            mode,
             player: Player::default(),
             media: None,
             #[cfg(feature = "devtools")]
@@ -141,9 +186,11 @@ impl Desktop {
             command_failed: false,
             retiring: None,
             video,
+            photo: photo::Photo::default(),
             title: String::new(),
             message: None,
             choosing: false,
+            inputs: inputs::Inputs::new(cx),
             focus,
             open_focus: tab(0),
             toggle_focus: tab(1),
@@ -151,7 +198,7 @@ impl Desktop {
             jump_focus: tab(2),
             time_focus: tab(3),
             volume_focus: tab(4),
-            screen_focus: tab(5),
+            screen_focus: tab(7),
         }
     }
 
@@ -177,6 +224,7 @@ impl Desktop {
         if !self.player.close() {
             return;
         }
+        self.inputs.request();
         self.retire(cx);
         let pending = self.retiring.clone();
         let slow = cx
@@ -202,40 +250,32 @@ impl Desktop {
         .detach();
     }
 
-    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.choosing || self.player.phase() == iris_app::Phase::Closed {
             return;
         }
         self.choosing = true;
+        let request = self.inputs.request();
         let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
+            files: !directories,
+            directories,
+            multiple: true,
             prompt: Some("打开".into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let file = match picked.await {
-                Ok(Ok(Some(files))) => files.into_iter().next().ok_or("未选择文件"),
-                Ok(Ok(None)) => {
-                    let _ = view.update(cx, |view, _| view.choosing = false);
-                    return;
-                }
-                _ => Err("无法打开文件选择器"),
-            };
-            let input = cx
-                .background_executor()
-                .spawn(async move {
-                    file.and_then(|file| {
-                        startup::local_file(file).map_err(|_| "无法读取这个本地文件")
-                    })
-                })
-                .await;
+            let result = picked.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.choosing = false;
-                match input {
-                    Ok(path) => view.open(path, window, cx),
-                    Err(message) => {
-                        view.message = Some(message);
+                if !view.inputs.current(request) || view.player.phase() == iris_app::Phase::Closed {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                        view.prepare_inputs(startup::Selection::Paths(paths), window, cx);
+                    }
+                    Ok(Ok(_)) => cx.notify(),
+                    _ => {
+                        view.message = Some("无法打开文件选择器");
                         cx.notify();
                     }
                 }
@@ -244,17 +284,28 @@ impl Desktop {
         .detach();
     }
 
-    pub(crate) fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(request) = self.player.open(path) else {
-            return;
-        };
-        let id = request.id();
+    fn prepare_request(
+        &mut self,
+        request: &OpenRequest,
+        same_album: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.photo.prepare(same_album);
         self.retire(cx);
         self.jump = None;
         self.video.clear(window);
         self.message = None;
         self.title = startup::file_title(request.path());
         window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn start_request(&mut self, request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let id = request.id();
+        if !self.player.is_current(id) {
+            return;
+        }
         if let Some(previous) = self.retiring.clone() {
             cx.notify();
             cx.spawn_in(window, async move |view, cx| {
@@ -342,6 +393,11 @@ impl Desktop {
         let update = match delivery {
             Ok(update) => update,
             Err(Error::Surface) => return self.surface_lost(window, cx),
+            Err(Error::ImageLimit) => {
+                self.failed(id, window, cx);
+                self.message = Some("图片超出预览限制，请选择较小的图片");
+                return;
+            }
             Err(Error::Audio) => {
                 self.failed(id, window, cx);
                 self.message = Some("无法输出音频，请检查音频设备后重新打开");
@@ -360,12 +416,18 @@ impl Desktop {
             }
             self.message = Some("未能执行此操作，可继续播放");
         }
+        if update.state.still_image {
+            self.photo.mount(id, update.frame.as_ref(), cx);
+        }
         if let Some(frame) = update.frame {
             match self.video.present(frame, window) {
                 Ok(()) => {}
                 Err(Error::Surface) => return self.surface_lost(window, cx),
                 Err(_) => return self.failed(id, window, cx),
             }
+        }
+        if let Some(action) = self.player.advance_on_eof(id) {
+            self.queue_action(action, window, cx);
         }
         cx.notify();
     }
@@ -385,7 +447,7 @@ impl Desktop {
     }
 
     pub(crate) fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.jump.is_some() {
+        if self.jump.is_some() || self.player.state().still_image {
             return;
         }
         #[cfg(feature = "devtools")]
