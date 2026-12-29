@@ -196,8 +196,9 @@ def native_panels(s, movie):
         # Front the player after using a child. On macOS an occluded parent
         # can publish state before GPUI has replaced the old hit-test tree.
         driver["focus_test_window"](s)
-        x, y, w, h = frame(name)
-        click(x + w - 88, y + h / 2)
+        frame(name)
+        x, y, w, h = panels()[name]["more"]
+        click(x + w / 2, y + h / 2)
         dx, dy, dw, dh = wait(panels, lambda ps: ps[name]["detach"][2] > 0,
                               name + " painted detach button")[name]["detach"]
         click(dx + dw / 2, dy + dh / 2)
@@ -208,7 +209,7 @@ def native_panels(s, movie):
 
     def reattach(name):
         x, y, w, h = frame(name, "window")
-        assert reply(s, f"panel-window {name} click {x + w - 60} {y + h / 2}").endswith("true")
+        assert reply(s, f"panel-window {name} click {x + w - 17} {y + h / 2}").endswith("true")
         time.sleep(0.3)
         frame(name)
 

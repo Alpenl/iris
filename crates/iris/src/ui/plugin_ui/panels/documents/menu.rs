@@ -7,6 +7,7 @@ pub(in crate::ui::plugin_ui::panels) enum Menu {
     Notes,
     More,
     Appearance,
+    Layout,
     Navigate,
     Formats,
     Image,
@@ -14,7 +15,10 @@ pub(in crate::ui::plugin_ui::panels) enum Menu {
 
 impl Menu {
     fn more(self) -> bool {
-        matches!(self, Self::More | Self::Appearance | Self::Navigate)
+        matches!(
+            self,
+            Self::More | Self::Appearance | Self::Navigate | Self::Layout
+        )
     }
 }
 
@@ -395,6 +399,49 @@ fn more(model: &Entity<WindowShell>, d: &Document, menu: Menu, cx: &App) -> AnyE
                         s.expand_panel(mount, cx)
                     }),
                 ),
+            );
+        }
+    }
+    if let Some(mount) = d.mount()
+        && shell.panels.page.shows(Mounted(mount)) != Some(true)
+        && primary(shell, mount).is_some_and(|doc| doc.info.id == id)
+        && let Some(layout) = shell.panels.deck.get(Mounted(mount))
+    {
+        // Keep one title and one More button even in a narrow, tabbed panel.
+        let visible = shell.visible_deck();
+        if let Some(active) = visible
+            .get(Mounted(mount))
+            .filter(|p| p.mode == Placement::Docked)
+        {
+            let mut siblings = visible
+                .entries
+                .iter()
+                .filter(|(key, p)| {
+                    *key != Mounted(mount) && p.edge == active.edge && p.mode == Placement::Docked
+                })
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>();
+            siblings.sort_by_key(|key| key.tab_order());
+            for sibling in siblings {
+                if let Some(title) = shell.panel_title(sibling) {
+                    list = list.child(
+                        crate::ui::sidebar::menu::item(sibling.element("switch-panel"), title, t)
+                            .on_click(model_listener(model, move |s, _, _, cx| {
+                                s.set_note_menu(id, None, cx);
+                                s.activate_panel(sibling, cx)
+                            })),
+                    );
+                }
+            }
+        }
+        list = list.child(section(Menu::Layout, loc.pick("面板布局", "Panel layout")));
+        if menu == Menu::Layout {
+            list = list.child(
+                placement_options(model, Mounted(mount), layout, cx)
+                    .id(("document-layout", id.0))
+                    .on_click(model_listener(model, move |s, _, _, cx| {
+                        s.set_note_menu(id, None, cx)
+                    })),
             );
         }
     }

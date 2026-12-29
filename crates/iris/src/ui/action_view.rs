@@ -569,7 +569,7 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         if self.page_open() {
-            self.toggle_page_column(cx);
+            self.toggle_page_sidebar(cx);
             return;
         }
         let opening = !self.sidebar_is_visible();

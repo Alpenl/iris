@@ -166,7 +166,7 @@ pub(super) fn render_sidebar_button(
         Icon::PanelRight
     };
     let id = if open { "tb-dir-hide" } else { "tb-dir-show" };
-    let unavailable = (page && m.page_column_open().is_none())
+    let unavailable = (page && m.page_sidebar_open().is_none())
         .then(|| m.ui_locale().pick("先打开一个视频", "Open a video first"));
     let tooltip = m.act_tip(
         if page {

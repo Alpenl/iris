@@ -14,7 +14,7 @@ pub(super) struct Page {
     /// The panel the user expanded. It may still be waiting for its document.
     expanded: Option<Id>,
     picture_hidden: bool,
-    column_hidden: bool,
+    sidebar_hidden: bool,
 }
 
 impl Page {
@@ -78,20 +78,20 @@ impl WindowShell {
         (self.playback_view().kind()? != Kind::Audio).then_some(!self.panels.page.picture_hidden)
     }
     pub(super) fn page_lists_notes(&self, id: Id) -> bool {
-        self.page_mount() == Some(id) && self.page_column_open() == Some(true)
+        self.page_mount() == Some(id) && self.page_sidebar_open() == Some(true)
     }
-    pub(in crate::ui) fn page_column_open(&self) -> Option<bool> {
+    pub(in crate::ui) fn page_sidebar_open(&self) -> Option<bool> {
         let mount = self.page_mount()?;
         if self.panels.mounts[&mount].plugin.is_some() {
             return None;
         }
-        Some(!self.panels.page.column_hidden && self.chrome.last_viewport_w >= NARROW)
+        Some(!self.panels.page.sidebar_hidden && self.chrome.last_viewport_w >= NARROW)
     }
     /// Whether the area behind the sidebar button is open, and what pressing it does.
     pub(in crate::ui) fn sidebar_toggle(&self) -> (bool, &'static str) {
         let loc = self.ui_locale();
         if self.page_open() {
-            let open = self.page_column_open() == Some(true);
+            let open = self.page_sidebar_open() == Some(true);
             let label = loc.pick("侧栏", "Sidebar");
             return (open, label);
         }
@@ -170,8 +170,8 @@ impl WindowShell {
             self.page_changed(cx);
         }
     }
-    pub(in crate::ui) fn toggle_page_column(&mut self, cx: &mut Context<Self>) {
-        if let Some(open) = self.page_column_open()
+    pub(in crate::ui) fn toggle_page_sidebar(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.page_sidebar_open()
             && let Some(id) = self.page_mount()
         {
             if self.chrome.last_viewport_w < NARROW {
@@ -184,7 +184,7 @@ impl WindowShell {
                 self.set_note_menu(id, next, cx);
                 return;
             }
-            self.panels.page.column_hidden = open;
+            self.panels.page.sidebar_hidden = open;
             if !open {
                 self.load_history(id, cx);
             }
@@ -213,8 +213,9 @@ impl WindowShell {
     pub(super) fn debug_page(&self) -> String {
         let column = self.page_column();
         format!(
-            r#"{{"open":{},"column":{},"picture":{},"caption":{}}}"#,
+            r#"{{"open":{},"sidebar":{},"media":{},"picture":{},"caption":{}}}"#,
             self.page_mount().map_or(0, |id| id.0),
+            self.page_sidebar_open() == Some(true),
             column.is_some(),
             column.is_some_and(|c| c.picture),
             self.page_shows_caption(),
@@ -236,18 +237,10 @@ impl WindowShell {
             }
             "side" => self.collapse_page(cx),
             "picture" => self.toggle_page_picture(cx),
-            "column" => self.toggle_page_column(cx),
+            "sidebar" => self.toggle_page_sidebar(cx),
             _ => {}
         }
     }
-}
-
-pub(super) fn expand_button(model: &Entity<WindowShell>, id: Id, t: ThemeTokens) -> AnyElement {
-    Button::compact_icon(Mounted(id).element("expand"), Icon::Expand, t)
-        .tooltip(tip("展开", None))
-        .on_click(model_listener(model, move |s, _, _, cx| {
-            s.expand_panel(id, cx)
-        }))
 }
 
 /// The expanded note. The caller places it beside the media.
@@ -286,7 +279,7 @@ pub(in crate::ui) fn note(
         })
         .when(sidebar.is_some(), |v| v.child(div().flex_1()));
     if let Some(doc) = doc {
-        header = documents::document_actions(header, model, doc, body_w - 24., cx);
+        header = documents::document_actions(header, model, doc, cx);
     }
     let header = header
         .child(
@@ -364,12 +357,12 @@ mod tests {
         let mut page = Page {
             expanded: Some(Id(4)),
             picture_hidden: true,
-            column_hidden: true,
+            sidebar_hidden: true,
         };
         page.switch_note(Id(5), Id(6));
         assert_eq!(page.expanded, Some(Id(4)));
         page.switch_note(Id(4), Id(6));
         assert_eq!(page.expanded, Some(Id(6)));
-        assert!(page.picture_hidden && page.column_hidden);
+        assert!(page.picture_hidden && page.sidebar_hidden);
     }
 }

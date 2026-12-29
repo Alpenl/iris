@@ -246,6 +246,10 @@ impl Document {
             TextSurface::DockPanel { mount_id } => Some(mount_id),
         }
     }
+    pub(super) fn has_panel_menu(&self, shell: &WindowShell) -> bool {
+        self.info.markdown.is_some() && self.revision(shell) != 0
+    }
+
     fn revision(&self, shell: &WindowShell) -> u64 {
         shell
             .text_inputs
@@ -1380,7 +1384,6 @@ pub(super) fn document_actions(
     header: gpui::Div,
     model: &Entity<WindowShell>,
     d: &Document,
-    _width: f32,
     cx: &App,
 ) -> gpui::Div {
     menu::header(header, model, d, cx)
@@ -1527,7 +1530,7 @@ pub(in crate::ui) fn text_area(
                 .into_any_element();
         }
         if !merged {
-            header = document_actions(header, model, d, width, cx);
+            header = document_actions(header, model, d, cx);
         }
         if matches!(content, Content::Editor { .. }) {
             let callback: FormEnterCallback =
