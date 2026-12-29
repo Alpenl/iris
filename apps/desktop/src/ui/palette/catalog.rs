@@ -12,6 +12,8 @@ pub(super) enum Page {
     Decode,
     Color,
     Account,
+    #[cfg(feature = "devtools")]
+    AccountTrial,
     Guide,
     Schemes,
     Keys(Content),
@@ -28,6 +30,8 @@ pub(super) enum Item {
     Color(ColorChoice),
     Feedback,
     LocalRecording(bool),
+    #[cfg(feature = "devtools")]
+    Trial(crate::ui::account::trial::Choice),
     Playback(PlaybackEdit),
     FolderSkip(crate::ui::skip::Edit),
     Reference(ReferenceMode),
@@ -38,7 +42,9 @@ pub(super) enum Item {
     Feed,
     Adjust(Change),
     Scheme(Scheme),
-    Record { add: bool },
+    Record {
+        add: bool,
+    },
     Reset,
     Disable,
     Import(Option<Content>),
@@ -51,6 +57,8 @@ pub(super) struct Menu {
     pub normal: bool,
     pub reference: Option<ReferenceMode>,
     pub profile: bool,
+    #[cfg(feature = "devtools")]
+    pub trial: bool,
     pub local_recording: Option<bool>,
     pub playback: Option<[PlaybackEdit; 2]>,
     pub folder: Option<crate::ui::skip::Choices>,
@@ -65,6 +73,10 @@ impl Menu {
             }
             Item::Notes => self.normal && self.profile,
             Item::Sources => self.normal,
+            #[cfg(feature = "devtools")]
+            Item::Page(Page::AccountTrial) | Item::Trial(_) => {
+                self.trial && self.normal && self.profile && self.reference.is_none()
+            }
             Item::LocalRecording(enabled) => self.local_recording == Some(!enabled),
             Item::Playback(_) => self.normal && self.profile && self.playback.is_some(),
             Item::FolderSkip(_) => {
@@ -128,6 +140,8 @@ impl Page {
                 Self::Decode => "Video decoding and deinterlacing".into(),
                 Self::Color => "Video color".into(),
                 Self::Account => "Account and sync".into(),
+                #[cfg(feature = "devtools")]
+                Self::AccountTrial => "Offline account exercise".into(),
                 Self::Guide => "Getting started".into(),
                 Self::Schemes => "Shortcut schemes".into(),
                 Self::Keys(content) => format!("{} shortcuts", content_en(content)),
@@ -141,6 +155,8 @@ impl Page {
             Self::Decode => "视频解码与去隔行".into(),
             Self::Color => "视频色彩".into(),
             Self::Account => "账号与同步".into(),
+            #[cfg(feature = "devtools")]
+            Self::AccountTrial => "离线账号演练".into(),
             Self::Guide => "帮助与入门".into(),
             Self::Schemes => "快捷键方案".into(),
             Self::Keys(content) => format!("{}快捷键", content_name(content)),
@@ -174,6 +190,8 @@ impl Item {
                     Page::Account => {
                         "account guest sign in login sync Google GitHub private repository permissions 访客 登录 账户 云同步 私库 私有仓库 来源授权 diagnostics usage statistics automatic error reports 本机诊断 使用统计 自动错误摘要 清空错误计数"
                     }
+                    #[cfg(feature = "devtools")]
+                    Page::AccountTrial => "offline account exercise 模拟账号",
                     Page::Guide => "help getting started tutorial 引导",
                     Page::Schemes => "keyboard shortcuts keymap bindings import export 导入 导出",
                     Page::Keys(scope) => match scope {
@@ -213,6 +231,8 @@ impl Item {
                 "恢复本窗口的错误计数".into(),
                 "resume local error counts diagnostics 本机诊断",
             ),
+            #[cfg(feature = "devtools")]
+            Self::Trial(choice) => (choice.names().0.into(), choice.names().1),
             Self::Feedback => (
                 "离线反馈".into(),
                 "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数",
@@ -256,6 +276,8 @@ impl Item {
             Self::Reference(ReferenceMode::Preview) => "New silent preview window…".into(),
             Self::LocalRecording(false) => "Pause error counts in this window".into(),
             Self::LocalRecording(true) => "Resume error counts in this window".into(),
+            #[cfg(feature = "devtools")]
+            Self::Trial(choice) => choice.names().1.into(),
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
             Self::Notes => "Local notes and export".into(),
@@ -481,7 +503,11 @@ pub(super) fn results(
                 items.push(Item::LocalRecording(!recording));
             }
             items.push(Item::Feedback);
+            #[cfg(feature = "devtools")]
+            items.push(Item::Page(Page::AccountTrial));
         }
+        #[cfg(feature = "devtools")]
+        Page::AccountTrial => items.extend(crate::ui::account::trial::Choice::ALL.map(Item::Trial)),
         Page::Guide => {
             items.push(Item::Feedback);
             for cmd in [OpenFile, OpenFolder, Command::JumpToTime, OpenSettings] {
@@ -697,6 +723,67 @@ mod tests {
         assert!(entries(Page::Guide).contains(&Item::Feedback));
         assert!(entries(Page::Guide).contains(&Item::Run(Command::OpenFolder)));
         assert!(!entries(Page::Commands).contains(&Item::Run(Command::NextHighlight)));
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn account_exercise_rechecks_the_isolated_primary_window_on_every_action() {
+        let active = Menu {
+            normal: true,
+            profile: true,
+            trial: true,
+            ..Menu::default()
+        };
+        let map = Keymap::default();
+        let entry = Item::Page(Page::AccountTrial);
+        let visible = |menu| {
+            results(
+                menu,
+                Page::Account,
+                Content::Idle,
+                &map,
+                "离线账号",
+                |_| false,
+            )
+            .iter()
+            .any(|row| row.item == entry)
+        };
+        assert!(visible(active));
+        for blocked in [
+            Menu {
+                trial: false,
+                ..active
+            },
+            Menu {
+                normal: false,
+                ..active
+            },
+            Menu {
+                profile: false,
+                ..active
+            },
+            Menu {
+                reference: Some(ReferenceMode::Preview),
+                ..active
+            },
+            Menu {
+                reference: Some(ReferenceMode::Play),
+                ..active
+            },
+        ] {
+            assert!(!visible(blocked));
+            assert!(!blocked.permits(entry));
+            for choice in crate::ui::account::trial::Choice::ALL {
+                assert!(active.permits(Item::Trial(choice)));
+                assert!(!blocked.permits(Item::Trial(choice)));
+            }
+            assert!(
+                results(blocked, Page::AccountTrial, Content::Idle, &map, "", |_| {
+                    false
+                })
+                .is_empty()
+            );
+        }
     }
 
     #[test]

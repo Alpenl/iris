@@ -192,15 +192,24 @@ impl Desktop {
                     cx.notify();
                 }
             };
+        let [w, h] = frame.source;
+        let (label, help) = if let Some((sensor_w, sensor_h)) = self.details.embedded_sensor {
+            (
+                format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素"),
+                "按住 Z 临时切换预览像素与全图。放大后用上下键平移，按住 Shift 横移。",
+            )
+        } else {
+            (
+                format!("图片，{w} × {h} 像素"),
+                "按住 Z 临时切换原图与全图。放大后用上下键平移，按住 Shift 横移。",
+            )
+        };
         let mut area = div()
             .id(&frame.identity)
             .accessibility_id("photo-image")
             .role(Role::Image)
-            .aria_label(format!(
-                "图片，{} × {} 像素",
-                frame.source[0], frame.source[1]
-            ))
-            .aria_description("按住 Z 临时切换原图与全图。放大后用上下键平移，按住 Shift 横移。")
+            .aria_label(label)
+            .aria_description(help)
             .absolute()
             .inset_0()
             .overflow_hidden()
@@ -382,6 +391,19 @@ impl Desktop {
                         .child(zoom),
                 );
             }
+        }
+        if self.details.embedded_sensor.is_some() {
+            let [w, h] = frame.source;
+            return toolbar.child(
+                div()
+                    .id("photo-embedded")
+                    .role(Role::Status)
+                    .accessibility_id("photo-embedded")
+                    .aria_label(format!("DNG 内嵌预览 {w} × {h} 像素"))
+                    .text_color(rgb(SECONDARY))
+                    .text_size(px(12.))
+                    .child(format!("内嵌预览 {w} × {h}")),
+            );
         }
         toolbar.child(div().flex_1())
     }

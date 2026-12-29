@@ -1,6 +1,7 @@
 //! Cooperative local audio analysis. The application owns one queue per
 //! normal profile, drives it on a bounded worker, and owns all approval,
 //! resource resolution, persistence and final delivery decisions.
+mod control;
 mod journal;
 mod linear;
 mod model;
@@ -12,15 +13,14 @@ use crate::{
     manifest::{ManifestIndex, Registration},
     session::{Call, Session},
 };
+pub use control::Control;
 use iris_api::v2::{
     COMMAND_LIMIT, Capability, MESSAGE_LIMIT,
     task::{MEDIA_AUDIO_MAX_MS, MEDIA_AUDIO_SAMPLE_RATE},
 };
 use iris_base::{bounded_json, rt::CancelToken};
-use iris_core::{
-    ProfileMode,
-    resource::{ReadPurpose, ReadScope, ResourceId},
-};
+use iris_core::ProfileMode;
+pub use iris_core::resource::{ReadPurpose, ReadScope, ResourceId};
 use journal::Record;
 pub use journal::{Dispatch, Journal, Persistence, Review};
 use model::Selection;
@@ -169,6 +169,7 @@ pub struct Counts {
 struct Work {
     selection: Selection,
     call: Call,
+    control: Control,
     binding: Binding,
     scope: Scope,
     priority: Priority,
@@ -303,6 +304,7 @@ impl Jobs {
             }
         };
         self.work.push_back(Work {
+            control: Control::new(&call),
             priority: request.priority,
             pcm: input.data.into(),
             scope: request.scope,
@@ -324,8 +326,11 @@ impl Jobs {
     ) -> Result<Option<Progress>, Error> {
         self.work
             .retain(|w| w.live() && host.index.get(&w.selection.owner).is_some());
-        let next =
-            pressure.next_ready(self.work.iter().map(|w| (!w.ready()).then_some(w.priority)));
+        let next = pressure.next_ready(
+            self.work
+                .iter()
+                .map(|w| (!w.ready() && !w.control.paused()).then_some(w.priority)),
+        );
         let Some(mut work) = next.and_then(|i| self.work.remove(i)) else {
             return Ok(None);
         };
@@ -340,6 +345,9 @@ impl Jobs {
         .ok_or(Error::InvalidInput)?;
         work.record.counts.positive += usize::from(positive);
         work.record.counts.frames += 1;
+        if !work.live() {
+            return Err(Error::Denied);
+        }
         let progress = Progress {
             id: work.record.id(),
             frames: work.record.counts.frames,

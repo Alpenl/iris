@@ -4,6 +4,7 @@ use super::{
     Binding, Call, Capability, ErrorCode, HostEvent, ManifestIndex, Requester, Runtime, Scope,
 };
 use iris_api::v2::{COMMAND_LIMIT, Generation, source::PlaybackSnapshot};
+use iris_base::rt::CancelToken;
 use std::{collections::VecDeque, time::Instant};
 
 pub(super) struct Feed {
@@ -98,6 +99,7 @@ impl Runtime {
         self.expire(index);
         if self.scope != current
             || binding.access() != access
+            || matches!(current, Scope::Normal { media, .. } if media != generation.media.0)
             || index.get(&self.registration).is_none()
         {
             return Err(ErrorCode::StaleHandle);
@@ -105,6 +107,8 @@ impl Runtime {
         if !self.session.is_active()
             || access.capability != Capability::ReadState
             || access.requester != Requester::User
+            || !matches!(current, Scope::Normal {profile, window, view, media}
+                if profile != 0 && window != 0 && view != 0 && media != 0)
         {
             return Err(ErrorCode::Denied);
         }
@@ -162,8 +166,21 @@ impl Runtime {
         Ok(feed)
     }
 
-    /// Called with the current host-owned projection. Never forward a generic
-    /// event wholesale; text payloads and command results have no broadcast route.
+    /// Delayed callbacks must retain the subscription they observed. A new
+    /// subscription can use the identical scope, grant and media generation.
+    pub fn publish_to(
+        &mut self,
+        index: &ManifestIndex,
+        current: Scope,
+        subscription: &Subscription,
+        event: &HostEvent<()>,
+    ) -> Result<(), ErrorCode> {
+        self.consumer(index, current, subscription)?;
+        self.publish(index, current, event)
+    }
+
+    /// Called synchronously with the current host-owned projection.
+    /// Text payloads and command results have no broadcast route.
     pub fn publish(
         &mut self,
         index: &ManifestIndex,
@@ -201,6 +218,9 @@ impl Runtime {
                 generation,
                 snapshot,
             } => {
+                if snapshot.media.is_some_and(|id| id != generation.media) {
+                    return Err(ErrorCode::StaleHandle);
+                }
                 timing(snapshot.position, snapshot.duration)?;
                 // Never clone the supplied object: title, URL, tracks and
                 // chapters may contain private contents of unbounded size.
@@ -295,6 +315,55 @@ impl Runtime {
         }
         feed.queue.push_back(event);
         Ok(())
+    }
+
+    /// One synchronous turn on the existing worker. The feed already owns
+    /// one pending Call. Do not reserve another command or extend its lease.
+    pub(crate) fn deliver_playback(
+        &mut self,
+        index: &ManifestIndex,
+        current: Scope,
+        subscription: &Subscription,
+        binding: &Binding,
+        worker: &CancelToken,
+        send: impl FnOnce(&Call, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
+    ) -> Result<bool, ErrorCode> {
+        let feed = self.consumer(index, current, subscription)?;
+        if !feed.binding.same_grant(binding) || !feed.lease.worker().same_token(worker) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let Some(event) = feed.queue.pop_front() else {
+            if feed.phase == Phase::Closed {
+                subscription.cancel();
+                self.prune();
+            }
+            return Ok(false);
+        };
+        let close = matches!(event, HostEvent::MediaClosed { .. });
+        let response = send(&feed.lease, event);
+        let fault = matches!(
+            response,
+            Err(ErrorCode::Timeout
+                | ErrorCode::IoError
+                | ErrorCode::Internal
+                | ErrorCode::QuotaExceeded)
+        );
+        let result = subscription.check().and(response).and_then(|bytes| {
+            let commands = super::decode(&bytes, Capability::ReadState)?;
+            if !commands.is_empty() {
+                return Err(ErrorCode::Denied);
+            }
+            Ok(true)
+        });
+        // A guest-reported error is not transport fault evidence. Never
+        // retry a callback after control has reached guest code.
+        if fault {
+            self.fault(worker);
+        } else if close || result.is_err() {
+            subscription.cancel();
+            self.prune();
+        }
+        result
     }
 
     /// Consume at the worker boundary. The caller must discard any staged

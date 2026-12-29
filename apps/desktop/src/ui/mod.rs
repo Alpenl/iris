@@ -564,6 +564,14 @@ impl Desktop {
         let update = match delivery {
             Ok(update) => update,
             Err(Error::Surface) => return self.surface_lost(window, cx),
+            Err(Error::ImageProfile) => {
+                self.failed(id, window, cx);
+                self.message = Some(self.appearance.label(
+                    "无法读取图片的 ICC 色彩配置，请选择其他图片",
+                    "Cannot read the embedded ICC color profile. Choose another image.",
+                ));
+                return;
+            }
             Err(Error::ImageLimit) => {
                 self.failed(id, window, cx);
                 self.message = Some("图片超出预览限制，请选择较小的图片");

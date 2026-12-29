@@ -122,7 +122,7 @@ impl Navigation {
         session: u64,
     ) -> Option<PathBuf> {
         let active = self.active.as_ref()?;
-        let index = player.queue_target()?;
+        let index = player.source_target(&active.browser)?;
         if session != active.session
             || !player.awaiting_playlist(request)
             || active.browser.row(index)?.media() != request.media()
@@ -140,7 +140,7 @@ impl Navigation {
     pub(super) fn visible_target(&self, player: &Player) -> Option<usize> {
         if let Some(directory) = &self.directory {
             if Rc::ptr_eq(directory, self.active.as_ref()?) {
-                return player.queue_target()?.checked_add(1);
+                return player.source_target(&directory.browser)?.checked_add(1);
             }
             return None;
         }
@@ -279,6 +279,24 @@ mod tests {
         assert!(rows.accept(photos(), &mut player).is_some());
         assert!(rows.source().is_none());
         assert!(rows.granted_path(&player, &next, 20).is_none());
+    }
+
+    #[test]
+    fn another_source_cannot_borrow_the_visible_directory_row_or_its_grant() {
+        let mut rows = Navigation::default();
+        let mut player = Player::default();
+        assert!(rows.accept_library(imported(), keys(), ProfileId(11), 20));
+        let selected = rows.source().unwrap().row(0).unwrap();
+        let old = rows.select_source(&mut player, 1, selected, 20).unwrap();
+        assert_eq!(rows.visible_target(&player), Some(1));
+        assert!(rows.granted_path(&player, &old, 20).is_some());
+        let other = SourceBrowser::new(ProfileId(11), [selected.media()]).unwrap();
+        let fresh = player.play_source(&other, &other.row(0).unwrap()).unwrap();
+        assert_eq!(old.media(), fresh.media());
+        assert!(rows.granted_path(&player, &old, 20).is_none());
+        assert!(rows.granted_path(&player, &fresh, 20).is_none());
+        assert_eq!(rows.visible_target(&player), None);
+        assert!(player.awaiting_playlist(&fresh));
     }
 
     #[test]

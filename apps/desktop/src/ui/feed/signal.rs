@@ -39,6 +39,43 @@ pub(super) fn wave(object: u64) -> Vec<u8> {
     out
 }
 
+pub(super) const WIDTH: usize = 384;
+pub(super) const HEIGHT: usize = 52;
+
+/// Rasterize the same 12-second PCM sample as the player. Each column is
+/// a pair of channel peaks. GPUI's RenderImage consumes BGRA bytes.
+pub(super) fn waveform(bytes: &[u8]) -> Option<Vec<u8>> {
+    let pcm = bytes.get(44..)?;
+    if pcm.len() != SIZE as usize {
+        return None;
+    }
+    let mut image = [35, 30, 26, 255].repeat(WIDTH * HEIGHT);
+    for (x, block) in pcm.chunks_exact(pcm.len() / WIDTH).enumerate() {
+        let mut peaks = [0; 2];
+        for &[a, b, c, d] in block.as_chunks::<4>().0 {
+            for (peak, raw) in peaks.iter_mut().zip([[a, b], [c, d]]) {
+                *peak = (*peak).max(i16::from_le_bytes(raw).unsigned_abs());
+            }
+        }
+        for (channel, peak) in peaks.into_iter().enumerate() {
+            let center = 12 + channel * (HEIGHT / 2);
+            let extent = (usize::from(peak) * 10 / 4200).min(10);
+            let color = if extent == 0 {
+                [105, 93, 86, 255]
+            } else if channel == 0 {
+                [241, 190, 91, 255]
+            } else {
+                [99, 184, 255, 255]
+            };
+            for y in center - extent..=center + extent {
+                let i = (y * WIDTH + x) * 4;
+                image[i..i + 4].copy_from_slice(&color);
+            }
+        }
+    }
+    Some(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +95,23 @@ mod tests {
             assert_eq!(pair[other..other + 2], [0, 0]);
         }
         assert_ne!(wave(7), data);
+    }
+
+    #[test]
+    fn preview_has_alternating_channel_peaks_and_no_unbounded_read() {
+        let data = wave(6);
+        let chart = waveform(&data).unwrap();
+        assert_eq!(chart.len(), WIDTH * HEIGHT * 4);
+        let pixel = |x: usize, y: usize| &chart[(y * WIDTH + x) * 4..][..4];
+        for sec in 0..SECONDS as usize {
+            let x = sec * WIDTH / SECONDS as usize;
+            let left = pixel(x + 2, 8);
+            let right = pixel(x + 2, 34);
+            let background = pixel(x + 20, 8);
+            assert_eq!(left != background, sec.is_multiple_of(2));
+            assert_eq!(right != background, !sec.is_multiple_of(2));
+        }
+        assert!(waveform(&data[..data.len() - 1]).is_none());
+        assert!(waveform(&[]).is_none());
     }
 }

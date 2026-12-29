@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path},
 };
 
-const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --import-preferences OLD_DIR or --import-note OLD_DIR STEM";
+const USAGE: &str = "profile maintenance requires --profile-dir ABSOLUTE_PARENT followed by --backup-profile DIR, --restore-profile DIR, --repair-profile DIR, --import-preferences OLD_DIR, --import-favorites OLD_DIR, --import-queue OLD_DIR or --import-note OLD_DIR STEM";
 const BAD_REPLY: &str = "profile maintenance confirmation rejected; preview again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub(super) enum Action<'a> {
     Restore,
     Repair,
     Preferences,
+    Favorites,
+    Queue,
     Note(&'a str),
 }
 
@@ -23,6 +25,8 @@ impl Action<'_> {
             Self::Restore => "restore",
             Self::Repair => "repair",
             Self::Preferences => "import-preferences",
+            Self::Favorites => "import-favorites",
+            Self::Queue => "import-queue",
             Self::Note(_) => "import-note",
         }
     }
@@ -53,6 +57,8 @@ pub(super) fn parse(args: &[OsString]) -> Option<Result<Request<'_>, &'static st
         "--restore-profile" => Action::Restore,
         "--repair-profile" => Action::Repair,
         "--import-preferences" => Action::Preferences,
+        "--import-favorites" => Action::Favorites,
+        "--import-queue" => Action::Queue,
         "--import-note" => match rest.get(1).and_then(|s| s.to_str()) {
             Some(stem)
                 if stem == "notes"
@@ -123,6 +129,8 @@ mod tests {
             vec!["--portable", "--repair-profile", PARENT],
             vec!["--dev-profile", PARENT, "--backup-profile", PARENT],
             vec!["--probe-profile", PARENT, "--repair-profile", PARENT],
+            vec!["--portable", "--import-favorites", PARENT],
+            vec!["--profile-dir", PARENT, "--", "--import-queue", PARENT],
             vec![
                 "--probe-video",
                 "--profile-dir",
@@ -164,11 +172,18 @@ mod tests {
             "--restore-profile",
             "--repair-profile",
             "--import-preferences",
+            "--import-favorites",
+            "--import-queue",
         ] {
             let mut args = ["--profile-dir", PARENT, flag].map(OsString::from).to_vec();
-            assert!(parse(&args).unwrap().is_err());
+            assert!(parse(&args).is_some_and(|result| result.is_err()), "{flag}");
             args.push(PARENT.into());
-            assert!(parse(&args).unwrap().is_ok());
+            let request = parse(&args).unwrap().unwrap();
+            assert_eq!(request.selector, &args[..2]);
+            assert_eq!(request.directory, Path::new(PARENT));
+            if flag.starts_with("--import-") {
+                assert_eq!(request.action.name(), &flag[2..]);
+            }
             for extra in [
                 "--",
                 "--safe-mode",

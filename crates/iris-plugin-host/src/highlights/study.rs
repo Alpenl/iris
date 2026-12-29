@@ -1,5 +1,15 @@
 //! Media-note operations on the selected user work. Host capture, selection
 //! and transfer stay separate from the plugin's read-only presentation.
+mod axis;
+mod local;
+mod subrip;
+#[cfg(test)]
+mod tests;
+
+pub use axis::SourceClock;
+pub use local::{AudioBlock, LocalPlan, LocalTranscription, ProcessedBlock};
+pub use subrip::SubRip;
+
 use super::{
     Host, Invocation, Origin, Scene,
     delivery::{Position, ticket},

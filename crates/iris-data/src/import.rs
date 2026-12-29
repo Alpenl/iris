@@ -1,8 +1,9 @@
-//! Explicit, read-only import of legacy preferences and selected native notes.
+//! Explicit, read-only import of legacy preferences, favorites, queue and selected notes.
 //!
 //! No discovery, automatic migration, permission transfer or fallback.
 //! The caller must already own a normal Next profile. Existing preferences
 //! that differ require a separate target and are never merged or overwritten.
+pub mod media;
 pub mod notes;
 mod parse;
 mod source;
@@ -130,7 +131,7 @@ impl Preview {
     }
 
     pub fn source_bytes(&self) -> u64 {
-        self.source.settings.len()
+        self.source.file.len()
     }
 
     /// Encoded settings bytes to be written, excluding filesystem overhead.

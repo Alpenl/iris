@@ -44,6 +44,8 @@ struct Navigation {
     target: Target,
     prior: WeakFocusHandle,
     history: Vec<Bookmark>,
+    #[cfg(feature = "devtools")]
+    trial: Option<Box<super::account::trial::Client>>,
 }
 
 struct Bookmark {
@@ -131,6 +133,8 @@ impl Desktop {
                 .unwrap_or_else(|| self.focus.clone())
                 .downgrade(),
             history: Vec::new(),
+            #[cfg(feature = "devtools")]
+            trial: None,
         };
         self.mount_palette(nav, Bookmark::new(page), window, cx);
     }
@@ -160,7 +164,7 @@ impl Desktop {
             input
         });
         let watch = cx.observe_in(&field, window, Self::filter_palette);
-        let rows = self.palette_rows(page, nav.target, &query, cx);
+        let rows = self.palette_rows(page, &nav, &query, cx);
         let scroll = ScrollHandle::new();
         if let Some(index) = rows.iter().position(|row| Some(row.result.item) == focused) {
             scroll.scroll_to_item(index);
@@ -193,6 +197,8 @@ impl Desktop {
             normal: self.mode == crate::startup::Mode::Normal,
             reference: self.reference.map(|_| self.reference_mode()),
             profile: self.profile.is_some(),
+            #[cfg(feature = "devtools")]
+            trial: self.is_dev_profile(cx),
             local_recording: super::account::local_status(self.mode, &self.diagnostics)
                 .map(|local| local.recording),
         }
@@ -201,14 +207,15 @@ impl Desktop {
     fn palette_rows(
         &self,
         page: Page,
-        target: Target,
+        nav: &Navigation,
         query: &str,
         cx: &Context<Self>,
     ) -> Vec<Row> {
+        let target = nav.target;
         if !target.current(self.command_owner(), self.shortcut_content()) {
             return Vec::new();
         }
-        results(
+        let candidates = results(
             self.palette_menu(cx),
             page,
             target.content,
@@ -225,30 +232,41 @@ impl Desktop {
                 _ => self.command_available(cmd, target.owner),
             },
         )
-        .into_iter()
-        .map(|mut result| {
-            if let Item::Run(cmd) = result.item
-                && cmd.awaits_extension()
-            {
-                let status = if cmd == Command::PhotoCompare {
-                    self.culling_status(cx)
-                } else {
-                    self.study_status(cmd, cx)
-                };
-                result.hint = catalog::extension_hint(
-                    self.appearance,
-                    &self.keymap,
-                    cmd,
-                    target.content,
-                    status,
-                );
-            }
-            Row {
-                result,
-                focus: cx.focus_handle(),
-            }
-        })
-        .collect()
+        .into_iter();
+        #[cfg(feature = "devtools")]
+        let candidates = candidates.filter(|row| match row.item {
+            Item::Trial(choice) => nav.trial.as_ref().is_some_and(|client| {
+                self.profile
+                    .as_ref()
+                    .is_some_and(|p| client.owns(p.profile_id(), p.session_id()))
+                    && client.allows(choice, std::time::Instant::now())
+            }),
+            _ => true,
+        });
+        candidates
+            .map(|mut result| {
+                if let Item::Run(cmd) = result.item
+                    && cmd.awaits_extension()
+                {
+                    let status = if cmd == Command::PhotoCompare {
+                        self.culling_status(cx)
+                    } else {
+                        self.study_status(cmd, cx)
+                    };
+                    result.hint = catalog::extension_hint(
+                        self.appearance,
+                        &self.keymap,
+                        cmd,
+                        target.content,
+                        status,
+                    );
+                }
+                Row {
+                    result,
+                    focus: cx.focus_handle(),
+                }
+            })
+            .collect()
     }
 
     fn filter_palette(
@@ -274,7 +292,7 @@ impl Desktop {
         let rows = if invalid {
             Vec::new()
         } else {
-            self.palette_rows(panel.page, panel.nav.target, &query, cx)
+            self.palette_rows(panel.page, &panel.nav, &query, cx)
         };
         if let Some(panel) = self.palette.as_mut() {
             panel.query = query;
@@ -295,6 +313,21 @@ impl Desktop {
         };
         let previous = panel.location(window);
         let mut nav = panel.nav;
+        #[cfg(feature = "devtools")]
+        if page == Page::AccountTrial {
+            let Some(client) = self
+                .profile
+                .as_ref()
+                .filter(|_| {
+                    panel.page == Page::Account && self.palette_menu(cx).permits(Item::Page(page))
+                })
+                .and_then(|p| super::account::trial::Client::new(p.profile_id(), p.session_id()))
+            else {
+                self.mount_palette(nav, previous, window, cx);
+                return;
+            };
+            nav.trial = Some(Box::new(client));
+        }
         let next = if let Some(i) = nav.history.iter().position(|place| place.page == page) {
             let saved = nav.history.remove(i);
             nav.history.truncate(i);
@@ -312,6 +345,10 @@ impl Desktop {
         };
         if panel.back != *origin || panel.prompt.is_some() {
             return;
+        }
+        #[cfg(feature = "devtools")]
+        {
+            panel.nav.trial = None;
         }
         if let Some(place) = panel.nav.history.pop()
             && let Some(previous) = self.palette.take()
@@ -435,6 +472,31 @@ impl Desktop {
             Item::Speed => {
                 self.dismiss_palette(window, cx);
                 self.show_speed(owner, window, cx);
+            }
+            #[cfg(feature = "devtools")]
+            Item::Trial(choice) => {
+                let Some(profile) = self.profile.as_ref() else {
+                    return;
+                };
+                let Some(trial) = self
+                    .palette
+                    .as_mut()
+                    .filter(|panel| panel.page == Page::AccountTrial)
+                    .and_then(|panel| panel.nav.trial.as_mut())
+                    .filter(|client| client.owns(profile.profile_id(), profile.session_id()))
+                else {
+                    return;
+                };
+                let message = trial
+                    .act(choice, std::time::Instant::now())
+                    .text(self.appearance.english());
+                let Some(panel) = self.palette.take() else {
+                    return;
+                };
+                self.mount_palette(panel.nav, Bookmark::new(Page::AccountTrial), window, cx);
+                if let Some(panel) = self.palette.as_mut() {
+                    panel.status = Some(message);
+                }
             }
             Item::LocalRecording(enabled) => {
                 let Some(panel) = self.palette.take() else {

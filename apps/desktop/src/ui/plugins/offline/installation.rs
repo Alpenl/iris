@@ -22,6 +22,9 @@ use std::{
 };
 
 #[cfg(test)]
+#[path = "../jobs.rs"]
+mod jobs;
+#[cfg(test)]
 mod tests;
 
 pub(super) const UNAVAILABLE: &str = "无法访问测试资料，请检查独立审批和离线测试包。";
@@ -149,6 +152,12 @@ fn supported(manifest: &Manifest) -> bool {
         && manifest.network == Default::default()
 }
 
+enum ReviewKind {
+    Desktop,
+    #[cfg(test)]
+    ModelExercise,
+}
+
 impl Source {
     /// Run on the profile writer. A normal scan never creates this directory.
     pub(super) fn open(
@@ -174,6 +183,10 @@ impl Source {
     /// Signature and ZIP inspection run away from both GPUI and the writer.
     /// Cancelling a review must never populate a shared approval.
     pub(super) fn review(self, cancel: &CancelToken) -> Result<Review> {
+        self.review_for(cancel, ReviewKind::Desktop)
+    }
+
+    fn review_for(self, cancel: &CancelToken, kind: ReviewKind) -> Result<Review> {
         if cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
@@ -200,7 +213,12 @@ impl Source {
         ));
         let archive_stamp = FileStamp::read(&archive)?.ok_or(InstallError::Stale)?;
         let package = self.store.review(&archive, &preview)?;
-        if !supported(package.manifest()) {
+        let eligible = match kind {
+            ReviewKind::Desktop => supported(package.manifest()),
+            #[cfg(test)]
+            ReviewKind::ModelExercise => jobs::eligible(&approval, package.manifest()),
+        };
+        if !eligible {
             return Err(InstallError::ReadOnly);
         }
         let proof = Proof {

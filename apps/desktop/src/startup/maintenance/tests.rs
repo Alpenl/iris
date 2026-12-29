@@ -1,5 +1,9 @@
 use super::*;
 use iris_base::fs_util::FileStamp;
+use iris_data::{
+    library::{AuthorizedFile, LibraryIndex},
+    playlist::PlaylistStore,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -132,6 +136,160 @@ fn stale_and_conflicting_preferences_leave_both_sides_intact() {
     );
     assert_eq!(FileStamp::read(&target).unwrap(), Some(written));
     assert_eq!(fs::read_to_string(input).unwrap(), "seek_step=9\n");
+}
+
+fn legacy_media(parent: &Path) -> (PathBuf, PathBuf) {
+    let old = legacy(parent);
+    let dir = parent.join("selected");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("clip #1.mkv");
+    fs::write(&path, b"sample").unwrap();
+    let uri = url::Url::from_file_path(&path).unwrap();
+    let records = format!(
+        "{}\t1\t42.500\t120.000\n",
+        hex_encode(uri.as_str().as_bytes())
+    );
+    let queue = serde_json::json!({
+        "version": 1,
+        "order": "sequential",
+        "items": [
+            {"uri": uri.as_str(), "title": "Clip A", "kind": "video"},
+            {"uri": uri.as_str(), "title": "Clip B", "kind": "video"}
+        ]
+    });
+    fs::write(old.join("records.lock"), []).unwrap();
+    fs::write(old.join("queue.lock"), []).unwrap();
+    fs::write(old.join("records.tsv"), records).unwrap();
+    fs::write(old.join("queue.json"), queue.to_string()).unwrap();
+    (old, path)
+}
+
+fn register_sample(parent: &Path, path: &Path) {
+    let profile = Profile::reopen(parent, ProfileMode::Normal, false).unwrap();
+    let mut db = Database::open_current(&profile).unwrap();
+    let mut index = LibraryIndex::open(&db).unwrap();
+    let file = AuthorizedFile {
+        path: path.to_owned(),
+        captured: None,
+    };
+    let scan = index
+        .revision()
+        .scan(path.parent().unwrap(), [Ok(file)])
+        .unwrap();
+    index.publish(&mut db, scan).unwrap();
+}
+
+#[test]
+fn imports_only_use_registered_media_and_preserve_each_queue_row_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = initialize(&parent);
+    let (old, path) = legacy_media(&parent);
+    let actions = [
+        ("--import-favorites", "records.tsv", 1, 0),
+        ("--import-queue", "queue.json", 2, 1),
+    ];
+    let database = root.join("library.sqlite3");
+    let empty = FileStamp::read(&database).unwrap();
+    for (flag, _, _, _) in actions {
+        assert_eq!(
+            operation(&parent, flag, &old, unexpected),
+            Err(media::UNMATCHED)
+        );
+    }
+    assert_eq!(FileStamp::read(&database).unwrap(), empty);
+    register_sample(&parent, &path);
+    for (flag, name, items, duplicates) in actions {
+        let selected = old.join(name);
+        let bytes = fs::metadata(&selected).unwrap().len();
+        let expected = format!(
+            "status=ready source_bytes={bytes} items={items} unmatched=0 offline=0 duplicates={duplicates}"
+        );
+        let before = FileStamp::read(&database).unwrap();
+        let untouched = fs::read(&database).unwrap();
+        assert_eq!(
+            operation(&parent, flag, &old, |details, _| {
+                assert_eq!(details, expected);
+                Ok(false)
+            }),
+            Ok(None)
+        );
+        let stale = operation(&parent, flag, &old, |details, code| {
+            let saved = parent.join(name);
+            fs::rename(&selected, &saved).unwrap();
+            fs::copy(saved, &selected).unwrap();
+            approve(details, code)
+        });
+        assert_eq!(stale, Err(CHANGED));
+        assert_eq!(FileStamp::read(&database).unwrap(), before);
+        assert!(fs::read(&database).unwrap() == untouched);
+        let stamp = FileStamp::read(&selected).unwrap();
+        assert_eq!(
+            operation(&parent, flag, &old, approve).unwrap().as_deref(),
+            Some("outcome=imported")
+        );
+        let after = FileStamp::read(&database).unwrap();
+        let written = fs::read(&database).unwrap();
+        assert!(written != untouched);
+        assert_eq!(
+            operation(&parent, flag, &old, approve).unwrap().as_deref(),
+            Some("outcome=already-matches")
+        );
+        assert_eq!(FileStamp::read(&database).unwrap(), after);
+        assert!(fs::read(&database).unwrap() == written);
+        assert_eq!(FileStamp::read(&selected).unwrap(), stamp);
+    }
+    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let db = Database::open_read_only(&profile).unwrap();
+    let index = LibraryIndex::open(&db).unwrap();
+    let mut entries = index.view().entries();
+    let entry = entries.next().unwrap();
+    assert!(entry.favorite && entries.next().is_none());
+    let catalog = PlaylistStore::catalog(&db).unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].name, "Iris 0.0.67");
+    let list = PlaylistStore::open(&db, catalog[0].version.id)
+        .unwrap()
+        .unwrap();
+    let rows = list.list().rows();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    assert!(rows.iter().all(|row| row.track.media == entry.key));
+    assert_eq!(rows[0].track.title.as_deref(), Some("Clip A"));
+    assert_eq!(rows[1].track.title.as_deref(), Some("Clip B"));
+    assert!(list.checkpoint().is_none());
+    assert!(!root.join("works").exists() && !root.join("settings.toml").exists());
+    assert_eq!(fs::read(path).unwrap(), b"sample");
+}
+
+#[test]
+fn an_existing_playlist_name_is_not_permission_to_replace_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let root = initialize(&parent);
+    let (old, path) = legacy_media(&parent);
+    register_sample(&parent, &path);
+    let version = {
+        let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+        let mut db = Database::open_current(&profile).unwrap();
+        PlaylistStore::create(&mut db, "Iris 0.0.67".into(), vec![])
+            .unwrap()
+            .list()
+            .version()
+    };
+    let database = root.join("library.sqlite3");
+    let before = FileStamp::read(&database).unwrap();
+    assert_eq!(
+        operation(&parent, "--import-queue", &old, unexpected),
+        Err(CONFLICT)
+    );
+    assert_eq!(FileStamp::read(&database).unwrap(), before);
+    let profile = Profile::reopen(&parent, ProfileMode::Normal, false).unwrap();
+    let db = Database::open_read_only(&profile).unwrap();
+    let catalog = PlaylistStore::catalog(&db).unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].version, version);
+    assert_eq!(catalog[0].rows, 0);
 }
 
 #[test]

@@ -37,6 +37,7 @@ const READ_ONLY: &str = "当前模式仅可查看，复制和导出已停用。"
 pub(super) struct Details {
     owner: Option<LoadId>,
     pixels: Option<(u32, u32)>,
+    pub(super) embedded_sensor: Option<(u32, u32)>,
     source_color: Option<Arc<iris_media::SourceColor>>,
     pending: Option<PathBuf>,
     photo: Option<Photo>,
@@ -84,6 +85,7 @@ impl Details {
         // no exposed dimensions and must not inherit an earlier bitmap's.
         if frame.is_some() {
             self.stats.frame();
+            self.embedded_sensor = update.embedded_sensor;
             self.pixels = if let Some(Frame::Bgra { width, height, .. }) = frame {
                 Some((*width, *height))
             } else {
@@ -96,6 +98,7 @@ impl Details {
                 .take()
                 .filter(|_| {
                     update.state.still_image
+                        && self.embedded_sensor.is_none()
                         && !update.state.animated_image
                         && !update.state.animation_failed
                         && self.pixels.is_some()
@@ -144,6 +147,11 @@ impl Desktop {
             self.video.layout(),
             self.details.captions,
         );
+        if let Some((width, height)) = self.details.embedded_sensor {
+            body.push_str(&format!(
+                "显示内容\tDNG 内嵌 JPEG 预览\n传感器尺寸\t{width} × {height} px\n"
+            ));
+        }
         if let Some(source) = self.details.source_color.as_deref() {
             color::append(&mut body, source);
         }

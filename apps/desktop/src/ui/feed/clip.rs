@@ -7,7 +7,7 @@ use gpui::{Context, Window};
 use iris_app::{
     Action, Command, LoadId, Phase, Player,
     feed::{Locator, View},
-    resources::{ReadPurpose, ReadSource, ResourceId},
+    resources::{ReadHandle, ReadPurpose, ReadSource, ResourceId},
 };
 use iris_base::rt::CancelToken;
 use iris_media::{Playback, VideoOutput};
@@ -61,7 +61,11 @@ impl Trip {
     }
 }
 
-fn prepare(item: ResourceId, owner: &CancelToken) -> Option<TempPath> {
+pub(super) fn pulse_reader(
+    item: ResourceId,
+    purpose: ReadPurpose,
+    owner: &CancelToken,
+) -> Option<ReadHandle> {
     if owner.is_cancelled() {
         return None;
     }
@@ -69,13 +73,18 @@ fn prepare(item: ResourceId, owner: &CancelToken) -> Option<TempPath> {
     let size = bytes.len();
     let source = ReadSource::from_bytes(item, bytes.into()).no_store();
     source.revoke_with(owner).ok()?;
-    let reader = source
+    source
         .grant(
-            ReadPurpose::Open,
+            purpose,
             0..size as u64,
             Instant::now() + Duration::from_secs(30),
         )
-        .ok()?;
+        .ok()
+}
+
+fn prepare(item: ResourceId, owner: &CancelToken) -> Option<TempPath> {
+    let reader = pulse_reader(item, ReadPurpose::Open, owner)?;
+    let size = usize::try_from(reader.size()).ok()?;
     let mut file = Builder::new()
         .prefix("iris-pulse-")
         .suffix(".wav")
@@ -107,11 +116,13 @@ impl Desktop {
         }
         panel.capture();
         let lane = panel.reading.active;
-        let origin = panel.reading.views[lane].clone();
+        let origin = panel.reading.views[lane].return_point();
         let Some(selected) = origin.locator(&panel.reading.source) else {
             return;
         };
-        let owner = CancelToken::new();
+        let Ok(owner) = panel.owner.child() else {
+            return;
+        };
         panel.trip = Some(Trip {
             owner: owner.clone(),
             lane,
@@ -233,6 +244,10 @@ impl Desktop {
     }
 
     fn receive_clip(&mut self, id: LoadId, cx: &mut Context<Self>) {
+        if !self.feed_live() {
+            self.stop_clip(false, cx);
+            return;
+        }
         let Some(p) = &mut self.feed else { return };
         let Some(t) = p.trip.as_mut().filter(|t| t.id() == Some(id)) else {
             return;
@@ -300,11 +315,15 @@ impl Desktop {
                 "未能播放附件，原队列和阅读位置已保留",
                 "Unable to play audio. The previous queue and reading position are unchanged.",
             ));
-            self.stop_clip(true, cx);
+            self.stop_clip(self.feed_live(), cx);
         }
     }
 
     pub(super) fn return_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.feed_live() {
+            self.stop_clip(false, cx);
+            return;
+        }
         let Some(p) = &mut self.feed else { return };
         let Some(t) = &p.trip else { return };
         let lane = t.lane;
@@ -318,8 +337,11 @@ impl Desktop {
             // be far apart. The explicit return follows the selected row.
             if p.reading.views[lane]
                 .top(&p.reading.source)
-                .is_some_and(|(top, _)| top > index)
-                || (p.lists[lane].item_is_below_viewport(index) == Some(true))
+                .is_some_and(|(top, _)| {
+                    top > index
+                        || (top < index
+                            && p.lists[lane].item_is_below_viewport(index) != Some(false))
+                })
             {
                 p.reveal(lane, index);
             }
@@ -331,6 +353,7 @@ impl Desktop {
         }
         window.focus(&p.focus[lane], cx);
         self.stop_clip(true, cx);
+        self.sync_feed_previews(window, cx);
     }
 
     pub(super) fn stop_clip(&mut self, resume: bool, cx: &mut Context<Self>) {

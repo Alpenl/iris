@@ -210,12 +210,12 @@ impl Download {
         let result = shared
             .reader
             .read_at(range.start, (range.end - range.start) as usize);
-        // No-store or Vary can disable sharing during a successful request.
-        // A rejected HTTP request revokes the whole source instead.
-        let no_reuse =
-            !shared.reader.cacheable() && matches!(shared.reader.check(), Err(ReadError::Denied));
+        // Another task may have disabled reuse before this GET could
+        // start. A rejected HTTP request revokes the whole source instead.
+        let not_started = matches!(result, Err(ReadError::Denied))
+            && matches!(shared.reader.check(), Err(ReadError::Denied));
         drop(shared);
-        if no_reuse && matches!(result, Ok(_) | Err(ReadError::Denied)) {
+        if not_started {
             return (self.advance(), other.advance());
         }
         if let Err(error @ (ReadError::Changed | ReadError::InvalidResponse | ReadError::Denied)) =
@@ -228,14 +228,14 @@ impl Download {
             let failed = Err(DownloadError::Read(error));
             return (failed, failed);
         }
-        let result = result.as_deref().map_err(|error| *error);
+        let mut reply = RangeReply::new(result.as_deref().map_err(|error| *error));
         (
-            self.advance_with(Some(result)),
-            other.advance_with(Some(result)),
+            self.advance_with(Some(&mut reply)),
+            other.advance_with(Some(&mut reply)),
         )
     }
 
-    fn advance_with(&mut self, shared: Option<Result<&[u8], ReadError>>) -> Step {
+    fn advance_with(&mut self, shared: Option<&mut RangeReply<'_>>) -> Step {
         let transfer = self.active.as_mut().ok_or(DownloadError::Closed)?;
         let result = transfer.receive(shared);
         let keep = match result {
@@ -251,6 +251,31 @@ impl Download {
             self.cancel();
         }
         result
+    }
+}
+
+/// One response, consumed only after each recipient rechecks its grant,
+/// output and offset. A cancelled or ineligible reader consumes nothing.
+struct RangeReply<'a> {
+    result: Result<&'a [u8], ReadError>,
+    used: bool,
+}
+
+impl<'a> RangeReply<'a> {
+    fn new(result: Result<&'a [u8], ReadError>) -> Self {
+        Self {
+            result,
+            used: false,
+        }
+    }
+
+    fn take(&mut self, reusable: bool) -> Result<Option<&'a [u8]>, ReadError> {
+        let bytes = self.result?;
+        if self.used && !reusable {
+            return Ok(None);
+        }
+        self.used = true;
+        Ok(Some(bytes))
     }
 }
 
@@ -270,16 +295,19 @@ impl Transfer {
         Ok((offset, remaining.min(MAX_READ_BYTES as u64) as usize))
     }
 
-    fn receive(&mut self, shared: Option<Result<&[u8], ReadError>>) -> Step {
+    fn receive(&mut self, shared: Option<&mut RangeReply<'_>>) -> Step {
         let (offset, length) = self.next_range()?;
         let reader = &self.reader;
         let file = &mut self.file;
         if length != 0 {
             let own;
-            let bytes = match shared {
-                Some(Err(error)) => return Err(error.into()),
-                Some(Ok(block)) if reader.cacheable() => block,
-                _ => {
+            let received = match shared {
+                Some(reply) => reply.take(reader.cacheable())?,
+                None => None,
+            };
+            let bytes = match received {
+                Some(block) => block,
+                None => {
                     own = reader.read_at(offset, length)?;
                     &own
                 }
@@ -430,7 +458,7 @@ impl SharedRead {
         let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             // Resource membership includes expiry as well as explicit revocation.
             if let Some(group) = group.upgrade()
-                && group.check().is_err()
+                && group.check_readers().is_err()
             {
                 group.revoke();
             }
@@ -658,6 +686,24 @@ mod tests {
     }
 
     #[test]
+    fn no_store_never_cancels_a_transfer_with_one_active_reader() {
+        let root = tempdir().unwrap();
+        let source = source(ID);
+        let left = start(&source, &root.path().join("one"));
+        let right = start(&source, &root.path().join("two"));
+        let group = SharedRead::new(&left, &right).unwrap();
+        // Simulate the policy change after the request, before the body.
+        // It forbids another combined read but cannot cancel a live save.
+        let _source = source.no_store();
+        assert_eq!(group.reader.check(), Err(ReadError::Denied));
+        left.cancellation().cancel();
+        assert!(!group.reader.cancellation().is_cancelled());
+        assert!(!right.can_pause());
+        right.cancellation().cancel();
+        assert!(group.reader.cancellation().is_cancelled());
+    }
+
+    #[test]
     fn one_reader_can_finish_after_another_cancels_and_unrelated_reads_do_not_share() {
         let root = tempdir().unwrap();
         let first = root.path().join("one");
@@ -703,7 +749,7 @@ mod tests {
             let mut task = start(&source, &path);
             assert_eq!(task.advance(), more());
             assert!(matches!(
-                task.advance_with(Some(response)),
+                task.advance_with(Some(&mut RangeReply::new(response))),
                 Err(DownloadError::Read(
                     ReadError::Changed | ReadError::InvalidResponse
                 ))
@@ -720,7 +766,7 @@ mod tests {
         let mut task = start(&source, &root.path().join("save"));
         assert_eq!(task.advance(), more());
         assert_eq!(
-            task.advance_with(Some(Err(ReadError::Transport))),
+            task.advance_with(Some(&mut RangeReply::new(Err(ReadError::Transport)))),
             Err(DownloadError::WaitingForNetwork)
         );
         let paused = task.pause().unwrap();

@@ -246,11 +246,20 @@ impl Jobs {
         let i = self.position(id)?;
         let work = &self.work[i];
         work.check(host, session, scope)?;
-        if !work.ready() {
+        if !work.ready() || work.control.paused() {
             return Err(Error::Pending);
         }
         if work.record.definition.recipient.is_some()
             || work.record.revision.is_some() != journal.is_some()
+        {
+            return Err(Error::Denied);
+        }
+        // The retained archive can change independently of its selection
+        // while waiting for the desktop to collect a completed local job.
+        if !work
+            .selection
+            .release
+            .same_selection(&host.current(&work.selection.owner)?)
         {
             return Err(Error::Denied);
         }
@@ -276,7 +285,7 @@ impl Jobs {
     ) -> Result<Review, Error> {
         let work = &self.work[self.position(id)?];
         work.check(host, source, scope)?;
-        if !work.ready() {
+        if !work.ready() || work.control.paused() {
             return Err(Error::Pending);
         }
         let recipient = work.record.definition.recipient.ok_or(Error::Denied)?;

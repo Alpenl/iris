@@ -15,6 +15,8 @@ use iris_app::{
 };
 use std::{fs, net::TcpListener, sync::mpsc, time::Duration};
 
+mod readers;
+
 pub(super) fn scratch() -> (Scope, Scratch) {
     let scope = Scope::acquire(Mode::Normal).unwrap();
     let root = SourceRoot::capture(&scope)
@@ -215,15 +217,20 @@ fn a_download_preview_partial_grant_or_cacheable_reader_is_never_a_playback_inpu
     scope.finish().unwrap();
 }
 
-#[test]
-fn bounded_reads_cover_the_last_short_chunk_without_promoting_it_to_an_offline_copy() {
-    let (scope, root) = scratch();
+fn large_pcm() -> Vec<u8> {
     let mut bytes = pcm();
     let data_size = MAX_READ_BYTES as u32;
     bytes[4..8].copy_from_slice(&(data_size + 36).to_le_bytes());
     bytes[40..44].copy_from_slice(&data_size.to_le_bytes());
     bytes.resize(MAX_READ_BYTES + 44, 0);
     bytes[MAX_READ_BYTES..].fill(0x5a);
+    bytes
+}
+
+#[test]
+fn bounded_reads_cover_the_last_short_chunk_without_promoting_it_to_an_offline_copy() {
+    let (scope, root) = scratch();
+    let bytes = large_pcm();
     let size = bytes.len() as u64;
     let source = ReadSource::from_bytes(
         ResourceId {

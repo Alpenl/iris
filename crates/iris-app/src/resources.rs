@@ -271,21 +271,27 @@ impl ReadHandle {
     }
 
     pub fn check(&self) -> Result<(), ReadError> {
+        self.check_readers()?;
+        if self.members.is_some() && !self.cacheable() {
+            return Err(ReadError::Denied);
+        }
+        Ok(())
+    }
+
+    /// A response may disable reuse while an approved transfer is in flight.
+    /// Cancellation still depends on the live readers, not the cache policy.
+    pub(crate) fn check_readers(&self) -> Result<(), ReadError> {
         if self.source.cancel.is_cancelled() || self.cancel.is_cancelled() {
             return Err(ReadError::Revoked);
         }
         let now = Instant::now();
         self.scope.check(now)?;
-        if let Some(members) = &self.members {
-            if !self.cacheable() {
-                return Err(ReadError::Denied);
-            }
-            if !members
+        if let Some(members) = &self.members
+            && !members
                 .iter()
                 .any(|(token, end)| !token.is_cancelled() && now < *end)
-            {
-                return Err(ReadError::Revoked);
-            }
+        {
+            return Err(ReadError::Revoked);
         }
         Ok(())
     }
@@ -331,8 +337,10 @@ impl ReadHandle {
             self.source.cancel.cancel();
             return result;
         }
-        // The authority may have changed between request and delivery.
-        self.check()?;
+        // Recheck authority. An internal transfer that discovers no-store
+        // still owes its first live save the response. Download checks reuse
+        // at each delivery. A new combined request still requires check().
+        self.check_readers()?;
         result
     }
 }

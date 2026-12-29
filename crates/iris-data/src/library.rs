@@ -1,6 +1,6 @@
 //! Local index adapter. The caller selects a directory and supplies its
 //! authorized media entries. No recursive discovery or reading stored paths.
-use crate::db::{Change, Collection, Database, DbError};
+use crate::db::{Change, Collection, Database, DbError, Record};
 use iris_base::fs_util::{FileStamp, is_symlink_or_reparse, open_stamped_file};
 use iris_base::rt::CancelToken;
 use iris_core::{
@@ -731,6 +731,40 @@ impl LibraryIndex {
         self.update(db, base, None, None, |library| {
             Ok(library.observe_remote(id, title)?)
         })
+    }
+
+    /// Prepare only changed favorites, keeping the current header and row
+    /// revisions as preconditions for the importer's single checked commit.
+    pub(crate) fn favorite_changes(
+        mut self,
+        db: &Database<'_>,
+        keys: impl Iterator<Item = MediaKey>,
+    ) -> Result<Vec<(String, Record)>, DbError> {
+        let mut changes = Vec::new();
+        for key in keys {
+            if self.library.get(key).ok_or(DbError::Stale)?.favorite {
+                continue;
+            }
+            self.library
+                .mark(key, Mark::Favorite(true))
+                .map_err(|_| DbError::Stale)?;
+            let entry = self.library.get(key).ok_or(DbError::Stale)?;
+            changes.push((
+                format!("{ITEMS}{}", key.content.0),
+                Record {
+                    revision: *self.versions.get(&key.content).ok_or(DbError::Stale)?,
+                    value: StoredEntry::encode(entry)?,
+                },
+            ));
+        }
+        if !changes.is_empty() {
+            let header = db.get(Collection::Library, HEADER)?.ok_or(DbError::Stale)?;
+            if Some(header.revision) != self.base.version {
+                return Err(DbError::Stale);
+            }
+            changes.push((HEADER.to_owned(), header));
+        }
+        Ok(changes)
     }
 
     pub fn mark(

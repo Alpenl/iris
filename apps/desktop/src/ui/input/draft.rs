@@ -122,6 +122,14 @@ impl Draft {
             Purpose::Search { english } | Purpose::NoteSearch { english } => {
                 (240, search_error(english))
             }
+            Purpose::FeedDraft { english } => (
+                iris_app::feed::DRAFT_BYTES,
+                if english {
+                    "Use one line of up to 512 bytes."
+                } else {
+                    "请使用单行文字，最多 512 字节。"
+                },
+            ),
             Purpose::Source => (240, "请使用单行目录地址，最多 240 字节"),
             Purpose::Feedback | Purpose::Study | Purpose::NoteEdit { .. } => (
                 4 * FeedbackPreview::MAX_CHARS,
@@ -147,7 +155,10 @@ impl Draft {
         }
         if matches!(
             self.purpose,
-            Purpose::Feedback | Purpose::Study | Purpose::NoteEdit { .. }
+            Purpose::Feedback
+                | Purpose::Study
+                | Purpose::NoteEdit { .. }
+                | Purpose::FeedDraft { .. }
         ) {
             // A replacement can join graphemes on either side. Validate the
             // complete result before changing the draft, selection or IME mark.
@@ -159,7 +170,10 @@ impl Draft {
             }
             if next.graphemes(true).any(|g| g.len() > usize::from(u8::MAX)) {
                 self.error = Some(
-                    if matches!(self.purpose, Purpose::NoteEdit { english: true }) {
+                    if matches!(
+                        self.purpose,
+                        Purpose::NoteEdit { english: true } | Purpose::FeedDraft { english: true }
+                    ) {
                         "A combined character is too long. Simplify it and try again."
                     } else {
                         "单个组合字符过长，请简化后重试"
@@ -225,6 +239,7 @@ mod tests {
         for (purpose, count) in [
             (Purpose::NoteEdit { english: true }, 4000),
             (Purpose::NoteSearch { english: false }, 80),
+            (Purpose::FeedDraft { english: true }, 170),
         ] {
             let mut draft = Draft {
                 purpose,

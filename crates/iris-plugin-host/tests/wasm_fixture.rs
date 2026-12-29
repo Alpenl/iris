@@ -176,6 +176,39 @@ fn install_wasm_fixture() {
     export(Path::new(&path)).expect("expected an empty private directory under the temp root");
 }
 
+/// Two independently signed inert consumers for the desktop model exercise.
+/// No guest code is invoked: the CPU weights and PCM belong to the local host.
+#[test]
+#[ignore = "requires an empty private IRIS_JOBS_FIXTURE_DIR under the temporary directory"]
+fn install_jobs_pair() {
+    let output = env::var_os("IRIS_JOBS_FIXTURE_DIR").expect("set IRIS_JOBS_FIXTURE_DIR");
+    let root = output_dir(Path::new(&output)).expect("empty private directory under temp");
+    for id in ["sample.model-a", "sample.model-b"] {
+        let folder = root.join(id);
+        private_dir(&folder).unwrap();
+        let manifest = serde_json::json!({
+            "id": id, "name":"Local model exercise", "version":VERSION,
+            "api_version":"0.0.9", "protocol":2, "abi":2, "entry":"plugin.wasm",
+            "permissions":["read_state","read_media_audio"]
+        });
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("plugin.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"\0asm\x01\0\0\0").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let checked = inspect_archive(&bytes).unwrap();
+        assert_eq!(checked.id, id);
+        assert_eq!(
+            checked.permissions,
+            [Capability::ReadState, Capability::ReadMediaAudio]
+        );
+        export_release(&folder, &bytes, id, "offline/jobs-fixture").unwrap();
+    }
+}
+
 /// Only the explicitly selected example archive may use this exercise.
 /// Sign its exact reviewed bytes. Never rebuild or modify its Wasm payload.
 #[test]

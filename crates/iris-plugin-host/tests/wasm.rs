@@ -1,6 +1,9 @@
 //! Real Pulley execution, ZIP installation and Session/Runtime checks.
 //! Only the external release decision is substituted in this test. The
 //! checked-in guides archive is pinned to a0453e73, never recompiled here.
+#[path = "wasm/playback.rs"]
+mod playback;
+
 use iris_api::v2::{Capability, ErrorCode, HostCommand, pack};
 use iris_base::text::hex_encode;
 use iris_core::ProfileMode;
@@ -167,13 +170,17 @@ fn probe_with_body(name: &str, reply: &str, extra: &str) -> Vec<u8> {
     let manifest = serde_json::json!({"id":"probe.test","name":name,"version":"0.0.1",
         "api_version":"0.0.9","entry":"plugin.wasm","protocol":2,"abi":2,
         "commands":[{"id":"show","title":"Show"}],"permissions":["notifications","ui_overlay"]});
+    archive(&manifest, &module)
+}
+
+fn archive(manifest: &serde_json::Value, module: &[u8]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("plugin.json", SimpleFileOptions::default())
         .unwrap();
     zip.write_all(manifest.to_string().as_bytes()).unwrap();
     zip.start_file("plugin.wasm", SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(&module).unwrap();
+    zip.write_all(module).unwrap();
     zip.finish().unwrap().into_inner()
 }
 

@@ -10,8 +10,8 @@ pub(crate) use viewer::ViewerWork;
 use crate::{
     grants::{Binding, Scope},
     install::{InstalledPackage, ReleaseVerifier, VerifiedSource},
-    manifest::Registration,
-    runtime::{Completion, Invocation, PHOTO_COMPARE, comparison_requested},
+    manifest::{ManifestIndex, Registration},
+    runtime::{Completion, Invocation, PHOTO_COMPARE, Runtime, Subscription, comparison_requested},
 };
 use guest::{Gate, Guest, State};
 use iris_api::{
@@ -117,6 +117,54 @@ impl Executor {
         invocation: Invocation,
     ) -> Completion {
         self.dispatch(package, trust, invocation, Mode::Control)
+    }
+
+    /// Consume at most one bounded event on a previously activated control
+    /// store. Background worker only. No guest can be created or reactivated
+    /// by playback, and an event cannot authorize even a notification.
+    pub fn deliver_playback(
+        &mut self,
+        package: &InstalledPackage,
+        trust: &impl ReleaseVerifier,
+        runtime: &mut Runtime,
+        index: &ManifestIndex,
+        current: Scope,
+        subscription: &Subscription,
+    ) -> Result<bool, ErrorCode> {
+        let active = self.active.as_mut().ok_or(ErrorCode::Denied)?;
+        if active.scope != current
+            || !package.matches_registration(&active.owner)
+            || active.source != *package.source()
+            || active.digest != package.sha256()
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let (binding, guest) = active.control.as_mut().ok_or(ErrorCode::Denied)?;
+        if binding.access().capability != Capability::ReadState {
+            return Err(ErrorCode::Denied);
+        }
+        let mut attempted = false;
+        let result = runtime.deliver_playback(
+            index,
+            current,
+            subscription,
+            binding,
+            &active.worker,
+            |lease, event| {
+                attempted = true;
+                let input = playback_window(current, event)?;
+                package.verify(trust).map_err(|_| ErrorCode::Denied)?;
+                guest.rearm(Gate::new(lease, &self.timer))?;
+                let bytes = guest.invoke(&input)?;
+                package.verify(trust).map_err(|_| ErrorCode::Denied)?;
+                response(bytes, package, Mode::Control, Capability::ReadState)
+                    .map(|(reply, _)| reply)
+            },
+        );
+        if attempted && result.is_err() {
+            self.active = None;
+        }
+        result
     }
 
     /// Explicit offline preview. Only notification commands can be shown.
@@ -277,6 +325,30 @@ fn request(
     window(job.scope(), event)
 }
 
+fn playback_window(scope: Scope, event: HostEvent<()>) -> Result<Vec<u8>, ErrorCode> {
+    let generation = match &event {
+        HostEvent::StateChanged { generation, .. }
+        | HostEvent::Tick { generation, .. }
+        | HostEvent::Seeked { generation, .. }
+        | HostEvent::MediaEnded { generation }
+        | HostEvent::MediaClosed { generation } => *generation,
+        _ => return Err(ErrorCode::Denied),
+    };
+    let Scope::Normal {
+        window,
+        view,
+        media,
+        ..
+    } = scope
+    else {
+        return Err(ErrorCode::Denied);
+    };
+    if generation.media != Id(media) || generation.context != Id(view) {
+        return Err(ErrorCode::StaleHandle);
+    }
+    envelope(window, generation, event)
+}
+
 fn window(scope: Scope, event: HostEvent<()>) -> Result<Vec<u8>, ErrorCode> {
     let Scope::Normal {
         window,
@@ -287,13 +359,25 @@ fn window(scope: Scope, event: HostEvent<()>) -> Result<Vec<u8>, ErrorCode> {
     else {
         return Err(ErrorCode::Denied);
     };
-    let message = HostEvent::Window {
-        window: Id(window),
-        generation: Generation {
+    envelope(
+        window,
+        Generation {
             media: Id(media),
             context: Id(view),
             ..Generation::default()
         },
+        event,
+    )
+}
+
+fn envelope(
+    window: u64,
+    generation: Generation,
+    event: HostEvent<()>,
+) -> Result<Vec<u8>, ErrorCode> {
+    let message = HostEvent::Window {
+        window: Id(window),
+        generation,
         body: Box::new(event),
     };
     bounded_json::encode(&message, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)

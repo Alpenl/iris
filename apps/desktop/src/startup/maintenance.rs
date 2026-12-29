@@ -2,6 +2,7 @@
 //! command-line switch that can bypass reviewing this particular operation.
 mod command;
 mod inventory;
+mod media;
 #[cfg(test)]
 mod tests;
 
@@ -11,9 +12,11 @@ use command::{Action, Request};
 use inventory::Inventory;
 use iris_base::{fs_util::new_file::checkpoint_digest, text::hex_encode};
 use iris_data::{
-    Profile, ProfileMode, backup,
+    Profile, ProfileMode,
+    annotations::FrameIssue,
+    backup,
     db::{Database, DbError},
-    import::{self, ImportError, Outcome, Status},
+    import::{self, ImportError, Outcome, Status, media::Selection},
 };
 use std::{
     ffi::OsString,
@@ -113,7 +116,9 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
                     Action::Restore => "Restore the missing library to its original profile. Keep the original profile identity.",
                     Action::Repair => "Fill in missing originals for unchanged records. The library will not be replaced.",
                     Action::Preferences => "Copy supported preferences only. Accounts and permissions stay unchanged.",
-                    Action::Note(_) => "Copy one note and verified frames. Media files will not be opened or matched.",
+                    Action::Favorites => "Mark favorites in the existing library only. No media or playback history will be copied.",
+                    Action::Queue => "Copy the queue into a separate playlist. Keep repeated entries and leave playback settings unchanged.",
+                    Action::Note(_) => "Copy one note and verified frames. Missing and damaged frames are skipped. Media files will not be opened or matched.",
                 };
                 writeln!(
                     io::stderr().lock(),
@@ -261,13 +266,25 @@ fn execute(
             }
             imported(plan.confirm(&profile).map_err(import_error)?)
         }
+        Action::Favorites => {
+            return media::migrate(&folder, &profile, Selection::Favorites, approve);
+        }
+        Action::Queue => return media::migrate(&folder, &profile, Selection::Queue, approve),
         Action::Note(stem) => {
             let mut db = Database::open_current(&profile).map_err(database_error)?;
             // An offline import grants no permission to open or match media.
             let mut plan =
                 import::notes::preview(&folder, stem, &db, None).map_err(import_error)?;
+            let mut missing = 0;
+            let mut damaged = 0;
+            for issue in plan.issues() {
+                match issue {
+                    FrameIssue::Missing(_) => missing += 1,
+                    FrameIssue::Damaged(_) => damaged += 1,
+                }
+            }
             let details = format!(
-                "status={} source_bytes={} write_bytes={} issues={} unmatched={}",
+                "status={} source_bytes={} write_bytes={} issues={} missing_frames={missing} damaged_frames={damaged} unmatched={}",
                 status(plan.status())?,
                 plan.source_bytes(),
                 plan.write_bytes(),

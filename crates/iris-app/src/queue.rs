@@ -275,7 +275,10 @@ impl Player {
         if self.queue.playback.interrupted() {
             // A manually queued interruption returns to the source successor.
             // Repeating a source must never loop an ephemeral insert.
-            if self.queue.cursor + 1 < len
+            // A singleton has no distinct successor. Use the same one-time
+            // return as manual Next, including its ordinary grant checks.
+            if len == 1
+                || self.queue.cursor + 1 < len
                 || matches!(
                     self.queue.order,
                     PlaybackMode::RepeatAll | PlaybackMode::Shuffle

@@ -29,8 +29,16 @@ fn browsing_two_views_does_not_replace_music_or_resume_a_manually_paused_session
         panes[1].select(source.rows()[7]);
         panes[1].next_attachment(&source);
         panes[1].remember_top(&source, 7, 14.);
-        let origin = panes[1].clone();
+        let origin = panes[1].return_point();
         let selected = origin.locator(&source).unwrap();
+        let before_reading = targets.selection();
+        panes[1].expanded = Some(8);
+        let preview = panes[1].expanded_locator(&source).unwrap();
+        panes[1]
+            .keep_draft(&source, selected, "first edit")
+            .unwrap();
+        assert_eq!(panes[1].preview_index(&source, preview), Some(7));
+        assert_eq!(targets.selection(), before_reading);
         // Reading and focus changes do not acquire the media key.
         for paused in [true, false] {
             assert_eq!(targets.target(), Some(original));
@@ -69,11 +77,19 @@ fn browsing_two_views_does_not_replace_music_or_resume_a_manually_paused_session
             ));
             targets.observe(clip, attachment.phase(), &[Receipt::Applied(manual)]);
         }
+        let before_browsing = targets.selection();
+        panes[1]
+            .keep_draft(&source, selected, "edited while listening")
+            .unwrap();
         panes[1].select(source.rows()[14]);
         panes[1].save(&source);
         panes[1].expanded = Some(15);
+        let late = panes[1].expanded_locator(&source).unwrap();
         for edit in [Edit::Prepend, Edit::SwapAttachments, Edit::Reverse] {
             source.edit(source.version(), edit, &mut panes).unwrap();
+            assert_eq!(panes[1].preview_index(&source, preview), None);
+            assert_eq!(panes[1].preview_index(&source, late), source.index(15));
+            assert_eq!(targets.selection(), before_browsing);
         }
         assert!(attachment.close());
         targets.retire(clip);
@@ -86,6 +102,12 @@ fn browsing_two_views_does_not_replace_music_or_resume_a_manually_paused_session
         );
         assert_eq!(panes[0].selected(), 1);
         assert_eq!(panes[1].expanded, Some(15));
+        assert_eq!(
+            panes[1].draft(&source, source.rows()[at]),
+            Some("edited while listening")
+        );
+        assert_eq!(panes[0].draft(&source, source.rows()[at]), None);
+        assert_eq!(panes[1].preview_index(&source, late), source.index(15));
         assert_eq!(panes[1].restore(&source), Ok(source.index(15).unwrap()));
         let resume = targets.resume(pause);
         assert_eq!(resume, !user_paused);
@@ -96,6 +118,9 @@ fn browsing_two_views_does_not_replace_music_or_resume_a_manually_paused_session
             assert_eq!(targets.target(), Some(original));
         }
         assert_eq!(music.phase() == Phase::Paused, user_paused);
+        let after_return = targets.selection();
+        assert_eq!(targets.observe(clip, Phase::Playing, &[]), None);
+        assert_eq!(targets.selection(), after_return);
         assert_eq!(music.state().position, Duration::from_secs(28));
         let Some(QueueAction::Open(second)) = music.step_queue(QueueStep::Next) else {
             panic!("music queue replaced")

@@ -30,6 +30,9 @@ pub(super) enum Purpose {
     NoteSearch {
         english: bool,
     },
+    FeedDraft {
+        english: bool,
+    },
     NoteEdit {
         english: bool,
     },
@@ -321,6 +324,21 @@ impl Render for SingleLine {
                 },
                 "notes-search-hint",
                 "notes-search-text",
+            ),
+            Purpose::FeedDraft { english } => (
+                "feed-draft-field",
+                if english {
+                    "Private draft for this row"
+                } else {
+                    "当前转帖的临时草稿"
+                },
+                if english {
+                    "One line, up to 512 bytes. Enter or Esc keeps it in this window."
+                } else {
+                    "单行最多 512 字节。回车或 Esc 在此窗口保留草稿。"
+                },
+                "feed-draft-hint",
+                "feed-draft-text",
             ),
             Purpose::NoteEdit { english } => (
                 "notes-edit-field",

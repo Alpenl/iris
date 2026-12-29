@@ -273,6 +273,147 @@ fn one_local_item_can_be_interrupted_and_return_to_its_original_grant() {
 }
 
 #[test]
+fn a_single_local_anchor_is_reopened_once_after_the_last_insert_ends() {
+    let mut player = Player::default();
+    let batch = LocalBatch::route([LocalInput::File(path(1)), LocalInput::Listed(path(3))]);
+    let first = player.open_batch(&batch, 0).unwrap();
+    assert!(player.observe(first.id(), State::default()));
+    assert_eq!(player.playback_mode(), PlaybackMode::Pause);
+    player
+        .play_next(first.id(), PROFILE, &[key(2), key(2)])
+        .unwrap();
+    let ended = State {
+        ended: true,
+        ..State::default()
+    };
+    let mut playing = first.id();
+    for _ in 0..2 {
+        assert!(player.observe(playing, ended));
+        let next = resolving(player.advance_on_eof(playing));
+        assert!(player.advance_on_eof(playing).is_none());
+        let insert = resolve(&mut player, next, 2);
+        assert_ne!(insert, playing);
+        assert!(!player.follows_batch(&batch));
+        playing = insert;
+    }
+    assert!(player.observe(playing, ended));
+    let Some(QueueAction::Open(back)) = player.advance_on_eof(playing) else {
+        panic!("natural insert EOF must return to the sole user-selected file");
+    };
+    assert_eq!(back.path(), first.path());
+    assert_ne!(back.id(), first.id());
+    assert!(player.follows_batch(&batch));
+    assert_eq!(player.queue_order().collect::<Vec<_>>(), [0]);
+    assert!(player.advance_on_eof(playing).is_none());
+    assert!(player.observe(back.id(), ended));
+    assert!(player.advance_on_eof(back.id()).is_none());
+    assert!(player.step_queue(QueueStep::Next).is_none());
+}
+
+#[test]
+fn returning_to_a_single_registered_source_rechecks_its_grant() {
+    let mut player = Player::default();
+    let source = SourceBrowser::new(PROFILE, [key(1)]).unwrap();
+    let first = player
+        .play_source(&source, &source.row(0).unwrap())
+        .unwrap();
+    let anchor = resolve(&mut player, first, 1);
+    player.play_next(anchor, PROFILE, &[key(4)]).unwrap();
+    let request = resolving(player.step_queue(QueueStep::Next));
+    let insert = resolve(&mut player, request, 4);
+    let ended = State {
+        ended: true,
+        ..State::default()
+    };
+    assert!(player.observe(insert, ended));
+    let back = resolving(player.advance_on_eof(insert));
+    assert_eq!(back.media(), key(1));
+    assert!(matches!(
+        player.resolve_playlist(back, &library(Some(1)), PlaylistGrant::Local(path(1))),
+        Err(PlaylistError::Unavailable)
+    ));
+    assert!(player.is_current(insert));
+    assert!(player.advance_on_eof(insert).is_none());
+    let retry = player.retry_playlist().unwrap();
+    let restored = resolve(&mut player, retry, 1);
+    assert_ne!(restored, anchor);
+    assert!(player.observe(restored, ended));
+    assert!(player.advance_on_eof(restored).is_none());
+}
+
+#[test]
+fn an_edit_during_an_insert_follows_the_occurrence_and_resume_omits_the_insert() {
+    let mut list = list();
+    let mut player = Player::default();
+    let second_copy = list.select(2).unwrap();
+    let first_copy = list.select(0).unwrap();
+    let request = player.play_playlist(&list, second_copy).unwrap();
+    let anchor = resolve(&mut player, request, 1);
+    player.play_next(anchor, PROFILE, &[key(4)]).unwrap();
+    let request = resolving(player.step_queue(QueueStep::Next));
+    let insert = resolve(&mut player, request, 4);
+    let before = player.playlist_checkpoint().unwrap();
+    list.move_before(second_copy, Some(first_copy.row)).unwrap();
+    player.update_playlist(second_copy.version, &list).unwrap();
+    let saved = player.playlist_checkpoint().unwrap();
+    assert_eq!(saved.selected, list.select(0).unwrap());
+    assert_eq!(saved.selected.row, second_copy.row);
+    assert!(player.play_playlist(&list, second_copy).is_err());
+    assert!(player.is_current(insert));
+    let mut restarted = Player::default();
+    assert!(restarted.resume_playlist(&list, before).is_err());
+    let request = restarted.resume_playlist(&list, saved).unwrap();
+    assert!(restarted.playlist_checkpoint().is_none());
+    resolve(&mut restarted, request, 1);
+    assert_eq!(restarted.playlist_checkpoint(), Some(saved));
+    assert!(player.observe(
+        insert,
+        State {
+            ended: true,
+            ..State::default()
+        }
+    ));
+    let next = resolving(player.advance_on_eof(insert));
+    resolve(&mut player, next, 1);
+    let resumed_next = resolving(restarted.step_queue(QueueStep::Next));
+    resolve(&mut restarted, resumed_next, 1);
+    for session in [&player, &restarted] {
+        assert_eq!(
+            session.playlist_checkpoint().unwrap().selected.row,
+            first_copy.row
+        );
+        assert_eq!(session.queue_row(), Some(1));
+    }
+}
+
+#[test]
+fn a_duplicate_insert_does_not_borrow_the_directory_anchor_or_a_reordered_row() {
+    let mut player = Player::default();
+    let mut source = SourceBrowser::new(PROFILE, [key(1), key(1), key(2)]).unwrap();
+    let selected = source.row(1).unwrap();
+    let request = player.play_source(&source, &selected).unwrap();
+    assert_eq!(player.source_target(&source), Some(1));
+    let first = resolve(&mut player, request, 1);
+    player.play_next(first, PROFILE, &[key(1)]).unwrap();
+    let insert = resolving(player.step_queue(QueueStep::Next));
+    assert_eq!(player.source_target(&source), None);
+    assert_eq!(player.queue_target(), Some(1));
+    resolve(&mut player, insert, 1);
+    assert_eq!(player.source_target(&source), None);
+    let back = resolving(player.step_queue(QueueStep::Previous));
+    assert_eq!(player.source_target(&source), Some(1));
+    resolve(&mut player, back, 1);
+    source.reorder(&[RowId(2), RowId(1), RowId(3)]).unwrap();
+    assert_eq!(source.row(1).unwrap().media(), selected.media());
+    assert_eq!(player.source_target(&source), None);
+    assert!(player.play_source(&source, &selected).is_err());
+    let current = source.row(0).unwrap();
+    let new = player.play_source(&source, &current).unwrap();
+    assert_eq!(player.source_target(&source), Some(0));
+    resolve(&mut player, new, 1);
+}
+
+#[test]
 fn a_delivery_from_another_window_or_a_prior_local_filename_is_rejected() {
     let mut a = Player::default();
     let mut b = Player::default();

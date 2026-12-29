@@ -3,6 +3,10 @@
 use crate::{startup::Mode, ui::account::local_status};
 use iris_app::diagnostics::{Channel, Diagnostics, Fault, LocalPreview, Status};
 
+#[cfg(any(test, feature = "devtools"))]
+mod receiver;
+#[cfg(feature = "devtools")]
+pub(super) mod rehearsal;
 #[cfg(test)]
 mod replay;
 

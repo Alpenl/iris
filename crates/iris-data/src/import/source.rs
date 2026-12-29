@@ -21,13 +21,16 @@ pub(super) struct Identity {
 #[derive(PartialEq, Eq)]
 pub(super) struct Version {
     pub identity: Identity,
-    pub settings: FileStamp,
+    pub file: FileStamp,
+    name: &'static str,
+    store_lock: Option<(&'static str, FileStamp)>,
 }
 
 pub(super) struct Snapshot {
     pub version: Version,
     pub bytes: Vec<u8>,
     _locks: [File; 2],
+    _store: Option<File>,
 }
 
 pub(super) fn directory(selected: &Path) -> Result<PathBuf, ImportError> {
@@ -107,9 +110,25 @@ impl Identity {
 
 impl Snapshot {
     pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
+        Self::read_file(selected, target, LEGACY_SETTINGS, None, MAX_BYTES)
+    }
+
+    pub(super) fn read_file(
+        selected: &Path,
+        target: &Path,
+        name: &'static str,
+        lock: Option<&'static str>,
+        limit: usize,
+    ) -> Result<Self, ImportError> {
         let (source, locks) = Identity::acquire(selected, target)?;
-        let (file, settings) = open(&source.root.join(LEGACY_SETTINGS))?;
-        let bytes = fs_util::read_file_bounded(&file, MAX_BYTES).map_err(|e| {
+        let (guard, store_lock) = if let Some(lock) = lock {
+            let (guard, stamp) = share(&source.root.join(lock))?;
+            (Some(guard), Some((lock, stamp)))
+        } else {
+            (None, None)
+        };
+        let (file, stamp) = open(&source.root.join(name))?;
+        let bytes = fs_util::read_file_bounded(&file, limit).map_err(|e| {
             if e.kind() == ErrorKind::InvalidData {
                 InvalidSource
             } else {
@@ -119,10 +138,13 @@ impl Snapshot {
         let snapshot = Self {
             version: Version {
                 identity: source,
-                settings,
+                file: stamp,
+                name,
+                store_lock,
             },
             bytes,
             _locks: locks,
+            _store: guard,
         };
         snapshot.verify()?;
         Ok(snapshot)
@@ -131,11 +153,18 @@ impl Snapshot {
     pub fn verify(&self) -> Result<(), ImportError> {
         let version = &self.version;
         version.identity.verify()?;
+        if let Some((lock, stamp)) = &version.store_lock {
+            let path = version.identity.root.join(lock);
+            single_file(&path)
+                .map_err(|_| SourceChanged)?
+                .ok_or(SourceChanged)?;
+            FileStamp::verify(&path, Some(stamp)).map_err(|_| SourceChanged)?;
+        }
         // Include unrecognized values when checking for edits, but never
         // expose them to the preview or persist them in Next.
-        let path = version.identity.root.join(LEGACY_SETTINGS);
+        let path = version.identity.root.join(version.name);
         let (file, stamp) = open(&path)?;
-        if stamp != version.settings
+        if stamp != version.file
             || !fs_util::file_matches_bytes(file, &self.bytes).map_err(|_| SourceChanged)?
         {
             return Err(SourceChanged);

@@ -40,6 +40,8 @@ impl Command {
             Recording(false) => ("feedback-pause-errors", "暂停本窗口的错误计数"),
             Recording(true) => ("feedback-resume-errors", "恢复本窗口的错误计数"),
             Privacy => ("feedback-privacy", "自动上报与隐私"),
+            #[cfg(feature = "devtools")]
+            Rehearse(action) => action.label(),
             IncludeErrors => ("feedback-include-errors", "附上以上错误摘要"),
             DetachErrors => ("feedback-detach-errors", "移除错误摘要"),
             ClearErrors => ("feedback-clear-errors", "清空错误计数"),
@@ -52,7 +54,7 @@ fn button(d: &Feedback, cmd: Command, focus: &FocusHandle, cx: &Context<Desktop>
     let (id, label) = cmd.label(d);
     let origin = focus.clone();
     let primary = matches!(cmd, Command::Review | Command::Export | Command::Keep);
-    command_button(id, label, focus, cx, move |view, window, cx| {
+    let button = command_button(id, label, focus, cx, move |view, window, cx| {
         view.feedback_action(&origin, window, cx)
     })
     .border_1()
@@ -63,8 +65,18 @@ fn button(d: &Feedback, cmd: Command, focus: &FocusHandle, cx: &Context<Desktop>
     .cursor_pointer()
     .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(0xffffff)))
     .focus_visible(|v| v.border_color(rgb(0xffffff)))
-    .child(label)
-    .into_any_element()
+    .child(label);
+    #[cfg(feature = "devtools")]
+    let button = match cmd {
+        Command::Rehearse(action) => button.when_some(action.toggled(), |v, on| {
+            v.role(Role::Switch)
+                .aria_toggled(on.into())
+                .aria_description("仅限本机合成数据，关闭立即清除该项待发内容。")
+                .child(if on { " 已开启" } else { " 已关闭" })
+        }),
+        _ => button,
+    };
+    button.into_any_element()
 }
 
 fn picture_name(picture: &Picture) -> String {
@@ -253,6 +265,17 @@ impl Desktop {
                 )
             }
             Page::Privacy => {
+                #[cfg(feature = "devtools")]
+                if let Some(trial) = &d.rehearsal {
+                    return (
+                        "自动上报演练（仅内存）",
+                        content.child(self.feedback_document(
+                            d,
+                            "本机模拟接收方",
+                            trial.document(),
+                        )),
+                    );
+                }
                 let services = privacy::services(self.mode, &self.diagnostics);
                 (
                     "自动上报与隐私",
@@ -325,6 +348,8 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let current = d.owner == self.feedback_owner();
+        #[cfg(feature = "devtools")]
+        let current = current && (d.rehearsal.is_none() || self.is_dev_profile(cx));
         let (title, body) = if current {
             self.feedback_body(d)
         } else {

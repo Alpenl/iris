@@ -61,6 +61,14 @@ impl SourceBrowser {
         })
     }
 
+    fn origin(&self) -> Origin {
+        Origin::Source {
+            profile: self.profile,
+            scope: self.scope,
+            revision: self.revision,
+        }
+    }
+
     pub fn profile(&self) -> ProfileId {
         self.profile
     }
@@ -109,6 +117,18 @@ impl SourceBrowser {
 }
 
 impl Player {
+    /// The source cursor remains parked during an insert. It is neither
+    /// the displayed target nor a grant for the temporary occurrence.
+    pub fn source_target(&self, browser: &SourceBrowser) -> Option<usize> {
+        let queue = &self.queue;
+        if queue.playback.interrupted() || queue.playback.origin != Some(browser.origin()) {
+            return None;
+        }
+        let entry = queue.entries.get(queue.cursor)?;
+        let row = browser.row(entry.row)?;
+        (entry.destination.registered()? == (row.id(), row.media())).then_some(entry.row)
+    }
+
     pub fn play_source(
         &mut self,
         browser: &SourceBrowser,
@@ -118,11 +138,7 @@ impl Player {
             return Err(PlaylistError::Stale);
         }
         self.queue.install(
-            Origin::Source {
-                profile: browser.profile,
-                scope: browser.scope,
-                revision: browser.revision,
-            },
+            browser.origin(),
             browser.rows.iter().copied(),
             selected.id,
             None,

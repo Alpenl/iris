@@ -61,6 +61,10 @@ impl Desktop {
             Item::Adjust(change) => format!("appearance-{}", change.id()),
             Item::Page(Page::Guide) => "palette-guide".into(),
             Item::Page(Page::Account) => "palette-account".into(),
+            #[cfg(feature = "devtools")]
+            Item::Page(Page::AccountTrial) => "palette-account-trial".into(),
+            #[cfg(feature = "devtools")]
+            Item::Trial(choice) => choice.id().into(),
             _ => format!("palette-row-{index}"),
         };
         let origin = row.focus.clone();
@@ -104,6 +108,14 @@ impl Desktop {
                     a.english(),
                     &self.diagnostics,
                 ));
+            }
+            #[cfg(feature = "devtools")]
+            Page::AccountTrial => {
+                let trial = panel.nav.trial.as_ref()?;
+                let profile = self.profile.as_ref()?;
+                return (self.palette_menu(cx).permits(Item::Page(Page::AccountTrial))
+                    && trial.owns(profile.profile_id(),profile.session_id()))
+                    .then(||trial.summary(a.english(),std::time::Instant::now()));
             }
             Page::Decode => return Some(self.decode_tip()),
             Page::Color => a.label(
@@ -206,6 +218,7 @@ impl Desktop {
                 v.child(
                     div()
                         .id("palette-status")
+                        .accessibility_id("palette-status")
                         .role(Role::Status)
                         .aria_label(text)
                         .text_color(rgb(p.muted))

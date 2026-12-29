@@ -125,3 +125,163 @@ fn paging_and_mutations_stop_at_the_budget_without_consuming_another_revision() 
     assert_eq!(f.rows().len(), LIMIT);
     assert_eq!(f.version(), last);
 }
+
+#[test]
+fn attachment_return_requires_the_original_session_and_the_exact_repost() {
+    let feed = Feed::new(7, 9);
+    let mut pane = View::new(&feed);
+    let first = pane.return_point();
+    pane.select(feed.rows()[7]);
+    pane.remember_top(&feed, 6, 32.);
+    pane.expanded = Some(8);
+    let selected = pane.locator(&feed).unwrap();
+    pane.keep_draft(&feed, selected, "private").unwrap();
+    let origin = pane.return_point();
+    assert_eq!(origin.draft(&feed, feed.rows()[7]), None);
+    assert_eq!(
+        feed.resolve(Locator {
+            revision: 0,
+            ..selected
+        }),
+        Err(Error::Stale)
+    );
+
+    let mut current = View::new(&feed);
+    assert_eq!(current.back(&feed, selected, &first), Err(Error::Stale));
+    assert_eq!(current.selected(), first.selected());
+    let mut later = Feed::new(7, 10);
+    assert_eq!(later.resolve(selected), Ok(7));
+    let mut reopened = View::new(&later);
+    let before = reopened.locator(&later);
+    assert_eq!(reopened.back(&later, selected, &origin), Err(Error::Stale));
+    assert_eq!(reopened.locator(&later), before);
+    assert_eq!(pane.top(&later), None);
+    assert_eq!(pane.preview_index(&later, selected), None);
+    assert_eq!(pane.draft(&later, later.rows()[7]), None);
+    assert_eq!(
+        pane.keep_draft(&later, selected, "replace"),
+        Err(Error::Stale)
+    );
+    let version = later.version();
+    assert_eq!(
+        later.edit(version, Edit::Prepend, std::slice::from_mut(&mut pane)),
+        Err(Error::Stale)
+    );
+    assert_eq!(later.version(), version);
+
+    // Use the same profile, session, occurrences and object numbers. Only
+    // the account in the underlying resource identifiers changed.
+    let mut other = Feed::new(7, 9);
+    for row in &mut other.rows {
+        row.post.account = 41;
+        for audio in &mut row.attachments {
+            audio.account = 41;
+        }
+    }
+    let mut active = View::new(&other);
+    assert_eq!(active.back(&other, selected, &origin), Err(Error::Stale));
+    assert_eq!(other.resolve(selected), Err(Error::DifferentContent));
+    assert_eq!(pane.draft(&other, other.rows()[7]), None);
+    assert_eq!(pane.top(&other), None);
+    assert_eq!(pane.preview_index(&other, selected), None);
+    pane.select(other.rows()[1]);
+    assert_eq!(pane.locator(&feed), Some(selected));
+    assert_eq!(pane.draft(&feed, feed.rows()[7]), Some("private"));
+}
+
+#[test]
+fn late_preview_relocates_only_the_expanded_occurrence_and_keeps_both_panes_drafts() {
+    let mut feed = Feed::new(3, 5);
+    let mut panes = [View::new(&feed), View::new(&feed)];
+    while feed.rows().len() < LIMIT - PAGE {
+        feed.edit(feed.version(), Edit::More, &mut panes).unwrap();
+    }
+    let original = feed.rows()[0];
+    let repost = feed.rows()[7];
+    assert_eq!(original.post, repost.post);
+    let first = panes[0].locator(&feed).unwrap();
+    panes[0].keep_draft(&feed, first, "original").unwrap();
+    for (view, text) in panes.iter_mut().zip(["left", "right"]) {
+        view.select(repost);
+        view.remember_top(&feed, 7, 21.5);
+        view.next_attachment(&feed);
+        view.expanded = Some(repost.occurrence);
+        let target = view.locator(&feed).unwrap();
+        view.keep_draft(&feed, target, text).unwrap();
+    }
+    let pending = panes[0].expanded_locator(&feed).unwrap();
+    let origin = panes[0].return_point();
+    panes[0].save(&feed);
+    panes[1].next_attachment(&feed);
+    assert_eq!(panes[1].preview_index(&feed, pending), None);
+    for change in [
+        Edit::Prepend,
+        Edit::More,
+        Edit::Reverse,
+        Edit::SwapAttachments,
+    ] {
+        feed.edit(feed.version(), change, &mut panes).unwrap();
+        assert!(!feed.current(feed.version(), pending));
+        assert_eq!(
+            panes[0].keep_draft(&feed, pending, "old"),
+            Err(Error::Stale)
+        );
+        let current = feed.index(repost.occurrence).unwrap();
+        assert_eq!(panes[0].preview_index(&feed, pending), Some(current));
+        assert_eq!(panes[1].preview_index(&feed, pending), None);
+        for (view, text) in panes.iter().zip(["left", "right"]) {
+            assert_eq!(view.top(&feed), Some((current, 21.5)));
+            assert_eq!(view.draft(&feed, feed.rows()[current]), Some(text));
+        }
+    }
+    assert_eq!(feed.rows().len(), LIMIT);
+    assert_eq!(panes[0].draft(&feed, original), Some("original"));
+    assert_eq!(panes[1].draft(&feed, original), None);
+    panes[0].select(original);
+    panes[0].remember_top(&feed, 35, 17.);
+    assert_eq!(panes[0].preview_index(&feed, first), None);
+    let index = panes[0].back(&feed, pending, &origin).unwrap();
+    assert_eq!(panes[0].top(&feed), Some((index, 21.5)));
+    assert_eq!(panes[0].draft(&feed, repost), Some("left"));
+    panes[0].expanded = None;
+    assert_eq!(panes[0].preview_index(&feed, pending), None);
+    feed.edit(feed.version(), Edit::Remove(repost.occurrence), &mut panes)
+        .unwrap();
+    for view in &mut panes {
+        assert!(view.displaced);
+        assert!(!view.drafts.contains_key(&repost.occurrence));
+        assert_eq!(view.preview_index(&feed, pending), None);
+        assert_eq!(view.draft(&feed, repost), None);
+        assert_eq!(view.top(&feed), Some((index, 0.)));
+        assert_eq!(view.back(&feed, pending, &origin), Err(Error::Missing));
+    }
+    assert_eq!(panes[0].restore(&feed), Err(Error::Missing));
+    assert_eq!(panes[0].draft(&feed, original), Some("original"));
+}
+
+#[test]
+fn a_rejected_draft_never_replaces_the_existing_text() {
+    let feed = Feed::new(1, 1);
+    let mut view = View::new(&feed);
+    let row = feed.rows()[0];
+    let key = view.locator(&feed).unwrap();
+    let valid = "🦋".repeat(DRAFT_BYTES / 4);
+    view.keep_draft(&feed, key, &valid).unwrap();
+    for text in [
+        "\n",
+        "\t",
+        "\u{2028}",
+        "\u{2029}",
+        "\u{202e}",
+        &format!("{valid}a"),
+    ] {
+        assert_eq!(view.keep_draft(&feed, key, text), Err(Error::Limit));
+        assert_eq!(view.draft(&feed, row), Some(valid.as_str()));
+    }
+    view.select(feed.rows()[7]);
+    assert_eq!(view.keep_draft(&feed, key, ""), Err(Error::Stale));
+    assert_eq!(view.draft(&feed, row), Some(valid.as_str()));
+    view.select(row);
+    view.keep_draft(&feed, key, "").unwrap();
+    assert_eq!(view.draft(&feed, row), None);
+}

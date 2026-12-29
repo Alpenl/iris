@@ -1,5 +1,6 @@
 //! Local fixtures only. Exercise the desktop writer across clean shutdown
 //! and reopening. JSON is a test capture, not a public service protocol.
+use super::super::receiver::{LIMIT, capture, receive};
 use super::*;
 use crate::{
     profile::{Location, ProfileWorker},
@@ -17,76 +18,18 @@ use iris_data::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::OsString, fs, path::Path};
 
-const LIMIT: usize = 1024;
-
-fn capture(report: Report<'_>) -> Vec<u8> {
-    // Destructure every field. Extra identifiers and new metrics must not
-    // silently disappear in an adapter that only projects expected fields.
-    let body = match report {
-        Report::Usage {
-            version,
-            platform,
-            counts,
-        } => {
-            let mut metrics = BTreeMap::new();
-            for (key, count) in counts {
-                let name = match key {
-                    Metric::Open => "open",
-                    Metric::PlayPause => "play_pause",
-                    Metric::Seek => "seek",
-                    Metric::SwitchAudio => "switch_audio",
-                    Metric::FirstFrameUnderOneSecond => "under_1s",
-                    Metric::FirstFrameOneToThreeSeconds => "1s_to_3s",
-                    Metric::FirstFrameAtLeastThreeSeconds => "at_least_3s",
-                };
-                assert!(metrics.insert(name, *count).is_none());
-            }
-            json!({"version": version, "platform": platform, "counts": metrics})
-        }
-        Report::Errors { counts } => {
-            let errors: Vec<_> = counts.iter().map(|(fault, count)| {
-                json!({"category": fault.category(), "code": fault.code(), "count": count})
-            }).collect();
-            json!({"errors": errors})
-        }
-    };
-    bounded_json::encode(&body, LIMIT).unwrap()
-}
-
-// A separate oracle for each recipient. Compare complete decoded values
-// rather than searching for a short list of forbidden strings.
-fn receive(channel: Channel, body: &[u8]) -> bool {
-    let expected = match channel {
-        Usage => json!({
-            "version": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS,
-            "counts": {
-                "open": 1, "play_pause": 1, "seek": 1, "switch_audio": 1,
-                "under_1s": 2, "1s_to_3s": 2, "at_least_3s": 2
-            }
-        }),
-        Errors => json!({"errors": [
-            {"category":"player","code":"open","count":1},
-            {"category":"image","code":"image_limit","count":1},
-            {"category":"player","code":"decoder","count":1},
-            {"category":"player","code":"audio","count":1},
-            {"category":"video","code":"render","count":1},
-            {"category":"video","code":"surface","count":2},
-            {"category":"player","code":"worker","count":1}
-        ]}),
-    };
-    bounded_json::decode::<Value>(body, LIMIT).is_ok_and(|value| value == expected)
-}
-
 fn deliver(d: &mut Diagnostics, choices: [bool; 2]) {
     let mut outbound = Vec::new();
     let mut pending = Vec::new();
     for (channel, enabled) in CHANNELS.into_iter().zip(choices) {
-        let ticket = d.preview(channel, |report| pending.push((channel, capture(report))));
+        let ticket = d.preview(channel, |report| {
+            pending.push((channel, capture(report).unwrap()))
+        });
         assert_eq!(ticket.is_some(), enabled);
         if let Some(ticket) = ticket {
             let duplicate = d.preview(channel, |_| {}).unwrap();
             let delivered = d.publish(ticket, |report| {
-                let bytes = capture(report);
+                let bytes = capture(report).unwrap();
                 let accepted = receive(channel, &bytes);
                 outbound.push((channel, bytes));
                 accepted
@@ -112,7 +55,7 @@ fn receiver_rejects_payload_substitution_and_extra_or_duplicated_fields() {
     events(&mut d);
     for (channel, other) in [(Usage, Errors), (Errors, Usage)] {
         let ticket = d.preview(channel, |_| {}).unwrap();
-        let bytes = d.publish(ticket, capture).unwrap();
+        let bytes = d.publish(ticket, capture).unwrap().unwrap();
         assert!(receive(channel, &bytes));
         assert!(!receive(other, &bytes));
         let mut changed: Value = bounded_json::decode(&bytes, LIMIT).unwrap();
@@ -159,7 +102,7 @@ fn exercise(launch: &Scope, choices: [bool; 2]) -> Vec<Preview> {
         d.set_consent(channel, false);
         assert!(d.preview(channel, |_| panic!()).is_none());
         if let Some(ticket) = retained {
-            let bytes = d.publish(ticket, capture).unwrap();
+            let bytes = d.publish(ticket, capture).unwrap().unwrap();
             assert!(receive(other, &bytes));
         }
         match channel {

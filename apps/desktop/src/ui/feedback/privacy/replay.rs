@@ -1,6 +1,6 @@
 //! Exercise the same constructor, account and feedback views as a real
-//! window. Availability and opt-in are supplied only by this test module.
-use super::{inspect, services};
+//! window. Availability and opt-in here are supplied by the test.
+use super::{inspect, receiver::events, services};
 use crate::{
     startup::Mode,
     ui::{account, feedback::diagnostics},
@@ -10,35 +10,11 @@ use iris_app::diagnostics::{
     Diagnostics, Fault, Metric, Report,
     Status::{Off, On, Unavailable},
 };
-use std::time::Duration;
 
 mod profiles;
 
 const CHOICES: [[bool; 2]; 4] = [[false, false], [false, true], [true, false], [true, true]];
 const CHANNELS: [Channel; 2] = [Usage, Errors];
-
-fn events(d: &mut Diagnostics) {
-    let marker = "synthetic://guest@example.invalid/fixture.mov?token=test-only";
-    d.record_open(&Ok::<_, ()>(marker));
-    d.record_open(&Err::<(), _>(marker));
-    for fault in [
-        Fault::ImageLimit,
-        Fault::Decoder,
-        Fault::Audio,
-        Fault::Render,
-        Fault::Surface,
-        Fault::Surface,
-        Fault::Worker,
-    ] {
-        d.record_error(fault);
-    }
-    for metric in [Metric::PlayPause, Metric::Seek, Metric::SwitchAudio] {
-        d.record_usage(metric);
-    }
-    for millis in [187, 999, 1000, 2999, 3000, 68031] {
-        d.record_usage(Metric::first_frame(Duration::from_millis(millis)));
-    }
-}
 
 fn no_pending(d: &Diagnostics) {
     for channel in CHANNELS {

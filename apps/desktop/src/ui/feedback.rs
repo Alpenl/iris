@@ -67,6 +67,8 @@ pub(super) struct Feedback {
     errors: Option<LocalPreview>,
     inspected: Option<LocalPreview>,
     counts: String,
+    #[cfg(feature = "devtools")]
+    rehearsal: Option<privacy::rehearsal::Rehearsal>,
     page: Page,
     status: &'static str,
     work: Option<Job>,
@@ -104,6 +106,17 @@ impl Feedback {
         .into_iter()
         .map(|cmd| (cmd, cx.focus_handle()))
         .collect();
+        #[cfg(feature = "devtools")]
+        if self.page == Page::Privacy
+            && self.work.is_none()
+            && let Some(trial) = &self.rehearsal
+        {
+            self.buttons.extend(
+                trial
+                    .actions()
+                    .map(|a| (Command::Rehearse(a), cx.focus_handle())),
+            );
+        }
     }
 
     fn primary<'a>(&'a self, cx: &'a gpui::App) -> &'a FocusHandle {
@@ -226,6 +239,8 @@ impl Desktop {
             errors: None,
             inspected: None,
             counts: String::new(),
+            #[cfg(feature = "devtools")]
+            rehearsal: None,
             page: Page::Edit,
             status: "",
             work: None,
@@ -287,7 +302,13 @@ impl Desktop {
             Back if dialog.page == Page::Draft && dialog.review.is_some() => {
                 dialog.page = Page::Review;
             }
-            Back if dialog.page == Page::Privacy => dialog.inspect_errors(&self.diagnostics),
+            Back if dialog.page == Page::Privacy => {
+                #[cfg(feature = "devtools")]
+                {
+                    dialog.rehearsal = None;
+                }
+                dialog.inspect_errors(&self.diagnostics);
+            }
             Back => dialog.edit(window),
             Help => dialog.page = Page::Help,
             Source | Release | Security | Plugins => {
@@ -334,6 +355,28 @@ impl Desktop {
                 dialog.inspected = None;
                 dialog.counts.clear();
                 dialog.page = Page::Privacy;
+                #[cfg(feature = "devtools")]
+                {
+                    dialog.rehearsal = privacy::rehearsal::Rehearsal::open(
+                        self.mode,
+                        self.is_dev_profile(cx),
+                        || std::env::var_os("IRIS_DEV_DIAGNOSTICS"),
+                    );
+                }
+            }
+            #[cfg(feature = "devtools")]
+            Rehearse(action) => {
+                let result = dialog
+                    .rehearsal
+                    .as_mut()
+                    .filter(|_| dialog.page == Page::Privacy && self.is_dev_profile(cx))
+                    .and_then(|trial| trial.perform(action));
+                if let Some(status) = result {
+                    dialog.status = status;
+                } else {
+                    dialog.rehearsal = None;
+                    dialog.status = "本机模拟接收方已关闭，未保留待发内容。";
+                }
             }
             IncludeErrors => {
                 dialog.errors = dialog

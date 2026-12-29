@@ -4,8 +4,8 @@ use crate::{
     ui::kit::{Appearance, command_button},
 };
 use gpui::{
-    AccessibleAction, AnyElement, Context, Div, Orientation, Role, Stateful, Window, div, list,
-    prelude::*, px, rgb, rgba,
+    AccessibleAction, AnyElement, Context, Div, ObjectFit, Orientation, Role, Stateful, Window,
+    div, img, list, prelude::*, px, rgb, rgba,
 };
 use iris_app::feed::Row;
 
@@ -32,6 +32,7 @@ impl Panel {
             Button::Expand => ("expand", "展开", "Expand"),
             Button::Save => ("save", "记住位置", "Save position"),
             Button::Restore => ("restore", "返回定位", "Go to position"),
+            Button::Draft => ("draft", "临时草稿", "Draft"),
             Button::Post if pinned => ("post", "取消帖子收藏", "Unstar post"),
             Button::Post => ("post", "收藏帖子", "Star post"),
             Button::Audio if sound => ("audio", "取消附件收藏", "Unstar audio"),
@@ -74,34 +75,53 @@ impl Panel {
                 .opacity(0.6)
                 .child(label);
         }
+        let invoke = move |view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>| {
+            let Some(panel) = &view.feed else { return };
+            if !panel.owner.same_token(&owner) {
+                return;
+            }
+            let same_trip = match (&trip, &panel.trip) {
+                (None, None) => true,
+                (Some(t), Some(actual)) => t.same_token(&actual.owner),
+                _ => false,
+            };
+            if button != Button::Close
+                && (!same_trip
+                    || panel.reading.active != lane
+                    || !target.is_some_and(|item| panel.reading.source.current(version, item))
+                    || panel.reading.views[lane].locator(&panel.reading.source) != target)
+            {
+                return;
+            }
+            // A late Expand must never collapse the same item, or vice versa.
+            if button == Button::Expand {
+                let current = &panel.reading.views[lane];
+                if (current.expanded == Some(current.selected())) != expanded {
+                    return;
+                }
+            }
+            view.feed_action(button, window, cx);
+        };
         command_button(
             format!("feed-{name}"),
             label.clone(),
             &self.buttons[i],
             cx,
-            move |view, window, cx| {
-                let Some(panel) = &view.feed else { return };
-                if !panel.owner.same_token(&owner) {
-                    return;
-                }
-                let same_trip = match (&trip, &panel.trip) {
-                    (None, None) => true,
-                    (Some(t), Some(actual)) => t.same_token(&actual.owner),
-                    _ => false,
-                };
-                if button != Button::Close
-                    && (!same_trip
-                        || panel.reading.active != lane
-                        || !target.is_some_and(|item| panel.reading.source.current(version, item))
-                        || panel.reading.views[lane].locator(&panel.reading.source) != target)
-                {
-                    return;
-                }
-                view.feed_action(button, window, cx);
-            },
+            invoke.clone(),
         )
         .flex_none()
-        .when(button == Button::Expand, |v| v.aria_expanded(expanded))
+        .when(button == Button::Expand, |v| {
+            let weak = cx.weak_entity();
+            let action = if expanded {
+                AccessibleAction::Collapse
+            } else {
+                AccessibleAction::Expand
+            };
+            v.aria_expanded(expanded)
+                .on_a11y_action(action, move |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| invoke(view, window, cx));
+                })
+        })
         .cursor_pointer()
         .px(px(6.))
         .py(px(4.))
@@ -130,14 +150,21 @@ impl Panel {
         let view = &self.reading.views[lane];
         let selected = view.selected() == row.occurrence;
         let expanded = view.expanded == Some(row.occurrence);
+        let preview = self.previews[lane]
+            .as_ref()
+            .filter(|_| expanded)
+            .and_then(|job| job.for_row(row));
         let chosen = view.locator(source).map(|item| item.attachment);
         let id = format!("feed-{lane}-row-{}", row.occurrence);
         let title = row.caption();
-        let label = if self.favorites.contains(&row.post.object) {
+        let mut label = if self.favorites.contains(&row.post.object) {
             format!("{title} · {}", appearance.label("已收藏", "Starred"))
         } else {
             title
         };
+        if view.draft(source, row).is_some() {
+            label.push_str(appearance.label(" · 有草稿", " · Draft"));
+        }
         let items = row
             .attachments
             .map(|id| {
@@ -186,7 +213,7 @@ impl Panel {
                 .aria_position_in_set(index + 1)
                 .aria_size_of_set(source.rows().len())
                 .aria_selected(selected)
-                .aria_label(format!("{label}，{items}"))
+                .aria_label(format!("#{} · {label}，{items}", row.occurrence))
                 .when(expanded, |r| r.aria_description(help))
                 .when(selected && self.focus[lane].is_focused(window), |r| {
                     r.aria_active_descendant()
@@ -226,6 +253,18 @@ impl Panel {
                 )
                 .child(div().w_full().truncate().child(label))
                 .when(expanded, |r| r.child(div().w_full().child(help)))
+                .when_some(preview, |r, (image, audio)| {
+                    let id = format!("feed-{lane}-wave-{}", row.occurrence);
+                    let label = if appearance.english() {
+                        format!("Audio {audio} waveform. One pulse per second, alternating left and right.")
+                    } else {
+                        format!("附件 {audio} 波形，左右声道轮流每秒发出一次脉冲。")
+                    };
+                    r.child(div().id(id.clone()).accessibility_id(id)
+                        .role(Role::Image).aria_label(label)
+                        .w_full().h(px(super::signal::HEIGHT as f32)).flex_none()
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain)))
+                })
                 .child(
                     div()
                         .w_full()
@@ -279,11 +318,17 @@ impl Panel {
             (AccessibleAction::ScrollUp, -5),
         ] {
             let owner = self.owner.clone();
+            let version = source.version();
+            let target = self.reading.views[lane].locator(source);
             let weak = cx.weak_entity();
             body = body.on_a11y_action(action, move |_, window, cx| {
                 let _ = weak.update(cx, |host, cx| {
-                    if let Some(panel) = &host.feed
+                    if host.feed_live()
+                        && let Some(panel) = &host.feed
                         && panel.owner.same_token(&owner)
+                        && panel.editor.is_none()
+                        && panel.reading.source.version() == version
+                        && panel.reading.views[lane].locator(&panel.reading.source) == target
                         && lane < panel.count()
                     {
                         let f = &panel.reading.source;
@@ -299,19 +344,31 @@ impl Panel {
             });
         }
         let owner = self.owner.clone();
-        body.child(
-            list(
-                state,
-                cx.processor(move |host, index: usize, window, cx| {
-                    host.feed
-                        .as_ref()
-                        .filter(|p| p.owner.same_token(&owner) && lane < p.count())
-                        .and_then(|p| p.row(lane, index, host.appearance, window, cx))
-                        .unwrap_or_else(|| div().into_any_element())
-                }),
+        body.relative()
+            .child(
+                list(
+                    state,
+                    cx.processor(move |host, index: usize, window, cx| {
+                        host.feed
+                            .as_ref()
+                            .filter(|p| {
+                                host.feed_live()
+                                    && p.editor.is_none()
+                                    && p.owner.same_token(&owner)
+                                    && lane < p.count()
+                            })
+                            .and_then(|p| p.row(lane, index, host.appearance, window, cx))
+                            .unwrap_or_else(|| div().into_any_element())
+                    }),
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
+            .when_some(
+                self.reading.views[lane]
+                    .expanded
+                    .and_then(|id| source.index(id)),
+                |v, i| v.child(self.watch_preview(lane, i, cx)),
+            )
     }
 }
 
@@ -323,22 +380,48 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(p) = &mut self.feed {
+        if self.feed_live()
+            && let Some(p) = &mut self.feed
+            && p.editor.is_none()
+        {
             p.reading.views[lane].select(row);
             p.reading.active = lane;
             p.status = None;
             window.focus(&p.focus[lane], cx);
+            self.sync_feed_previews(window, cx);
             cx.notify();
         }
     }
 
-    pub(in crate::ui) fn feed_overlay(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    pub(in crate::ui) fn feed_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let panel = self.feed.as_ref()?;
         let appearance = self.appearance;
         let colors = appearance.colors();
+        if !self.feed_live() {
+            let hint = appearance.label(
+                "资料会话已变化，请按 Esc 关闭。",
+                "Profile session changed. Press Esc to close.",
+            );
+            return Some(
+                div()
+                    .id("feed-ended")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .role(Role::Status)
+                    .aria_label(hint)
+                    .bg(rgb(colors.window))
+                    .text_color(rgb(colors.text))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(hint)
+                    .into_any_element(),
+            );
+        }
+        if let Some(editor) = &panel.editor {
+            return Some(editor.render(appearance, cx));
+        }
         let header = div()
             .flex()
             .items_center()
@@ -403,6 +486,7 @@ impl Desktop {
                 .child(
                     div()
                         .id("feed-status")
+                        .accessibility_id("feed-status")
                         .role(Role::Status)
                         .aria_label(label)
                         .text_color(rgb(colors.muted))
@@ -411,7 +495,8 @@ impl Desktop {
                         .py(px(3.))
                         .child(label),
                 )
-                .child(bar(9..BUTTONS.len() - 1)),
+                .child(bar(9..BUTTONS.len() - 1))
+                .into_any_element(),
         )
     }
 }

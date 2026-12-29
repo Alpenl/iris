@@ -93,6 +93,110 @@ fn a_matching_manifest_cannot_substitute_for_an_installed_registration() {
 }
 
 #[test]
+fn finishing_local_counts_rechecks_the_retained_archive_after_the_last_slice() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.delayed");
+    let mut queue = jobs();
+    Sample::new(LOUD).install(&fx, &mut queue, &owner);
+    let pcm = Sample::audio(-200, 1);
+    let request = pcm.request(&owner, 9);
+    let mut session = fx.authorize(&request);
+    queue
+        .start(&fx.host(), &mut session, request, Persistence::Temporary)
+        .unwrap();
+    assert_eq!(
+        queue
+            .advance(&fx.host(), Pressure::Idle)
+            .unwrap()
+            .unwrap()
+            .frames,
+        1
+    );
+    let installed = fx.host().store.selected(owner.id()).unwrap().unwrap();
+    let retained = fx
+        .temp
+        .join("plugins")
+        .join(hex_encode(&installed.sha256()))
+        .join("package.irisplugin");
+    std::fs::write(retained, b"unavailable").unwrap();
+    assert_eq!(
+        queue.finish(&fx.host(), 9, &mut session, SCOPE, None),
+        Err(Error::Denied)
+    );
+    assert!(queue.cancel(9));
+}
+
+#[test]
+fn suspending_one_inference_preserves_progress_but_no_authority_over_its_successor() {
+    let mut fx = Fixture::new();
+    let first = fx.register("sample.interactive");
+    let other = fx.register("sample.queued");
+    let mut queue = jobs();
+    let model = Sample::new(LOUD);
+    for owner in [&first, &other] {
+        model.install(&fx, &mut queue, owner);
+    }
+    let pcm = Sample::audio(-200, 3);
+    let begin = |q: &mut Jobs, owner, id, priority| {
+        let mut req = pcm.request(owner, id);
+        req.priority = priority;
+        let mut session = fx.authorize(&req);
+        q.start(&fx.host(), &mut session, req, Persistence::Temporary)
+            .unwrap();
+        session
+    };
+    let mut background = begin(&mut queue, &other, 2, Priority::Background);
+    let mut foreground = begin(&mut queue, &first, 1, Priority::Foreground);
+    let request = queue.control(1).unwrap();
+    let step = |q: &mut Jobs, pressure| {
+        q.advance(&fx.host(), pressure)
+            .unwrap()
+            .map(|p| (p.id, p.frames))
+    };
+    assert_eq!(step(&mut queue, Pressure::Idle), Some((1, 1)));
+    request.set_paused(true);
+    assert!(request.paused());
+    assert_eq!(step(&mut queue, Pressure::Interactive), None);
+    assert_eq!(step(&mut queue, Pressure::Playback), None);
+    assert_eq!(step(&mut queue, Pressure::Idle), Some((2, 1)));
+    request.set_paused(false);
+    assert_eq!(step(&mut queue, Pressure::Interactive), Some((1, 2)));
+    request.set_paused(true);
+    foreground.revoke(Capability::ReadMediaAudio);
+    assert_eq!(step(&mut queue, Pressure::Playback), None);
+    assert!(request.is_cancelled());
+    assert!(queue.control(1).is_none());
+    let mut fresh = begin(&mut queue, &first, 1, Priority::Foreground);
+    request.set_paused(true);
+    request.cancel();
+    assert_eq!(step(&mut queue, Pressure::Idle), Some((1, 1)));
+    let cancel = queue.control(1).unwrap();
+    cancel.set_paused(true);
+    cancel.cancel();
+    assert_eq!(step(&mut queue, Pressure::Idle), Some((2, 2)));
+    assert_eq!(
+        queue.finish(&fx.host(), 1, &mut fresh, SCOPE, None),
+        Err(Error::Changed)
+    );
+    assert_eq!(step(&mut queue, Pressure::Idle), Some((2, 3)));
+    let ready = queue.control(2).unwrap();
+    ready.set_paused(true);
+    assert_eq!(
+        queue.finish(&fx.host(), 2, &mut background, SCOPE, None),
+        Err(Error::Pending)
+    );
+    ready.set_paused(false);
+    assert_eq!(
+        queue.finish(&fx.host(), 2, &mut background, SCOPE, None),
+        Ok(Counts {
+            frames: 3,
+            positive: 3
+        })
+    );
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+}
+
+#[test]
 fn identical_archive_cannot_cross_store_or_profile_lifetimes() {
     let mut fx = Fixture::new();
     let owner = fx.register("sample.scoped");

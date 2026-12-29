@@ -124,6 +124,16 @@ impl Document {
     }
 }
 
+fn encode(version: ListVersion, document: Document) -> Result<Vec<u8>, DbError> {
+    serde_json::to_vec(&Stored {
+        format: FORMAT,
+        profile: version.profile.0,
+        id: version.id.0,
+        document,
+    })
+    .map_err(|_| DbError::Invalid)
+}
+
 fn commit(
     db: &mut Database<'_>,
     session: u64,
@@ -134,13 +144,7 @@ fn commit(
     if session != db.session_id() || version.profile.0 != db.profile_id() {
         return Err(DbError::Stale);
     }
-    let value = serde_json::to_vec(&Stored {
-        format: FORMAT,
-        profile: version.profile.0,
-        id: version.id.0,
-        document,
-    })
-    .map_err(|_| DbError::Invalid)?;
+    let value = encode(version, document)?;
     db.commit(
         session,
         &[Change {
@@ -173,10 +177,7 @@ impl PlaylistStore {
         name: String,
         tracks: Vec<Track>,
     ) -> Result<Self, DbError> {
-        let id = PlaylistId(db.revision()?.checked_add(1).ok_or(DbError::Limit)?);
-        let mut list = Playlist::new(ProfileId(db.profile_id()), id, name).map_err(domain)?;
-        list.insert_before(list.version(), None, tracks)
-            .map_err(domain)?;
+        let list = Self::new_list(db, name, tracks)?;
         let session = db.session_id();
         let snapshot = Document::snapshot(&list, None)?;
         let revision = commit(db, session, list.version(), None, snapshot)?;
@@ -186,6 +187,28 @@ impl PlaylistStore {
             list,
             checkpoint: None,
         })
+    }
+
+    fn new_list(db: &Database<'_>, name: String, tracks: Vec<Track>) -> Result<Playlist, DbError> {
+        let id = PlaylistId(db.revision()?.checked_add(1).ok_or(DbError::Limit)?);
+        let mut list = Playlist::new(ProfileId(db.profile_id()), id, name).map_err(domain)?;
+        list.insert_before(list.version(), None, tracks)
+            .map_err(domain)?;
+        Ok(list)
+    }
+
+    /// Use exactly the ordinary representation, with an absence precondition.
+    pub(crate) fn prepare_create(
+        db: &Database<'_>,
+        name: String,
+        tracks: Vec<Track>,
+    ) -> Result<(String, Vec<u8>), DbError> {
+        let list = Self::new_list(db, name, tracks)?;
+        let version = list.version();
+        Ok((
+            key(version.id),
+            encode(version, Document::snapshot(&list, None)?)?,
+        ))
     }
 
     pub fn open(db: &Database<'_>, id: PlaylistId) -> Result<Option<Self>, DbError> {

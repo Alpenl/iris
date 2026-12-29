@@ -1,7 +1,9 @@
 //! The sample is available only in ordinary temporary profiles. Neither
 //! opening a view nor browsing its rows starts or replaces a playback queue.
 mod clip;
+mod draft;
 mod favorites;
+mod preview;
 mod render;
 mod signal;
 mod transport;
@@ -42,6 +44,8 @@ pub(super) struct Panel {
     saving: bool,
     status: Option<&'static str>,
     trip: Option<Trip>,
+    editor: Option<draft::Editor>,
+    previews: [Option<preview::Preview>; 2],
     _activation: Subscription,
 }
 
@@ -56,6 +60,7 @@ enum Button {
     Expand,
     Save,
     Restore,
+    Draft,
     Post,
     Audio,
     Next,
@@ -65,7 +70,7 @@ enum Button {
     Close,
 }
 
-const BUTTONS: [Button; 16] = [
+const BUTTONS: [Button; 17] = [
     Button::Split,
     Button::Insert,
     Button::Sort,
@@ -75,6 +80,7 @@ const BUTTONS: [Button; 16] = [
     Button::Expand,
     Button::Save,
     Button::Restore,
+    Button::Draft,
     Button::Post,
     Button::Audio,
     Button::Next,
@@ -83,6 +89,36 @@ const BUTTONS: [Button; 16] = [
     Button::Media,
     Button::Close,
 ];
+
+impl Reading {
+    // Resolve after the edit: removing a row can move the active descendant
+    // and switching panes can change which list is visible.
+    fn list_focus_after(&self, action: Button) -> Option<usize> {
+        match action {
+            Button::Split
+            | Button::Insert
+            | Button::Sort
+            | Button::More
+            | Button::Delete
+            | Button::Reorder
+            | Button::Expand
+            | Button::Save
+            | Button::Restore
+            | Button::Next
+            | Button::Post
+            | Button::Audio => {
+                let lane = self.active;
+                if lane != 0 && !self.split {
+                    return None;
+                }
+                self.views.get(lane)?.locator(&self.source)?;
+                Some(lane)
+            }
+            // The editor, clip controls and window have their own focus rules.
+            Button::Draft | Button::Play | Button::Back | Button::Media | Button::Close => None,
+        }
+    }
+}
 
 impl Panel {
     fn disabled(&self, button: Button) -> bool {
@@ -178,29 +214,40 @@ impl Panel {
         for i in 0..2 {
             self.scroll(i);
         }
-        if self.reading.views.iter().any(|v| v.displaced) {
+        if matches!(edit, Edit::Remove(_)) && self.reading.views.iter().any(|v| v.displaced) {
             self.status = Some(appearance.label(
                 "原条目已移除，已定位邻近条目，保存的位置未更改",
                 "The row was removed. Moved to a nearby row without changing your saved position.",
             ));
+        } else if edit == Edit::Prepend {
+            self.status = Some(appearance.label(
+                "顶部已新增一条，原阅读位置已保留",
+                "Added a row at the top. Kept your reading position.",
+            ));
+        } else if edit == Edit::More {
+            self.status = Some(appearance.label("已加载更多条目", "Loaded more rows"));
         }
     }
 }
 
 impl Desktop {
-    fn feed_live(&self) -> bool {
+    fn owns_feed(&self) -> bool {
         self.mode == crate::startup::Mode::Normal
-            && self.player.phase() != Phase::Closed
             && self
                 .profile
                 .as_ref()
                 .zip(self.feed.as_ref())
                 .is_some_and(|(client, panel)| {
-                    panel
-                        .reading
-                        .source
-                        .owns(client.profile_id(), client.session_id())
+                    !panel.owner.is_cancelled()
+                        && panel
+                            .reading
+                            .source
+                            .owns(client.profile_id(), client.session_id())
                 })
+    }
+
+    fn feed_live(&self) -> bool {
+        self.player.phase() != Phase::Closed && self.owns_feed()
     }
 
     pub(super) fn begin_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,6 +297,8 @@ impl Desktop {
             saving: false,
             status: None,
             trip: None,
+            editor: None,
+            previews: [None, None],
             _activation: cx.observe_window_activation(window, |host, window, cx| {
                 if window.is_window_active() {
                     host.feed_favorites(None, cx);
@@ -261,12 +310,13 @@ impl Desktop {
         }
         self.feed = Some(panel);
         self.feed_favorites(None, cx);
+        self.sync_feed_previews(window, cx);
         cx.notify();
     }
 
     /// Called by the window owner on teardown, including native close.
     pub(super) fn close_feed(&mut self, cx: &mut Context<Self>) {
-        self.stop_clip(true, cx);
+        self.stop_clip(self.owns_feed(), cx);
         if let Some(panel) = self.feed.take() {
             panel.owner.cancel();
         }
@@ -275,14 +325,22 @@ impl Desktop {
     }
 
     fn dismiss_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_clip(true, cx);
+        let current = self.feed_live();
+        self.stop_clip(current, cx);
         if let Some(mut panel) = self.feed.take() {
             panel.capture();
             panel.owner.cancel();
+            for lane in 0..panel.previews.len() {
+                panel.retire_preview(lane, window);
+            }
             let entity = cx.entity_id();
-            cx.default_global::<History>()
-                .0
-                .insert(entity, panel.reading);
+            if current {
+                cx.default_global::<History>()
+                    .0
+                    .insert(entity, panel.reading);
+            } else {
+                cx.default_global::<History>().0.remove(&entity);
+            }
             window.focus(
                 &panel.prior.upgrade().unwrap_or_else(|| self.focus.clone()),
                 cx,
@@ -292,6 +350,12 @@ impl Desktop {
     }
 
     fn feed_action(&mut self, button: Button, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active()
+            || !window.is_visible()
+            || self.feed.as_ref().is_some_and(|p| p.editor.is_some())
+        {
+            return;
+        }
         if button == Button::Close {
             return self.dismiss_feed(window, cx);
         }
@@ -313,7 +377,6 @@ impl Desktop {
             Button::Split => {
                 p.reading.split = !p.reading.split;
                 p.reading.active = usize::from(p.reading.split);
-                window.focus(&p.focus[p.reading.active], cx);
             }
             Button::Insert => p.edit(Edit::Prepend, self.appearance),
             Button::Sort => p.edit(Edit::Reverse, self.appearance),
@@ -345,10 +408,7 @@ impl Desktop {
                 ));
             }
             Button::Restore => match view.restore(source) {
-                Ok(i) => {
-                    p.reveal(lane, i);
-                    window.focus(&p.focus[lane], cx);
-                }
+                Ok(i) => p.reveal(lane, i),
                 Err(_) => p.status = Some(self.appearance.label(
                     "定位不存在或原条目已移除，请重新选择",
                     "No saved position, or the original row has been removed. Select a row again.",
@@ -361,10 +421,10 @@ impl Desktop {
                     target.attachment
                 };
                 let on = !p.favorites.contains(&item.object);
-                window.focus(&p.focus[lane], cx);
                 self.feed_favorites(Some((item, on)), cx);
             }
             Button::Next => view.next_attachment(source),
+            Button::Draft => self.open_feed_draft(window, cx),
             Button::Play => {
                 if let Some(trip) = &p.trip {
                     if let Some(id) = trip.id() {
@@ -378,6 +438,13 @@ impl Desktop {
             Button::Media => Self::dispatch_transport(cx),
             Button::Close => return,
         }
+        if let Some(panel) = &self.feed
+            && panel.editor.is_none()
+            && let Some(active) = panel.reading.list_focus_after(button)
+        {
+            window.focus(&panel.focus[active], cx);
+        }
+        self.sync_feed_previews(window, cx);
         cx.notify();
     }
 
@@ -389,7 +456,23 @@ impl Desktop {
     ) {
         let k = &event.keystroke;
         let m = k.modifiers;
-        if m.platform || m.control || m.alt || (!self.feed_live() && k.key != "escape") {
+        if m.platform || m.control || m.alt {
+            return;
+        }
+        if !self.feed_live() {
+            if k.key == "escape" && !event.is_held {
+                self.dismiss_feed(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self
+            .feed
+            .as_ref()
+            .is_some_and(|panel| panel.editor.is_some())
+        {
+            self.feed_draft_key(event, window, cx);
             return;
         }
         let Some(p) = &mut self.feed else { return };
@@ -485,11 +568,64 @@ impl Desktop {
             };
             view.select(source.rows()[choice]);
             p.reveal(i, choice);
+            self.sync_feed_previews(window, cx);
             cx.notify();
         } else {
             return;
         }
         window.prevent_default();
         cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_commands_return_focus_to_the_surviving_selection_in_the_active_pane() {
+        let source = Feed::new(3, 5);
+        let mut r = Reading {
+            views: [View::new(&source), View::new(&source)],
+            source,
+            split: false,
+            active: 0,
+        };
+        r.source
+            .edit(r.source.version(), Edit::More, &mut r.views)
+            .unwrap();
+        assert_eq!(r.list_focus_after(Button::More), Some(0));
+        assert_eq!(r.views[0].selected(), 1);
+        r.active = 1;
+        assert_eq!(r.list_focus_after(Button::More), None);
+        r.split = true;
+        assert_eq!(r.list_focus_after(Button::Split), Some(1));
+        r.views[1].select(r.source.rows()[7]);
+        r.views[1].save(&r.source);
+        r.source
+            .edit(r.source.version(), Edit::Remove(8), &mut r.views)
+            .unwrap();
+        assert_eq!(r.views[0].selected(), 1);
+        assert_eq!(r.views[1].selected(), 9);
+        assert!(r.views[1].restore(&r.source).is_err());
+        for action in [
+            Button::Restore,
+            Button::Delete,
+            Button::Expand,
+            Button::Insert,
+        ] {
+            assert_eq!(r.list_focus_after(action), Some(1));
+        }
+        for action in [
+            Button::Draft,
+            Button::Back,
+            Button::Play,
+            Button::Media,
+            Button::Close,
+        ] {
+            assert_eq!(r.list_focus_after(action), None);
+        }
+        r.source = Feed::new(3, 6);
+        assert_eq!(r.list_focus_after(Button::Restore), None);
     }
 }

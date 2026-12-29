@@ -46,6 +46,8 @@ pub(crate) enum Command {
     InspectErrors,
     Recording(bool),
     Privacy,
+    #[cfg(feature = "devtools")]
+    Rehearse(super::privacy::rehearsal::Action),
     IncludeErrors,
     DetachErrors,
     ClearErrors,

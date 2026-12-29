@@ -3,6 +3,9 @@
 use crate::startup::Mode;
 use iris_app::diagnostics::{Channel, Diagnostics, LocalStatus, Scope, Status};
 
+#[cfg(feature = "devtools")]
+pub(super) mod trial;
+
 pub(super) fn local_status(mode: Mode, diagnostics: &Diagnostics) -> Option<LocalStatus> {
     let scope = match mode {
         Mode::Normal => Scope::Normal,

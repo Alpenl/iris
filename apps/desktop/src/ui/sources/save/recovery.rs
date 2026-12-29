@@ -24,6 +24,7 @@ use std::{
 
 mod conflicts;
 mod decisions;
+mod readers;
 
 const TOTAL: u64 = MAX_READ_BYTES as u64 + 4;
 
