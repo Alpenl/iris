@@ -24,7 +24,8 @@ l10n! {
         queue_finished => ("播放列表已播完", "Playlist finished");
         list_finished => ("播放列表已播完", "Playlist finished");
         zoom_or_pan_failed => ("画面没有移动，请重试", "Couldn’t adjust the view. Try again.");
-        confirm_replace_queue => ("再点一次，用这个文件夹替换播放列表", "Click again to replace the playlist with this folder");
+        queue_cleared => ("已清空队列", "Queue cleared");
+        queue_edit_failed => ("队列未更改，无法保存", "Queue unchanged. Couldn’t save changes.");
         entry_changed => ("列表已更新，请重选", "List updated. Choose again.");
 
         // Displays, windows and exports
@@ -107,4 +108,8 @@ l10n! {
         updater_busy => ("正在更新，请稍等", "Updating. Please wait.");
         downloading_update => ("正在下载新版本", "Downloading the new version");
     }
+}
+
+l10n_fmt! {
+    folder_queue_replaced(count: usize) => ("已换成这个文件夹里的 {count} 个文件", "Queue replaced with files from this folder ({count})"),
 }

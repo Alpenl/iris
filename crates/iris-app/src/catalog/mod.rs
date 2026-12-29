@@ -361,6 +361,7 @@ struct SourceSelection {
 
 /// Where playback returns once queued items that cut in (插队) have all played, or when
 /// stepping `Previous` back out of the cut-in queue.
+#[derive(Clone)]
 struct QueueReturn {
     /// Keep the removed occurrence's metadata until it enters history.
     removed: Option<PlayedQueueItem>,
@@ -414,8 +415,15 @@ pub const fn default_sidebar_mode(has_active_media: bool) -> SidebarMode {
     }
 }
 
-struct ClearedQueue {
-    revision: u64,
+/// Only the most recent explicit clear or folder replacement can be undone.
+pub struct QueueUndo {
+    pub revision: u64,
+    pub replacement_count: Option<usize>,
+    previous: QueueSnapshot,
+}
+
+pub(crate) struct QueueSnapshot {
+    pause_after_each: bool,
     queue_return: Option<QueueReturn>,
     played: Vec<PlayedQueueItem>,
     queue: PlayQueue,
@@ -424,7 +432,7 @@ struct ClearedQueue {
 }
 
 pub struct CatalogController {
-    cleared_queue: Option<ClearedQueue>,
+    queue_undo: Option<QueueUndo>,
     sidebar_mode: SidebarMode,
     sidebar_mode_explicit: bool,
     active_source: ActiveSource,
@@ -515,7 +523,7 @@ impl CatalogController {
             jobs: CatalogJobs::default(),
             queue,
             cut_ins: HashSet::new(),
-            cleared_queue: None,
+            queue_undo: None,
             queue_before_privacy: None,
             current_media_private: false,
             queue_store,

@@ -9,11 +9,12 @@ use anyhow::Result;
 use iris_base::net::http_client::HttpCancel;
 use iris_core::archive::ArchiveError;
 use iris_core::bookmarks::PinnedBookmark;
-use iris_core::catalog::{MediaFilter, QueueItem, QueueOrder};
+use iris_core::catalog::{MediaFilter, PlayQueue, QueueItem, QueueOrder};
 use iris_core::library::{Entry, Kind, SortBy, SortOrder};
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{Prepared, RemoteMediaRequest, Session, UnreadablePhoto};
 use iris_core::settings::OnEof;
+use iris_core::store::QueueStoreError;
 
 use super::AppModel;
 use crate::catalog::{
@@ -741,14 +742,18 @@ impl<S: SessionPort> AppModel<S> {
         &mut self,
         visit: u64,
         expected_revision: u64,
-    ) -> PluginBatchOutcome {
+    ) -> (PluginBatchOutcome, Option<u64>) {
+        let previous = self
+            .catalog
+            .queue_snapshot(self.playback.session(), self.queue_pause_after_each);
         let result = self
             .catalog
             .replace_queue_from_visit(&self.plugins, visit, expected_revision);
-        if result.is_ok() {
+        let undo = result.as_ref().ok().map(|&count| {
             self.queue_pause_after_each = false;
-        }
-        self.finish_visit_queue_edit(result.map(|_| ()))
+            self.catalog.offer_queue_undo(previous, Some(count))
+        });
+        (self.finish_visit_queue_edit(result.map(|_| ())), undo)
     }
 
     fn finish_visit_queue_edit(
@@ -791,20 +796,21 @@ impl<S: SessionPort> AppModel<S> {
         self.save_queue_if_allowed();
     }
 
-    pub fn clear_queue_with_undo(&mut self, expected: u64) -> Option<u64> {
+    pub fn clear_queue_with_undo(&mut self, expected: u64) -> Result<Option<u64>, QueueStoreError> {
         if self.catalog.queue().is_empty() || self.catalog.queue().revision() != expected {
-            return None;
+            return Ok(None);
         }
-        self.catalog
-            .prepare_queue_removal(self.playback.session(), true);
-        let revision = self.catalog.clear_with_undo();
-        self.save_queue_if_allowed();
-        Some(revision)
+        let previous = self
+            .catalog
+            .queue_snapshot(self.playback.session(), self.queue_pause_after_each);
+        self.catalog.install_queue(PlayQueue::new())?;
+        self.queue_pause_after_each = false;
+        Ok(Some(self.catalog.offer_queue_undo(previous, None)))
     }
 
-    pub fn undo_queue_clear(&mut self, revision: u64) -> bool {
-        let restored = self.catalog.undo_queue_clear(revision, &self.plugins);
-        self.save_queue_change(restored)
+    pub fn undo_queue_edit(&mut self, revision: u64) -> Result<bool, QueueStoreError> {
+        self.catalog
+            .undo_queue_edit(revision, &self.plugins, &mut self.queue_pause_after_each)
     }
 
     pub fn clear_queue(&mut self) {

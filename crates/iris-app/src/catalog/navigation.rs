@@ -575,6 +575,7 @@ impl CatalogController {
     }
 
     pub(super) fn reset_queue_context(&mut self) {
+        self.queue_undo = None;
         self.cut_ins.clear();
         self.queue_return = None;
         self.queue_played.clear();
@@ -629,67 +630,73 @@ impl CatalogController {
         removed
     }
 
-    pub(crate) fn clear_with_undo(&mut self) -> u64 {
-        let queue = self.queue.clone();
-        let metadata = std::mem::take(&mut self.queue_metadata);
-        let cut_ins = std::mem::take(&mut self.cut_ins);
-        let queue_return = self.queue_return.take();
-        let played = std::mem::take(&mut self.queue_played);
-        self.clear_queue();
-        let revision = self.queue.revision();
-        self.cleared_queue = Some(super::ClearedQueue {
-            revision,
-            queue_return,
-            played,
+    /// Keep the old occurrence, including a native file admitted without a cursor.
+    /// Validation or disk failure must not change the live cursor or an earlier undo.
+    pub(crate) fn queue_snapshot(
+        &self,
+        player: &impl SessionPort,
+        pause_after_each: bool,
+    ) -> super::QueueSnapshot {
+        let mut queue = self.queue.clone();
+        let cursor = self.queue_removal_cursor(player, true);
+        if queue.cursor() != cursor.as_ref() {
+            queue.select(cursor);
+        }
+        super::QueueSnapshot {
+            pause_after_each,
+            queue_return: self
+                .queue_return
+                .as_ref()
+                .filter(|_| queue.cursor().is_some())
+                .cloned(),
             queue,
-            metadata,
-            cut_ins,
+            played: self.queue_played.clone(),
+            metadata: self.queue_metadata.clone(),
+            cut_ins: self.cut_ins.clone(),
+        }
+    }
+
+    pub(crate) fn offer_queue_undo(
+        &mut self,
+        previous: super::QueueSnapshot,
+        replacement_count: Option<usize>,
+    ) -> u64 {
+        // A new folder can contain the playing URI under a different alias.
+        // The old occurrence continues playing without claiming that new row.
+        if let Some(uri) = previous.queue.cursor() {
+            self.queue.select_detached(uri);
+        }
+        let revision = self.queue.revision();
+        self.queue_undo = Some(super::QueueUndo {
+            revision,
+            replacement_count,
+            previous,
         });
         revision
     }
 
-    pub fn pending_queue_clear(&self) -> Option<u64> {
-        self.cleared_queue.as_ref().map(|undo| undo.revision)
-    }
-
-    pub fn dismiss_queue_clear(&mut self, revision: u64) {
-        if self.pending_queue_clear() == Some(revision) {
-            self.cleared_queue = None;
-        }
-    }
-
-    pub(crate) fn undo_queue_clear(&mut self, revision: u64, plugins: &PluginController) -> bool {
-        if self.pending_queue_clear() != Some(revision) {
-            return false;
-        }
-        let Some(mut undo) = self.cleared_queue.take() else {
-            return false;
-        };
-        // Reinsert only missing identities. Never replace a newer alias, its grants,
-        // the current playback cursor or the order of rows added since clearing.
-        undo.metadata
-            .retain(|uri, grant| !self.queue.contains(uri) && grant.live(plugins));
-        undo.cut_ins.retain(|uri| !self.queue.contains(uri));
-        let restored = if self.queue.revision() == revision
-            && self.queue.cursor() == undo.queue.cursor()
+    pub(super) fn queue_untouched(&self, undo: &super::QueueUndo) -> bool {
+        self.queue.revision() == undo.revision
+            && self.queue.cursor() == undo.previous.queue.cursor()
+            && self
+                .queue
+                .cursor()
+                .is_none_or(|uri| self.queue.has_removal_gap(uri))
             && self.queue_return.is_none()
             && self.queue_played.is_empty()
-        {
-            self.queue.replace(undo.queue);
-            self.queue_return = undo.queue_return;
-            self.queue_played = undo.played;
-            for row in self.retained_queue_rows() {
-                row.metadata = row.metadata.take().filter(|grant| grant.live(plugins));
-            }
-            true
-        } else {
-            self.queue
-                .insert_before(0, undo.queue.items().iter().cloned())
-                > 0
-        };
-        self.queue_metadata.extend(undo.metadata);
-        self.cut_ins.extend(undo.cut_ins);
-        restored
+    }
+
+    pub fn pending_queue_undo(&self) -> Option<&super::QueueUndo> {
+        self.queue_undo.as_ref().filter(|undo| {
+            // Only clear can merge missing rows without deleting later edits.
+            undo.replacement_count.is_none() || self.queue_untouched(undo)
+        })
+    }
+
+    pub fn dismiss_queue_undo(&mut self, revision: u64) -> bool {
+        self.queue_undo
+            .take_if(|undo| undo.revision == revision)
+            .is_some()
     }
 
     pub fn clear_queue(&mut self) {
@@ -705,18 +712,21 @@ impl CatalogController {
 
     // A native file added during playback can be confirmed without a cursor.
     // Pin its occurrence even if a bulk edit exceeds the bounded list of gaps.
-    pub(crate) fn prepare_queue_removal(&mut self, player: &impl SessionPort, all: bool) {
-        if self.queue.cursor().is_some() {
+    fn queue_removal_cursor(&self, player: &impl SessionPort, all: bool) -> Option<MediaUri> {
+        if let Some(cursor) = self.queue.cursor() {
             // An unadmitted cut-in ends with its queue. Preparation keeps its
             // own gap until admission, so cancellation cannot strand a cursor.
-            if all && self.queue.cursor() != player.current_media_uri().as_ref() {
-                self.queue.select(None);
-            }
-        } else if player.is_loaded()
-            && let Some(uri) = player.current_media_uri()
-            && self.queue_playback(Some(&uri)).1.is_some()
-        {
-            self.queue.select(Some(uri));
+            return (!all || Some(cursor) == player.current_media_uri().as_ref())
+                .then(|| cursor.clone());
+        }
+        let uri = player.current_media_uri()?;
+        (player.is_loaded() && self.queue_playback(Some(&uri)).1.is_some()).then_some(uri)
+    }
+
+    pub(crate) fn prepare_queue_removal(&mut self, player: &impl SessionPort, all: bool) {
+        let cursor = self.queue_removal_cursor(player, all);
+        if self.queue.cursor() != cursor.as_ref() {
+            self.queue.select(cursor);
         }
     }
 

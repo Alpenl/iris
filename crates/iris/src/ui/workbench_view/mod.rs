@@ -1813,8 +1813,14 @@ pub(in crate::ui) fn render_custom_workbench(
         content
     };
 
+    let undo = workbench_queue_undo(
+        super::sidebar::playlist::queue_undo_bar(model, base_tokens, cx),
+        player.as_ref().map(|_| player_h),
+        base_tokens,
+    );
     div()
         .id("custom-workbench-root")
+        .relative()
         .font_family(rctx.fonts.ui.clone())
         // A focused range is a sibling of the viewport, not its descendant.
         // Put playback bindings on their common ancestor. Focused controls
@@ -1838,7 +1844,39 @@ pub(in crate::ui) fn render_custom_workbench(
         .children(header)
         .child(content)
         .children(player)
+        .children(undo)
         .into_any_element()
+}
+
+// The undo action belongs to the host and stays outside the plugin's scroll
+// and viewport clips. No player or active sidebar is required.
+fn workbench_queue_undo(
+    bar: Option<gpui::Div>,
+    now_playing_height: Option<f32>,
+    t: ThemeTokens,
+) -> Option<gpui::Div> {
+    let bar = bar?;
+    Some(
+        div()
+            .absolute()
+            .left(px(12.))
+            .right(px(12.))
+            .bottom(px(12. + now_playing_height.unwrap_or_default()))
+            .flex()
+            .justify_center()
+            .child(bar.occlude().border_1().border_color(t.line_strong)),
+    )
+}
+
+#[test]
+fn workbench_undo_is_visible_with_or_without_the_playback_strip() {
+    let t = ThemeTokens::default();
+    assert!(workbench_queue_undo(None, None, t).is_none());
+    for (strip, offset) in [(None, 12.), (Some(48.), 60.)] {
+        let mut layer = workbench_queue_undo(Some(div()), strip, t).unwrap();
+        assert_eq!(layer.style().position, Some(gpui::Position::Absolute));
+        assert_eq!(layer.style().inset.bottom, Some(px(offset).into()));
+    }
 }
 
 impl WindowShell {
@@ -2347,19 +2385,12 @@ impl WindowShell {
                 };
                 let visit_id = visit.visit_id;
                 let revision = self.catalog().queue().revision();
-                let key = format!(
-                    "wb-replace-queue-{}-{}-{}-{}",
-                    pages.instance.0,
-                    visit_id,
-                    visit.page_generation(),
-                    revision
-                );
-                if !self.catalog().queue().is_empty() && !self.confirm_destructive(key, cx) {
-                    self.show_toast(feedback::confirm_replace_queue(self.ui_locale()), cx);
-                    return;
+                let (out, undo) = self.app.replace_queue_from_visit(visit_id, revision);
+                if let Some(token) = undo {
+                    self.clamp_playlist_focus();
+                    self.schedule_queue_undo_expiry(token, cx);
                 }
-                let out = self.app.replace_queue_from_visit(visit_id, revision);
-                self.apply_plugin_outcome(out, None, cx);
+                self.apply_plugin_outcome(out, Some(window), cx);
                 self.notify_ui(cx);
             }
             ViewAction::PlayEntry

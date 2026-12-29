@@ -1,5 +1,6 @@
 mod fencing_queue;
 mod persistence;
+mod queue_undo;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -2415,69 +2416,6 @@ fn plugin_page_without_new_rows_requires_manual_continuation() {
     }
     assert_eq!(rig.catalog.items().len(), 3);
     assert!(rig.catalog.available_page().is_none());
-}
-
-#[test]
-fn undo_clear_restores_the_live_shuffle_occurrence_and_expires_by_revision() {
-    use iris_core::catalog::{QueueItem, QueueOrder};
-    let mut rig = CatalogRig::new("undo-shuffled");
-    let catalog = &mut rig.catalog;
-    for name in ["one", "two", "three"] {
-        let uri = MediaUri::Local(PathBuf::from(name));
-        catalog.push_queue_item(QueueItem::new(uri, name, library::Kind::Video));
-    }
-    catalog.queue.set_order_with_seed(QueueOrder::Shuffle, 37);
-    let current = catalog.queue.items()[1].uri.clone();
-    catalog.queue.select(Some(current.clone()));
-    let before = catalog.queue.clone();
-    let cut_ins = catalog.cut_ins.clone();
-    let old = catalog.clear_with_undo();
-    assert_eq!(catalog.queue.current_position(&current), None);
-    assert!(catalog.undo_queue_clear(old, &rig.plugins));
-    assert_eq!(catalog.queue, before);
-    assert_ne!(catalog.queue.revision(), before.revision());
-    assert_eq!(catalog.cut_ins, cut_ins);
-    let newer = catalog.clear_with_undo();
-    catalog.dismiss_queue_clear(old);
-    assert_eq!(catalog.pending_queue_clear(), Some(newer));
-    catalog.dismiss_queue_clear(newer);
-    assert!(!catalog.undo_queue_clear(newer, &rig.plugins));
-    assert!(catalog.queue.is_empty());
-}
-
-#[test]
-fn undo_clear_preserves_new_queue_aliases_order_and_privacy() {
-    use iris_core::catalog::QueueItem;
-    let mut rig = CatalogRig::new("undo-clear");
-    let item = |name: &str, title: &str| {
-        QueueItem::new(
-            MediaUri::Local(PathBuf::from(name)),
-            title,
-            library::Kind::Video,
-        )
-    };
-    let catalog = &mut rig.catalog;
-    catalog.push_queue_item(item("one", "first"));
-    catalog.push_queue_item(item("two", "old"));
-    let token = catalog.clear_with_undo();
-    catalog.push_queue_item(item("three", "third"));
-    catalog.push_queue_item(item("two", "new"));
-    assert!(!catalog.undo_queue_clear(token.wrapping_add(1), &rig.plugins));
-    assert!(catalog.undo_queue_clear(token, &rig.plugins));
-    assert_eq!(
-        catalog
-            .queue()
-            .items()
-            .iter()
-            .map(|q| q.title.as_str())
-            .collect::<Vec<_>>(),
-        ["first", "third", "new"]
-    );
-    assert!(!catalog.undo_queue_clear(token, &rig.plugins));
-    let private = catalog.clear_with_undo();
-    catalog.sync_queue_privacy(true);
-    assert!(!catalog.undo_queue_clear(private, &rig.plugins));
-    assert!(catalog.queue().is_empty());
 }
 
 #[test]

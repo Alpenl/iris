@@ -241,7 +241,7 @@ impl CatalogController {
         if private == self.queue_before_privacy.is_some() {
             return false;
         }
-        self.cleared_queue = None;
+        self.queue_undo = None;
         // Visit grants must never outlive the privacy context that admitted them.
         self.queue_metadata.clear();
         for played in self.retained_queue_rows() {
@@ -281,18 +281,76 @@ impl CatalogController {
         if count == 0 {
             return Err(QueueReplaceError::Empty);
         }
+        self.install_queue(next).map_err(QueueReplaceError::Store)?;
+        Ok(count)
+    }
+
+    pub(crate) fn install_queue(&mut self, mut next: PlayQueue) -> Result<(), QueueStoreError> {
         next.set_order(self.queue.order());
         let private = self.queue_before_privacy.is_some();
-        self.queue_store
-            .sync_replacement(&next, private)
-            .map_err(QueueReplaceError::Store)?;
+        self.queue_store.sync_replacement(&next, private)?;
         self.queue.replace(next);
         if !private {
             self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
         }
         self.reset_queue_context();
-        self.schedule_queue_rows(0, count);
-        Ok(count)
+        self.schedule_queue_rows(0, self.queue.len());
+        Ok(())
+    }
+
+    pub(crate) fn undo_queue_edit(
+        &mut self,
+        revision: u64,
+        plugins: &PluginController,
+        pause_after_each: &mut bool,
+    ) -> Result<bool, QueueStoreError> {
+        let Some(undo) = self.pending_queue_undo().filter(|u| u.revision == revision) else {
+            return Ok(false);
+        };
+        // Clear is additive if rows were added since. Preserve their order, cursor,
+        // titles, grants and playback mode, even when the URI matches an old row.
+        let merged = if self.queue_untouched(undo) {
+            None
+        } else {
+            let mut next = self.queue.clone();
+            if next.insert_before(0, undo.previous.queue.items().iter().cloned()) == 0 {
+                self.queue_undo = None;
+                return Ok(false);
+            }
+            Some(next)
+        };
+        let private = self.queue_before_privacy.is_some();
+        let undo = self.queue_undo.take().expect("validated queue undo");
+        // The old live queue may include temporary URLs. Save only its normal
+        // restart projection and retain the undo for retry if the store rejects it.
+        if !private
+            && let Err(err) = self
+                .queue_store
+                .sync_from_queue(merged.as_ref().unwrap_or(&undo.previous.queue))
+        {
+            self.queue_undo = Some(undo);
+            return Err(err);
+        }
+        let mut snapshot = undo.previous;
+        if let Some(next) = merged {
+            snapshot.metadata.retain(|uri, _| !self.queue.contains(uri));
+            snapshot.cut_ins.retain(|uri| !self.queue.contains(uri));
+            self.queue.replace(next);
+            self.queue_metadata.extend(snapshot.metadata);
+            self.cut_ins.extend(snapshot.cut_ins);
+        } else {
+            self.queue.replace(snapshot.queue);
+            self.queue_return = snapshot.queue_return;
+            self.queue_played = snapshot.played;
+            self.queue_metadata = snapshot.metadata;
+            self.cut_ins = snapshot.cut_ins;
+            *pause_after_each = snapshot.pause_after_each;
+        }
+        self.reconcile_queue_metadata(plugins);
+        if !private {
+            self.jobs.flush.queue_sync = Some(Ok(self.queue.revision()));
+        }
+        Ok(true)
     }
 
     /// Keep unsaved edits visible until a successful save or a return to the saved queue.
@@ -389,6 +447,11 @@ impl CatalogController {
         may_share_identity: bool,
         current_title: Option<&str>,
     ) {
+        // Playback can switch sources without editing the queue or leaving a
+        // cursor. A later undo must not reinstall the old playback occurrence.
+        let _ = self
+            .queue_undo
+            .take_if(|undo| undo.replacement_count.is_some());
         if let Some(uri) = current_uri.as_ref()
             && self.is_queue_interruption(uri)
             && let Some(ret) = &mut self.queue_return
