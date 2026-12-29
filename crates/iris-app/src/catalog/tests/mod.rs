@@ -545,6 +545,21 @@ fn photo_queue_counters_use_absolute_positions_and_repeated_steps_follow_pending
     assert!(
         matches!(rig.catalog.photo_step_target(&b, -1), Some(StepAction::OpenMediaUri { uri, .. }) if uri == a)
     );
+    // Navigation includes remote photos even though the local gallery cannot
+    // decode them. Rebuild playback slots after removal and shuffling.
+    rig.catalog
+        .set_queue_order(iris_core::catalog::QueueOrder::Shuffle);
+    for current in [&a, &c, &remote] {
+        for dir in [-1, 1] {
+            let expected = rig.catalog.queue().step_photo(current, dir).unwrap();
+            assert_eq!(
+                rig.catalog.queue_photo_step(current, dir, true),
+                Some(expected)
+            );
+        }
+    }
+    assert_eq!(rig.catalog.queue_photo_snapshot().as_slice(), [a, c]);
+    assert_eq!(rig.catalog.local_queue_photo_count(), 2);
 }
 
 #[test]

@@ -125,17 +125,15 @@ impl CatalogController {
                 .items()
                 .iter()
                 .map(|item| {
-                    let local = item.uri.is_local();
-                    let show = item.kind == Kind::Photo
-                        && (local || item.uri.is_archive())
-                        && filter.matches(&item.uri, &self.store);
-                    local_count += usize::from(show && local);
-                    show
+                    let selected =
+                        item.kind == Kind::Photo && filter.matches(&item.uri, &self.store);
+                    local_count += usize::from(selected && item.uri.is_local());
+                    selected
                 })
                 .collect();
             // The gallery iterates base rows. Navigation searches playback order
             // and must keep the same permutation even across a removal gap.
-            let slots = (filter.active() && selected.contains(&false)).then(|| {
+            let slots = selected.contains(&false).then(|| {
                 let order = self.queue.shuffle_order();
                 (0..selected.len())
                     .filter(|&i| selected[order.map_or(i, |p| p[i])])
@@ -158,14 +156,8 @@ impl CatalogController {
         dir: isize,
         wrap: bool,
     ) -> Option<&QueueItem> {
-        // Unfiltered navigation also accepts remote photos outside the local gallery.
-        let filter = self.photo_filter.active().then(|| self.queue_photos());
-        self.queue.step_photo_matching(
-            uri,
-            dir,
-            wrap,
-            filter.as_ref().and_then(|photos| photos.slots.as_deref()),
-        )
+        self.queue
+            .step_photo_matching(uri, dir, wrap, self.queue_photos().slots.as_deref())
     }
 
     pub(crate) fn queue_photo_snapshot(&self) -> Arc<Vec<MediaUri>> {
@@ -178,7 +170,8 @@ impl CatalogController {
                 .items()
                 .iter()
                 .zip(photos.selected.iter())
-                .filter(|(_, show)| **show)
+                // Navigation may also open remote photos. The grid only displays local files and archive pages.
+                .filter(|(item, show)| **show && (item.uri.is_local() || item.uri.is_archive()))
                 .map(|(item, _)| item.uri.clone())
                 .collect(),
         );
