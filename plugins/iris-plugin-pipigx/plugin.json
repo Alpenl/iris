@@ -3,7 +3,7 @@
   "name": "皮皮搞笑",
   "version": "0.9.2",
   "author": "ecco2005",
-  "description": "皮皮搞笑分享链接播放插件：在 Iris 中播放视频、查看单图和多图图集。",
+  "description": "皮皮搞笑推荐流和分享链接播放插件：自动浏览推荐视频和图片，并交给 Iris 原生播放器。",
   "protocol": 2,
   "abi": 2,
   "api_version": "0.1.8",
@@ -86,6 +86,12 @@
     "https://h5.pipigx.com/spacey/post/*"
   ],
   "sources": [
+    {
+      "id": "recommend",
+      "name": "皮皮搞笑 · 推荐",
+      "subtitle": "自动加载推荐视频和图片，滚动获取更多内容",
+      "supports_search": false
+    },
     {
       "id": "share",
       "name": "皮皮搞笑 · 分享播放",
