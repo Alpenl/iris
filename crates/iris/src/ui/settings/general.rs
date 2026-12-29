@@ -10,6 +10,7 @@ use iris_core::logging;
 use iris_core::settings::path as settings_path;
 
 use super::super::WindowShell;
+use super::super::dialogs::confirm::DestructiveAction;
 use super::super::kit::form::{segmented, setting_row, toggle};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
@@ -20,15 +21,31 @@ use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 
 use super::file_associations::render_file_associations_section;
-use super::{Rows, Setting, SettingsTarget, confirm_button, subpage_link, wb_segmented_row};
+use super::{Rows, Setting, SettingsTarget, subpage_link, wb_segmented_row};
 use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 impl WindowShell {
-    pub(in crate::ui) fn confirm_prune_missing(&mut self, cx: &mut Context<Self>) {
-        if !self.confirm_destructive("prune-missing", cx) {
-            return;
+    pub(in crate::ui) fn clear_confirmed_progress(&mut self, cx: &mut Context<Self>) {
+        let n = match self.app.catalog_mut().clear_progress() {
+            Ok(n) => n,
+            Err(err) => {
+                log::warn!("clearing playback progress failed: {err}");
+                self.show_error_toast(s_str::clear_progress_failed(self.ui_locale()), cx);
+                return;
+            }
+        };
+        if n > 0 {
+            let wid = self.window_id;
+            cx.defer(move |cx| {
+                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+            });
         }
+        self.notify_ui(cx);
+        self.show_toast(s_str::cleared_progress_toast(self.ui_locale(), n), cx);
+    }
+
+    pub(in crate::ui) fn prune_confirmed_missing(&mut self, cx: &mut Context<Self>) {
         let result = self.app.prune_missing_local_records();
         if !matches!(result, Ok(0)) {
             let wid = self.window_id;
@@ -114,28 +131,6 @@ fn startup_window_section(
         |this, val| this.app.workbench_mut().set_remember_window_size(val),
     )
     .into_any_element()
-}
-
-fn clear_recent_button(
-    model: &Entity<WindowShell>,
-    id: &'static str,
-    confirm_recent: bool,
-    loc: UiLocale,
-    t: ThemeTokens,
-) -> impl IntoElement {
-    confirm_button(
-        id,
-        s_str::clear_recent_and_taskbar_btn(loc),
-        confirm_recent,
-        ButtonSize::Md,
-        loc,
-        t,
-    )
-    .on_click(model_listener(model, |this, _, _, cx| {
-        if this.confirm_destructive("clear-recent", cx) {
-            this.clear_recent_and_os_history(cx);
-        }
-    }))
 }
 
 fn reveal_path_row(
@@ -230,51 +225,32 @@ pub(super) fn log_rows(rows: &mut Rows, loc: UiLocale, t: ThemeTokens, cx: &App)
 }
 
 fn history(rows: &mut Rows, model: &Entity<WindowShell>, loc: UiLocale, t: ThemeTokens, cx: &App) {
-    let m = model.read(cx);
-    let confirm_prune = m.is_confirming("prune-missing");
-    let confirm_recent = m.is_confirming("clear-recent");
-    let confirm_progress = m.is_confirming("clear-progress");
-    let prune_missing = confirm_button(
-        "prune-missing-btn",
-        s_str::prune_missing_btn(loc),
-        confirm_prune,
-        ButtonSize::Md,
-        loc,
-        t,
-    )
-    .on_click(model_listener(model, |this, _, _, cx| {
-        this.confirm_prune_missing(cx);
-    }));
-    let clear_recent = clear_recent_button(model, "clear-recent-btn", confirm_recent, loc, t);
-    let clear_progress = confirm_button(
-        "clear-progress",
-        s_str::clear_progress_btn(loc),
-        confirm_progress,
-        ButtonSize::Md,
-        loc,
-        t,
-    )
-    .on_click(model_listener(model, |this, _, _, cx| {
-        if this.confirm_destructive("clear-progress", cx) {
-            let n = match this.app.catalog_mut().clear_progress() {
-                Ok(n) => n,
-                Err(err) => {
-                    log::warn!("clearing playback progress failed: {err}");
-                    this.show_toast(s_str::clear_progress_failed(this.ui_locale()), cx);
-                    return;
-                }
-            };
-            if n > 0 {
-                let wid = this.window_id;
-                cx.defer(move |cx| {
-                    super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-                });
-            }
-            let cur = this.ui_locale();
-            this.notify_ui(cx);
-            this.show_toast(s_str::cleared_progress_toast(cur, n), cx);
-        }
-    }));
+    let epoch = model.read(cx).app.privacy_epoch();
+    let button = |id: &'static str, label: &'static str| {
+        Button::text(id, label, ButtonVariant::Secondary, ButtonSize::Md, t)
+    };
+    let prune_missing = button("prune-missing-btn", s_str::prune_missing_btn(loc)).on_click(
+        model_listener(model, move |this, _, w, cx| {
+            this.confirm_action(
+                DestructiveAction::PruneMissing(this.history_origin(epoch, w)),
+                w,
+                cx,
+            );
+        }),
+    );
+    let clear_recent = button("clear-recent-btn", s_str::clear_recent_and_taskbar_btn(loc))
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.confirm_clear_recent(this.history_origin(epoch, w), w, cx);
+        }));
+    let clear_progress = button("clear-progress", s_str::clear_progress_btn(loc)).on_click(
+        model_listener(model, move |this, _, w, cx| {
+            this.confirm_action(
+                DestructiveAction::ClearProgress(this.history_origin(epoch, w)),
+                w,
+                cx,
+            );
+        }),
+    );
 
     let (rec_t, rec_h) = s_str::recent_history_copy(loc);
     let (prog_t, prog_h) = s_str::progress_history_copy(loc);

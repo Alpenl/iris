@@ -18,6 +18,7 @@ use iris_core::store::Annotations;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
+use super::dialogs::confirm::HistoryOrigin;
 use super::kit::{bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip};
 use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::BrowsePage;
@@ -441,6 +442,12 @@ fn render_empty_recent_row(
     }))
 }
 
+impl WindowShell {
+    pub(super) fn home_history_visible(&self, epoch: u64) -> bool {
+        home_is_current(self, epoch) && !home_recents(self).is_empty()
+    }
+}
+
 fn render_clear_recents(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -448,36 +455,19 @@ fn render_clear_recents(
 ) -> Stateful<Div> {
     let loc = m.ui_locale();
     let epoch = m.app.privacy_epoch();
-    let confirm_recent = m.is_confirming("clear-recent");
     div()
         .id(("clear-recent", epoch))
         .px(px(6.))
         .py(px(3.))
         .rounded(t.radius_sm)
         .text_size(t.text_xs)
-        .text_color(if confirm_recent {
-            t.danger
-        } else {
-            t.text_faint
-        })
+        .text_color(t.text_faint)
         .cursor_pointer()
-        .hover(|s| {
-            s.bg(t.hover)
-                .text_color(if confirm_recent { t.danger } else { t.text })
-        })
+        .hover(|s| s.bg(t.hover).text_color(t.text))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(if confirm_recent {
-            loc.pick("再点一次清空", "Click again to clear")
-        } else {
-            loc.pick("清空", "Clear")
-        })
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            if home_is_current(this, epoch)
-                && !home_recents(this).is_empty()
-                && this.confirm_destructive("clear-recent", cx)
-            {
-                this.clear_recent_and_os_history(cx);
-            }
+        .child(loc.pick("清空", "Clear"))
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            this.confirm_clear_recent(HistoryOrigin::Home(epoch), w, cx);
         }))
 }
 

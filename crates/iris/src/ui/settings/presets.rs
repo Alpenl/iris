@@ -1,6 +1,7 @@
 //! One switchable row per preset. Additional actions stay with their owner.
-use super::{MoreActions, confirm_button};
+use super::MoreActions;
 use crate::theme::ThemeTokens;
+use crate::ui::dialogs::confirm::DestructiveAction;
 use crate::ui::{
     WindowShell,
     kit::{
@@ -81,7 +82,6 @@ fn preset_row(
         }
     }
     if preset.is_custom() {
-        let confirming_delete = m.is_confirming_parts(&["delete-preset:", &id]);
         let edit_id = id.clone();
         actions = actions.child(
             chip_button(
@@ -94,22 +94,21 @@ fn preset_row(
                 this.open_edit_preset_dialog(&edit_id, w, cx);
             })),
         );
-        let del_id = id.clone();
-        let del_key = format!("delete-preset:{id}");
+        let displayed = preset.clone();
         actions = actions.child(
-            confirm_button(
-                preset_action_element_id("preset-delete", &del_id),
+            Button::text(
+                preset_action_element_id("preset-delete", &id),
                 p_str::delete_btn(loc),
-                confirming_delete,
+                ButtonVariant::Secondary,
                 ButtonSize::Sm,
-                loc,
                 t,
             )
             .on_click_in_row(model_listener(model, move |this, _, w, cx| {
-                if !this.confirm_destructive(del_key.clone(), cx) {
-                    return;
-                }
-                this.delete_custom_preset(&del_id, Some(w), cx);
+                this.confirm_action(
+                    DestructiveAction::DeletePreset(Box::new(displayed.clone())),
+                    w,
+                    cx,
+                );
             })),
         );
     }

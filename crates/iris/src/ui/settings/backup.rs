@@ -13,12 +13,15 @@ use gpui::{
     Styled, Window, prelude::FluentBuilder,
 };
 use iris_core::backup::{BackupError, BackupSelection, MAX_BACKUP_BYTES, write_backup_file};
+use iris_core::keymap::Keymap;
 use iris_core::locale::UiLocale;
 
 use super::super::WindowShell;
+use super::super::dialogs::confirm::DestructiveAction;
 use super::super::kit::copy::CopyButton;
 use super::super::kit::form::{chip_button, setting_row, toggle};
 use super::super::kit::{Button, ButtonSize, ButtonVariant, hstack, text_label, vstack};
+use super::super::state::{GeneralView, SettingsTab};
 use super::super::strings::settings::{self as s_str, backup as s_bk};
 use super::super::views::model_listener;
 use super::super::window_manager::{ProfileRequest, WindowManager};
@@ -35,8 +38,90 @@ fn read_bounded_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The dialog owns exactly the bytes it inspected, including for a clipboard
+/// restore. Keep the original request for cross-window write ordering.
+pub(crate) struct BackupRestore {
+    bytes: Vec<u8>,
+    request: ProfileRequest,
+    present: BackupSelection,
+    shortcuts: Option<Keymap>,
+}
+
+fn selected_sections(
+    bytes: &[u8],
+    selection: BackupSelection,
+) -> Result<BackupSelection, BackupError> {
+    let bundle = iris_core::backup::inspect_selected_backup(bytes, selection)?;
+    Ok(BackupSelection {
+        settings: bundle.settings.is_some(),
+        keymap: bundle.keymap.is_some(),
+        bookmarks: bundle.bookmarks.is_some(),
+        presets: bundle.presets.is_some(),
+    })
+}
+
+fn still_selected(
+    selected: BackupSelection,
+    original: BackupSelection,
+    present: BackupSelection,
+    remaining: Option<BackupSelection>,
+) -> bool {
+    selected == original
+        && remaining.is_some_and(|live| {
+            present.any()
+                && (!present.settings || live.settings)
+                && (!present.keymap || live.keymap)
+                && (!present.presets || live.presets)
+                && (!present.bookmarks || live.bookmarks)
+        })
+}
+
+impl BackupRestore {
+    pub(in crate::ui) fn warning(&self, loc: UiLocale) -> String {
+        s_bk::confirm_restore_warning(
+            loc,
+            self.present,
+            self.shortcuts
+                .as_ref()
+                .map_or(0, Keymap::custom_target_count),
+        )
+    }
+
+    pub(in crate::ui) fn current(
+        &self,
+        shell: &WindowShell,
+        cx: &mut Context<WindowShell>,
+    ) -> bool {
+        shell.overlays.settings_open
+            && shell.overlays.settings_tab == SettingsTab::General
+            && matches!(
+                shell.overlays.general_view,
+                GeneralView::Backup | GeneralView::BackupAdvanced
+            )
+            && self
+                .shortcuts
+                .as_ref()
+                .is_none_or(|snapshot| snapshot == shell.keymap())
+            && still_selected(
+                shell.overlays.backup_selection,
+                self.request.selected,
+                self.present,
+                WindowManager::profile_imports(cx).remaining(&self.request, shell.app.workbench()),
+            )
+    }
+
+    pub(in crate::ui) fn apply(
+        &self,
+        shell: &mut WindowShell,
+        window: &mut Window,
+        cx: &mut Context<WindowShell>,
+    ) {
+        shell.restore_selected_backup(&self.bytes, &self.request, self.present, window, cx);
+    }
+}
+
 impl WindowShell {
-    /// Bypass only the system file picker in the disposable window harness.
+    /// The disposable updater harness issues an explicit settings-only restore.
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn debug_profile_backup(
         &mut self,
@@ -56,7 +141,7 @@ impl WindowShell {
                 return false;
             };
             let request = WindowManager::profile_imports(cx).begin(self.app.workbench(), selection);
-            self.restore_selected_backup(&bytes, request, window, cx);
+            self.restore_selected_backup(&bytes, &request, selection, window, cx);
             true
         } else {
             self.app
@@ -69,21 +154,17 @@ impl WindowShell {
     fn restore_selected_backup(
         &mut self,
         bytes: &[u8],
-        request: ProfileRequest,
+        request: &ProfileRequest,
+        sel: BackupSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(sel) =
-            WindowManager::profile_imports(cx).remaining(&request, self.app.workbench())
-        else {
-            return;
-        };
         let was_privacy = self.settings().privacy_mode;
         match self.with_font_sync(|app| app.import_profile_bundle_bytes(bytes, sel, Instant::now()))
         {
             Ok((outcome, plugin_out)) => {
                 WindowManager::profile_imports(cx).restored(
-                    &request,
+                    request,
                     &outcome.summary,
                     self.app.workbench(),
                 );
@@ -102,8 +183,6 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 self.show_toast(s_bk::restored_summary_toast(loc, &outcome.summary), cx);
             }
-            // The file may contain only the sections a newer restore already replaced.
-            Err(BackupError::EmptyBundle) if sel != request.selected => {}
             Err(err) => {
                 if matches!(
                     err,
@@ -232,45 +311,31 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_settings_window(window) || self.overlays.backup_selection != request.selected {
+            return;
+        }
         let Some(selection) =
             WindowManager::profile_imports(cx).remaining(&request, self.app.workbench())
         else {
             return;
         };
-        let loc = self.ui_locale();
-        let bundle = match iris_core::backup::inspect_selected_backup(&bytes, selection) {
-            Ok(bundle) => bundle,
+        let present = match selected_sections(&bytes, selection) {
+            Ok(present) => present,
             Err(err) => {
-                self.show_error_toast(s_bk::backup_error_message(loc, &err), cx);
+                self.show_error_toast(s_bk::backup_error_message(self.ui_locale(), &err), cx);
                 return;
             }
         };
-        let present = BackupSelection {
-            settings: bundle.settings.is_some(),
-            keymap: bundle.keymap.is_some(),
-            bookmarks: bundle.bookmarks.is_some(),
-            presets: bundle.presets.is_some(),
-        };
-        let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
-            loc.pick("用这份备份覆盖当前数据？", "Restore this backup?"),
-            Some(&s_bk::confirm_restore_warning(loc, present)),
-            &[
-                gpui::PromptButton::cancel(s_str::cancel_label(loc)),
-                gpui::PromptButton::new(loc.pick("还原", "Restore")),
-            ],
+        self.confirm_action(
+            DestructiveAction::RestoreBackup(BackupRestore {
+                bytes,
+                request,
+                present,
+                shortcuts: present.keymap.then(|| self.keymap().clone()),
+            }),
+            window,
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
-            if prompt.await.ok() == Some(1) {
-                let _ = this.update_in(cx, |this, w, cx| {
-                    if this.overlays.backup_selection == request.selected {
-                        this.restore_selected_backup(&bytes, request, w, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 }
 
@@ -297,7 +362,6 @@ pub(super) fn render_backup_section(
                     None,
                     model_listener(model, move |this, &next, _, cx| {
                         *field(&mut this.overlays.backup_selection) = next;
-                        this.overlays.clear_pending_confirm();
                         this.notify_ui(cx);
                     }),
                 ),
@@ -459,7 +523,36 @@ pub(super) fn clipboard_actions(
 
 #[cfg(test)]
 mod tests {
-    use super::{BackupSelection, UiLocale, s_bk};
+    use super::{BackupSelection, UiLocale, s_bk, selected_sections, still_selected};
+
+    #[test]
+    fn restore_uses_only_validated_sections_and_rejects_partial_supersession() {
+        let bytes = br#"{"schema_version":1,"app_version":"0.0.1","sections":{"settings_conf":"theme_id = daylight","keymap_json":"broken","bookmarks":[]}}"#;
+        let selected = BackupSelection {
+            keymap: false,
+            ..BackupSelection::all()
+        };
+        let present = selected_sections(bytes, selected).unwrap();
+        assert_eq!(
+            present,
+            BackupSelection {
+                presets: false,
+                ..selected
+            }
+        );
+        assert!(selected_sections(bytes, BackupSelection::all()).is_err());
+        assert!(selected_sections(b"{", selected).is_err());
+        assert!(still_selected(selected, selected, present, Some(selected)));
+        // A later presets-only save did not touch any section in this file.
+        assert!(still_selected(selected, selected, present, Some(present)));
+        let replaced = BackupSelection {
+            bookmarks: false,
+            ..selected
+        };
+        assert!(!still_selected(selected, selected, present, Some(replaced)));
+        assert!(!still_selected(replaced, selected, present, Some(selected)));
+        assert!(!still_selected(selected, selected, present, None));
+    }
 
     #[test]
     fn restore_confirmation_names_only_selected_sections() {
@@ -471,7 +564,8 @@ mod tests {
                     presets: bits & 4 != 0,
                     bookmarks: bits & 8 != 0,
                 };
-                let warning = s_bk::confirm_restore_warning(locale, selection);
+                let warning = s_bk::confirm_restore_warning(locale, selection, 7);
+                assert_eq!(warning.contains('7'), selection.keymap);
                 assert_eq!(
                     warning.contains(s_bk::settings_label(locale)),
                     selection.settings

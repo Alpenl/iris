@@ -19,7 +19,7 @@ use super::super::super::kit::{
     surface_card, text_label, vstack,
 };
 use super::super::super::state::{
-    BrowsePage, BuiltinDialog, PluginInstallTarget, PluginsView, SettingsTab, settings_keys,
+    BrowsePage, PluginInstallTarget, PluginsView, SettingsTab, settings_keys,
 };
 use super::super::super::strings::chrome::capability_label;
 use super::super::super::strings::presets as p_str;
@@ -33,6 +33,7 @@ use super::{
     plugin_enabled_listener, render_source_summary_chips, rows_card,
 };
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens};
+use crate::ui::dialogs::confirm::UninstallTarget;
 
 /// Contributions that change the workspace must use its native window,
 /// including when a plugin opens a form or enters a custom workbench.
@@ -887,14 +888,10 @@ fn render_removal(
                     t,
                 )
                 .on_click(model_listener(model, move |this, _, w, cx| {
-                    if target.current(this.plugins().list()).is_none() {
-                        return;
-                    }
-                    this.open_builtin_dialog(
-                        BuiltinDialog::ConfirmUninstallPlugin {
-                            target: target.clone(),
-                            plugin_name: name.clone(),
-                            keep_data: true,
+                    this.confirm_uninstall(
+                        UninstallTarget::Installed {
+                            installation: target.clone(),
+                            name: name.clone(),
                         },
                         w,
                         cx,

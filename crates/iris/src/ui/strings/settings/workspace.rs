@@ -304,8 +304,6 @@ l10n! {
         safe_mode_skipped_badge => ("本次安全模式跳过", "Skipped in Safe Mode");
         safe_mode_disabled_next_badge => ("下次启动已禁用", "Disabled Next Launch");
         safe_mode_already_disabled_btn => ("已禁用", "Disabled");
-        safe_mode_uninstall_btn => ("卸载", "Uninstall");
-        safe_mode_uninstall_confirm_btn => ("再次点击确认卸载", "Click Again to Uninstall");
         safe_mode_pending_first_use_badge => ("待首次验证", "Pending First Use");
         safe_mode_official_readonly_note => ("内置官方插件不可卸载，可设为下次启动禁用", "Bundled official plugin cannot be uninstalled; disable for next launch instead");
     }
@@ -318,6 +316,7 @@ l10n_fmt! {
     ),
     safe_mode_record_corrupt_badge(detail: &str) => ("记录损坏 · {detail}", "Corrupt Record · {detail}"),
     safe_mode_disabled_toast(name: &str) => ("已将「{name}」设为下次启动禁用", "Marked \"{name}\" as disabled for next launch"),
+    safe_mode_deleted_toast(name: &str) => ("已在安全模式下卸载「{name}」并删除数据", "Uninstalled “{name}” in Safe Mode and deleted its data"),
     safe_mode_uninstalled_toast(name: &str) => ("已在安全模式下卸载「{name}」（已保留数据）", "Uninstalled \"{name}\" in Safe Mode (data preserved)"),
 }
 
@@ -394,11 +393,11 @@ l10n! {
         plugin_perms_title => ("已授予权限", "Granted Permissions");
         plugin_no_perms => ("未授予任何权限", "No permissions granted");
         plugin_updates_title => ("更新", "Updates");
-        plugin_remove_title => ("删除插件", "Remove Plugin");
+        plugin_remove_title => ("卸载插件", "Uninstall Plugin");
         plugin_remove_hint => ("从 Iris 中移除此插件；确认时可选择保留登录凭据与偏好设置。", "Removes the plugin from Iris; you can keep its credentials and preferences when confirming.");
         plugin_start_btn => ("在此窗口启动", "Start in this window");
         plugin_settings_btn => ("插件设置", "Settings");
-        plugin_remove_btn => ("删除", "Remove");
+        plugin_remove_btn => ("卸载", "Uninstall");
         plugin_official_note => ("官方插件随 Iris 内置，可以停用，但不能删除。", "Official plugins ship with Iris; they can be disabled but not removed.");
         dev_plugin_dir_btn => ("开发目录", "Dev Folder");
         dev_plugin_dir_prompt => ("选择插件开发目录", "Choose Plugin Dev Folder");
@@ -601,6 +600,14 @@ l10n! {
         fixed_shortcut_exit => ("返回或退出全屏", "Go back or exit fullscreen");
         fixed_shortcut_appearance => ("恢复默认外观", "Reset appearance");
         dismiss_btn => ("知道了", "Dismiss");
+    }
+}
+
+pub(in crate::ui) fn reset_shortcuts_warning(loc: UiLocale, count: usize) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("你改过的 {count} 个快捷键会丢掉。"),
+        UiLocale::En if count == 1 => "You’ll lose 1 custom shortcut.".into(),
+        UiLocale::En => format!("You’ll lose {count} custom shortcuts."),
     }
 }
 
