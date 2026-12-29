@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import plistlib
+import shlex
 import stat
 import struct
 import subprocess
@@ -304,6 +305,42 @@ class NextInstallTests(_Fixture):
         with self.assertRaises(ValueError):
             install.verify(self.out, pin)
 
+    def test_inno_selection_routes_one_literal_path_and_protects_other_owners(self):
+        self.stage(self.source(channel="preview", open_with=("mp4", "png")))
+        setup = (self.out / "windows.iss").read_text(encoding="utf-8-sig")
+        rows = [line.split("; Tasks: ") for line in setup.splitlines() if line.startswith("Root: ")]
+        for task, extension in [(None, None), ("openwithpng", ".png"), ("openwithmp4", ".mp4")]:
+            chosen = [row for row, tasks in rows if task in tasks.split(" or ")]
+            if not task:
+                self.assertFalse(chosen)
+                continue
+            offers = [row for row in chosen if "OpenWithProgids" in row]
+            self.assertEqual(len(offers), 1)
+            self.assertIn(f'Classes\\{extension}\\OpenWithProgids"', offers[0])
+            command, = [row for row in chosen if r"\shell\open\command" in row]
+            raw = command.split('ValueData: "', 1)[1].split('"; Flags:', 1)[0].replace('""', '"')
+            root = r"C:\Users\猫 # 3\Programs\Iris Next Preview"
+            media = r"D:\作品 #1\“A & B” 100%" + extension
+            line = raw.replace("{app}", root).replace("%1", media)
+            self.assertEqual(line, f'"{root}\\iris.exe" -- "{media}"')
+            if os.name == "nt":
+                # Pure Windows argv conversion. No shell, application or registry.
+                import ctypes
+                parse = ctypes.windll.shell32.CommandLineToArgvW
+                parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+                parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+                argc = ctypes.c_int()
+                argv = parse(line, ctypes.byref(argc))
+                self.assertTrue(argv)
+                try:
+                    self.assertEqual(argv[:argc.value], [root + r"\iris.exe", "--", media])
+                finally:
+                    ctypes.windll.kernel32.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
+        # One live ProgID serves all offered extensions. A stale unchecked
+        # reference must not be reactivated by installing a different one.
+        self.assertIn("OfferConflict('jpg')", setup)
+        self.assertIn("Matches(MediaKey, '', 'Iris Next Preview media')", setup.split("RemoveOffer('.mp4')")[0])
+
     def test_finder_offers_only_requested_types_as_alternate_viewer(self):
         result, pin = self.stage(self.source("macos-arm64", "macos-app", open_with=["mp4", "mp3", "png"]))
         plist = self.out / "payload" / result["identity"]["root"] / "Contents/Info.plist"
@@ -407,13 +444,22 @@ class NextInstallTests(_Fixture):
         if os.name != "nt":
             # Exercise only the reviewed shell template with a local argv
             # recorder. Never execute a payload binary from an assembly.
-            root = self.root / 'space $ and "quotes"'
+            root = self.root / 'space # 猫 100% and "quotes"'
             recorder = root / "usr/bin/iris"
             recorder.parent.mkdir(parents=True)
             recorder.write_bytes(b'#!/bin/sh\nprintf "%s\\000" "$@"\n')
             recorder.chmod(0o700)
             entry = root / "AppRun"
             entry.write_bytes((appdir / "AppRun").read_bytes())
+            # Decode this generated Exec line's string escapes and quoting
+            # before substituting %F as separate arguments, never shell text.
+            actual = install.desktop_entry(item, install._small, root).decode()
+            command, = [line[5:] for line in actual.splitlines() if line.startswith("Exec=")]
+            argv = shlex.split(command.replace("\\\\", "\\").replace("%%", "%"))
+            self.assertEqual(argv, [str(entry), "--", "%F"])
+            media = ['影片 "A" #1.mp4', "--profile-dir", "a & b.png"]
+            run = subprocess.run(["/bin/sh", *argv[:-1], *media], check=True, capture_output=True, env={"PATH": ""})
+            self.assertEqual(run.stdout.split(b"\0"), [b"--", *map(os.fsencode, media), b""])
             for args in [["--", "--portable", "--safe-mode", "猫 # %.mp4", "$(echo no)", "a\nb", ""],
                          ["--check-startup", "--", "clip.mp4"]]:
                 run = subprocess.run(["/bin/sh", str(entry), *args], check=True, capture_output=True, env={"PATH": ""})
@@ -766,6 +812,104 @@ class NextRehearsalTests(_Fixture):
         with self.assertRaisesRegex(ValueError, "choices"):
             install.rehearse(inputs, root)
         self.assertFalse(root.exists())
+
+    def test_withdrawing_open_with_preserves_another_application_across_retirement(self):
+        cases = [("windows-x86_64", "windows-setup"), ("macos-arm64", "macos-app"),
+                 ("linux-x86_64", "linux-extracted")]
+        for case, (target, form) in enumerate(cases):
+            with self.subTest(form=form):
+                old = self.candidate("dev", 7, target, form, open_with=["mp4", "png"])
+                new = self.candidate("dev", 8, target, form)
+                root = self.root / str(case)
+                trial = install._Rehearsal([old, new], root)
+                if form == "windows-setup":
+                    setup = (new[0] / "windows.iss").read_text(encoding="utf-8-sig")
+                    for forbidden in ("[Registry]", "OpenWithProgids", "RemoveOffer", "ChangesAssociations"):
+                        self.assertNotIn(forbidden, setup)
+                if form == "linux-extracted" and os.name == "nt":
+                    with self.assertRaisesRegex(ValueError, "Linux application directory"):
+                        trial.populate()
+                    self.assertFalse(trial.copies)
+                    continue
+                trial.populate()
+                old_copy, new_copy = trial.copies
+                if form == "linux-extracted":
+                    entry = old_copy.entry.path
+                    self.assertIn("MimeType=image/png;video/mp4;", entry.read_text())
+                    self.assertIsNone(new_copy.entry)
+                    other = entry.with_name("mimeapps.list")
+                    other.write_bytes(b"[Default Applications]\nvideo/mp4=other.desktop;\n")
+                if form == "macos-app":
+                    self.assertNotIn("CFBundleDocumentTypes",
+                                     plistlib.loads((new_copy.folder / "Contents/Info.plist").read_bytes()))
+                trial.retire_previous()
+                if form == "linux-extracted":
+                    self.assertFalse(entry.exists())
+                    entry.write_bytes(b"third party")
+                trial.clear()
+                if form == "linux-extracted":
+                    self.assertEqual(entry.read_bytes(), b"third party")
+                    self.assertEqual(other.read_bytes(), b"[Default Applications]\nvideo/mp4=other.desktop;\n")
+
+    def test_narrowing_finder_offers_removes_only_the_withdrawn_import(self):
+        old = self.candidate("preview", 7, "macos-x86_64", "macos-app", open_with=["mkv", "webm"])
+        new = self.candidate("preview", 8, "macos-x86_64", "macos-app", open_with=["webm"])
+        trial = install._Rehearsal([old, new], self.root / "m")
+        trial.populate()
+        trial.retire_previous()
+        current, = trial.copies
+        info = plistlib.loads((current.folder / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "io.github.alpenl.iris-next.preview")
+        executable = current.folder / "Contents/MacOS" / info["CFBundleExecutable"]
+        self.assertEqual(executable.read_bytes(), header("macos-x86_64") + b" candidate preview b8")
+        declaration, = info["UTImportedTypeDeclarations"]
+        self.assertEqual(declaration["UTTypeTagSpecification"], {"public.filename-extension": ["webm"]})
+        viewer, = info["CFBundleDocumentTypes"]
+        self.assertEqual(viewer["LSItemContentTypes"], [declaration["UTTypeIdentifier"]])
+        self.assertEqual((viewer["CFBundleTypeRole"], viewer["LSHandlerRank"]), ("Viewer", "Alternate"))
+        trial.clear()
+
+    def test_denied_uninstall_keeps_a_complete_program_and_its_desktop_entry_retryable(self):
+        if os.name == "nt":
+            self.skipTest("Linux desktop entry requires a POSIX path")
+        candidate = self.candidate("dev", target="linux-x86_64", form="linux-extracted", open_with=["png"])
+        trial = install._Rehearsal([candidate], self.root / "d")
+        trial.populate()
+        copy = trial.copies[0]
+        path = copy.entry.path
+        before = path.read_bytes()
+        unlink = Path.unlink
+
+        def locked(file, *args, **kwargs):
+            if file.is_relative_to(copy.folder):
+                raise PermissionError("program is in use")
+            return unlink(file, *args, **kwargs)
+
+        with patch.object(Path, "unlink", locked), self.assertRaises(PermissionError):
+            trial.clear()
+        self.assertEqual(path.read_bytes(), before)
+        trial.probe()
+        trial.clear()
+        self.assertFalse(path.exists())
+        self.assertFalse(copy.folder.exists())
+
+        # A third party may have claimed the same name between withdrawal
+        # and the refused program deletion. Never overwrite its new entry.
+        trial = install._Rehearsal([candidate], self.root / "e")
+        trial.populate()
+        copy = trial.copies[0]
+        path = copy.entry.path
+
+        def taken_over(file, *args, **kwargs):
+            if file.is_relative_to(copy.folder):
+                path.write_bytes(b"other application")
+                raise PermissionError("program is in use")
+            return unlink(file, *args, **kwargs)
+
+        with patch.object(Path, "unlink", taken_over), self.assertRaises(FileExistsError):
+            trial.clear()
+        self.assertEqual(path.read_bytes(), b"other application")
+        self.assertTrue((copy.folder / "AppRun").is_file())
 
     def test_desktop_entries_target_the_latest_generation_and_cleanup_is_exclusive(self):
         inputs = [self.candidate(channel, build, "linux-x86_64", "linux-extracted", open_with=["mp4"])

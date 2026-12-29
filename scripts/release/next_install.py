@@ -474,19 +474,28 @@ def _materialize(output, index, destination, files):
             _copy_files(source, destination, files, archive)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _DesktopEntry:
     """Only this file is ours. Other applications share its parent."""
     path: Path
     parent_id: tuple
     stamp: _FileStamp
-    expected: dict
+    data: bytes
+
+    def _check_parent(self):
+        require(_directory_id(_directory(self.path.parent)) == self.parent_id, "replaced desktop directory")
 
     def probe(self):
-        parent = _directory(self.path.parent)
-        require(_directory_id(parent) == self.parent_id and _stamp(self.path.lstat()) == self.stamp,
-                "replaced desktop entry")
-        _transfer(self.path, self.expected)
+        self._check_parent()
+        require(_stamp(self.path.lstat()) == self.stamp, "replaced desktop entry")
+        _transfer(self.path, record(self.data))
+
+    def restore(self):
+        self._check_parent()
+        # Exclusive creation. A new owner may have arrived while removal failed.
+        _write(self.path, self.data)
+        self.stamp = _stamp(self.path.lstat())
+        self.probe()
 
 
 @dataclass(frozen=True)
@@ -504,11 +513,14 @@ class _Copy:
     def _check_directory(self, path):
         require(_directory_id(path) == self.directories[path], "replaced rehearsal directory")
 
-    def probe(self):
+    def _check_program(self):
         root = _directory(self.base)
         for path in self.directories:
             self._check_directory(path)
         require(_inventory(root, self.records) == self.stamps, "replaced rehearsal file")
+
+    def probe(self):
+        self._check_program()
         if self.entry:
             self.entry.probe()
 
@@ -517,11 +529,19 @@ class _Copy:
         if self.entry:
             self.entry.probe()
             self.entry.path.unlink()
-        for name, stamp in self.stamps.items():
+        for number, (name, stamp) in enumerate(self.stamps.items()):
             path = root / name
             self._check_directory(_directory(path.parent))
             require(_stamp(path.lstat()) == stamp, "replaced rehearsal file")
-            path.unlink()
+            try:
+                path.unlink()
+            except OSError:
+                # Keep the original launch path if a lock prevented removal
+                # from starting. Never publish a link to a partial copy.
+                if number == 0 and self.entry:
+                    self._check_program()
+                    self.entry.restore()
+                raise
         for path in sorted(self.directories, key=lambda p: len(p.parts), reverse=True):
             self._check_directory(_directory(path))
             path.rmdir()
@@ -557,7 +577,11 @@ class _Rehearsal:
             require(not self.sources or target == self.target, "different targets or installation types")
             self.target = target
             channel = item["channel"]
-            require(channel not in identities or identities[channel] == item, "different installation choices")
+            if previous := identities.get(channel):
+                # A newer candidate can withdraw offers, never expand them.
+                require(previous | {"open_with": None} == item | {"open_with": None}
+                        and set(item.get("open_with", ())).issubset(previous.get("open_with", ())),
+                        "different installation choices")
             identities[channel] = item
             history = self.channels.setdefault(channel, [])
             release = {k: index[k] for k in ("version", "build", "program_tree_sha256")}
@@ -592,6 +616,10 @@ class _Rehearsal:
 
     def populate(self):
         entries = {}
+        # With no offers in the upgrade the original still owns the existing
+        # launcher. Retiring that copy withdraws it after the new tree passes.
+        owners = {index["identity"]["channel"]: base for _, index, base, _, _ in self.sources
+                  if index["identity"].get("open_with")}
         for _, index, base, subdir, files in self.sources:
             self._check_scratch()
             item = index["identity"]
@@ -601,8 +629,7 @@ class _Rehearsal:
             if not subdir:
                 require(not os.path.lexists(self.scratch / install), "existing installation")
             require(not os.path.lexists(base), "existing program generation")
-            if (item["platform"] == "linux" and item.get("open_with")
-                    and _order(index) == _order(self.channels[item["channel"]][-1])):
+            if item["platform"] == "linux" and owners.get(item["channel"]) == base:
                 shared = Path("XDG_DATA_HOME/applications")
                 _create_locations(self.scratch, [shared])
                 entry = self.scratch / shared / item["registration"]
@@ -627,7 +654,7 @@ class _Rehearsal:
                 entry, data = entries[base]
                 parent_id = _directory_id(_directory(entry.parent))
                 _write(entry, data)
-                launcher = _DesktopEntry(entry, parent_id, _stamp(entry.lstat()), record(data))
+                launcher = _DesktopEntry(entry, parent_id, _stamp(entry.lstat()), data)
                 launcher.probe()
             self.copies.append(_Copy(item["channel"], index["build"], base, base / subdir, records, stamps,
                                      directories, launcher))

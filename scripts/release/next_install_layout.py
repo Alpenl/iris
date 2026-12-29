@@ -169,8 +169,14 @@ def _installer(build, digest, files, read_resource):
         registration = "\n".join(["[Tasks]", *tasks, "", "[Registry]", *entries])
         code = Template(optional).substitute(name=name, prog_id=prog_id, digest=digest,
                                              remove_types="\n".join(f"  RemoveOffer('.{ext}');" for ext in types))
-        checks = " or ".join(f"OfferConflict('{ext}')" for ext in types)
-        conflicts = f"  if {checks} then Result := 'Open With registration already exists.';"
+        # The single ProgID would activate stale references even for an
+        # unchecked extension. Also reject a leftover identical owner token
+        # before a new uninstaller could mistake it for this installation.
+        chosen = " or ".join(f"WizardIsTaskSelected('openwith{ext}')" for ext in types)
+        stale = " or ".join(f"OfferConflict('{ext}')" for ext in sorted(OPEN_WITH))
+        conflicts = (f"  if Matches(MediaKey, 'Owner', Owner) or (({chosen}) and\n"
+                     f"     (RegKeyExists(HKCR, MediaId) or {stale})) then\n"
+                     "    Result := 'Open With registration already exists.';")
     text = Template(setup).substitute(
         name=name, app_id=item["app_id"], stem=artifact_stem(build), version=build["version"],
         files="\n".join(lines), hashes="\n".join(hashes), changes=changes, registration=registration,
