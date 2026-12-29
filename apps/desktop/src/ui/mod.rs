@@ -31,6 +31,7 @@ mod plugins;
 #[path = "../progress/view.rs"]
 mod progress_view;
 mod shortcuts;
+mod skip;
 mod sources;
 mod speed;
 mod study;
@@ -66,6 +67,7 @@ pub(crate) struct Desktop {
     tracking: Option<crate::progress::Tracking>,
     target: Option<iris_app::resume::Target>,
     progress_cancel: Option<iris_base::rt::CancelToken>,
+    skip: Option<skip::Binding>,
     placement: window_placement::Placement,
     pub(crate) player: Player,
     media: Option<Playback>,
@@ -141,6 +143,7 @@ impl Desktop {
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.shortcut_keys.clear();
+                view.stop_slideshow(window, cx);
                 view.gallery.cancel_drag(cx);
                 view.cancel_speed(cx);
                 view.photo.release(cx);
@@ -152,6 +155,7 @@ impl Desktop {
                 .preview_visibility(visibility.is_visible(), window, cx);
             if !visibility.is_visible() {
                 view.shortcut_keys.clear();
+                view.stop_slideshow(window, cx);
                 view.gallery.cancel_drag(cx);
                 view.cancel_speed(cx);
                 view.cancel_preview(cx);
@@ -178,6 +182,7 @@ impl Desktop {
             tracking: None,
             target: None,
             progress_cancel: None,
+            skip: None,
             placement,
             player: Player::default(),
             media: None,
@@ -295,6 +300,7 @@ impl Desktop {
         }
         self.diagnostics.close();
         self.inputs.stop();
+        self.gallery.retire_slideshow();
         self.close_feed(cx);
         self.transport_detach(cx);
         self.close_references(cx);
@@ -355,6 +361,7 @@ impl Desktop {
         self.cancel_speed(cx);
         self.cancel_preview(cx);
         self.gallery.cancel_drag(cx);
+        self.stop_slideshow(window, cx);
         self.choosing = true;
         let request = self.inputs.request();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -395,6 +402,9 @@ impl Desktop {
         self.dismiss_palette(window, cx);
         self.revoke_culling(window, cx);
         self.revoke_study(window, cx);
+        if !self.gallery.slideshow_loaded(request.id()) {
+            self.stop_slideshow(window, cx);
+        }
         self.photo.prepare(same_album);
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
@@ -419,7 +429,10 @@ impl Desktop {
         self.placement_media(window, cx);
         self.title = startup::file_title(request.path());
         // A modal or a gallery selection retains focus during automatic advancement.
-        if !self.modal_open() && !self.gallery.focused(window) {
+        if !self.modal_open()
+            && !self.gallery.focused(window)
+            && !self.gallery.slideshow_focused(window)
+        {
             window.focus(&self.focus, cx);
         }
         cx.notify();
@@ -517,9 +530,13 @@ impl Desktop {
             self.video.clear(window);
             self.placement_media(window, cx);
             self.message = Some("无法播放此文件，请检查文件是否完整或选择其他文件");
-            if !self.modal_open() && !self.gallery.focused(window) {
+            if !self.modal_open()
+                && !self.gallery.focused(window)
+                && !self.gallery.slideshow_focused(window)
+            {
                 window.focus(&self.open_focus, cx);
             }
+            self.slideshow_frame(id, window, cx);
             cx.notify();
         }
     }
@@ -644,6 +661,7 @@ impl Desktop {
                 Err(_) => return self.failed(id, window, cx),
             }
         }
+        self.slideshow_frame(id, window, cx);
         self.placement_media(window, cx);
         if let Some(action) = self.player.advance_on_eof(id) {
             self.dispatch_queue(action, false, window, cx);

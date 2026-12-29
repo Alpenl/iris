@@ -1,6 +1,9 @@
 //! Window hooks for the profile-wide progress coordinator.
 use super::Desktop;
-use crate::{progress::Checkpoint, startup::Mode};
+use crate::{
+    progress::{Checkpoint, folders::Folder},
+    startup::Mode,
+};
 use futures::FutureExt;
 use gpui::{Context, Window};
 use iris_app::{
@@ -40,6 +43,7 @@ impl Desktop {
         }
         self.tracking = None;
         self.target = None;
+        self.skip = None;
     }
 
     pub(super) fn begin_progress(
@@ -58,8 +62,15 @@ impl Desktop {
             self.start_request(request, window, cx);
             return;
         };
-        if self.history.is_none() {
-            // Do not look up a standalone path or start a progress load.
+        let history_enabled = self.history.is_some();
+        let folder = if self.reference_mode().preview() || self.source_playback.is_some() {
+            None
+        } else {
+            Folder::capture(&client, ProfileMode::Normal, &request)
+        };
+        if !history_enabled {
+            // Do not look up a standalone file in the library or start a
+            // progress load. A folder preference has its own opaque key.
             // The library may already have verified this explicit selection.
             self.target = verified
                 .filter(|key| key.profile.0 == client.profile_id())
@@ -69,10 +80,12 @@ impl Desktop {
                     media,
                     load: id,
                 });
-            self.start_request(request, window, cx);
-            return;
+            if folder.is_none() {
+                self.start_request(request, window, cx);
+                return;
+            }
         }
-        let selection = if explicit_user {
+        let selection = if history_enabled && explicit_user {
             OpenChoice::capture(&request)
         } else {
             None
@@ -83,13 +96,22 @@ impl Desktop {
         self.progress_cancel = Some(cancel.clone());
         let worker_cancel = cancel.clone();
         let identity = cx.background_executor().spawn(async move {
-            match verified {
-                Some(media) => Ok(Some(media)),
-                None => crate::library::resolve(&client, path, worker_cancel).await,
-            }
+            let identity = match (history_enabled, verified) {
+                (false, _) => Ok(None),
+                (_, Some(media)) => Ok(Some(media)),
+                (_, None) => crate::library::resolve(&client, path, worker_cancel.clone()).await,
+            };
+            let rule = match folder {
+                Some(folder) if !worker_cancel.is_cancelled() => {
+                    folder.read(&client).await.map(Some)
+                }
+                _ => Ok(None),
+            };
+            (identity, rule)
         });
         cx.spawn_in(window, async move |view, cx| {
-            let result = identity.await;
+            let (result, rules) = identity.await;
+            let snapshot = rules.as_ref().ok().copied().flatten();
             if cancel.is_cancelled() {
                 return;
             }
@@ -106,7 +128,10 @@ impl Desktop {
                 let media = result.as_ref().ok().copied().flatten()?;
                 let mut history = view.history.as_ref()?.borrow_mut();
                 let target = history.target(ProfileMode::Normal, media, id)?;
-                let opening = history.begin(&view.player, target, &request, selection, |_| None)?;
+                let opening =
+                    history.begin(&view.player, target, &request, selection, |parent| {
+                        snapshot.and_then(|rule| rule.lookup(parent))
+                    })?;
                 Some((target, opening))
             });
             let Ok(opening) = opening else {
@@ -117,10 +142,18 @@ impl Desktop {
                 None => None,
             };
             let _ = view.update_in(cx, |view, window, cx| {
-                if cancel.is_cancelled() || !view.player.is_current(id) {
+                if cancel.is_cancelled()
+                    || !view.player.is_current(id)
+                    || view.mode != Mode::Normal
+                    || view
+                        .profile
+                        .as_ref()
+                        .is_none_or(|p| p.session_id() != session)
+                {
                     return;
                 }
                 view.progress_cancel = None;
+                let usable = !matches!(prepared, Some((_, Err(_)))) && result.is_ok();
                 match prepared {
                     Some((target, Ok(track))) if track.current(&view.player, target) => {
                         view.target = Some(target);
@@ -138,6 +171,16 @@ impl Desktop {
                     }
                     _ => {}
                 }
+                if usable && let Some(snapshot) = snapshot {
+                    view.bind_folder(
+                        &request,
+                        snapshot,
+                        explicit_user && view.tracking.is_some(),
+                        cx,
+                    );
+                } else if rules.is_err() && view.message.is_none() {
+                    view.message = Some("无法读取本目录的跳过设置，本次保留原记录");
+                }
                 view.start_request(request, window, cx);
             });
         })
@@ -145,9 +188,6 @@ impl Desktop {
     }
 
     pub(super) fn submitted_progress(&mut self, command: Command, action: Action) {
-        let Some(target) = self.current_progress() else {
-            return;
-        };
         let control = match action {
             Action::Toggle if command.action() == Action::Replay => Some(Control::Seek),
             Action::Toggle if self.player.state().paused => Some(Control::Play),
@@ -167,21 +207,28 @@ impl Desktop {
             | Action::ClearAbLoop => None,
             _ => return,
         };
-        if let Some(track) = &mut self.tracking {
+        self.submitted_folder(command);
+        if let Some(target) = self.current_progress()
+            && let Some(track) = &mut self.tracking
+        {
             track.submitted(&self.player, target, command, control);
         }
     }
 
     pub(super) fn observe_progress(&mut self, receipts: &[Receipt], cx: &mut Context<Self>) {
-        let Some(target) = self.current_progress() else {
-            return;
-        };
-        let activity = if self.progress_drag() {
+        let mut activity = if self.progress_drag() {
             Activity::Interrupted
         } else if self.player.state().ab_loop != AbLoop::Off {
             Activity::Looping
         } else {
             Activity::Playback
+        };
+        let now = Instant::now();
+        if self.observe_folder(receipts, activity, now) {
+            activity = Activity::Interrupted;
+        }
+        let Some(target) = self.current_progress() else {
+            return;
         };
         let Some(media) = self.media.as_ref().filter(|p| p.id() == target.load) else {
             return;
@@ -197,7 +244,7 @@ impl Desktop {
                 matches!(receipt, Receipt::Applied(_)),
             );
         }
-        let save = track.observe(&mut self.player, target, activity, Instant::now(), |cmd| {
+        let save = track.observe(&mut self.player, target, activity, now, |cmd| {
             media.send(cmd).is_ok()
         });
         self.save_progress(save, self.player.state().ended, cx);

@@ -96,7 +96,7 @@ impl Desktop {
         self.photo_geometry(window)?.anchor(coordinates(position))
     }
 
-    fn photo_current(&self, id: LoadId) -> bool {
+    pub(super) fn photo_current(&self, id: LoadId) -> bool {
         self.jump.is_none()
             && self.player.is_current(id)
             && self.player.state().still_image

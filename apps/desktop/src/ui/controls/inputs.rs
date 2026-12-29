@@ -38,6 +38,32 @@ pub(in crate::ui) struct Inputs {
     play: FocusHandle,
 }
 
+fn photo_order(
+    batch: &LocalBatch,
+    player: &iris_app::Player,
+    active: bool,
+    offset: usize,
+    anchor: usize,
+) -> Vec<usize> {
+    let order = || player.queue_order().map(|row| row + offset);
+    let photo = |slot: &usize| {
+        batch
+            .items()
+            .get(*slot)
+            .and_then(|item| item.path())
+            .is_some_and(|path| iris_app::file_intent(path) == OpenIntent::Image)
+    };
+    if active && order().any(|row| row == anchor) {
+        order().filter(photo).collect()
+    } else {
+        batch
+            .queue_members(anchor)
+            .map(|(row, _)| row)
+            .filter(photo)
+            .collect()
+    }
+}
+
 impl Inputs {
     pub(in crate::ui) fn new(cx: &Context<Desktop>) -> Self {
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
@@ -82,6 +108,37 @@ impl Inputs {
 
     pub(in crate::ui) fn gallery_batch(&self) -> &LocalBatch {
         &self.navigation.batch
+    }
+
+    pub(in crate::ui) fn gallery_target(&self, player: &iris_app::Player) -> Option<usize> {
+        self.navigation.visible_target(player)
+    }
+
+    pub(in crate::ui) fn gallery_photos(
+        &self,
+        player: &iris_app::Player,
+        anchor: usize,
+    ) -> Vec<usize> {
+        let batch = self.gallery_batch();
+        let active = self.gallery_target(player).is_some();
+        let offset = usize::from(self.gallery_source().is_some());
+        photo_order(batch, player, active, offset, anchor)
+    }
+
+    pub(in crate::ui) fn slide_revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(in crate::ui) fn loading_inputs(&self) -> bool {
+        self.pending.is_some() || self.library_scan.is_some()
+    }
+
+    pub(in crate::ui) fn slide_resolving(&self) -> bool {
+        self.resolving.is_some()
+    }
+
+    pub(in crate::ui) fn cancel_slide_resolution(&mut self) {
+        self.resolving = None;
     }
 
     pub(in crate::ui) fn gallery_source(&self) -> Option<&SourceBrowser> {
@@ -129,6 +186,7 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        self.stop_slideshow(window, cx);
         let request = self.inputs.request();
         let work = cx
             .background_executor()
@@ -137,6 +195,7 @@ impl Desktop {
             let batch = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 if view.inputs.current(request) {
+                    view.inputs.pending = None;
                     view.accept_inputs(batch, window, cx);
                 }
             });
@@ -152,7 +211,9 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        self.stop_slideshow(window, cx);
         self.gallery.replace_local(&batch, window);
+        self.gallery.refresh_slideshow_buttons(window, cx);
         let focused = self.inputs.focused(window);
         self.inputs.remount(cx);
         if batch.start_row().is_some() {
@@ -188,8 +249,10 @@ impl Desktop {
             return;
         };
         let session = profile.session_id();
+        let profile = ProfileId(profile.profile_id());
+        self.stop_slideshow(window, cx);
         let rows = &mut self.inputs.navigation;
-        if !rows.accept_library(batch, keys, ProfileId(profile.profile_id()), session) {
+        if !rows.accept_library(batch, keys, profile, session) {
             self.message = Some("资料库内容已更改，请重新选择目录");
             cx.notify();
             return;
@@ -197,6 +260,7 @@ impl Desktop {
         if let Some(browser) = rows.source() {
             self.gallery
                 .replace_source(&rows.batch, browser, session, window);
+            self.gallery.refresh_slideshow_buttons(window, cx);
         }
         if self.inputs.focused(window) {
             window.focus(&self.open_focus, cx);
@@ -324,6 +388,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let explicit_user = self.slideshow_dispatch(&action, explicit_user, window, cx);
         match action {
             QueueAction::Open(request) => {
                 self.open_request(request, None, explicit_user, window, cx)
@@ -405,16 +470,19 @@ impl Desktop {
                 }
                 view.inputs.resolving = None;
                 if !view.player.awaiting_playlist(&request)
+                    || !view.slideshow_resolver_live(window)
                     || !view.library_available()
                     || !view.profile.as_ref().is_some_and(|p| {
                         p.session_id() == session && p.profile_id() == key.profile.0
                     })
                 {
+                    view.stop_slideshow(window, cx);
                     return;
                 }
                 let index = match result {
                     Ok(Some((index, verified))) if verified == key => index,
                     error => {
+                        view.stop_slideshow(window, cx);
                         view.message =
                             Some(error.err().unwrap_or("媒体已更改或不可用，请重新选择"));
                         cx.notify();
@@ -427,8 +495,12 @@ impl Desktop {
                     index.view(),
                     PlaylistGrant::Local(path),
                 ) {
-                    Ok(open) => view.open_request(open, Some(key), explicit_user, window, cx),
+                    Ok(open) => {
+                        view.slideshow_granted(open.id());
+                        view.open_request(open, Some(key), explicit_user, window, cx);
+                    }
                     Err(_) => {
+                        view.stop_slideshow(window, cx);
                         view.message = Some("列表或媒体已更改，请重新选择");
                         cx.notify();
                     }
@@ -544,6 +616,9 @@ impl Desktop {
                     .truncate()
                     .child(label),
             );
+        if let Some(controls) = self.slideshow_controls(cx) {
+            return Some(bar.child(controls));
+        }
         let button = |action| {
             let (id, text, focus) = match action {
                 InputAction::Previous => (
@@ -635,6 +710,34 @@ mod tests {
     use iris_app::{Player, QueueStep, State};
     use iris_base::rt::CancelToken;
     use iris_data::ProfileMode;
+
+    #[test]
+    fn slideshow_uses_the_bound_order_and_skips_video_without_collapsing_duplicate_photos() {
+        use iris_app::LocalInput::{File, Listed};
+        let batch = LocalBatch::route([
+            File("a.png".into()),
+            File("clip.mp4".into()),
+            Listed("gallery/first.png".into()),
+            File("a.png".into()),
+            Listed("gallery/second.gif".into()),
+            File("other.webp".into()),
+        ]);
+        let mut player = Player::default();
+        let request = player.open_batch(&batch, 3).unwrap();
+        assert!(player.observe(
+            request.id(),
+            State {
+                still_image: true,
+                ..State::default()
+            }
+        ));
+        assert!(player.follows_batch(&batch));
+        let order = photo_order(&batch, &player, true, 0, 3);
+        assert_eq!(order, [0, 3, 5]);
+        assert_eq!(photo_order(&batch, &player, true, 0, 2), [2, 4]);
+        assert_eq!(photo_order(&batch, &player, false, 0, 2), [2, 4]);
+        assert_eq!(photo_order(&batch, &player, false, 0, 0), [0, 3, 5]);
+    }
 
     #[test]
     fn subtitle_status_names_the_same_one_based_item_in_both_languages() {

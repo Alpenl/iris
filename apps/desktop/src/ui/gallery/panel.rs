@@ -550,6 +550,12 @@ impl Desktop {
                         .child(self.gallery_control(panel, 11, cx)),
                 )
             })
+            .when(
+                gallery.rows.photo_count >= 2
+                    && !gallery.slideshow_active()
+                    && !self.gallery_stale(),
+                |el| el.child(self.slideshow_setup(panel, cx)),
+            )
             .when(layout.mode != Mode::Bottom, |el| {
                 el.child(self.gallery_grip(panel, layout, cx))
             })

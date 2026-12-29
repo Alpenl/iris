@@ -7,6 +7,7 @@ use iris_data::{
     annotations::{Draft, Note, NoteId},
     db::{Database, DbError},
 };
+use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, DbError>;
 
@@ -26,11 +27,18 @@ pub(super) struct Document {
     pub selection: Selection,
     pub target: NoteTarget,
     pub copy: bool,
-    pub body: String,
+    body: Body,
+}
+
+// Keep the exact profile-owned revision the user read. Re-loading after a
+// conflict and applying the same line number could edit a different passage.
+enum Body {
+    Saved(Arc<Note>),
+    Draft(String),
 }
 
 impl Document {
-    fn saved(note: &Note) -> Self {
+    fn saved(note: Note) -> Self {
         Self {
             selection: Selection {
                 key: Key::Saved(note.id()),
@@ -38,13 +46,30 @@ impl Document {
             },
             target: note.target(),
             copy: note.conflict_of().is_some(),
-            body: note.markdown().to_owned(),
+            body: Body::Saved(Arc::new(note)),
         }
+    }
+
+    pub fn body(&self) -> &str {
+        match &self.body {
+            Body::Saved(note) => note.markdown(),
+            Body::Draft(text) => text,
+        }
+    }
+
+    pub fn conflict_copy(&self, edit: Edit, text: String) -> Option<Request> {
+        let Body::Saved(note) = &self.body else {
+            return None;
+        };
+        let (Edit::Line(to, _) | Edit::Append(to)) = edit else {
+            return None;
+        };
+        (to == self.selection).then(|| Request::SaveCopy(edit, text, note.clone()))
     }
 
     fn read(db: &Database<'_>, key: Key) -> Result<Self> {
         match key {
-            Key::Saved(id) => Ok(Self::saved(&db.note(id)?)),
+            Key::Saved(id) => Ok(Self::saved(db.note(id)?)),
             Key::Draft(to) => {
                 let draft = checkpoint(db, to)?;
                 Ok(Self {
@@ -54,7 +79,7 @@ impl Document {
                     },
                     target: draft.target(),
                     copy: false,
-                    body: draft.markdown,
+                    body: Body::Draft(draft.markdown),
                 })
             }
         }
@@ -123,6 +148,7 @@ pub(super) enum Request {
     List(String),
     Select(usize, Key),
     Write(Edit, String),
+    SaveCopy(Edit, String, Arc<Note>),
     Export(Selection, super::Destination),
 }
 
@@ -171,15 +197,27 @@ fn editor(db: &Database<'_>, selection: Selection) -> Result<Draft> {
     }
 }
 
-fn save(db: &mut Database<'_>, edit: Edit, text: String, stop: &CancelToken) -> Result<Document> {
+fn save(
+    db: &mut Database<'_>,
+    edit: Edit,
+    text: String,
+    original: Option<&Note>,
+    stop: &CancelToken,
+) -> Result<Document> {
     if text.chars().count() > 4000
         || has_control_or_bidi(&text)
         || text.contains(['\u{2028}', '\u{2029}'])
     {
         return Err(DbError::Invalid);
     }
-    let mut draft = match edit {
-        Edit::New(media) => {
+    let mut draft = match (edit, original) {
+        (Edit::Append(to) | Edit::Line(to, _), Some(note))
+            if to.key == Key::Saved(note.id()) && to.revision == note.revision() =>
+        {
+            note.edit()?
+        }
+        (_, Some(_)) => return Err(DbError::Stale),
+        (Edit::New(media), None) => {
             let target = if let Some(target) = media {
                 if target.mode != iris_data::ProfileMode::Normal {
                     return Err(DbError::Stale);
@@ -191,11 +229,13 @@ fn save(db: &mut Database<'_>, edit: Edit, text: String, stop: &CancelToken) -> 
             };
             Draft::new(db, target)?
         }
-        Edit::Append(selected) | Edit::Line(selected, _) => editor(db, selected)?,
-        Edit::Recover(selected) if matches!(selected.key, Key::Draft(_)) && text.is_empty() => {
+        (Edit::Append(selected) | Edit::Line(selected, _), None) => editor(db, selected)?,
+        (Edit::Recover(selected), None)
+            if matches!(selected.key, Key::Draft(_)) && text.is_empty() =>
+        {
             editor(db, selected)?
         }
-        Edit::Recover(_) => return Err(DbError::Invalid),
+        (Edit::Recover(_), None) => return Err(DbError::Invalid),
     };
     match edit {
         Edit::Recover(_) => {}
@@ -215,7 +255,12 @@ fn save(db: &mut Database<'_>, edit: Edit, text: String, stop: &CancelToken) -> 
         }
     }
     check(stop)?;
-    Ok(Document::saved(&draft.save(db)?))
+    let saved = if original.is_some() {
+        draft.save_as_copy(db)?
+    } else {
+        draft.save(db)?
+    };
+    Ok(Document::saved(saved))
 }
 
 pub(super) fn run(
@@ -231,7 +276,10 @@ pub(super) fn run(
     match request {
         Request::List(query) => History::load(db, query.trim(), stop).map(Reply::Loaded),
         Request::Select(index, key) => Ok(Reply::Selected(index, Document::read(db, key)?)),
-        Request::Write(edit, text) => save(db, edit, text, stop).map(Reply::Saved),
+        Request::Write(edit, text) => save(db, edit, text, None, stop).map(Reply::Saved),
+        Request::SaveCopy(edit, text, original) => {
+            save(db, edit, text, Some(&original), stop).map(Reply::Saved)
+        }
         Request::Export(selected, destination) => {
             let note = verified(db, selected)?;
             let issues = note.export_checked(db, &destination.path, || {

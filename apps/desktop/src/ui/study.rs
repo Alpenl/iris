@@ -3,6 +3,7 @@
 mod access;
 mod actions;
 mod audio;
+mod marks;
 mod notes;
 mod panel;
 mod playback;
@@ -47,6 +48,7 @@ pub(super) struct Study {
     entry: Option<Rc<Contribution>>,
     pub(super) bindings: ExtensionBindings<Registration>,
     panel: Option<Panel>,
+    marks: marks::State,
     notes: Option<notes::Notes>,
     deliveries: Deliveries,
     pending_seek: Option<iris_app::Command>,
@@ -57,7 +59,7 @@ pub(super) struct Study {
 
 impl Study {
     pub(super) fn is_open(&self) -> bool {
-        self.panel.is_some() || self.notes.is_some()
+        self.panel.is_some() || self.notes.is_some() || self.marks.is_open()
     }
 }
 
@@ -123,6 +125,9 @@ impl Desktop {
     // A task queued before a window switch must never become valid again
     // when focus returns. Keep the text, invalidate the old controls.
     fn pause_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.study.marks.pause(window, cx) {
+            return;
+        }
         if let Some(notes) = &mut self.study.notes {
             notes.pause(window, cx);
             return;
@@ -266,6 +271,9 @@ impl Desktop {
     }
 
     pub(super) fn retire_study(&mut self) {
+        if !self.photo_marks_current() {
+            self.study.marks = marks::State::default();
+        }
         if self.player.phase() == iris_app::Phase::Closed {
             self.study.notes = None;
         }

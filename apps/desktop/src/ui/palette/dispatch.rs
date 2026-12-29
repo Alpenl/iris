@@ -48,11 +48,13 @@ impl Desktop {
             Operation::Directory if !self.directory_available() => None,
             Operation::Details if !self.details_available() => None,
             Operation::Filmstrip if !self.filmstrip_available() => None,
+            Operation::Slideshow if !self.slideshow_available() => None,
             Operation::Subtitle if !self.subtitle_command_available(command) => None,
             Operation::Marker if !self.marker_available(command) => None,
             Operation::Screenshot if !self.screenshot_available() => None,
             Operation::Stats if !self.stats_available() => None,
             Operation::Trash if !self.photo_trash_available() => None,
+            Operation::PhotoMark if !self.photo_marks_available() => None,
             _ => Some(operation),
         }
     }
@@ -85,9 +87,19 @@ impl Desktop {
         let Some(operation) = self.plan_command(command, owner) else {
             return false;
         };
+        if command == Command::PhotoAdvance && self.gallery.slideshow_active() {
+            self.stop_slideshow(window, cx);
+            return true;
+        }
         match operation {
+            Operation::Slideshow => {
+                return self.slideshow_command(command == Command::PhotoShuffle, window, cx);
+            }
             Operation::Perform(action) => self.perform(action, cx),
             Operation::Select(step) => {
+                if self.step_slideshow(step, window, cx) {
+                    return true;
+                }
                 self.checkpoint_progress(cx);
                 let Some(action) = self.player.step_queue(step) else {
                     return false;
@@ -128,6 +140,7 @@ impl Desktop {
             Operation::Screenshot => self.begin_screenshot(window, cx),
             Operation::Stats => self.toggle_stats(cx),
             Operation::Trash => self.begin_photo_trash(window, cx),
+            Operation::PhotoMark => return self.photo_mark_command(command, window, cx),
             Operation::Jump => self.begin_jump(window, cx),
             Operation::Quit => self.request_quit(window, cx),
         }

@@ -6,7 +6,9 @@ pub(crate) enum Page {
     Review,
     Draft,
     Picture,
-    Errors,
+    /// None means the window cannot access local counters.
+    Errors(Option<bool>),
+    Privacy,
     Help,
 }
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -42,6 +44,8 @@ pub(crate) enum Command {
     Zoom,
     Keep,
     InspectErrors,
+    Recording(bool),
+    Privacy,
     IncludeErrors,
     DetachErrors,
     ClearErrors,
@@ -90,8 +94,13 @@ pub(crate) fn choices(
             controls.push(Export);
         }
         Page::Picture => controls.extend([Zoom, Keep]),
-        Page::Errors if errors => controls.extend([ClearErrors, CopyErrors, IncludeErrors]),
-        Page::Errors => {}
+        Page::Errors(Some(recording)) => {
+            if errors {
+                controls.extend([ClearErrors, CopyErrors, IncludeErrors]);
+            }
+            controls.extend([Recording(!recording), Privacy]);
+        }
+        Page::Errors(None) | Page::Privacy => {}
         Page::Help => controls.extend([Source, Release, Plugins, Security]),
     }
     controls
@@ -124,7 +133,7 @@ mod tests {
             [Back]
         );
         assert_eq!(
-            choices(Page::Errors, Storage::Off, false, false, false, false),
+            choices(Page::Errors(None), Storage::Off, false, false, false, false),
             [Back]
         );
     }
@@ -150,7 +159,8 @@ mod tests {
             Page::Edit,
             Page::Review,
             Page::Draft,
-            Page::Errors,
+            Page::Errors(Some(true)),
+            Page::Privacy,
             Page::Picture,
             Page::Help,
         ] {
@@ -193,13 +203,59 @@ mod tests {
             [Back, Copy, Export]
         );
         assert_eq!(
-            choices(Page::Errors, Storage::Off, false, false, true, false),
-            [Back, ClearErrors, CopyErrors, IncludeErrors]
+            choices(
+                Page::Errors(Some(false)),
+                Storage::Off,
+                false,
+                false,
+                true,
+                false
+            ),
+            [
+                Back,
+                ClearErrors,
+                CopyErrors,
+                IncludeErrors,
+                Recording(true),
+                Privacy
+            ]
         );
         assert_eq!(
-            choices(Page::Errors, Storage::Off, true, true, false, false),
+            choices(Page::Errors(None), Storage::Off, true, true, false, false),
             [Back]
         );
+    }
+
+    #[test]
+    fn diagnostics_actions_follow_the_window_even_without_a_draft_or_any_faults() {
+        for storage in [
+            Storage::Off,
+            Storage::Retry,
+            Storage::Empty,
+            Storage::Reviewed,
+        ] {
+            for recording in [false, true] {
+                let page = Page::Errors(Some(recording));
+                assert_eq!(
+                    choices(page, storage, false, false, false, false),
+                    [Back, Recording(!recording), Privacy]
+                );
+                assert_eq!(
+                    choices(page, storage, false, false, true, false),
+                    [
+                        Back,
+                        ClearErrors,
+                        CopyErrors,
+                        IncludeErrors,
+                        Recording(!recording),
+                        Privacy
+                    ]
+                );
+            }
+            for page in [Page::Errors(None), Page::Privacy] {
+                assert_eq!(choices(page, storage, true, true, true, false), [Back]);
+            }
+        }
     }
 
     #[test]
@@ -210,6 +266,8 @@ mod tests {
         );
         for (page, storage) in [
             (Page::Help, Storage::Off),
+            (Page::Errors(Some(true)), Storage::Off),
+            (Page::Privacy, Storage::Off),
             (Page::Review, Storage::Written),
             (Page::Review, Storage::Reviewed),
             (Page::Draft, Storage::Reviewed),

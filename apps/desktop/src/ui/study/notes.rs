@@ -37,6 +37,7 @@ enum Action {
     NextLine,
     Change,
     Save,
+    SaveCopy,
     Recover,
     Export,
     Confirm,
@@ -67,6 +68,7 @@ pub(super) struct Notes {
     controls: Vec<(Action, FocusHandle)>,
     status: String,
     discard: bool,
+    conflict: bool,
     pending: Option<CancelToken>,
     destination: Option<Destination>,
     media: Option<super::Target>,
@@ -107,7 +109,8 @@ impl Notes {
         match self.page {
             Page::Interrupted => vec![Back, Copy],
             Page::Search => vec![Back, Find],
-            Page::Edit(_) => vec![Back, Save],
+            Page::Edit(_) if self.conflict => vec![Back, SaveCopy, Copy, Save],
+            Page::Edit(_) => vec![Back, Save, Copy],
             Page::Lines(_) => vec![Back, PreviousLine, NextLine, Change],
             Page::Confirm(_) => vec![Back, Confirm],
             Page::Picking(_) => vec![Back],
@@ -121,7 +124,7 @@ impl Notes {
                 }
                 if let Some(doc) = &self.history.document {
                     actions.push(Append);
-                    if !doc.body.is_empty() {
+                    if !doc.body().is_empty() {
                         actions.push(Lines);
                     }
                     actions.push(if matches!(doc.selection.key, Key::Saved(_)) {
@@ -246,6 +249,7 @@ impl Notes {
         }
         self.field = field;
         self.page = page;
+        self.conflict = false;
         self.show("", window, cx);
     }
 
@@ -257,6 +261,11 @@ impl Notes {
     ) {
         let a = self.appearance;
         self.pending = None;
+        self.conflict = matches!(
+            (&reply, self.page),
+            (Err(DbError::Conflict), Page::Edit(Edit::Line(to, _) | Edit::Append(to)))
+                if matches!(to.key, Key::Saved(_)) && Some(to) == self.selection()
+        );
         let status = match reply {
             Ok(Reply::Loaded(history)) => {
                 self.history = history;
@@ -316,6 +325,10 @@ impl Notes {
                 }
                 let error = match e {
                     DbError::Stale | DbError::Conflict if exporting => a.label("笔记已改变或目标已存在。请刷新历史并另选新文件。","The note changed or the destination exists. Refresh History and choose a new file."),
+                    DbError::Conflict if self.conflict => a.label(
+                        "作品已有更新或草稿。可将打开时的修订和本次编辑另存为副本，原作和已有草稿都会保留。",
+                        "The note changed or has a draft. Save the version you opened with your edits as a copy to keep the original and existing drafts.",
+                    ),
                     DbError::Conflict | DbError::Stale => a.label("所选修订已改变或仍有草稿。请先查看历史并核对。","The revision changed or a draft exists. Check History first."),
                     DbError::Limit => a.label("正文或附件超出限制，原件已保留。","Text or attachments exceed the limit. The original is safe."),
                     DbError::Invalid => a.label("输入或导出位置无效，未覆盖原件。","Invalid input or destination. The original is safe."),
@@ -406,6 +419,7 @@ impl Desktop {
             controls: Vec::new(),
             status: String::new(),
             discard: false,
+            conflict: false,
             pending: None,
             destination: None,
             media: self.current_progress(),

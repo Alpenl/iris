@@ -57,11 +57,18 @@ impl<T> Pending<T> {
 #[derive(Clone)]
 pub(crate) struct ProfileClient {
     sender: Sender<Job>,
+    persistent: bool,
     profile: u64,
     session: u64,
 }
 
 impl ProfileClient {
+    /// Only a writable profile that survives this launcher session can
+    /// retain a receipt for a separate file in a user-selected directory.
+    pub(crate) fn persistent(&self) -> bool {
+        self.persistent
+    }
+
     pub(crate) fn profile_id(&self) -> u64 {
         self.profile
     }
@@ -231,6 +238,7 @@ impl Location {
 
 pub(crate) struct ProfileWorker {
     service: Service,
+    persistent: bool,
     profile: u64,
     session: u64,
 }
@@ -253,6 +261,12 @@ impl ProfileWorker {
             return Err(SubmitError::Disabled);
         }
         let parent = parent.into();
+        let persistent = matches!(
+            &parent,
+            Location::Create { .. }
+                | Location::Reserved(Some(_))
+                | Location::Reopen { inspect: false, .. }
+        );
         let (sender, receiver) = async_channel::bounded(CAPACITY);
         let (notify, ready) = oneshot::channel();
         let abort = CancelToken::new();
@@ -277,6 +291,7 @@ impl ProfileWorker {
         Ok((
             Self {
                 service,
+                persistent,
                 profile,
                 session,
             },
@@ -287,6 +302,7 @@ impl ProfileWorker {
     pub(crate) fn client(&self) -> ProfileClient {
         ProfileClient {
             sender: self.service.sender.clone(),
+            persistent: self.persistent,
             profile: self.profile,
             session: self.session,
         }

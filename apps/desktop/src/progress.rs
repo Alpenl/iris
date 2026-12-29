@@ -1,5 +1,6 @@
 //! Desktop progress coordination. Keep one shared Resume per media revision,
 //! and submit only owned database work to the ordinary profile's writer.
+pub(crate) mod folders;
 pub(crate) mod markers;
 
 use crate::profile::{ProfileClient, SubmitError};
@@ -131,6 +132,7 @@ impl History {
                 row,
                 opening,
                 owner: None,
+                folder_rule: None,
                 pending: vec![],
                 confirmed: None,
                 settled: false,
@@ -277,6 +279,7 @@ pub struct Tracking {
     row: Rc<Row>,
     opening: Option<Intent>,
     owner: Option<Owner>,
+    folder_rule: Option<FolderSkip>,
     pending: Vec<(Command, Flight, Option<bool>)>,
     confirmed: Option<(Control, Intent)>,
     settled: bool,
@@ -285,6 +288,21 @@ pub struct Tracking {
 }
 
 impl Tracking {
+    pub(crate) fn protect_opening(
+        &self,
+        player: &Player,
+        target: Target,
+        clock: &mut iris_app::resume::FolderClock,
+    ) {
+        if self.current(player, target) {
+            clock.protect_opening(player, target, &self.row.resume.borrow());
+        }
+    }
+
+    pub(crate) fn update_folder(&mut self, rule: FolderSkip) {
+        self.folder_rule = Some(rule);
+    }
+
     pub fn current(&self, player: &Player, target: Target) -> bool {
         self.target == target
             && player.is_current(target.load)
@@ -417,6 +435,12 @@ impl Tracking {
             self.settled = false;
         }
         let owner = self.owner?;
+        if let Some(rule) = self.folder_rule {
+            self.row
+                .resume
+                .borrow_mut()
+                .update_folder(player, target, owner, rule);
+        }
         let activity = if std::mem::take(&mut self.settled) {
             Activity::Settled
         } else {

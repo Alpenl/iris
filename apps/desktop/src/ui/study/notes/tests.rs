@@ -52,7 +52,7 @@ fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
         panic!()
     };
     let selected = history.document.unwrap();
-    assert_eq!(selected.body, initial);
+    assert_eq!(selected.body(), initial);
     let Reply::Saved(updated) = call(
         &mut db,
         Request::Write(Edit::Line(selected.selection, 0), "修订".into()),
@@ -60,7 +60,7 @@ fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
     .unwrap() else {
         panic!()
     };
-    assert_eq!(updated.body, format!("修订{tail}"));
+    assert_eq!(updated.body(), format!("修订{tail}"));
     assert_eq!(updated.target, note.target());
     let path = root.join("export.zip");
     let earlier = destination(path.clone()).unwrap();
@@ -82,7 +82,7 @@ fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
         "note.md",
         "note.json",
         &format!("attachments/{digest}.jpg"),
-        &updated.body,
+        updated.body(),
     ] {
         assert!(bytes.windows(member.len()).any(|w| w == member.as_bytes()));
     }
@@ -93,6 +93,48 @@ fn offline_restart_can_find_edit_and_export_an_unmatched_original_with_image() {
     ));
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert!(destination(path).is_err());
+
+    // Never replay a stale line number against another editor's text. The
+    // explicit copy is based on the old selection, with the same image.
+    let edit = Edit::Line(selected.selection, 2);
+    assert!(matches!(
+        call(&mut db, Request::Write(edit, "> 我的文字".into())),
+        Err(DbError::Conflict)
+    ));
+    assert!(updated.conflict_copy(edit, "越期".into()).is_none());
+    assert!(
+        selected
+            .conflict_copy(Edit::New(None), "改目标".into())
+            .is_none()
+    );
+    let save_copy = || selected.conflict_copy(edit, "> 我的文字".into()).unwrap();
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let owner = (db.profile_id(), db.session_id());
+    assert!(matches!(
+        source::run(&mut db, owner, &cancelled, save_copy()),
+        Err(DbError::Stale)
+    ));
+    assert_eq!(db.search_notes("").unwrap().matches.len(), 1);
+    let Reply::Saved(copy) = call(&mut db, save_copy()).unwrap() else {
+        panic!()
+    };
+    let Key::Saved(copy_id) = copy.selection.key else {
+        panic!()
+    };
+    assert!(copy.copy);
+    assert_ne!(copy_id, note.id());
+    assert_eq!(db.note(copy_id).unwrap().conflict_of(), Some(note.id()));
+    assert_eq!(copy.target, note.target());
+    assert_eq!(copy.body(), initial.replace("> 字幕", "> 我的文字"));
+    assert_eq!(db.note(note.id()).unwrap().markdown(), updated.body());
+    let copy_path = root.join("copy.zip");
+    let export = Request::Export(copy.selection, destination(copy_path.clone()).unwrap());
+    assert!(matches!(call(&mut db, export), Ok(Reply::Exported(0))));
+    let archive = fs::read(copy_path).unwrap();
+    for content in [copy.body().as_bytes(), jpeg.as_slice()] {
+        assert!(archive.windows(content.len()).any(|bytes| bytes == content));
+    }
     assert_eq!(fs::read(root.join("frame.jpg")).unwrap(), jpeg);
 }
 
@@ -154,6 +196,21 @@ fn cancelled_window_and_peer_draft_block_stale_edits_and_drafts_recover_once() {
         panic!()
     };
     assert!(matches!(recovered.selection.key, Key::Draft(_)));
+    assert!(
+        recovered
+            .conflict_copy(Edit::Append(recovered.selection), "不可挪用草稿".into())
+            .is_none()
+    );
+    let copy = doc
+        .conflict_copy(Edit::Append(doc.selection), "独立文字".into())
+        .unwrap();
+    let Reply::Saved(separate) = call(&mut db, copy).unwrap() else {
+        panic!()
+    };
+    assert!(separate.copy);
+    assert_eq!(separate.body(), "正文\n\n独立文字");
+    assert_eq!(db.note(id).unwrap().markdown(), "正文");
+    assert_eq!(db.drafts().unwrap().open.len(), 1);
     let restore = || Request::Write(Edit::Recover(recovered.selection), String::new());
     assert!(matches!(call(&mut db, restore()), Ok(Reply::Saved(_))));
     assert!(matches!(call(&mut db, restore()), Err(DbError::Conflict)));

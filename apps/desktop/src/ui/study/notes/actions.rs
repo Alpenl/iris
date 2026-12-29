@@ -16,7 +16,7 @@ impl Notes {
                 .history
                 .document
                 .as_ref()
-                .and_then(|doc| lines::get(&doc.body, index))
+                .and_then(|doc| lines::get(doc.body(), index))
                 .unwrap_or_default(),
             _ => "",
         };
@@ -131,7 +131,7 @@ impl Desktop {
                 let Some(doc) = &d.history.document else {
                     return;
                 };
-                let n = lines::count(&doc.body);
+                let n = lines::count(doc.body());
                 if n == 0 {
                     return;
                 }
@@ -149,7 +149,7 @@ impl Desktop {
                 let (Page::Lines(i), Some(doc)) = (d.page, &d.history.document) else {
                     return;
                 };
-                let Some(initial) = lines::get(&doc.body, i).map(str::to_owned) else {
+                let Some(initial) = lines::get(doc.body(), i).map(str::to_owned) else {
                     return;
                 };
                 let edit = Edit::Line(doc.selection, i);
@@ -157,15 +157,26 @@ impl Desktop {
                 return;
             }
             Recover => selected.map(|to| Request::Write(Edit::Recover(to), String::new())),
-            Find | Save => {
+            Find | Save | SaveCopy => {
                 let draft = &d.field.read(cx).draft;
                 if draft.error.is_some() || draft.mark.is_some() {
                     return;
                 }
                 let text = draft.text.clone();
                 match d.page {
-                    Page::Search => Some(Request::List(text)),
-                    Page::Edit(edit) if d.dirty(cx) => Some(Request::Write(edit, text)),
+                    Page::Search if action == Find => Some(Request::List(text)),
+                    Page::Edit(edit) if action == SaveCopy && d.dirty(cx) => {
+                        if !d.conflict {
+                            return;
+                        }
+                        d.history
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.conflict_copy(edit, text))
+                    }
+                    Page::Edit(edit) if action == Save && d.dirty(cx) => {
+                        Some(Request::Write(edit, text))
+                    }
                     _ => {
                         d.show(a.label("内容未更改。", "No changes."), window, cx);
                         return;

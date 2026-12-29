@@ -24,6 +24,7 @@ pub(super) enum Intent {
         add: bool,
     },
     Review(Preview),
+    FolderSkip(crate::ui::skip::Review),
     Transfer(Transfer),
 }
 
@@ -88,7 +89,8 @@ impl Desktop {
             focus,
             cancel: cx.focus_handle(),
             source,
-            apply: matches!(intent, Intent::Review(_)).then(|| cx.focus_handle()),
+            apply: matches!(intent, Intent::Review(_) | Intent::FolderSkip(_))
+                .then(|| cx.focus_handle()),
             intent,
             scroll: ScrollHandle::new(),
         });
@@ -188,6 +190,11 @@ impl Desktop {
         let Some(prompt) = self.palette.as_mut().and_then(|panel| panel.prompt.take()) else {
             return;
         };
+        if commit && let Intent::FolderSkip(review) = prompt.intent {
+            self.dismiss_palette(window, cx);
+            self.apply_folder(review, cx);
+            return;
+        }
         if commit && let Intent::Review(preview) = prompt.intent {
             status = Some(match self.keymap.confirm(preview) {
                 Ok(()) => {
@@ -320,10 +327,18 @@ impl Desktop {
             .gap(px(12.))
             .child(prompt.title)
             .when(prompt.apply.is_some(), |v| {
-                v.child(div().text_color(rgb(colors.muted)).child(a.label(
-                    "核对下方更改。上下键可滚动，Tab 移至确认按钮。更改仅用于当前窗口。",
-                    "Use ↑ or ↓ to review. Tab to Apply. Changes affect this window only.",
-                )))
+                let hint = if matches!(prompt.intent, Intent::FolderSkip(_)) {
+                    a.label(
+                        "上下键滚动，Tab 移至确认按钮。同一资料的普通窗口共用此规则。",
+                        "Use ↑ or ↓ to review. Tab to Apply. Regular windows share this rule.",
+                    )
+                } else {
+                    a.label(
+                        "核对下方更改。上下键可滚动，Tab 移至确认按钮。更改仅用于当前窗口。",
+                        "Use ↑ or ↓ to review. Tab to Apply. Changes affect this window only.",
+                    )
+                };
+                v.child(div().text_color(rgb(colors.muted)).child(hint))
             })
             .child(
                 div()

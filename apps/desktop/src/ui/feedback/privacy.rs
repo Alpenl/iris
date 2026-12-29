@@ -1,0 +1,206 @@
+//! Share the account page's window check. Reading settings must never create
+//! a pending report, infer device consent or enable a recipient.
+use crate::{startup::Mode, ui::account::local_status};
+use iris_app::diagnostics::{Channel, Diagnostics, Fault, LocalPreview, Status};
+
+pub(super) fn inspect(
+    mode: Mode,
+    diagnostics: &Diagnostics,
+    show: impl FnOnce(&str),
+) -> (Option<bool>, Option<LocalPreview>) {
+    let Some(local) = local_status(mode, diagnostics) else {
+        return (None, None);
+    };
+    (Some(local.recording), diagnostics.preview_local(show))
+}
+
+pub(super) fn change_recording(
+    mode: Mode,
+    diagnostics: &mut Diagnostics,
+    enabled: bool,
+) -> &'static str {
+    if local_status(mode, diagnostics).is_none_or(|current| current.recording == enabled) {
+        return "本窗口的诊断状态已变化，请重新查看。";
+    }
+    diagnostics.set_local_recording(enabled);
+    if enabled {
+        "已恢复本窗口的错误计数。暂停期间的错误不会补记。"
+    } else {
+        "已暂停本窗口的错误计数。已有计数仍可查看和清空。"
+    }
+}
+
+pub(super) fn recording_note(recording: Option<bool>) -> &'static str {
+    match recording {
+        Some(true) => "本窗口正在记录错误计数，关闭窗口后清除。",
+        Some(false) => "本窗口的错误计数已暂停，关闭窗口后清除。",
+        None => "本窗口不记录错误计数，也不会附加会话记录。",
+    }
+}
+
+pub(super) fn services(mode: Mode, diagnostics: &Diagnostics) -> [Status; 2] {
+    if mode != Mode::Normal || local_status(mode, diagnostics).is_none() {
+        return [Status::Unavailable; 2];
+    }
+    [Channel::Usage, Channel::Errors].map(|channel| diagnostics.status(channel))
+}
+
+pub(super) fn document(services: [Status; 2]) -> String {
+    let destination = if services == [Status::Unavailable; 2] {
+        "当前没有接收方。两项服务均未启用，不发送、不积压，服务端无留存。"
+    } else {
+        "请在授权前核对接收方和留存期。"
+    };
+    let example = Fault::Open;
+    format!(
+        "两项自动上报各自默认关闭。导入资料或恢复备份不会代替本设备授权。\n\
+         {destination}\n\n\
+         以下是字段示例，不含本窗口记录。\n\
+         使用统计只含版本、平台、功能计数和性能区间。\n\
+         例如版本 {}，平台 {}，打开 1 次，首帧用时低于 1 秒的有 1 次。\n\
+         自动错误摘要只含错误类别、代码和次数，例如 {} {} 1。\n\n\
+         关闭其中一项会清除该项待发内容，重新开启不会补报。\n\
+         本机错误计数和手动反馈独立于两项上报。隐私窗口不记录，安全模式暂停自动上报。",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        example.category(),
+        example.code()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_app::{FeedbackPreview, diagnostics::Scope};
+
+    #[test]
+    fn paused_window_keeps_the_review_until_clear_and_does_not_restore_counts_on_restart() {
+        for (mode, scope) in [(Mode::Normal, Scope::Normal), (Mode::Safe, Scope::Safe)] {
+            let mut d = Diagnostics::new(scope);
+            assert_eq!(services(mode, &d), [Status::Unavailable; 2]);
+            let (recording, preview) = inspect(mode, &d, |_| panic!());
+            assert_eq!(recording, Some(true));
+            assert!(preview.is_none());
+            d.record_error(Fault::Decoder);
+            let mut report = FeedbackPreview::new("合成示例").unwrap();
+            assert!(report.include_errors(&d));
+            assert!(change_recording(mode, &mut d, false).contains("已暂停"));
+            d.record_error(Fault::Open);
+            let (paused, ticket) = inspect(mode, &d, |s| assert_eq!(s, "player decoder 1\n"));
+            assert_eq!(paused, Some(false));
+            assert!(recording_note(paused).contains("已暂停"));
+            assert!(change_recording(mode, &mut d, false).contains("已变化"));
+            assert!(change_recording(mode, &mut d, true).contains("已恢复"));
+            assert!(report.current(&d));
+            assert_eq!(report.author(), "合成示例");
+            assert_eq!(
+                report.text(),
+                "合成示例\n\n本机错误摘要\nplayer decoder 1\n"
+            );
+            d.clear_local();
+            assert!(!report.live());
+            assert!(d.export_local(ticket.unwrap(), |_| panic!()).is_none());
+            change_recording(mode, &mut d, false);
+            d.close();
+            assert_eq!(inspect(mode, &d, |_| panic!()).0, None);
+            let fresh = Diagnostics::new(scope);
+            assert_eq!(inspect(mode, &fresh, |_| panic!()).0, Some(true));
+            assert_eq!(services(mode, &fresh), [Status::Unavailable; 2]);
+        }
+    }
+
+    #[test]
+    fn settings_and_local_actions_cannot_borrow_private_or_mismatched_state() {
+        let mut normal = Diagnostics::new(Scope::Normal);
+        normal.record_error(Fault::Audio);
+        normal.set_available(Channel::Errors, true);
+        normal.set_consent(Channel::Errors, true);
+        for mode in [
+            Mode::Private,
+            Mode::Safe,
+            #[cfg(feature = "devtools")]
+            Mode::Probe,
+        ] {
+            let (recording, ticket) = inspect(mode, &normal, |_| panic!());
+            assert!(recording.is_none() && ticket.is_none());
+            assert!(recording_note(recording).contains("不记录"));
+            assert!(change_recording(mode, &mut normal, false).contains("已变化"));
+            assert_eq!(services(mode, &normal), [Status::Unavailable; 2]);
+        }
+        assert_eq!(inspect(Mode::Normal, &normal, |_| {}).0, Some(true));
+        assert_eq!(
+            services(Mode::Normal, &normal),
+            [Status::Unavailable, Status::On]
+        );
+        let mut private = Diagnostics::new(Scope::Private);
+        change_recording(Mode::Private, &mut private, true);
+        private.record_error(Fault::Worker);
+        assert!(inspect(Mode::Private, &private, |_| panic!()).1.is_none());
+    }
+
+    #[test]
+    fn examples_do_not_use_live_counts_or_an_unverified_retention_period() {
+        let mut d = Diagnostics::new(Scope::Normal);
+        d.record_error(Fault::Audio);
+        let help = document(services(Mode::Normal, &d));
+        for part in [
+            "各自默认关闭",
+            "没有接收方",
+            "服务端无留存",
+            "字段示例",
+            "版本",
+            "平台",
+            "功能计数",
+            "性能区间",
+            "player open 1",
+            "不会补报",
+        ] {
+            assert!(help.contains(part), "{part}");
+        }
+        assert!(!help.contains("audio") && !help.contains("天"));
+        for channel in [Channel::Usage, Channel::Errors] {
+            assert!(d.preview(channel, |_| panic!()).is_none());
+        }
+    }
+
+    #[test]
+    fn inspecting_pausing_and_clearing_do_not_consume_either_simulated_channel() {
+        use iris_app::diagnostics::{Metric, Report};
+        for usage in [false, true] {
+            for errors in [false, true] {
+                let mut d = Diagnostics::new(Scope::Normal);
+                for (channel, enabled) in [(Channel::Usage, usage), (Channel::Errors, errors)] {
+                    d.set_available(channel, true);
+                    d.set_consent(channel, enabled);
+                }
+                d.record_usage(Metric::Open);
+                d.record_error(Fault::Surface);
+                let states = [usage, errors].map(|on| if on { Status::On } else { Status::Off });
+                assert_eq!(services(Mode::Normal, &d), states);
+                let before = [Channel::Usage, Channel::Errors].map(|ch| d.preview(ch, |_| {}));
+                let (_, ticket) = inspect(Mode::Normal, &d, |s| assert_eq!(s, "video surface 1\n"));
+                change_recording(Mode::Normal, &mut d, false);
+                d.clear_local();
+                assert!(!ticket.unwrap().live());
+                assert_eq!(services(Mode::Normal, &d), states);
+                let [statistics, faults] = before;
+                assert_eq!(statistics.is_some(), usage);
+                assert_eq!(faults.is_some(), errors);
+                if let Some(ticket) = statistics {
+                    let count = d.publish(ticket, |sample| match sample {
+                        Report::Usage { counts, .. } => counts[&Metric::Open],
+                        _ => panic!("unexpected automatic error"),
+                    });
+                    assert_eq!(count, Some(1));
+                }
+                if let Some(ticket) = faults {
+                    let count = d.publish(ticket, |sample| match sample {
+                        Report::Errors { counts } => counts[&Fault::Surface],
+                        _ => panic!("unexpected usage statistic"),
+                    });
+                    assert_eq!(count, Some(1));
+                }
+            }
+        }
+    }
+}

@@ -29,8 +29,10 @@ pub(super) enum Item {
     Feedback,
     LocalRecording(bool),
     Playback(PlaybackEdit),
+    FolderSkip(crate::ui::skip::Edit),
     Reference(ReferenceMode),
     Notes,
+    PhotoMarks,
     Plugins,
     Sources,
     Feed,
@@ -51,19 +53,26 @@ pub(super) struct Menu {
     pub profile: bool,
     pub local_recording: Option<bool>,
     pub playback: Option<[PlaybackEdit; 2]>,
+    pub folder: Option<crate::ui::skip::Choices>,
 }
 
 impl Menu {
     pub fn permits(self, item: Item) -> bool {
         match item {
             Item::Reference(_) => self.normal && self.reference.is_none(),
-            Item::Feed => {
+            Item::Feed | Item::PhotoMarks => {
                 self.normal && self.profile && self.reference != Some(ReferenceMode::Preview)
             }
             Item::Notes => self.normal && self.profile,
             Item::Sources => self.normal,
             Item::LocalRecording(enabled) => self.local_recording == Some(!enabled),
             Item::Playback(_) => self.normal && self.profile && self.playback.is_some(),
+            Item::FolderSkip(_) => {
+                self.normal
+                    && self.profile
+                    && self.reference != Some(ReferenceMode::Preview)
+                    && self.folder.is_some()
+            }
             Item::Adjust(change) => self.appearance.supports(change),
             _ => true,
         }
@@ -185,6 +194,10 @@ impl Item {
             Self::Decode(choice) => (choice.name(Appearance::default()).into(), choice.keywords()),
             Self::Color(choice) => (choice.names().0.into(), choice.names().1),
             Self::Playback(edit) => (edit.label(false), edit.keywords()),
+            Self::FolderSkip(edit) => (
+                edit.label(false),
+                "skip intro outro credits folder 片头 片尾 跳过 文件夹",
+            ),
             Self::Reference(ReferenceMode::Play) => {
                 ("新建参考窗…".into(), "new reference window compare 对比")
             }
@@ -205,6 +218,10 @@ impl Item {
                 "feedback guest private 访客 问题 帮助与反馈 clear errors 清空错误计数",
             ),
             Self::Plugins => ("插件中心".into(), "plugins extensions 扩展"),
+            Self::PhotoMarks => (
+                "当前照片评分与色标".into(),
+                "photo rating marks color label reject undo redo 标记 淘汰 撤销 重做",
+            ),
             Self::Notes => (
                 "本机笔记与导出".into(),
                 "notes media history draft edit export 作品 随手记 媒体笔记 历史 草稿 编辑",
@@ -234,6 +251,7 @@ impl Item {
             Self::Decode(choice) => choice.name(a).into(),
             Self::Color(choice) => choice.name(a).into(),
             Self::Playback(edit) => edit.label(true),
+            Self::FolderSkip(edit) => edit.label(true),
             Self::Reference(ReferenceMode::Play) => "New reference window…".into(),
             Self::Reference(ReferenceMode::Preview) => "New silent preview window…".into(),
             Self::LocalRecording(false) => "Pause error counts in this window".into(),
@@ -241,6 +259,7 @@ impl Item {
             Self::Feedback => "Offline feedback".into(),
             Self::Plugins => "Plugin center".into(),
             Self::Notes => "Local notes and export".into(),
+            Self::PhotoMarks => "Current photo rating and color label".into(),
             Self::Sources => "Browse WebDAV sources".into(),
             Self::Feed => "Browse sample feed".into(),
             Self::Adjust(change) => a.title(change).into(),
@@ -310,6 +329,7 @@ fn candidate(
         (_, Item::Page(_)) => "›".into(),
         (_, Item::Adjust(setting)) => a.value(setting).into(),
         (_, Item::Playback(_)) => a.label("保存到资料", "Save to profile").into(),
+        (_, Item::FolderSkip(_)) => a.label("核对后应用", "Review first").into(),
         (_, Item::Reference(ReferenceMode::Play)) => a
             .label(
                 "队列独立，随主窗关闭",
@@ -377,6 +397,9 @@ pub(super) fn results(
             items.extend([Item::Speed, Item::Audio]);
             if content == Content::Video {
                 items.extend([Item::Page(Page::Decode), Item::Page(Page::Color)]);
+                if let Some(folder) = menu.folder {
+                    items.extend(folder.edits().map(Item::FolderSkip));
+                }
             }
         }
         if let Some(playback) = menu.playback {
@@ -411,6 +434,9 @@ pub(super) fn results(
                 if available(cmd) {
                     items.push(Item::Run(cmd));
                 }
+            }
+            if content == Content::Image && available(Command::ClearPhotoRating) {
+                items.push(Item::PhotoMarks);
             }
             items.extend([
                 Item::Reference(ReferenceMode::Play),
@@ -551,6 +577,43 @@ mod tests {
                         .is_empty()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn native_marks_require_an_eligible_photo_and_a_normal_profile() {
+        let map = Keymap::default();
+        let menu = Menu {
+            normal: true,
+            profile: true,
+            ..Menu::default()
+        };
+        let shown = |menu, content, ready, query: &str| {
+            results(menu, Page::Commands, content, &map, query, |cmd| {
+                ready && cmd == Command::ClearPhotoRating
+            })
+            .iter()
+            .any(|row| row.item == Item::PhotoMarks)
+        };
+        assert!(shown(menu, Content::Image, true, "色标"));
+        assert!(shown(menu, Content::Image, true, "photo color"));
+        assert!(!shown(menu, Content::Image, false, ""));
+        assert!(!shown(menu, Content::Video, true, ""));
+        for blocked in [
+            Menu {
+                normal: false,
+                ..menu
+            },
+            Menu {
+                profile: false,
+                ..menu
+            },
+            Menu {
+                reference: Some(ReferenceMode::Preview),
+                ..menu
+            },
+        ] {
+            assert!(!shown(blocked, Content::Image, true, ""));
         }
     }
 

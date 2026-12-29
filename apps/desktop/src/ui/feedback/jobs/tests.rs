@@ -274,6 +274,8 @@ fn cancellation_while_queued_and_a_late_owner_do_not_resurrect_or_erase_text() {
 
 #[test]
 fn a_real_draft_and_text_export_keep_different_approved_fields() {
+    use super::super::privacy;
+    use crate::startup::Mode;
     use iris_app::diagnostics::{Diagnostics, Fault, Scope};
     let root = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
@@ -285,6 +287,13 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
     let first = writer.client();
     let mut diagnostics = Diagnostics::new(Scope::Normal);
     diagnostics.record_open(&Err::<(), _>("synthetic://guest@example.invalid/film.mov"));
+    let (recording, ticket) = privacy::inspect(Mode::Normal, &diagnostics, |counts| {
+        assert_eq!(counts, "player open 1\n");
+    });
+    assert_eq!(recording, Some(true));
+    privacy::change_recording(Mode::Normal, &mut diagnostics, false);
+    diagnostics.record_error(Fault::Decoder);
+    assert!(diagnostics.current_local(&ticket.unwrap()));
     let mut approved = FeedbackPreview::new("  原文与空格 🎬  ").unwrap();
     assert!(approved.include_errors(&diagnostics));
     let initial = run(&first, Request::Read(None));
@@ -305,6 +314,8 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
         "  原文与空格 🎬  \n\n本机错误摘要\nplayer open 1\n"
     );
     let revoked = tempfile::tempdir().unwrap();
+    privacy::change_recording(Mode::Normal, &mut diagnostics, true);
+    assert!(review.report.current(&diagnostics));
     diagnostics.record_error(Fault::Worker);
     assert_eq!(
         review.save(revoked.path(), &CancelToken::new()),
@@ -313,4 +324,12 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
     assert_eq!(fs::read_dir(revoked.path()).unwrap().count(), 0);
     assert_eq!(fs::read_to_string(body).unwrap(), review.report.text());
     writer.shutdown().unwrap();
+    let reopened = block_on(ProfileWorker::start(
+        root.path().into(),
+        ProfileMode::Normal,
+    ))
+    .unwrap();
+    let draft = run(&reopened.client(), Request::Read(None));
+    assert_eq!(draft.text(), Some("  原文与空格 🎬  "));
+    reopened.shutdown().unwrap();
 }

@@ -208,6 +208,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.study.marks.is_open() {
+            self.photo_marks_key(event, window, cx);
+            return;
+        }
         if self.study.notes.is_some() {
             self.notes_key(event, window, cx);
             return;
@@ -275,6 +279,9 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn study_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.study.marks.is_open() {
+            return self.study.marks.render(cx);
+        }
         if let Some(notes) = &self.study.notes {
             return Some(notes.render(cx));
         }

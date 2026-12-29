@@ -150,6 +150,7 @@ pub struct Rows {
     visible: Vec<usize>,
     pub filter: Filter,
     pub has_photos: bool,
+    pub photo_count: usize,
     pub compact: bool,
     /// The explicit selection can be hidden by a temporary filter.
     wanted: Option<u64>,
@@ -212,6 +213,13 @@ impl Rows {
             .min(self.len());
         let start = cursor.saturating_sub(count / 2).min(self.len() - count);
         start..start + count
+    }
+
+    pub fn photo_at_slot(&self, slot: usize) -> Option<Row> {
+        self.visible
+            .iter()
+            .map(|&i| self.source[i])
+            .find(|row| row.photo && row.slot == slot)
     }
 
     pub fn target(&self) -> Option<usize> {
@@ -300,7 +308,12 @@ impl Rows {
                     .then_some(i)
             })
             .collect();
-        self.has_photos = self.visible.iter().any(|&i| self.source[i].photo);
+        self.photo_count = self
+            .visible
+            .iter()
+            .filter(|&&i| self.source[i].photo)
+            .count();
+        self.has_photos = self.photo_count > 0;
         self.cursor = self
             .wanted
             .and_then(|id| self.closest(id))

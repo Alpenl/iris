@@ -41,7 +41,8 @@ COMMON = r"""
     function Invoke-Feedback($id, $label, $tab = $false) {
         if ($id -cnotin 'help-feedback', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
             'feedback-help', 'feedback-save', 'feedback-replace', 'feedback-preview', 'feedback-edit',
-            'feedback-delete', 'feedback-restore', 'feedback-errors', 'new-window') { throw 'unsafe action' }
+            'feedback-delete', 'feedback-restore', 'feedback-errors', 'feedback-privacy',
+            'feedback-pause-errors', 'feedback-resume-errors', 'new-window') { throw 'unsafe action' }
         if ($privateMode -and $id -cnotin 'help-feedback', 'palette-feedback', 'feedback-errors',
             'feedback-preview') { throw 'private action' }
         if ($tab) { $button = Get-IrisTab $id $label }
@@ -113,6 +114,7 @@ COMMON = r"""
             # Public help targets must be readable without copying or visiting.
             foreach ($part in '源码与公开问题', '发行说明', '插件组织', '安全问题请私密报告',
                      '无需登录', '不自动补交', 'Shift+Tab', 'F6', 'Esc', '4,000', '2 MiB', '静态 PNG',
+                     '使用统计和自动错误摘要各自默认关闭', '隐私窗口不记录', '移除错误摘要',
                      '先查看旧稿', 'iris-feedback.txt', 'iris-feedback.zip', '同名文件不会被覆盖') {
                 if (!$value.Value.Contains($part)) { throw 'missing help channel' }
             }
@@ -153,6 +155,10 @@ COMMON = r"""
         } elseif ($title -ceq '本机文字草稿') {
             Test-FeedbackNote $page 'feedback-draft-note' '恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。'
         } elseif ($title -ceq '本机诊断') {
+            $record = if ($privateMode) { '本窗口不记录错误计数，也不会附加会话记录。' }
+                      elseif ($choices -ceq 'back resume-errors privacy') { '本窗口的错误计数已暂停，关闭窗口后清除。' }
+                      else { '本窗口正在记录错误计数，关闭窗口后清除。' }
+            Test-FeedbackNote $page 'feedback-recording' $record
             Test-FeedbackNote $page 'feedback-services' '使用统计服务未启用。自动错误摘要服务未启用。'
             Test-FeedbackNote $page 'feedback-services-note' '只有下方的类别、代码和次数可由你手动附加。'
         } elseif ($null -eq $body) {
@@ -374,6 +380,62 @@ PRIVATE = r"""
 DELETE = r"""
     $field = Open-Feedback $true
     Test-IrisText $field '合成临时反馈'
+    Invoke-Feedback 'feedback-errors' '本机诊断'
+    $empty = '本窗口没有可附加的错误计数。'
+    $null = Get-FeedbackPage '本机诊断' 'back pause-errors privacy' '本机错误计数' $empty
+    $oldPause = (Find-IrisNode 'feedback-pause-errors').GetCurrentPattern($invoke)
+    Invoke-Feedback 'feedback-pause-errors' '暂停本窗口的错误计数'
+    Get-FeedbackStatus '已暂停本窗口的错误计数。已有计数仍可查看和清空。'
+    $null = Get-FeedbackPage '本机诊断' 'back resume-errors privacy' '本机错误计数' $empty
+    Invoke-Feedback 'feedback-privacy' '自动上报与隐私'
+    $page = Get-ProfileDialog '自动上报与隐私'
+    if ($page.Current.AutomationId -cne 'feedback-dialog') { throw 'wrong settings' }
+    $body = Wait-Iris 'privacy' {
+        $doc = Find-IrisNode 'feedback-body' $page
+        if ($doc -and $doc.Current.HasKeyboardFocus) { $doc }
+    }
+    $value = $body.GetCurrentPattern($valuePattern).Current
+    if ($body.Current.ControlType -ne $types::Document -or !$body.Current.IsKeyboardFocusable -or
+        $body.Current.Name -cne '接收方、留存与字段示例' -or !$value.IsReadOnly) { throw 'wrong document' }
+    foreach ($part in '各自默认关闭', '没有接收方', '不发送、不积压', '服务端无留存', '字段示例',
+             '平台', '功能计数', '性能区间', 'player open 1', '不会补报') {
+        if (!$value.Value.Contains($part)) { throw 'missing privacy information' }
+    }
+    $script:focused = $body
+    Write-IrisNode $body 'focus=True'
+    # AccessKit exposes switches as buttons with TogglePattern on Windows.
+    # Inspect the read-only state. Never invoke a service or change consent.
+    $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Button)
+    if ($page.FindAll($scope, $condition).Count -ne 3) { throw 'extra actions' }
+    $toggle = [System.Windows.Automation.TogglePattern]::Pattern
+    foreach ($id in 'feedback-usage', 'feedback-automatic-errors') {
+        $node = Find-IrisNode $id $page
+        $label = if ($id -ceq 'feedback-usage') { '使用统计' } else { '自动错误摘要' }
+        if (!$node -or $node.Current.ControlType -ne $types::Button -or $node.Current.Name -cne $label -or
+            $node.Current.IsKeyboardFocusable -or $node.Current.IsEnabled -or
+            $node.GetCurrentPattern($toggle).Current.ToggleState.ToString() -cne 'Off') { throw 'unexpected consent' }
+        Write-IrisNode $node 'disabled=True toggle=Off' $true
+    }
+    # Tab must skip both disabled settings and return to the focused document.
+    Send-IrisKey 9
+    $script:focused = Wait-Iris 'privacy-back' {
+        $back = Find-IrisNode 'feedback-back' $page
+        if ($back -and $back.Current.HasKeyboardFocus) { $back }
+    }
+    if ($script:focused.Current.Name -cne '返回' -or !$script:focused.Current.IsEnabled -or
+        $script:focused.Current.ControlType -ne $types::Button) { throw 'wrong tab stop' }
+    Send-IrisKey 9
+    $null = Wait-Iris 'privacy-return' { $body.Current.HasKeyboardFocus }
+    $script:focused = $body
+    [Console]::WriteLine(('{0} privacy tab return' -f $player.Id))
+    Send-IrisKey 27
+    $null = Get-FeedbackPage '本机诊断' 'back resume-errors privacy' '本机错误计数' $empty
+    Invoke-Feedback 'feedback-resume-errors' '恢复本窗口的错误计数'
+    Get-FeedbackStatus '已恢复本窗口的错误计数。暂停期间的错误不会补记。'
+    $null = Get-FeedbackPage '本机诊断' 'back pause-errors privacy' '本机错误计数' $empty
+    Test-IrisRetired 'previous-pause' { $oldPause.Invoke() }
+    Send-IrisKey 27
+    $field = Get-FeedbackEdit '合成临时反馈' $true
     Test-FeedbackReview '合成临时反馈' 'edit copy draft export'
     Send-IrisKey 27
     $field = Get-FeedbackEdit '合成临时反馈' $true
@@ -431,7 +493,7 @@ def expected(stage):
         elif title == "本机文字草稿":
             rows.append("note feedback-draft-note")
         elif title == "本机诊断":
-            rows.extend(["note feedback-services", "note feedback-services-note"])
+            rows.extend(["note feedback-recording", "note feedback-services", "note feedback-services-note"])
         elif title == "关于与报告渠道":
             rows.extend(["note feedback-link-note", "help offline channels"])
         if stage == "private":
@@ -489,7 +551,21 @@ def expected(stage):
         ]
     elif stage == "delete":
         rows += [
-            *open_saved, "text 合成临时反馈", button("feedback-preview", "预览反馈"),
+            *open_saved, "text 合成临时反馈", button("feedback-errors", "本机诊断"),
+            *page("本机诊断", "本机错误计数", "back pause-errors privacy"),
+            button("feedback-pause-errors", "暂停本窗口的错误计数"),
+            "status 已暂停本窗口的错误计数。已有计数仍可查看和清空。",
+            *page("本机诊断", "本机错误计数", "back resume-errors privacy"),
+            button("feedback-privacy", "自动上报与隐私"), "dialog ControlType.Window 自动上报与隐私 background=hidden",
+            "feedback-body ControlType.Document 接收方、留存与字段示例 focus=True",
+            "feedback-usage ControlType.Button 使用统计 disabled=True toggle=Off",
+            "feedback-automatic-errors ControlType.Button 自动错误摘要 disabled=True toggle=Off",
+            "privacy tab return",
+            *page("本机诊断", "本机错误计数", "back resume-errors privacy"),
+            button("feedback-resume-errors", "恢复本窗口的错误计数"),
+            "status 已恢复本窗口的错误计数。暂停期间的错误不会补记。",
+            *page("本机诊断", "本机错误计数", "back pause-errors privacy"),
+            "retired previous-pause rejected", *edit(True), button("feedback-preview", "预览反馈"),
             *review("draft "), *edit(True), *draft,
             button("feedback-back", "返回"), button("feedback-delete", "删除已存草稿"),
             "status 已删除本机文字草稿。", *edit(), help_button, *open_page, *edit(),

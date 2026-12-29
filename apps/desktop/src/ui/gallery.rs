@@ -18,6 +18,7 @@ mod panel;
 mod previews;
 mod resize;
 mod scrollbar;
+mod slideshow;
 mod state;
 
 enum Show {
@@ -68,6 +69,7 @@ const CONTROLS: [Command; 12] = [
 
 struct Panel {
     controls: [FocusHandle; CONTROLS.len()],
+    slide_buttons: [FocusHandle; 4],
     list: FocusHandle,
     grip: FocusHandle,
     previous: Option<WeakFocusHandle>,
@@ -79,6 +81,7 @@ impl Panel {
         self.list.is_focused(window)
             || self.grip.is_focused(window)
             || self.controls.iter().any(|h| h.is_focused(window))
+            || self.slide_buttons.iter().any(|h| h.is_focused(window))
     }
 }
 
@@ -92,6 +95,7 @@ pub(super) struct Gallery {
     resume_button: Option<usize>,
     mount: Mount,
     rows: Rows,
+    slides: slideshow::Slideshow,
     source: Option<local::Source>,
     next_id: u64,
     partial: bool,
@@ -114,6 +118,7 @@ impl Gallery {
             resume_button: None,
             mount: Mount::default(),
             rows: Rows::default(),
+            slides: slideshow::Slideshow::default(),
             source: None,
             next_id: 0,
             partial: false,
@@ -179,6 +184,7 @@ impl Gallery {
     ) {
         self.lists.view = None;
         self.collection = None;
+        self.slides.reset_span();
         self.previews.clear(window);
         if let Some(strip) = self.strip.as_mut() {
             strip.wheel = state::Wheel::default();
@@ -251,6 +257,9 @@ impl Gallery {
             self.previews.recheck(row.slot);
         }
         self.focus_list(window, cx);
+        if previous != self.rows.selected() {
+            self.refresh_slideshow_buttons(window, cx);
+        }
         if self.panel.is_some()
             && let Some(index) = self.rows.cursor
         {
@@ -347,6 +356,7 @@ impl Desktop {
                     Command::Lists | Command::Collection => LIBRARY_TAB + 3,
                 })
             }),
+            slide_buttons: slideshow::setup_buttons(cx),
             list: tab(LIST_TAB),
             grip: tab(LIBRARY_TAB + 2),
             previous: window.focused(cx).map(|handle| handle.downgrade()),
@@ -474,6 +484,11 @@ impl Desktop {
             Command::Cancel if !self.library_scanning() => return,
             _ => {}
         }
+        if matches!(command, Command::Lists | Command::Collection | Command::Add)
+            || matches!(command, Command::Filter(next) if next != self.gallery.rows.filter)
+        {
+            self.stop_slideshow(window, cx);
+        }
         let gallery = &mut self.gallery;
         gallery.cancel_drag(cx);
         if let Some(panel) = &mut gallery.panel {
@@ -505,6 +520,10 @@ impl Desktop {
                 gallery.restore(y);
             }
             Command::Filter(filter) => {
+                if filter != gallery.rows.filter {
+                    gallery.slides.reset_span();
+                    gallery.refresh_slideshow_buttons(window, cx);
+                }
                 gallery.previews.suspend(window);
                 let y = gallery.rows.filter_to(filter, top);
                 gallery.restore(y);
@@ -556,7 +575,7 @@ impl Desktop {
         self.gallery.browsed(previous, window, cx);
         // AccessKit maps SelectionItem.Select to Click. It selects the row
         // and focuses its list. Only pointer activation or Enter opens it.
-        if !pick.opens() {
+        if !pick.opens() || self.pick_slide(row, window, cx) {
             return;
         }
         if let Some(selected) = selection {

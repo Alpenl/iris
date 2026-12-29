@@ -1,10 +1,10 @@
-use super::{Command, Desktop, Feedback, Page, Picture, Storage, help};
+use super::{Command, Desktop, Feedback, Page, Picture, Storage, help, privacy};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, controls::command_button};
 use gpui::{
     AnyElement, Context, Div, FocusHandle, ObjectFit, Role, SharedString, div, img, prelude::*, px,
     relative, rgb, rgba,
 };
-use iris_app::diagnostics::{Channel, Status};
+use iris_app::diagnostics::Status;
 
 impl Command {
     fn label(self, d: &Feedback) -> (&'static str, &'static str) {
@@ -37,6 +37,9 @@ impl Command {
             Keep if d.pending_picture => ("feedback-keep", "添加这张截图"),
             Keep => ("feedback-done", "完成"),
             InspectErrors => ("feedback-errors", "本机诊断"),
+            Recording(false) => ("feedback-pause-errors", "暂停本窗口的错误计数"),
+            Recording(true) => ("feedback-resume-errors", "恢复本窗口的错误计数"),
+            Privacy => ("feedback-privacy", "自动上报与隐私"),
             IncludeErrors => ("feedback-include-errors", "附上以上错误摘要"),
             DetachErrors => ("feedback-detach-errors", "移除错误摘要"),
             ClearErrors => ("feedback-clear-errors", "清空错误计数"),
@@ -93,6 +96,27 @@ fn status(state: Status) -> &'static str {
     }
 }
 
+// No verified service in this build. Expose each state without registering
+// a focus target or an action that could grant a future permission.
+fn service(id: &'static str, label: &'static str, state: Status) -> impl IntoElement {
+    let reason = match state {
+        Status::Unavailable => "已关闭，服务未启用",
+        _ => status(state),
+    };
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_description(reason)
+        .aria_toggled((state == Status::On).into())
+        .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+        .flex()
+        .justify_between()
+        .child(label)
+        .child(div().text_color(rgb(SECONDARY)).child(reason))
+}
+
 impl Desktop {
     fn feedback_document(&self, d: &Feedback, title: &'static str, body: String) -> AnyElement {
         div()
@@ -104,7 +128,11 @@ impl Desktop {
             .aria_value(body.clone())
             .track_scroll(&d.scroll)
             .overflow_scroll()
-            .h(px(if d.page == Page::Help { 192. } else { 120. }))
+            .h(px(if matches!(d.page, Page::Help | Page::Privacy) {
+                192.
+            } else {
+                120.
+            }))
             .p(px(7.))
             .bg(rgb(0x101113))
             .border_1()
@@ -199,17 +227,20 @@ impl Desktop {
                         .child("仅导出预览像素。已去除元数据，透明区域以白色显示。"),
                 )
             }
-            Page::Errors => {
+            Page::Errors(recording) => {
                 let counts = if d.counts.is_empty() {
                     "本窗口没有可附加的错误计数。"
                 } else {
                     &d.counts
                 };
-                let usage = status(self.diagnostics.status(Channel::Usage));
-                let errors = status(self.diagnostics.status(Channel::Errors));
+                let [usage, errors] = privacy::services(self.mode, &self.diagnostics).map(status);
                 (
                     "本机诊断",
                     content
+                        .child(note(
+                            "feedback-recording",
+                            privacy::recording_note(recording),
+                        ))
                         .child(note(
                             "feedback-services",
                             format!("使用统计{usage}。自动错误摘要{errors}。"),
@@ -219,6 +250,24 @@ impl Desktop {
                             "只有下方的类别、代码和次数可由你手动附加。",
                         ))
                         .child(self.feedback_document(d, "本机错误计数", counts.to_owned())),
+                )
+            }
+            Page::Privacy => {
+                let services = privacy::services(self.mode, &self.diagnostics);
+                (
+                    "自动上报与隐私",
+                    content
+                        .child(service("feedback-usage", "使用统计", services[0]))
+                        .child(service(
+                            "feedback-automatic-errors",
+                            "自动错误摘要",
+                            services[1],
+                        ))
+                        .child(self.feedback_document(
+                            d,
+                            "接收方、留存与字段示例",
+                            privacy::document(services),
+                        )),
                 )
             }
             Page::Review => {

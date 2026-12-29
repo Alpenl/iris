@@ -25,8 +25,10 @@ pub(super) enum Operation {
     Directory,
     Details,
     Trash,
+    PhotoMark,
     Stats,
     Filmstrip,
+    Slideshow,
     Subtitle,
     Marker,
     Screenshot,
@@ -68,7 +70,25 @@ impl Target {
             ToggleDirectory | PhotoGallery => Operation::Directory,
             ToggleInfo => Operation::Details,
             ToggleFilmstrip if self.owner.is_some() && state.still_image => Operation::Filmstrip,
+            ToggleSlideshow | PhotoShuffle
+                if self.owner.is_some() && state.still_image && queued =>
+            {
+                Operation::Slideshow
+            }
             PhotoTrash if self.owner.is_some() && state.still_image => Operation::Trash,
+            ClearPhotoRating | RatePhoto1 | RatePhoto2 | RatePhoto3 | RatePhoto4 | RatePhoto5
+            | PhotoReject | PhotoUndo | PhotoRedo
+                if self.owner.is_some()
+                    && matches!(
+                        player.phase(),
+                        Phase::Playing | Phase::Paused | Phase::Ended
+                    )
+                    && state.still_image
+                    && !state.animated_image
+                    && !state.animation_failed =>
+            {
+                Operation::PhotoMark
+            }
             ToggleStatsHud if self.owner.is_some() && self.content != Content::Idle => {
                 Operation::Stats
             }
@@ -239,6 +259,8 @@ mod tests {
             assert!(idle.plan(command, &player, 5).is_none());
         }
         assert!(video.plan(ToggleFilmstrip, &player, 5).is_none());
+        assert!(video.plan(ToggleSlideshow, &player, 5).is_none());
+        assert!(video.plan(PhotoShuffle, &player, 5).is_none());
         state.ended = true;
         assert!(player.observe(id, state));
         assert!(video.plan(FrameForward, &player, 5).is_none());
@@ -247,6 +269,50 @@ mod tests {
         assert!(video.plan(CycleAspect, &player, 5).is_none());
         assert!(video.plan(AddTimeMarker, &player, 5).is_none());
         assert!(video.plan(TakeScreenshot, &player, 5).is_none());
+    }
+
+    #[test]
+    fn photo_marks_are_native_but_never_follow_an_unconfirmed_or_replaced_frame() {
+        use Command::*;
+        let mut player = Player::default();
+        let id = player.open("still.jpg".into()).unwrap().id();
+        let target = Target {
+            owner: Some(id),
+            content: Content::Image,
+        };
+        let commands = [
+            RatePhoto1,
+            RatePhoto2,
+            RatePhoto3,
+            RatePhoto4,
+            RatePhoto5,
+            ClearPhotoRating,
+            PhotoReject,
+            PhotoUndo,
+            PhotoRedo,
+        ];
+        let available = |player: &Player, cmd| {
+            matches!(target.plan(cmd, player, 5), Some(Operation::PhotoMark))
+        };
+        assert!(!commands.into_iter().any(|cmd| available(&player, cmd)));
+        let still = State {
+            still_image: true,
+            ..State::default()
+        };
+        assert!(player.observe(id, still));
+        assert!(commands.into_iter().all(|cmd| available(&player, cmd)));
+        assert!(target.plan(PhotoCompare, &player, 5).is_none());
+        assert!(player.observe(
+            id,
+            State {
+                animated_image: true,
+                ..still
+            }
+        ));
+        assert!(!commands.into_iter().any(|cmd| available(&player, cmd)));
+        let newer = player.open("still.jpg".into()).unwrap().id();
+        assert!(player.observe(newer, still));
+        assert!(!commands.into_iter().any(|cmd| available(&player, cmd)));
     }
 
     #[test]
@@ -285,6 +351,12 @@ mod tests {
             photo.plan(ToggleFilmstrip, &player, 1),
             Some(Operation::Filmstrip)
         ));
+        for cmd in [ToggleSlideshow, PhotoShuffle] {
+            assert!(matches!(
+                photo.plan(cmd, &player, 1),
+                Some(Operation::Slideshow)
+            ));
+        }
         assert!(photo.plan(LoadSubtitle, &player, 1).is_none());
         assert!(photo.plan(TakeScreenshot, &player, 1).is_none());
         assert!(photo.plan(AddTimeMarker, &player, 1).is_none());

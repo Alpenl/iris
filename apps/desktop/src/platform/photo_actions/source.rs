@@ -62,6 +62,11 @@ impl Photo {
         })
     }
 
+    /// Compare an already registered row to this exact decoded source.
+    pub(crate) fn matches_path(&self, candidate: &Path) -> bool {
+        self.path == candidate
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

@@ -147,7 +147,7 @@ commands! {
     VideoWindowOneHalf, "video_window_one_half", Window, Video, ["alt-shift-3"; 4], "视频窗口 · 1.5×", "Video Window · 1.5×";
     VideoWindowDouble, "video_window_double", Window, Video, ["alt-shift-4"; 4], "视频窗口 · 2×", "Video Window · 2×";
 
-    PhotoAdvance, "photo_advance", Photo, Image, ["space"; 4], "下一张 / 暂停动图或轮播", "Next Photo / Pause Animation or Slideshow";
+    PhotoAdvance, "photo_advance", Photo, Image, ["space"; 4], "下一张 / 暂停或继续动图 / 结束轮播", "Next Photo / Play or Pause Animation / End Slideshow";
     PhotoPrev, "photo_prev", Photo, Image, ["left"; 4], "上一张照片", "Previous Photo";
     PhotoNext, "photo_next", Photo, Image, ["right"; 4], "下一张照片", "Next Photo";
     ToggleImageSize, "toggle_image_size", Photo, Image, ["alt-i", "1", "alt-i", "alt-i"], "切换 1:1 原始尺寸", "Toggle 1:1 Actual Size";
@@ -155,7 +155,7 @@ commands! {
     ZoomIn, "zoom_in", Photo, Visual, ["="; 4], "放大画面", "Zoom In";
     ZoomOut, "zoom_out", Photo, Visual, ["-"; 4], "缩小画面", "Zoom Out";
     ToggleFilmstrip, "toggle_filmstrip", Photo, Image, ["g"; 4], "显示 / 隐藏缩略图条", "Show / Hide Filmstrip";
-    ToggleSlideshow, "toggle_slideshow", Photo, Image, ["p"; 4], "开始 / 暂停照片幻灯片", "Start / Pause Slideshow";
+    ToggleSlideshow, "toggle_slideshow", Photo, Image, ["p"; 4], "开始、暂停或继续轮播", "Start, Pause or Resume Slideshow";
     PhotoShuffle, "photo_shuffle", Photo, Image, ["shift-p"; 4], "随机播放照片", "Shuffle Photos";
     PhotoGallery, "photo_gallery", Photo, Image, ["shift-g"; 4], "打开照片图库", "Open Photo Gallery";
     PhotoCompare, "photo_compare", Photo, Image, ["c"; 4], "并排比较照片", "Compare Photos Side by Side";

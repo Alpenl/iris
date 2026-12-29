@@ -265,6 +265,180 @@ struct Clock {
     previous: Option<(Instant, State)>,
 }
 
+#[derive(Clone, Copy)]
+enum Tick {
+    Seek(Duration),
+    Played(Duration, Option<Duration>),
+    Ended,
+}
+
+impl Tick {
+    fn action(self) -> Option<Action> {
+        match self {
+            Self::Seek(to) | Self::Played(_, Some(to)) => Some(Action::Seek(to)),
+            Self::Played(_, None) | Self::Ended => None,
+        }
+    }
+}
+
+impl Clock {
+    fn advance(
+        &mut self,
+        player: &Player,
+        activity: Activity,
+        now: Instant,
+        saved: Option<Duration>,
+    ) -> Option<Tick> {
+        let state = player.state();
+        let prior = self.previous.take();
+        if activity == Activity::Interrupted || state.still_image {
+            return None;
+        }
+        let duration = state.duration?;
+        let looping = activity == Activity::Looping || player.playback_mode() == PlaybackMode::Loop;
+        if looping {
+            self.opening = false;
+        }
+        if state.ended {
+            self.awaiting_seek = false;
+            if !looping {
+                return Some(Tick::Ended);
+            }
+            return None;
+        }
+        if activity == Activity::Settled {
+            self.awaiting_seek = false;
+            return None;
+        }
+        if state.paused || self.awaiting_seek {
+            return None;
+        }
+        if self.opening && self.rule != FolderSkip::default() && !state.can_step_frames {
+            // An audio clock may arrive before the first decoded video frame.
+            return None;
+        }
+        let rule = if state.can_step_frames {
+            self.rule
+        } else {
+            FolderSkip::default()
+        };
+        if std::mem::take(&mut self.opening)
+            && let Some(position) = rule.opening_target(state.position, duration, saved)
+        {
+            self.awaiting_seek = true;
+            return Some(Tick::Seek(position));
+        }
+        if prior.is_some_and(|(at, _)| now <= at) {
+            return None;
+        }
+        self.previous = Some((now, state));
+        let (at, before) = prior?;
+        if !continuous(before, state, now.checked_duration_since(at)?) {
+            return None;
+        }
+        if !looping
+            && !self.outro_sent
+            && state.position < duration
+            && rule
+                .outro(duration)
+                .is_some_and(|end| before.position < end && end <= state.position)
+        {
+            self.outro_sent = true;
+            self.awaiting_seek = true;
+            self.previous = None;
+            return Some(Tick::Played(before.position, Some(duration)));
+        }
+        Some(Tick::Played(before.position, None))
+    }
+}
+
+/// The same automatic cuts for local opens without a progress owner. This
+/// clock has no MediaKey, write authority or intent order. Only a verified
+/// automatic queue advance can lend a read-only hint for the intro.
+pub struct FolderClock {
+    load: LoadId,
+    clock: Clock,
+    saved: Option<(Duration, Duration)>,
+}
+
+impl FolderClock {
+    pub fn open(
+        player: &Player,
+        mode: ProfileMode,
+        request: &OpenRequest,
+        rule: FolderSkip,
+    ) -> Option<Self> {
+        if mode != ProfileMode::Normal
+            || player.phase() != Phase::Opening
+            || !player.is_current(request.id())
+            || local_parent(request).is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            load: request.id(),
+            saved: None,
+            clock: Clock {
+                rule,
+                opening: true,
+                ..Clock::default()
+            },
+        })
+    }
+
+    pub fn update_folder(&mut self, rule: FolderSkip) {
+        self.clock.rule = rule;
+    }
+
+    pub fn protect_opening(&mut self, player: &Player, target: Target, resume: &Resume) {
+        if player.phase() == Phase::Opening
+            && target.load == self.load
+            && resume.accepts(player, target)
+        {
+            match resume.candidates() {
+                [one] => self.saved = Some((one.position, one.duration)),
+                [] => {}
+                _ => self.clock.opening = false,
+            }
+        }
+    }
+
+    /// Only an accepted transport command should cancel the opening.
+    pub fn interrupt(&mut self) {
+        self.clock.opening = false;
+        self.clock.awaiting_seek = false;
+        self.clock.previous = None;
+    }
+
+    pub fn observe(&mut self, player: &Player, activity: Activity, now: Instant) -> Option<Action> {
+        if !player.is_current(self.load) {
+            return None;
+        }
+        let state = player.state();
+        let saved = self
+            .saved
+            .filter(|(_, duration)| {
+                state.can_step_frames
+                    && state.duration == Some(*duration)
+                    && self
+                        .clock
+                        .rule
+                        .opening_target(Duration::ZERO, *duration, None)
+                        .is_some()
+            })
+            .map(|(position, _)| position);
+        self.clock.advance(player, activity, now, saved)?.action()
+    }
+}
+
+/// Called with an already authorized local file, never a source URL or a
+/// user-supplied folder search. In particular, do not walk up ancestors.
+pub fn local_parent(request: &OpenRequest) -> Option<&Path> {
+    request.path().parent().filter(|p| {
+        p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir)
+    })
+}
+
 pub struct Resume {
     session: u64,
     generation: u64,
@@ -419,14 +593,7 @@ impl Resume {
         {
             return None;
         }
-        let rule = request
-            .path()
-            .parent()
-            .filter(|p| {
-                p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir)
-            })
-            .and_then(lookup)
-            .unwrap_or_default();
+        let rule = local_parent(request).and_then(lookup).unwrap_or_default();
         Some(self.issue(target, None, rule, choice.order))
     }
 
@@ -525,71 +692,31 @@ impl Resume {
             return None;
         }
         let state = player.state();
-        let prior = self.clock.previous.take();
-        if activity == Activity::Interrupted || state.still_image {
-            return None;
+        let saved = self
+            .preferred()
+            .filter(|p| Some(p.duration) == state.duration)
+            .map(|p| p.position);
+        let tick = self.clock.advance(player, activity, now, saved)?;
+        match tick {
+            Tick::Played(from, _) => self.record(state, Some(from)),
+            Tick::Ended => self.record(state, None),
+            Tick::Seek(_) => {}
         }
-        let duration = state.duration?;
-        let looping = activity == Activity::Looping || player.playback_mode() == PlaybackMode::Loop;
-        if looping {
-            self.clock.opening = false;
+        tick.action()
+    }
+
+    /// A confirmed edit from another window can change an upcoming outro,
+    /// but can never restart the one-shot opening or claim this user's clock.
+    pub fn update_folder(
+        &mut self,
+        player: &Player,
+        target: Target,
+        owner: Owner,
+        rule: FolderSkip,
+    ) {
+        if self.owns(player, target, owner) {
+            self.clock.rule = rule;
         }
-        if state.ended {
-            self.clock.awaiting_seek = false;
-            if !looping {
-                self.record(state, None);
-            }
-            return None;
-        }
-        if activity == Activity::Settled {
-            self.clock.awaiting_seek = false;
-            return None;
-        }
-        if state.paused || self.clock.awaiting_seek {
-            return None;
-        }
-        if self.clock.opening && self.clock.rule != FolderSkip::default() && !state.can_step_frames
-        {
-            // An audio clock may arrive before the first decoded video frame.
-            return None;
-        }
-        let rule = if state.can_step_frames {
-            self.clock.rule
-        } else {
-            FolderSkip::default()
-        };
-        if std::mem::take(&mut self.clock.opening) {
-            let saved = self
-                .preferred()
-                .filter(|p| p.duration == duration)
-                .map(|p| p.position);
-            if let Some(position) = rule.opening_target(state.position, duration, saved) {
-                self.clock.awaiting_seek = true;
-                return Some(Action::Seek(position));
-            }
-        }
-        if prior.is_some_and(|(at, _)| now <= at) {
-            return None;
-        }
-        self.clock.previous = Some((now, state));
-        let (at, before) = prior?;
-        if !continuous(before, state, now.checked_duration_since(at)?) {
-            return None;
-        }
-        self.record(state, Some(before.position));
-        if !looping
-            && !self.clock.outro_sent
-            && state.position < duration
-            && rule
-                .outro(duration)
-                .is_some_and(|end| before.position < end && end <= state.position)
-        {
-            self.clock.outro_sent = true;
-            self.clock.awaiting_seek = true;
-            self.clock.previous = None;
-            return Some(Action::Seek(duration));
-        }
-        None
     }
 
     /// On backend rejection let normal playback continue without retrying.

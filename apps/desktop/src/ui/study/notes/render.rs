@@ -26,6 +26,7 @@ impl Action {
             NextLine => ("notes-next-line", "下一行", "Next line"),
             Change => ("notes-change", "编辑这一行", "Edit this line"),
             Save => ("notes-save", "保存作品", "Save note"),
+            SaveCopy => ("notes-save-copy", "另存冲突副本", "Save conflict copy"),
             Recover => ("notes-recover", "保存此草稿为作品", "Save this draft"),
             Export => ("notes-export", "导出 ZIP…", "Export ZIP…"),
             Confirm => ("notes-confirm", "确认导出本次修订", "Export this revision"),
@@ -136,11 +137,11 @@ impl Notes {
                         " · {} {} / {}",
                         a.label("行", "Line"),
                         i + 1,
-                        lines::count(&doc.body)
+                        lines::count(doc.body())
                     ));
-                    lines::get(&doc.body, i).unwrap_or_default()
+                    lines::get(doc.body(), i).unwrap_or_default()
                 }
-                _ => &doc.body,
+                _ => doc.body(),
             };
             let body = if raw.is_empty() {
                 a.label("（空白）", "(Empty)")

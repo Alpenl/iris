@@ -6,6 +6,7 @@ mod help;
 mod jobs;
 mod picture;
 mod pixels;
+mod privacy;
 mod render;
 
 use super::{
@@ -129,6 +130,15 @@ impl Feedback {
             self.remove_picture(window);
         }
         self.page = Page::Edit;
+    }
+
+    fn inspect_errors(&mut self, diagnostics: &Diagnostics) {
+        self.counts.clear();
+        let (recording, ticket) = privacy::inspect(self.owner.mode, diagnostics, |counts| {
+            self.counts.push_str(counts);
+        });
+        self.inspected = ticket;
+        self.page = Page::Errors(recording);
     }
 
     fn prepare_review(&mut self, diagnostics: &Diagnostics, cx: &mut Context<Desktop>) {
@@ -277,6 +287,7 @@ impl Desktop {
             Back if dialog.page == Page::Draft && dialog.review.is_some() => {
                 dialog.page = Page::Review;
             }
+            Back if dialog.page == Page::Privacy => dialog.inspect_errors(&self.diagnostics),
             Back => dialog.edit(window),
             Help => dialog.page = Page::Help,
             Source | Release | Security | Plugins => {
@@ -313,13 +324,16 @@ impl Desktop {
                 dialog.pending_picture = false;
                 dialog.edit(window);
             }
-            InspectErrors => {
-                let mut body = String::new();
-                dialog.inspected = self
-                    .diagnostics
-                    .preview_local(|counts| body.push_str(counts));
-                dialog.counts = body;
-                dialog.page = Page::Errors;
+            InspectErrors => dialog.inspect_errors(&self.diagnostics),
+            Recording(enabled) => {
+                dialog.status =
+                    privacy::change_recording(self.mode, &mut self.diagnostics, enabled);
+                dialog.inspect_errors(&self.diagnostics);
+            }
+            Privacy => {
+                dialog.inspected = None;
+                dialog.counts.clear();
+                dialog.page = Page::Privacy;
             }
             IncludeErrors => {
                 dialog.errors = dialog
@@ -445,9 +459,9 @@ impl Desktop {
             }
             "c" if current
                 && (modifiers.platform || modifiers.control)
-                && matches!(dialog.page, Page::Review | Page::Errors) =>
+                && matches!(dialog.page, Page::Review | Page::Errors(_)) =>
             {
-                Some(if dialog.page == Page::Errors {
+                Some(if matches!(dialog.page, Page::Errors(_)) {
                     Command::CopyErrors
                 } else {
                     Command::Copy

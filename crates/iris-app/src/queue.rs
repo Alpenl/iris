@@ -38,29 +38,36 @@ pub(super) struct Queue {
     playback: Playback,
 }
 
-impl Queue {
-    fn from_batch(batch: &LocalBatch, row: usize) -> Option<Self> {
-        let selected = batch
+impl LocalBatch {
+    /// Rows granted together by selecting this occurrence. Listed folders
+    /// remain separate even when one gesture also granted individual files.
+    pub fn queue_members(&self, row: usize) -> impl Iterator<Item = (usize, &std::path::Path)> {
+        let selected = self
             .items()
             .get(row)
-            .filter(|item| item.intent().can_play())?;
-        let parent = selected.path()?.parent();
-        let entries: Vec<_> = batch
-            .items()
+            .filter(|item| item.intent().can_play());
+        self.items()
             .iter()
             .enumerate()
-            .filter_map(|(row, item)| {
+            .filter_map(move |(row, item)| {
+                let selected = selected?;
                 let path = item.path()?;
-                if !item.intent().can_play()
-                    || item.listed != selected.listed
-                    || (item.listed && path.parent() != parent)
-                {
-                    return None;
-                }
-                Some(Entry {
-                    row,
-                    destination: Destination::Local(path.to_owned()),
-                })
+                (item.intent().can_play()
+                    && item.listed == selected.listed
+                    && (!item.listed || path.parent() == selected.path()?.parent()))
+                .then_some((row, path))
+            })
+    }
+}
+
+impl Queue {
+    fn from_batch(batch: &LocalBatch, row: usize) -> Option<Self> {
+        let selected = batch.items().get(row)?;
+        let entries: Vec<_> = batch
+            .queue_members(row)
+            .map(|(row, path)| Entry {
+                row,
+                destination: Destination::Local(path.to_owned()),
             })
             .collect();
         let cursor = entries.iter().position(|entry| entry.row == row)?;
@@ -165,6 +172,12 @@ impl Player {
         let request = self.begin(queue.entries[queue.cursor].destination.local()?)?;
         self.queue = queue;
         Some(request)
+    }
+
+    /// Current queue permutation in occurrence order. Callers must first
+    /// verify that the displayed browser still owns this queue.
+    pub fn queue_order(&self) -> impl ExactSizeIterator<Item = usize> {
+        self.queue.entries.iter().map(|entry| entry.row)
     }
 
     /// Last row confirmed by the active queue's backend, in original batch order.
@@ -288,6 +301,42 @@ impl Player {
 mod tests {
     use super::*;
     use crate::{LocalInput, State};
+
+    #[test]
+    fn slideshow_scope_matches_the_queue_without_crossing_grants_or_deduplicating() {
+        let batch = LocalBatch::route([
+            LocalInput::File("a/one.png".into()),
+            LocalInput::Listed("a/one.png".into()),
+            LocalInput::Listed("b/two.png".into()),
+            LocalInput::Listed("a/movie.mp4".into()),
+            LocalInput::Listed("a/one.png".into()),
+            LocalInput::File("b/two.png".into()),
+            LocalInput::Unreadable,
+        ]);
+        let scope = |row| {
+            batch
+                .queue_members(row)
+                .map(|(slot, _)| slot)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scope(0), [0, 5]);
+        assert_eq!(scope(4), [1, 3, 4]);
+        assert_eq!(scope(2), [2]);
+        assert!(scope(6).is_empty());
+        assert!(scope(8).is_empty());
+        let mut player = Player::default();
+        let request = player.open_batch(&batch, 4).unwrap();
+        assert!(player.observe(request.id(), State::default()));
+        assert_eq!(player.queue_order().collect::<Vec<_>>(), scope(4));
+        for _ in 0..4 {
+            player.cycle_playback_mode();
+        }
+        assert_eq!(player.playback_mode(), PlaybackMode::Shuffle);
+        let mut active = player.queue_order().collect::<Vec<_>>();
+        assert_eq!(active[0], 4);
+        active.sort_unstable();
+        assert_eq!(active, scope(4));
+    }
 
     #[test]
     fn retry_does_not_start_a_new_shuffle_round() {

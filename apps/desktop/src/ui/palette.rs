@@ -189,6 +189,7 @@ impl Desktop {
         Menu {
             appearance: self.appearance,
             playback: self.playback_choices(cx),
+            folder: self.folder_choices(),
             normal: self.mode == crate::startup::Mode::Normal,
             reference: self.reference.map(|_| self.reference_mode()),
             profile: self.profile.is_some(),
@@ -373,6 +374,22 @@ impl Desktop {
             Item::Adjust(change) => self.apply_appearance(change, window, cx),
             Item::Decode(choice) => self.select_decode(choice, window, cx),
             Item::Color(choice) => self.select_color(choice, origin, window, cx),
+            Item::FolderSkip(edit) => match self.preview_folder(edit) {
+                Ok((review, body)) => self.present_prompt(
+                    self.appearance
+                        .label("核对本目录的片头片尾", "Review folder skips"),
+                    body,
+                    prompt::Intent::FolderSkip(review),
+                    window,
+                    cx,
+                ),
+                Err(message) => {
+                    if let Some(panel) = self.palette.as_mut() {
+                        panel.status = Some(message);
+                    }
+                    cx.notify();
+                }
+            },
             Item::Playback(edit) => {
                 self.dismiss_palette(window, cx);
                 self.save_playback_choice(edit, window, cx);
@@ -431,6 +448,10 @@ impl Desktop {
             Item::Feedback => {
                 self.dismiss_palette(window, cx);
                 self.begin_feedback(window, cx);
+            }
+            Item::PhotoMarks => {
+                self.dismiss_palette(window, cx);
+                self.begin_photo_marks(window, cx);
             }
             Item::Notes => {
                 self.dismiss_palette(window, cx);

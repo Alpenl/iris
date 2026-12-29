@@ -396,6 +396,17 @@ impl Desktop {
         if mods.control || mods.platform || mods.alt {
             return false;
         }
+        // PhotoAdvance ends the slideshow before addressing an animation.
+        if !mods.shift
+            && stroke.key == "space"
+            && focus == Focus::Content
+            && self.gallery.slideshow_active()
+        {
+            if !event.is_held {
+                self.stop_slideshow(window, cx);
+            }
+            return true;
+        }
         // This is the resolved PhotoAdvance control, including remapped
         // bindings. The animation clock also works for a single loose file.
         if !mods.shift
@@ -444,6 +455,9 @@ impl Desktop {
             _ => return false,
         };
         if !event.is_held {
+            if self.step_slideshow(step, window, cx) {
+                return true;
+            }
             self.checkpoint_progress(cx);
             if let Some(action) = self.player.step_queue(step) {
                 self.queue_action(action, window, cx);
@@ -620,6 +634,7 @@ impl Desktop {
                 "escape" if self.speed.is_holding() => self.cancel_speed(cx),
                 "tab" if modifiers.shift => window.focus_prev(cx),
                 "tab" => window.focus_next(cx),
+                "escape" if self.gallery.slideshow_active() => self.stop_slideshow(window, cx),
                 "escape" if window.is_fullscreen() => self.toggle_display(window, cx),
                 "escape" => window.focus(&self.focus, cx),
                 "home" | "end" if self.timeline.focus.is_focused(window) && !key.is_held => {

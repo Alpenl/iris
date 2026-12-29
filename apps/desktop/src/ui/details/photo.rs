@@ -38,7 +38,7 @@ async fn encode(photo: &Photo, image: &RenderImage, token: &CancelToken) -> io::
 }
 
 impl Desktop {
-    pub(super) fn current_photo(&self) -> Option<&Photo> {
+    pub(in crate::ui) fn current_photo(&self) -> Option<&Photo> {
         self.details.photo.as_ref().filter(|_| {
             self.mode == Mode::Normal
                 && self.details_available()

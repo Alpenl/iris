@@ -43,6 +43,118 @@ fn saved(at: u64) -> Progress {
 }
 
 #[test]
+fn a_local_folder_without_history_handles_automatic_episodes_but_never_claims_progress() {
+    let (mut player, target, request) = window();
+    let rule = FolderSkip {
+        intro_seconds: 25,
+        outro_seconds: 10,
+    };
+    for mode in [ProfileMode::Private, ProfileMode::Safe] {
+        assert!(FolderClock::open(&player, mode, &request, rule).is_none());
+    }
+    let mut clock = FolderClock::open(&player, target.mode, &request, rule).unwrap();
+    let now = Instant::now();
+    player.observe(target.load, at(0));
+    assert_eq!(
+        clock.observe(&player, Activity::Playback, now),
+        Some(Action::Seek(Duration::from_secs(25)))
+    );
+    clock.interrupt();
+    player.observe(target.load, at(2));
+    assert_eq!(clock.observe(&player, Activity::Playback, now), None);
+    // A manual jump into the credits cannot be mistaken for a natural crossing.
+    player.observe(target.load, at(1013));
+    clock.observe(&player, Activity::Playback, now + Duration::from_secs(1));
+    clock.interrupt();
+    player.observe(target.load, at(1014));
+    assert_eq!(
+        clock.observe(&player, Activity::Playback, now + Duration::from_secs(2)),
+        None
+    );
+    player.observe(target.load, at(1013));
+    clock.observe(&player, Activity::Playback, now + Duration::from_secs(3));
+    player.observe(target.load, at(1014));
+    assert_eq!(
+        clock.observe(&player, Activity::Playback, now + Duration::from_secs(4)),
+        Some(Action::Seek(Duration::from_secs(1024)))
+    );
+    assert_eq!(player.phase(), Phase::Playing);
+    let next = player.open(request.path().to_owned()).unwrap();
+    player.observe(next.id(), at(0));
+    assert_eq!(
+        clock.observe(&player, Activity::Playback, now + Duration::from_secs(5)),
+        None
+    );
+}
+
+#[test]
+fn disabling_a_folder_while_playing_cancels_the_old_cut_without_reopening() {
+    let (mut player, t, request) = window();
+    let rule = FolderSkip {
+        intro_seconds: 10,
+        outro_seconds: 10,
+    };
+    let mut resume = fresh(&player, t);
+    let intent = resume
+        .opening(&player, t, &request, |_| Some(rule))
+        .unwrap();
+    player.observe(t.load, at(1013));
+    let owner = resume.confirm(&player, t, intent).unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        resume.observe(&player, t, owner, Activity::Playback, now),
+        None
+    );
+    resume.update_folder(&player, t, owner, FolderSkip::default());
+    player.observe(t.load, at(1014));
+    assert_eq!(
+        resume.observe(
+            &player,
+            t,
+            owner,
+            Activity::Playback,
+            now + Duration::from_secs(1)
+        ),
+        None
+    );
+    assert_eq!(
+        resume.preferred().unwrap().position,
+        Duration::from_secs(1014)
+    );
+}
+
+#[test]
+fn automatic_next_honours_a_later_progress_point_only_when_skipping_an_intro() {
+    for (intro_seconds, position, expected) in
+        [(25, 70, Some(70)), (25, 8, Some(25)), (0, 70, None)]
+    {
+        let (mut player, t, request) = window();
+        let resume = Resume::open(&player, t, |_| {
+            Ok::<_, ()>(Some((1, encode(&[saved(position)]))))
+        })
+        .unwrap();
+        let mut clock = FolderClock::open(
+            &player,
+            t.mode,
+            &request,
+            FolderSkip {
+                intro_seconds,
+                outro_seconds: 10,
+            },
+        )
+        .unwrap();
+        clock.protect_opening(&player, t, &resume);
+        player.observe(t.load, at(0));
+        assert_eq!(
+            clock.observe(&player, Activity::Playback, Instant::now()),
+            expected.map(|s| Action::Seek(Duration::from_secs(s)))
+        );
+        assert!(resume.owner.is_none());
+        assert_eq!(resume.preferred(), Some(saved(position)));
+    }
+}
+
+#[test]
 fn video_rule_waits_for_decoded_frame_and_explicit_seek_supersedes_pending_open() {
     let (mut player, t, request) = window();
     let mut resume =

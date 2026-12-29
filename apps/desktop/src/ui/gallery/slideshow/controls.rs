@@ -1,0 +1,334 @@
+use super::{Desktop, INTERVALS, Span};
+use crate::ui::{
+    controls::command_button,
+    gallery::{LIBRARY_TAB, Panel},
+};
+use gpui::{Context, Div, FocusHandle, Role, Stateful, Window, div, prelude::*, px, rgb, rgba};
+use iris_app::QueueStep;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+enum Action {
+    Start,
+    Shuffle,
+    Mark,
+    Interval,
+    Previous,
+    Next,
+    Pause,
+    Stop,
+}
+
+impl Desktop {
+    fn slideshow_option(
+        &self,
+        action: Action,
+        focus: &FocusHandle,
+        setup: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let a = self.workspace_appearance(cx);
+        let colors = a.colors();
+        let slides = &self.gallery.slides;
+        let paused = slides
+            .active
+            .as_ref()
+            .is_some_and(|run| run.sequence.paused());
+        let (id, caption, label) = match action {
+            Action::Start => (
+                "slides-start",
+                a.label("放映", "Start"),
+                a.label("按队列顺序轮播照片", "Start slideshow in queue order"),
+            ),
+            Action::Shuffle => (
+                "slides-shuffle",
+                a.label("随机", "Mix"),
+                a.label("随机轮播照片", "Shuffle photos"),
+            ),
+            Action::Mark => match slides.span {
+                Span::All => (
+                    "slides-mark",
+                    a.label("起点", "From"),
+                    a.label(
+                        "将选中照片设为轮播起点",
+                        "Set first slide to selected photo",
+                    ),
+                ),
+                Span::Start(_) => (
+                    "slides-mark",
+                    a.label("终点", "To"),
+                    a.label(
+                        "将选中照片设为终点，重复选择起点可取消",
+                        "Set last slide or choose the first slide again to cancel",
+                    ),
+                ),
+                Span::Range(..) => (
+                    "slides-mark",
+                    a.label("清除", "Clear"),
+                    a.label("清除轮播选区", "Clear slideshow range"),
+                ),
+            },
+            Action::Interval => (
+                "slides-interval",
+                "",
+                a.label("更改每张照片的停留秒数", "Change seconds per slide"),
+            ),
+            Action::Previous => (
+                "slides-previous",
+                "‹",
+                a.label("轮播上一张", "Previous slide"),
+            ),
+            Action::Next => ("slides-next", "›", a.label("轮播下一张", "Next slide")),
+            Action::Pause if paused => (
+                "slides-pause",
+                a.label("继续", "Resume"),
+                a.label("继续轮播", "Resume slideshow"),
+            ),
+            Action::Pause => (
+                "slides-pause",
+                a.label("暂停", "Pause"),
+                a.label("暂停轮播", "Pause slideshow"),
+            ),
+            Action::Stop => (
+                "slides-stop",
+                a.label("结束", "End"),
+                a.label("结束轮播", "End slideshow"),
+            ),
+        };
+        let (caption, label) = if matches!(action, Action::Interval) {
+            let seconds = INTERVALS[slides.interval];
+            (format!("{seconds}s"), format!("{label} · {seconds}"))
+        } else {
+            (caption.to_owned(), label.to_owned())
+        };
+        let mount = self.gallery.mount.clone();
+        let slot = self.gallery.rows.selected();
+        let span = slides.span;
+        let identity = focus.clone();
+        let enabled =
+            !matches!(action, Action::Start | Action::Shuffle) || !matches!(span, Span::Start(_));
+        command_button(id, label, focus, cx, move |view, window, cx| {
+            if !enabled {
+                return;
+            }
+            if setup {
+                if !view.slideshow_live(window)
+                    || !view.gallery_live(&mount)
+                    || view.gallery.slideshow_active()
+                    || view.gallery.slides.span != span
+                    || view.gallery.rows.selected() != slot
+                    || !view
+                        .gallery
+                        .panel
+                        .as_ref()
+                        .is_some_and(|panel| panel.slide_buttons.contains(&identity))
+                {
+                    return;
+                }
+                if let Some(panel) = view.gallery.panel.as_mut() {
+                    panel.preview = false;
+                }
+            } else if !view
+                .gallery
+                .slides
+                .active
+                .as_ref()
+                .is_some_and(|run| run.buttons.contains(&identity))
+            {
+                return;
+            } else if !view.slideshow_live(window) {
+                return view.stop_slideshow(window, cx);
+            }
+            view.slideshow_action(action, window, cx);
+        })
+        .flex_none()
+        .h(px(25.))
+        .min_w(px(24.))
+        .px(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(rgba(0))
+        .focus_visible(|el| el.border_color(rgb(colors.accent)))
+        .when(enabled, |el| {
+            el.cursor_pointer().hover(|el| el.bg(rgb(colors.hover)))
+        })
+        .when(!enabled, |el| {
+            el.text_color(rgb(colors.muted))
+                .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+        })
+        .child(caption)
+    }
+
+    fn slideshow_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Stop => self.stop_slideshow(window, cx),
+            Action::Pause => {
+                self.slideshow_command(false, window, cx);
+            }
+            Action::Previous | Action::Next => {
+                self.step_slideshow(
+                    if matches!(action, Action::Next) {
+                        QueueStep::Next
+                    } else {
+                        QueueStep::Previous
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Action::Interval => {
+                let slides = &mut self.gallery.slides;
+                slides.interval = (slides.interval + 1) % INTERVALS.len();
+                let interval = slides.interval();
+                if let Some(run) = slides.active.as_mut() {
+                    run.sequence.reset_interval(Instant::now(), interval);
+                    self.schedule_slide(window, cx);
+                }
+            }
+            Action::Mark | Action::Start | Action::Shuffle => {
+                let span = self.gallery.slides.span;
+                let selected = self
+                    .gallery
+                    .rows
+                    .selected()
+                    .filter(|row| row.photo)
+                    .map(|row| row.slot);
+                let slot = match span {
+                    Span::Range(first, _) => first,
+                    _ => {
+                        let Some(slot) = selected else {
+                            self.message = Some(
+                                self.appearance
+                                    .label("请先选中一张照片", "Select a photo first"),
+                            );
+                            cx.notify();
+                            return;
+                        };
+                        slot
+                    }
+                };
+                self.gallery.focus_list(window, cx);
+                if matches!(action, Action::Mark) {
+                    self.gallery.slides.span = span.mark(slot);
+                    self.gallery.refresh_slideshow_buttons(window, cx);
+                } else {
+                    self.begin_slideshow(slot, matches!(action, Action::Shuffle), window, cx);
+                    if self.gallery.slideshow_active() {
+                        window.focus(&self.focus, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui::gallery) fn slideshow_setup(
+        &self,
+        panel: &Panel,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let a = self.appearance;
+        let label = match self.gallery.slides.span {
+            Span::All => a
+                .label("轮播当前队列中的照片", "Slideshow in the selected queue")
+                .to_owned(),
+            Span::Start(slot) => format!("{} {} …", a.label("轮播起点", "First slide"), slot + 1),
+            Span::Range(first, last) => format!(
+                "{} {}–{}",
+                a.label("轮播选区", "Slide range"),
+                first + 1,
+                last + 1
+            ),
+        };
+        let options = [
+            Action::Start,
+            Action::Shuffle,
+            Action::Mark,
+            Action::Interval,
+        ];
+        div()
+            .id("slides-setup")
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px(px(6.))
+            .text_size(px(a.metrics().small.min(13.)))
+            .when(!matches!(self.gallery.slides.span, Span::All), |el| {
+                el.child(
+                    div()
+                        .id("slides-range")
+                        .role(Role::Status)
+                        .accessibility_id("slides-range")
+                        .aria_label(label.clone())
+                        .truncate()
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .children(
+                        options
+                            .into_iter()
+                            .zip(&panel.slide_buttons)
+                            .map(|(action, focus)| self.slideshow_option(action, focus, true, cx)),
+                    ),
+            )
+    }
+
+    pub(in crate::ui) fn slideshow_controls(&self, cx: &Context<Self>) -> Option<Div> {
+        let show = self.gallery.slides.active.as_ref()?;
+        let a = self.workspace_appearance(cx);
+        let (current, count) = show.sequence.position();
+        let mode = if show.sequence.paused() {
+            a.label("轮播已暂停", "Slideshow paused")
+        } else if show.sequence.shuffled() {
+            a.label("随机轮播", "Shuffle")
+        } else {
+            a.label("轮播", "Slideshow")
+        };
+        let status = format!("{current}/{count} · {mode}");
+        let options = [
+            Action::Previous,
+            Action::Pause,
+            Action::Next,
+            Action::Interval,
+            Action::Stop,
+        ];
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .text_size(px(a.metrics().small.min(13.)))
+                .child(
+                    div()
+                        .id("slides-status")
+                        .role(Role::Status)
+                        .accessibility_id("slides-status")
+                        .aria_label(status.clone())
+                        .max_w(px(110.))
+                        .truncate()
+                        .text_color(rgb(a.colors().accent))
+                        .child(status),
+                )
+                .children(
+                    options
+                        .into_iter()
+                        .zip(&show.buttons)
+                        .map(|(action, focus)| self.slideshow_option(action, focus, false, cx)),
+                ),
+        )
+    }
+}
+
+pub(in crate::ui::gallery) fn setup_buttons(cx: &Context<Desktop>) -> [FocusHandle; 4] {
+    std::array::from_fn(|_| cx.focus_handle().tab_index(LIBRARY_TAB + 3).tab_stop(true))
+}

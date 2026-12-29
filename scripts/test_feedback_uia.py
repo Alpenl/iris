@@ -131,6 +131,27 @@ class FeedbackUIATests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             probe.helper("invalid")
 
+    def test_local_controls_do_not_enable_a_service_or_expose_private_activity(self):
+        code = probe.helper("delete")
+        self.assertIn("GetCurrentPattern($toggle).Current.ToggleState", code)
+        self.assertIn("IsKeyboardFocusable -or $node.Current.IsEnabled", code)
+        self.assertNotRegex(code, r"\.Toggle\(|Invoke-Feedback 'feedback-(usage|automatic-errors)'")
+        for marker in ("没有接收方", "服务端无留存", "player open 1", "不会补报"):
+            self.assertIn(marker, code)
+        self.assertNotIn("feedback-privacy ControlType.Button", transcript("private"))
+        self.assertIn("note feedback-recording", transcript("private"))
+        output = transcript("delete")
+        for old, new in (
+            ("privacy tab return", "wrong tab stop"),
+            ("toggle=Off", "toggle=On"),
+            ("disabled=True", "disabled=False"),
+            ("自动错误摘要 disabled", "使用统计 disabled"),
+            ("retired previous-pause rejected", "retired previous-pause accepted"),
+            ("back resume-errors privacy", "back pause-errors privacy"),
+        ):
+            with self.subTest(old=old), self.assertRaises(RuntimeError):
+                probe.validate(42, "delete", output.replace(old, new, 1))
+
     def test_no_picker_clipboard_desktop_or_foreign_window_action(self):
         for stage in ("change", "private", "delete"):
             code = probe.helper(stage)
