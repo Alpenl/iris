@@ -88,12 +88,19 @@ jobs:
                   decomp.openProgram(currentProgram);
                   File output = new File(getScriptArgs()[0]);
                   try (PrintWriter out = new PrintWriter(output, "UTF-8")) {
+                      // ELF shared objects are rebased by Ghidra (this binary is mapped at 0x100000).
+                      // The values below are ELF virtual addresses from readelf/nm, not absolute
+                      // Ghidra addresses. Add the image base or every lookup silently misses.
+                      out.println("IMAGE_BASE=" + currentProgram.getImageBase());
                       String[] addresses = {"0x762b4","0x76424","0x76438","0x76ce0","0x77118","0x77630","0x776b0","0x7774c","0x77838"};
                       for (String value : addresses) {
-                          Address address = toAddr(Long.decode(value));
+                          Address address = currentProgram.getImageBase().add(Long.decode(value));
                           Function function = getFunctionAt(address);
-                          if (function == null) function = createFunction(address, null);
-                          out.println("\n===== " + value + " " + (function == null ? "UNKNOWN" : function.getName()) + " =====");
+                          if (function == null) {
+                              disassemble(address);
+                              function = createFunction(address, null);
+                          }
+                          out.println("\n===== ELF " + value + " / Ghidra " + address + " " + (function == null ? "UNKNOWN" : function.getName()) + " =====");
                           if (function == null) continue;
                           DecompileResults result = decomp.decompileFunction(function, 120, monitor);
                           if (result.decompileCompleted() && result.getDecompiledFunction() != null) {
