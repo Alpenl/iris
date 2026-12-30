@@ -1,5 +1,5 @@
 //! Anonymous guest bootstrap and recommendation-feed request/page helpers.
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{collections::BTreeSet, time::{SystemTime, UNIX_EPOCH}};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -213,10 +213,18 @@ pub fn build_feed_page(
 ) -> (SourcePage, Vec<(String, FeedMedia)>) {
     let mut entries = Vec::new();
     let mut cached = Vec::new();
+    let mut seen_entry_ids = BTreeSet::new();
 
     for post in posts {
+        let post_text = crate::parser::sanitize_source_text(&post.text, 512, false);
+        let author = post.author.as_deref()
+            .map(|value| crate::parser::sanitize_source_text(value, 512, true))
+            .filter(|value| !value.is_empty());
         for (index, media) in post.media.iter().enumerate() {
             let entry_id = format!("feed:{}:{}:{}", post.id, media.id, index);
+            if !seen_entry_ids.insert(entry_id.clone()) {
+                continue;
+            }
             let kind = match media.kind {
                 MediaKind::Video => SourceEntryKind::Video,
                 MediaKind::Image => SourceEntryKind::Photo,
@@ -225,19 +233,20 @@ pub fn build_feed_page(
                 MediaKind::Video => "视频",
                 MediaKind::Image => "图片",
             };
-            let title = if post.text.is_empty() {
+            let title = if post_text.is_empty() {
                 format!("{label} · {}", post.id)
             } else if post.media.len() == 1 {
-                post.text.chars().take(120).collect()
+                crate::parser::sanitize_source_text(&post_text, 900, true)
             } else {
-                format!("{} · {label} {}", post.text.chars().take(80).collect::<String>(), index + 1)
+                let excerpt = crate::parser::sanitize_source_text(&post_text, 700, true);
+                format!("{} · {label} {}", excerpt, index + 1)
             };
             let referer = format!("https://h5.ippzone.com/pp/post/{}", post.id);
             let thumb_url = media.cover.as_deref().unwrap_or(&media.url);
             entries.push(SourceEntry {
                 playback_id: None,
                 details: Some(MediaDetails {
-                    creator: post.author.clone(),
+                    creator: author.clone(),
                     collection: None,
                     cover: None,
                     cover_revision: None,
@@ -249,7 +258,7 @@ pub fn build_feed_page(
                 size: None,
                 modified_secs: None,
                 duration: None,
-                subtitle: post.author.clone(),
+                subtitle: author.clone(),
                 variants: Vec::new(),
                 thumbnail: Some(RemoteResource {
                     url: thumb_url.to_owned(),
@@ -257,7 +266,7 @@ pub fn build_feed_page(
                     origin_grant: None,
                 }),
                 badge: Some(label.to_owned()),
-                description: (!post.text.is_empty()).then(|| post.text.clone()),
+                description: (!post_text.is_empty()).then(|| post_text.clone()),
                 watched_ratio: None,
                 actions: Vec::new(),
                 playable_folder: false,
@@ -269,8 +278,8 @@ pub fn build_feed_page(
                 url: media.url.clone(),
                 cover: media.cover.clone(),
                 title,
-                description: post.text.clone(),
-                author: post.author.clone(),
+                description: post_text.clone(),
+                author: author.clone(),
                 kind: media.kind,
                 referer,
             }));
@@ -412,6 +421,49 @@ mod tests {
         for cursor in ["", "up", "down:0", "down:abc", "down:-1"] {
             assert!(recommend_page_request(Some(cursor)).is_err(), "{cursor}");
         }
+    }
+
+
+    #[test]
+    fn feed_page_sanitizes_untrusted_text_and_bounds_descriptions() {
+        let long_text = format!("{}\\u{202e}\\u{0001}", "搞笑".repeat(400));
+        let post = ParsedPost {
+            id: "123".into(),
+            title: "标题".into(),
+            author: Some("作者\\u{202e}\\u{0001}".into()),
+            text: long_text,
+            media: vec![MediaItem {
+                kind: MediaKind::Video,
+                id: "9001".into(),
+                url: "https://video03.szsttkj.com/a.mp4".into(),
+                cover: None,
+            }],
+        };
+        let (page, cached) = build_feed_page(vec![post], "down:1".to_owned());
+        let entry = &page.entries[0];
+        assert!(entry.description.as_ref().unwrap().len() <= 512);
+        assert!(!entry.description.as_ref().unwrap().contains('\\u{202e}'));
+        assert_eq!(entry.subtitle.as_deref(), Some("作者"));
+        assert_eq!(entry.details.as_ref().unwrap().creator.as_deref(), Some("作者"));
+        assert!(!entry.name.contains('\\u{202e}'));
+        assert_eq!(cached[0].1.author.as_deref(), Some("作者"));
+    }
+
+    #[test]
+    fn duplicate_feed_entry_ids_are_removed_before_page_validation() {
+        let post = ParsedPost {
+            id: "123".into(),
+            title: "标题".into(),
+            author: None,
+            text: "内容".into(),
+            media: vec![
+                MediaItem { kind: MediaKind::Video, id: "9001".into(), url: "https://video03.szsttkj.com/a.mp4".into(), cover: None },
+                MediaItem { kind: MediaKind::Video, id: "9001".into(), url: "https://video03.szsttkj.com/a.mp4".into(), cover: None },
+            ],
+        };
+        let (page, cached) = build_feed_page(vec![post], "down:1".to_owned());
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(cached.len(), 1);
     }
 
     #[test]
