@@ -30,10 +30,13 @@ fn prepare<'p, const RECOVER_POSITION: bool>(
 ) -> (Settings, Option<Finish<'p>>) {
     let plugin_trust = iris_plugin_host::catalog::LocalTrust::default();
     // Restore persisted plugin revocations BEFORE any scan, approval or
-    // activation on this profile. Corrupt or unreadable revocation state
-    // seals `plugin_trust` fail-closed automatically.
-    if let Ok(root) = profile.root() {
-        let _ = plugin_trust.restore_from_profile_dir(&root.join("plugins"));
+    // activation on this profile. Corrupt or unreadable revocation state (or
+    // an invalid profile root) seals `plugin_trust` fail-closed automatically.
+    match profile.root() {
+        Ok(root) => {
+            let _ = plugin_trust.restore_from_profile_dir(&root.join("plugins"));
+        }
+        Err(_) => plugin_trust.mark_revocations_unavailable(),
     }
     let Some(config) = config else {
         return (

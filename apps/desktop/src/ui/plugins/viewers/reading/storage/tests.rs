@@ -389,7 +389,23 @@ fn viewer_swap_and_source_revision_surface_bilingual_mismatch_without_losing_boo
     // Original viewer's bookmark is completely untouched!
     assert!(read(&client, saved).mark.is_some());
 
-    // 4. Modifying the source file reports SourceRevised while preserving bookmark
+    // 4. Modifying the source file reports SourceRevised while preserving bookmark,
+    //    and auto_locate_page rejects a changed FileStamp even with identical object_id!
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    let (_, same_inode_new_stamp) = open_with_meta(&client, [1; 32], "page-1");
+    assert_eq!(
+        same_inode_new_stamp.revision.object_id(),
+        chapter_p2.revision.object_id()
+    );
+    assert_ne!(same_inode_new_stamp.revision, chapter_p2.revision);
+    assert_eq!(win_bookmark.auto_locate_page(&same_inode_new_stamp), None);
+    assert!(!win_bookmark.matches_file_and_viewer(profile, same_inode_new_stamp.revision, [1; 32]));
+
     fs::write(&path, format!("修订头\n{before}")).unwrap();
     let (slot_revised, _) = open_with_meta(&client, [1; 32], "page-2");
     let loaded_revised = read(&client, slot_revised);
@@ -400,5 +416,22 @@ fn viewer_swap_and_source_revision_surface_bilingual_mismatch_without_losing_boo
     );
     state.opened(Ok(loaded_revised), "page-2", a);
     assert!(state.status.unwrap().contains("原文件已修订"));
+
+    // 5. Forgetting in Viewer B never clears Viewer A's companion record;
+    //    forgetting in Viewer A clears FileRecord so Viewer B sees mismatch == None.
+    let (slot_v2_forget, _) = open_with_meta(&client, [2; 32], "page-1");
+    let _ = write(&client, slot_v2_forget, None).unwrap();
+    let (slot_v2_recheck, _) = open_with_meta(&client, [2; 32], "page-1");
+    assert_eq!(
+        read(&client, slot_v2_recheck).mismatch,
+        Some(StorageMismatch::ViewerChanged)
+    );
+
+    let cleared_v1 = write(&client, loaded_revised, None).unwrap();
+    assert!(cleared_v1.mark.is_none());
+    let (slot_v2_after_forget, _) = open_with_meta(&client, [2; 32], "page-1");
+    let loaded_v2_clean = read(&client, slot_v2_after_forget);
+    assert!(loaded_v2_clean.mark.is_none());
+    assert_eq!(loaded_v2_clean.mismatch, None);
     worker.shutdown().unwrap();
 }

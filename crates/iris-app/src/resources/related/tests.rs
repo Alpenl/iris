@@ -387,8 +387,36 @@ fn related_selection_approves_per_file_declines_unapproved_and_rejects_swapped_m
         Some(ReadError::Denied)
     );
 
-    // Swapping one approved member's content aborts the whole set.
+    // Swapping one approved member's content aborts the whole set:
+    // (a) post-selection swap detected by the host's FileStamp check callback
+    let green_stamp = FileStamp::read(&files.textures[1]).unwrap().unwrap();
     let swapped = RelatedSelection::approve(
+        grant(&model_src, &view),
+        vec![
+            RelatedMember {
+                expected_digest: red_hash.clone(),
+                handle: Some(grant(&red_src, &view)),
+            },
+            RelatedMember {
+                expected_digest: green_hash.clone(),
+                handle: Some(grant(&green_src, &view)),
+            },
+        ],
+        TOTAL,
+    )
+    .unwrap();
+    fs_util::atomic_write_private(&files.textures[1], BLUE).unwrap();
+    assert_eq!(
+        swapped.read_all(|| {
+            FileStamp::verify(&files.textures[1], Some(&green_stamp))
+                .map_err(|_| ReadError::Changed)
+        }),
+        Err(ReadError::Changed)
+    );
+
+    // (b) equal-length swap before selection rejected via SHA-256 verification
+    let reopened_green = selected(&files.textures[1]);
+    let swapped_reopened = RelatedSelection::approve(
         grant(&model_src, &view),
         vec![
             RelatedMember {
@@ -397,14 +425,16 @@ fn related_selection_approves_per_file_declines_unapproved_and_rejects_swapped_m
             },
             RelatedMember {
                 expected_digest: green_hash,
-                handle: Some(grant(&green_src, &view)),
+                handle: Some(grant(&reopened_green, &view)),
             },
         ],
         TOTAL,
     )
     .unwrap();
-    fs_util::atomic_write_private(&files.textures[1], BLUE).unwrap();
-    assert_eq!(swapped.read_all(|| Ok(())), Err(ReadError::Changed));
+    assert_eq!(
+        swapped_reopened.read_all(|| Ok(())),
+        Err(ReadError::Changed)
+    );
 }
 
 #[test]

@@ -195,15 +195,18 @@ impl Bookmark {
         revision: FileStamp,
         package: [u8; 32],
     ) -> bool {
-        self.owned(profile)
-            && self.chapter.revision.object_id() == revision.object_id()
-            && self.chapter.package == package
+        self.owned(profile) && self.chapter.revision == revision && self.chapter.package == package
     }
 
-    /// Return the stored page locator only when profile, file identity, and
-    /// viewer package all match and the bookmark sits on another page.
+    /// Return the stored page locator only when profile, exact file revision
+    /// stamp, and viewer package all match and the bookmark sits on another
+    /// page. Prevents leaking a saved locator after file modification or inode
+    /// recycling.
     pub(super) fn auto_locate_page(&self, current: &Chapter) -> Option<&str> {
-        (self.belongs_to(current) && self.chapter.locator != current.locator)
+        (self.owned(current.profile)
+            && self.chapter.revision == current.revision
+            && self.chapter.package == current.package
+            && self.chapter.locator != current.locator)
             .then_some(self.chapter.locator.as_str())
     }
 

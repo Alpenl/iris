@@ -253,6 +253,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if action == Action::Open
+            && self.profile.as_ref().is_none_or(|c| !c.persistent())
             && let Some(mark) = self.viewer_bookmark.as_ref()
             && let Some(picker) = &mut self.viewer_picker
             && picker.pending_locate.is_none()

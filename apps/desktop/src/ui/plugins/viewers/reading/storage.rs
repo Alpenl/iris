@@ -30,13 +30,16 @@ struct Record {
 
 /// Opaque companion record keyed by file identity (zero plaintext). Detects
 /// viewer swap/uninstall or source file revision change while keeping every
-/// saved `viewer-passage/v1/` bookmark intact.
+/// saved `viewer-passage/v1/` bookmark intact. Cleared atomically when the
+/// owning viewer's bookmark is explicitly forgotten.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileRecord {
     file: [u8; 32],
-    package: [u8; 32],
-    revision: [u8; 32],
+    #[serde(deserialize_with = "Option::deserialize")]
+    package: Option<[u8; 32]>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    revision: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,9 +156,12 @@ impl Slot {
                             return Err(DbError::Corrupt);
                         }
                         self.file_revision = Some(frow.revision);
-                        if self.mark.is_none() && meta.package != package {
+                        if self.mark.is_none() && meta.package.is_some_and(|p| p != package) {
                             self.mismatch = Some(StorageMismatch::ViewerChanged);
-                        } else if self.mark.is_some() && meta.revision != revision {
+                        } else if self.mark.is_some()
+                            && meta.package == Some(package)
+                            && meta.revision.is_some_and(|r| r != revision)
+                        {
                             self.mismatch = Some(StorageMismatch::SourceRevised);
                         }
                     }
@@ -174,23 +180,43 @@ impl Slot {
                 .map_err(|_| DbError::Limit)?;
                 let mut fkey_buf = None;
                 let mut fbytes_buf = None;
-                if mark.is_some()
-                    && let Some((file, package, revision)) = self.file_meta
-                {
+                if let Some((file, package, revision)) = self.file_meta {
                     let fkey = Self::file_key(&file);
-                    let expected_file = db.get(Collection::Progress, &fkey)?.map(|r| r.revision);
-                    self.file_revision = expected_file;
-                    let fbytes = bounded_json::encode(
-                        &FileRecord {
-                            file,
-                            package,
-                            revision,
-                        },
-                        LIMIT,
-                    )
-                    .map_err(|_| DbError::Limit)?;
-                    fkey_buf = Some(fkey);
-                    fbytes_buf = Some(fbytes);
+                    let existing = db.get(Collection::Progress, &fkey)?;
+                    if mark.is_some() {
+                        self.file_revision = existing.map(|r| r.revision);
+                        let fbytes = bounded_json::encode(
+                            &FileRecord {
+                                file,
+                                package: Some(package),
+                                revision: Some(revision),
+                            },
+                            LIMIT,
+                        )
+                        .map_err(|_| DbError::Limit)?;
+                        fkey_buf = Some(fkey);
+                        fbytes_buf = Some(fbytes);
+                    } else if let Some(frow) = existing {
+                        let meta: FileRecord = bounded_json::decode_exact(&frow.value, LIMIT)
+                            .map_err(|_| DbError::Corrupt)?;
+                        if meta.file != file {
+                            return Err(DbError::Corrupt);
+                        }
+                        if meta.package == Some(package) {
+                            self.file_revision = Some(frow.revision);
+                            let fbytes = bounded_json::encode(
+                                &FileRecord {
+                                    file,
+                                    package: None,
+                                    revision: None,
+                                },
+                                LIMIT,
+                            )
+                            .map_err(|_| DbError::Limit)?;
+                            fkey_buf = Some(fkey);
+                            fbytes_buf = Some(fbytes);
+                        }
+                    }
                 }
                 let mut changes = vec![Change {
                     collection: Collection::Progress,
