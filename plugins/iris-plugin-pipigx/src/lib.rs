@@ -602,7 +602,12 @@ impl Plugin {
                         }
                         Err(error) => {
                             host.close(stream_handle);
-                            Err(error)
+                            Ok(vec![source_error(
+                                pending.request_id,
+                                format!("启动皮皮搞笑响应读取失败：{error:?}"),
+                                SourceErrorKind::Network,
+                                None,
+                            )])
                         }
                     }
                 }
@@ -625,7 +630,20 @@ impl Plugin {
         } else {
             match completed::<ReadResult>(result) {
                 Ok(read) => {
-                    let chunk = host.take_blob(read.blob)?;
+                    let chunk = match host.take_blob(read.blob) {
+                        Ok(chunk) => chunk,
+                        Err(error) => {
+                            if let Some(stream) = pending.stream.take() {
+                                host.close(stream);
+                            }
+                            return Ok(vec![source_error(
+                                pending.request_id,
+                                format!("读取皮皮搞笑响应数据失败：{error:?}"),
+                                SourceErrorKind::Network,
+                                None,
+                            )]);
+                        }
+                    };
                     if pending.body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                         if let Some(stream) = pending.stream.take() {
                             host.close(stream);
@@ -652,7 +670,12 @@ impl Plugin {
                         }
                         Err(error) => {
                             host.close(stream);
-                            Err(error)
+                            Ok(vec![source_error(
+                                pending.request_id,
+                                format!("继续读取皮皮搞笑响应失败：{error:?}"),
+                                SourceErrorKind::Network,
+                                None,
+                            )])
                         }
                     }
                 }
