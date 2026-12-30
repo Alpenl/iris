@@ -173,6 +173,147 @@ jobs:
                   return result;
               }
 
+
+              private static String postJavaCrypto(
+                  VM vm, DvmClass crypto, String label, boolean prefixBeforePlain
+              ) throws Exception {
+                  String publicKeyPem =
+                      "-----BEGIN PUBLIC KEY-----\n"
+                    + "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAttNYYI22R9cqurWyWcJ6\n"
+                    + "h1R/fo/K17ekzuz5cHpR85qsMhVW7xIAcpuDzufTbE3/4cJO+r6XwZ8o3/e8mik2\n"
+                    + "PqUqG2GlpyHSfC1v1bcqvvjCKi5Gux5qvbPbP9kzSgOODh8Z+22Ai/NBTk8CWZIv\n"
+                    + "YWuFm0nHy5Hlhh3KzpWPKCWySsYpqXe0R2p0Q3ybFsl9EksZSnTzUcnjJXJe0PaQ\n"
+                    + "F1b77h8mzZKtRdW+U5h53Rfm7NwT07g3FFN6txuKeUE51TjhesQ9uA/wfXUJRY6s\n"
+                    + "c60XJZ/bGQMBpIv/qNydEpib7u5ONJ/UAlvTkuXaewSs1Pq9c/udWQzwdoff5D9X\n"
+                    + "eQIDAQAB\n"
+                    + "-----END PUBLIC KEY-----";
+                  byte[] publicDer = java.util.Base64.getDecoder().decode(
+                      publicKeyPem.replace("-----BEGIN PUBLIC KEY-----", "")
+                          .replace("-----END PUBLIC KEY-----", "").replaceAll("\\s", ""));
+                  java.security.PublicKey publicKey = java.security.KeyFactory.getInstance("RSA")
+                      .generatePublic(new java.security.spec.X509EncodedKeySpec(publicDer));
+                  java.security.SecureRandom random = new java.security.SecureRandom();
+
+                  byte[] aesKey = new byte[16];
+                  byte[] nativeIvRandom = new byte[15];
+                  random.nextBytes(aesKey);
+                  random.nextBytes(nativeIvRandom);
+                  String uuid = UUID.randomUUID().toString();
+                  byte[] didBytes = new byte[16];
+                  random.nextBytes(didBytes);
+                  String did = java.util.Base64.getEncoder().encodeToString(didBytes);
+                  String body = "{"
+                      + "\"uuid\":\"" + uuid + "\","
+                      + "\"h_av\":\"5.99.425\",\"h_pipi\":\"2.99.425\","
+                      + "\"h_dt\":0,\"h_os\":35,\"h_app\":\"zuiyou_lite\","
+                      + "\"h_model\":\"Pixel 6\",\"youth_mode\":0,"
+                      + "\"h_did\":\"" + did + "\",\"h_nt\":1,\"h_m\":0,"
+                      + "\"h_ch\":\"none\",\"h_ts\":" + System.currentTimeMillis() + ","
+                      + "\"token\":\"\",\"h_abi\":\"arm64\","
+                      + "\"android_id\":\"0123456789abcdef\"}";
+                  byte[] plain = body.getBytes(StandardCharsets.UTF_8);
+                  int prefixLen = 16 - (plain.length % 16);
+                  byte[] prefix = new byte[prefixLen];
+                  random.nextBytes(prefix);
+                  byte[] iv = new byte[16];
+                  iv[0] = nativeIvRandom[0];
+                  iv[1] = (byte) prefixLen;
+                  System.arraycopy(nativeIvRandom, 1, iv, 2, 14);
+                  byte[] framed = new byte[plain.length + prefixLen];
+                  if (prefixBeforePlain) {
+                      System.arraycopy(prefix, 0, framed, 0, prefixLen);
+                      System.arraycopy(plain, 0, framed, prefixLen, plain.length);
+                  } else {
+                      System.arraycopy(plain, 0, framed, 0, plain.length);
+                      System.arraycopy(prefix, 0, framed, plain.length, prefixLen);
+                  }
+                  javax.crypto.Cipher aes = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+                  aes.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                      new javax.crypto.spec.SecretKeySpec(aesKey, "AES"),
+                      new javax.crypto.spec.IvParameterSpec(iv));
+                  byte[] encryptedPayload = aes.doFinal(framed);
+                  byte[] encryptedBody = new byte[iv.length + encryptedPayload.length];
+                  System.arraycopy(iv, 0, encryptedBody, 0, iv.length);
+                  System.arraycopy(encryptedPayload, 0, encryptedBody, iv.length, encryptedPayload.length);
+
+                  javax.crypto.Cipher rsa = javax.crypto.Cipher.getInstance("RSA/ECB/OAEPPadding");
+                  rsa.init(javax.crypto.Cipher.ENCRYPT_MODE, publicKey,
+                      new javax.crypto.spec.OAEPParameterSpec("SHA-256", "MGF1",
+                          java.security.spec.MGF1ParameterSpec.SHA256,
+                          javax.crypto.spec.PSource.PSpecified.DEFAULT), random);
+                  String protocol = "cat-" + java.util.Base64.getEncoder().encodeToString(rsa.doFinal(aesKey));
+                  String url = "https://api.ippzone.com/account/register_guest";
+                  StringObject signature = crypto.callStaticJniMethodObject(
+                      emulatorRef, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
+                      new StringObject(vm, url), new ByteArray(vm, encryptedBody));
+                  if (signature == null) throw new IllegalStateException("native sign returned null for Java crypto");
+                  HttpURLConnection c = (HttpURLConnection) new URL(url + "?sign=" + signature.getValue()).openConnection();
+                  c.setRequestMethod("POST");
+                  c.setConnectTimeout(30000);
+                  c.setReadTimeout(30000);
+                  c.setDoOutput(true);
+                  c.setRequestProperty("Content-Type", "application/xcp");
+                  c.setRequestProperty("X-Xc-Proto-Req", protocol);
+                  c.setRequestProperty("Request-Type", "text/json");
+                  c.setRequestProperty("User-Agent", "okhttp/3.12.2 Zuiyou_lite/2.99.425 (Android/35)");
+                  c.setRequestProperty("X-Xc-Agent", "av=2.99.425,dt=0");
+                  c.setRequestProperty("ZYP", "mid=0");
+                  c.setRequestProperty("Accept", "application/json, text/plain, */*");
+                  c.setRequestProperty("Accept-Encoding", "identity");
+                  try (OutputStream output = c.getOutputStream()) {
+                      output.write(encryptedBody);
+                  }
+                  int status = c.getResponseCode();
+                  String contentType = c.getHeaderField("Content-Type");
+                  String responseProtocol = c.getHeaderField("X-Xc-Proto-Res");
+                  InputStream responseStream = status >= 400 ? c.getErrorStream() : c.getInputStream();
+                  byte[] response;
+                  try (ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                      if (responseStream != null) {
+                          byte[] chunk = new byte[8192];
+                          int count;
+                          while ((count = responseStream.read(chunk)) >= 0) buffer.write(chunk, 0, count);
+                      }
+                      response = buffer.toByteArray();
+                  }
+                  c.disconnect();
+
+                  boolean decryptOk = false;
+                  String clear = "";
+                  try {
+                      byte[] responseIv = java.util.Arrays.copyOfRange(response, 0, 16);
+                      int responsePrefix = responseIv[1] & 255;
+                      javax.crypto.Cipher responseAes = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+                      responseAes.init(javax.crypto.Cipher.DECRYPT_MODE,
+                          new javax.crypto.spec.SecretKeySpec(aesKey, "AES"),
+                          new javax.crypto.spec.IvParameterSpec(responseIv));
+                      byte[] decoded = responseAes.doFinal(response, 16, response.length - 16);
+                      if (responsePrefix > decoded.length) throw new IllegalArgumentException("bad response prefix");
+                      byte[] payload = java.util.Arrays.copyOfRange(decoded, responsePrefix, decoded.length);
+                      if (contentType != null && contentType.toLowerCase().contains("application/xcp")) {
+                          try (java.util.zip.GZIPInputStream gzip = new java.util.zip.GZIPInputStream(
+                              new java.io.ByteArrayInputStream(payload));
+                               ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                              byte[] chunk = new byte[8192]; int count;
+                              while ((count = gzip.read(chunk)) >= 0) buffer.write(chunk, 0, count);
+                              payload = buffer.toByteArray();
+                          }
+                      }
+                      clear = new String(payload, StandardCharsets.UTF_8);
+                      decryptOk = true;
+                  } catch (Exception ex) {
+                      System.out.println("JAVA_CRYPTO_" + label + "_DECRYPT_ERROR=" + ex.getClass().getSimpleName());
+                  }
+                  System.out.println("JAVA_CRYPTO_" + label
+                      + " HTTP_STATUS=" + status
+                      + " BODY_LEN=" + response.length
+                      + " RESPONSE_PROTO_LEN=" + (responseProtocol == null ? 0 : responseProtocol.length())
+                      + " REQ_BODY_LEN=" + encryptedBody.length
+                      + " DECRYPT_OK=" + decryptOk
+                      + " RET=" + numeric(clear, "ret"));
+                  return clear;
+              }
+
               private static void probeSign(VM vm, DvmClass crypto, String label, String url, byte[] payload) {
                   ByteArray input = new ByteArray(vm, payload);
                   StringObject signed = crypto.callStaticJniMethodObject(
@@ -250,6 +391,9 @@ jobs:
                       dm.callJNI_OnLoad(emulatorRef);
                       crypto.callStaticJniMethod(emulatorRef, "native_init()V");
                       System.out.println("NATIVE_INIT_OK");
+
+                      postJavaCrypto(vm, crypto, "PREFIX", true);
+                      postJavaCrypto(vm, crypto, "SUFFIX", false);
 
                       byte[] fixedPayload = "pipi-signature-vector-2026".getBytes(StandardCharsets.UTF_8);
                       probeSign(vm, crypto, "A", "https://api.ippzone.com/index/recommend", fixedPayload);
