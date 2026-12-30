@@ -122,6 +122,7 @@ fn summary(report: &backup::Report) -> String {
 /// must return an error here instead of falling through to the window.
 pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
     let parsed = command::parse(args)?;
+    crate::platform::console::attach_parent();
     Some(parsed.and_then(|request| {
         let operation = request.action;
         let explain = request.explain;

@@ -123,6 +123,7 @@ fn report(query: Query<'_>) -> Result<String> {
 
 pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
     let command = command::parse(args)?;
+    crate::platform::console::attach_parent();
     Some(command.and_then(|command| {
         if ["IRIS_SETTINGS", "IRIS_DATA_DIR"]
             .iter()

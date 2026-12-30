@@ -1,4 +1,6 @@
 //! Static, bilingual help. Never interpolate a folder, account or file name.
+use crate::platform::console::COMMAND;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Access {
     Standard,
@@ -169,6 +171,11 @@ impl Topic {
             ),
             _ => return None,
         };
+        let commands = commands
+            .iter()
+            .map(|operation| format!("{COMMAND} --profile-dir \"PARENT\" {operation}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let warning = if en {
             "Save or export unfinished work in every window before quitting both versions. Do not proceed while the profile is busy."
         } else {
@@ -183,17 +190,21 @@ impl Topic {
     }
 }
 
-const IMPORT: &str = "iris --profile-dir \"PARENT\" --import-preferences \"OLD\"\n\
-    iris --profile-dir \"PARENT\" --import-favorites \"OLD\"\n\
-    iris --profile-dir \"PARENT\" --import-queue \"OLD\"\n\
-    iris --profile-dir \"PARENT\" --import-annotations \"OLD\"\n\
-    iris --profile-dir \"PARENT\" --import-folder-skips \"OLD\"\n\
-    iris --profile-dir \"PARENT\" --import-note \"OLD\" notes";
-const RECOVERY: &str = "iris --profile-dir \"PARENT\" --backup-profile \"BACKUP\"\n\
-    iris --profile-dir \"PARENT\" --repair-profile \"BACKUP\"\n\
-    iris --profile-dir \"PARENT\" --restore-profile \"BACKUP\"\n\
-    iris --profile-dir \"PARENT\" --backup-preferences \"PREFS\"\n\
-    iris --profile-dir \"PARENT\" --restore-preferences \"PREFS\"";
+const IMPORT: &[&str] = &[
+    "--import-preferences \"OLD\"",
+    "--import-favorites \"OLD\"",
+    "--import-queue \"OLD\"",
+    "--import-annotations \"OLD\"",
+    "--import-folder-skips \"OLD\"",
+    "--import-note \"OLD\" notes",
+];
+const RECOVERY: &[&str] = &[
+    "--backup-profile \"BACKUP\"",
+    "--repair-profile \"BACKUP\"",
+    "--restore-profile \"BACKUP\"",
+    "--backup-preferences \"PREFS\"",
+    "--restore-preferences \"PREFS\"",
+];
 
 #[cfg(test)]
 mod tests {
@@ -270,6 +281,12 @@ mod tests {
                         topic == Topic::Recovery
                     );
                     assert_eq!(text.contains("--import-note"), topic == Topic::Import);
+                    let commands = text
+                        .lines()
+                        .filter(|line| line.contains("--profile-dir \"PARENT\" --"))
+                        .filter(|line| line.starts_with(COMMAND))
+                        .count();
+                    assert_eq!(commands, if topic == Topic::Import { 6 } else { 5 });
                 }
             }
         }

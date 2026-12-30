@@ -1,4 +1,9 @@
 //! Iris Next. Startup checks do not create a platform or media client.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod library;
 mod platform;
 #[cfg(feature = "devtools")]
@@ -30,6 +35,7 @@ fn run() -> Result<(), &'static str> {
     let scope = scope.select(selection, &paths)?;
     let batch = startup::Selection::Arguments(paths, literal).prepare();
     if check {
+        platform::console::attach_parent();
         let status = startup::check_inputs(&batch, mode);
         scope.finish()?;
         let status = status?;
@@ -60,6 +66,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
+            platform::console::attach_parent();
             eprintln!("iris-next-dev: {message}");
             ExitCode::FAILURE
         }

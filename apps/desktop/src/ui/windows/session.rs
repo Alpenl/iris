@@ -225,6 +225,7 @@ impl Session {
     pub(super) fn finish_maintenance(self) -> Result<(), &'static str> {
         let action = self.scope.persistent.as_ref().map(|p| p.action);
         self.finish()?;
+        crate::platform::console::attach_parent();
         match action {
             Some(ProfileAction::Initialize) => println!("iris-next: profile initialized"),
             Some(ProfileAction::Verify) => println!("iris-next: profile verified"),

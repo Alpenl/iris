@@ -6,6 +6,7 @@ pub(crate) mod macos_probe;
 #[cfg(all(feature = "devtools", target_os = "macos"))]
 pub(crate) mod macos_sample;
 
+pub(crate) mod console;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod credentials;
 #[cfg(target_os = "macos")]
