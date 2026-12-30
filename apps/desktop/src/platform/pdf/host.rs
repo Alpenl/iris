@@ -303,6 +303,7 @@ mod win_sandbox {
 
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
     const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+    const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
 
@@ -412,8 +413,20 @@ mod win_sandbox {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn win32_path(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{stripped}"))
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(stripped)
+        } else {
+            p.to_path_buf()
+        }
+    }
+
     fn wide_path(p: &Path) -> Vec<u16> {
-        p.as_os_str()
+        win32_path(p)
+            .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
@@ -503,8 +516,12 @@ mod win_sandbox {
         let _lib = LibGuard(module);
 
         // SAFETY: NUL-terminated ASCII symbol name on loaded system module.
-        let proc =
-            unsafe { GetProcAddress(module, b"NetworkIsolationGetAppContainerConfig\0".as_ptr()) };
+        let proc = unsafe {
+            GetProcAddress(
+                module,
+                c"NetworkIsolationGetAppContainerConfig".as_ptr().cast(),
+            )
+        };
         if proc.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -553,22 +570,23 @@ mod win_sandbox {
         }
         let token = OwnedHandle(token);
 
-        let mut buf = [0u8; 256];
+        let mut buf = [0usize; 32];
         let mut ret_len: u32 = 0;
-        // SAFETY: querying TokenAppContainerSid.
+        // SAFETY: querying TokenAppContainerSid into pointer-aligned buffer.
         if unsafe {
             GetTokenInformation(
                 token.raw(),
                 TokenAppContainerSid,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                std::mem::size_of_val(&buf) as u32,
                 &mut ret_len,
             )
         } == 0
+            || (ret_len as usize) < std::mem::size_of::<*mut c_void>()
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let actual_sid = unsafe { *(buf.as_ptr().cast::<*mut c_void>()) };
+        let actual_sid = buf[0] as *mut c_void;
         if actual_sid.is_null() || unsafe { EqualSid(actual_sid, sid) } == 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -576,13 +594,13 @@ mod win_sandbox {
         // Verify zero AppContainer capabilities.
         buf.fill(0);
         ret_len = 0;
-        // SAFETY: querying TokenCapabilities.
+        // SAFETY: querying TokenCapabilities into pointer-aligned buffer.
         if unsafe {
             GetTokenInformation(
                 token.raw(),
                 TokenCapabilities,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                std::mem::size_of_val(&buf) as u32,
                 &mut ret_len,
             )
         } == 0
@@ -590,29 +608,29 @@ mod win_sandbox {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let cap_count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let cap_count = buf[0] as u32;
         if cap_count != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         verify_no_loopback_exemption(sid)
     }
 
-    /// Grant READ+EXECUTE on ONLY the single worker executable file (never its
-    /// parent directory or siblings) for this disposable AppContainer SID when
-    /// running from a developer/temp tree lacking ALL APPLICATION PACKAGES RX.
-    fn grant_worker_rx_only(worker: &Path, sid: *mut c_void) -> io::Result<()> {
+    fn grant_non_inheritable_ace(
+        path: &Path,
+        sid: *mut c_void,
+        permissions: u32,
+    ) -> io::Result<()> {
         const SE_FILE_OBJECT: u32 = 1;
         const DACL_SECURITY_INFORMATION: u32 = 4;
-        const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00A9;
         const GRANT_ACCESS: u32 = 1;
         const NO_INHERITANCE: u32 = 0;
         const TRUSTEE_IS_SID: u32 = 0;
         const TRUSTEE_IS_UNKNOWN: u32 = 0;
 
-        let mut path_w = wide_path(worker);
+        let mut path_w = wide_path(path);
         let mut old_dacl: *mut ACL = null_mut();
         let mut sd: *mut c_void = null_mut();
-        // SAFETY: reads DACL of the verified regular worker executable.
+        // SAFETY: reads DACL of the target object.
         let rc = unsafe {
             GetNamedSecurityInfoW(
                 path_w.as_ptr(),
@@ -629,7 +647,7 @@ mod win_sandbox {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
         let ea = ExplicitAccessW {
-            permissions: FILE_GENERIC_READ_EXECUTE,
+            permissions,
             mode: GRANT_ACCESS,
             inheritance: NO_INHERITANCE,
             trustee: TrusteeW {
@@ -641,7 +659,7 @@ mod win_sandbox {
             },
         };
         let mut new_dacl: *mut ACL = null_mut();
-        // SAFETY: merges one non-inheritable RX ACE for the disposable SID.
+        // SAFETY: merges one non-inheritable ACE for the disposable SID.
         let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
         if !sd.is_null() {
             unsafe {
@@ -651,7 +669,7 @@ mod win_sandbox {
         if rc2 != 0 || new_dacl.is_null() {
             return Err(io::Error::from_raw_os_error(rc2 as i32));
         }
-        // SAFETY: applies updated DACL to ONLY the single worker executable.
+        // SAFETY: applies updated DACL to ONLY the single target object.
         let rc3 = unsafe {
             SetNamedSecurityInfoW(
                 path_w.as_mut_ptr(),
@@ -670,6 +688,23 @@ mod win_sandbox {
             return Err(io::Error::from_raw_os_error(rc3 as i32));
         }
         Ok(())
+    }
+
+    /// Grant non-inheritable READ+EXECUTE on ONLY the single worker executable
+    /// (plus non-inheritable traverse-only `FILE_TRAVERSE | FILE_READ_ATTRIBUTES`
+    /// on its immediate parent directory — never `FILE_LIST_DIRECTORY` or
+    /// sibling read) when running from a developer/temp tree lacking
+    /// ALL APPLICATION PACKAGES access.
+    fn grant_worker_rx_only(worker: &Path, sid: *mut c_void) -> io::Result<()> {
+        // SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_TRAVERSE (no listing/data).
+        const DIR_TRAVERSE_ONLY: u32 = 0x0012_00A0;
+        const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00A9;
+
+        let clean = win32_path(worker);
+        if let Some(parent) = clean.parent() {
+            let _ = grant_non_inheritable_ace(parent, sid, DIR_TRAVERSE_ONLY);
+        }
+        grant_non_inheritable_ace(&clean, sid, FILE_GENERIC_READ_EXECUTE)
     }
 
     fn spawn_once(
@@ -744,10 +779,12 @@ mod win_sandbox {
         startup.StartupInfo.hStdError = handles[2];
         startup.lpAttributeList = attr_list;
 
-        let app = wide_path(worker);
-        let mut cmdline = wide(&format!("\"{}\"", worker.display()));
+        let clean = win32_path(worker);
+        let app = wide_path(&clean);
+        let mut cmdline = wide(&format!("\"{}\"", clean.display()));
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let env_block = wide(&format!("SystemRoot={sysroot}\0"));
+        let cwd = wide(&format!(r"{sysroot}\System32"));
+        let env_block = wide(&format!("SystemRoot={sysroot}\0WINDIR={sysroot}\0"));
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_SUSPENDED
             | CREATE_UNICODE_ENVIRONMENT
@@ -763,7 +800,7 @@ mod win_sandbox {
                 1,
                 flags,
                 env_block.as_ptr().cast(),
-                null(),
+                cwd.as_ptr(),
                 &startup.StartupInfo,
                 &mut info,
             )
@@ -786,11 +823,13 @@ mod win_sandbox {
             basic: JobObjectBasicLimitInfo {
                 limit_flags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS
                     | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                    | JOB_OBJECT_LIMIT_JOB_MEMORY
                     | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 active_process_limit: 1,
                 ..Default::default()
             },
             process_memory_limit: MEMORY as usize,
+            job_memory_limit: MEMORY as usize,
             ..Default::default()
         };
         // SAFETY: struct matches JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
@@ -962,5 +1001,125 @@ mod tests {
         // Matching digest inside Contents/Resources/ is verified.
         fs::write(resources.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
         assert!(verify_sibling(&exe).is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_appcontainer_worker_handshake_and_render_smoke() {
+        use crate::platform::pdf::{channel::WorkerChannel, fixture, record};
+        use std::time::{Duration, Instant};
+
+        let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let mut cur = exe.parent()?;
+                for _ in 0..5 {
+                    let candidate = cur.join(WORKER_NAME);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                    cur = cur.parent()?;
+                }
+                None
+            });
+        let Some(worker_bin) = worker_bin.filter(|p| p.is_file()) else {
+            assert!(
+                std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
+                "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker.exe missing"
+            );
+            return;
+        };
+
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path().canonicalize().unwrap();
+        let fake_exe = root.join("iris.exe");
+        let staged = root.join(WORKER_NAME);
+        fs::write(&fake_exe, b"host").unwrap();
+        fs::copy(&worker_bin, &staged).unwrap();
+        let digest = hex_encode(&content_sha256(&fs::read(&staged).unwrap()));
+        fs::write(root.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
+        let host = verify_sibling(&fake_exe).expect("verify_sibling failed");
+
+        let (mut chan, endpoint) =
+            WorkerChannel::pair(Duration::from_millis(15)).expect("WorkerChannel::pair failed");
+        let deadline = Deadline::after(Duration::from_secs(12));
+        let mut child = host
+            .launch(endpoint, deadline)
+            .expect("host.launch (AppContainer) failed");
+
+        let mut ready = [0u8; 8];
+        let mut got = 0;
+        let start = Instant::now();
+        while got < ready.len() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out waiting for READY (got={got}, exit={:?})",
+                child.try_wait()
+            );
+            match chan.read(&mut ready[got..]) {
+                Ok(0) => panic!(
+                    "worker closed stdout before READY (got={got}, exit={:?})",
+                    child.try_wait()
+                ),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read READY failed: {e:?} (exit={:?})", child.try_wait()),
+            }
+        }
+        assert_eq!(ready, record::READY);
+
+        let pdf = fixture::sample(2);
+        let mut req = Vec::with_capacity(8 + pdf.len());
+        req.extend_from_slice(&(pdf.len() as u32).to_le_bytes());
+        req.extend_from_slice(&1u32.to_le_bytes());
+        req.extend_from_slice(&pdf);
+        let mut sent = 0;
+        while sent < req.len() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out writing PDF request"
+            );
+            match chan.write(&req[sent..]) {
+                Ok(0) => panic!("write returned 0 (exit={:?})", child.try_wait()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("write request failed: {e:?} (exit={:?})", child.try_wait()),
+            }
+        }
+        chan.shutdown_write().expect("shutdown_write failed");
+
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "timed out reading reply (bytes={}, exit={:?})",
+                reply.len(),
+                child.try_wait()
+            );
+            match chan.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => reply.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read reply failed: {e:?} (exit={:?})", child.try_wait()),
+            }
+        }
+        let code = loop {
+            if let Some(code) = child.try_wait().expect("try_wait failed") {
+                break code;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "worker did not exit after EOF"
+            );
+        };
+        assert_eq!(
+            code,
+            0,
+            "worker exited with code {code} (reply_len={})",
+            reply.len()
+        );
+        assert!(reply.len() >= 20, "short reply: {}", reply.len());
     }
 }

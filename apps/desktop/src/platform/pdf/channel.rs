@@ -67,7 +67,8 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
-            GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_PIPE_CONNECTED, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::SECURITY_ATTRIBUTES,
         Storage::FileSystem::{
@@ -77,8 +78,8 @@ mod imp {
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             Pipes::{
-                CreateNamedPipeW, CreatePipe, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-                PeekNamedPipe,
+                ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PeekNamedPipe,
             },
             Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
         },
@@ -140,6 +141,13 @@ mod imp {
                 bInheritHandle: 0,
             };
 
+            // SAFETY: creates an unnamed manual-reset event for overlapped pipe ops.
+            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let write_event = OwnedHandle(event);
+
             // 1) Overlapped single-instance pipe for parent -> child stdin.
             let name = pipe_name_wide();
             // SAFETY: valid NUL-terminated pipe name and security attributes.
@@ -160,6 +168,25 @@ mod imp {
             }
             let stdin_write = OwnedHandle(stdin_server);
 
+            // Put the overlapped server pipe into listening state BEFORE connecting
+            // the client end so subsequent WriteFile calls never hit ERROR_PIPE_LISTENING.
+            let mut connect_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            connect_ov.hEvent = write_event.raw();
+            // SAFETY: valid overlapped named pipe server handle and pinned OVERLAPPED.
+            let pending_connect =
+                if unsafe { ConnectNamedPipe(stdin_write.raw(), &mut connect_ov) } == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_IO_PENDING {
+                        true
+                    } else if err == ERROR_PIPE_CONNECTED {
+                        false
+                    } else {
+                        return Err(io::Error::from_raw_os_error(err as i32));
+                    }
+                } else {
+                    false
+                };
+
             // Connect the single client end immediately inside the host process;
             // the AppContainer child receives only the pre-connected handle.
             // SAFETY: valid pipe name; connects synchronously to the single instance above.
@@ -175,9 +202,31 @@ mod imp {
                 )
             };
             if stdin_client == INVALID_HANDLE_VALUE || stdin_client.is_null() {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if pending_connect {
+                    // SAFETY: cancel pending ConnectNamedPipe before `connect_ov` drops.
+                    unsafe {
+                        CancelIoEx(stdin_write.raw(), &connect_ov);
+                        let mut dummy: u32 = 0;
+                        let _ = GetOverlappedResult(stdin_write.raw(), &connect_ov, &mut dummy, 1);
+                    }
+                }
+                return Err(err);
             }
             let stdin_read = OwnedHandle(stdin_client);
+            if pending_connect {
+                let mut dummy: u32 = 0;
+                // SAFETY: client connected above, so ConnectNamedPipe completes immediately.
+                if unsafe { GetOverlappedResult(stdin_write.raw(), &connect_ov, &mut dummy, 1) }
+                    == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            // SAFETY: leave write_event unsignaled before first read/write.
+            unsafe {
+                ResetEvent(write_event.raw());
+            }
 
             // 2) Anonymous pipe for child -> parent stdout, polled via PeekNamedPipe.
             let mut out_read: HANDLE = null_mut();
@@ -188,13 +237,6 @@ mod imp {
             }
             let stdout_read = OwnedHandle(out_read);
             let stdout_write = OwnedHandle(out_write);
-
-            // SAFETY: creates an unnamed manual-reset event for overlapped WriteFile.
-            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-            if event.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let write_event = OwnedHandle(event);
 
             let poll_ms = u32::try_from(poll.as_millis()).unwrap_or(15).max(1);
             Ok((

@@ -76,7 +76,7 @@ fn verify_appcontainer_token() -> Result<(), u8> {
     }
 
     // Ensure zero capabilities are granted to this AppContainer.
-    let mut caps = [0u8; 256];
+    let mut caps = [0usize; 32];
     let mut caps_len: u32 = 0;
     // SAFETY: TokenCapabilities writes a TOKEN_GROUPS header whose first DWORD is GroupCount.
     let ok_caps = unsafe {
@@ -84,14 +84,14 @@ fn verify_appcontainer_token() -> Result<(), u8> {
             guard.0,
             TOKEN_CAPABILITIES,
             caps.as_mut_ptr().cast(),
-            caps.len() as u32,
+            std::mem::size_of_val(&caps) as u32,
             &mut caps_len,
         )
     };
     if ok_caps == 0 || caps_len < 4 {
         return Err(12);
     }
-    let group_count = u32::from_ne_bytes([caps[0], caps[1], caps[2], caps[3]]);
+    let group_count = caps[0] as u32;
     if group_count != 0 {
         return Err(13);
     }
@@ -117,25 +117,25 @@ impl Backend {
 }
 
 fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
-    let input_stream = InMemoryRandomAccessStream::new().map_err(|_| FAILED)?;
-    let out_handle = input_stream.GetOutputStreamAt(0).map_err(|_| FAILED)?;
-    let writer = DataWriter::CreateDataWriter(&out_handle).map_err(|_| FAILED)?;
-    writer.WriteBytes(pdf).map_err(|_| FAILED)?;
+    let input_stream = InMemoryRandomAccessStream::new().map_err(|_| 20)?;
+    let out_handle = input_stream.GetOutputStreamAt(0).map_err(|_| 20)?;
+    let writer = DataWriter::CreateDataWriter(&out_handle).map_err(|_| 20)?;
+    writer.WriteBytes(pdf).map_err(|_| 20)?;
     writer
         .StoreAsync()
-        .map_err(|_| FAILED)?
+        .map_err(|_| 20)?
         .join()
-        .map_err(|_| FAILED)?;
+        .map_err(|_| 20)?;
     writer
         .FlushAsync()
-        .map_err(|_| FAILED)?
+        .map_err(|_| 20)?
         .join()
-        .map_err(|_| FAILED)?;
+        .map_err(|_| 20)?;
     let _ = writer.DetachStream();
-    input_stream.Seek(0).map_err(|_| FAILED)?;
+    input_stream.Seek(0).map_err(|_| 20)?;
 
     let doc = match PdfDocument::LoadFromStreamAsync(&input_stream)
-        .map_err(|_| FAILED)?
+        .map_err(|_| 21)?
         .join()
     {
         Ok(doc) => doc,
@@ -145,27 +145,27 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
             if matches!(code, 0x8007_052B | 0x8007_0056 | 0x8007_0005) {
                 return Err(PASSWORD);
             }
-            return Err(FAILED);
+            return Err(21);
         }
     };
     if doc.IsPasswordProtected().unwrap_or(false) {
         return Err(PASSWORD);
     }
-    let count = doc.PageCount().map_err(|_| FAILED)?;
+    let count = doc.PageCount().map_err(|_| 21)?;
     if !(1..=MAX_PAGES).contains(&count) {
         return Err(SIZE);
     }
     if number > count {
         return Err(PAGE_NUMBER);
     }
-    let page = doc.GetPage(number - 1).map_err(|_| FAILED)?;
-    let size = page.Size().map_err(|_| FAILED)?;
+    let page = doc.GetPage(number - 1).map_err(|_| 22)?;
+    let size = page.Size().map_err(|_| 22)?;
     let (width, height) =
-        scaled_dimensions(f64::from(size.Width), f64::from(size.Height)).ok_or(FAILED)?;
+        scaled_dimensions(f64::from(size.Width), f64::from(size.Height)).ok_or(22)?;
 
-    let options = PdfPageRenderOptions::new().map_err(|_| FAILED)?;
-    options.SetDestinationWidth(width).map_err(|_| FAILED)?;
-    options.SetDestinationHeight(height).map_err(|_| FAILED)?;
+    let options = PdfPageRenderOptions::new().map_err(|_| 23)?;
+    options.SetDestinationWidth(width).map_err(|_| 23)?;
+    options.SetDestinationHeight(height).map_err(|_| 23)?;
     options
         .SetBackgroundColor(Color {
             A: 255,
@@ -173,27 +173,27 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
             G: 255,
             B: 255,
         })
-        .map_err(|_| FAILED)?;
-    let png_id = BitmapEncoder::PngEncoderId().map_err(|_| FAILED)?;
-    options.SetBitmapEncoderId(png_id).map_err(|_| FAILED)?;
+        .map_err(|_| 23)?;
+    let png_id = BitmapEncoder::PngEncoderId().map_err(|_| 23)?;
+    options.SetBitmapEncoderId(png_id).map_err(|_| 23)?;
 
-    let rendered_stream = InMemoryRandomAccessStream::new().map_err(|_| FAILED)?;
+    let rendered_stream = InMemoryRandomAccessStream::new().map_err(|_| 23)?;
     page.RenderWithOptionsToStreamAsync(&rendered_stream, &options)
-        .map_err(|_| FAILED)?
+        .map_err(|_| 23)?
         .join()
-        .map_err(|_| FAILED)?;
-    rendered_stream.Seek(0).map_err(|_| FAILED)?;
+        .map_err(|_| 23)?;
+    rendered_stream.Seek(0).map_err(|_| 23)?;
 
     let decoder = BitmapDecoder::CreateAsync(&rendered_stream)
-        .map_err(|_| FAILED)?
+        .map_err(|_| 24)?
         .join()
-        .map_err(|_| FAILED)?;
-    let pixel_w = decoder.PixelWidth().map_err(|_| FAILED)?;
-    let pixel_h = decoder.PixelHeight().map_err(|_| FAILED)?;
+        .map_err(|_| 24)?;
+    let pixel_w = decoder.PixelWidth().map_err(|_| 24)?;
+    let pixel_h = decoder.PixelHeight().map_err(|_| 24)?;
     if !(1..=MAX_EDGE).contains(&pixel_w) || !(1..=MAX_EDGE).contains(&pixel_h) {
         return Err(FAILED);
     }
-    let transform = BitmapTransform::new().map_err(|_| FAILED)?;
+    let transform = BitmapTransform::new().map_err(|_| 24)?;
     let provider = decoder
         .GetPixelDataTransformedAsync(
             BitmapPixelFormat::Bgra8,
@@ -202,10 +202,10 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
             ExifOrientationMode::IgnoreExifOrientation,
             ColorManagementMode::DoNotColorManage,
         )
-        .map_err(|_| FAILED)?
+        .map_err(|_| 24)?
         .join()
-        .map_err(|_| FAILED)?;
-    let raw = provider.DetachPixelData().map_err(|_| FAILED)?;
+        .map_err(|_| 24)?;
+    let raw = provider.DetachPixelData().map_err(|_| 24)?;
     let bgra = raw.as_slice().to_vec();
     let expected = (pixel_w as usize)
         .checked_mul(pixel_h as usize)
