@@ -108,6 +108,12 @@ jobs:
                   byte[] enc = encrypted.getValue();
                   StringObject protocol = crypto.callStaticJniMethodObject(
                       emulatorRef, "getProtocolKey()Ljava/lang/String;");
+                  String nativeProtocolValue = protocol == null ? "" : protocol.getValue();
+                  System.out.println("NATIVE_PROTO_REQ_LEN=" + nativeProtocolValue.length()
+                      + " PREFIX=" + (nativeProtocolValue.length() >= 4 ? nativeProtocolValue.substring(0, 4) : "short")
+                      + " B64_LEN=" + (nativeProtocolValue.startsWith("cat-") ? nativeProtocolValue.substring(4).length() : -1));
+                  System.out.println("NATIVE_ENC_BODY_LEN=" + enc.length
+                      + " IV1=" + (enc.length > 1 ? (enc[1] & 255) : -1));
                   StringObject signature = crypto.callStaticJniMethodObject(
                       emulatorRef, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
                       new StringObject(vm, url), encrypted);
@@ -242,6 +248,11 @@ jobs:
                           java.security.spec.MGF1ParameterSpec.SHA256,
                           javax.crypto.spec.PSource.PSpecified.DEFAULT), random);
                   String protocol = "cat-" + java.util.Base64.getEncoder().encodeToString(rsa.doFinal(aesKey));
+                  System.out.println("JAVA_PROTO_REQ_LEN=" + protocol.length()
+                      + " PREFIX=" + protocol.substring(0, Math.min(4, protocol.length()))
+                      + " B64_LEN=" + (protocol.length() - 4));
+                  System.out.println("JAVA_ENC_BODY_LEN=" + encryptedBody.length
+                      + " IV1=" + (encryptedBody.length > 1 ? (encryptedBody[1] & 255) : -1));
                   String url = "https://api.ippzone.com/account/register_guest";
                   StringObject signature = crypto.callStaticJniMethodObject(
                       emulatorRef, "sign(Ljava/lang/String;[B)Ljava/lang/String;",
