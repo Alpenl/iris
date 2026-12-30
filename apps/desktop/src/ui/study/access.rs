@@ -108,6 +108,7 @@ impl Contribution {
                     Cap::ReadState,
                     Cap::ReadSubtitleCue,
                     Cap::InsertVideoFrame,
+                    Cap::TranscribeAudio,
                 ],
             )
         } else if sender && command.is_empty() {

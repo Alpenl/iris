@@ -162,8 +162,22 @@ impl Picker {
         center: Entity<PluginCenter>,
         cx: &mut Context<Desktop>,
     ) -> Result<Pending> {
-        let locator = action.locator(self.active.as_ref().and_then(|a| a.page.as_ref()))?;
-        if (action == Action::Open) != self.active.is_none() {
+        let locator = match action {
+            Action::LocatePage => Some(self.pending_locate.take().ok_or(CHANGED)?),
+            Action::Open => {
+                if self.active.is_some() {
+                    return Err(CHANGED);
+                }
+                self.pending_locate.take()
+            }
+            _ => {
+                if self.active.is_none() {
+                    return Err(CHANGED);
+                }
+                action.locator(self.active.as_ref().and_then(|a| a.page.as_ref()))?
+            }
+        };
+        if action == Action::LocatePage && self.active.is_none() {
             return Err(CHANGED);
         }
         self.release_activation(cx);
@@ -238,6 +252,23 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action == Action::Open
+            && let Some(mark) = self.viewer_bookmark.as_ref()
+            && let Some(picker) = &mut self.viewer_picker
+            && picker.pending_locate.is_none()
+            && let Some(list) = picker.candidates.as_ref()
+            && let Some(local) = list.selection.local()
+            && let Some((_, selected, _)) =
+                list.current(self.plugin_center.read(cx), picker.target.profile)
+            && mark.matches_file_and_viewer(
+                picker.target.profile,
+                local.revision(),
+                selected.sha256(),
+            )
+        {
+            picker.pending_locate = Some(mark.locator().to_owned());
+            picker.auto_restore_bookmark = true;
+        }
         let Some(picker) = &mut self.viewer_picker else {
             return;
         };
@@ -266,8 +297,15 @@ impl Desktop {
                     .candidates
                     .as_ref()
                     .and_then(|list| list.current(self.plugin_center.read(cx), profile))
-                    .and_then(|(_, selected, _)| local.reading_id(profile.0, &selected.sha256()))
-                    .map(|id| Slot::new(profile, id));
+                    .and_then(|(_, selected, _)| {
+                        let pkg = selected.sha256();
+                        let id = local.reading_id(profile.0, &pkg)?;
+                        let mut slot = Slot::new(profile, id);
+                        if let Some(file_id) = local.file_id(profile.0) {
+                            slot = slot.with_file_meta(file_id, pkg, local.revision_digest());
+                        }
+                        Some(slot)
+                    });
                 (client.clone(), slot, picker.cancel.clone())
             });
         picker.mount(Action::Back, window, cx);
@@ -300,6 +338,27 @@ impl Desktop {
                 };
                 match result {
                     Ok(()) => {
+                        if picker.auto_restore_bookmark {
+                            picker.auto_restore_bookmark = false;
+                            if let Some(mark) = host.viewer_bookmark.as_ref()
+                                && let Some(list) = picker.candidates.as_ref()
+                                && let Some(local) = list.selection.local()
+                                && let Some((_, selected, _)) =
+                                    list.current(host.plugin_center.read(cx), picker.target.profile)
+                                && let Some(ViewerResult::Display { text, locator, .. }) =
+                                    picker.active.as_ref().and_then(|a| a.page.as_ref())
+                            {
+                                let chapter = super::reading::Chapter {
+                                    profile: picker.target.profile,
+                                    revision: local.revision(),
+                                    package: selected.sha256(),
+                                    locator: locator.clone(),
+                                };
+                                picker
+                                    .reading
+                                    .restore(host.appearance, mark, &chapter, text);
+                            }
+                        }
                         if lookup.is_some() {
                             picker.reading.checking(host.appearance);
                         }

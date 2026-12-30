@@ -294,3 +294,111 @@ fn same_file_stamp_does_not_authorize_an_old_ordinal_after_the_page_changed() {
         Err(Mismatch::Ambiguous)
     );
 }
+
+#[test]
+fn viewer_swap_and_source_revision_surface_bilingual_mismatch_without_losing_bookmarks() {
+    use crate::ui::plugins::viewers::reading::Bookmark;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let path = root.join("private-book.txt");
+    let before = "第一章\n关键段落\n结尾";
+    fs::write(&path, before).unwrap();
+    let worker = writer(&root, None);
+    let client = worker.client();
+    let profile = (client.profile_id(), client.session_id());
+
+    let open_with_meta = |client: &ProfileClient, pkg: [u8; 32], loc: &str| {
+        let profile = (client.profile_id(), client.session_id());
+        let file = Origin::Local(path.clone())
+            .prepare(profile.0, 1)
+            .unwrap()
+            .bind(
+                Scope::normal(profile.0, 1, 1, 0),
+                Instant::now() + Duration::from_secs(30),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let local = file.local().unwrap();
+        local.verify().unwrap();
+        let slot = Slot::new(profile, local.reading_id(profile.0, &pkg).unwrap()).with_file_meta(
+            local.file_id(profile.0).unwrap(),
+            pkg,
+            local.revision_digest(),
+        );
+        let chapter = Chapter {
+            profile,
+            revision: local.revision(),
+            package: pkg,
+            locator: loc.into(),
+        };
+        (slot, chapter)
+    };
+
+    // 1. Auto-locate page triggers ONLY on matching file & viewer when on another page
+    let (slot_v1, chapter_p2) = open_with_meta(&client, [1; 32], "page-2");
+    let mut sections = Sections::default();
+    sections.reset(before);
+    sections.select(Some(1));
+    let mark = Passage::capture(chapter_p2.revision, &sections, before).unwrap();
+    let win_bookmark = Bookmark::new(
+        Chapter {
+            profile,
+            revision: chapter_p2.revision,
+            package: [1; 32],
+            locator: "page-2".into(),
+        },
+        &sections,
+        before,
+    )
+    .unwrap();
+    let (_, chapter_p1) = open_with_meta(&client, [1; 32], "page-1");
+    assert_eq!(win_bookmark.auto_locate_page(&chapter_p1), Some("page-2"));
+    assert_eq!(win_bookmark.auto_locate_page(&chapter_p2), None);
+    let (_, swapped_chapter) = open_with_meta(&client, [2; 32], "page-1");
+    assert_eq!(win_bookmark.auto_locate_page(&swapped_chapter), None);
+
+    // 2. Persist bookmark with companion file metadata (still zero plaintext in DB!)
+    let saved = write(&client, slot_v1, Some(slot_v1.place("page-2", mark))).unwrap();
+    let fkey = Slot::file_key(&slot_v1.file_meta.unwrap().0);
+    let frow = block_on(
+        client
+            .submit(move |db| db.get(Collection::Progress, &fkey))
+            .unwrap()
+            .recv(),
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let fencoded = std::str::from_utf8(&frow.value).unwrap();
+    for secret in ["private-book.txt", "page-2", "关键段落"] {
+        assert!(!fencoded.contains(secret));
+    }
+
+    // 3. Opening same file with swapped viewer [2; 32] reports ViewerChanged
+    //    while keeping the original [1; 32] bookmark 100% intact!
+    let (slot_v2, _) = open_with_meta(&client, [2; 32], "page-1");
+    let loaded_v2 = read(&client, slot_v2);
+    assert!(loaded_v2.mark.is_none());
+    assert_eq!(loaded_v2.mismatch, Some(StorageMismatch::ViewerChanged));
+    let mut state = State::default();
+    state.load(before);
+    let a = Appearance::default();
+    state.opened(Ok(loaded_v2), "page-1", a);
+    assert!(state.status.unwrap().contains("查看器已更换"));
+    // Original viewer's bookmark is completely untouched!
+    assert!(read(&client, saved).mark.is_some());
+
+    // 4. Modifying the source file reports SourceRevised while preserving bookmark
+    fs::write(&path, format!("修订头\n{before}")).unwrap();
+    let (slot_revised, _) = open_with_meta(&client, [1; 32], "page-2");
+    let loaded_revised = read(&client, slot_revised);
+    assert!(loaded_revised.mark.is_some());
+    assert_eq!(
+        loaded_revised.mismatch,
+        Some(StorageMismatch::SourceRevised)
+    );
+    state.opened(Ok(loaded_revised), "page-2", a);
+    assert!(state.status.unwrap().contains("原文件已修订"));
+    worker.shutdown().unwrap();
+}

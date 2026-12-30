@@ -10,7 +10,6 @@ mod playback;
 #[cfg(test)]
 mod tests;
 mod transcript;
-#[cfg(test)]
 mod transcription;
 pub(super) use transcript::Link as TranscriptLink;
 mod work;
@@ -86,6 +85,7 @@ struct Panel {
     key: Option<Review<Registration>>,
     discard: bool,
     transcript: Option<transcript::Document>,
+    transcription: transcription::Controller,
 }
 
 struct Approval {
@@ -192,6 +192,7 @@ impl Desktop {
             Capability::ReadMediaAudio,
             Capability::ReadSubtitleCue,
             Capability::InsertVideoFrame,
+            Capability::TranscribeAudio,
         ] {
             if cap == entry.primary || !entry.auth.contains(cap) {
                 continue;
@@ -251,6 +252,7 @@ impl Desktop {
             key: None,
             discard: false,
             transcript: None,
+            transcription: transcription::Controller::new(self.player.state().audio),
         });
         if matches!(
             entry.mode,

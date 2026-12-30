@@ -1,6 +1,5 @@
 //! Reopen the same explicitly created, isolated profile. No grant, plugin
 //! center, model selection, queue or work item survives between sessions.
-use super::super::Approval as PackageApproval;
 use super::{
     APPROVAL_LIMIT, Bytes, Control, Counts, Error, Filters, Host, Instant, Jobs, LICENSE, Lease,
     LocalTrust, MODEL, PAIR, Persistence, PluginCenter, Pressure, Priority, ProfileClient,
@@ -12,6 +11,7 @@ use crate::profile::{
     Location, SubmitError,
     journal::{Domain, SqliteJournal},
 };
+use crate::ui::plugins::offline::installation::Approval as PackageApproval;
 use futures::executor::block_on;
 use iris_plugin_host::{
     install::{InstallError, ReleaseVerifier, SelectedRelease},

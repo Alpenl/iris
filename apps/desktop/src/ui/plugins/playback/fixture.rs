@@ -1,9 +1,11 @@
 //! Only the devtools test target accepts this one fixture. The ordinary
 //! installation and the interactive devtools paths both reject it.
-use super::super::{
-    APPROVAL_LIMIT, ReviewKind, SUMS_LIMIT, Source, checked_directory, read, supported,
+use crate::ui::plugins::{
+    Filters, Grant, PluginCenter, Status,
+    offline::installation::{
+        APPROVAL_LIMIT, ReviewKind, SUMS_LIMIT, Source, checked_directory, read, supported,
+    },
 };
-use crate::ui::plugins::{Filters, Grant, PluginCenter, Status};
 use iris_base::rt::CancelToken;
 use iris_data::Profile;
 use iris_plugin_host::{
@@ -27,7 +29,7 @@ fn declaration() -> Manifest {
     parse_manifest(value.to_string().as_bytes()).unwrap()
 }
 
-pub(in super::super) fn eligible(approval: &LocalApproval, manifest: &Manifest) -> bool {
+pub(in crate::ui::plugins) fn eligible(approval: &LocalApproval, manifest: &Manifest) -> bool {
     approval.plugin_id == ID
         && approval.version == "0.0.1"
         && approval.repository == "offline/playback-fixture"

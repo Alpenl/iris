@@ -153,9 +153,9 @@ impl Executor {
             subscription,
             binding,
             &active.worker,
-            |lease, event| {
+            |lease, generation, event| {
                 attempted = true;
-                let input = playback_window(current, event)?;
+                let input = playback_window(current, generation, event)?;
                 package.verify(trust).map_err(|_| ErrorCode::Denied)?;
                 guest.rearm(Gate::new(lease, &self.timer))?;
                 let bytes = guest.invoke(&input)?;
@@ -336,13 +336,18 @@ fn request(
     window(job.scope(), event)
 }
 
-fn playback_window(scope: Scope, event: HostEvent<()>) -> Result<Vec<u8>, ErrorCode> {
+fn playback_window(
+    scope: Scope,
+    feed_generation: Generation,
+    event: HostEvent<()>,
+) -> Result<Vec<u8>, ErrorCode> {
     let generation = match &event {
         HostEvent::StateChanged { generation, .. }
         | HostEvent::Tick { generation, .. }
         | HostEvent::Seeked { generation, .. }
         | HostEvent::MediaEnded { generation }
         | HostEvent::MediaClosed { generation } => *generation,
+        HostEvent::QueueChanged { .. } => feed_generation,
         _ => return Err(ErrorCode::Denied),
     };
     let Scope::Normal {

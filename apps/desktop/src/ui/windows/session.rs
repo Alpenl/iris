@@ -19,6 +19,7 @@ struct Settings {
     layout: Option<LayoutState>,
     preferences: Option<Preferences>,
     base: Option<iris_data::config::Revision>,
+    plugin_trust: iris_plugin_host::catalog::LocalTrust,
 }
 
 /// Both original file revisions stay on the profile writer until shutdown.
@@ -27,12 +28,26 @@ fn prepare<'p, const RECOVER_POSITION: bool>(
     profile: &'p Profile,
     config: Option<&Config<'p>>,
 ) -> (Settings, Option<Finish<'p>>) {
+    let plugin_trust = iris_plugin_host::catalog::LocalTrust::default();
+    // Restore persisted plugin revocations BEFORE any scan, approval or
+    // activation on this profile. Corrupt or unreadable revocation state
+    // seals `plugin_trust` fail-closed automatically.
+    if let Ok(root) = profile.root() {
+        let _ = plugin_trust.restore_from_profile_dir(&root.join("plugins"));
+    }
     let Some(config) = config else {
-        return (Settings::default(), None);
+        return (
+            Settings {
+                plugin_trust,
+                ..Settings::default()
+            },
+            None,
+        );
     };
     let mut state = Settings {
         preferences: Some(config.preferences().clone()),
         base: Some(config.revision()),
+        plugin_trust,
         ..Settings::default()
     };
     let Ok(layout) = Layout::open(Mode::Normal, profile, config, RECOVER_POSITION) else {
@@ -244,6 +259,10 @@ impl Session {
 
     pub(super) fn take_layout(&mut self) -> Option<LayoutState> {
         self.settings.layout.take()
+    }
+
+    pub(super) fn take_plugin_trust(&mut self) -> iris_plugin_host::catalog::LocalTrust {
+        std::mem::take(&mut self.settings.plugin_trust)
     }
 
     /// Synchronous cleanup is only called off the active UI loop.

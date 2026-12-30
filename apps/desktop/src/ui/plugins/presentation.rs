@@ -384,6 +384,43 @@ fn run_review(
     if !offer.command.is_empty() {
         effects.push(format!("声明标识 · {}", offer.command));
     }
+    if let Some(item) = page.snapshot.current()
+        && let Some(first_cap) = offer.required.first().copied()
+    {
+        let (target_zh, target_en) = match offer.purpose {
+            Purpose::Notifications => (
+                "当前窗口单次通知预览",
+                "Single notification preview in this window",
+            ),
+            Purpose::Compare => ("当前已选本地照片目录", "Selected local photo folder"),
+            Purpose::Highlights => (
+                "当前资料库影音的高能片段",
+                "Highlights for current library media",
+            ),
+            Purpose::Study => (
+                "当前资料库影音的学习笔记",
+                "Study notes for current library media",
+            ),
+            Purpose::Minutes => (
+                "当前资料库影音的选定通用笔记",
+                "Selected general note for current media",
+            ),
+        };
+        let req = super::consent::ConsentRequest::local_user(
+            item.owner.id(),
+            iris_plugin_host::grants::Access::local(
+                first_cap,
+                iris_plugin_host::grants::Requester::User,
+                1,
+                1,
+            ),
+            target_zh,
+            target_en,
+        );
+        if let Ok(dialog) = super::consent::ConsentDialog::present(&req) {
+            effects.extend(dialog.lines().iter().cloned());
+        }
+    }
     if let Some(reason) = review.blocked {
         effects.push(reason.to_owned());
     } else {

@@ -260,6 +260,23 @@ impl Runtime {
                     generation: *generation,
                 },
             ),
+            HostEvent::QueueChanged {
+                len,
+                current_index,
+                order,
+            } if opted_in("queue_changed") => {
+                if current_index.is_some_and(|index| index >= *len) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                (
+                    feed.generation,
+                    HostEvent::QueueChanged {
+                        len: *len,
+                        current_index: *current_index,
+                        order: *order,
+                    },
+                )
+            }
             HostEvent::MediaClosed { generation } => (
                 *generation,
                 HostEvent::MediaClosed {
@@ -326,7 +343,7 @@ impl Runtime {
         subscription: &Subscription,
         binding: &Binding,
         worker: &CancelToken,
-        send: impl FnOnce(&Call, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
+        send: impl FnOnce(&Call, Generation, HostEvent<()>) -> Result<Vec<u8>, ErrorCode>,
     ) -> Result<bool, ErrorCode> {
         let feed = self.consumer(index, current, subscription)?;
         if !feed.binding.same_grant(binding) || !feed.lease.worker().same_token(worker) {
@@ -339,8 +356,9 @@ impl Runtime {
             }
             return Ok(false);
         };
+        let generation = feed.generation;
         let close = matches!(event, HostEvent::MediaClosed { .. });
-        let response = send(&feed.lease, event);
+        let response = send(&feed.lease, generation, event);
         let fault = matches!(
             response,
             Err(ErrorCode::Timeout

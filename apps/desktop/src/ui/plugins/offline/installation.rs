@@ -22,11 +22,7 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "../jobs.rs"]
-mod jobs;
-#[cfg(test)]
-#[path = "../playback.rs"]
-mod playback;
+use super::super::{jobs, playback};
 #[cfg(test)]
 mod tests;
 
@@ -51,14 +47,14 @@ pub(super) fn problem(error: InstallError) -> &'static str {
     }
 }
 
-const APPROVAL_LIMIT: usize = 4096;
-const SUMS_LIMIT: usize = 64 * 1024;
+pub(in crate::ui::plugins) const APPROVAL_LIMIT: usize = 4096;
+pub(in crate::ui::plugins) const SUMS_LIMIT: usize = 64 * 1024;
 
 /// Private input to the devtools fixture only. The signed document remains
 /// the author's unmodified SHA256SUMS, verified by the regular host.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Approval {
+pub(in crate::ui::plugins) struct Approval {
     public_key: [u8; 32],
     repository: String,
     plugin_id: String,
@@ -70,7 +66,7 @@ struct Approval {
 }
 
 impl Approval {
-    fn decode(bytes: &[u8]) -> Result<LocalApproval> {
+    pub(in crate::ui::plugins) fn decode(bytes: &[u8]) -> Result<LocalApproval> {
         let a: Self = bounded_json::decode_exact(bytes, APPROVAL_LIMIT)
             .map_err(|_| InstallError::Untrusted)?;
         if a.host_version != env!("CARGO_PKG_VERSION")
@@ -98,7 +94,7 @@ impl Approval {
     }
 }
 
-fn checked_directory(path: &Path) -> Result<()> {
+pub(in crate::ui::plugins) fn checked_directory(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) || path.canonicalize()? != path {
         return Err(InstallError::UnsafePath);
@@ -106,11 +102,11 @@ fn checked_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, limit: usize) -> Result<(Vec<u8>, FileStamp)> {
+pub(in crate::ui::plugins) fn read(path: &Path, limit: usize) -> Result<(Vec<u8>, FileStamp)> {
     fs_util::read_stamped_file_bounded(path, limit)?.ok_or(InstallError::Untrusted)
 }
 
-pub(super) struct Source {
+pub(in crate::ui::plugins) struct Source {
     fixture: PathBuf,
     scope: Scope,
     store: InstallStore,
@@ -119,7 +115,7 @@ pub(super) struct Source {
 
 /// Applied only after verifying the detached approval and the exact archive.
 /// Viewer grants cannot be combined with a command or another capability.
-fn supported(manifest: &Manifest) -> bool {
+pub(in crate::ui::plugins) fn supported(manifest: &Manifest) -> bool {
     if manifest.entry.is_none() || !manifest.dependencies.is_empty() {
         return false;
     }
@@ -207,7 +203,7 @@ fn desktop_supported(approval: &LocalApproval, manifest: &Manifest) -> bool {
         (Ok(actual), Ok(expected)) if actual == expected)
 }
 
-enum ReviewKind {
+pub(in crate::ui::plugins) enum ReviewKind {
     Desktop,
     #[cfg(test)]
     ModelExercise,
@@ -217,7 +213,7 @@ enum ReviewKind {
 
 impl Source {
     /// Run on the profile writer. A normal scan never creates this directory.
-    pub(super) fn open(
+    pub(in crate::ui::plugins) fn open(
         profile: &Profile,
         scope: Scope,
         existing: Option<InstallStore>,
@@ -239,11 +235,15 @@ impl Source {
 
     /// Signature and ZIP inspection run away from both GPUI and the writer.
     /// Cancelling a review must never populate a shared approval.
-    pub(super) fn review(self, cancel: &CancelToken) -> Result<Review> {
+    pub(in crate::ui::plugins) fn review(self, cancel: &CancelToken) -> Result<Review> {
         self.review_for(cancel, ReviewKind::Desktop)
     }
 
-    fn review_for(self, cancel: &CancelToken, kind: ReviewKind) -> Result<Review> {
+    pub(in crate::ui::plugins) fn review_for(
+        self,
+        cancel: &CancelToken,
+        kind: ReviewKind,
+    ) -> Result<Review> {
         if cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
@@ -292,9 +292,9 @@ impl Source {
     }
 }
 
-struct Proof {
+pub(in crate::ui::plugins) struct Proof {
     source: Source,
-    approval: LocalApproval,
+    pub(in crate::ui::plugins) approval: LocalApproval,
     sums: Vec<u8>,
     signature: Vec<u8>,
     stamps: [FileStamp; 4],
@@ -358,9 +358,9 @@ impl ReleaseVerifier for Guard<'_> {
     }
 }
 
-pub(super) struct Review {
-    package: InstallReview,
-    proof: Proof,
+pub(in crate::ui::plugins) struct Review {
+    pub(in crate::ui::plugins) package: InstallReview,
+    pub(in crate::ui::plugins) proof: Proof,
 }
 
 impl Review {
@@ -420,7 +420,11 @@ impl Review {
     }
 
     /// Called once on the profile writer, only after explicit confirmation.
-    pub(super) fn install(self, profile: &Profile, cancel: &CancelToken) -> Result<()> {
+    pub(in crate::ui::plugins) fn install(
+        self,
+        profile: &Profile,
+        cancel: &CancelToken,
+    ) -> Result<()> {
         let Self { package, proof } = self;
         let guard = Guard {
             profile,

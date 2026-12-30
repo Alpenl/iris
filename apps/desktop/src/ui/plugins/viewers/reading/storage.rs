@@ -28,12 +28,32 @@ struct Record {
     mark: Option<Place>,
 }
 
+/// Opaque companion record keyed by file identity (zero plaintext). Detects
+/// viewer swap/uninstall or source file revision change while keeping every
+/// saved `viewer-passage/v1/` bookmark intact.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRecord {
+    file: [u8; 32],
+    package: [u8; 32],
+    revision: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui::plugins::viewers) enum StorageMismatch {
+    ViewerChanged,
+    SourceRevised,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::ui::plugins::viewers) struct Slot {
     profile: Profile,
     original: [u8; 32],
+    file_meta: Option<([u8; 32], [u8; 32], [u8; 32])>,
     revision: Option<u64>,
+    file_revision: Option<u64>,
     pub(super) mark: Option<Place>,
+    pub(super) mismatch: Option<StorageMismatch>,
 }
 
 pub(super) enum Operation {
@@ -48,13 +68,30 @@ impl Slot {
         Self {
             profile,
             original,
+            file_meta: None,
             revision: None,
+            file_revision: None,
             mark: None,
+            mismatch: None,
         }
+    }
+
+    pub(in crate::ui::plugins::viewers) fn with_file_meta(
+        mut self,
+        file: [u8; 32],
+        package: [u8; 32],
+        revision: [u8; 32],
+    ) -> Self {
+        self.file_meta = Some((file, package, revision));
+        self
     }
 
     fn key(&self) -> String {
         format!("viewer-passage/v1/{}", hex_encode(&self.original))
+    }
+
+    fn file_key(file: &[u8; 32]) -> String {
+        format!("viewer-file/v1/{}", hex_encode(file))
     }
 
     pub(super) fn owns(&self, profile: Profile, original: Option<[u8; 32]>) -> bool {
@@ -105,6 +142,24 @@ impl Slot {
                     self.revision = None;
                     self.mark = None;
                 }
+                self.mismatch = None;
+                self.file_revision = None;
+                if let Some((file, package, revision)) = self.file_meta {
+                    let fkey = Self::file_key(&file);
+                    if let Some(frow) = db.get(Collection::Progress, &fkey)? {
+                        let meta: FileRecord = bounded_json::decode_exact(&frow.value, LIMIT)
+                            .map_err(|_| DbError::Corrupt)?;
+                        if meta.file != file {
+                            return Err(DbError::Corrupt);
+                        }
+                        self.file_revision = Some(frow.revision);
+                        if self.mark.is_none() && meta.package != package {
+                            self.mismatch = Some(StorageMismatch::ViewerChanged);
+                        } else if self.mark.is_some() && meta.revision != revision {
+                            self.mismatch = Some(StorageMismatch::SourceRevised);
+                        }
+                    }
+                }
             }
             Operation::Replace(mark) => {
                 // Clearing retains a revision so an older window observing
@@ -117,17 +172,47 @@ impl Slot {
                     LIMIT,
                 )
                 .map_err(|_| DbError::Limit)?;
-                self.revision = Some(db.commit_checked(
-                    self.profile.1,
-                    &[Change {
+                let mut fkey_buf = None;
+                let mut fbytes_buf = None;
+                if mark.is_some()
+                    && let Some((file, package, revision)) = self.file_meta
+                {
+                    let fkey = Self::file_key(&file);
+                    let expected_file = db.get(Collection::Progress, &fkey)?.map(|r| r.revision);
+                    self.file_revision = expected_file;
+                    let fbytes = bounded_json::encode(
+                        &FileRecord {
+                            file,
+                            package,
+                            revision,
+                        },
+                        LIMIT,
+                    )
+                    .map_err(|_| DbError::Limit)?;
+                    fkey_buf = Some(fkey);
+                    fbytes_buf = Some(fbytes);
+                }
+                let mut changes = vec![Change {
+                    collection: Collection::Progress,
+                    key: &key,
+                    expected: self.revision,
+                    value: &bytes,
+                }];
+                if let (Some(fkey), Some(fbytes)) = (fkey_buf.as_deref(), fbytes_buf.as_deref()) {
+                    changes.push(Change {
                         collection: Collection::Progress,
-                        key: &key,
-                        expected: self.revision,
-                        value: &bytes,
-                    }],
-                    live,
-                )?);
+                        key: fkey,
+                        expected: self.file_revision,
+                        value: fbytes,
+                    });
+                }
+                let rev = db.commit_checked(self.profile.1, &changes, live)?;
+                self.revision = Some(rev);
+                if fkey_buf.is_some() {
+                    self.file_revision = Some(rev);
+                }
                 self.mark = mark;
+                self.mismatch = None;
             }
         }
         Ok(self)

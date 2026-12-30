@@ -3,9 +3,12 @@
 //! the host's worker and can return only validated notifications.
 mod activation;
 mod catalog;
+pub(super) mod consent;
+pub(super) mod jobs;
 mod learning;
 mod loading;
 mod offline;
+pub(super) mod playback;
 mod presentation;
 pub(super) mod viewers;
 
@@ -305,6 +308,39 @@ impl Page {
 }
 
 impl Desktop {
+    pub(super) fn observe_plugin_playback(
+        &mut self,
+        load: iris_app::LoadId,
+        receipts: &[iris_app::Receipt],
+        cx: &mut Context<Self>,
+    ) {
+        if profile(self.mode) != ProfileMode::Normal {
+            return;
+        }
+        let active = {
+            let center = self.plugin_center.read(cx);
+            center.has_active_playback() || center.has_active_models()
+        };
+        if !active {
+            return;
+        }
+        let seeked = receipts.iter().any(|receipt| {
+            matches!(
+                receipt,
+                iris_app::Receipt::Applied(cmd)
+                    if matches!(
+                        cmd.action(),
+                        iris_app::Action::Seek(_) | iris_app::Action::SeekBy(_)
+                    )
+            )
+        });
+        let interacting = self.modal_open() || self.choosing;
+        let player = &self.player;
+        self.plugin_center.update(cx, |center, _| {
+            center.observe_playback(player, load, seeked, interacting);
+        });
+    }
+
     pub(super) fn begin_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;

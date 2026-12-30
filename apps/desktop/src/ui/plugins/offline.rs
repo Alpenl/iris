@@ -1,8 +1,10 @@
 //! Native package review and removal. Only an explicitly isolated dev profile
 //! can enter the fixture branch. Neither file picker imports a trust root.
 pub(super) mod bundled;
-#[cfg(feature = "devtools")]
+#[cfg(all(feature = "devtools", not(test)))]
 mod installation;
+#[cfg(all(feature = "devtools", test))]
+pub(in crate::ui::plugins) mod installation;
 mod package;
 mod store;
 

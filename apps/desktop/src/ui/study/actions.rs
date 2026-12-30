@@ -138,6 +138,18 @@ impl Desktop {
                 self.transcript_action(entry, action, window, cx);
                 return;
             }
+            Transcribe(action) => {
+                if !entry.auth.contains(Capability::TranscribeAudio) {
+                    self.study_done("未授权本地转写，未启动任务。", window, cx);
+                    return;
+                }
+                let current_track = self.player.state().audio;
+                let status = self.study.panel.as_mut().map_or("当前面板已关闭。", |p| {
+                    p.transcription.apply(action, current_track)
+                });
+                self.study_done(status, window, cx);
+                return;
+            }
             Subtitle | Frame => {
                 self.capture_study(entry, action, window, cx);
                 return;

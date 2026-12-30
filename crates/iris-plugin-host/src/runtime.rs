@@ -5,15 +5,15 @@ mod chunks;
 mod events;
 pub use chunks::{ChunkMode, Chunks};
 pub use events::Subscription;
+pub use iris_api::QueueOrder;
+pub use iris_api::v2::{MESSAGE_LIMIT, source::PlaybackSnapshot};
 
 use crate::{
     grants::{Access, Binding, Requester, Scope},
     manifest::{Manifest, ManifestIndex, Registration},
     session::{Call, Session},
 };
-use iris_api::v2::{
-    COMMAND_LIMIT, Capability, ErrorCode, HostCommand, HostEvent, MESSAGE_LIMIT, Reply,
-};
+use iris_api::v2::{COMMAND_LIMIT, Capability, ErrorCode, HostCommand, HostEvent, Reply};
 use iris_base::{bounded_json, rt::CancelToken, text::has_control_or_bidi};
 use std::{collections::BTreeSet, time::Instant};
 

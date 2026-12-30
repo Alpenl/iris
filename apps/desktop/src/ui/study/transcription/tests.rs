@@ -506,3 +506,193 @@ fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_ti
     .join()
     .unwrap();
 }
+
+#[test]
+fn ordinary_controller_gates_on_explicit_local_provider_survives_seek_and_cancels_on_track_switch()
+{
+    let track_a = Some(iris_app::AudioTrack {
+        ordinal: 1,
+        count: 2,
+        revision: 1,
+    });
+    let track_b = Some(iris_app::AudioTrack {
+        ordinal: 2,
+        count: 2,
+        revision: 1,
+    });
+    let mut ctl = Controller::new(track_a);
+
+    // Without capability grant: zero transcription controls or status shown
+    assert!(ctl.controls(false).is_empty());
+    assert!(ctl.status_line(false).is_none());
+
+    // With capability grant, default provider is None -> Start is refused (no auto-run / no cloud)
+    assert_eq!(ctl.controls(true), vec![Control::Start]);
+    assert!(ctl.apply(Control::Start, track_a).contains("本地转写模型"));
+    assert_eq!(ctl.phase(), Phase::Idle);
+
+    // Invalid provider names (blank / BiDi / control) are rejected
+    assert_eq!(
+        LocalProvider::validated(" \t ", "0.0.1", [1; 32], "MIT"),
+        Err(ErrorCode::InvalidArgument)
+    );
+    assert_eq!(
+        LocalProvider::validated("local.asr\u{202E}", "0.0.1", [1; 32], "MIT"),
+        Err(ErrorCode::InvalidArgument)
+    );
+
+    // Explicitly selecting a verified local provider enables Start -> Pause -> Resume -> Complete
+    let provider = LocalProvider::validated("local.whisper-tiny", "0.0.1", [9; 32], "MIT").unwrap();
+    ctl.select_provider(provider);
+    ctl.apply(Control::Start, track_a);
+    assert_eq!(ctl.phase(), Phase::Running);
+    assert_eq!(ctl.controls(true), vec![Control::Pause, Control::Cancel]);
+
+    // Seek and speed changes on the same audio track keep transcription running
+    assert!(ctl.observe_playback_seek_or_speed(track_a));
+    ctl.record_progress(1500, 1, false);
+    ctl.apply(Control::Pause, track_a);
+    assert_eq!(ctl.phase(), Phase::Paused);
+    assert_eq!(
+        ctl.controls(true),
+        vec![Control::Resume, Control::Cancel, Control::ExportSrt]
+    );
+    ctl.apply(Control::Resume, track_a);
+    assert_eq!(ctl.phase(), Phase::Running);
+
+    // Switching audio tracks cancels active transcription cleanly
+    assert!(!ctl.observe_playback_seek_or_speed(track_b));
+    assert_eq!(ctl.phase(), Phase::Cancelled);
+
+    // Restarting on track_b and completing exposes ExportSrt
+    ctl.apply(Control::Start, track_b);
+    ctl.record_progress(2000, 2, true);
+    assert_eq!(ctl.phase(), Phase::Completed);
+    assert_eq!(ctl.controls(true), vec![Control::ExportSrt, Control::Start]);
+}
+
+#[test]
+fn unapproved_cloud_translation_is_refused_with_zero_egress_and_unknown_note_append_dedups() {
+    use iris_plugin_host::highlights::{AppendTarget, DeliveryOutcome, delivery::Deliveries};
+
+    // 1. Unapproved cloud translation sends ZERO outbound bytes
+    let subtitle = b"1\n00:00:00,250 --> 00:00:00,300\nhello\n\n";
+    let mut egress_bytes = 0_u64;
+    assert_eq!(
+        request_cloud_translation(
+            None,
+            "https://api.example.invalid/translate",
+            subtitle,
+            &mut egress_bytes
+        ),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(egress_bytes, 0);
+
+    // Partial capability or unacknowledged paid-service cost also sends ZERO bytes
+    let incomplete = CloudTranslationApproval {
+        recipient: "https://api.example.invalid/translate".into(),
+        bytes: subtitle.len(),
+        paid_service_acknowledged: false,
+        capabilities: vec![Capability::SubtitleTranslate, Capability::NetHttp],
+    };
+    assert_eq!(
+        request_cloud_translation(
+            Some(&incomplete),
+            "https://api.example.invalid/translate",
+            subtitle,
+            &mut egress_bytes
+        ),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(egress_bytes, 0);
+
+    // 2. Unknown note-append delivery outcome prevents duplicate retry via Deliveries
+    let fixture = Fixture::new();
+    let mut manifest: serde_json::Value = serde_json::from_slice(STUDY).unwrap();
+    manifest["id"] = "example.minutes".into();
+    manifest["dependencies"] = serde_json::json!([{
+        "id": "iris.notes",
+        "min_version": "0.1.8",
+        "feature": "Save minutes",
+        "contract": { "id": "notes.append", "version": 1 }
+    }]);
+    let mut index = ManifestIndex::default();
+    let registration = index
+        .register(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    let generation = fixture.plan.track.scene.generation;
+    let scope = Scope::normal(
+        fixture.target.media.profile.0,
+        11,
+        generation.context.0,
+        generation.media.0,
+    );
+    let access = Access::local(
+        Capability::UiDockPanel,
+        Requester::User,
+        generation.media.0,
+        1,
+    );
+    let mut session = Session::enabled(registration.clone(), scope);
+    let expires = Instant::now() + Duration::from_secs(60);
+    session
+        .grant(&index, Requester::User, access, expires)
+        .unwrap();
+    let binding = session.bind(&index, access).unwrap();
+    let mut host = Host {
+        index: &index,
+        registration: &registration,
+        instance: 1,
+        session: &mut session,
+        scope,
+        access,
+        source: None,
+    };
+    let target = AppendTarget {
+        profile: fixture.target.media.profile,
+        session: fixture.target.session,
+        note: [7; 16],
+        draft: None,
+        caret: None,
+        revision: 1,
+        media: None,
+    };
+    let mut deliveries = Deliveries::default();
+    let event = Invocation::begin(&mut host, &binding, expires).unwrap();
+    let review = deliveries
+        .review_minutes(&host, event, target, "转写纪要 1".into())
+        .unwrap();
+    let mut writes = 0_usize;
+    let receipt = deliveries
+        .confirm_note(
+            review.id,
+            &mut host,
+            Some(target),
+            Some(fixture.plan.track.scene),
+            |_, _| {
+                writes += 1;
+                DeliveryOutcome::Unknown
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt.outcome, DeliveryOutcome::Unknown);
+    assert_eq!(writes, 1);
+    // Re-confirming the exact same review ID after Unknown outcome is refused (0 duplicate writes!)
+    assert!(
+        deliveries
+            .confirm_note(
+                review.id,
+                &mut host,
+                Some(target),
+                Some(fixture.plan.track.scene),
+                |_, _| {
+                    writes += 1;
+                    DeliveryOutcome::Completed
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(writes, 1);
+    fixture.worker.shutdown().unwrap();
+}

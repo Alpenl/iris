@@ -161,3 +161,122 @@ impl Desktop {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::semantic_control::{
+        ControlError, ControlSource, SemanticControlDescriptor, SemanticControlSet,
+        validate_semantic_control,
+    };
+    use gpui::Role;
+    use iris_plugin_host::Capability;
+
+    #[test]
+    fn m0_6a_declarative_and_scripted_controls_share_validation_aria_permission_and_staleness_rules()
+     {
+        // Both declarative and scripted controls reject blank, control-char, BiDi, and oversized labels
+        for source in [ControlSource::Declarative, ControlSource::Scripted] {
+            assert_eq!(
+                validate_semantic_control(&SemanticControlDescriptor::new(
+                    "", "Play", source, None
+                )),
+                Err(ControlError::MissingId)
+            );
+            assert_eq!(
+                validate_semantic_control(&SemanticControlDescriptor::new(
+                    "play", "   ", source, None
+                )),
+                Err(ControlError::MissingLabel)
+            );
+            assert_eq!(
+                validate_semantic_control(&SemanticControlDescriptor::new(
+                    "play",
+                    "Play\u{202E}Spoof",
+                    source,
+                    None
+                )),
+                Err(ControlError::InvalidLabel)
+            );
+            assert_eq!(
+                validate_semantic_control(&SemanticControlDescriptor::new(
+                    "play",
+                    "Play\x07Bell",
+                    source,
+                    None
+                )),
+                Err(ControlError::InvalidLabel)
+            );
+            assert_eq!(
+                validate_semantic_control(&SemanticControlDescriptor::new(
+                    "play",
+                    "x".repeat(121),
+                    source,
+                    None
+                )),
+                Err(ControlError::LabelTooLong)
+            );
+        }
+
+        // Identical ARIA role, permission refusal, and window-close stale callback invalidation
+        let declarative = SemanticControlDescriptor::new(
+            "toggle_pause",
+            "Toggle playback",
+            ControlSource::Declarative,
+            None,
+        )
+        .mounted(10, 1);
+        let scripted = SemanticControlDescriptor::new(
+            "study",
+            "Study notes panel",
+            ControlSource::Scripted,
+            Some(Capability::UiDockPanel),
+        )
+        .mounted(10, 1);
+        assert_eq!(declarative.role(), Role::Button);
+        assert_eq!(scripted.role(), Role::Button);
+
+        let mut set =
+            SemanticControlSet::mount(10, 1, vec![declarative.clone(), scripted.clone()]).unwrap();
+        assert_eq!(set.controls().len(), 2);
+
+        // Duplicate control IDs rejected
+        assert_eq!(
+            SemanticControlSet::mount(10, 1, vec![declarative.clone(), declarative]).err(),
+            Some(ControlError::DuplicateId)
+        );
+
+        // Permission refusal leaves host untouched
+        assert_eq!(
+            set.dispatch(10, 1, "study", &[]).err(),
+            Some(ControlError::PermissionDenied)
+        );
+        assert!(
+            set.dispatch(10, 1, "study", &[Capability::UiDockPanel])
+                .is_ok()
+        );
+        assert!(set.dispatch(10, 1, "toggle_pause", &[]).is_ok());
+
+        // Stale generation or wrong window rejected immediately
+        assert_eq!(
+            set.dispatch(10, 2, "toggle_pause", &[]).err(),
+            Some(ControlError::StaleWindow)
+        );
+        assert_eq!(
+            set.dispatch(11, 1, "study", &[Capability::UiDockPanel])
+                .err(),
+            Some(ControlError::StaleWindow)
+        );
+
+        // Window close invalidates ALL retained callbacks identically for both sources
+        set.close_window();
+        assert_eq!(
+            set.dispatch(10, 1, "toggle_pause", &[]).err(),
+            Some(ControlError::StaleWindow)
+        );
+        assert_eq!(
+            set.dispatch(10, 1, "study", &[Capability::UiDockPanel])
+                .err(),
+            Some(ControlError::StaleWindow)
+        );
+    }
+}

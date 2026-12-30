@@ -1,6 +1,7 @@
 //! Only the already displayed, validated page is available here. Paragraph
 //! navigation does not run a guest and cannot manufacture a page key.
 mod actions;
+pub(super) mod export;
 mod find;
 mod navigation;
 mod paragraph;
@@ -18,7 +19,8 @@ use iris_plugin_host::runner::ViewerResult;
 pub(super) use navigation::scroll;
 use navigation::{Anchor, Position, Visits};
 pub(in crate::ui) use paragraph::Bookmark;
-use paragraph::{Chapter, Mismatch, Passage, Sections};
+pub(super) use paragraph::Chapter;
+use paragraph::{Mismatch, Passage, Sections};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
@@ -33,6 +35,8 @@ pub(super) enum Control {
     Locate,
     Forget,
     Annotate,
+    ExportSummary,
+    ExportSummaryText,
     Find,
     FindNext,
     FindPrevious,
@@ -88,17 +92,27 @@ impl Control {
                 "转到本机笔记批注…",
                 "Annotate in local notes…",
             ),
+            ExportSummary => (
+                "viewer-reading-export-summary",
+                "复制批注摘要 (Markdown)",
+                "Copy annotation summary (Markdown)",
+            ),
+            ExportSummaryText => (
+                "viewer-reading-export-summary-text",
+                "复制批注摘要 (纯文本)",
+                "Copy annotation summary (Plain text)",
+            ),
         };
         (id, a.label(zh, en))
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 enum Bookmarks {
     #[default]
     Window,
     Loading,
-    Local(storage::Slot),
+    Local(Box<storage::Slot>),
     Unavailable,
 }
 
@@ -202,13 +216,27 @@ impl State {
     }
 
     pub(super) fn opened(&mut self, result: storage::Reply, locator: &str, a: Appearance) {
-        self.storage = result.map_or(Bookmarks::Unavailable, Bookmarks::Local);
+        self.storage = result.map_or(Bookmarks::Unavailable, |slot| {
+            Bookmarks::Local(Box::new(slot))
+        });
         self.remembered = result.is_ok_and(|slot| slot.mark.is_some());
         self.status = match result {
             Err(_) => Some(a.label(
                 "本机书签暂不可用。请重新打开原件。",
                 "Local bookmarks are unavailable. Reopen the original.",
             )),
+            Ok(slot) if slot.mismatch == Some(storage::StorageMismatch::ViewerChanged) => {
+                Some(a.label(
+                    "查看器已更换或版本不同，原书签和批注已完整保留。切换回原查看器即可恢复位置。",
+                    "Viewer changed or version differs. Saved bookmarks and annotations are intact; switch back to restore position.",
+                ))
+            }
+            Ok(slot) if slot.mismatch == Some(storage::StorageMismatch::SourceRevised) => {
+                Some(a.label(
+                    "原文件已修订，原有书签与批注已保留。可在本页找回唯一匹配段落。",
+                    "Source file changed. Saved bookmarks and annotations are intact; locate the passage if it uniquely matches.",
+                ))
+            }
             Ok(slot) if slot.on_page(locator) => Some(a.label(
                 "本页有书签，可找回段落和字号。",
                 "Find your bookmarked passage and text size on this page.",
@@ -248,6 +276,8 @@ impl State {
                     Bookmarks::Loading | Bookmarks::Unavailable => {}
                 }
                 add(Annotate);
+                add(ExportSummary);
+                add(ExportSummaryText);
             }
         } else if self.sections.count() != 0 {
             add(Start);
@@ -341,7 +371,13 @@ impl State {
         }
     }
 
-    fn restore(&mut self, a: Appearance, saved: &Bookmark, chapter: &Chapter, text: &str) {
+    pub(super) fn restore(
+        &mut self,
+        a: Appearance,
+        saved: &Bookmark,
+        chapter: &Chapter,
+        text: &str,
+    ) {
         self.changed = false;
         let result = saved.locate(chapter, &self.sections, text);
         self.apply_location(a, &saved.passage, result);

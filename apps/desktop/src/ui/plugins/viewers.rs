@@ -111,6 +111,7 @@ enum Action {
     Open,
     PreviousPage,
     NextPage,
+    LocatePage,
     Read(reading::Control),
 }
 
@@ -122,6 +123,8 @@ pub(in crate::ui) struct Picker {
     candidates: Option<Candidates>,
     active: Option<execution::Active>,
     reading: reading::State,
+    pending_locate: Option<String>,
+    auto_restore_bookmark: bool,
     withdrawal: Option<Task<()>>,
     notice: &'static str,
     controls: Rc<Vec<(Action, FocusHandle)>>,
@@ -141,6 +144,8 @@ impl Picker {
     fn stop(&mut self, reason: &'static str, window: &mut Window, cx: &mut Context<Desktop>) {
         self.cancel.cancel();
         self.reading.load("");
+        self.pending_locate = None;
+        self.auto_restore_bookmark = false;
         self.release_activation(cx);
         self.withdrawal = None;
         self.candidates = None;
@@ -289,6 +294,8 @@ impl Desktop {
             candidates: None,
             active: None,
             reading: reading::State::new(self.viewer_bookmark.as_ref(), target.profile),
+            pending_locate: None,
+            auto_restore_bookmark: false,
             withdrawal: None,
             notice: "正在核对所选文件和本机安装记录…",
             controls: Rc::default(),
@@ -409,7 +416,7 @@ impl Desktop {
         }
         if matches!(
             action,
-            Action::Open | Action::PreviousPage | Action::NextPage
+            Action::Open | Action::PreviousPage | Action::NextPage | Action::LocatePage
         ) {
             self.request_viewer_page(action, window, cx);
             return;

@@ -33,6 +33,35 @@ fn read(
 }
 
 impl LocalTrust {
+    /// Mark persisted revocations as unreadable so all clones fail closed and
+    /// never revive revoked versions from cache or new approvals.
+    pub fn mark_revocations_unavailable(&self) {
+        if let Ok(mut state) = self.0.write() {
+            state.revocations_unavailable = true;
+        }
+    }
+
+    pub fn revocations_unavailable(&self) -> bool {
+        self.0
+            .read()
+            .map_or(true, |state| state.revocations_unavailable)
+    }
+
+    /// Restore persisted revocations at profile startup before any scan or
+    /// activation. A missing `plugins/` directory leaves a fresh profile empty
+    /// without creating files; any corrupt store or revocation record seals
+    /// this trust set fail-closed.
+    pub fn restore_from_profile_dir(&self, plugins_dir: &Path) -> Result<(), InstallError> {
+        match InstallStore::open(plugins_dir, crate::ProfileMode::Normal) {
+            Ok(store) => self.restore_revocations(&store),
+            Err(InstallError::Io(io::ErrorKind::NotFound)) => Ok(()),
+            Err(error) => {
+                self.mark_revocations_unavailable();
+                Err(error)
+            }
+        }
+    }
+
     /// Load denials before supplying any independently verified approvals.
     /// An empty profile remains empty. On read failure all clones fail closed.
     pub fn restore_revocations(&self, store: &InstallStore) -> Result<(), InstallError> {

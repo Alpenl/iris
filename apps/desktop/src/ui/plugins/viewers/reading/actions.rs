@@ -49,7 +49,7 @@ impl Desktop {
                 }
                 return;
             }
-            Remember | Save | Locate | Forget | Annotate => {}
+            Remember | Save | Locate | Forget | Annotate | ExportSummary | ExportSummaryText => {}
         }
         let Some(list) = picker.candidates.as_ref() else {
             return;
@@ -62,9 +62,10 @@ impl Desktop {
             picker.stop(CHANGED, window, cx);
             return;
         };
-        let operation = if let super::Bookmarks::Local(slot) = picker.reading.storage
+        let operation = if let super::Bookmarks::Local(ref slot) = picker.reading.storage
             && matches!(control, Save | Locate | Forget)
         {
+            let slot = **slot;
             let profile = picker.target.profile;
             let Some(client) = self.profile.clone().filter(|c| c.persistent()) else {
                 return picker.stop(CHANGED, window, cx);
@@ -223,6 +224,13 @@ impl Desktop {
                 let Some(mark) = self.viewer_bookmark.as_ref() else {
                     return false;
                 };
+                if let Some(target_locator) = mark.auto_locate_page(&chapter) {
+                    let target_locator = target_locator.to_owned();
+                    picker.pending_locate = Some(target_locator);
+                    picker.auto_restore_bookmark = true;
+                    self.request_viewer_page(Action::LocatePage, window, cx);
+                    return true;
+                }
                 picker.reading.restore(a, mark, &chapter, text);
             }
             Control::Forget => {
@@ -262,6 +270,47 @@ impl Desktop {
                 );
                 self.open_reading_note(profile, excerpt, window, cx);
                 return true;
+            }
+            Control::ExportSummary | Control::ExportSummaryText => {
+                let Some(quote) = sections.selected(text) else {
+                    return false;
+                };
+                let format = if control == Control::ExportSummary {
+                    super::export::ExportFormat::Markdown
+                } else {
+                    super::export::ExportFormat::PlainText
+                };
+                let entry = super::export::AnnotationEntry {
+                    title: title.clone(),
+                    locator: locator.clone(),
+                    excerpt: quote.to_owned(),
+                    note: a
+                        .label(
+                            "本机阅读摘录（未依赖插件，卸载查看器后仍可独立导出）。",
+                            "Local reading excerpt (independent of viewer plugin; remains exportable after uninstall).",
+                        )
+                        .to_owned(),
+                };
+                match super::export::format_summary(&[entry], format, a.english()) {
+                    Ok(summary) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary));
+                        picker.reading.status =
+                            Some(if format == super::export::ExportFormat::Markdown {
+                                a.label(
+                                    "已将批注摘要 (Markdown) 复制到剪贴板。",
+                                    "Copied annotation summary (Markdown) to clipboard.",
+                                )
+                            } else {
+                                a.label(
+                                    "已将批注摘要 (纯文本) 复制到剪贴板。",
+                                    "Copied annotation summary (Plain text) to clipboard.",
+                                )
+                            });
+                    }
+                    Err(err) => {
+                        picker.reading.status = Some(err);
+                    }
+                }
             }
             _ => return false,
         }

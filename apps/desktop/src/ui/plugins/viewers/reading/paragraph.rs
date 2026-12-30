@@ -147,7 +147,7 @@ pub(in crate::ui) struct Bookmark {
     pub(super) passage: Passage,
 }
 
-pub(super) struct Chapter {
+pub(in crate::ui::plugins::viewers) struct Chapter {
     pub profile: (u64, u64),
     pub revision: FileStamp,
     pub package: [u8; 32],
@@ -183,6 +183,28 @@ impl Bookmark {
         self.owned(chapter.profile)
             && self.chapter.revision.object_id() == chapter.revision.object_id()
             && self.chapter.package == chapter.package
+    }
+
+    pub(in crate::ui::plugins::viewers) fn locator(&self) -> &str {
+        &self.chapter.locator
+    }
+
+    pub(in crate::ui::plugins::viewers) fn matches_file_and_viewer(
+        &self,
+        profile: (u64, u64),
+        revision: FileStamp,
+        package: [u8; 32],
+    ) -> bool {
+        self.owned(profile)
+            && self.chapter.revision.object_id() == revision.object_id()
+            && self.chapter.package == package
+    }
+
+    /// Return the stored page locator only when profile, file identity, and
+    /// viewer package all match and the bookmark sits on another page.
+    pub(super) fn auto_locate_page(&self, current: &Chapter) -> Option<&str> {
+        (self.belongs_to(current) && self.chapter.locator != current.locator)
+            .then_some(self.chapter.locator.as_str())
     }
 
     /// Never supply the saved private key to a plugin. Match only a page

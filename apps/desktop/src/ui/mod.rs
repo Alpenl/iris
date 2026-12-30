@@ -32,6 +32,7 @@ mod plugins;
 mod progress_view;
 #[cfg(all(feature = "devtools", iris_native_video_probe))]
 mod seek_probe;
+mod semantic_control;
 mod shortcuts;
 mod skip;
 mod sources;
@@ -657,6 +658,7 @@ impl Desktop {
         self.observe_subtitles(id, update.subtitles, window, cx);
         self.study_tick(&update.receipts, cx);
         self.transcript_tick(&update.receipts, window, cx);
+        self.observe_plugin_playback(id, &update.receipts, cx);
         if self.player.state().duration != previous_duration {
             if previous_duration.is_none() {
                 // The mounted clock and slider need fresh focus and AX identities.

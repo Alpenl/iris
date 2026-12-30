@@ -32,7 +32,7 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Requester {
     User,
     Workflow(u64),
@@ -45,7 +45,7 @@ pub enum Requester {
 
 /// The resource and its revision identify the specific approved operation or
 /// preview, including any cost. A source account does not identify the caller.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access {
     pub(crate) capability: Capability,
     pub(crate) requester: Requester,
@@ -86,7 +86,31 @@ impl Access {
         self
     }
 
-    pub(crate) fn outbound(self) -> bool {
+    pub const fn capability(self) -> Capability {
+        self.capability
+    }
+
+    pub const fn requester(self) -> Requester {
+        self.requester
+    }
+
+    pub const fn resource(self) -> u64 {
+        self.resource
+    }
+
+    pub const fn revision(self) -> u64 {
+        self.revision
+    }
+
+    pub const fn source(self) -> Option<(u64, u64)> {
+        self.source
+    }
+
+    pub const fn delivery(self) -> Option<(u64, u64)> {
+        self.delivery
+    }
+
+    pub const fn is_outbound(self) -> bool {
         matches!(
             self.capability,
             Capability::NetHttp
@@ -95,6 +119,10 @@ impl Access {
                 | Capability::UploadSelection
                 | Capability::SubtitleTranslate
         )
+    }
+
+    pub(crate) fn outbound(self) -> bool {
+        self.is_outbound()
     }
 
     pub(crate) fn can_grant(self) -> bool {

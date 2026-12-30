@@ -3,6 +3,9 @@
 use super::{
     Capability, ManifestIndex, PluginCenter, ProfileMode, Registration, Session, Snapshot,
 };
+use crate::ui::semantic_control::{
+    ControlSource, SemanticControlDescriptor, validate_semantic_control,
+};
 use iris_plugin_host::{
     HostSupport,
     culling::{Contribution, Folder, Use},
@@ -89,6 +92,15 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
     };
 
     for item in &manifest.commands {
+        let descriptor = SemanticControlDescriptor::new(
+            item.id.as_str(),
+            item.title.as_str(),
+            ControlSource::Scripted,
+            None,
+        );
+        if validate_semantic_control(&descriptor).is_err() {
+            continue;
+        }
         add(&item.id, Purpose::Notifications, &[Notifications], &[]);
         if COMMANDS.contains(&item.id.as_str()) {
             let primary = if item.id == "note_highlight" {
@@ -115,11 +127,20 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
         if panel.id != "study" {
             continue;
         }
+        let descriptor = SemanticControlDescriptor::new(
+            panel.id.as_str(),
+            panel.title.as_str(),
+            ControlSource::Scripted,
+            Some(UiDockPanel),
+        );
+        if validate_semantic_control(&descriptor).is_err() {
+            continue;
+        }
         add(
             &panel.id,
             Purpose::Study,
             &[UiDockPanel, ReadState],
-            &[ReadSubtitleCue, InsertVideoFrame],
+            &[ReadSubtitleCue, InsertVideoFrame, TranscribeAudio],
         );
     }
     // The destination is the public built-in notes contract. The sender is

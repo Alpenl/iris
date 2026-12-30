@@ -30,6 +30,7 @@ impl Action {
             Self::Open => ("viewer-open", "允许读取此文件并打开"),
             Self::PreviousPage => ("viewer-page-previous", "允许读取上一页"),
             Self::NextPage => ("viewer-page-next", "允许读取下一页"),
+            Self::LocatePage => ("viewer-page-locate", "定位到书签页"),
             Self::Read(control) => control.label(a, remembered),
         }
     }

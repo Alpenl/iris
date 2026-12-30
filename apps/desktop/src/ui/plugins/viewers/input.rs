@@ -58,6 +58,28 @@ impl Local {
         ]))
     }
 
+    pub(super) fn file_id(&self, profile: u64) -> Option<[u8; 32]> {
+        let (volume, object) = self.stamp.object_id()?;
+        if profile == 0 || volume == 0 || object == 0 {
+            return None;
+        }
+        Some(iris_base::fs_util::new_file::checkpoint_digest(&[
+            b"iris/reading-file/v1",
+            std::env::consts::OS.as_bytes(),
+            &profile.to_le_bytes(),
+            self.path.as_os_str().as_encoded_bytes(),
+            &volume.to_le_bytes(),
+            &object.to_le_bytes(),
+        ]))
+    }
+
+    pub(super) fn revision_digest(&self) -> [u8; 32] {
+        iris_base::fs_util::new_file::checkpoint_digest(&[
+            b"iris/reading-rev/v1",
+            &self.stamp.revision_key(),
+        ])
+    }
+
     pub(super) fn revision(&self) -> FileStamp {
         self.stamp
     }

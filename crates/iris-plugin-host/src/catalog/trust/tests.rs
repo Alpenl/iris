@@ -581,3 +581,70 @@ fn read_only_enumeration_never_confers_trust_on_corrupt_or_replaced_bytes() {
     fs::write(root.join("other.json"), b"{").unwrap();
     assert!(store.selections().is_err());
 }
+
+#[test]
+fn restore_from_profile_dir_enforces_persisted_revocations_and_fails_closed_on_corruption() {
+    let temp = Temp::new();
+    let fresh_plugins = temp.0.join("fresh-plugins");
+    let fresh_trust = LocalTrust::default();
+    assert!(fresh_trust.restore_from_profile_dir(&fresh_plugins).is_ok());
+    assert!(!fresh_plugins.exists());
+    assert!(!fresh_trust.revocations_unavailable());
+
+    // Install v0.0.1, revoke it, and persist revocations.
+    let store = temp.store();
+    let plugins_dir = temp.0.join("store");
+    let trust = LocalTrust::default();
+    let rel = release(&temp.0, 9, "0.0.1");
+    rel.approve(&trust).unwrap();
+    let review = store.review(&rel.path, &trust).unwrap();
+    store.install(review, &trust).unwrap();
+    trust.revoke_version(ID, "0.0.1");
+    trust.persist_revocations(&store).unwrap();
+
+    // Fresh startup trust restores revocations BEFORE any scan or approval:
+    // revoked version cannot be re-approved or revived from cached store.
+    let restarted = LocalTrust::default();
+    restarted.restore_from_profile_dir(&plugins_dir).unwrap();
+    assert!(!restarted.revocations_unavailable());
+    assert!(matches!(
+        rel.approve(&restarted),
+        Err(InstallError::Revoked)
+    ));
+    assert!(matches!(
+        store.current(ID, &restarted),
+        Err(InstallError::Revoked)
+    ));
+
+    // Corrupt revocations.json on disk -> startup restore fails closed and blocks ALL approvals.
+    let rev_path = store.revocations_path().unwrap();
+    fs::write(&rev_path, b"{corrupt").unwrap();
+    let broken = LocalTrust::default();
+    assert!(matches!(
+        broken.restore_from_profile_dir(&plugins_dir),
+        Err(InstallError::CorruptRecord)
+    ));
+    assert!(broken.revocations_unavailable());
+    let next_rel = release(&temp.0, 9, "0.0.2");
+    assert!(matches!(
+        next_rel.approve(&broken),
+        Err(InstallError::Untrusted)
+    ));
+    assert!(matches!(
+        store.current(ID, &broken),
+        Err(InstallError::Untrusted)
+    ));
+
+    #[cfg(unix)]
+    {
+        let link = temp.0.join("linked-plugins");
+        std::os::unix::fs::symlink(&plugins_dir, &link).unwrap();
+        let linked = LocalTrust::default();
+        assert!(linked.restore_from_profile_dir(&link).is_err());
+        assert!(linked.revocations_unavailable());
+        assert!(matches!(
+            next_rel.approve(&linked),
+            Err(InstallError::Untrusted)
+        ));
+    }
+}

@@ -1,6 +1,9 @@
 //! Reduce a validated workbench to existing Iris controls. No action accepts
 //! a plugin-supplied destination, callback, script or playback target.
-use crate::ui::kit::{Appearance, Change, Colors};
+use crate::ui::{
+    kit::{Appearance, Change, Colors},
+    semantic_control::{ControlSource, SemanticControlDescriptor, validate_semantic_control},
+};
 use iris_app::shortcuts::Command;
 use iris_plugin_host::{
     BUILTIN_THEME_IDS, Capability, FlowDirection, HostSupport, PresetThemeSpec, UiThemeSpec,
@@ -88,6 +91,13 @@ impl Surface {
                     ViewAction::CyclePlaybackMode => Command::CyclePlaybackMode,
                     _ => return None,
                 };
+                let descriptor = SemanticControlDescriptor::new(
+                    command.id(),
+                    command.en(),
+                    ControlSource::Declarative,
+                    None,
+                );
+                validate_semantic_control(&descriptor).ok()?;
                 if !self.commands.contains(&command) {
                     self.commands.push(command);
                 }

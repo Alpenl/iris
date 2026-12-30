@@ -274,6 +274,7 @@ pub fn launch(
                 .filter(|_| session.resume_playback())
                 .map(|client| Rc::new(RefCell::new(History::new(client))));
             let layout = session.take_layout();
+            let plugin_trust = session.take_plugin_trust();
             let warning = match mode {
                 startup::Mode::Normal if profile.is_none() => {
                     Some("临时资料无法打开，本次不能保存播放进度和窗口布局")
@@ -305,8 +306,11 @@ pub fn launch(
                 platform::pdf::PdfEngine::default()
             });
             super::feed::MediaTargets::install(mode, cx);
-            let plugin_center =
-                (mode == startup::Mode::Normal).then(|| cx.new(|_| PluginCenter::new(mode)));
+            let plugin_center = (mode == startup::Mode::Normal).then(|| {
+                cx.new(|_| {
+                    PluginCenter::with_trust(iris_plugin_host::ProfileMode::Normal, plugin_trust)
+                })
+            });
             cx.set_global(Windows {
                 startup,
                 playback,

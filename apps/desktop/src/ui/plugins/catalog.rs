@@ -24,6 +24,8 @@ pub(in crate::ui) struct PluginCenter {
     index: ManifestIndex,
     sessions: Vec<Session>,
     runner: iris_plugin_host::runner::Runner,
+    playback: Option<super::playback::PlaybackBridge>,
+    models: Option<super::jobs::ModelQueue>,
     installed: inventory::Inventory,
     next_view: u64,
     #[cfg(any(test, feature = "devtools"))]
@@ -266,6 +268,8 @@ impl PluginCenter {
             index: ManifestIndex::default(),
             sessions: Vec::new(),
             runner: Default::default(),
+            playback: None,
+            models: None,
             installed: if mode == ProfileMode::Normal {
                 inventory::Inventory::new(trust)
             } else {
@@ -278,7 +282,99 @@ impl PluginCenter {
         }
     }
 
+    pub(super) fn has_active_playback(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|bridge| !bridge.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_playback_executor(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(super::playback::PlaybackBridge::has_executor)
+    }
+
+    #[cfg(test)]
+    pub(super) fn playback_mut(
+        &mut self,
+    ) -> Result<&mut super::playback::PlaybackBridge, iris_plugin_host::highlights::ErrorCode> {
+        if self.mode != ProfileMode::Normal {
+            return Err(iris_plugin_host::highlights::ErrorCode::Denied);
+        }
+        Ok(self
+            .playback
+            .get_or_insert_with(super::playback::PlaybackBridge::default))
+    }
+
+    pub(super) fn has_active_models(&self) -> bool {
+        self.models.as_ref().is_some_and(|queue| !queue.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn models_mut(
+        &mut self,
+        profile: u64,
+        payload_budget: usize,
+    ) -> Result<&mut super::jobs::ModelQueue, iris_plugin_host::jobs::Error> {
+        if self.mode != ProfileMode::Normal {
+            return Err(iris_plugin_host::jobs::Error::Denied);
+        }
+        if self.models.is_none() {
+            self.models = Some(super::jobs::ModelQueue::new(
+                profile,
+                self.mode,
+                payload_budget,
+            )?);
+        }
+        self.models
+            .as_mut()
+            .ok_or(iris_plugin_host::jobs::Error::Denied)
+    }
+
+    pub(super) fn retire_owner_services(&mut self, owner: &Registration) {
+        if let Some(bridge) = self.playback.as_mut() {
+            bridge.stop_owner(owner);
+            if bridge.is_empty() {
+                self.playback = None;
+            }
+        }
+        if let Some(queue) = self.models.as_mut() {
+            queue.uninstall(owner);
+            if queue.is_empty() {
+                self.models = None;
+            }
+        }
+    }
+
+    pub(super) fn observe_playback(
+        &mut self,
+        player: &iris_app::Player,
+        load: iris_app::LoadId,
+        seeked: bool,
+        interacting: bool,
+    ) {
+        if self.mode != ProfileMode::Normal {
+            return;
+        }
+        if let Some(bridge) = self.playback.as_mut() {
+            bridge.observe_player(&self.index, player, load, seeked, None);
+            if bridge.is_empty() {
+                self.playback = None;
+            }
+        }
+        if let Some(queue) = self.models.as_mut() {
+            let pressure = super::jobs::pressure(&[player], interacting);
+            queue.note_pressure(pressure);
+            if queue.is_empty() {
+                self.models = None;
+            }
+        }
+    }
+
     pub(in crate::ui) fn take_runner(&mut self) -> iris_plugin_host::runner::Runner {
+        self.playback = None;
+        self.models = None;
         std::mem::take(&mut self.runner)
     }
 
@@ -304,8 +400,12 @@ impl PluginCenter {
             return None;
         }
         if self.inspect(|_, _| ()).is_none() {
-            self.installed
+            let retired = self
+                .installed
                 .retire_untrusted(&mut self.index, &mut self.sessions);
+            for owner in &retired {
+                self.retire_owner_services(owner);
+            }
         }
         self.revision = Rc::new(());
         Some(change(&mut self.index, &mut self.sessions))
@@ -510,15 +610,20 @@ impl PluginCenter {
         {
             return false;
         }
-        self.edit(|_, sessions| {
-            for session in sessions.iter_mut().filter(|s| s.is_enabled(owner)) {
-                match change {
-                    Change::Disable => session.disable(),
-                    Change::Revoke(capability) => session.revoke(capability),
+        let applied = self
+            .edit(|_, sessions| {
+                for session in sessions.iter_mut().filter(|s| s.is_enabled(owner)) {
+                    match change {
+                        Change::Disable => session.disable(),
+                        Change::Revoke(capability) => session.revoke(capability),
+                    }
                 }
-            }
-        })
-        .is_some()
+            })
+            .is_some();
+        if applied && change == Change::Disable {
+            self.retire_owner_services(owner);
+        }
+        applied
     }
 }
 

@@ -1,4 +1,6 @@
-use super::{Capability, Command, DENIED, Desktop, Mode, Outcome, Panel, transcript};
+use super::{
+    Capability, Command, DENIED, Desktop, Mode, Outcome, Panel, transcript, transcription,
+};
 use crate::ui::{ACCENT, HOVER, LINE, SECONDARY, TEXT, controls::command_button};
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, Role, Window, div, prelude::*, px, relative,
@@ -23,6 +25,7 @@ pub(super) enum Button {
     Reject,
     Subtitle,
     Transcript(transcript::Control),
+    Transcribe(transcription::Control),
     Frame,
     Analyze,
     Play,
@@ -47,6 +50,7 @@ impl Button {
             Reject => "study-reject",
             Subtitle => "study-subtitle",
             Transcript(action) => action.strings().0,
+            Transcribe(action) => action.strings().0,
             Frame => "study-frame",
             Analyze => "study-analyze",
             Play => "study-play",
@@ -73,6 +77,7 @@ impl Button {
             Reject => "取消追加",
             Subtitle => "摘录当前字幕",
             Transcript(action) => action.strings().1,
+            Transcribe(action) => action.strings().1,
             Frame => "插入暂停帧",
             Analyze => "分析当前位置起 15 秒响度",
             Play if mode == Mode::Highlight(Command::NextHighlight) => "跳到下一个高能点",
@@ -190,6 +195,15 @@ impl Desktop {
                         .into_iter()
                         .map(Transcript),
                 );
+                if mode == Mode::Editor {
+                    buttons.extend(
+                        panel
+                            .transcription
+                            .controls(entry.auth.contains(Capability::TranscribeAudio))
+                            .into_iter()
+                            .map(Transcribe),
+                    );
+                }
                 buttons.push(Reload);
                 if let Some(catalog) = &panel.catalog {
                     buttons.push(New);
@@ -417,6 +431,19 @@ impl Desktop {
                 );
                 if !entry.auth.contains(Capability::ReadSubtitleCue) {
                     card = card.child("未授权读取字幕，不能跟随转写或摘录字幕。");
+                }
+                if let Some(status) = panel
+                    .transcription
+                    .status_line(entry.auth.contains(Capability::TranscribeAudio))
+                {
+                    card = card.child(
+                        div()
+                            .id("study-transcription-status")
+                            .role(Role::Status)
+                            .accessibility_id("study-transcription-status")
+                            .aria_label(status)
+                            .child(status),
+                    );
                 }
                 if !entry.auth.contains(Capability::InsertVideoFrame) {
                     card = card.child("未授权插入视频帧。");

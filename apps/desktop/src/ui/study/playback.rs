@@ -243,6 +243,13 @@ impl Desktop {
             self.study.audio_track = None;
             self.study.pending_seek = None;
         }
+        if let Some(panel) = self.study.panel.as_mut()
+            && panel
+                .transcription
+                .reset_on_track_change(self.player.state().audio)
+        {
+            panel.status = "音轨已切换，原本地转写任务已取消。";
+        }
         if !self
             .timeline
             .highlights

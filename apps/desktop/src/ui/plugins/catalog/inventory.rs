@@ -149,7 +149,7 @@ impl Inventory {
         &mut self,
         index: &mut super::ManifestIndex,
         sessions: &mut Vec<super::Session>,
-    ) {
+    ) -> Vec<Registration> {
         let stale: Vec<_> = self
             .records
             .values()
@@ -157,13 +157,14 @@ impl Inventory {
             .filter(|owner| !self.authorized(owner))
             .cloned()
             .collect();
-        for owner in stale {
-            retire(index, sessions, &owner);
+        for owner in &stale {
+            retire(index, sessions, owner);
             if let Some(record) = self.records.get_mut(&owner.id().to_ascii_lowercase()) {
                 record.owner = None;
                 record.surface = None;
             }
         }
+        stale
     }
 
     pub(super) fn scope(&self) -> Option<(u64, u64)> {
@@ -306,10 +307,12 @@ impl PluginCenter {
                 .trust
                 .revoke_version(selected.id(), selected.version());
         }
-        if let Some(owner) = record.owner.take() {
-            retire(&mut self.index, &mut self.sessions, &owner);
-        }
+        let retired_owner = record.owner.take();
         record.surface = None;
+        if let Some(owner) = retired_owner {
+            retire(&mut self.index, &mut self.sessions, &owner);
+            self.retire_owner_services(&owner);
+        }
         self.revision = Rc::new(());
         true
     }
@@ -394,6 +397,7 @@ impl PluginCenter {
         let trust = &self.installed.trust;
         let mut next = BTreeMap::new();
         let mut changed = false;
+        let mut retired_owners = Vec::new();
         for (selection, checked) in scan.records {
             let id = selection.id().to_ascii_lowercase();
             let prior = self.installed.records.remove(&id);
@@ -416,6 +420,7 @@ impl PluginCenter {
             changed = true;
             if let Some(owner) = prior.and_then(|old| old.owner) {
                 retire(&mut self.index, &mut self.sessions, &owner);
+                retired_owners.push(owner);
             }
             let owner = declaration
                 .as_ref()
@@ -438,10 +443,14 @@ impl PluginCenter {
         for old in self.installed.records.values() {
             if let Some(owner) = &old.owner {
                 retire(&mut self.index, &mut self.sessions, owner);
+                retired_owners.push(owner.clone());
             }
         }
         self.installed.records = next;
         self.installed.store = scan.store;
+        for owner in &retired_owners {
+            self.retire_owner_services(owner);
+        }
         if changed {
             self.revision = Rc::new(());
         }
