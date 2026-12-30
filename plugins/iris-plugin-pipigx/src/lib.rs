@@ -320,10 +320,30 @@ impl Plugin {
         next_cursor: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         if state.crypto.is_none() {
-            state.crypto = Some(crypto::CryptoSession::new(host)?);
+            match crypto::CryptoSession::new(host) {
+                Ok(session) => state.crypto = Some(session),
+                Err(error) => {
+                    return Ok(vec![source_error(
+                        request_id,
+                        format!("初始化皮皮搞笑加密会话失败：{error:?}"),
+                        SourceErrorKind::Network,
+                        None,
+                    )]);
+                }
+            }
         }
         if state.guest.is_none() {
-            let identity = feed::random_uuid_and_did(host)?;
+            let identity = match feed::random_uuid_and_did(host) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    return Ok(vec![source_error(
+                        request_id,
+                        format!("创建皮皮搞笑游客身份失败：{error:?}"),
+                        SourceErrorKind::Network,
+                        None,
+                    )]);
+                }
+            };
             let body = feed::guest_request_body(&identity, feed::timestamp_ms());
             return Self::begin_encrypted_http(
                 host,
@@ -350,12 +370,39 @@ impl Plugin {
         next_cursor: String,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         if state.crypto.is_none() {
-            state.crypto = Some(crypto::CryptoSession::new(host)?);
+            match crypto::CryptoSession::new(host) {
+                Ok(session) => state.crypto = Some(session),
+                Err(error) => {
+                    return Ok(vec![source_error(
+                        request_id,
+                        format!("初始化皮皮搞笑加密会话失败：{error:?}"),
+                        SourceErrorKind::Network,
+                        None,
+                    )]);
+                }
+            }
         }
         if state.feed_session_id.is_none() {
-            state.feed_session_id = Some(feed::random_session_id(host)?);
+            match feed::random_session_id(host) {
+                Ok(session_id) => state.feed_session_id = Some(session_id),
+                Err(error) => {
+                    return Ok(vec![source_error(
+                        request_id,
+                        format!("创建推荐流会话失败：{error:?}"),
+                        SourceErrorKind::Network,
+                        None,
+                    )]);
+                }
+            }
         }
-        let guest = state.guest.as_ref().ok_or(ErrorCode::BadState)?.clone();
+        let Some(guest) = state.guest.as_ref().cloned() else {
+            return Ok(vec![source_error(
+                request_id,
+                "皮皮搞笑游客会话尚未建立，请重新打开推荐源",
+                SourceErrorKind::Network,
+                None,
+            )]);
+        };
         let session_id = state.feed_session_id.as_deref().ok_or(ErrorCode::BadState)?;
         let body = feed::recommend_request_body(
             &guest,
@@ -383,11 +430,22 @@ impl Plugin {
         kind: PendingKind,
         mid: u64,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let encrypted = state
+        let encrypted = match state
             .crypto
             .as_ref()
             .ok_or(ErrorCode::BadState)?
-            .encode_request(host, body.as_bytes())?;
+            .encode_request(host, body.as_bytes())
+        {
+            Ok(encrypted) => encrypted,
+            Err(error) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    format!("准备皮皮搞笑加密请求失败：{error:?}"),
+                    SourceErrorKind::Network,
+                    None,
+                )]);
+            }
+        };
         let signature = state
             .crypto
             .as_ref()
@@ -399,7 +457,17 @@ impl Plugin {
             .ok_or(ErrorCode::BadState)?
             .protocol_header()
             .to_owned();
-        let body_blob = host.blob(&encrypted)?;
+        let body_blob = match host.blob(&encrypted) {
+            Ok(blob) => blob,
+            Err(error) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    format!("创建皮皮搞笑请求数据失败：{error:?}"),
+                    SourceErrorKind::Network,
+                    None,
+                )]);
+            }
+        };
         let submit = host.submit(&Task::HttpStart {
             method: "POST".into(),
             url: format!("{url}?sign={signature}"),
@@ -420,7 +488,17 @@ impl Plugin {
             origin_grant: None,
         });
         host.close(body_blob);
-        let operation_id = submit?;
+        let operation_id = match submit {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    format!("Iris 拒绝提交皮皮搞笑请求：{error:?}"),
+                    SourceErrorKind::Network,
+                    None,
+                )]);
+            }
+        };
         state.pending.insert(operation_id, PendingRequest {
             request_id,
             kind,
@@ -441,7 +519,17 @@ impl Plugin {
         body: String,
         kind: PendingKind,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let body_blob = host.blob(body.as_bytes())?;
+        let body_blob = match host.blob(body.as_bytes()) {
+            Ok(blob) => blob,
+            Err(error) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    format!("创建皮皮搞笑分享请求数据失败：{error:?}"),
+                    SourceErrorKind::Network,
+                    None,
+                )]);
+            }
+        };
         let submit = host.submit(&Task::HttpStart {
             method: "POST".into(),
             url: url.into(),
@@ -459,7 +547,17 @@ impl Plugin {
             origin_grant: None,
         });
         host.close(body_blob);
-        let operation_id = submit?;
+        let operation_id = match submit {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                return Ok(vec![source_error(
+                    request_id,
+                    format!("Iris 拒绝提交皮皮搞笑请求：{error:?}"),
+                    SourceErrorKind::Network,
+                    None,
+                )]);
+            }
+        };
         state.pending.insert(operation_id, PendingRequest {
             request_id,
             kind,
