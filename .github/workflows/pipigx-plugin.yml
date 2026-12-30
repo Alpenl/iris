@@ -17,7 +17,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      PIPIGX_PLUGIN_VALIDATION_VERSION: "0.9.6"
+      PIPIGX_PLUGIN_VALIDATION_VERSION: "0.9.8"
     defaults:
       run:
         working-directory: plugins/iris-plugin-pipigx
@@ -34,6 +34,8 @@ jobs:
         run: cargo test
       - name: Build Wasm plugin
         run: cargo build --release --target wasm32-unknown-unknown
+      - name: Smoke-test actual Wasm callback path
+        run: node tests/wasm_smoke.cjs target/wasm32-unknown-unknown/release/iris_plugin_pipigx.wasm
       - name: Package and canonically validate .irisplugin
         run: |
           python3 ../../scripts/iris-plugin.py pack . --out ../../dist/pipigx --no-build --require-verified
