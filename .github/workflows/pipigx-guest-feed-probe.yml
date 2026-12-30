@@ -140,11 +140,18 @@ jobs:
                   }
                   c.disconnect();
                   byte[] clear = response;
+                  System.out.println("HTTP_PROTO_RES_PRESENT=" + (responseProtocol != null && !responseProtocol.isEmpty()));
+                  System.out.println("HTTP_PROTO_RES_LENGTH=" + (responseProtocol == null ? 0 : responseProtocol.length()));
+                  System.out.println("HTTP_PROTO_RES=" + responseProtocol);
                   if (responseProtocol != null && !responseProtocol.isEmpty()) {
                       crypto.callStaticJniMethod(emulatorRef, "setProtocolKey(Ljava/lang/String;)V", new StringObject(vm, responseProtocol));
+                      StringObject afterProtocol = crypto.callStaticJniMethodObject(
+                          emulatorRef, "getProtocolKey()Ljava/lang/String;");
+                      System.out.println("PROTO_AFTER_RES=" + (afterProtocol == null ? "null" : afterProtocol.getValue()));
                       boolean xcp = contentType != null && contentType.contains("application/xcp");
                       ByteArray decoded = crypto.callStaticJniMethodObject(
                           emulatorRef, "decodeAES([BZ)[B", new ByteArray(vm, response), xcp);
+                      System.out.println("HTTP_DECODE_RETURNED=" + (decoded != null));
                       if (decoded != null) clear = decoded.getValue();
                   }
                   String result = new String(clear, StandardCharsets.UTF_8);
@@ -152,6 +159,8 @@ jobs:
                   System.out.println("HTTP_STATUS=" + status);
                   System.out.println("HTTP_CONTENT_TYPE=" + contentType);
                   System.out.println("HTTP_RESPONSE_BYTES=" + response.length);
+                  System.out.println("HTTP_RESPONSE_B64=" + java.util.Base64.getEncoder().encodeToString(response));
+                  System.out.println("HTTP_CLEAR_B64=" + java.util.Base64.getEncoder().encodeToString(clear));
                   System.out.println("HTTP_RET=" + numeric(result, "ret"));
                   System.out.println("HTTP_MSG=" + field(result, "msg"));
                   return result;
