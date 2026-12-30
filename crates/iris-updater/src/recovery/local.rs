@@ -680,6 +680,9 @@ impl Launcher for LocalLauncher {
         let mut fmt_file = create_new_regular_file(&staged.join("format.txt"))?;
         fmt_file.write_all(target_format.to_string().as_bytes())?;
         fmt_file.sync_all()?;
+        // Release the file handle before renaming its parent directory (Windows MoveFileExW
+        // returns ERROR_ACCESS_DENIED / PermissionDenied if any child handle remains open).
+        drop(fmt_file);
         sync_dir(&staged)?;
 
         let dest = self.profile_generation(source.profile, next_gen);
