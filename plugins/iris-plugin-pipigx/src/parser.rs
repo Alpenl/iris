@@ -25,6 +25,31 @@ pub struct ParsedPost {
     pub media: Vec<MediaItem>,
 }
 
+/// Remove characters rejected by Iris' text validators and keep a UTF-8 byte budget.
+/// `single_line` is used for media titles and creator names; descriptions
+/// may retain line feeds and tabs, but never carriage returns or bidi controls.
+pub fn sanitize_source_text(raw: &str, max_bytes: usize, single_line: bool) -> String {
+    let mut output = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let bidi = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        if bidi || (ch.is_control() && (single_line || !matches!(ch, '\n' | '\t'))) {
+            continue;
+        }
+        if output.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        output.push(ch);
+    }
+    output.trim().to_owned()
+}
+
 pub fn normalize_share_url(raw: &str) -> Result<String, String> {
     // Clipboard/share sheets may add invisible direction marks, whitespace,
     // Markdown wrappers, or escaped ampersands around an otherwise valid URL.
@@ -141,9 +166,8 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
     let text = post
         .get("content")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+        .map(|value| sanitize_source_text(value, 8192, false))
+        .unwrap_or_default();
     let author = post
         .pointer("/member/name")
         .or_else(|| post.pointer("/member/nickName"))
@@ -151,11 +175,12 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
         .or_else(|| post.pointer("/user/nickname"))
         .or_else(|| post.pointer("/author/name"))
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(|value| sanitize_source_text(value, 512, true))
+        .filter(|value| !value.is_empty());
     let title = if text.is_empty() {
         format!("皮皮搞笑 · {requested_pid}")
     } else {
-        text.chars().take(100).collect()
+        sanitize_source_text(&text, 1000, true).chars().take(100).collect()
     };
 
     let imgs = post.get("imgs").and_then(Value::as_array).cloned().unwrap_or_default();
