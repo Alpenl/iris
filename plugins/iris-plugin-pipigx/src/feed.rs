@@ -426,11 +426,11 @@ mod tests {
 
     #[test]
     fn feed_page_sanitizes_untrusted_text_and_bounds_descriptions() {
-        let long_text = format!("{}\\u{202e}\\u{0001}", "搞笑".repeat(400));
+        let long_text = format!("{}\u{202e}\u{0001}", "搞笑".repeat(400));
         let post = ParsedPost {
             id: "123".into(),
             title: "标题".into(),
-            author: Some("作者\\u{202e}\\u{0001}".into()),
+            author: Some("作者\u{202e}\u{0001}".into()),
             text: long_text,
             media: vec![MediaItem {
                 kind: MediaKind::Video,
@@ -442,10 +442,10 @@ mod tests {
         let (page, cached) = build_feed_page(vec![post], "down:1".to_owned());
         let entry = &page.entries[0];
         assert!(entry.description.as_ref().unwrap().len() <= 512);
-        assert!(!entry.description.as_ref().unwrap().contains('\\u{202e}'));
+        assert!(!entry.description.as_ref().unwrap().contains('\u{202e}'));
         assert_eq!(entry.subtitle.as_deref(), Some("作者"));
         assert_eq!(entry.details.as_ref().unwrap().creator.as_deref(), Some("作者"));
-        assert!(!entry.name.contains('\\u{202e}'));
+        assert!(!entry.name.contains('\u{202e}'));
         assert_eq!(cached[0].1.author.as_deref(), Some("作者"));
     }
 
