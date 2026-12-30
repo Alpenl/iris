@@ -1,7 +1,7 @@
 {
   "id": "community.pipigx",
   "name": "皮皮搞笑",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "author": "ecco2005",
   "description": "皮皮搞笑推荐流和分享链接播放插件：自动浏览推荐视频和图片，并交给 Iris 原生播放器。",
   "protocol": 2,
