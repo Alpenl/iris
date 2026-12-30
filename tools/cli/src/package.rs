@@ -463,19 +463,19 @@ fn inspect_source(
     if mode == Mode::Check {
         if let Some(entry) = &manifest.entry {
             let bytes = project.read(entry, "entry", WASM_LIMIT)?;
-            if !input::wasm_v1_header(&bytes) {
+            if let Err(reason) = crate::wasm::validate(&bytes) {
                 return Err(Diagnostic::new(
                     entry,
                     "entry",
                     "IRIS-PLUGIN-004",
-                    "invalid Wasm module header",
-                    "Build the declared WebAssembly module before checking.",
+                    reason,
+                    "Build a valid Iris V2 WebAssembly module exporting memory and the required ABI functions, importing only iris_v2 host functions.",
                 ));
             }
         } else if root.has_module()? {
             return Err(contract("entry", "undeclared Wasm entry"));
         }
-        Ok(("unpacked_declarations_and_entry_header", wire))
+        Ok(("unpacked_declarations_and_wasm", wire))
     } else {
         Ok(("declarations_and_view_references", wire))
     }

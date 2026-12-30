@@ -279,7 +279,7 @@ mod tests {
         });
         let original = serde_json::to_vec(&wire).unwrap();
         starter::write_new(&dir.join("plugin.json"), &original).unwrap();
-        starter::write_new(&dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        starter::write_new(&dir.join("plugin.wasm"), &crate::wasm::minimal_v2_module()).unwrap();
         let source = Source::resolve(&dir).unwrap();
         let (_, declaration) = source.validate(&original, Mode::Check, None).unwrap();
         let check = |after: &Value| {

@@ -301,7 +301,7 @@ fn verify(
     let files = decode(data)?;
     let wire = package::inspect_archive(&files, display)?;
     let wasm_check = if files.contains_key("plugin.wasm") {
-        "header_only"
+        "sections_imports_exports"
     } else {
         "no_entry"
     };
@@ -453,7 +453,7 @@ mod tests {
             wire[field] = value;
             let bytes = encode(&Files::from([
                 (MANIFEST.to_owned(), serde_json::to_vec(&wire).unwrap()),
-                ("plugin.wasm".to_owned(), b"\0asm\x01\0\0\0".to_vec()),
+                ("plugin.wasm".to_owned(), crate::wasm::minimal_v2_module()),
             ]))
             .unwrap();
             let Err(issue) = verify(&bytes, Some(&sha256(&bytes)), None) else {

@@ -1,0 +1,20 @@
+{
+  "id": "studio.document-viewer",
+  "name": "文档查看器",
+  "version": "0.0.1",
+  "api_version": "0.0.10",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "read_selected_resource"
+  ],
+  "viewer": {
+    "experiment": 1,
+    "extensions": [
+      "txt",
+      "md"
+    ],
+    "magic_hex": null
+  }
+}

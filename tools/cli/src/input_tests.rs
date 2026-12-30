@@ -215,16 +215,6 @@ fn package_references_cannot_climb_replace_the_root_or_use_a_share() {
 }
 
 #[test]
-fn only_version_one_module_headers_pass_the_binary_check() {
-    let module = b"\0asm\x01\0\0\0";
-    assert!(wasm_v1_header(module));
-    assert!(wasm_v1_header(b"\0asm\x01\0\0\0\0\x01\0"));
-    for malformed in [&module[..7], b"\0asm\x02\0\0\0", b"(module)", b""] {
-        assert!(!wasm_v1_header(malformed));
-    }
-}
-
-#[test]
 fn a_single_script_carries_one_static_header_and_a_real_entry() {
     let (json, body) =
         script("// @iris {\"id\":\"x\"}\r\nexport async function open(view) {}").unwrap();

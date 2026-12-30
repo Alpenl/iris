@@ -2,10 +2,14 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import stat
+import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -433,12 +437,20 @@ def verify(root: Path, snapshot: Path) -> dict[str, bytes]:
     return expected
 
 
+LEARNING_PROJECTS = (
+    ("notebook", PLAYBACK, ("src/lib.rs",)),
+    ("highlights", PLAYBACK, ("src/lib.rs", "src/tests.rs")),
+    ("culling", PLAYBACK, ("src/lib.rs", "src/tests.rs")),
+    ("document-viewer", CURRENT, ("src/lib.rs", "src/tests.rs")),
+)
+
+
 def learning_files(root: Path, tools: dict) -> dict[str, bytes]:
-    """Only the two author projects, never a local build or a user's work tree."""
+    """Only the four candidate guest projects, never a local build or user work tree."""
     baseline = tomllib.loads(read(root, SDK / "tests/fixtures/rust/Cargo.lock").decode())
     public = [p for p in baseline["package"] if p["name"] != "iris-v2-contract-guest"]
     files = {"README.md": read(root, "tools/cli/templates/learning.md", size_limit=16384)}
-    for name, sources in (("notebook", ("src/lib.rs",)), ("highlights", ("src/lib.rs", "src/tests.rs"))):
+    for name, expected_api, sources in LEARNING_PROJECTS:
         project = LEARNING / name
         crate = f"studio-{name}"
         plugin = read(root, project / "plugin.json", size_limit=65536)
@@ -446,7 +458,7 @@ def learning_files(root: Path, tools: dict) -> dict[str, bytes]:
                           parse_constant=tools["_reject_json_constant"])
         tools["validate_manifest"](info)
         require((info["id"], info["version"], info["api_version"], info["entry"])
-                == (f"studio.{name}", "0.0.1", PLAYBACK, "plugin.wasm"),
+                == (f"studio.{name}", "0.0.1", expected_api, "plugin.wasm"),
                 project / "plugin.json", "id", "unexpected learning project identity or API")
         # Moving the SDK must not turn it into a guest workspace member. Cargo
         # would then include its dev dependencies and invalidate the guest lock.
@@ -477,6 +489,214 @@ def learning_files(root: Path, tools: dict) -> dict[str, bytes]:
         for source in sources:
             files[f"{name}/{source}"] = read(root, project / source, size_limit=65536)
     return files
+
+
+_METADATA_WRAPPER_PY = """import hashlib
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+rustc = args[0]
+rest = args[1:]
+crate = ""
+target = "host"
+types = []
+i = 0
+while i < len(rest):
+    arg = rest[i]
+    if arg == "--crate-name" and i + 1 < len(rest):
+        crate = rest[i + 1]
+        i += 2
+        continue
+    if arg == "--target" and i + 1 < len(rest):
+        target = rest[i + 1]
+        i += 2
+        continue
+    if arg == "--crate-type" and i + 1 < len(rest):
+        types.append(rest[i + 1])
+        i += 2
+        continue
+    i += 1
+version = os.environ.get("CARGO_PKG_VERSION", "")
+seed = f"{crate}|{version}|{target}|{','.join(sorted(types))}".encode("utf-8")
+stable = hashlib.sha256(seed).hexdigest()[:16]
+out = []
+i = 0
+while i < len(rest):
+    arg = rest[i]
+    if arg == "-C" and i + 1 < len(rest) and rest[i + 1].startswith("metadata="):
+        out.extend(["-C", f"metadata={stable}"])
+        i += 2
+        continue
+    if arg.startswith("-Cmetadata="):
+        out.append(f"-Cmetadata={stable}")
+        i += 1
+        continue
+    out.append(arg)
+    i += 1
+raise SystemExit(subprocess.call([rustc, *out]))
+"""
+
+
+def _write_metadata_wrapper(target_dir: Path) -> Path:
+    """Create a portable RUSTC_WRAPPER that makes `-C metadata` path-independent."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    script = target_dir / "rustc_meta_wrapper.py"
+    script.write_text(_METADATA_WRAPPER_PY, encoding="utf-8")
+    if os.name == "nt":
+        launcher = target_dir / "rustc_meta_wrapper.cmd"
+        launcher.write_text(
+            f'@"{sys.executable}" -B "{script}" %*\r\n', encoding="utf-8"
+        )
+        return launcher
+    launcher = target_dir / "rustc_meta_wrapper.sh"
+    launcher.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(script))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
+    return launcher
+
+
+def build_reproducible_wasm(
+    project_dir: Path,
+    target_dir: Path,
+    *,
+    workspace_root: Path | None = None,
+    cargo_home: Path | None = None,
+    rustup_home: Path | None = None,
+    toolchain_bin: Path | None = None,
+) -> Path:
+    """Build a standalone guest crate to wasm32-unknown-unknown with full path remapping."""
+    raw_project_dir = project_dir.absolute()
+    raw_workspace_root = (workspace_root or project_dir.parent).absolute()
+    project_dir = raw_project_dir.resolve()
+    target_dir = target_dir.resolve()
+    workspace_root = raw_workspace_root.resolve()
+    manifest_path = project_dir / "Cargo.toml"
+    lock_path = project_dir / "Cargo.lock"
+    require(manifest_path.is_file() and lock_path.is_file(), manifest_path, "path",
+            "expected standalone Cargo.toml and Cargo.lock")
+    crate_name = tomllib.loads(manifest_path.read_text(encoding="utf-8"))["package"]["name"]
+
+    resolved_cargo_home = (
+        cargo_home.resolve()
+        if cargo_home is not None
+        else Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
+    )
+    resolved_rustup_home = (
+        rustup_home.resolve()
+        if rustup_home is not None
+        else Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup").resolve()
+    )
+    wrapper = _write_metadata_wrapper(target_dir)
+    env = {
+        k: os.environ[k]
+        for k in ("SystemRoot", "SYSTEMROOT", "LIB", "LIBPATH", "INCLUDE", "SDKROOT", "PATH")
+        if k in os.environ
+    }
+    if toolchain_bin is not None:
+        env["PATH"] = os.pathsep.join((str(toolchain_bin.resolve()), env.get("PATH", os.defpath)))
+    env.update(
+        CARGO_HOME=str(resolved_cargo_home),
+        RUSTUP_HOME=str(resolved_rustup_home),
+        CARGO_NET_OFFLINE="true",
+        CARGO_INCREMENTAL="0",
+        CARGO_TARGET_DIR=str(target_dir),
+        CARGO_PROFILE_RELEASE_DEBUG="0",
+        CARGO_PROFILE_RELEASE_STRIP="symbols",
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1",
+        CARGO_PROFILE_RELEASE_PANIC="abort",
+        RUSTUP_AUTO_INSTALL="0",
+        RUSTC_WRAPPER=str(wrapper),
+    )
+    rustc = "rustc.exe" if os.name == "nt" else "rustc"
+    cargo = "cargo.exe" if os.name == "nt" else "cargo"
+    if toolchain_bin is not None:
+        rustc = str(toolchain_bin.resolve() / rustc)
+        cargo = str(toolchain_bin.resolve() / cargo)
+        env["RUSTC"] = rustc
+
+    sysroot_out = subprocess.run(
+        [rustc, "--print", "sysroot"], cwd=project_dir, env=env,
+        capture_output=True, stdin=subprocess.DEVNULL, text=True, check=True, timeout=30,
+    ).stdout.strip()
+    sysroot = Path(sysroot_out).resolve()
+    target_lib = sysroot / "lib/rustlib/wasm32-unknown-unknown/lib"
+    require(any(target_lib.glob("libstd-*.rlib")), target_lib, "target",
+            "preinstalled wasm32-unknown-unknown std library required")
+    version_out = subprocess.run(
+        [rustc, "-vV"], cwd=project_dir, env=env,
+        capture_output=True, stdin=subprocess.DEVNULL, text=True, check=True, timeout=30,
+    ).stdout
+    commit_match = re.search(r"^commit-hash:\s*([0-9a-f]+)", version_out, re.MULTILINE)
+    commit_hash = commit_match.group(1) if commit_match else "unknown"
+
+    flags: list[str] = []
+    seen_flags: set[str] = set()
+
+    def add_remap(src: Path, dest: str):
+        for form in (str(src), src.as_posix()):
+            flag = f"--remap-path-prefix={form}={dest}"
+            if flag not in seen_flags:
+                seen_flags.add(flag)
+                flags.append(flag)
+
+    add_remap(raw_workspace_root, "/project")
+    add_remap(workspace_root, "/project")
+    if not project_dir.is_relative_to(workspace_root):
+        add_remap(raw_project_dir, "/project/guest")
+        add_remap(project_dir, "/project/guest")
+    add_remap(resolved_cargo_home, "/cargo")
+    reg_src = resolved_cargo_home / "registry/src"
+    if reg_src.is_dir():
+        for idx_dir in sorted(reg_src.iterdir()):
+            if idx_dir.is_dir():
+                add_remap(idx_dir, "/cargo/deps")
+    add_remap(resolved_rustup_home, "/rustup")
+    add_remap(sysroot, "/rustup-sysroot")
+    rust_src = sysroot / "lib/rustlib/src/rust"
+    if rust_src.is_dir():
+        add_remap(rust_src, f"/rustc/{commit_hash}")
+    if os.name == "nt":
+        for rs in sorted(workspace_root.rglob("*.rs")):
+            rel = rs.relative_to(workspace_root).as_posix()
+            add_remap(rs, f"/project/{rel}")
+            win_rel = rel.replace("/", "\\")
+            flag = f"--remap-path-prefix={win_rel}=/project/{rel}"
+            if flag not in seen_flags:
+                seen_flags.add(flag)
+                flags.append(flag)
+        if reg_src.is_dir():
+            for idx_dir in sorted(reg_src.iterdir()):
+                if not idx_dir.is_dir():
+                    continue
+                for rs in sorted(idx_dir.rglob("*.rs")):
+                    add_remap(rs, f"/cargo/deps/{rs.relative_to(idx_dir).as_posix()}")
+
+    flags.extend(["-C", "debuginfo=0", "-C", "strip=symbols", "-C", "codegen-units=1", "-C", "panic=abort"])
+    if os.name == "nt":
+        args_file = target_dir / "reproducible-remap.args"
+        args_file.write_bytes(("\n".join(flags) + "\n").encode("utf-8"))
+        env["CARGO_ENCODED_RUSTFLAGS"] = f"@{args_file}"
+    else:
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+
+    subprocess.run(
+        [
+            cargo, "build", "--offline", "--locked", "--release",
+            "--target", "wasm32-unknown-unknown",
+            "--manifest-path", str(manifest_path),
+            "--target-dir", str(target_dir),
+        ],
+        cwd=project_dir, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, check=True, timeout=300,
+    )
+    wasm_path = target_dir / "wasm32-unknown-unknown/release" / (crate_name.replace("-", "_") + ".wasm")
+    require(wasm_path.is_file() and wasm_path.stat().st_size > 8, wasm_path, "entry",
+            "missing compiled wasm32 output")
+    return wasm_path
 
 
 def export_learning(target: Path, artifacts: dict[str, bytes]):

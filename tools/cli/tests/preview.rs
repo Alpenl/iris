@@ -420,3 +420,59 @@ fn watch_times_out_without_republishing_or_writing_an_unchanged_project() {
     assert_eq!(cancelled["diagnostics"], json!([]));
     assert_eq!(fs::read_to_string(p.0.join("cancel")).unwrap(), "keep");
 }
+
+#[test]
+fn dev_watch_preserves_last_validated_preview_on_syntax_error_and_permission_escalation() {
+    let p = Project::new();
+    let mut process = p
+        .cli(&["dev", "--watch", "15", "--stop-file", "stop", "board"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(process.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&events.next().unwrap().unwrap()).unwrap() };
+
+    let ready = next();
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["revision"], 1);
+    assert_eq!(ready["ok"], true);
+    let baseline_preview = ready["preview"].clone();
+
+    // Malformed JSON syntax keeps the last validated preview intact.
+    p.save(BOARD, b"{\"id\": broken");
+    let syntax_err = next();
+    assert_eq!(syntax_err["state"], "rejected");
+    assert_eq!(syntax_err["revision"], 1);
+    assert_eq!(syntax_err["ok"], false);
+    assert_eq!(syntax_err["preview"], baseline_preview);
+    assert_eq!(syntax_err["grants"], json!([]));
+
+    p.save(BOARD, include_bytes!("fixtures/board/plugin.json"));
+    let restored_a = next();
+    assert_eq!(restored_a["state"], "restored");
+    assert_eq!(restored_a["revision"], 1);
+    assert_eq!(restored_a["preview"], baseline_preview);
+
+    // Permission escalation is rejected while keeping the last validated preview.
+    let mut escalated = p.json(BOARD);
+    escalated["permissions"] = json!(["read_state", "net_http"]);
+    p.save(BOARD, escalated.to_string());
+    let perm_err = next();
+    assert_eq!(perm_err["state"], "rejected");
+    assert_eq!(perm_err["revision"], 1);
+    assert_eq!(perm_err["ok"], false);
+    assert_eq!(perm_err["preview"], baseline_preview);
+    assert_eq!(perm_err["diagnostics"][0]["field"], "permissions");
+    assert_eq!(perm_err["grants"], json!([]));
+
+    p.save(BOARD, include_bytes!("fixtures/board/plugin.json"));
+    let restored_b = next();
+    assert_eq!(restored_b["state"], "restored");
+    assert_eq!(restored_b["revision"], 1);
+
+    p.save("stop", "done");
+    let stopped = next();
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["stop_reason"], "cancelled");
+    assert!(process.wait().unwrap().success());
+}

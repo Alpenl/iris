@@ -1,5 +1,6 @@
 //! Exercise the distributable binary in fresh directories, without a checkout,
 //! network access, a PATH lookup or a JS tool installation.
+use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -7,6 +8,132 @@ use std::{
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in digest(&SHA256, data).as_ref() {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn encode_u32(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+    out.push(id);
+    encode_u32(out, body.len() as u32);
+    out.extend_from_slice(body);
+}
+
+fn encode_name(out: &mut Vec<u8>, name: &str) {
+    encode_u32(out, name.len() as u32);
+    out.extend_from_slice(name.as_bytes());
+}
+
+fn build_v2_wasm(imports: &[(&str, &str, u32)], export_names: &[&str]) -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    let mut sec_type = Vec::new();
+    encode_u32(&mut sec_type, 4);
+    for (params, results) in [
+        (&[][..], &[0x7fu8][..]),
+        (&[0x7fu8][..], &[0x7fu8][..]),
+        (&[0x7fu8, 0x7f][..], &[][..]),
+        (&[0x7fu8, 0x7f][..], &[0x7eu8][..]),
+    ] {
+        sec_type.push(0x60);
+        encode_u32(&mut sec_type, params.len() as u32);
+        sec_type.extend_from_slice(params);
+        encode_u32(&mut sec_type, results.len() as u32);
+        sec_type.extend_from_slice(results);
+    }
+    encode_section(&mut out, 1, &sec_type);
+    if !imports.is_empty() {
+        let mut sec_imp = Vec::new();
+        encode_u32(&mut sec_imp, imports.len() as u32);
+        for &(module, field, type_idx) in imports {
+            encode_name(&mut sec_imp, module);
+            encode_name(&mut sec_imp, field);
+            sec_imp.push(0x00);
+            encode_u32(&mut sec_imp, type_idx);
+        }
+        encode_section(&mut out, 2, &sec_imp);
+    }
+    let imported = imports.len() as u32;
+    encode_section(&mut out, 3, &[4, 0, 1, 2, 3]);
+    encode_section(&mut out, 5, &[1, 0, 1]);
+    let mut sec_exp = Vec::new();
+    encode_u32(&mut sec_exp, export_names.len() as u32);
+    for &name in export_names {
+        encode_name(&mut sec_exp, name);
+        match name {
+            "memory" => {
+                sec_exp.push(0x02);
+                encode_u32(&mut sec_exp, 0);
+            }
+            "iris_abi_version" => {
+                sec_exp.push(0x00);
+                encode_u32(&mut sec_exp, imported);
+            }
+            "iris_alloc" => {
+                sec_exp.push(0x00);
+                encode_u32(&mut sec_exp, imported + 1);
+            }
+            "iris_dealloc" => {
+                sec_exp.push(0x00);
+                encode_u32(&mut sec_exp, imported + 2);
+            }
+            "iris_on_event" => {
+                sec_exp.push(0x00);
+                encode_u32(&mut sec_exp, imported + 3);
+            }
+            _ => {
+                sec_exp.push(0x00);
+                encode_u32(&mut sec_exp, imported);
+            }
+        }
+    }
+    encode_section(&mut out, 7, &sec_exp);
+    let bodies: [&[u8]; 4] = [
+        &[0, 0x41, 0x02, 0x0b],
+        &[0, 0x41, 0x00, 0x0b],
+        &[0, 0x0b],
+        &[0, 0x42, 0x00, 0x0b],
+    ];
+    let mut sec_code = Vec::new();
+    encode_u32(&mut sec_code, bodies.len() as u32);
+    for body in bodies {
+        encode_u32(&mut sec_code, body.len() as u32);
+        sec_code.extend_from_slice(body);
+    }
+    encode_section(&mut out, 10, &sec_code);
+    out
+}
+
+fn minimal_v2_wasm() -> Vec<u8> {
+    build_v2_wasm(
+        &[],
+        &[
+            "memory",
+            "iris_abi_version",
+            "iris_alloc",
+            "iris_dealloc",
+            "iris_on_event",
+        ],
+    )
+}
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -68,7 +195,7 @@ fn experimental_viewer_round_trip_is_static_and_bound_to_the_reviewed_bytes() {
         project.run(&["check", "reader"], 1)["diagnostics"][0]["field"],
         "entry"
     );
-    fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    fs::write(dir.join("plugin.wasm"), minimal_v2_wasm()).unwrap();
     inspect(&project.run(&["check", "reader/plugin.json"], 0));
     assert_eq!(
         project.run(&["dev", "reader"], 1)["diagnostics"][0]["field"],
@@ -76,7 +203,7 @@ fn experimental_viewer_round_trip_is_static_and_bound_to_the_reviewed_bytes() {
     );
     let packed = project.run(&["pack", "--out", "out", "reader"], 0);
     inspect(&packed);
-    assert_eq!(packed["wasm_check"], "header_only");
+    assert_eq!(packed["wasm_check"], "sections_imports_exports");
     assert_eq!(fs::read(&file).unwrap(), original);
     let hash = packed["sha256"].as_str().unwrap();
     let name = "out/demo.reader-v0.0.1.irisplugin";
@@ -237,11 +364,17 @@ fn pack_does_not_execute_scripts_or_compile_or_substitute_an_entry() {
     fs::remove_file(&wasm).unwrap();
     project.run(&pack, 1);
     assert!(!project.0.join("out").exists());
-    // Only the Wasm header is checked in the CLI. No code is executed here.
+    // Header-only Wasm without Iris V2 sections and exports is rejected.
     fs::write(&wasm, b"\0asm\x01\0\0\0").unwrap();
+    let header_only = project.run(&pack, 1);
+    assert_eq!(header_only["diagnostics"][0]["field"], "entry");
+    assert_eq!(header_only["diagnostics"][0]["code"], "IRIS-PLUGIN-004");
+    assert!(!project.0.join("out").exists());
+    // Valid Iris V2 Wasm passes static section/import/export validation without execution.
+    fs::write(&wasm, minimal_v2_wasm()).unwrap();
     let report = project.run(&pack, 0);
     assert_eq!(report["entries"], 2);
-    assert_eq!(report["wasm_check"], "header_only");
+    assert_eq!(report["wasm_check"], "sections_imports_exports");
     assert_eq!(report["verification"], "UNVERIFIED");
     let name = "out/demo.review-v0.0.1.irisplugin";
     project.run(&["check", name], 0);
@@ -262,8 +395,8 @@ fn pinned_build_output_packages_the_same_entry_without_editing_the_project() {
     let manifest = source.join("plugin.json");
     fs::write(&manifest, original).unwrap();
     let module = project.0.join("notebook.wasm");
-    let header = b"\0asm\x01\0\0\0";
-    let digest = "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476";
+    let valid_wasm = minimal_v2_wasm();
+    let digest = sha256_hex(&valid_wasm);
     let pack = |hash: &str, output: &str, status| {
         project.run(
             &[
@@ -279,10 +412,10 @@ fn pinned_build_output_packages_the_same_entry_without_editing_the_project() {
             status,
         )
     };
-    fs::write(&module, header).unwrap();
+    fs::write(&module, &valid_wasm).unwrap();
     let missing = project.run(&["pack", "--out", "missing", "notebook"], 1);
     assert_eq!(missing["diagnostics"][0]["field"], "entry");
-    let result = pack(digest, "out", 0);
+    let result = pack(&digest, "out", 0);
     assert_eq!(result["wasm_sha256"], digest);
     assert_eq!(result["wasm_digest_matched"], true);
     assert_eq!(result["digest_matched"], false);
@@ -292,9 +425,9 @@ fn pinned_build_output_packages_the_same_entry_without_editing_the_project() {
     assert_eq!(result["runtime_executed"], false);
     assert_eq!(result["grants"], json!([]));
     assert_eq!(result["minimum_api"], "0.0.9");
-    assert_eq!(result["wasm_check"], "header_only");
+    assert_eq!(result["wasm_check"], "sections_imports_exports");
     assert_eq!(fs::read(&manifest).unwrap(), original);
-    assert_eq!(fs::read(&module).unwrap(), header);
+    assert_eq!(fs::read(&module).unwrap(), valid_wasm);
     assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
     let archive = "out/example.notebook-v0.0.1.irisplugin";
     let hash = result["sha256"].as_str().unwrap();
@@ -305,43 +438,119 @@ fn pinned_build_output_packages_the_same_entry_without_editing_the_project() {
         json!(["ui_sidebar", "read_state", "control_playback"])
     );
     assert_eq!(
-        project.run(&["check", "--sha256", digest, archive], 1)["diagnostics"][0]["field"],
+        project.run(&["check", "--sha256", &digest, archive], 1)["diagnostics"][0]["field"],
         "sha256"
     );
     let local = source.join("plugin.wasm");
-    fs::write(&local, header).unwrap();
+    fs::write(&local, &valid_wasm).unwrap();
     let together = project.run(&["pack", "--out", "co-located", "notebook"], 0);
     assert_eq!(together["sha256"], hash);
-    let reject = |hash, field: &str| {
+    let reject = |hash: &str, field: &str| {
         assert_eq!(pack(hash, "refused", 1)["diagnostics"][0]["field"], field);
         assert!(!project.0.join("refused").exists());
     };
-    reject(digest, "wasm");
+    reject(&digest, "wasm");
     fs::remove_file(local).unwrap();
-    fs::write(&module, b"\0asm\x02\0\0\0").unwrap();
-    reject(digest, "wasm_sha256");
-    reject(
-        "593ab0b4d166fc4aa2d6956ea38019e2c575134f8139b0a18235f7abd595103f",
-        "entry",
-    );
-    fs::write(&module, header).unwrap();
+    let wrong_version = b"\0asm\x02\0\0\0";
+    fs::write(&module, wrong_version).unwrap();
+    reject(&digest, "wasm_sha256");
+    reject(&sha256_hex(wrong_version), "entry");
+    fs::write(&module, &valid_wasm).unwrap();
     let mut changed: Value = serde_json::from_slice(original).unwrap();
     changed["id"] = "iris.guides".into();
     fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
-    reject(digest, "id");
+    reject(&digest, "id");
     project.run(&["create", "--template", "config", "config"], 0);
     fs::copy(project.0.join("config/plugin.json"), &manifest).unwrap();
-    reject(digest, "entry");
+    reject(&digest, "entry");
     fs::File::create(&module)
         .unwrap()
         .set_len(iris_api::WASM_LIMIT as u64 + 1)
         .unwrap();
-    reject(digest, "wasm");
+    reject(&digest, "wasm");
     #[cfg(unix)]
     {
         fs::remove_file(&module).unwrap();
         std::os::unix::fs::symlink(&manifest, &module).unwrap();
-        reject(digest, "wasm");
+        reject(&digest, "wasm");
+    }
+}
+
+#[test]
+fn cli_rejects_wasi_imports_unknown_host_imports_and_missing_abi_exports() {
+    let project = Project::new();
+    let dir = project.0.join("guest");
+    fs::create_dir(&dir).unwrap();
+    let manifest = json!({
+        "id": "demo.guest", "name": "Guest", "version": "0.0.1",
+        "api_version": "0.0.9", "protocol": 2, "abi": 2,
+        "entry": "plugin.wasm", "permissions": ["notifications"]
+    });
+    fs::write(
+        dir.join("plugin.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let full_exports = [
+        "memory",
+        "iris_abi_version",
+        "iris_alloc",
+        "iris_dealloc",
+        "iris_on_event",
+    ];
+    let allowed = build_v2_wasm(&[("iris_v2", "host_submit", 3)], &full_exports);
+    fs::write(dir.join("plugin.wasm"), &allowed).unwrap();
+    let ok = project.run(&["check", "guest"], 0);
+    assert_eq!(ok["scope"], "unpacked_declarations_and_wasm");
+
+    let truncated = allowed[..allowed.len() - 1].to_vec();
+    let bad_modules: [(&str, Vec<u8>); 7] = [
+        ("bad_magic", b"\0asm\x02\0\0\0".to_vec()),
+        ("header_only", b"\0asm\x01\0\0\0".to_vec()),
+        ("truncated", truncated),
+        (
+            "wasi_import",
+            build_v2_wasm(&[("wasi_snapshot_preview1", "fd_write", 3)], &full_exports),
+        ),
+        (
+            "unknown_iris_import",
+            build_v2_wasm(&[("iris_v2", "host_shell", 3)], &full_exports),
+        ),
+        (
+            "missing_memory",
+            build_v2_wasm(
+                &[],
+                &[
+                    "iris_abi_version",
+                    "iris_alloc",
+                    "iris_dealloc",
+                    "iris_on_event",
+                ],
+            ),
+        ),
+        (
+            "missing_on_event",
+            build_v2_wasm(
+                &[],
+                &["memory", "iris_abi_version", "iris_alloc", "iris_dealloc"],
+            ),
+        ),
+    ];
+    for (case, bytes) in bad_modules {
+        fs::write(dir.join("plugin.wasm"), &bytes).unwrap();
+        let check_err = project.run(&["check", "guest"], 1);
+        assert_eq!(
+            check_err["diagnostics"][0]["code"], "IRIS-PLUGIN-004",
+            "{case}"
+        );
+        assert_eq!(check_err["diagnostics"][0]["field"], "entry", "{case}");
+        let pack_err = project.run(&["pack", "--out", "denied", "guest"], 1);
+        assert_eq!(
+            pack_err["diagnostics"][0]["code"], "IRIS-PLUGIN-004",
+            "{case}"
+        );
+        assert_eq!(pack_err["diagnostics"][0]["field"], "entry", "{case}");
+        assert!(!project.0.join("denied").exists(), "{case}");
     }
 }
 

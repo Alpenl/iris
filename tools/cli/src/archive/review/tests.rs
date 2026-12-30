@@ -18,7 +18,7 @@ impl Original {
         let path = starter::temporary(&env::temp_dir()).with_extension("irisplugin");
         let mut files = Files::from([("plugin.json".into(), serde_json::to_vec(wire).unwrap())]);
         if !wire["entry"].is_null() {
-            files.insert("plugin.wasm".into(), b"\0asm\x01\0\0\0".to_vec());
+            files.insert("plugin.wasm".into(), crate::wasm::minimal_v2_module());
         }
         let bytes = encode(&files).unwrap();
         starter::write_new(&path, &bytes).unwrap();
@@ -126,7 +126,7 @@ fn wrong_id_or_either_changed_input_stops_comparison() {
     let candidate = Original::new(&wire);
     let result = old.compare(&candidate, 0);
     assert_eq!(result["preview_blocker"]["field"], "entry");
-    assert_eq!(result["wasm_check"], "header_only");
+    assert_eq!(result["wasm_check"], "sections_imports_exports");
     assert_eq!(result["runtime_executed"], false);
     fs::write(&candidate.path, &old.bytes).unwrap();
     assert_eq!(

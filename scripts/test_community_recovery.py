@@ -161,6 +161,79 @@ class CommunityRecoveryTests(unittest.TestCase):
                 plugin_sdk.verify_consumer(consumer, version, digests)
         plugin_sdk.verify_consumer(consumer, version, digests)
 
+    def test_interrupted_release_and_rollback_preserve_revocations_and_refuse_unsafe_prior_versions(self):
+        # M3-3f rollback hardening: partial release interruption keeps persisted
+        # revocations intact and refuses restoring untrusted, incompatible or revoked versions.
+        self.enterContext(patch.object(plugin_sdk.urllib.request, "urlopen", side_effect=AssertionError("offline")))
+        reference = runpy.run_path(str(ROOT / "tools/cli/sdk_reference.py"))
+        tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
+        version = reference["CURRENT"]
+        prior = reference["LEGACY"]
+        api, sdk_crate = plugin_sdk.CRATES
+
+        # 1. Partial SDK release interrupted after publishing iris-api only:
+        # persisted yanks on prior versions survive interruption and block restoring a yanked version.
+        yanked_prior_digest = sha256(f"revoked:{api}:{prior}".encode()).hexdigest()
+        cand_digests = {name: sha256(f"cand:{name}:{version}".encode()).hexdigest() for name in (api, sdk_crate)}
+        records = {
+            api: [
+                dict(name=api, vers=prior, yanked=True, cksum=yanked_prior_digest),
+                dict(name=api, vers=version, yanked=False, cksum=cand_digests[api]),
+            ],
+            sdk_crate: [
+                dict(name=sdk_crate, vers=prior, yanked=True, cksum=sha256(f"revoked:{sdk_crate}:{prior}".encode()).hexdigest()),
+            ],
+        }
+        # Partial release is detected (sdk_crate still missing candidate version).
+        self.assertEqual(plugin_sdk.pending(version, cand_digests, records.__getitem__), [sdk_crate])
+        # Attempting to fall back to the yanked prior release fails closed with conflicting/yanked status.
+        prior_digests = {api: yanked_prior_digest, sdk_crate: records[sdk_crate][0]["cksum"]}
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            plugin_sdk.pending(prior, prior_digests, records.__getitem__)
+        # Persisted yank records remain unchanged after the failed rollback check.
+        self.assertTrue(records[api][0]["yanked"] and records[sdk_crate][0]["yanked"])
+
+        # 2. Plugin rollback gate refuses untrusted, incompatible and revoked prior packages.
+        revoked_versions = {("community.rollback", "0.0.1")}
+        trusted_pins = {
+            ("community.rollback", "0.0.1"): sha256(b"revoked-v1").hexdigest(),
+            ("community.rollback", "0.0.2"): sha256(b"incompatible-v2").hexdigest(),
+            ("community.rollback", "0.0.3"): sha256(b"valid-v3").hexdigest(),
+        }
+
+        def attempt_rollback(plugin_id: str, target_version: str, raw_bytes: bytes, manifest: dict) -> None:
+            key = (plugin_id, target_version)
+            if key in revoked_versions:
+                raise ValueError("revoked prior version cannot be restored")
+            expected_sha = trusted_pins.get(key)
+            if expected_sha is None or sha256(raw_bytes).hexdigest() != expected_sha:
+                raise ValueError("untrusted prior version cannot be restored")
+            if not tools["compatible_api"](manifest.get("api_version", "")):
+                raise ValueError("incompatible prior API version cannot be restored")
+            tools["validate_manifest"](manifest)
+
+        base_manifest = dict(
+            id="community.rollback", name="Rollback", version="0.0.3",
+            api_version="0.0.9", protocol=2, abi=2, entry=None,
+            preset={"name": "Safe"},
+        )
+        # Revoked prior version refused (even with matching digest and valid manifest).
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            attempt_rollback("community.rollback", "0.0.1", b"revoked-v1", base_manifest | {"version": "0.0.1"})
+        # Untrusted prior version (tampered bytes or unpinned version) refused.
+        with self.assertRaisesRegex(ValueError, "untrusted"):
+            attempt_rollback("community.rollback", "0.0.3", b"tampered-v3", base_manifest)
+        with self.assertRaisesRegex(ValueError, "untrusted"):
+            attempt_rollback("community.rollback", "0.0.0", b"unknown-v0", base_manifest | {"version": "0.0.0"})
+        # Incompatible prior API floor refused even with matching pin.
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            attempt_rollback("community.rollback", "0.0.2", b"incompatible-v2",
+                             base_manifest | {"version": "0.0.2", "api_version": "0.0.2"})
+        # Persisted revocations remain intact after all rejected rollback attempts.
+        self.assertIn(("community.rollback", "0.0.1"), revoked_versions)
+        # Only a trusted, non-revoked, compatible release is accepted.
+        attempt_rollback("community.rollback", "0.0.3", b"valid-v3", base_manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

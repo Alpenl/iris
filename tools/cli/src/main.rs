@@ -14,6 +14,7 @@ mod screen;
 mod session;
 mod starter;
 mod verify;
+mod wasm;
 
 use input::{InputError, Mode};
 use iris_api::PLUGIN_API_VERSION;

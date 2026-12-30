@@ -44,6 +44,56 @@ def canonical(manifest):
     return (json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode()
 
 
+def minimal_v2_wasm():
+    """Minimal valid Core v1 Wasm binary exporting memory and the Iris V2 ABI."""
+    def uleb(value):
+        out = bytearray()
+        while True:
+            byte = value & 0x7F
+            value >>= 7
+            out.append(byte | (0x80 if value else 0))
+            if not value:
+                return bytes(out)
+
+    def sec(sid, body):
+        return bytes([sid]) + uleb(len(body)) + body
+
+    def name(text):
+        raw = text.encode("utf-8")
+        return uleb(len(raw)) + raw
+
+    types = (
+        b"\x04"
+        b"\x60\x00\x01\x7f"
+        b"\x60\x01\x7f\x01\x7f"
+        b"\x60\x02\x7f\x7f\x00"
+        b"\x60\x02\x7f\x7f\x01\x7e"
+    )
+    exports = (
+        b"\x05"
+        + name("memory") + b"\x02\x00"
+        + name("iris_abi_version") + b"\x00\x00"
+        + name("iris_alloc") + b"\x00\x01"
+        + name("iris_dealloc") + b"\x00\x02"
+        + name("iris_on_event") + b"\x00\x03"
+    )
+    bodies = (
+        b"\x04"
+        b"\x04\x00\x41\x02\x0b"
+        b"\x04\x00\x41\x00\x0b"
+        b"\x02\x00\x0b"
+        b"\x04\x00\x42\x00\x0b"
+    )
+    return (
+        b"\0asm\x01\0\0\0"
+        + sec(1, types)
+        + sec(3, b"\x04\x00\x01\x02\x03")
+        + sec(5, b"\x01\x00\x01")
+        + sec(7, exports)
+        + sec(10, bodies)
+    )
+
+
 def check_build_paths(module, project):
     # rustc can keep absolute dependency paths in panic messages even when
     # debug symbols are stripped. Never print the matched bytes.
@@ -218,8 +268,8 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
                     "unexpected reference manifest")
             project.mkdir()
             (project / "plugin.json").write_bytes(source)
-            header = b"\0asm\x01\0\0\0"
-            (project / "plugin.wasm").write_bytes(header)
+            module = minimal_v2_wasm()
+            (project / "plugin.wasm").write_bytes(module)
             invoke("check", project)
             built = invoke("pack", "--out", minimum, project)
             require((project / "plugin.json").read_bytes() == source, "reference input changed")
@@ -233,11 +283,12 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
                     and not refused["runtime_executed"] and refused["grants"] == [], "Wasm preview accepted")
             for report in (built, selected):
                 require(report["minimum_api"] == minimum and report["permissions"] == wire["permissions"]
-                        and report.get("viewer") == wire.get("viewer") and report["wasm_check"] == "header_only"
+                        and report.get("viewer") == wire.get("viewer")
+                        and report["wasm_check"] == "sections_imports_exports"
                         and not report["runtime_executed"] and report["grants"] == []
                         and report["verification"] == "UNVERIFIED" and not report["publishable"]
                         and not report["signed"], "wrong sample scope")
-            cross_check(archive, {"plugin.json": canonical(wire), "plugin.wasm": header})
+            cross_check(archive, {"plugin.json": canonical(wire), "plugin.wasm": module})
 
     # Independently produced ZIPs must validate without consulting sibling projects.
     target = root / "portable.irisplugin"

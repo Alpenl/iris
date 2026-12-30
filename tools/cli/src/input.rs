@@ -276,11 +276,6 @@ pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
 
 pub(crate) const PREFIX: &str = "// @iris ";
 
-/// Inspect the module preamble without instantiating any guest code.
-pub(crate) fn wasm_v1_header(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\0asm\x01\0\0\0")
-}
-
 pub(crate) fn script(text: &str) -> Result<(&str, &str), &'static str> {
     let (line, body) = text.split_once('\n').ok_or("missing script body")?;
     let json = line

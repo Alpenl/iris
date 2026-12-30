@@ -90,7 +90,8 @@ def repack(root, row, original, manifest, previous, cli, validator, report):
     for result in (built, checked):
         require(result["sha256"] == digest and result["id"] == row["id"] and result["version"] == row["version"]
                 and result["minimum_api"] == row["api_version"] and result["permissions"] == row["permissions"]
-                and result["api_version"] == check.plugin.PLUGIN_API_VERSION and result["wasm_check"] == "header_only"
+                and result["api_version"] == check.plugin.PLUGIN_API_VERSION
+                and result["wasm_check"] == "sections_imports_exports"
                 and result["signed"] is False and result["publishable"] is False and result["grants"] == []
                 and result["verification"] == "UNVERIFIED" and result["runtime_executed"] is False,
                 "wrong archive identity, permissions or verification scope")

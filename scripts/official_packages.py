@@ -32,9 +32,15 @@ SHIPPED = {
     "iris.guides": ("构图辅助线", "0.0.7"),
     "iris.webdav": ("NAS 文件来源", "0.0.13"),
 }
-# The four remaining products have no registered release IDs. A sample
-# manifest or a guessed reserved name cannot fill any of these positions.
-ON_DEMAND = ("文档查看器", "高能片段", "挑片", "媒体笔记")
+# The four remaining products have no registered official release IDs yet; each
+# maps to its standalone candidate guest project under tests/fixtures/learning/.
+# A candidate source cannot substitute for an official release signature.
+ON_DEMAND = (
+    ("文档查看器", "studio.document-viewer", "tests/fixtures/learning/document-viewer"),
+    ("高能片段", "studio.highlights", "tests/fixtures/learning/highlights"),
+    ("挑片", "studio.culling", "tests/fixtures/learning/culling"),
+    ("媒体笔记", "studio.notebook", "tests/fixtures/learning/notebook"),
+)
 
 
 def _records(index):
@@ -109,8 +115,9 @@ def inventory(operation, directory=None):
         for identity, (name, version) in SHIPPED.items()
     ]
     rows.extend(dict(product=name, distribution="on_demand", id=None, version=None,
+                     candidate_id=candidate_id, candidate_source=candidate_source,
                      blockers=["source_id_pending", "missing_archive", "no_verified_official_release"])
-                for name in ON_DEMAND)
+                for name, candidate_id, candidate_source in ON_DEMAND)
     # LocalTrust::pending rejects reserved IDs. Neither this tool nor the
     # shipped index can issue an official approval or assess fresh revocations.
     report = dict(operation=operation, products=rows, static_archives=[],

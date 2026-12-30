@@ -123,3 +123,73 @@ fn the_unknown_optional_event_and_the_settled_sample_follow_different_paths() {
         matches!(*body, HostEvent::Seeked { generation: inner, position: 119.75 } if inner == generation)
     );
 }
+
+#[test]
+fn cli_enforces_api_compatibility_floor_and_migration_boundaries() {
+    let root = std::env::temp_dir().join(format!("iris-cli-compat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+
+    let run_lint = |manifest: &Value| {
+        std::fs::write(
+            root.join("plugin.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iris-cli"));
+        cmd.arg("lint").arg(&root).env_clear();
+        #[cfg(windows)]
+        if let Some(sys) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", sys);
+        }
+        let output = cmd.output().unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), report)
+    };
+
+    let base = json!({
+        "id": "demo.compat",
+        "name": "Compat",
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": "0.0.9",
+        "entry": null,
+        "preset": {"name": "Base"}
+    });
+    for accepted in ["0.0.3", "0.1.0", "0.1.8", "0.0.9", "0.0.10"] {
+        let mut doc = base.clone();
+        doc["api_version"] = json!(accepted);
+        let (ok, report) = run_lint(&doc);
+        assert!(ok, "{accepted}: {report}");
+    }
+    for rejected in ["0.0.2", "0.0.4", "0.0.8", "0.1.9", "0.0.11"] {
+        let mut doc = base.clone();
+        doc["api_version"] = json!(rejected);
+        let (ok, report) = run_lint(&doc);
+        assert!(!ok, "{rejected}: {report}");
+        assert_eq!(report["diagnostics"][0]["field"], "api_version");
+        assert_eq!(report["diagnostics"][0]["code"], "IRIS-PLUGIN-002");
+    }
+
+    // Viewer opt-in requires 0.0.10 and fails on historical API floors.
+    let mut viewer = json!({
+        "id": "demo.viewer-floor",
+        "name": "Viewer",
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": "0.0.9",
+        "entry": "plugin.wasm",
+        "permissions": ["read_selected_resource"],
+        "viewer": {"experiment": 1, "extensions": ["txt"], "magic_hex": null}
+    });
+    let (ok, report) = run_lint(&viewer);
+    assert!(!ok);
+    assert_eq!(report["diagnostics"][0]["field"], "api_version");
+    viewer["api_version"] = json!("0.0.10");
+    let (ok, report) = run_lint(&viewer);
+    assert!(ok, "{report}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

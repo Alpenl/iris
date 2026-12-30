@@ -62,6 +62,11 @@ class OfficialPackages(unittest.TestCase):
                 self.assertIsNone(row["id"])
                 self.assertIsNone(row["version"])
                 self.assertNotIn("file", row)
+                self.assertTrue(row["candidate_id"].startswith("studio."))
+                candidate_dir = packages.source.ROOT / row["candidate_source"]
+                self.assertTrue((candidate_dir / "plugin.json").is_file())
+                manifest = json.loads((candidate_dir / "plugin.json").read_bytes())
+                self.assertEqual(manifest["id"], row["candidate_id"])
                 self.assertIn("source_id_pending", row["blockers"])
                 self.assertIn("missing_archive", row["blockers"])
 
