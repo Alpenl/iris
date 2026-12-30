@@ -26,7 +26,7 @@
 Iris 的本地插件安装器接收 .irisplugin 包，而不是单独的 plugin.json 或 plugin.wasm 文件。
 
 从 GitHub Actions 的 iris-plugin-pipigx 构建产物下载并解压外层 ZIP，取出其中的
-community.pipigx-v0.9.4.irisplugin，然后在 Iris 的「设置 → 插件 → 发现 → 手动安装 → 本地包」中选择该文件。
+community.pipigx-v0.9.5.irisplugin，然后在 Iris 的「设置 → 插件 → 发现 → 手动安装 → 本地包」中选择该文件。
 
 ## 构建
 
