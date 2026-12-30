@@ -124,6 +124,15 @@ pub(super) struct Journal {
     highest: (u64, Digest),
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // Explicitly release the OS lock before closing the handle so a
+        // concurrent child spawn (Unix fork before O_CLOEXEC exec) cannot keep
+        // the duplicated open file description locked past drop.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl Journal {
     fn new(root: &Path, target: Target, lock: File) -> Self {
         Self {
@@ -223,6 +232,11 @@ impl Journal {
     pub fn state(&self) -> Result<State> {
         self.check_files()?;
         self.state.ok_or(Failure::InvalidRecord)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clone_lock(&self) -> File {
+        self.lock.try_clone().unwrap()
     }
 
     pub fn baseline(&self) -> Result<Pair> {

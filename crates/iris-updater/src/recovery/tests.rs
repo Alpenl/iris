@@ -672,11 +672,15 @@ fn stale_tickets_and_corrupt_or_substituted_selectors_fail_closed() {
     let file = lab.control().join("update-pair.json");
     fs::write(&file, b"{").unwrap();
     assert!(c.resume(&mut lab).is_err());
+    // Hold a duplicate descriptor to the same open file description (matching a
+    // concurrent Unix fork before O_CLOEXEC exec) across drop to confirm Drop
+    // explicitly unlocks the OS file lock rather than relying on last-close.
+    let _inherited_fd = c.journal.clone_lock();
     drop(c);
-    assert!(matches!(
-        Coordinator::open(&lab.control(), target(), Mode::Online),
+    assert_eq!(
+        Coordinator::open(&lab.control(), target(), Mode::Online).map(|_| ()),
         Err(Failure::InvalidRecord)
-    ));
+    );
     assert!(
         Coordinator::initialize(&lab.control(), target(), Mode::Online, lab.old(), &mut lab)
             .is_err()

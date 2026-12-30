@@ -823,12 +823,16 @@ jobs:
           python -B scripts/build-official-plugins.py --verify-embedded "$@"
       - name: Verify isolated offline PDF worker and document tests
         if: steps.workspace_tests.outcome == 'success'
-        shell: bash
+        shell: pwsh
+        env:
+          IRIS_REQUIRE_PDF_WORKER: '1'
         run: |
-          set -euo pipefail
           cargo build --locked -p iris-pdf-worker
-          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
-          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p iris-pdf-worker
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify non-empty Next playback tests using the workspace binaries
         id: playback_tests
         if: steps.workspace_tests.outcome == 'success'
@@ -842,11 +846,12 @@ jobs:
       - name: Build the standalone updater and PDF worker for DLL import checks
         id: build_updater
         if: steps.workspace_tests.outcome == 'success'
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
           cargo build --locked -p iris-updater
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked -p iris-pdf-worker
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check Windows DLL imports with the release packager
         if: steps.build_updater.outcome == 'success'
         shell: bash
