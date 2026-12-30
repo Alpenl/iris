@@ -318,6 +318,13 @@ mod tests {
     use iris_plugin_sdk::{api::SourceEntryKind, serde_json::{self, json}};
 
     #[test]
+    fn timestamp_uses_the_iris_host_unix_clock() {
+        let mut host = iris_plugin_sdk::testing::MockHost::default();
+        host.clock_ms = 1_798_500_123_456;
+        assert_eq!(super::timestamp_ms(&mut host), Ok(1_798_500_123_456));
+    }
+
+    #[test]
     fn guest_bootstrap_and_feed_requests_include_native_metadata() {
         let pending = PendingIdentity {
             uuid: "b452b5d5-c090-4e8e-936a-0e00cc6a57cb".into(),
