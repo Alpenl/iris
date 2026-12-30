@@ -89,7 +89,11 @@ pub fn normalize_share_url(raw: &str) -> Result<String, String> {
     } else {
         normalized
     };
-    let parsed = Url::parse(&normalized).map_err(|_| "分享链接格式无效".to_owned())?;
+    let mut parsed = Url::parse(&normalized).map_err(|_| "分享链接格式无效".to_owned())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("分享链接不能包含嵌入式账号信息".to_owned());
+    }
+    parsed.set_fragment(None);
     Ok(parsed.to_string())
 }
 
@@ -189,7 +193,7 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
 
     for img in &imgs {
         let id = img.get("id").map(value_as_id).unwrap_or_default();
-        if id.is_empty() {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
         let is_video = img.get("video").is_some_and(|v| {
@@ -210,7 +214,7 @@ pub fn parse_post_response(raw: &Value, requested_pid: &str) -> Result<ParsedPos
                 .ok_or_else(|| "帖子中没有可用的视频地址".to_owned())?;
             let url = normalize_share_media_url(url)?;
             let thumb_id = video.get("thumb").map(value_as_id)
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
                 .unwrap_or_else(|| id.clone());
             media.push(MediaItem {
                 kind: MediaKind::Video,
@@ -250,10 +254,14 @@ fn video_for_id<'a>(videos: Option<&'a Value>, id: &str) -> Option<&'a Value> {
 
 fn api_error(raw: &Value) -> Option<String> {
     ["message", "msg"].iter()
-        .find_map(|key| raw.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        .find_map(|key| raw.get(*key).and_then(Value::as_str)
+            .map(|value| sanitize_source_text(value, 1024, false))
+            .filter(|value| !value.is_empty()))
         .or_else(|| {
             ["/data/message", "/data/msg"].iter()
-                .find_map(|path| raw.pointer(path).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+                .find_map(|path| raw.pointer(path).and_then(Value::as_str)
+                    .map(|value| sanitize_source_text(value, 1024, false))
+                    .filter(|value| !value.is_empty()))
         })
 }
 
